@@ -5,23 +5,28 @@ use std::{
         fd::{AsFd, BorrowedFd},
         unix::net::UnixStream,
     },
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use smithay::{
-    backend::renderer::utils::{
-        Buffer, DamageSnapshot, SurfaceView, on_commit_buffer_handler, with_renderer_surface_state,
+    backend::renderer::{
+        ImportAll, Renderer,
+        element::{Kind, surface::WaylandSurfaceRenderElement},
+        utils::{
+            Buffer, DamageSnapshot, SurfaceView, on_commit_buffer_handler,
+            with_renderer_surface_state,
+        },
     },
     delegate_dispatch2,
     reexports::wayland_server::{
         Client, Display, Resource,
-        backend::{ClientData, InitError, ObjectId},
+        backend::{ClientData, ClientId, DisconnectReason, InitError, ObjectId},
         protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface},
     },
-    utils::{Buffer as BufferCoord, Transform},
+    utils::{Buffer as BufferCoord, Physical, Point, Transform},
     wayland::{
         buffer::BufferHandler,
-        compositor::{CompositorClientState, CompositorHandler, CompositorState},
+        compositor::{CompositorClientState, CompositorHandler, CompositorState, with_states},
         shm::{ShmHandler, ShmState},
     },
 };
@@ -43,6 +48,7 @@ pub struct SurfaceContent {
 pub struct WaylandServer {
     display: Display<State>,
     state: State,
+    disconnected_client: Arc<Mutex<Option<ClientId>>>,
 }
 
 impl WaylandServer {
@@ -54,14 +60,22 @@ impl WaylandServer {
             shm: ShmState::new::<State>(&display.handle(), []),
             surfaces: HashMap::new(),
         };
-        Ok(Self { display, state })
+        Ok(Self {
+            display,
+            state,
+            disconnected_client: Arc::new(Mutex::new(None)),
+        })
     }
 
     /// Takes ownership of an already accepted client connection.
     pub fn insert_client(&mut self, stream: UnixStream) -> io::Result<Client> {
-        self.display
-            .handle()
-            .insert_client(stream, Arc::new(ClientState::default()))
+        self.display.handle().insert_client(
+            stream,
+            Arc::new(ClientState {
+                compositor: CompositorClientState::default(),
+                disconnected_client: self.disconnected_client.clone(),
+            }),
+        )
     }
 
     /// Dispatches readable requests and disconnects, then flushes outgoing events.
@@ -71,9 +85,29 @@ impl WaylandServer {
         Ok(dispatched)
     }
 
-    /// Flushes events queued by buffer releases outside request dispatch.
+    /// Flushes outgoing events and retires clients disconnected outside dispatch.
     pub fn flush(&mut self) -> io::Result<()> {
-        self.display.flush_clients()
+        self.display.flush_clients()?;
+        let disconnected = self.disconnected_client.lock().unwrap().take();
+        if let Some(id) = disconnected {
+            // Single-client dispatch drains all backend destructors even when no
+            // socket is readable. A killed client returns BrokenPipe; an already
+            // retired identity returns InvalidInput. Both complete that cleanup.
+            match self
+                .display
+                .backend()
+                .dispatch_single_client(&mut self.state, id)
+            {
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::InvalidInput
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
 
     /// Resolves a backend identity, including its client and object generation.
@@ -102,6 +136,34 @@ impl WaylandServer {
         })
         .flatten()
     }
+
+    /// Imports effective content for rendering, retaining its buffer until the
+    /// element is dropped. The location is in output-physical coordinates.
+    /// Import failure is returned to the caller; this does not signal presentation.
+    pub fn surface_render_element<R>(
+        &self,
+        id: &ObjectId,
+        renderer: &mut R,
+        location: Point<f64, Physical>,
+    ) -> Result<Option<WaylandSurfaceRenderElement<R>>, R::Error>
+    where
+        R: Renderer + ImportAll,
+        R::TextureId: Clone + 'static,
+    {
+        let Some(surface) = self.surface(id) else {
+            return Ok(None);
+        };
+        with_states(surface, |states| {
+            WaylandSurfaceRenderElement::from_surface(
+                renderer,
+                surface,
+                states,
+                location,
+                1.0,
+                Kind::Unspecified,
+            )
+        })
+    }
 }
 
 impl AsFd for WaylandServer {
@@ -116,12 +178,17 @@ struct State {
     surfaces: HashMap<ObjectId, WlSurface>,
 }
 
-#[derive(Default)]
 struct ClientState {
     compositor: CompositorClientState,
+    disconnected_client: Arc<Mutex<Option<ClientId>>>,
 }
 
-impl ClientData for ClientState {}
+impl ClientData for ClientState {
+    fn disconnected(&self, id: ClientId, _reason: DisconnectReason) {
+        // One notification is sufficient: dispatch drains all retired clients.
+        self.disconnected_client.lock().unwrap().get_or_insert(id);
+    }
+}
 
 impl CompositorHandler for State {
     fn compositor_state(&mut self) -> &mut CompositorState {

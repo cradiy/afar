@@ -10,6 +10,7 @@ use smithay::{
 use super::*;
 
 mod content;
+mod render;
 
 struct TestBuffer {
     proxy: wl_buffer::WlBuffer,
