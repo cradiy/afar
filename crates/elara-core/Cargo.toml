@@ -4,6 +4,14 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+nested-runtime-tests = []
+
+[[test]]
+name = "nested_output"
+harness = false
+required-features = ["nested-runtime-tests"]
+
 [dependencies]
 smithay.workspace = true
 rustix.workspace = true

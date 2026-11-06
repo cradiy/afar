@@ -1,0 +1,170 @@
+use std::fmt;
+
+use smithay::{
+    backend::{
+        SwapBuffersError,
+        renderer::{
+            Color32F,
+            damage::{Error as DamageError, RenderOutputResult},
+            element::{RenderElement, RenderElementStates},
+            gles::{GlesError, GlesRenderer},
+            sync::SyncPoint,
+        },
+        winit::{self, WinitEventLoop, WinitGraphicsBackend},
+    },
+    reexports::winit::window::{Window, WindowAttributes},
+    utils::Transform,
+};
+
+use crate::composition::{OutputCompositor, OutputGeometry};
+
+/// One Wayland-hosted output. Host events remain on the compositor's event loop;
+/// this object owns only its graphics target and per-output composition history.
+pub struct NestedOutput {
+    graphics: WinitGraphicsBackend<GlesRenderer>,
+    composition: OutputCompositor,
+    rendered_geometry: OutputGeometry,
+}
+
+/// A submitted frame is not proof of host presentation. The caller keeps its
+/// scene elements alive until `sync` signals, and paces callbacks from host events.
+pub struct NestedFrame {
+    pub submitted: bool,
+    pub sync: SyncPoint,
+    pub states: RenderElementStates,
+}
+
+#[derive(Debug)]
+pub enum NestedRenderError {
+    Bind(SwapBuffersError),
+    Render(DamageError<GlesError>),
+    /// Rendering has finished queuing GPU work even if the host rejects submission.
+    /// Retain scene elements until this sync point signals before releasing them.
+    Submit {
+        error: SwapBuffersError,
+        sync: SyncPoint,
+    },
+}
+
+impl fmt::Display for NestedRenderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bind(error) => write!(f, "failed to bind nested output: {error}"),
+            Self::Render(error) => write!(f, "failed to render nested output: {error}"),
+            Self::Submit { error, .. } => write!(f, "failed to submit nested output: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for NestedRenderError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(match self {
+            Self::Bind(error) | Self::Submit { error, .. } => error,
+            Self::Render(error) => error,
+        })
+    }
+}
+
+impl NestedOutput {
+    pub fn new(attributes: WindowAttributes) -> Result<(Self, WinitEventLoop), winit::Error> {
+        let (graphics, events) = winit::init_from_attributes::<GlesRenderer>(attributes)?;
+        let geometry = output_geometry(&graphics);
+        Ok((
+            Self {
+                graphics,
+                composition: OutputCompositor::new(geometry),
+                rendered_geometry: geometry,
+            },
+            events,
+        ))
+    }
+
+    pub fn renderer(&mut self) -> &mut GlesRenderer {
+        self.graphics.renderer()
+    }
+
+    pub fn window(&self) -> &dyn Window {
+        self.graphics.window()
+    }
+
+    /// Reads the host's current physical target and logical-to-physical scale.
+    pub fn geometry(&self) -> OutputGeometry {
+        output_geometry(&self.graphics)
+    }
+
+    /// Requires a full repaint after target contents are discarded.
+    pub fn invalidate(&mut self) {
+        self.composition.invalidate();
+    }
+
+    /// Composes and submits only damaged frames. A zero-sized host target is
+    /// suspended (`None`); it must not be resized or submitted to EGL.
+    /// Rendering never waits for GPU completion or emits client frame callbacks.
+    pub fn render<E>(
+        &mut self,
+        elements: &[E],
+        clear_color: Color32F,
+    ) -> Result<Option<NestedFrame>, NestedRenderError>
+    where
+        E: RenderElement<GlesRenderer>,
+    {
+        let geometry = self.geometry();
+        if geometry.size.w == 0 || geometry.size.h == 0 {
+            self.composition.invalidate();
+            return Ok(None);
+        }
+        // The previous EGL target's age cannot describe a resized surface.
+        let age = if geometry != self.rendered_geometry {
+            self.composition.configure(geometry);
+            self.rendered_geometry = geometry;
+            0
+        } else {
+            self.graphics.buffer_age().unwrap_or(0)
+        };
+        let rendered = {
+            let (renderer, mut target) = match self.graphics.bind() {
+                Ok(target) => target,
+                Err(error) => {
+                    self.composition.invalidate();
+                    return Err(NestedRenderError::Bind(error));
+                }
+            };
+            match self
+                .composition
+                .render(renderer, &mut target, age, elements, clear_color)
+            {
+                Ok(rendered) => rendered,
+                Err(error) => {
+                    self.composition.invalidate();
+                    return Err(NestedRenderError::Render(error));
+                }
+            }
+        };
+        let RenderOutputResult {
+            sync,
+            damage,
+            states,
+        } = rendered;
+        let submitted = damage.is_some();
+        if let Some(damage) = damage
+            && let Err(error) = self.graphics.submit(Some(damage))
+        {
+            self.composition.invalidate();
+            return Err(NestedRenderError::Submit { error, sync });
+        }
+        Ok(Some(NestedFrame {
+            submitted,
+            sync,
+            states,
+        }))
+    }
+}
+
+fn output_geometry(graphics: &WinitGraphicsBackend<GlesRenderer>) -> OutputGeometry {
+    OutputGeometry {
+        size: graphics.window_size(),
+        scale: graphics.scale_factor().into(),
+        // EGL's window framebuffer has the opposite vertical origin.
+        transform: Transform::Flipped180,
+    }
+}
