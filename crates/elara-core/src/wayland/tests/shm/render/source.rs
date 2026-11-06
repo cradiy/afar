@@ -29,6 +29,7 @@ fn buffer_releases_generated_by_the_callback_are_flushed_in_the_same_dispatch() 
     client.sync(&mut server);
     let id = client.server_surface(&server, &surface).id();
     let mut hold = Some(server.surface_content(&id).unwrap());
+    server.take_output_update();
     let mut event_loop = EventLoop::<()>::try_new().unwrap();
     event_loop
         .handle()
@@ -62,6 +63,8 @@ fn outgoing_releases_flush_before_sleep_without_incoming_requests() {
     surface.destroy();
     client.sync(&mut server);
     assert_eq!(buffer.releases(), 0);
+    // Consume completed fixture updates before observing the outgoing release.
+    server.take_output_update();
     let mut event_loop = EventLoop::<usize>::try_new().unwrap();
     let dispatcher = Dispatcher::new(WaylandSource::new(server).unwrap(), |_, _, calls| {
         *calls += 1;

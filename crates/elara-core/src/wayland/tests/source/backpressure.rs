@@ -130,5 +130,9 @@ fn blocked_output_does_not_block_other_clients_and_disconnect_retires_its_watch(
     healthy.assert_server_socket_closed();
     let before_idle = calls;
     event_loop.dispatch(Duration::ZERO, &mut calls).unwrap();
-    assert_eq!(calls, before_idle);
+    // Shutdown removes the healthy client's surface and notifies the owner once.
+    assert_eq!(calls, before_idle + 1);
+    let after_shutdown = calls;
+    event_loop.dispatch(Duration::ZERO, &mut calls).unwrap();
+    assert_eq!(calls, after_shutdown);
 }

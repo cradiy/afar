@@ -14,12 +14,21 @@ use smithay::reexports::{
 
 use super::WaylandServer;
 
+/// Coalesced work from one dispatch. Output updates reflect effective commits
+/// and removal, rather than the number of protocol requests received.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaylandEvent {
+    pub requests: usize,
+    pub output_update: bool,
+}
+
 /// Owns a Wayland server registered with the compositor's Calloop event loop.
 /// Request dispatch and callbacks run on that loop's thread. Outgoing events
 /// are flushed after callbacks and before sleeping, without periodic polling.
 pub struct WaylandSource {
     readiness: Generic<OwnedFd>,
     server: WaylandServer,
+    output_token: Option<Token>,
 }
 
 impl WaylandSource {
@@ -30,6 +39,7 @@ impl WaylandSource {
         Ok(Self {
             readiness: Generic::new(fd, Interest::READ, Mode::Level),
             server,
+            output_token: None,
         })
     }
 
@@ -77,8 +87,8 @@ impl WaylandSource {
 }
 
 impl EventSource for WaylandSource {
-    /// Number of dispatched requests. Disconnects may generate an event with zero requests.
-    type Event = usize;
+    /// Disconnects and updates during flush may have zero requests.
+    type Event = WaylandEvent;
     /// Mutable access to the owned server; keep its identity while registered.
     type Metadata = WaylandServer;
     type Ret = io::Result<PostAction>;
@@ -93,6 +103,20 @@ impl EventSource for WaylandSource {
     where
         F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
     {
+        if self.output_token == Some(token) {
+            if !self.server.take_output_update() {
+                return Ok(PostAction::Continue);
+            }
+            let action = callback(
+                WaylandEvent {
+                    requests: 0,
+                    output_update: true,
+                },
+                &mut self.server,
+            )?;
+            self.server.flush()?;
+            return Ok(action);
+        }
         let mut connection = None;
         if let Some(listener) = &mut self.server.listener {
             listener.process_events(readiness, token, |_, socket| {
@@ -108,13 +132,18 @@ impl EventSource for WaylandSource {
         let server = &mut self.server;
         self.readiness.process_events(readiness, token, |_, _| {
             let dispatched = server.display.dispatch_clients(&mut server.state)?;
-            let action = callback(dispatched, server)?;
+            let event = WaylandEvent {
+                requests: dispatched,
+                output_update: server.take_output_update(),
+            };
+            let action = callback(event, server)?;
             server.flush()?;
             Ok(action)
         })
     }
 
     fn register(&mut self, poll: &mut Poll, factory: &mut TokenFactory) -> calloop::Result<()> {
+        self.output_token = Some(factory.token());
         self.readiness.register(poll, factory)?;
         if let Some(listener) = &mut self.server.listener
             && let Err(error) = listener.register(poll, factory)
@@ -126,6 +155,7 @@ impl EventSource for WaylandSource {
     }
 
     fn reregister(&mut self, poll: &mut Poll, factory: &mut TokenFactory) -> calloop::Result<()> {
+        self.output_token = Some(factory.token());
         self.readiness.reregister(poll, factory)?;
         if let Some(listener) = &mut self.server.listener {
             listener.reregister(poll, factory)?;
@@ -138,6 +168,7 @@ impl EventSource for WaylandSource {
         if let Some(listener) = &mut self.server.listener {
             listener.unregister(poll)?;
         }
+        self.output_token = None;
         Ok(())
     }
 
@@ -145,6 +176,14 @@ impl EventSource for WaylandSource {
 
     fn before_sleep(&mut self) -> calloop::Result<Option<(Readiness, Token)>> {
         self.server.flush()?;
-        Ok(None)
+        // Flush or another source can retire surfaces without incoming requests.
+        // Deliver their update through Calloop before it blocks on socket I/O.
+        Ok(self.server.state.output_update.then(|| {
+            (
+                Readiness::EMPTY,
+                self.output_token
+                    .expect("registered Wayland source has an output token"),
+            )
+        }))
     }
 }

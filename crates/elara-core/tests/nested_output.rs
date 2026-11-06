@@ -14,7 +14,7 @@ use std::{
 use elara_core::{
     backend::NestedOutput,
     composition::{OutputCompositor, OutputGeometry},
-    wayland::WaylandServer,
+    wayland::{WaylandServer, WaylandSource},
 };
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
@@ -31,7 +31,7 @@ use smithay::{
         winit::WinitEvent,
     },
     reexports::{
-        calloop::EventLoop,
+        calloop::{Dispatcher, EventLoop, PostAction},
         wayland_server::Resource,
         winit::{dpi::PhysicalSize, window::WindowAttributes},
     },
@@ -73,6 +73,12 @@ impl Client {
     }
 
     fn sync(&mut self, server: &mut WaylandServer) {
+        self.sync_with(|| {
+            server.dispatch().unwrap();
+        });
+    }
+
+    fn sync_with(&mut self, mut dispatch: impl FnMut()) {
         let done = Arc::new(AtomicBool::new(false));
         self.connection
             .display()
@@ -80,7 +86,7 @@ impl Client {
         let deadline = Instant::now() + Duration::from_secs(2);
         while !done.load(Ordering::Relaxed) {
             self.connection.flush().unwrap();
-            server.dispatch().unwrap();
+            dispatch();
             self.queue.dispatch_pending(&mut self.probe).unwrap();
             if done.load(Ordering::Relaxed) {
                 break;
@@ -198,27 +204,37 @@ fn check_gpu_pixels(
     assert_eq!(pixels, [0xff0000ff, 0xff00ff00, 0xffff0000, 0xffffffff]);
 }
 
+struct Runtime {
+    output: NestedOutput,
+    redraws: usize,
+    output_updates: usize,
+}
+
 fn main() {
     // This target runs on the main thread and requires an explicit Wayland/EGL
     // session. It is opt-in so ordinary tests never open a host window.
-    let (mut output, events) = NestedOutput::new(
+    let (output, events) = NestedOutput::new(
         WindowAttributes::default()
             .with_title("Elara nested output test")
             .with_surface_size(PhysicalSize::new(320, 240))
             .with_resizable(false),
     )
     .unwrap();
-    let mut event_loop = EventLoop::<usize>::try_new().unwrap();
+    let mut event_loop = EventLoop::<Runtime>::try_new().unwrap();
     event_loop
         .handle()
-        .insert_source(events, |event, _, redraws| {
+        .insert_source(events, |event, _, runtime| {
             if matches!(event, WinitEvent::Redraw) {
-                *redraws += 1;
+                runtime.redraws += 1;
             }
         })
         .unwrap();
-    let mut redraws = 0;
-    event_loop.dispatch(Duration::ZERO, &mut redraws).unwrap();
+    let mut runtime = Runtime {
+        output,
+        redraws: 0,
+        output_updates: 0,
+    };
+    event_loop.dispatch(Duration::ZERO, &mut runtime).unwrap();
     let mut server = WaylandServer::new().unwrap();
     let mut client = Client::connect(&mut server);
     let surface = client
@@ -257,21 +273,26 @@ fn main() {
     client.sync(&mut server);
     let id = server.surfaces().next().unwrap().id();
     let elements = server
-        .surface_tree_render_elements(&id, output.renderer(), (0.0, 0.0).into(), 1.0.into())
+        .surface_tree_render_elements(
+            &id,
+            runtime.output.renderer(),
+            (0.0, 0.0).into(),
+            1.0.into(),
+        )
         .unwrap();
-    check_gpu_pixels(output.renderer(), &elements);
+    check_gpu_pixels(runtime.output.renderer(), &elements);
 
     let clear = Color32F::new(0.0, 0.0, 0.0, 1.0);
-    let first = output.render(&elements, clear).unwrap().unwrap();
+    let first = runtime.output.render(&elements, clear).unwrap().unwrap();
     first.sync.wait().unwrap();
     assert!(first.submitted);
     assert!(first.states.element_was_presented(elements[0].id().clone()));
     let mut idle = false;
     for _ in 0..8 {
         event_loop
-            .dispatch(Duration::from_millis(100), &mut redraws)
+            .dispatch(Duration::from_millis(100), &mut runtime)
             .unwrap();
-        let frame = output.render(&elements, clear).unwrap().unwrap();
+        let frame = runtime.output.render(&elements, clear).unwrap().unwrap();
         frame.sync.wait().unwrap();
         if !frame.submitted {
             idle = true;
@@ -282,13 +303,16 @@ fn main() {
         idle,
         "unchanged output did not stop submitting with buffer age"
     );
-    let before_idle = redraws;
+    let before_idle = runtime.redraws;
     event_loop
-        .dispatch(Duration::from_millis(50), &mut redraws)
+        .dispatch(Duration::from_millis(50), &mut runtime)
         .unwrap();
-    assert_eq!(redraws, before_idle, "idle output kept requesting redraws");
-    output.invalidate();
-    let repaint = output.render(&elements, clear).unwrap().unwrap();
+    assert_eq!(
+        runtime.redraws, before_idle,
+        "idle output kept requesting redraws"
+    );
+    runtime.output.invalidate();
+    let repaint = runtime.output.render(&elements, clear).unwrap().unwrap();
     repaint.sync.wait().unwrap();
     assert!(repaint.submitted);
 
@@ -298,20 +322,102 @@ fn main() {
     assert!(server.surface_content(&id).is_none());
     assert_eq!(releases.load(Ordering::Relaxed), 0);
     let empty = server
-        .surface_tree_render_elements(&id, output.renderer(), (0.0, 0.0).into(), 1.0.into())
+        .surface_tree_render_elements(
+            &id,
+            runtime.output.renderer(),
+            (0.0, 0.0).into(),
+            1.0.into(),
+        )
         .unwrap();
-    let unmapped = output.render(&empty, clear).unwrap().unwrap();
+    let unmapped = runtime.output.render(&empty, clear).unwrap().unwrap();
     unmapped.sync.wait().unwrap();
     assert!(unmapped.submitted);
     drop(elements);
     client.sync(&mut server);
     assert_eq!(releases.load(Ordering::Relaxed), 1);
+    event_loop.dispatch(Duration::ZERO, &mut runtime).unwrap();
+    // Join protocol notifications to the real host's redraw source. The fixture
+    // above has already rendered the completed unmap.
+    server.take_output_update();
+    let dispatcher = Dispatcher::new(
+        WaylandSource::new(server).unwrap(),
+        |event, _, runtime: &mut Runtime| {
+            if event.output_update {
+                runtime.output_updates += 1;
+                runtime.output.window().request_redraw();
+            }
+            Ok(PostAction::Continue)
+        },
+    );
+    event_loop
+        .handle()
+        .register_dispatcher(dispatcher.clone())
+        .unwrap();
+    let before_redraw = runtime.redraws;
+    surface.attach(Some(&buffer), 0, 0);
+    surface.damage_buffer(0, 0, 4, 1);
+    surface.commit();
+    client.sync_with(|| {
+        event_loop
+            .dispatch(Duration::from_secs(2), &mut runtime)
+            .unwrap()
+    });
+    assert_eq!(runtime.output_updates, 1);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while runtime.redraws == before_redraw {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .expect("output update did not wake host redraw");
+        event_loop.dispatch(remaining, &mut runtime).unwrap();
+    }
+    let remapped = dispatcher
+        .as_source_ref()
+        .server()
+        .surface_tree_render_elements(
+            &id,
+            runtime.output.renderer(),
+            (0.0, 0.0).into(),
+            1.0.into(),
+        )
+        .unwrap();
+    let frame = runtime.output.render(&remapped, clear).unwrap().unwrap();
+    frame.sync.wait().unwrap();
+    assert!(frame.submitted);
+    client.sync_with(|| {
+        event_loop
+            .dispatch(Duration::from_secs(2), &mut runtime)
+            .unwrap()
+    });
+    assert_eq!(
+        runtime.output_updates, 1,
+        "roundtrip incorrectly requested output work"
+    );
     surface.destroy();
+    client.sync_with(|| {
+        event_loop
+            .dispatch(Duration::from_secs(2), &mut runtime)
+            .unwrap()
+    });
+    assert_eq!(runtime.output_updates, 2);
+    assert_eq!(dispatcher.as_source_ref().server().surfaces().len(), 0);
+    drop(remapped);
+    client.sync_with(|| {
+        event_loop
+            .dispatch(Duration::from_secs(2), &mut runtime)
+            .unwrap()
+    });
+    assert_eq!(releases.load(Ordering::Relaxed), 2);
     buffer.destroy();
-    client.sync(&mut server);
-    assert_eq!(server.surfaces().len(), 0);
-    server.shutdown().unwrap();
+    client.sync_with(|| {
+        event_loop
+            .dispatch(Duration::from_secs(2), &mut runtime)
+            .unwrap()
+    });
+    dispatcher.as_source_mut().server_mut().shutdown().unwrap();
     drop(event_loop);
-    drop(output);
-    println!("passed: SHM GPU pixels, host submission, idle, invalidation, unmap and teardown");
+    drop(dispatcher);
+    drop(runtime);
+    println!(
+        "passed: SHM GPU pixels, host submission, idle, invalidation, protocol-driven redraw, unmap and teardown"
+    );
 }

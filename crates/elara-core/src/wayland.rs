@@ -24,7 +24,9 @@ use smithay::{
     utils::{Buffer as BufferCoord, Transform},
     wayland::{
         buffer::BufferHandler,
-        compositor::{CompositorClientState, CompositorHandler, CompositorState},
+        compositor::{
+            CompositorClientState, CompositorHandler, CompositorState, is_sync_subsurface,
+        },
         shm::{ShmHandler, ShmState},
     },
 };
@@ -34,7 +36,7 @@ mod render;
 mod source;
 mod transport;
 
-pub use source::WaylandSource;
+pub use source::{WaylandEvent, WaylandSource};
 
 /// A coherent metadata snapshot that holds its committed buffer for a consumer.
 /// Pixel storage remains shared; this does not copy the image.
@@ -68,6 +70,7 @@ impl WaylandServer {
             compositor: CompositorState::new::<State>(&display.handle()),
             shm: ShmState::new::<State>(&display.handle(), []),
             surfaces: HashMap::new(),
+            output_update: false,
         };
         Ok(Self {
             transport,
@@ -104,6 +107,14 @@ impl WaylandServer {
         let dispatched = self.display.dispatch_clients(&mut self.state)?;
         self.flush()?;
         Ok(dispatched)
+    }
+
+    /// Consumes a coalesced output update after effective commits or surface
+    /// removal. Frame-callback-only commits also need a scheduling opportunity;
+    /// the damage tracker may still skip drawing. WaylandSource consumes this
+    /// flag when delivering its event to the compositor owner.
+    pub fn take_output_update(&mut self) -> bool {
+        std::mem::take(&mut self.state.output_update)
     }
 
     /// Flushes outgoing events and retires clients disconnected outside dispatch.
@@ -202,6 +213,7 @@ struct State {
     compositor: CompositorState,
     shm: ShmState,
     surfaces: HashMap<ObjectId, WlSurface>,
+    output_update: bool,
 }
 
 struct ClientState {
@@ -233,10 +245,18 @@ impl CompositorHandler for State {
 
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
+        if !is_sync_subsurface(surface) {
+            self.output_update = true;
+        }
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
         self.surfaces.remove(&surface.id());
+        self.output_update = true;
+    }
+
+    fn subsurface_destroyed(&mut self, _surface: &WlSurface, _parent: &WlSurface) {
+        self.output_update = true;
     }
 }
 
