@@ -45,6 +45,12 @@ struct Probe {
 
 impl TestClient {
     fn connect(server: &mut WaylandServer) -> Self {
+        let mut client = Self::attach(server);
+        client.sync(server);
+        client
+    }
+
+    fn attach(server: &mut WaylandServer) -> Self {
         let (server_socket, socket) = UnixStream::pair().unwrap();
         let server_socket_identity =
             fs::read_link(format!("/proc/self/fd/{}", server_socket.as_raw_fd())).unwrap();
@@ -60,7 +66,7 @@ impl TestClient {
         let connection = Connection::from_socket(socket.try_clone().unwrap()).unwrap();
         let queue = connection.new_event_queue();
         connection.display().get_registry(&queue.handle(), ());
-        let mut client = Self {
+        Self {
             connection,
             queue,
             probe: Probe::default(),
@@ -68,12 +74,16 @@ impl TestClient {
             id: client.id(),
             data,
             server_socket: server_socket_identity,
-        };
-        client.sync(server);
-        client
+        }
     }
 
     fn sync(&mut self, server: &mut WaylandServer) {
+        self.sync_with(|| {
+            server.dispatch().unwrap();
+        });
+    }
+
+    fn sync_with(&mut self, mut dispatch: impl FnMut()) {
         let done = Arc::new(AtomicBool::new(false));
         self.connection
             .display()
@@ -81,7 +91,7 @@ impl TestClient {
         let deadline = Instant::now() + Duration::from_secs(2);
         while !done.load(Ordering::Relaxed) {
             self.connection.flush().unwrap();
-            server.dispatch().unwrap();
+            dispatch();
             self.queue.dispatch_pending(&mut self.probe).unwrap();
             if done.load(Ordering::Relaxed) {
                 break;
@@ -228,6 +238,7 @@ delegate_noop!(Probe: wl_subsurface::WlSubsurface);
 delegate_noop!(Probe: wl_shm_pool::WlShmPool);
 
 mod shm;
+mod source;
 
 #[test]
 fn destroyed_identity_does_not_resolve_after_protocol_id_reuse() {

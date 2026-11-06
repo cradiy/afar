@@ -20,6 +20,7 @@ use super::*;
 mod frame;
 mod output;
 mod shutdown;
+mod source;
 mod tree;
 
 type ElementSnapshot = WaylandSurfaceRenderElement<PixmanRenderer>;

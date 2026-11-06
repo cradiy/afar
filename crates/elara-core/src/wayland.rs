@@ -28,6 +28,9 @@ use smithay::{
 
 mod frame;
 mod render;
+mod source;
+
+pub use source::WaylandSource;
 
 /// A coherent metadata snapshot that holds its committed buffer for a consumer.
 /// Pixel storage remains shared; this does not copy the image.
