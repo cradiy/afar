@@ -26,6 +26,7 @@ use smithay::{
     },
 };
 
+mod frame;
 mod render;
 
 /// A coherent metadata snapshot that holds its committed buffer for a consumer.
