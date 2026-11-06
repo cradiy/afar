@@ -12,7 +12,7 @@ use std::{
 };
 
 use elara_core::{
-    backend::{FrameCompletion, NestedOutput},
+    backend::{FrameCompletion, NestedFrame, NestedOutput, OutputSchedule},
     composition::{OutputCompositor, OutputGeometry},
     wayland::{WaylandServer, WaylandSource},
 };
@@ -210,6 +210,29 @@ struct Runtime {
     redraws: usize,
     output_updates: usize,
     completed_scene: Option<Vec<WaylandSurfaceRenderElement<GlesRenderer>>>,
+    schedule: OutputSchedule,
+}
+
+fn render_scene(
+    runtime: &mut Runtime,
+    elements: &[WaylandSurfaceRenderElement<GlesRenderer>],
+    clear: Color32F,
+) -> NestedFrame {
+    assert!(
+        runtime.schedule.begin_frame(),
+        "output did not admit the frame"
+    );
+    runtime.output.render(elements, clear).unwrap().unwrap()
+}
+
+fn wait_for_redraw(event_loop: &mut EventLoop<Runtime>, runtime: &mut Runtime, previous: usize) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while runtime.redraws == previous {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .expect("output update did not wake host redraw");
+        event_loop.dispatch(remaining, runtime).unwrap();
+    }
 }
 
 fn retire_scene(
@@ -227,6 +250,9 @@ fn retire_scene(
             FrameCompletion::new(sync, elements).unwrap(),
             |resources, _, runtime| {
                 assert!(runtime.completed_scene.replace(resources).is_none());
+                if runtime.schedule.complete_frame() {
+                    runtime.output.window().request_redraw();
+                }
             },
         )
         .unwrap();
@@ -257,6 +283,9 @@ fn main() {
             if matches!(event, WinitEvent::Redraw) {
                 runtime.redraws += 1;
             }
+            if matches!(event, WinitEvent::CloseRequested) {
+                runtime.schedule.close();
+            }
         })
         .unwrap();
     let mut runtime = Runtime {
@@ -264,6 +293,7 @@ fn main() {
         redraws: 0,
         output_updates: 0,
         completed_scene: None,
+        schedule: OutputSchedule::new(),
     };
     event_loop.dispatch(Duration::ZERO, &mut runtime).unwrap();
     let mut server = WaylandServer::new().unwrap();
@@ -314,7 +344,7 @@ fn main() {
     check_gpu_pixels(runtime.output.renderer(), &elements);
 
     let clear = Color32F::new(0.0, 0.0, 0.0, 1.0);
-    let first = runtime.output.render(&elements, clear).unwrap().unwrap();
+    let first = render_scene(&mut runtime, &elements, clear);
     assert!(first.submitted);
     assert!(first.states.element_was_presented(elements[0].id().clone()));
     let mut elements = retire_scene(&mut event_loop, &mut runtime, first.sync, elements);
@@ -323,7 +353,7 @@ fn main() {
         event_loop
             .dispatch(Duration::from_millis(100), &mut runtime)
             .unwrap();
-        let frame = runtime.output.render(&elements, clear).unwrap().unwrap();
+        let frame = render_scene(&mut runtime, &elements, clear);
         elements = retire_scene(&mut event_loop, &mut runtime, frame.sync, elements);
         if !frame.submitted {
             idle = true;
@@ -342,8 +372,15 @@ fn main() {
         runtime.redraws, before_idle,
         "idle output kept requesting redraws"
     );
+    runtime.schedule.suspend();
+    assert!(!runtime.schedule.begin_frame());
     runtime.output.invalidate();
-    let repaint = runtime.output.render(&elements, clear).unwrap().unwrap();
+    let before_resume = runtime.redraws;
+    assert!(runtime.schedule.resume());
+    runtime.output.window().request_redraw();
+    wait_for_redraw(&mut event_loop, &mut runtime, before_resume);
+    assert!(!runtime.schedule.resume());
+    let repaint = render_scene(&mut runtime, &elements, clear);
     let elements = retire_scene(&mut event_loop, &mut runtime, repaint.sync, elements);
     assert!(repaint.submitted);
 
@@ -360,7 +397,7 @@ fn main() {
             1.0.into(),
         )
         .unwrap();
-    let unmapped = runtime.output.render(&empty, clear).unwrap().unwrap();
+    let unmapped = render_scene(&mut runtime, &empty, clear);
     let empty = retire_scene(&mut event_loop, &mut runtime, unmapped.sync, empty);
     drop(empty);
     assert!(unmapped.submitted);
@@ -376,7 +413,9 @@ fn main() {
         |event, _, runtime: &mut Runtime| {
             if event.output_update {
                 runtime.output_updates += 1;
-                runtime.output.window().request_redraw();
+                if runtime.schedule.request_update() {
+                    runtime.output.window().request_redraw();
+                }
             }
             Ok(PostAction::Continue)
         },
@@ -395,13 +434,7 @@ fn main() {
             .unwrap()
     });
     assert_eq!(runtime.output_updates, 1);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while runtime.redraws == before_redraw {
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .expect("output update did not wake host redraw");
-        event_loop.dispatch(remaining, &mut runtime).unwrap();
-    }
+    wait_for_redraw(&mut event_loop, &mut runtime, before_redraw);
     let remapped = dispatcher
         .as_source_ref()
         .server()
@@ -412,7 +445,7 @@ fn main() {
             1.0.into(),
         )
         .unwrap();
-    let frame = runtime.output.render(&remapped, clear).unwrap().unwrap();
+    let frame = render_scene(&mut runtime, &remapped, clear);
     let remapped = retire_scene(&mut event_loop, &mut runtime, frame.sync, remapped);
     assert!(frame.submitted);
     client.sync_with(|| {
@@ -432,6 +465,16 @@ fn main() {
     });
     assert_eq!(runtime.output_updates, 2);
     assert_eq!(dispatcher.as_source_ref().server().surfaces().len(), 0);
+    let clear_scene = Vec::new();
+    let closing = render_scene(&mut runtime, &clear_scene, clear);
+    assert!(closing.submitted);
+    assert!(!runtime.schedule.request_update());
+    runtime.schedule.close();
+    let clear_scene = retire_scene(&mut event_loop, &mut runtime, closing.sync, clear_scene);
+    drop(clear_scene);
+    assert!(!runtime.schedule.resume());
+    assert!(!runtime.schedule.begin_frame());
+    assert!(!runtime.schedule.request_update());
     drop(remapped);
     client.sync_with(|| {
         event_loop
@@ -450,6 +493,6 @@ fn main() {
     drop(dispatcher);
     drop(runtime);
     println!(
-        "passed: SHM GPU pixels, asynchronous frame completion, host submission, idle, invalidation, protocol-driven redraw, unmap and teardown"
+        "passed: SHM GPU pixels, single-frame admission, asynchronous completion, idle, suspend/resume, protocol-driven redraw, close and teardown"
     );
 }

@@ -19,8 +19,10 @@ use smithay::{
 use crate::composition::{OutputCompositor, OutputGeometry};
 
 mod completion;
+mod scheduling;
 
 pub use completion::{FrameCompletion, UnexportableFrame};
+pub use scheduling::OutputSchedule;
 
 /// One Wayland-hosted output. Host events remain on the compositor's event loop;
 /// this object owns only its graphics target and per-output composition history.

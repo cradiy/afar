@@ -10,6 +10,8 @@ use crate::backend::FrameCompletion;
 
 use super::*;
 
+mod scheduling;
+
 #[derive(Debug)]
 struct TestFence {
     fd: Arc<OwnedFd>,
