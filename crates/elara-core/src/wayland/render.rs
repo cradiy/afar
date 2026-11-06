@@ -4,7 +4,7 @@ use smithay::{
     backend::renderer::{
         ImportAll, Renderer,
         element::{Kind, surface::WaylandSurfaceRenderElement},
-        utils::RendererSurfaceStateUserData,
+        utils::{RendererSurfaceStateUserData, clear_surface_renderer_cache},
     },
     utils::{Physical, Point, Scale},
     wayland::compositor::{SurfaceData, TraversalAction, with_states, with_surface_tree_downward},
@@ -13,6 +13,25 @@ use smithay::{
 use super::{ObjectId, WaylandServer};
 
 impl WaylandServer {
+    /// Evicts this context's surface imports and renderer-owned caches without
+    /// detaching client buffers. Supports the Pixman/GLES import paths used by
+    /// this crate. Context aliases share this eviction; unrelated
+    /// contexts remain cached. Scene snapshots keep their own resources, so keep
+    /// the renderer and in-flight snapshots alive until their fences retire.
+    pub fn clear_render_cache<R>(&mut self, renderer: &mut R) -> Result<(), R::Error>
+    where
+        R: Renderer,
+        R::TextureId: 'static,
+    {
+        let context = renderer.context_id();
+        for surface in self.surfaces() {
+            with_states(surface, |states| {
+                clear_surface_renderer_cache(states, context.clone())
+            });
+        }
+        renderer.invalidate_caches()
+    }
+
     /// Imports effective content for rendering, retaining its buffer until the
     /// element is dropped. The location is in output-physical coordinates.
     /// Import failure is returned to the caller; this does not signal presentation.

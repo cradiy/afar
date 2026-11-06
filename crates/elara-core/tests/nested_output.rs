@@ -24,12 +24,13 @@ use smithay::{
     backend::{
         allocator::Fourcc,
         renderer::{
-            Bind, Color32F, ExportMem, Offscreen,
+            Bind, Color32F, ExportMem, Offscreen, Renderer,
             damage::Error as DamageError,
             element::{Element, Id, RenderElement, surface::WaylandSurfaceRenderElement},
             gles::{GlesError, GlesFrame, GlesRenderer, GlesTexture},
+            pixman::PixmanRenderer,
             sync::SyncPoint,
-            utils::CommitCounter,
+            utils::{CommitCounter, with_renderer_surface_state},
         },
         winit::WinitEvent,
     },
@@ -438,7 +439,65 @@ fn main() {
     let first = render_scene(&mut runtime, &elements, clear);
     assert!(first.submitted);
     assert!(first.states.element_was_presented(elements[0].id().clone()));
+    let context = runtime.output.renderer().context_id();
+    let mut old_texture = with_renderer_surface_state(server.surface(&id).unwrap(), |state| {
+        state.texture(context.clone()).unwrap().clone()
+    })
+    .unwrap();
+    let mut cpu = PixmanRenderer::new().unwrap();
+    let cpu_context = cpu.context_id();
+    let cpu_element = server
+        .surface_render_element(&id, &mut cpu, (0.0, 0.0).into())
+        .unwrap()
+        .unwrap();
+    server
+        .clear_render_cache(runtime.output.renderer())
+        .unwrap();
+    assert_eq!(
+        with_renderer_surface_state(server.surface(&id).unwrap(), |state| {
+            (
+                state.texture(context.clone()).is_none(),
+                state.texture(cpu_context.clone()).is_some(),
+            )
+        }),
+        Some((true, true))
+    );
+    assert_eq!(releases.load(Ordering::Relaxed), 0);
     let elements = retire_scene(&mut event_loop, &mut runtime, first.sync, elements);
+    check_gpu_pixels(runtime.output.renderer(), &elements);
+    let fresh = server
+        .surface_tree_render_elements(
+            &id,
+            runtime.output.renderer(),
+            (0.0, 0.0).into(),
+            1.0.into(),
+        )
+        .unwrap();
+    let fresh_texture_id = with_renderer_surface_state(server.surface(&id).unwrap(), |state| {
+        state.texture(context.clone()).unwrap().tex_id()
+    })
+    .unwrap();
+    assert_ne!(
+        fresh_texture_id,
+        old_texture.tex_id(),
+        "SHM upload cache retained the evicted texture"
+    );
+    drop(elements);
+    assert!(
+        old_texture.is_unique_reference(),
+        "old context cache still owns the texture"
+    );
+    drop(old_texture);
+    check_gpu_pixels(runtime.output.renderer(), &fresh);
+    server.clear_render_cache(&mut cpu).unwrap();
+    drop(cpu_element);
+    assert_eq!(
+        with_renderer_surface_state(server.surface(&id).unwrap(), |state| {
+            state.texture(context.clone()).is_some()
+        }),
+        Some(true)
+    );
+    let elements = fresh;
     let mut elements = settle_output(&mut event_loop, &mut runtime, elements, clear);
     check_gpu_pixels(runtime.output.renderer(), &elements);
     let after_offscreen = render_scene(&mut runtime, &elements, clear);
@@ -643,6 +702,16 @@ fn main() {
     );
     assert!(first_hint.load(Ordering::Relaxed));
     assert!(!later_hint.load(Ordering::Relaxed));
+    let held_surface = dispatcher
+        .as_source_ref()
+        .server()
+        .surface(&id)
+        .unwrap()
+        .clone();
+    let mut retiring_texture = with_renderer_surface_state(&held_surface, |state| {
+        state.texture(context.clone()).unwrap().clone()
+    })
+    .unwrap();
     surface.destroy();
     client.sync_with(|| {
         event_loop
@@ -673,6 +742,12 @@ fn main() {
     assert!(!runtime.schedule.begin_frame());
     assert!(!runtime.schedule.request_update());
     drop(remapped);
+    assert!(
+        retiring_texture.is_unique_reference(),
+        "destroyed surface retained its private GPU cache"
+    );
+    drop(retiring_texture);
+    drop(held_surface);
     client.sync_with(|| {
         event_loop
             .dispatch(Duration::from_secs(2), &mut runtime)
@@ -685,11 +760,16 @@ fn main() {
             .dispatch(Duration::from_secs(2), &mut runtime)
             .unwrap()
     });
+    dispatcher
+        .as_source_mut()
+        .server_mut()
+        .clear_render_cache(runtime.output.renderer())
+        .unwrap();
     dispatcher.as_source_mut().server_mut().shutdown().unwrap();
     drop(event_loop);
     drop(dispatcher);
     drop(runtime);
     println!(
-        "passed: SHM GPU pixels, offscreen buffer-age preservation, single-frame admission, asynchronous completion, host resize while in flight, failed-draw recovery, callback snapshot pacing, idle, injected zero-size suspend/resume and close, protocol-driven redraw and teardown"
+        "passed: SHM GPU pixels, targeted renderer cache eviction, offscreen buffer-age preservation, single-frame admission, asynchronous completion, host resize while in flight, failed-draw recovery, callback snapshot pacing, idle, injected zero-size suspend/resume and close, protocol-driven redraw and teardown"
     );
 }
