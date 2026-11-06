@@ -17,6 +17,7 @@ use wayland_client::protocol::wl_output::Transform as ClientTransform;
 
 use super::*;
 
+mod output;
 mod tree;
 
 type ElementSnapshot = WaylandSurfaceRenderElement<PixmanRenderer>;

@@ -17,7 +17,7 @@ fn solid(client: &TestClient, width: i32, color: u32) -> TestBuffer {
     buffer
 }
 
-fn tree(
+pub(super) fn tree(
     server: &WaylandServer,
     id: &ObjectId,
     renderer: &mut PixmanRenderer,
