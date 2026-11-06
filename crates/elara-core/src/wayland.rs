@@ -9,19 +9,35 @@ use std::{
 };
 
 use smithay::{
-    backend::renderer::utils::{Buffer, on_commit_buffer_handler, with_renderer_surface_state},
+    backend::renderer::utils::{
+        Buffer, DamageSnapshot, SurfaceView, on_commit_buffer_handler, with_renderer_surface_state,
+    },
     delegate_dispatch2,
     reexports::wayland_server::{
         Client, Display, Resource,
         backend::{ClientData, InitError, ObjectId},
         protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface},
     },
+    utils::{Buffer as BufferCoord, Transform},
     wayland::{
         buffer::BufferHandler,
         compositor::{CompositorClientState, CompositorHandler, CompositorState},
         shm::{ShmHandler, ShmState},
     },
 };
+
+/// A coherent metadata snapshot that holds its committed buffer for a consumer.
+/// Pixel storage remains shared; this does not copy the image.
+#[derive(Debug, Clone)]
+pub struct SurfaceContent {
+    pub buffer: Buffer,
+    pub view: SurfaceView,
+    pub buffer_scale: i32,
+    pub buffer_transform: Transform,
+    /// Buffer-coordinate history, independent of geometry changes. A history miss
+    /// requires full damage; its counter is not a general surface revision.
+    pub damage: DamageSnapshot<i32, BufferCoord>,
+}
 
 /// Owns Wayland connections and live surface identities on the compositor thread.
 pub struct WaylandServer {
@@ -69,13 +85,22 @@ impl WaylandServer {
         self.state.surfaces.values()
     }
 
-    /// Holds the current committed buffer until the caller finishes using it.
+    /// Reads effective content and geometry together, holding the buffer for use.
     ///
     /// The hold survives content replacement and surface destruction. The last
     /// holder releases the buffer; pending and synchronized cached attachments
     /// are not exposed before they take effect. This does not copy pixel data.
-    pub fn surface_buffer(&self, id: &ObjectId) -> Option<Buffer> {
-        with_renderer_surface_state(self.surface(id)?, |state| state.buffer().cloned()).flatten()
+    pub fn surface_content(&self, id: &ObjectId) -> Option<SurfaceContent> {
+        with_renderer_surface_state(self.surface(id)?, |state| {
+            Some(SurfaceContent {
+                buffer: state.buffer()?.clone(),
+                view: state.view().expect("committed buffers have a surface view"),
+                buffer_scale: state.buffer_scale(),
+                buffer_transform: state.buffer_transform(),
+                damage: state.damage(),
+            })
+        })
+        .flatten()
     }
 }
 

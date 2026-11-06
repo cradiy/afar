@@ -9,6 +9,8 @@ use smithay::{
 
 use super::*;
 
+mod content;
+
 struct TestBuffer {
     proxy: wl_buffer::WlBuffer,
     file: File,
@@ -61,7 +63,10 @@ impl TestBuffer {
 }
 
 fn current_buffer_id(server: &WaylandServer, id: &ObjectId) -> Option<ObjectId> {
-    server.surface_buffer(id).map(|buffer| buffer.id())
+    server
+        .surface_content(id)
+        .map(|content| content.buffer)
+        .map(|buffer| buffer.id())
 }
 
 fn pool_is_mapped(inode: u64) -> bool {
@@ -118,7 +123,10 @@ fn shm_formats_work_after_pool_and_global_destruction() {
         buffer.attach(&surface);
         surface.commit();
         client.sync(&mut server);
-        let current = server.surface_buffer(&id).unwrap();
+        let current = server
+            .surface_content(&id)
+            .map(|content| content.buffer)
+            .unwrap();
         let format = with_buffer_contents(&current, |_, _, data| data.format).unwrap();
         assert_eq!(format, expected_format);
     }
@@ -138,10 +146,18 @@ fn attachments_take_effect_only_on_commit_and_release_after_last_consumer() {
 
     first.attach(&surface);
     client.sync(&mut server);
-    assert!(server.surface_buffer(&id).is_none());
+    assert!(
+        server
+            .surface_content(&id)
+            .map(|content| content.buffer)
+            .is_none()
+    );
     surface.commit();
     client.sync(&mut server);
-    let hold = server.surface_buffer(&id).unwrap();
+    let hold = server
+        .surface_content(&id)
+        .map(|content| content.buffer)
+        .unwrap();
     let another_hold = hold.clone();
     let first_id = hold.id();
     assert_eq!(buffer_dimensions(&hold), Some((32, 16).into()));
@@ -163,10 +179,20 @@ fn attachments_take_effect_only_on_commit_and_release_after_last_consumer() {
 
     surface.attach(None, 0, 0);
     client.sync(&mut server);
-    assert!(server.surface_buffer(&id).is_some());
+    assert!(
+        server
+            .surface_content(&id)
+            .map(|content| content.buffer)
+            .is_some()
+    );
     surface.commit();
     client.sync(&mut server);
-    assert!(server.surface_buffer(&id).is_none());
+    assert!(
+        server
+            .surface_content(&id)
+            .map(|content| content.buffer)
+            .is_none()
+    );
     assert_eq!(second.releases(), 1);
 }
 
@@ -183,7 +209,12 @@ fn repeated_attachment_of_current_buffer_does_not_release_it_early() {
         buffer.attach(&surface);
         surface.commit();
         client.sync(&mut server);
-        assert!(server.surface_buffer(&id).is_some());
+        assert!(
+            server
+                .surface_content(&id)
+                .map(|content| content.buffer)
+                .is_some()
+        );
         assert_eq!(buffer.releases(), 0);
     }
     surface.destroy();
@@ -206,7 +237,12 @@ fn synchronized_child_content_waits_for_parent_commit() {
     first.attach(&child);
     child.commit();
     client.sync(&mut server);
-    assert!(server.surface_buffer(&id).is_none());
+    assert!(
+        server
+            .surface_content(&id)
+            .map(|content| content.buffer)
+            .is_none()
+    );
     parent.commit();
     client.sync(&mut server);
     let first_id = current_buffer_id(&server, &id).unwrap();
@@ -232,13 +268,21 @@ fn buffer_and_surface_destruction_do_not_invalidate_an_existing_hold() {
     surface.commit();
     client.sync(&mut server);
     let id = client.server_surface(&server, &surface).id();
-    let hold = server.surface_buffer(&id).unwrap();
+    let hold = server
+        .surface_content(&id)
+        .map(|content| content.buffer)
+        .unwrap();
     let inode = buffer.file.metadata().unwrap().ino();
 
     buffer.proxy.destroy();
     surface.destroy();
     client.sync(&mut server);
-    assert!(server.surface_buffer(&id).is_none());
+    assert!(
+        server
+            .surface_content(&id)
+            .map(|content| content.buffer)
+            .is_none()
+    );
     assert_eq!(buffer_dimensions(&hold), Some((32, 16).into()));
     assert!(pool_is_mapped(inode));
     drop(hold);
@@ -319,7 +363,10 @@ fn growing_pool_preserves_live_buffers_and_allows_buffers_in_the_new_extent() {
     surface.commit();
     client.sync(&mut server);
     let id = client.server_surface(&server, &surface).id();
-    let hold = server.surface_buffer(&id).unwrap();
+    let hold = server
+        .surface_content(&id)
+        .map(|content| content.buffer)
+        .unwrap();
 
     file.set_len(8192).unwrap();
     pool.resize(8192);
@@ -338,9 +385,13 @@ fn growing_pool_preserves_live_buffers_and_allows_buffers_in_the_new_extent() {
     surface.commit();
     client.sync(&mut server);
     assert_eq!(buffer_dimensions(&hold), Some((16, 16).into()));
-    let offset = with_buffer_contents(&server.surface_buffer(&id).unwrap(), |_, _, data| {
-        data.offset
-    })
+    let offset = with_buffer_contents(
+        &server
+            .surface_content(&id)
+            .map(|content| content.buffer)
+            .unwrap(),
+        |_, _, data| data.offset,
+    )
     .unwrap();
     assert_eq!(offset, 4096);
     assert_eq!(first_releases.load(Ordering::Relaxed), 0);
@@ -365,12 +416,20 @@ fn disconnect_with_current_and_pending_buffers_preserves_only_an_active_hold() {
     surface.commit();
     client.sync(&mut server);
     let id = client.server_surface(&server, &surface).id();
-    let hold = server.surface_buffer(&id).unwrap();
+    let hold = server
+        .surface_content(&id)
+        .map(|content| content.buffer)
+        .unwrap();
     pending.attach(&surface);
     client.sync(&mut server);
 
     client.disconnect(&mut server);
-    assert!(server.surface_buffer(&id).is_none());
+    assert!(
+        server
+            .surface_content(&id)
+            .map(|content| content.buffer)
+            .is_none()
+    );
     assert_eq!(buffer_dimensions(&hold), Some((16, 16).into()));
     wait_for_pool_cleanup(&pending.file);
     assert!(pool_is_mapped(current.file.metadata().unwrap().ino()));
