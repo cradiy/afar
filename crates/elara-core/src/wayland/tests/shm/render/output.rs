@@ -357,12 +357,14 @@ fn failed_rendering_does_not_leave_history_that_skips_the_recovery_frame() {
     let good_id = healthy.server_surface(&server, &good_surface).id();
     let bad = import(&server, &bad_id, &mut renderer);
     bad_buffer.file.set_len(0).unwrap();
-    assert!(matches!(
-        compose(&mut output, &mut renderer, &mut target, 0, &[bad]),
-        Err(DamageError::Rendering(PixmanError::BufferAccessError(
-            BufferAccessError::BadMap
-        )))
-    ));
+    let failure = compose(&mut output, &mut renderer, &mut target, 0, &[bad]).unwrap_err();
+    match failure {
+        DamageError::RenderingAborted {
+            error: PixmanError::BufferAccessError(BufferAccessError::BadMap),
+            sync,
+        } => sync.wait().unwrap(),
+        error => panic!("unexpected render error: {error}"),
+    }
     server.flush().unwrap();
     let good = import(&server, &good_id, &mut renderer);
     assert_eq!(

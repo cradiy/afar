@@ -71,6 +71,19 @@ impl std::error::Error for NestedRenderError {
     }
 }
 
+impl NestedRenderError {
+    /// A failed draw or submission can still have queued GPU work. Use this
+    /// point to retire its scene through FrameCompletion. If no point exists,
+    /// quiesce the backend before releasing scene resources.
+    pub fn completion_sync(&self) -> Option<&SyncPoint> {
+        match self {
+            Self::Render(DamageError::RenderingAborted { sync, .. })
+            | Self::Submit { sync, .. } => Some(sync),
+            _ => None,
+        }
+    }
+}
+
 impl NestedOutput {
     pub fn new(attributes: WindowAttributes) -> Result<(Self, WinitEventLoop), winit::Error> {
         let (graphics, events) = winit::init_from_attributes::<GlesRenderer>(attributes)?;

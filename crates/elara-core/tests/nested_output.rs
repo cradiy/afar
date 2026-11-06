@@ -12,7 +12,7 @@ use std::{
 };
 
 use elara_core::{
-    backend::{FrameCompletion, NestedFrame, NestedOutput, OutputSchedule},
+    backend::{FrameCompletion, NestedFrame, NestedOutput, NestedRenderError, OutputSchedule},
     composition::{OutputCompositor, OutputGeometry},
     wayland::{WaylandServer, WaylandSource},
 };
@@ -25,9 +25,11 @@ use smithay::{
         allocator::Fourcc,
         renderer::{
             Bind, Color32F, ExportMem, Offscreen,
-            element::{Element, surface::WaylandSurfaceRenderElement},
-            gles::{GlesRenderer, GlesTexture},
+            damage::Error as DamageError,
+            element::{Element, Id, RenderElement, surface::WaylandSurfaceRenderElement},
+            gles::{GlesError, GlesFrame, GlesRenderer, GlesTexture},
             sync::SyncPoint,
+            utils::CommitCounter,
         },
         winit::WinitEvent,
     },
@@ -36,7 +38,7 @@ use smithay::{
         wayland_server::Resource,
         winit::{dpi::PhysicalSize, window::WindowAttributes},
     },
-    utils::{Rectangle, Transform},
+    utils::{Buffer, Physical, Rectangle, Scale, Transform, user_data::UserDataMap},
 };
 use wayland_client::{
     Connection, Dispatch, EventQueue, QueueHandle, delegate_noop,
@@ -213,6 +215,44 @@ struct Runtime {
     schedule: OutputSchedule,
 }
 
+// Enqueue a real client texture draw before injecting failure. The damage
+// tracker must finish the frame explicitly and return its completion fence.
+struct FailAfterDraw<'a>(&'a WaylandSurfaceRenderElement<GlesRenderer>);
+
+impl Element for FailAfterDraw<'_> {
+    fn id(&self) -> &Id {
+        self.0.id()
+    }
+
+    fn current_commit(&self) -> CommitCounter {
+        self.0.current_commit()
+    }
+
+    fn src(&self) -> Rectangle<f64, Buffer> {
+        self.0.src()
+    }
+
+    fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        self.0.geometry(scale)
+    }
+}
+
+impl RenderElement<GlesRenderer> for FailAfterDraw<'_> {
+    fn draw(
+        &self,
+        frame: &mut GlesFrame<'_, '_>,
+        src: Rectangle<f64, Buffer>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        opaque_regions: &[Rectangle<i32, Physical>],
+        cache: Option<&UserDataMap>,
+    ) -> Result<(), GlesError> {
+        self.0
+            .draw(frame, src, dst, damage, opaque_regions, cache)?;
+        Err(GlesError::MappingError)
+    }
+}
+
 fn render_scene(
     runtime: &mut Runtime,
     elements: &[WaylandSurfaceRenderElement<GlesRenderer>],
@@ -372,6 +412,31 @@ fn main() {
         runtime.redraws, before_idle,
         "idle output kept requesting redraws"
     );
+
+    runtime.output.invalidate();
+    assert!(runtime.schedule.begin_frame());
+    let error = match runtime.output.render(&[FailAfterDraw(&elements[0])], clear) {
+        Err(error) => error,
+        Ok(_) => panic!("injected drawing failure was lost"),
+    };
+    assert!(matches!(
+        error,
+        NestedRenderError::Render(DamageError::RenderingAborted {
+            error: GlesError::MappingError,
+            ..
+        })
+    ));
+    let sync = error.completion_sync().unwrap().clone();
+    assert!(sync.contains_fence(), "failed GLES draw lost its GPU fence");
+    assert!(!runtime.schedule.request_update());
+    assert!(!runtime.schedule.begin_frame());
+    let before_recovery = runtime.redraws;
+    elements = retire_scene(&mut event_loop, &mut runtime, sync, elements);
+    wait_for_redraw(&mut event_loop, &mut runtime, before_recovery);
+    let recovered = render_scene(&mut runtime, &elements, clear);
+    assert!(recovered.submitted, "failed draw left stale damage history");
+    elements = retire_scene(&mut event_loop, &mut runtime, recovered.sync, elements);
+
     runtime.schedule.suspend();
     assert!(!runtime.schedule.begin_frame());
     runtime.output.invalidate();
@@ -493,6 +558,6 @@ fn main() {
     drop(dispatcher);
     drop(runtime);
     println!(
-        "passed: SHM GPU pixels, single-frame admission, asynchronous completion, idle, suspend/resume, protocol-driven redraw, close and teardown"
+        "passed: SHM GPU pixels, single-frame admission, asynchronous completion, failed-draw recovery, idle, suspend/resume, protocol-driven redraw, close and teardown"
     );
 }
