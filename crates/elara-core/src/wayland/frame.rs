@@ -5,6 +5,7 @@ use smithay::{
         element::{Id, RenderElementStates},
         utils::RendererSurfaceStateUserData,
     },
+    reexports::wayland_server::Resource,
     wayland::compositor::{
         SUBSURFACE_ROLE, SurfaceAttributes, SurfaceData, TraversalAction, get_parent, get_role,
         with_states, with_surface_tree_downward,
@@ -13,26 +14,34 @@ use smithay::{
 
 use super::{ObjectId, WaylandServer, WlSurface};
 
+/// Callback boundaries belonging to one successful composition. Requests stay
+/// in their surface's committed queue until sent, so cancelling this snapshot
+/// leaves them available to a later frame and surface teardown still owns them.
+#[derive(Debug)]
+#[must_use]
+pub struct FrameCallbacks {
+    boundaries: Vec<(ObjectId, ObjectId)>,
+}
+
 impl WaylandServer {
-    /// Sends committed frame hints for a tree when the backend permits its next
-    /// update. Visibility comes from a successful composition, including one
-    /// skipped for lack of damage. The backend selects which output paces a tree.
-    /// Pending and synchronized cached requests remain queued. The monotonic
-    /// timestamp wraps to the protocol's 32-bit milliseconds. Flush separately.
-    /// This is not presentation feedback and is not called by commit or rendering.
-    pub fn send_frame_callbacks(
-        &mut self,
+    /// Captures committed callback boundaries immediately after successful
+    /// composition, before dispatching more client requests. A composition with
+    /// no damage still provides visibility. Pending and synchronized cached
+    /// requests remain excluded. The backend selects which output paces a tree.
+    pub fn capture_frame_callbacks(
+        &self,
         root: &ObjectId,
         visibility: &RenderElementStates,
-        time: Duration,
-    ) -> usize {
+    ) -> FrameCallbacks {
+        let mut callbacks = FrameCallbacks {
+            boundaries: Vec::new(),
+        };
         let Some(root) = self.surface(root) else {
-            return 0;
+            return callbacks;
         };
         if !ancestors_mapped(root) {
-            return 0;
+            return callbacks;
         }
-        let mut sent = 0;
         with_surface_tree_downward(
             root,
             (),
@@ -49,19 +58,53 @@ impl WaylandServer {
                 {
                     return;
                 }
-                for callback in states
+                if let Some(last) = states
                     .cached_state
                     .get::<SurfaceAttributes>()
                     .current()
                     .frame_callbacks
-                    .drain(..)
+                    .last()
                 {
-                    callback.done(time.as_millis() as u32);
-                    sent += 1;
+                    callbacks.boundaries.push((surface.id(), last.id()));
                 }
             },
             |_, _, _| true,
         );
+        callbacks
+    }
+
+    /// Sends only the captured requests when the backend permits the next
+    /// update. Later commits cannot join this frame. Destroyed or now-unmapped
+    /// trees are skipped; their queued requests remain owned by the surfaces.
+    /// The monotonic timestamp wraps to 32-bit milliseconds. Flush separately.
+    /// This is a pacing hint, not GPU completion or presentation feedback.
+    pub fn send_frame_callbacks(&mut self, callbacks: FrameCallbacks, time: Duration) -> usize {
+        let mut sent = 0;
+        for (surface, last) in callbacks.boundaries {
+            let Some(surface) = self.surface(&surface) else {
+                continue;
+            };
+            if !ancestors_mapped(surface) {
+                continue;
+            }
+            with_states(surface, |states| {
+                let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+                let current = attributes.current();
+                // An overlapping snapshot may have consumed this boundary.
+                // Never substitute a newer request if the old one is gone.
+                let Some(end) = current
+                    .frame_callbacks
+                    .iter()
+                    .position(|cb| cb.id() == last)
+                else {
+                    return;
+                };
+                for callback in current.frame_callbacks.drain(..=end) {
+                    callback.done(time.as_millis() as u32);
+                    sent += 1;
+                }
+            });
+        }
         sent
     }
 }

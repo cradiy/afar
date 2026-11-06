@@ -7,6 +7,8 @@ use smithay::{
 
 use super::*;
 
+mod snapshot;
+
 type Events = Arc<Mutex<Vec<(u32, u32)>>>;
 
 struct FrameRequest {
@@ -94,6 +96,16 @@ fn visibility(
     (result.states, result.damage.is_some())
 }
 
+fn pace(
+    server: &mut WaylandServer,
+    root: &ObjectId,
+    visibility: &RenderElementStates,
+    time: Duration,
+) -> usize {
+    let callbacks = server.capture_frame_callbacks(root, visibility);
+    server.send_frame_callbacks(callbacks, time)
+}
+
 fn buffer(client: &TestClient, width: i32) -> TestBuffer {
     let buffer = client.buffer(width, 1, wl_shm::Format::Xrgb8888);
     write_pixels(&buffer.file, 0, &vec![0xff123456; width as usize]);
@@ -124,7 +136,7 @@ fn frame_hints_wait_for_commit_and_backend_pacing_even_when_no_repaint_is_needed
     let first = client.request_frame(&surface, 1, &events);
     client.sync(&mut server);
     assert_eq!(
-        server.send_frame_callbacks(&id, &visible, Duration::from_millis(10)),
+        pace(&mut server, &id, &visible, Duration::from_millis(10)),
         0
     );
     surface.commit();
@@ -139,13 +151,13 @@ fn frame_hints_wait_for_commit_and_backend_pacing_even_when_no_repaint_is_needed
     assert!(events.lock().unwrap().is_empty());
 
     let time = Duration::from_millis(u32::MAX as u64 + 7);
-    assert_eq!(server.send_frame_callbacks(&id, &visible, time), 2);
+    assert_eq!(pace(&mut server, &id, &visible, time), 2);
     client.sync(&mut server);
     assert_eq!(&*events.lock().unwrap(), &[(1, 6), (2, 6)]);
     let handle = server.display.handle().backend_handle();
     assert!(handle.object_info(first_id).is_err());
     assert!(handle.object_info(second_id).is_err());
-    assert_eq!(server.send_frame_callbacks(&id, &visible, time), 0);
+    assert_eq!(pace(&mut server, &id, &visible, time), 0);
 }
 
 #[test]
@@ -173,14 +185,14 @@ fn synchronized_callbacks_wait_for_parent_and_never_include_uncommitted_requests
     child.commit();
     client.sync(&mut server);
     assert_eq!(
-        server.send_frame_callbacks(&id, &visible, Duration::from_millis(1)),
+        pace(&mut server, &id, &visible, Duration::from_millis(1)),
         0
     );
     parent.commit();
     client.sync(&mut server);
     assert!(events.lock().unwrap().is_empty());
     assert_eq!(
-        server.send_frame_callbacks(&id, &visible, Duration::from_millis(2)),
+        pace(&mut server, &id, &visible, Duration::from_millis(2)),
         2
     );
     client.sync(&mut server);
@@ -190,14 +202,14 @@ fn synchronized_callbacks_wait_for_parent_and_never_include_uncommitted_requests
     parent.commit();
     client.sync(&mut server);
     assert_eq!(
-        server.send_frame_callbacks(&id, &visible, Duration::from_millis(3)),
+        pace(&mut server, &id, &visible, Duration::from_millis(3)),
         0
     );
     child.commit();
     parent.commit();
     client.sync(&mut server);
     assert_eq!(
-        server.send_frame_callbacks(&id, &visible, Duration::from_millis(4)),
+        pace(&mut server, &id, &visible, Duration::from_millis(4)),
         1
     );
     client.sync(&mut server);
@@ -209,7 +221,7 @@ fn synchronized_callbacks_wait_for_parent_and_never_include_uncommitted_requests
     role.set_desync();
     client.sync(&mut server);
     assert_eq!(
-        server.send_frame_callbacks(&id, &visible, Duration::from_millis(5)),
+        pace(&mut server, &id, &visible, Duration::from_millis(5)),
         1
     );
     client.sync(&mut server);
@@ -217,7 +229,7 @@ fn synchronized_callbacks_wait_for_parent_and_never_include_uncommitted_requests
     child.commit();
     client.sync(&mut server);
     assert_eq!(
-        server.send_frame_callbacks(&id, &visible, Duration::from_millis(6)),
+        pace(&mut server, &id, &visible, Duration::from_millis(6)),
         1
     );
     client.sync(&mut server);
@@ -233,7 +245,7 @@ fn synchronized_callbacks_wait_for_parent_and_never_include_uncommitted_requests
     child.commit();
     client.sync(&mut server);
     assert_eq!(
-        server.send_frame_callbacks(&id, &visible, Duration::from_millis(7)),
+        pace(&mut server, &id, &visible, Duration::from_millis(7)),
         0
     );
     barrier.signal();
@@ -244,7 +256,7 @@ fn synchronized_callbacks_wait_for_parent_and_never_include_uncommitted_requests
         .compositor
         .blocker_cleared(&mut server.state, &dh);
     assert_eq!(
-        server.send_frame_callbacks(&id, &visible, Duration::from_millis(8)),
+        pace(&mut server, &id, &visible, Duration::from_millis(8)),
         1
     );
     client.sync(&mut server);
@@ -284,13 +296,13 @@ fn leaving_inherited_sync_releases_desync_descendants_but_keeps_sync_children_ca
     sync.commit();
     client.sync(&mut server);
     assert_eq!(
-        server.send_frame_callbacks(&id, &visible, Duration::from_millis(1)),
+        pace(&mut server, &id, &visible, Duration::from_millis(1)),
         0
     );
     child_role.set_desync();
     client.sync(&mut server);
     assert_eq!(
-        server.send_frame_callbacks(&id, &visible, Duration::from_millis(2)),
+        pace(&mut server, &id, &visible, Duration::from_millis(2)),
         1
     );
     client.sync(&mut server);
@@ -298,7 +310,7 @@ fn leaving_inherited_sync_releases_desync_descendants_but_keeps_sync_children_ca
     child.commit();
     client.sync(&mut server);
     assert_eq!(
-        server.send_frame_callbacks(&id, &visible, Duration::from_millis(3)),
+        pace(&mut server, &id, &visible, Duration::from_millis(3)),
         1
     );
     client.sync(&mut server);
@@ -328,7 +340,7 @@ fn occluded_offscreen_and_unmapped_surfaces_wait_until_visible_again() {
     let id = client.server_surface(&server, &parent).id();
     let (visible, _) = visibility(&server, &id, &mut output, &mut renderer, &mut target);
     assert_eq!(
-        server.send_frame_callbacks(&id, &visible, Duration::from_millis(1)),
+        pace(&mut server, &id, &visible, Duration::from_millis(1)),
         1
     );
     client.sync(&mut server);
@@ -341,7 +353,7 @@ fn occluded_offscreen_and_unmapped_surfaces_wait_until_visible_again() {
     client.sync(&mut server);
     let (visible, _) = visibility(&server, &id, &mut output, &mut renderer, &mut target);
     assert_eq!(
-        server.send_frame_callbacks(&id, &visible, Duration::from_millis(2)),
+        pace(&mut server, &id, &visible, Duration::from_millis(2)),
         1
     );
     client.sync(&mut server);
@@ -351,7 +363,7 @@ fn occluded_offscreen_and_unmapped_surfaces_wait_until_visible_again() {
     client.sync(&mut server);
     let (visible, _) = visibility(&server, &id, &mut output, &mut renderer, &mut target);
     assert_eq!(
-        server.send_frame_callbacks(&id, &visible, Duration::from_millis(3)),
+        pace(&mut server, &id, &visible, Duration::from_millis(3)),
         1
     );
     client.sync(&mut server);
@@ -362,12 +374,12 @@ fn occluded_offscreen_and_unmapped_surfaces_wait_until_visible_again() {
     parent.commit();
     client.sync(&mut server);
     assert_eq!(
-        server.send_frame_callbacks(&id, &visible, Duration::from_millis(4)),
+        pace(&mut server, &id, &visible, Duration::from_millis(4)),
         0
     );
     let child_id = client.server_surface(&server, &child).id();
     assert_eq!(
-        server.send_frame_callbacks(&child_id, &visible, Duration::from_millis(4)),
+        pace(&mut server, &child_id, &visible, Duration::from_millis(4)),
         0
     );
     parent_buffer.attach(&parent);
@@ -375,7 +387,7 @@ fn occluded_offscreen_and_unmapped_surfaces_wait_until_visible_again() {
     client.sync(&mut server);
     let (visible, _) = visibility(&server, &id, &mut output, &mut renderer, &mut target);
     assert_eq!(
-        server.send_frame_callbacks(&id, &visible, Duration::from_millis(5)),
+        pace(&mut server, &id, &visible, Duration::from_millis(5)),
         1
     );
     client.sync(&mut server);
@@ -387,7 +399,7 @@ fn occluded_offscreen_and_unmapped_surfaces_wait_until_visible_again() {
     parent.destroy();
     client.sync(&mut server);
     assert_eq!(
-        server.send_frame_callbacks(&child_id, &visible, Duration::from_millis(6)),
+        pace(&mut server, &child_id, &visible, Duration::from_millis(6)),
         0
     );
 }
@@ -467,11 +479,11 @@ fn visibility_from_another_client_cannot_release_callbacks_with_colliding_protoc
     let second_id = second.server_surface(&server, &second_surface).id();
     let (visible, _) = visibility(&server, &first_id, &mut output, &mut renderer, &mut target);
     assert_eq!(
-        server.send_frame_callbacks(&second_id, &visible, Duration::from_millis(1)),
+        pace(&mut server, &second_id, &visible, Duration::from_millis(1)),
         0
     );
     assert_eq!(
-        server.send_frame_callbacks(&first_id, &visible, Duration::from_millis(1)),
+        pace(&mut server, &first_id, &visible, Duration::from_millis(1)),
         1
     );
     first.sync(&mut server);
@@ -480,7 +492,7 @@ fn visibility_from_another_client_cannot_release_callbacks_with_colliding_protoc
     assert!(second_events.lock().unwrap().is_empty());
     let (visible, _) = visibility(&server, &second_id, &mut output, &mut renderer, &mut target);
     assert_eq!(
-        server.send_frame_callbacks(&second_id, &visible, Duration::from_millis(2)),
+        pace(&mut server, &second_id, &visible, Duration::from_millis(2)),
         1
     );
     second.sync(&mut server);

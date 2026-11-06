@@ -36,6 +36,7 @@ mod render;
 mod source;
 mod transport;
 
+pub use frame::FrameCallbacks;
 pub use source::{WaylandEvent, WaylandSource};
 
 /// A coherent metadata snapshot that holds its committed buffer for a consumer.

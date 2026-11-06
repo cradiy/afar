@@ -490,6 +490,9 @@ fn main() {
         .register_dispatcher(dispatcher.clone())
         .unwrap();
     let before_redraw = runtime.redraws;
+    let first_hint = Arc::new(AtomicBool::new(false));
+    let later_hint = Arc::new(AtomicBool::new(false));
+    surface.frame(&client.queue.handle(), first_hint.clone());
     surface.attach(Some(&buffer), 0, 0);
     surface.damage_buffer(0, 0, 4, 1);
     surface.commit();
@@ -511,24 +514,54 @@ fn main() {
         )
         .unwrap();
     let frame = render_scene(&mut runtime, &remapped, clear);
-    let remapped = retire_scene(&mut event_loop, &mut runtime, frame.sync, remapped);
-    assert!(frame.submitted);
-    client.sync_with(|| {
-        event_loop
-            .dispatch(Duration::from_secs(2), &mut runtime)
-            .unwrap()
-    });
-    assert_eq!(
-        runtime.output_updates, 1,
-        "roundtrip incorrectly requested output work"
-    );
-    surface.destroy();
+    let callbacks = dispatcher
+        .as_source_ref()
+        .server()
+        .capture_frame_callbacks(&id, &frame.states);
+    // Keep the frame admitted while the event loop processes a later commit.
+    // Its callback must remain queued when this frame is eventually paced.
+    surface.frame(&client.queue.handle(), later_hint.clone());
+    surface.commit();
     client.sync_with(|| {
         event_loop
             .dispatch(Duration::from_secs(2), &mut runtime)
             .unwrap()
     });
     assert_eq!(runtime.output_updates, 2);
+    assert!(!first_hint.load(Ordering::Relaxed));
+    assert!(!later_hint.load(Ordering::Relaxed));
+    let before_pacing = runtime.redraws;
+    let remapped = retire_scene(&mut event_loop, &mut runtime, frame.sync, remapped);
+    assert!(frame.submitted);
+    // GPU retirement releases admission; a separate host redraw permits the
+    // next update. Neither event is presentation feedback.
+    wait_for_redraw(&mut event_loop, &mut runtime, before_pacing);
+    assert_eq!(
+        dispatcher
+            .as_source_mut()
+            .server_mut()
+            .send_frame_callbacks(callbacks, Duration::from_millis(1)),
+        1
+    );
+    client.sync_with(|| {
+        event_loop
+            .dispatch(Duration::from_secs(2), &mut runtime)
+            .unwrap()
+    });
+    assert_eq!(
+        runtime.output_updates, 2,
+        "roundtrip incorrectly requested output work"
+    );
+    assert!(first_hint.load(Ordering::Relaxed));
+    assert!(!later_hint.load(Ordering::Relaxed));
+    surface.destroy();
+    client.sync_with(|| {
+        event_loop
+            .dispatch(Duration::from_secs(2), &mut runtime)
+            .unwrap()
+    });
+    assert_eq!(runtime.output_updates, 3);
+    assert!(!later_hint.load(Ordering::Relaxed));
     assert_eq!(dispatcher.as_source_ref().server().surfaces().len(), 0);
     let clear_scene = Vec::new();
     let closing = render_scene(&mut runtime, &clear_scene, clear);
@@ -558,6 +591,6 @@ fn main() {
     drop(dispatcher);
     drop(runtime);
     println!(
-        "passed: SHM GPU pixels, single-frame admission, asynchronous completion, failed-draw recovery, idle, suspend/resume, protocol-driven redraw, close and teardown"
+        "passed: SHM GPU pixels, single-frame admission, asynchronous completion, failed-draw recovery, callback snapshot pacing, idle, suspend/resume, protocol-driven redraw, close and teardown"
     );
 }
