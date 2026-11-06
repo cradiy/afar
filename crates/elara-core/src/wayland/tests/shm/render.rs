@@ -4,18 +4,20 @@ use smithay::{
     backend::{
         allocator::Fourcc,
         renderer::{
-            Bind, Color32F, ExportMem, Frame, Offscreen, TextureFilter,
-            element::{Element, RenderElement},
+            Bind, Color32F, ExportMem, Frame, Offscreen, Renderer, TextureFilter,
+            element::{Element, RenderElement, surface::WaylandSurfaceRenderElement},
             pixman::{PixmanError, PixmanRenderer},
         },
     },
     reexports::pixman::Image,
-    utils::{Rectangle, Size},
+    utils::{Physical, Rectangle, Size},
     wayland::shm::BufferAccessError,
 };
 use wayland_client::protocol::wl_output::Transform as ClientTransform;
 
 use super::*;
+
+mod tree;
 
 type ElementSnapshot = WaylandSurfaceRenderElement<PixmanRenderer>;
 

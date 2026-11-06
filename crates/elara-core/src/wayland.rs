@@ -9,13 +9,8 @@ use std::{
 };
 
 use smithay::{
-    backend::renderer::{
-        ImportAll, Renderer,
-        element::{Kind, surface::WaylandSurfaceRenderElement},
-        utils::{
-            Buffer, DamageSnapshot, SurfaceView, on_commit_buffer_handler,
-            with_renderer_surface_state,
-        },
+    backend::renderer::utils::{
+        Buffer, DamageSnapshot, SurfaceView, on_commit_buffer_handler, with_renderer_surface_state,
     },
     delegate_dispatch2,
     reexports::wayland_server::{
@@ -23,13 +18,15 @@ use smithay::{
         backend::{ClientData, ClientId, DisconnectReason, InitError, ObjectId},
         protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface},
     },
-    utils::{Buffer as BufferCoord, Physical, Point, Transform},
+    utils::{Buffer as BufferCoord, Transform},
     wayland::{
         buffer::BufferHandler,
-        compositor::{CompositorClientState, CompositorHandler, CompositorState, with_states},
+        compositor::{CompositorClientState, CompositorHandler, CompositorState},
         shm::{ShmHandler, ShmState},
     },
 };
+
+mod render;
 
 /// A coherent metadata snapshot that holds its committed buffer for a consumer.
 /// Pixel storage remains shared; this does not copy the image.
@@ -135,34 +132,6 @@ impl WaylandServer {
             })
         })
         .flatten()
-    }
-
-    /// Imports effective content for rendering, retaining its buffer until the
-    /// element is dropped. The location is in output-physical coordinates.
-    /// Import failure is returned to the caller; this does not signal presentation.
-    pub fn surface_render_element<R>(
-        &self,
-        id: &ObjectId,
-        renderer: &mut R,
-        location: Point<f64, Physical>,
-    ) -> Result<Option<WaylandSurfaceRenderElement<R>>, R::Error>
-    where
-        R: Renderer + ImportAll,
-        R::TextureId: Clone + 'static,
-    {
-        let Some(surface) = self.surface(id) else {
-            return Ok(None);
-        };
-        with_states(surface, |states| {
-            WaylandSurfaceRenderElement::from_surface(
-                renderer,
-                surface,
-                states,
-                location,
-                1.0,
-                Kind::Unspecified,
-            )
-        })
     }
 }
 
