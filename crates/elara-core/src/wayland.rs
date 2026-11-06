@@ -47,6 +47,7 @@ pub struct WaylandServer {
     display: Display<State>,
     state: State,
     disconnected_client: Arc<Mutex<Option<ClientId>>>,
+    accepting_clients: bool,
 }
 
 impl WaylandServer {
@@ -62,11 +63,18 @@ impl WaylandServer {
             display,
             state,
             disconnected_client: Arc::new(Mutex::new(None)),
+            accepting_clients: true,
         })
     }
 
     /// Takes ownership of an already accepted client connection.
     pub fn insert_client(&mut self, stream: UnixStream) -> io::Result<Client> {
+        if !self.accepting_clients {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Wayland server has shut down",
+            ));
+        }
         self.display.handle().insert_client(
             stream,
             Arc::new(ClientState {
@@ -86,6 +94,24 @@ impl WaylandServer {
     /// Flushes outgoing events and retires clients disconnected outside dispatch.
     pub fn flush(&mut self) -> io::Result<()> {
         self.display.flush_clients()?;
+        self.retire_disconnected_clients()
+    }
+
+    /// Stops accepting clients and runs resource destructors before display
+    /// teardown, without dispatching queued requests. Existing consumer buffer
+    /// holds remain valid. Repeated shutdown is harmless; it cannot be resumed.
+    pub fn shutdown(&mut self) -> io::Result<()> {
+        self.accepting_clients = false;
+        let backend = self.display.handle().backend_handle();
+        let mut clients = Vec::new();
+        backend.with_all_clients(|id| clients.push(id));
+        for id in clients {
+            backend.kill_client(id, DisconnectReason::ConnectionClosed);
+        }
+        self.retire_disconnected_clients()
+    }
+
+    fn retire_disconnected_clients(&mut self) -> io::Result<()> {
         let disconnected = self.disconnected_client.lock().unwrap().take();
         if let Some(id) = disconnected {
             // Single-client dispatch drains all backend destructors even when no
@@ -133,6 +159,14 @@ impl WaylandServer {
             })
         })
         .flatten()
+    }
+}
+
+impl Drop for WaylandServer {
+    fn drop(&mut self) {
+        // Backend dispatch runs destructors even if its final I/O fails. Call
+        // shutdown explicitly when its I/O error must be reported to the owner.
+        let _ = self.shutdown();
     }
 }
 
