@@ -17,6 +17,7 @@ use wayland_client::protocol::wl_output::Transform as ClientTransform;
 
 use super::*;
 
+mod completion;
 mod frame;
 mod output;
 mod shutdown;

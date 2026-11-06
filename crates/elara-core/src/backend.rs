@@ -18,6 +18,10 @@ use smithay::{
 
 use crate::composition::{OutputCompositor, OutputGeometry};
 
+mod completion;
+
+pub use completion::{FrameCompletion, UnexportableFrame};
+
 /// One Wayland-hosted output. Host events remain on the compositor's event loop;
 /// this object owns only its graphics target and per-output composition history.
 pub struct NestedOutput {

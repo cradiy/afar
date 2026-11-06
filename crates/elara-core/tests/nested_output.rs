@@ -12,7 +12,7 @@ use std::{
 };
 
 use elara_core::{
-    backend::NestedOutput,
+    backend::{FrameCompletion, NestedOutput},
     composition::{OutputCompositor, OutputGeometry},
     wayland::{WaylandServer, WaylandSource},
 };
@@ -27,6 +27,7 @@ use smithay::{
             Bind, Color32F, ExportMem, Offscreen,
             element::{Element, surface::WaylandSurfaceRenderElement},
             gles::{GlesRenderer, GlesTexture},
+            sync::SyncPoint,
         },
         winit::WinitEvent,
     },
@@ -208,6 +209,35 @@ struct Runtime {
     output: NestedOutput,
     redraws: usize,
     output_updates: usize,
+    completed_scene: Option<Vec<WaylandSurfaceRenderElement<GlesRenderer>>>,
+}
+
+fn retire_scene(
+    event_loop: &mut EventLoop<Runtime>,
+    runtime: &mut Runtime,
+    sync: SyncPoint,
+    elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>>,
+) -> Vec<WaylandSurfaceRenderElement<GlesRenderer>> {
+    // Keep one frame in flight. The loop remains available for protocol and
+    // host events while its completion source owns the scene snapshot.
+    assert!(runtime.completed_scene.is_none());
+    event_loop
+        .handle()
+        .insert_source(
+            FrameCompletion::new(sync, elements).unwrap(),
+            |resources, _, runtime| {
+                assert!(runtime.completed_scene.replace(resources).is_none());
+            },
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while runtime.completed_scene.is_none() {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .expect("GPU frame did not complete");
+        event_loop.dispatch(remaining, runtime).unwrap();
+    }
+    runtime.completed_scene.take().unwrap()
 }
 
 fn main() {
@@ -233,6 +263,7 @@ fn main() {
         output,
         redraws: 0,
         output_updates: 0,
+        completed_scene: None,
     };
     event_loop.dispatch(Duration::ZERO, &mut runtime).unwrap();
     let mut server = WaylandServer::new().unwrap();
@@ -284,16 +315,16 @@ fn main() {
 
     let clear = Color32F::new(0.0, 0.0, 0.0, 1.0);
     let first = runtime.output.render(&elements, clear).unwrap().unwrap();
-    first.sync.wait().unwrap();
     assert!(first.submitted);
     assert!(first.states.element_was_presented(elements[0].id().clone()));
+    let mut elements = retire_scene(&mut event_loop, &mut runtime, first.sync, elements);
     let mut idle = false;
     for _ in 0..8 {
         event_loop
             .dispatch(Duration::from_millis(100), &mut runtime)
             .unwrap();
         let frame = runtime.output.render(&elements, clear).unwrap().unwrap();
-        frame.sync.wait().unwrap();
+        elements = retire_scene(&mut event_loop, &mut runtime, frame.sync, elements);
         if !frame.submitted {
             idle = true;
             break;
@@ -313,7 +344,7 @@ fn main() {
     );
     runtime.output.invalidate();
     let repaint = runtime.output.render(&elements, clear).unwrap().unwrap();
-    repaint.sync.wait().unwrap();
+    let elements = retire_scene(&mut event_loop, &mut runtime, repaint.sync, elements);
     assert!(repaint.submitted);
 
     surface.attach(None, 0, 0);
@@ -330,7 +361,8 @@ fn main() {
         )
         .unwrap();
     let unmapped = runtime.output.render(&empty, clear).unwrap().unwrap();
-    unmapped.sync.wait().unwrap();
+    let empty = retire_scene(&mut event_loop, &mut runtime, unmapped.sync, empty);
+    drop(empty);
     assert!(unmapped.submitted);
     drop(elements);
     client.sync(&mut server);
@@ -381,7 +413,7 @@ fn main() {
         )
         .unwrap();
     let frame = runtime.output.render(&remapped, clear).unwrap().unwrap();
-    frame.sync.wait().unwrap();
+    let remapped = retire_scene(&mut event_loop, &mut runtime, frame.sync, remapped);
     assert!(frame.submitted);
     client.sync_with(|| {
         event_loop
@@ -418,6 +450,6 @@ fn main() {
     drop(dispatcher);
     drop(runtime);
     println!(
-        "passed: SHM GPU pixels, host submission, idle, invalidation, protocol-driven redraw, unmap and teardown"
+        "passed: SHM GPU pixels, asynchronous frame completion, host submission, idle, invalidation, protocol-driven redraw, unmap and teardown"
     );
 }
