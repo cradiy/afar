@@ -1,11 +1,15 @@
 use std::{
-    io,
+    fs, io,
     os::fd::{AsFd, OwnedFd},
+    path::PathBuf,
 };
 
-use smithay::reexports::calloop::{
-    self, EventSource, Interest, Mode, Poll, PostAction, Readiness, Token, TokenFactory,
-    generic::Generic,
+use smithay::reexports::{
+    calloop::{
+        self, EventSource, Interest, Mode, Poll, PostAction, Readiness, Token, TokenFactory,
+        generic::Generic,
+    },
+    wayland_server::{BindError, ListeningSocket},
 };
 
 use super::WaylandServer;
@@ -27,6 +31,38 @@ impl WaylandSource {
             readiness: Generic::new(fd, Interest::READ, Mode::Level),
             server,
         })
+    }
+
+    /// Binds an explicit absolute endpoint without changing the process environment.
+    /// Existing paths are rejected, including stale sockets; they are never reclaimed.
+    /// The server owns the listener and removes its socket and lock on shutdown.
+    pub fn bind_absolute(server: WaylandServer, path: PathBuf) -> Result<Self, BindError> {
+        if !path.is_absolute() {
+            return Err(BindError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Wayland socket path must be absolute",
+            )));
+        }
+        if !server.accepting_clients {
+            return Err(BindError::Io(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Wayland server has shut down",
+            )));
+        }
+        // ListeningSocket reclaims existing paths under its lock. Do not let
+        // that recovery policy unlink a file or another compositor's endpoint.
+        match fs::symlink_metadata(&path) {
+            Ok(_) => return Err(BindError::AlreadyInUse),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(BindError::Io(error)),
+        }
+        let mut source = Self::new(server).map_err(BindError::Io)?;
+        source.server.listener = Some(Generic::new(
+            ListeningSocket::bind_absolute(path)?,
+            Interest::READ,
+            Mode::Level,
+        ));
+        Ok(source)
     }
 
     pub fn server(&self) -> &WaylandServer {
@@ -57,6 +93,18 @@ impl EventSource for WaylandSource {
     where
         F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
     {
+        let mut connection = None;
+        if let Some(listener) = &mut self.server.listener {
+            listener.process_events(readiness, token, |_, socket| {
+                // Accept one client per readiness event so connection bursts
+                // cannot starve existing clients or other compositor sources.
+                connection = socket.accept()?;
+                Ok(PostAction::Continue)
+            })?;
+        }
+        if let Some(connection) = connection {
+            self.server.insert_client(connection)?;
+        }
         let server = &mut self.server;
         self.readiness.process_events(readiness, token, |_, _| {
             let dispatched = server.display.dispatch_clients(&mut server.state)?;
@@ -67,15 +115,30 @@ impl EventSource for WaylandSource {
     }
 
     fn register(&mut self, poll: &mut Poll, factory: &mut TokenFactory) -> calloop::Result<()> {
-        self.readiness.register(poll, factory)
+        self.readiness.register(poll, factory)?;
+        if let Some(listener) = &mut self.server.listener
+            && let Err(error) = listener.register(poll, factory)
+        {
+            self.readiness.unregister(poll)?;
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn reregister(&mut self, poll: &mut Poll, factory: &mut TokenFactory) -> calloop::Result<()> {
-        self.readiness.reregister(poll, factory)
+        self.readiness.reregister(poll, factory)?;
+        if let Some(listener) = &mut self.server.listener {
+            listener.reregister(poll, factory)?;
+        }
+        Ok(())
     }
 
     fn unregister(&mut self, poll: &mut Poll) -> calloop::Result<()> {
-        self.readiness.unregister(poll)
+        self.readiness.unregister(poll)?;
+        if let Some(listener) = &mut self.server.listener {
+            listener.unregister(poll)?;
+        }
+        Ok(())
     }
 
     const NEEDS_EXTRA_LIFECYCLE_EVENTS: bool = true;

@@ -4,6 +4,8 @@ use smithay::reexports::calloop::{self, Dispatcher, EventLoop, PostAction, ping:
 
 use super::*;
 
+mod listener;
+
 #[test]
 fn readiness_drives_registry_surface_requests_and_disconnect_cleanup_without_idle_callbacks() {
     let mut server = WaylandServer::new().unwrap();

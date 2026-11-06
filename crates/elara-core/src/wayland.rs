@@ -13,10 +13,13 @@ use smithay::{
         Buffer, DamageSnapshot, SurfaceView, on_commit_buffer_handler, with_renderer_surface_state,
     },
     delegate_dispatch2,
-    reexports::wayland_server::{
-        Client, Display, Resource,
-        backend::{ClientData, ClientId, DisconnectReason, InitError, ObjectId},
-        protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface},
+    reexports::{
+        calloop::generic::Generic,
+        wayland_server::{
+            Client, Display, ListeningSocket, Resource,
+            backend::{ClientData, ClientId, DisconnectReason, InitError, ObjectId},
+            protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface},
+        },
     },
     utils::{Buffer as BufferCoord, Transform},
     wayland::{
@@ -47,6 +50,7 @@ pub struct SurfaceContent {
 
 /// Owns Wayland connections and live surface identities on the compositor thread.
 pub struct WaylandServer {
+    listener: Option<Generic<ListeningSocket>>,
     display: Display<State>,
     state: State,
     disconnected_client: Arc<Mutex<Option<ClientId>>>,
@@ -63,6 +67,7 @@ impl WaylandServer {
             surfaces: HashMap::new(),
         };
         Ok(Self {
+            listener: None,
             display,
             state,
             disconnected_client: Arc::new(Mutex::new(None)),
@@ -105,6 +110,8 @@ impl WaylandServer {
     /// holds remain valid. Repeated shutdown is harmless; it cannot be resumed.
     pub fn shutdown(&mut self) -> io::Result<()> {
         self.accepting_clients = false;
+        // Generic unregisters the descriptor before the socket removes its paths.
+        self.listener.take();
         let backend = self.display.handle().backend_handle();
         let mut clients = Vec::new();
         backend.with_all_clients(|id| clients.push(id));

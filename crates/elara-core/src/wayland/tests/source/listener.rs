@@ -1,0 +1,247 @@
+use std::{io::Read, os::unix::fs::symlink, path::Path};
+
+use smithay::reexports::wayland_server::BindError;
+use wayland_client::backend::WaylandError;
+
+use super::*;
+
+struct SocketClient {
+    connection: Connection,
+    queue: EventQueue<Probe>,
+    probe: Probe,
+}
+
+impl SocketClient {
+    fn connect(path: &Path) -> Self {
+        let connection = Connection::from_socket(UnixStream::connect(path).unwrap()).unwrap();
+        let queue = connection.new_event_queue();
+        connection.display().get_registry(&queue.handle(), ());
+        Self {
+            connection,
+            queue,
+            probe: Probe::default(),
+        }
+    }
+
+    fn sync(&mut self, event_loop: &mut EventLoop<usize>, calls: &mut usize) {
+        let done = Arc::new(AtomicBool::new(false));
+        self.connection
+            .display()
+            .sync(&self.queue.handle(), done.clone());
+        self.connection.flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !done.load(Ordering::Relaxed) {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .expect("listening socket roundtrip timed out");
+            event_loop.dispatch(remaining, calls).unwrap();
+            if let Some(read) = self.queue.prepare_read() {
+                match read.read() {
+                    Ok(_) => {}
+                    Err(WaylandError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) => panic!("client read failed: {error}"),
+                }
+            }
+            self.queue.dispatch_pending(&mut self.probe).unwrap();
+            // Registry handlers queue the binds needed by subsequent requests.
+            self.connection.flush().unwrap();
+        }
+    }
+
+    fn surface(&self) -> wl_surface::WlSurface {
+        self.probe
+            .compositor
+            .as_ref()
+            .unwrap()
+            .create_surface(&self.queue.handle(), ())
+    }
+
+    fn assert_closed(&mut self) {
+        let read = self.queue.prepare_read().unwrap();
+        let fd = read.connection_fd();
+        let mut fds = [PollFd::new(
+            &fd,
+            PollFlags::IN | PollFlags::HUP | PollFlags::ERR,
+        )];
+        assert_ne!(
+            poll(
+                &mut fds,
+                Some(&Timespec::try_from(Duration::from_secs(2)).unwrap())
+            )
+            .unwrap(),
+            0,
+            "server connection was not closed"
+        );
+        assert!(read.read().is_err());
+    }
+}
+
+fn bind(path: &Path) -> WaylandSource {
+    WaylandSource::bind_absolute(WaylandServer::new().unwrap(), path.to_owned()).unwrap()
+}
+
+#[test]
+fn listening_socket_accepts_multiple_clients_and_isolates_disconnects() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("wayland-test");
+    let mut event_loop = EventLoop::<usize>::try_new().unwrap();
+    let dispatcher = Dispatcher::new(bind(&path), |_, _, calls| {
+        *calls += 1;
+        Ok(PostAction::Continue)
+    });
+    event_loop
+        .handle()
+        .register_dispatcher(dispatcher.clone())
+        .unwrap();
+    let mut clients: Vec<_> = (0..3).map(|_| SocketClient::connect(&path)).collect();
+    let mut calls = 0;
+    for client in &mut clients {
+        client.sync(&mut event_loop, &mut calls);
+        client.surface().commit();
+        client.sync(&mut event_loop, &mut calls);
+    }
+    assert_eq!(dispatcher.as_source_ref().server().surfaces().len(), 3);
+    drop(clients.remove(0));
+    event_loop
+        .dispatch(Duration::from_secs(2), &mut calls)
+        .unwrap();
+    assert_eq!(dispatcher.as_source_ref().server().surfaces().len(), 2);
+    for client in &mut clients {
+        client.sync(&mut event_loop, &mut calls);
+    }
+    let before_idle = calls;
+    event_loop.dispatch(Duration::ZERO, &mut calls).unwrap();
+    assert_eq!(calls, before_idle);
+}
+
+#[test]
+fn shutdown_closes_active_and_queued_connections_and_allows_rebinding_while_registered() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("wayland-test");
+    let lock = path.with_extension("lock");
+    let mut event_loop = EventLoop::<usize>::try_new().unwrap();
+    let dispatcher = Dispatcher::new(bind(&path), |_, _, calls| {
+        *calls += 1;
+        Ok(PostAction::Continue)
+    });
+    let registration = event_loop
+        .handle()
+        .register_dispatcher(dispatcher.clone())
+        .unwrap();
+    let mut client = SocketClient::connect(&path);
+    let mut calls = 0;
+    client.sync(&mut event_loop, &mut calls);
+    client.surface().commit();
+    client.sync(&mut event_loop, &mut calls);
+    assert_eq!(dispatcher.as_source_ref().server().surfaces().len(), 1);
+    let mut queued = UnixStream::connect(&path).unwrap();
+    queued
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    client.surface().commit();
+    client.connection.flush().unwrap();
+
+    dispatcher.as_source_mut().server_mut().shutdown().unwrap();
+    assert_eq!(dispatcher.as_source_ref().server().surfaces().len(), 0);
+    assert!(!path.exists());
+    assert!(!lock.exists());
+    client.assert_closed();
+    match queued.read(&mut [0]) {
+        Ok(0) => {}
+        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+        result => panic!("queued connection survived shutdown: {result:?}"),
+    }
+
+    event_loop
+        .handle()
+        .insert_source(bind(&path), |_, _, calls| {
+            *calls += 1;
+            Ok(PostAction::Continue)
+        })
+        .unwrap();
+    // Retiring the old registration must not remove the replacement endpoint.
+    event_loop.handle().remove(registration);
+    drop(dispatcher);
+    let mut replacement = SocketClient::connect(&path);
+    replacement.sync(&mut event_loop, &mut calls);
+    drop(event_loop);
+    replacement.assert_closed();
+    assert!(!path.exists());
+    assert!(!lock.exists());
+}
+
+#[test]
+fn occupied_endpoints_and_existing_files_are_preserved() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("wayland-test");
+    let mut event_loop = EventLoop::<usize>::try_new().unwrap();
+    event_loop
+        .handle()
+        .insert_source(bind(&path), |_, _, calls| {
+            *calls += 1;
+            Ok(PostAction::Continue)
+        })
+        .unwrap();
+    assert!(matches!(
+        WaylandSource::bind_absolute(WaylandServer::new().unwrap(), path.clone()),
+        Err(BindError::AlreadyInUse)
+    ));
+    let mut client = SocketClient::connect(&path);
+    client.sync(&mut event_loop, &mut 0);
+    drop(event_loop);
+    client.assert_closed();
+
+    fs::write(&path, b"existing file").unwrap();
+    assert!(matches!(
+        WaylandSource::bind_absolute(WaylandServer::new().unwrap(), path.clone()),
+        Err(BindError::AlreadyInUse)
+    ));
+    assert_eq!(fs::read(&path).unwrap(), b"existing file");
+    fs::remove_file(&path).unwrap();
+    let target = directory.path().join("missing");
+    symlink(&target, &path).unwrap();
+    assert!(matches!(
+        WaylandSource::bind_absolute(WaylandServer::new().unwrap(), path.clone()),
+        Err(BindError::AlreadyInUse)
+    ));
+    assert_eq!(fs::read_link(&path).unwrap(), target);
+}
+
+#[test]
+fn listener_survives_disable_enable_and_update_then_cleans_up_on_source_removal() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("wayland-test");
+    let mut event_loop = EventLoop::<usize>::try_new().unwrap();
+    let handle = event_loop.handle();
+    let registration = handle
+        .insert_source(bind(&path), |_, _, calls| {
+            *calls += 1;
+            Ok(PostAction::Continue)
+        })
+        .unwrap();
+    handle.disable(&registration).unwrap();
+    let mut client = SocketClient::connect(&path);
+    client.connection.flush().unwrap();
+    let mut calls = 0;
+    event_loop.dispatch(Duration::ZERO, &mut calls).unwrap();
+    assert_eq!(calls, 0);
+    handle.enable(&registration).unwrap();
+    client.sync(&mut event_loop, &mut calls);
+    client.surface().commit();
+    client.sync(&mut event_loop, &mut calls);
+    handle.update(&registration).unwrap();
+    let mut second = SocketClient::connect(&path);
+    second.sync(&mut event_loop, &mut calls);
+
+    handle.remove(registration);
+    client.assert_closed();
+    second.assert_closed();
+    assert!(!path.exists());
+    assert!(!path.with_extension("lock").exists());
+    // A still-live loop must not retain either descriptor after removal.
+    let before_idle = calls;
+    event_loop.dispatch(Duration::ZERO, &mut calls).unwrap();
+    assert_eq!(calls, before_idle);
+    drop(bind(&path));
+    assert!(!path.exists());
+}
