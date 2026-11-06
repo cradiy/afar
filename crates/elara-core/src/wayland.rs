@@ -32,6 +32,7 @@ use smithay::{
 mod frame;
 mod render;
 mod source;
+mod transport;
 
 pub use source::WaylandSource;
 
@@ -50,10 +51,11 @@ pub struct SurfaceContent {
 
 /// Owns Wayland connections and live surface identities on the compositor thread.
 pub struct WaylandServer {
+    transport: transport::Transport,
     listener: Option<Generic<ListeningSocket>>,
     display: Display<State>,
     state: State,
-    disconnected_client: Arc<Mutex<Option<ClientId>>>,
+    disconnected_clients: Arc<Mutex<Vec<ClientId>>>,
     accepting_clients: bool,
 }
 
@@ -61,16 +63,18 @@ impl WaylandServer {
     /// Registers compositor v5, subcompositor v1, and SHM v2 with the two required formats.
     pub fn new() -> Result<Self, InitError> {
         let display = Display::new()?;
+        let transport = transport::Transport::new(display.as_fd()).map_err(InitError::Io)?;
         let state = State {
             compositor: CompositorState::new::<State>(&display.handle()),
             shm: ShmState::new::<State>(&display.handle(), []),
             surfaces: HashMap::new(),
         };
         Ok(Self {
+            transport,
             listener: None,
             display,
             state,
-            disconnected_client: Arc::new(Mutex::new(None)),
+            disconnected_clients: Arc::new(Mutex::new(Vec::new())),
             accepting_clients: true,
         })
     }
@@ -83,13 +87,16 @@ impl WaylandServer {
                 "Wayland server has shut down",
             ));
         }
-        self.display.handle().insert_client(
+        let socket = stream.try_clone()?;
+        let client = self.display.handle().insert_client(
             stream,
             Arc::new(ClientState {
                 compositor: CompositorClientState::default(),
-                disconnected_client: self.disconnected_client.clone(),
+                disconnected_clients: self.disconnected_clients.clone(),
             }),
-        )
+        )?;
+        self.transport.insert(client.id(), socket);
+        Ok(client)
     }
 
     /// Dispatches readable requests and disconnects, then flushes outgoing events.
@@ -101,7 +108,9 @@ impl WaylandServer {
 
     /// Flushes outgoing events and retires clients disconnected outside dispatch.
     pub fn flush(&mut self) -> io::Result<()> {
-        self.display.flush_clients()?;
+        self.retire_disconnected_clients()?;
+        self.transport
+            .flush(&mut self.display.handle().backend_handle())?;
         self.retire_disconnected_clients()
     }
 
@@ -122,8 +131,11 @@ impl WaylandServer {
     }
 
     fn retire_disconnected_clients(&mut self) -> io::Result<()> {
-        let disconnected = self.disconnected_client.lock().unwrap().take();
-        if let Some(id) = disconnected {
+        let disconnected = std::mem::take(&mut *self.disconnected_clients.lock().unwrap());
+        for id in &disconnected {
+            self.transport.retire(id)?;
+        }
+        if let Some(id) = disconnected.into_iter().next() {
             // Single-client dispatch drains all backend destructors even when no
             // socket is readable. A killed client returns BrokenPipe; an already
             // retired identity returns InvalidInput. Both complete that cleanup.
@@ -182,7 +194,7 @@ impl Drop for WaylandServer {
 
 impl AsFd for WaylandServer {
     fn as_fd(&self) -> BorrowedFd<'_> {
-        self.display.as_fd()
+        self.transport.as_fd()
     }
 }
 
@@ -194,13 +206,12 @@ struct State {
 
 struct ClientState {
     compositor: CompositorClientState,
-    disconnected_client: Arc<Mutex<Option<ClientId>>>,
+    disconnected_clients: Arc<Mutex<Vec<ClientId>>>,
 }
 
 impl ClientData for ClientState {
     fn disconnected(&self, id: ClientId, _reason: DisconnectReason) {
-        // One notification is sufficient: dispatch drains all retired clients.
-        self.disconnected_client.lock().unwrap().get_or_insert(id);
+        self.disconnected_clients.lock().unwrap().push(id);
     }
 }
 

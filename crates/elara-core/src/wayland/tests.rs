@@ -52,6 +52,14 @@ impl TestClient {
 
     fn attach(server: &mut WaylandServer) -> Self {
         let (server_socket, socket) = UnixStream::pair().unwrap();
+        Self::from_sockets(server, server_socket, socket)
+    }
+
+    fn from_sockets(
+        server: &mut WaylandServer,
+        server_socket: UnixStream,
+        socket: UnixStream,
+    ) -> Self {
         let server_socket_identity =
             fs::read_link(format!("/proc/self/fd/{}", server_socket.as_raw_fd())).unwrap();
         let client = server.insert_client(server_socket).unwrap();

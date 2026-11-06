@@ -4,6 +4,7 @@ use smithay::reexports::calloop::{self, Dispatcher, EventLoop, PostAction, ping:
 
 use super::*;
 
+mod backpressure;
 mod listener;
 
 #[test]
