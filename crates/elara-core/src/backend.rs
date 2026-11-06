@@ -116,6 +116,41 @@ impl NestedOutput {
         self.composition.invalidate();
     }
 
+    /// Applies host size and close notifications to output admission. The owner
+    /// still handles input and redraw events and retains completion sources.
+    /// A resized output cannot bypass an in-flight frame; zero size suspends
+    /// rendering, and restoring it requires a repaint even at the old size.
+    pub fn handle_event(&mut self, event: &winit::WinitEvent, schedule: &mut OutputSchedule) {
+        let wake = match event {
+            winit::WinitEvent::Resized { size, .. } if size.w <= 0 || size.h <= 0 => {
+                self.invalidate();
+                schedule.suspend();
+                false
+            }
+            winit::WinitEvent::Resized { size, scale_factor } => {
+                let resumed = schedule.resume();
+                let geometry = OutputGeometry {
+                    size: *size,
+                    scale: (*scale_factor).into(),
+                    ..self.rendered_geometry
+                };
+                if geometry != self.rendered_geometry {
+                    schedule.request_update() || resumed
+                } else {
+                    resumed
+                }
+            }
+            winit::WinitEvent::CloseRequested => {
+                schedule.close();
+                false
+            }
+            _ => false,
+        };
+        if wake {
+            self.window().request_redraw();
+        }
+    }
+
     /// Composes and submits only damaged frames. A zero-sized host target is
     /// suspended (`None`); it must not be resized or submitted to EGL.
     /// Rendering never waits for GPU completion or emits client frame callbacks.

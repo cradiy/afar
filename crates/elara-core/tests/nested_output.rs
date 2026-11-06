@@ -210,6 +210,7 @@ fn check_gpu_pixels(
 struct Runtime {
     output: NestedOutput,
     redraws: usize,
+    resize_events: usize,
     output_updates: usize,
     completed_scene: Option<Vec<WaylandSurfaceRenderElement<GlesRenderer>>>,
     schedule: OutputSchedule,
@@ -275,6 +276,35 @@ fn wait_for_redraw(event_loop: &mut EventLoop<Runtime>, runtime: &mut Runtime, p
     }
 }
 
+fn resize_output(
+    event_loop: &mut EventLoop<Runtime>,
+    runtime: &mut Runtime,
+    elements: &[WaylandSurfaceRenderElement<GlesRenderer>],
+    clear: Color32F,
+) -> NestedFrame {
+    let previous = runtime.output.geometry();
+    let previous_events = runtime.resize_events;
+    let window = runtime.output.window();
+    window.set_resizable(true);
+    window.set_min_surface_size(None);
+    window.set_max_surface_size(None);
+    window.set_maximized(true);
+    // Submit the relaxed size hints and keep this frame admitted while the
+    // host responds to the maximize request with its chosen geometry.
+    let frame = render_scene(runtime, elements, clear);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while runtime.resize_events == previous_events || runtime.output.geometry() == previous {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .unwrap_or_else(|| panic!(
+                "window resize did not reach the host event source: {previous:?} -> {:?}, events {previous_events} -> {}",
+                runtime.output.geometry(), runtime.resize_events,
+            ));
+        event_loop.dispatch(remaining, runtime).unwrap();
+    }
+    frame
+}
+
 fn retire_scene(
     event_loop: &mut EventLoop<Runtime>,
     runtime: &mut Runtime,
@@ -306,6 +336,25 @@ fn retire_scene(
     runtime.completed_scene.take().unwrap()
 }
 
+fn settle_output(
+    event_loop: &mut EventLoop<Runtime>,
+    runtime: &mut Runtime,
+    mut elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>>,
+    clear: Color32F,
+) -> Vec<WaylandSurfaceRenderElement<GlesRenderer>> {
+    for _ in 0..8 {
+        event_loop
+            .dispatch(Duration::from_millis(100), runtime)
+            .unwrap();
+        let frame = render_scene(runtime, &elements, clear);
+        elements = retire_scene(event_loop, runtime, frame.sync, elements);
+        if !frame.submitted {
+            return elements;
+        }
+    }
+    panic!("unchanged output did not stop submitting with buffer age");
+}
+
 fn main() {
     // This target runs on the main thread and requires an explicit Wayland/EGL
     // session. It is opt-in so ordinary tests never open a host window.
@@ -320,17 +369,19 @@ fn main() {
     event_loop
         .handle()
         .insert_source(events, |event, _, runtime| {
+            runtime.output.handle_event(&event, &mut runtime.schedule);
             if matches!(event, WinitEvent::Redraw) {
                 runtime.redraws += 1;
             }
-            if matches!(event, WinitEvent::CloseRequested) {
-                runtime.schedule.close();
+            if matches!(event, WinitEvent::Resized { .. }) {
+                runtime.resize_events += 1;
             }
         })
         .unwrap();
     let mut runtime = Runtime {
         output,
         redraws: 0,
+        resize_events: 0,
         output_updates: 0,
         completed_scene: None,
         schedule: OutputSchedule::new(),
@@ -387,23 +438,8 @@ fn main() {
     let first = render_scene(&mut runtime, &elements, clear);
     assert!(first.submitted);
     assert!(first.states.element_was_presented(elements[0].id().clone()));
-    let mut elements = retire_scene(&mut event_loop, &mut runtime, first.sync, elements);
-    let mut idle = false;
-    for _ in 0..8 {
-        event_loop
-            .dispatch(Duration::from_millis(100), &mut runtime)
-            .unwrap();
-        let frame = render_scene(&mut runtime, &elements, clear);
-        elements = retire_scene(&mut event_loop, &mut runtime, frame.sync, elements);
-        if !frame.submitted {
-            idle = true;
-            break;
-        }
-    }
-    assert!(
-        idle,
-        "unchanged output did not stop submitting with buffer age"
-    );
+    let elements = retire_scene(&mut event_loop, &mut runtime, first.sync, elements);
+    let mut elements = settle_output(&mut event_loop, &mut runtime, elements, clear);
     check_gpu_pixels(runtime.output.renderer(), &elements);
     let after_offscreen = render_scene(&mut runtime, &elements, clear);
     elements = retire_scene(
@@ -424,6 +460,17 @@ fn main() {
         runtime.redraws, before_idle,
         "idle output kept requesting redraws"
     );
+
+    runtime.output.invalidate();
+    let resizing = resize_output(&mut event_loop, &mut runtime, &elements, clear);
+    assert!(resizing.submitted);
+    assert_eq!(releases.load(Ordering::Relaxed), 0);
+    let before_resize_redraw = runtime.redraws;
+    elements = retire_scene(&mut event_loop, &mut runtime, resizing.sync, elements);
+    wait_for_redraw(&mut event_loop, &mut runtime, before_resize_redraw);
+    let resized = render_scene(&mut runtime, &elements, clear);
+    assert!(resized.submitted, "resized target was not repainted");
+    elements = retire_scene(&mut event_loop, &mut runtime, resized.sync, elements);
 
     runtime.output.invalidate();
     assert!(runtime.schedule.begin_frame());
@@ -448,18 +495,48 @@ fn main() {
     let recovered = render_scene(&mut runtime, &elements, clear);
     assert!(recovered.submitted, "failed draw left stale damage history");
     elements = retire_scene(&mut event_loop, &mut runtime, recovered.sync, elements);
+    elements = settle_output(&mut event_loop, &mut runtime, elements, clear);
 
-    runtime.schedule.suspend();
+    // Inject the zero-size boundary because Wayland hosts can clamp their
+    // windows to a positive minimum instead of delivering a zero-size configure.
+    let geometry = runtime.output.geometry();
+    runtime.output.handle_event(
+        &WinitEvent::Resized {
+            size: (0, 0).into(),
+            scale_factor: geometry.scale.x,
+        },
+        &mut runtime.schedule,
+    );
     assert!(!runtime.schedule.begin_frame());
-    runtime.output.invalidate();
     let before_resume = runtime.redraws;
-    assert!(runtime.schedule.resume());
-    runtime.output.window().request_redraw();
+    runtime.output.handle_event(
+        &WinitEvent::Resized {
+            size: geometry.size,
+            scale_factor: geometry.scale.x,
+        },
+        &mut runtime.schedule,
+    );
     wait_for_redraw(&mut event_loop, &mut runtime, before_resume);
     assert!(!runtime.schedule.resume());
     let repaint = render_scene(&mut runtime, &elements, clear);
     let elements = retire_scene(&mut event_loop, &mut runtime, repaint.sync, elements);
     assert!(repaint.submitted);
+    let elements = settle_output(&mut event_loop, &mut runtime, elements, clear);
+    let before_duplicate = runtime.redraws;
+    runtime.output.handle_event(
+        &WinitEvent::Resized {
+            size: geometry.size,
+            scale_factor: geometry.scale.x,
+        },
+        &mut runtime.schedule,
+    );
+    event_loop
+        .dispatch(Duration::from_millis(50), &mut runtime)
+        .unwrap();
+    assert_eq!(
+        runtime.redraws, before_duplicate,
+        "unchanged resize woke idle output"
+    );
 
     surface.attach(None, 0, 0);
     surface.commit();
@@ -579,7 +656,17 @@ fn main() {
     let closing = render_scene(&mut runtime, &clear_scene, clear);
     assert!(closing.submitted);
     assert!(!runtime.schedule.request_update());
-    runtime.schedule.close();
+    runtime
+        .output
+        .handle_event(&WinitEvent::CloseRequested, &mut runtime.schedule);
+    let geometry = runtime.output.geometry();
+    runtime.output.handle_event(
+        &WinitEvent::Resized {
+            size: (geometry.size.w + 96, geometry.size.h).into(),
+            scale_factor: geometry.scale.x,
+        },
+        &mut runtime.schedule,
+    );
     let clear_scene = retire_scene(&mut event_loop, &mut runtime, closing.sync, clear_scene);
     drop(clear_scene);
     assert!(!runtime.schedule.resume());
@@ -603,6 +690,6 @@ fn main() {
     drop(dispatcher);
     drop(runtime);
     println!(
-        "passed: SHM GPU pixels, offscreen buffer-age preservation, single-frame admission, asynchronous completion, failed-draw recovery, callback snapshot pacing, idle, suspend/resume, protocol-driven redraw, close and teardown"
+        "passed: SHM GPU pixels, offscreen buffer-age preservation, single-frame admission, asynchronous completion, host resize while in flight, failed-draw recovery, callback snapshot pacing, idle, injected zero-size suspend/resume and close, protocol-driven redraw and teardown"
     );
 }
