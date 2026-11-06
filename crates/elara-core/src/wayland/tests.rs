@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
     sync::{
         Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -18,7 +18,8 @@ use smithay::{
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop,
     protocol::{
-        wl_callback, wl_compositor, wl_registry, wl_subcompositor, wl_subsurface, wl_surface,
+        wl_buffer, wl_callback, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_subcompositor,
+        wl_subsurface, wl_surface,
     },
 };
 
@@ -38,6 +39,8 @@ struct TestClient {
 struct Probe {
     compositor: Option<wl_compositor::WlCompositor>,
     subcompositor: Option<wl_subcompositor::WlSubcompositor>,
+    shm: Option<wl_shm::WlShm>,
+    formats: Vec<wl_shm::Format>,
 }
 
 impl TestClient {
@@ -170,9 +173,38 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
             match interface.as_str() {
                 "wl_compositor" => state.compositor = Some(registry.bind(name, 5, qh, ())),
                 "wl_subcompositor" => state.subcompositor = Some(registry.bind(name, 1, qh, ())),
+                "wl_shm" => state.shm = Some(registry.bind(name, 2, qh, ())),
                 _ => {}
             }
         }
+    }
+}
+
+impl Dispatch<wl_shm::WlShm, ()> for Probe {
+    fn event(
+        state: &mut Self,
+        _: &wl_shm::WlShm,
+        event: wl_shm::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_shm::Event::Format { format } = event {
+            state.formats.push(format.into_result().unwrap());
+        }
+    }
+}
+
+impl Dispatch<wl_buffer::WlBuffer, Arc<AtomicUsize>> for Probe {
+    fn event(
+        _: &mut Self,
+        _: &wl_buffer::WlBuffer,
+        _: wl_buffer::Event,
+        releases: &Arc<AtomicUsize>,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        releases.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -193,6 +225,9 @@ delegate_noop!(Probe: wl_compositor::WlCompositor);
 delegate_noop!(Probe: wl_subcompositor::WlSubcompositor);
 delegate_noop!(Probe: wl_surface::WlSurface);
 delegate_noop!(Probe: wl_subsurface::WlSubsurface);
+delegate_noop!(Probe: wl_shm_pool::WlShmPool);
+
+mod shm;
 
 #[test]
 fn destroyed_identity_does_not_resolve_after_protocol_id_reuse() {
