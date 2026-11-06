@@ -133,21 +133,20 @@ impl NestedOutput {
             return Ok(None);
         }
         // The previous EGL target's age cannot describe a resized surface.
-        let age = if geometry != self.rendered_geometry {
+        let geometry_changed = geometry != self.rendered_geometry;
+        if geometry_changed {
             self.composition.configure(geometry);
             self.rendered_geometry = geometry;
-            0
-        } else {
-            self.graphics.buffer_age().unwrap_or(0)
-        };
+        }
         let rendered = {
-            let (renderer, mut target) = match self.graphics.bind() {
+            let (renderer, mut target, age) = match self.graphics.bind() {
                 Ok(target) => target,
                 Err(error) => {
                     self.composition.invalidate();
                     return Err(NestedRenderError::Bind(error));
                 }
             };
+            let age = if geometry_changed { 0 } else { age };
             match self
                 .composition
                 .render(renderer, &mut target, age, elements, clear_color)

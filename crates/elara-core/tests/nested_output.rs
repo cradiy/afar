@@ -404,6 +404,18 @@ fn main() {
         idle,
         "unchanged output did not stop submitting with buffer age"
     );
+    check_gpu_pixels(runtime.output.renderer(), &elements);
+    let after_offscreen = render_scene(&mut runtime, &elements, clear);
+    elements = retire_scene(
+        &mut event_loop,
+        &mut runtime,
+        after_offscreen.sync,
+        elements,
+    );
+    assert!(
+        !after_offscreen.submitted,
+        "offscreen rendering lost the unchanged window's buffer age"
+    );
     let before_idle = runtime.redraws;
     event_loop
         .dispatch(Duration::from_millis(50), &mut runtime)
@@ -591,6 +603,6 @@ fn main() {
     drop(dispatcher);
     drop(runtime);
     println!(
-        "passed: SHM GPU pixels, single-frame admission, asynchronous completion, failed-draw recovery, callback snapshot pacing, idle, suspend/resume, protocol-driven redraw, close and teardown"
+        "passed: SHM GPU pixels, offscreen buffer-age preservation, single-frame admission, asynchronous completion, failed-draw recovery, callback snapshot pacing, idle, suspend/resume, protocol-driven redraw, close and teardown"
     );
 }
