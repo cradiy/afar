@@ -20,6 +20,7 @@ use super::WaylandServer;
 pub struct WaylandEvent {
     pub requests: usize,
     pub output_update: bool,
+    pub xwayland_update: bool,
 }
 
 /// Owns a Wayland server registered with the compositor's Calloop event loop.
@@ -104,13 +105,16 @@ impl EventSource for WaylandSource {
         F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
     {
         if self.output_token == Some(token) {
-            if !self.server.take_output_update() {
+            let output_update = self.server.take_output_update();
+            let xwayland_update = std::mem::take(&mut self.server.xwayland.update);
+            if !output_update && !xwayland_update {
                 return Ok(PostAction::Continue);
             }
             let action = callback(
                 WaylandEvent {
                     requests: 0,
-                    output_update: true,
+                    output_update,
+                    xwayland_update,
                 },
                 &mut self.server,
             )?;
@@ -132,10 +136,12 @@ impl EventSource for WaylandSource {
         let server = &mut self.server;
         self.readiness.process_events(readiness, token, |_, _| {
             let dispatched = server.display.dispatch_clients(&mut server.state)?;
+            server.drive_xwayland()?;
             server.resolve_acquires()?;
             let event = WaylandEvent {
                 requests: dispatched,
                 output_update: server.take_output_update(),
+                xwayland_update: std::mem::take(&mut server.xwayland.update),
             };
             let action = callback(event, server)?;
             server.flush()?;
@@ -179,12 +185,14 @@ impl EventSource for WaylandSource {
         self.server.flush()?;
         // Flush or another source can retire surfaces without incoming requests.
         // Deliver their update through Calloop before it blocks on socket I/O.
-        Ok(self.server.state.output_update.then(|| {
-            (
-                Readiness::EMPTY,
-                self.output_token
-                    .expect("registered Wayland source has an output token"),
-            )
-        }))
+        Ok(
+            (self.server.state.output_update || self.server.xwayland.update).then(|| {
+                (
+                    Readiness::EMPTY,
+                    self.output_token
+                        .expect("registered Wayland source has an output token"),
+                )
+            }),
+        )
     }
 }

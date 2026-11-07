@@ -20,7 +20,7 @@ use smithay::{
     },
 };
 
-use super::{ClientState, State, WaylandServer, WlSurface};
+use super::{State, WaylandServer, WlSurface};
 
 /// Import capabilities of one live renderer. Feedback advertises sampling only.
 pub struct DmabufCapabilities {
@@ -183,10 +183,7 @@ impl WaylandServer {
             if pending.notifier.successful::<State>().is_ok() {
                 accepted += 1;
                 pending.barrier.signal();
-                client
-                    .get_data::<ClientState>()
-                    .unwrap()
-                    .compositor
+                super::xwayland::compositor_state(&client)
                     .blocker_cleared(&mut self.state, &self.display.handle());
             }
         }

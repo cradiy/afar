@@ -285,6 +285,7 @@ delegate_noop!(Probe: wl_shm_pool::WlShmPool);
 
 mod shm;
 mod source;
+mod xwayland;
 
 #[test]
 fn destroyed_identity_does_not_resolve_after_protocol_id_reuse() {

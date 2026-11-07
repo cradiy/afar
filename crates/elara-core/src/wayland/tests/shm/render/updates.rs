@@ -114,7 +114,8 @@ fn output_updates_are_delivered_once_even_when_shutdown_has_no_incoming_request(
         events,
         [WaylandEvent {
             requests: 0,
-            output_update: true
+            output_update: true,
+            xwayland_update: false,
         }]
     );
     events.clear();
@@ -147,7 +148,8 @@ fn output_updates_are_delivered_once_even_when_shutdown_has_no_incoming_request(
         events,
         [WaylandEvent {
             requests: 0,
-            output_update: true
+            output_update: true,
+            xwayland_update: false,
         }]
     );
     events.clear();

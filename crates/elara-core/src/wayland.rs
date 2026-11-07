@@ -57,6 +57,7 @@ mod syncobj;
 mod transport;
 mod window;
 mod window_mode;
+mod xwayland;
 
 pub use dmabuf::DmabufCapabilities;
 pub use frame::FrameCallbacks;
@@ -68,6 +69,7 @@ pub use source::{WaylandEvent, WaylandSource};
 pub use syncobj::ExplicitSyncCapabilities;
 pub use window::{Window, WindowId};
 pub use window_mode::WindowMode;
+pub use xwayland::{XWaylandEvent, XWaylandExit, XWaylandOptions, XWaylandStatus};
 
 /// A coherent metadata snapshot that holds its committed buffer for a consumer.
 /// Pixel storage remains shared; this does not copy the image.
@@ -90,6 +92,7 @@ pub struct WaylandServer {
     state: State,
     disconnected_clients: Arc<Mutex<Vec<ClientId>>>,
     accepting_clients: bool,
+    xwayland: xwayland::Integration,
 }
 
 #[derive(Debug)]
@@ -200,6 +203,7 @@ impl WaylandServer {
             state,
             disconnected_clients: Arc::new(Mutex::new(Vec::new())),
             accepting_clients: true,
+            xwayland: xwayland::Integration::new(),
         })
     }
 
@@ -253,6 +257,7 @@ impl WaylandServer {
     /// Flushes outgoing events and retires clients disconnected outside dispatch.
     pub fn flush(&mut self) -> io::Result<()> {
         self.retire_disconnected_clients()?;
+        self.drive_xwayland()?;
         self.state.refresh_input_method();
         self.state.refresh_drag();
         if self.state.input_method.pointer_dirty {
@@ -270,6 +275,7 @@ impl WaylandServer {
     /// holds remain valid. Repeated shutdown is harmless; it cannot be resumed.
     pub fn shutdown(&mut self) -> io::Result<()> {
         self.accepting_clients = false;
+        self.stop_xwayland()?;
         self.remove_output();
         self.disable_dmabuf();
         self.state.keyboard_activity = InputActivity::Closed;
@@ -289,7 +295,10 @@ impl WaylandServer {
     }
 
     fn retire_disconnected_clients(&mut self) -> io::Result<()> {
-        let disconnected = std::mem::take(&mut *self.disconnected_clients.lock().unwrap());
+        let mut disconnected = std::mem::take(&mut *self.disconnected_clients.lock().unwrap());
+        if let Some(id) = self.retire_xwayland_connection() {
+            disconnected.push(id);
+        }
         if !disconnected.is_empty() {
             self.state
                 .dmabuf
@@ -420,10 +429,7 @@ impl CompositorHandler for State {
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
-        &client
-            .get_data::<ClientState>()
-            .expect("all clients are inserted with ClientState")
-            .compositor
+        xwayland::compositor_state(client)
     }
 
     fn new_surface(&mut self, surface: &WlSurface) {

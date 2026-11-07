@@ -12,7 +12,7 @@ use smithay::{
     },
 };
 
-use super::{ClientState, State, WaylandServer, WlSurface};
+use super::{State, WaylandServer, WlSurface};
 
 /// Verified timeline and eventfd support on the DMA-BUF renderer's device.
 pub struct ExplicitSyncCapabilities {
@@ -197,10 +197,7 @@ impl WaylandServer {
             // their callbacks may destroy other surfaces in this batch.
             epoll::delete(&self.state.syncobj.poll, &wait.fd)?;
             wait.barrier.signal();
-            wait.client
-                .get_data::<ClientState>()
-                .unwrap()
-                .compositor
+            super::xwayland::compositor_state(&wait.client)
                 .blocker_cleared(&mut self.state, &self.display.handle());
         }
         Ok(())

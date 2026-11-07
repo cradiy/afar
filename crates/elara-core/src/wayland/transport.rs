@@ -54,6 +54,21 @@ impl Transport {
         );
     }
 
+    pub(super) fn watch(&self, fd: BorrowedFd<'_>) -> io::Result<()> {
+        epoll::add(
+            &self.poll,
+            fd,
+            epoll::EventData::new_u64(0),
+            epoll::EventFlags::IN,
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn unwatch(&self, fd: BorrowedFd<'_>) -> io::Result<()> {
+        epoll::delete(&self.poll, fd)?;
+        Ok(())
+    }
+
     pub(super) fn retire(&mut self, id: &ClientId) -> io::Result<()> {
         if let Some(client) = self.clients.remove(id)
             && client.waiting_for_write
