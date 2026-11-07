@@ -26,15 +26,15 @@ impl WaylandServer {
     }
 
     /// Changes keyboard focus without changing placement or stacking. Only a
-    /// mapped, placed role is eligible. A stale or ineligible target leaves the
-    /// current focus unchanged. Returns whether focus changed. Held keys remain
+    /// mapped, placed native role is eligible. A stale or ineligible target
+    /// leaves the current focus unchanged. Returns whether focus changed. Held keys remain
     /// on the seat and are included in the new client's enter state.
     pub fn set_keyboard_focus(&mut self, target: Option<&WindowId>) -> bool {
         if let Some(id) = target
             && (self.state.keyboard_activity != InputActivity::Enabled
                 || !self
                     .window(id)
-                    .is_some_and(|window| window.location.is_some()))
+                    .is_some_and(|window| window.location.is_some() && window.native().is_some()))
         {
             return false;
         }
@@ -146,7 +146,7 @@ impl State {
         }
         let surface = target.as_ref().map(|id| {
             self.set_window_activation(id, true);
-            self.windows[&id.surface].native.wl_surface().clone()
+            self.windows[&id.surface].surface().clone()
         });
         self.keyboard_focus = target;
         self.prepare_input_focus_change();
@@ -159,20 +159,21 @@ impl State {
 
     fn set_window_activation(&mut self, id: &WindowId, active: bool) {
         let window = &self.windows[&id.surface];
+        let native = window.native().expect("keyboard focus owns a native role");
         // Unmapping already resets role state. Destruction can leave a live
         // wl_surface while its role is dead; neither needs another configure.
-        if window.native.wl_surface().is_alive()
-            && window.native.xdg_toplevel().is_alive()
-            && window.native.is_initial_configure_sent()
+        if window.surface().is_alive()
+            && native.xdg_toplevel().is_alive()
+            && native.is_initial_configure_sent()
         {
-            window.native.with_pending_state(|state| {
+            native.with_pending_state(|state| {
                 if active {
                     state.states.set(xdg_toplevel::State::Activated);
                 } else {
                     state.states.unset(xdg_toplevel::State::Activated);
                 }
             });
-            window.native.send_pending_configure();
+            native.send_pending_configure();
         }
     }
 

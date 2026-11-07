@@ -99,7 +99,7 @@ impl State {
             return;
         }
         let Some(window) = self.windows.get(&root.id()).filter(|window| {
-            window.native == native
+            window.native() == Some(&native)
                 && window.mapped
                 && window.location.is_some()
                 && window.accepts_floating_operation()
@@ -155,6 +155,7 @@ impl State {
         };
         let delta = location - interaction.start;
         let window = self.windows.get_mut(&interaction.window.surface).unwrap();
+        let native = window.native().unwrap().clone();
         if let Some(edges) = interaction.edges {
             let mut size = interaction.initial.size;
             if edges.horizontal() {
@@ -165,17 +166,15 @@ impl State {
                 size.h = (f64::from(size.h) + if edges.top() { -delta.y } else { delta.y }).round()
                     as i32;
             }
-            let size = constrain_size(&window.native, size);
-            window
-                .native
-                .with_pending_state(|state| state.size = Some(size));
+            let size = constrain_size(&native, size);
+            native.with_pending_state(|state| state.size = Some(size));
             let resize = window.resize.as_mut().unwrap();
             if resize.in_flight.is_none() {
-                resize.in_flight = window.native.send_pending_configure();
+                resize.in_flight = native.send_pending_configure();
             }
         } else {
             window.location = Some((interaction.initial.loc.to_f64() + delta).to_i32_round());
-            let surface = window.native.wl_surface().clone();
+            let surface = window.surface().clone();
             let owner = window.id.clone();
             self.refresh_window_popups(&owner);
             self.refresh_input_popup();
@@ -191,21 +190,18 @@ impl State {
         };
         if let Some(window) = self.windows.get_mut(&interaction.window.surface)
             && window.id == interaction.window
+            && let Some(native) = window.native().cloned()
             && let Some(resize) = &mut window.resize
         {
-            if window.mapped
-                && window.native.wl_surface().is_alive()
-                && window.native.xdg_toplevel().is_alive()
-            {
-                let size = window
-                    .native
+            if window.mapped && native.wl_surface().is_alive() && native.xdg_toplevel().is_alive() {
+                let size = native
                     .with_pending_state(|state| state.size)
-                    .map(|size| constrain_size(&window.native, size));
-                window.native.with_pending_state(|state| {
+                    .map(|size| constrain_size(&native, size));
+                native.with_pending_state(|state| {
                     state.states.unset(xdg_toplevel::State::Resizing);
                     state.size = size;
                 });
-                resize.final_configure = Some(window.native.send_configure());
+                resize.final_configure = Some(native.send_configure());
             } else {
                 window.resize = None;
             }
@@ -226,7 +222,8 @@ impl State {
             return;
         };
         let serial = window
-            .native
+            .native()
+            .unwrap()
             .with_cached_state(|state| state.last_acked.as_ref().map(|c| c.serial));
         let Some(serial) = serial.filter(|serial| *serial >= resize.first) else {
             return;
@@ -275,6 +272,7 @@ impl State {
             return;
         };
         if let Some(window) = self.windows.get_mut(&surface.id())
+            && let Some(native) = window.native().cloned()
             && let Some(resize) = &mut window.resize
             && resize
                 .in_flight
@@ -282,12 +280,11 @@ impl State {
         {
             resize.in_flight = None;
             if resize.final_configure.is_none() {
-                let size = window
-                    .native
+                let size = native
                     .with_pending_state(|state| state.size)
-                    .map(|size| constrain_size(&window.native, size));
-                window.native.with_pending_state(|state| state.size = size);
-                resize.in_flight = window.native.send_pending_configure();
+                    .map(|size| constrain_size(&native, size));
+                native.with_pending_state(|state| state.size = size);
+                resize.in_flight = native.send_pending_configure();
             }
         }
     }

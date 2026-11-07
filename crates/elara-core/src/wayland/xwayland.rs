@@ -21,10 +21,7 @@ use std::{
     io::{self, Write},
     os::{
         fd::{AsFd, OwnedFd},
-        unix::{
-            fs::{OpenOptionsExt, PermissionsExt},
-            net::UnixStream,
-        },
+        unix::fs::{OpenOptionsExt, PermissionsExt},
     },
     path::PathBuf,
     process::{Command, ExitStatus, Stdio},
@@ -53,13 +50,13 @@ pub enum XWaylandExit {
     StartupFailed(String),
     ConnectionClosed,
     Unexpected,
+    WindowManagerFailed(String),
 }
 #[derive(Debug)]
 pub enum XWaylandEvent {
     Ready {
         display: String,
         xauthority: PathBuf,
-        xwm_connection: UnixStream,
     },
     Exited {
         status: ExitStatus,
@@ -101,8 +98,9 @@ pub(super) struct Session {
     poll: OwnedFd,
     pub(super) _pidfd: OwnedFd,
     timer: OwnedFd,
+    xwm: Option<super::xwm::Runtime>,
     process: XWayland,
-    client: ClientId,
+    client: Client,
     pub connected: bool,
     authentication: Arc<Authentication>,
     phase: XWaylandStatus,
@@ -110,7 +108,9 @@ pub(super) struct Session {
 }
 impl Session {
     fn remove_startup_sources(&self) -> io::Result<()> {
-        epoll::delete(&self.poll, self.process.poll_fd())?;
+        if self.xwm.is_none() {
+            epoll::delete(&self.poll, self.process.poll_fd())?;
+        }
         epoll::delete(&self.poll, &self.timer)?;
         Ok(())
     }
@@ -193,6 +193,10 @@ impl WaylandServer {
         }
         let timeout = Timespec::try_from(options.startup_timeout).map_err(io::Error::other)?;
         let authentication = Arc::new(Authentication::new(&options.runtime_directory)?);
+        self.state.xwayland_shell =
+            Some(smithay::wayland::xwayland_shell::XWaylandShellState::new::<
+                super::State,
+            >(&self.display.handle()));
         let mut command = Command::new(options.executable);
         command
             .env_clear()
@@ -204,7 +208,7 @@ impl WaylandServer {
             .stdout(Stdio::null())
             .stderr(options.stderr);
         let files = authentication.clone();
-        let (mut process, client) = XWayland::spawn_with_command(
+        let spawned = XWayland::spawn_with_command(
             &self.display.handle(),
             None,
             command,
@@ -212,7 +216,14 @@ impl WaylandServer {
             move |data| {
                 data.insert_if_missing_threadsafe(|| files);
             },
-        )?;
+        );
+        let (mut process, client) = match spawned {
+            Ok(value) => value,
+            Err(error) => {
+                self.remove_xwayland_shell();
+                return Err(error);
+            }
+        };
         let client_id = client.id();
         let setup = (|| -> io::Result<Session> {
             let poll = epoll::create(epoll::CreateFlags::CLOEXEC)?;
@@ -254,7 +265,8 @@ impl WaylandServer {
                 _pidfd: pidfd,
                 timer,
                 process,
-                client: client.id(),
+                client: client.clone(),
+                xwm: None,
                 connected: true,
                 authentication,
                 phase: XWaylandStatus::Starting,
@@ -266,6 +278,7 @@ impl WaylandServer {
             Err(error) => {
                 self.disconnected_clients.lock().unwrap().push(client_id);
                 self.retire_disconnected_clients()?;
+                self.remove_xwayland_shell();
                 return Err(error);
             }
         }
@@ -286,9 +299,17 @@ impl WaylandServer {
         let session = self.xwayland.session.as_mut()?;
         if session.connected && session.process.is_disconnected() {
             session.connected = false;
-            Some(session.client.clone())
+            Some(session.client.id())
         } else {
             None
+        }
+    }
+
+    fn remove_xwayland_shell(&mut self) {
+        if let Some(shell) = self.state.xwayland_shell.take() {
+            self.display
+                .handle()
+                .remove_global::<super::State>(shell.global());
         }
     }
 
@@ -300,7 +321,7 @@ impl WaylandServer {
             let mut events = [epoll::Event {
                 flags: epoll::EventFlags::empty(),
                 data: epoll::EventData::new_u64(0),
-            }; 3];
+            }; 4];
             let count = loop {
                 match epoll::wait(&session.poll, &mut events, Some(&Timespec::default())) {
                     Err(rustix::io::Errno::INTR) => continue,
@@ -327,13 +348,16 @@ impl WaylandServer {
                 } else if events[..count].iter().any(|event| event.data.u64() == 1) {
                     match session.process.take_socket() {
                         Ok(Some(xwm_connection)) => {
-                            session.remove_startup_sources()?;
-                            session.phase = XWaylandStatus::Ready;
-                            self.xwayland.publish(XWaylandEvent::Ready {
-                                display: format!(":{}", session.process.display_number()),
-                                xauthority: session.authentication.path(),
-                                xwm_connection,
-                            });
+                            let runtime =
+                                super::xwm::Runtime::new(xwm_connection, session.client.clone())?;
+                            epoll::add(
+                                &session.poll,
+                                runtime.event_loop.as_fd(),
+                                epoll::EventData::new_u64(4),
+                                epoll::EventFlags::IN,
+                            )?;
+                            epoll::delete(&session.poll, session.process.poll_fd())?;
+                            session.xwm = Some(runtime);
                         }
                         Ok(None) => (),
                         Err(error) => {
@@ -341,6 +365,27 @@ impl WaylandServer {
                         }
                     }
                 }
+            }
+            if session.phase != XWaylandStatus::Stopping
+                && let Some(runtime) = session.xwm.as_mut()
+            {
+                match runtime.dispatch(&mut self.state, &self.display.handle()) {
+                    Ok(true) => {
+                        session.remove_startup_sources()?;
+                        session.phase = XWaylandStatus::Ready;
+                        self.xwayland.publish(XWaylandEvent::Ready {
+                            display: format!(":{}", session.process.display_number()),
+                            xauthority: session.authentication.path(),
+                        });
+                    }
+                    Ok(false) => (),
+                    Err(error) => {
+                        session.stop(XWaylandExit::WindowManagerFailed(error.to_string()))?
+                    }
+                }
+            }
+            if let Some(error) = self.state.xwm_error.take() {
+                session.stop(XWaylandExit::WindowManagerFailed(error))?;
             }
             if !session.connected {
                 session.stop(XWaylandExit::ConnectionClosed)?;
@@ -353,13 +398,30 @@ impl WaylandServer {
                 self.display
                     .handle()
                     .backend_handle()
-                    .kill_client(session.client.clone(), DisconnectReason::ConnectionClosed);
+                    .kill_client(session.client.id(), DisconnectReason::ConnectionClosed);
                 self.disconnected_clients
                     .lock()
                     .unwrap()
-                    .push(session.client.clone());
+                    .push(session.client.id());
+                // Tear down protocol sources before releasing the XWM record.
+                session.xwm.take();
+                let surfaces: Vec<_> = self
+                    .state
+                    .windows
+                    .values()
+                    .filter(|window| window.x11().is_some())
+                    .map(|window| window.id.surface.clone())
+                    .collect();
+                for surface in surfaces {
+                    self.state.remove_window(&surface);
+                }
+                self.state.xwm.take();
+                self.state.x11_ids.clear();
+                self.state.xwm_setup.take();
+                self.state.xwm_error.take();
                 drop(session);
                 self.retire_disconnected_clients()?;
+                self.remove_xwayland_shell();
                 self.xwayland
                     .publish(XWaylandEvent::Exited { status, reason });
                 Ok(())

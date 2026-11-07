@@ -240,6 +240,12 @@ pub(super) fn check(
             .unwrap()
     });
     assert!(!runtime.host_cursor_visible);
+    // Host motion may arrive during the protocol round trip. Position this
+    // synthetic sample immediately before capturing its scene snapshot.
+    dispatcher
+        .as_source_mut()
+        .server_mut()
+        .pointer_motion((1.0, 0.0).into(), InputTime::now());
     let pixels = dispatcher
         .as_source_ref()
         .server()

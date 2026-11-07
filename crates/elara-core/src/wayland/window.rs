@@ -16,20 +16,35 @@ use smithay::{
 
 use super::{ObjectId, Resource, State, WaylandServer, WlSurface};
 
-/// Identifies one native toplevel role, including client and object generation.
-/// Recreating a role on the same wl_surface creates a different window identity.
+/// Identifies one native role or X11 surface association, including the Wayland
+/// client and object generation. A replacement association gets a new identity.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WindowId {
     pub(super) surface: ObjectId,
-    role: ObjectId,
+    pub(super) role: WindowRole,
 }
 
-/// One native toplevel. Protocol configure state and committed buffers remain
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum WindowRole {
+    Native(ObjectId),
+    X11(u32),
+}
+
+#[derive(Debug)]
+pub(super) enum WindowProtocol {
+    Native(ToplevelSurface),
+    X11 {
+        surface: WlSurface,
+        window: Box<smithay::xwayland::X11Surface>,
+    },
+}
+
+/// One managed window. Protocol state and committed buffers remain
 /// owned by Smithay; this record owns mapping, placement, and parent membership.
 #[derive(Debug)]
 pub struct Window {
     pub(super) id: WindowId,
-    pub(super) native: ToplevelSurface,
+    pub(super) protocol: WindowProtocol,
     pub(super) mapped: bool,
     pub(super) parent: Option<WindowId>,
     pub(super) location: Option<Point<i32, Logical>>,
@@ -38,6 +53,28 @@ pub struct Window {
 }
 
 impl Window {
+    pub(super) fn surface(&self) -> &WlSurface {
+        match &self.protocol {
+            WindowProtocol::Native(native) => native.wl_surface(),
+            WindowProtocol::X11 { surface, .. } => surface,
+        }
+    }
+    pub(super) fn native(&self) -> Option<&ToplevelSurface> {
+        match &self.protocol {
+            WindowProtocol::Native(native) => Some(native),
+            _ => None,
+        }
+    }
+    pub(super) fn x11(&self) -> Option<&smithay::xwayland::X11Surface> {
+        match &self.protocol {
+            WindowProtocol::X11 { window, .. } => Some(window),
+            _ => None,
+        }
+    }
+    pub fn x11_window_id(&self) -> Option<u32> {
+        self.x11().map(smithay::xwayland::X11Surface::window_id)
+    }
+
     pub fn id(&self) -> &WindowId {
         &self.id
     }
@@ -55,7 +92,10 @@ impl Window {
     }
 
     pub fn title(&self) -> Option<String> {
-        with_states(self.native.wl_surface(), |states| {
+        if let Some(window) = self.x11() {
+            return Some(window.title());
+        }
+        with_states(self.surface(), |states| {
             states
                 .data_map
                 .get::<XdgToplevelSurfaceData>()
@@ -68,7 +108,10 @@ impl Window {
     }
 
     pub fn app_id(&self) -> Option<String> {
-        with_states(self.native.wl_surface(), |states| {
+        if let Some(window) = self.x11() {
+            return Some(window.class());
+        }
+        with_states(self.surface(), |states| {
             states
                 .data_map
                 .get::<XdgToplevelSurfaceData>()
@@ -81,9 +124,11 @@ impl Window {
     }
 
     /// Committed client geometry hint, separate from buffer dimensions and core
-    /// scene placement. This rectangle has not been clipped to surface bounds.
+    /// scene placement. X11 has no xdg geometry hint. This rectangle has not
+    /// been clipped to surface bounds.
     pub fn geometry_hint(&self) -> Option<Rectangle<i32, Logical>> {
-        with_states(self.native.wl_surface(), |states| {
+        self.native()?;
+        with_states(self.surface(), |states| {
             states
                 .cached_state
                 .get::<SurfaceCachedState>()
@@ -105,10 +150,12 @@ impl WaylandServer {
             .filter(|window| window.id == *id)
     }
 
-    /// Suggests a floating logical content size; zero lets the client choose that
-    /// axis. Constrained modes and pending mode transitions reject owner resizing.
+    /// Suggests a floating logical content size. Zero lets a native client choose
+    /// that axis; X11 retains its current size on that axis. Constrained modes
+    /// and pending mode transitions reject owner resizing.
     /// Before the first empty commit, the hint stays pending. Otherwise returns
-    /// the sent configure serial. An acknowledgement does not change mapping or
+    /// the sent xdg configure serial. X11 configures have no Wayland serial and
+    /// return None. An acknowledgement does not change mapping or
     /// content until the client commits. Stale identities cannot target a new role.
     pub fn configure_window(&mut self, id: &WindowId, size: Size<i32, Logical>) -> Option<Serial> {
         assert!(
@@ -120,13 +167,24 @@ impl WaylandServer {
         }
         self.state.supersede_interaction(id);
         let window = self.window(id).unwrap();
-        window
-            .native
-            .with_pending_state(|state| state.size = Some(size));
-        window
-            .native
+        if let Some(x11) = window.x11().cloned() {
+            let mut rect = x11.last_configure();
+            rect.size = super::xwm::constrain_size(
+                &x11,
+                Size::from((
+                    if size.w == 0 { rect.size.w } else { size.w },
+                    if size.h == 0 { rect.size.h } else { size.h },
+                )),
+            );
+            let result = x11.configure(rect);
+            self.state.xwm_result(result);
+            return None;
+        }
+        let native = window.native().unwrap();
+        native.with_pending_state(|state| state.size = Some(size));
+        native
             .is_initial_configure_sent()
-            .then(|| window.native.send_configure())
+            .then(|| native.send_configure())
     }
 
     /// Sends the standard close request without unmapping or destroying the
@@ -135,7 +193,10 @@ impl WaylandServer {
         let Some(window) = self.window(id) else {
             return false;
         };
-        window.native.send_close();
+        if let Some(x11) = window.x11().cloned() {
+            return self.state.xwm_result(x11.close()).is_some();
+        }
+        window.native().unwrap().send_close();
         true
     }
 
@@ -186,7 +247,7 @@ impl State {
             self.windows
                 .get(&id.surface)
                 .filter(|window| window.id == *id && window.mapped)
-                .map(|window| window.native.wl_surface().clone())
+                .map(|window| window.surface().clone())
         });
         let parent = parent.filter(|_| parent_surface.is_some());
         for child in self
@@ -195,7 +256,10 @@ impl State {
             .filter(|window| window.parent.as_ref() == Some(removed))
         {
             child.parent = parent.clone();
-            with_states(child.native.wl_surface(), |states| {
+            if child.native().is_none() {
+                continue;
+            }
+            with_states(child.surface(), |states| {
                 states
                     .data_map
                     .get::<XdgToplevelSurfaceData>()
@@ -212,14 +276,20 @@ impl State {
             return;
         };
         let was_mapped = window.mapped;
-        window.mapped = window
-            .native
-            .with_cached_state(|state| state.last_acked.is_some())
-            && with_renderer_surface_state(surface, |state| state.buffer().is_some())
-                .unwrap_or(false);
+        window.mapped = match &window.protocol {
+            WindowProtocol::Native(native) => {
+                native.with_cached_state(|state| state.last_acked.is_some())
+            }
+            WindowProtocol::X11 { window, .. } => window.alive() && window.is_mapped(),
+        } && with_renderer_surface_state(surface, |state| state.buffer().is_some())
+            .unwrap_or(false);
         // A null-buffer unmap is not the fresh initial commit of a remap.
-        if !was_mapped && !window.mapped && !window.native.is_initial_configure_sent() {
-            let serial = window.native.send_configure();
+        if !was_mapped
+            && !window.mapped
+            && let Some(native) = window.native()
+            && !native.is_initial_configure_sent()
+        {
+            let serial = native.send_configure();
             self.initial_mode_configure(surface, serial);
         }
         let window = self.windows.get_mut(&surface.id()).unwrap();
@@ -236,6 +306,13 @@ impl State {
                 self.cancel_keyboard();
             }
         }
+        if self
+            .windows
+            .get(&surface.id())
+            .is_some_and(|window| window.x11().is_some() && window.mapped != was_mapped)
+        {
+            self.refresh_x11_parents();
+        }
     }
 }
 
@@ -247,13 +324,13 @@ impl XdgShellHandler for State {
     fn new_toplevel(&mut self, native: ToplevelSurface) {
         let id = WindowId {
             surface: native.wl_surface().id(),
-            role: native.xdg_toplevel().id(),
+            role: WindowRole::Native(native.xdg_toplevel().id()),
         };
         self.windows.insert(
             id.surface.clone(),
             Window {
                 id,
-                native,
+                protocol: WindowProtocol::Native(native),
                 mapped: false,
                 parent: None,
                 location: None,
@@ -268,7 +345,7 @@ impl XdgShellHandler for State {
         if self
             .windows
             .get(&id)
-            .is_some_and(|window| window.id.role == native.xdg_toplevel().id())
+            .is_some_and(|window| window.id.role == WindowRole::Native(native.xdg_toplevel().id()))
         {
             self.remove_window(&id);
             self.refresh_pointer(smithay::backend::input::InputTime::now());

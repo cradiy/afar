@@ -34,7 +34,7 @@ while os.read(0, 1):
     pass
 "#;
 
-struct Process(Child);
+pub(super) struct Process(pub(super) Child);
 impl Drop for Process {
     fn drop(&mut self) {
         // Only this fixture's process is signalled. Closing its PTY also ends
@@ -50,7 +50,7 @@ fn log(path: &Path) -> String {
     fs::read_to_string(path).unwrap()
 }
 
-fn frame(
+pub(super) fn frame(
     loop_: &mut EventLoop<Runtime>,
     runtime: &mut Runtime,
     dispatcher: &Dispatcher<'static, WaylandSource, Runtime>,
@@ -83,7 +83,7 @@ fn frame(
     scene
 }
 
-fn wait_color(
+pub(super) fn wait_color(
     loop_: &mut EventLoop<Runtime>,
     runtime: &mut Runtime,
     dispatcher: &Dispatcher<'static, WaylandSource, Runtime>,
@@ -94,20 +94,25 @@ fn wait_color(
 ) -> Vec<SceneElement<GlesRenderer>> {
     let started = Instant::now();
     let deadline = started + Duration::from_secs(5);
+    let mut observed = None;
     loop {
+        let status = process.0.try_wait().unwrap();
         assert!(
-            process.0.try_wait().unwrap().is_none() && Instant::now() < deadline,
-            "native GPU client did not produce {expected:#x}: {}",
+            status.is_none() && Instant::now() < deadline,
+            "GPU client did not produce {expected:#x}; status {status:?}, elapsed {:?}, XWayland {:?}, last pixels {observed:?}: {}",
+            started.elapsed(),
+            dispatcher.as_source_ref().server().xwayland_status(),
             log(log_path)
         );
         loop_.dispatch(Duration::from_millis(20), runtime).unwrap();
         let scene = frame(loop_, runtime, dispatcher, id);
-        if gpu_pixels(
+        let pixels = gpu_pixels(
             runtime.output.renderer(),
             &scene,
             Color32F::new(0., 0., 0., 1.),
-        ) == [expected; 4]
-        {
+        );
+        observed = Some(pixels);
+        if pixels == [expected; 4] {
             return scene;
         }
     }

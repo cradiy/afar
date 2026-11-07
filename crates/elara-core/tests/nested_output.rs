@@ -73,6 +73,8 @@ mod scaling;
 mod syncobj;
 #[path = "nested_output/window_mode.rs"]
 mod window_mode;
+#[path = "nested_output/x11_client.rs"]
+mod x11_client;
 
 #[derive(Default)]
 struct Probe {
@@ -1152,6 +1154,9 @@ fn main() {
             &window_id,
             &executable,
         );
+    }
+    if let Some(executable) = std::env::var_os("ELARA_XWAYLAND_EXECUTABLE") {
+        x11_client::check(&mut event_loop, &mut runtime, &dispatcher, &executable);
     }
     output::check(
         &mut event_loop,

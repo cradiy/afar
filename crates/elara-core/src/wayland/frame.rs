@@ -139,7 +139,7 @@ fn frame_owner(server: &WaylandServer, surface: &WlSurface) -> Option<FrameOwner
     loop {
         let parent = get_parent(&current);
         match get_role(&current) {
-            Some(XDG_TOPLEVEL_ROLE) => {
+            Some(XDG_TOPLEVEL_ROLE | smithay::wayland::xwayland_shell::XWAYLAND_SHELL_ROLE) => {
                 let window = server
                     .state
                     .windows

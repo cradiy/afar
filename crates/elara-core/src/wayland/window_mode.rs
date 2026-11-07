@@ -114,6 +114,9 @@ impl State {
             )
         });
         let window = self.windows.get_mut(id).unwrap();
+        let Some(native) = window.native().cloned() else {
+            return;
+        };
         let mode = if window.mode.fullscreen {
             WindowMode::Fullscreen
         } else if window.mode.maximized {
@@ -137,8 +140,8 @@ impl State {
             .as_ref()
             .is_some_and(|transition| transition.first.is_some())
         {
-            if reply && window.native.is_initial_configure_sent() {
-                window.native.send_configure();
+            if reply && native.is_initial_configure_sent() {
+                native.send_configure();
             }
             return;
         }
@@ -158,10 +161,10 @@ impl State {
                 None => window
                     .mode
                     .floating_size
-                    .map(|size| super::interaction::constrain_size(&window.native, size))
+                    .map(|size| super::interaction::constrain_size(&native, size))
                     .unwrap_or_else(|| (0, 0).into()),
             };
-            window.native.with_pending_state(|state| {
+            native.with_pending_state(|state| {
                 state.states.unset(xdg_toplevel::State::Maximized);
                 state.states.unset(xdg_toplevel::State::Fullscreen);
                 state.states.unset(xdg_toplevel::State::Resizing);
@@ -173,13 +176,12 @@ impl State {
                 state.fullscreen_output = None;
                 state.size = Some(size);
             });
-            let first = window
-                .native
+            let first = native
                 .is_initial_configure_sent()
-                .then(|| window.native.send_configure());
+                .then(|| native.send_configure());
             window.mode.transition = Some(Transition { target, first });
-        } else if reply && window.native.is_initial_configure_sent() {
-            window.native.send_configure();
+        } else if reply && native.is_initial_configure_sent() {
+            native.send_configure();
         }
     }
 
@@ -204,12 +206,12 @@ impl State {
         let Some(window) = self
             .windows
             .get_mut(&root.id())
-            .filter(|window| window.mapped)
+            .filter(|window| window.mapped && window.native().is_some())
         else {
             return;
         };
         let (serial, configured_size, maximized, fullscreen) =
-            window.native.with_cached_state(|state| {
+            window.native().unwrap().with_cached_state(|state| {
                 let configure = state
                     .last_acked
                     .as_ref()
@@ -232,7 +234,7 @@ impl State {
             && ((maximized && geometry.size != size)
                 || (fullscreen && (geometry.size.w > size.w || geometry.size.h > size.h)))
         {
-            window.native.client().xdg_wm_base().post_error(
+            window.native().unwrap().client().xdg_wm_base().post_error(
                 xdg_wm_base::Error::InvalidSurfaceState,
                 "window geometry does not obey its committed maximized/fullscreen configure",
             );

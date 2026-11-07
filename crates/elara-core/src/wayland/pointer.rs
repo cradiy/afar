@@ -277,6 +277,7 @@ impl State {
             })
         } else {
             self.window_under(location)
+                .filter(|hit| self.windows[&hit.window.surface].native().is_some())
                 .map(|hit| (self.surfaces[&hit.surface].clone(), location - hit.position))
         }
         .filter(|(surface, _)| self.popup_pointer_allowed(&surface.id()));

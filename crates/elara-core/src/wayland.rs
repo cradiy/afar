@@ -58,6 +58,7 @@ mod transport;
 mod window;
 mod window_mode;
 mod xwayland;
+mod xwm;
 
 pub use dmabuf::DmabufCapabilities;
 pub use frame::FrameCallbacks;
@@ -158,6 +159,11 @@ impl WaylandServer {
         let state = State {
             compositor: CompositorState::new::<State>(&display.handle()),
             shm: ShmState::new::<State>(&display.handle(), []),
+            xwayland_shell: None,
+            xwm: None,
+            x11_ids: HashMap::new(),
+            xwm_setup: None,
+            xwm_error: None,
             xdg_shell: XdgShellState::new_with_capabilities::<State>(
                 &display.handle(),
                 [WmCapabilities::Maximize, WmCapabilities::Fullscreen],
@@ -381,6 +387,11 @@ struct State {
     compositor: CompositorState,
     shm: ShmState,
     xdg_shell: XdgShellState,
+    xwayland_shell: Option<smithay::wayland::xwayland_shell::XWaylandShellState>,
+    xwm: Option<smithay::xwayland::X11Wm>,
+    x11_ids: HashMap<u32, std::sync::Weak<()>>,
+    xwm_setup: Option<Result<smithay::xwayland::xwm::PreparedX11Wm, String>>,
+    xwm_error: Option<String>,
     surfaces: HashMap<ObjectId, WlSurface>,
     windows: HashMap<ObjectId, Window>,
     popups: HashMap<ObjectId, Popup>,

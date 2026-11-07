@@ -82,11 +82,11 @@ fn errors_from_the_compositor_callback_reach_the_event_loop_owner() {
 
 #[test]
 fn an_idle_loop_can_be_woken_and_stopped_then_retires_its_source() {
-    let mut server = WaylandServer::new().unwrap();
-    let client = TestClient::connect(&mut server);
     let (ready_tx, ready_rx) = mpsc::channel();
     let (cycle_tx, cycle_rx) = mpsc::channel();
     let worker = std::thread::spawn(move || {
+        let mut server = WaylandServer::new().unwrap();
+        let mut client = Some(TestClient::connect(&mut server));
         let mut event_loop = EventLoop::<usize>::try_new().unwrap();
         event_loop
             .handle()
@@ -107,7 +107,9 @@ fn an_idle_loop_can_be_woken_and_stopped_then_retires_its_source() {
         event_loop
             .run(None, &mut calls, |_| {
                 if let Some(ready_tx) = ready_tx.take() {
-                    ready_tx.send(signal.clone()).unwrap();
+                    ready_tx
+                        .send((signal.clone(), client.take().unwrap()))
+                        .unwrap();
                 } else {
                     cycle_tx.send(()).unwrap();
                 }
@@ -116,7 +118,7 @@ fn an_idle_loop_can_be_woken_and_stopped_then_retires_its_source() {
         calls
     });
 
-    let signal = ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (signal, client) = ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     assert!(matches!(
         cycle_rx.recv_timeout(Duration::from_millis(30)),
         Err(mpsc::RecvTimeoutError::Timeout)

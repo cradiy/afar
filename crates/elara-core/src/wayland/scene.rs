@@ -41,8 +41,13 @@ impl Window {
     /// Committed geometry clamped to the mapped surface tree's bounds, or the
     /// full bounds when the client has not supplied an intersecting hint.
     pub fn geometry(&self) -> Option<Rectangle<i32, Logical>> {
-        self.mapped
-            .then(|| surface_geometry(self.native.wl_surface()))
+        self.mapped.then(|| {
+            if self.native().is_some() {
+                surface_geometry(self.surface())
+            } else {
+                bbox_from_surface_tree(self.surface(), (0, 0))
+            }
+        })
     }
 
     pub(super) fn surface_origin(&self) -> Point<f64, Logical> {
@@ -95,7 +100,11 @@ impl WaylandServer {
         self.state.refresh_input_popup();
         self.state
             .refresh_pointer(smithay::backend::input::InputTime::now());
-        let surface = self.state.windows[&id.surface].native.wl_surface().clone();
+        self.state.placed_x11(id);
+        if inserted {
+            self.state.sync_x11_stacking();
+        }
+        let surface = self.state.windows[&id.surface].surface().clone();
         self.state.refresh_output_tree(&surface);
         true
     }
@@ -163,7 +172,7 @@ impl WaylandServer {
             }
             let origin = (window.surface_origin() - output_origin.to_f64()).to_physical(scale);
             self.append_surface_tree_render_elements(
-                window.native.wl_surface(),
+                window.surface(),
                 renderer,
                 origin,
                 scale,
@@ -238,7 +247,7 @@ impl State {
             }
             let local_point = point - window.surface_origin();
             if let Some((surface, origin)) = under_from_surface_tree(
-                window.native.wl_surface(),
+                window.surface(),
                 local_point,
                 (0, 0),
                 WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE,
@@ -284,6 +293,7 @@ impl State {
         // Only the affected branch is retained temporarily, off the frame path.
         let raised: Vec<_> = self.stacking.extract_if(.., |id| in_branch(id)).collect();
         self.stacking.extend(raised);
+        self.sync_x11_stacking();
         self.output_update = true;
         true
     }

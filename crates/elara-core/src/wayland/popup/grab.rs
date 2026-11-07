@@ -19,8 +19,10 @@ impl State {
             window.id == *id
                 && window.mapped
                 && window.location.is_some()
-                && window.native.wl_surface().is_alive()
-                && window.native.xdg_toplevel().is_alive()
+                && window.surface().is_alive()
+                && window
+                    .native()
+                    .is_some_and(|native| native.xdg_toplevel().is_alive())
         })
     }
 
@@ -203,10 +205,7 @@ impl State {
                 match &popup.parent {
                     Some(Parent::Popup(parent)) => id = parent.clone(),
                     _ => {
-                        break self.windows[&grab.owner.surface]
-                            .native
-                            .wl_surface()
-                            .clone();
+                        break self.windows[&grab.owner.surface].surface().clone();
                     }
                 }
             };
@@ -222,7 +221,7 @@ impl State {
                     && self.eligible_grab_window(id)
             });
             self.change_keyboard_focus(restore.clone());
-            restore.map(|id| self.windows[&id.surface].native.wl_surface().clone())
+            restore.map(|id| self.windows[&id.surface].surface().clone())
         };
         let keyboard = self.keyboard.clone();
         if keyboard.current_focus() != target {

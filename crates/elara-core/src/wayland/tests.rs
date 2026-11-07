@@ -54,6 +54,7 @@ struct Probe {
     seat: Option<wl_seat::WlSeat>,
     seat_name: Option<String>,
     seat_caps: Option<wl_seat::Capability>,
+    xwayland_shell_seen: bool,
 }
 
 impl TestClient {
@@ -217,6 +218,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
         } = event
         {
             match interface.as_str() {
+                "xwayland_shell_v1" => state.xwayland_shell_seen = true,
                 "wl_compositor" => state.compositor = Some(registry.bind(name, 5, qh, ())),
                 "wl_subcompositor" => state.subcompositor = Some(registry.bind(name, 1, qh, ())),
                 "wl_shm" => state.shm = Some(registry.bind(name, 2, qh, ())),

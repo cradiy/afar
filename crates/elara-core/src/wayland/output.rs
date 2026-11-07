@@ -116,7 +116,7 @@ impl WaylandServer {
             .state
             .windows
             .values()
-            .map(|window| window.native.wl_surface().clone())
+            .map(|window| window.surface().clone())
             .collect();
         for root in roots {
             self.state.refresh_output_tree(&root);
