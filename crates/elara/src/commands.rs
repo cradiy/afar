@@ -10,6 +10,7 @@ pub(super) enum Command {
     Focus(WindowId),
     Close(WindowId),
     Move(WindowId, Point<i32, Logical>),
+    Resize(WindowId, Point<i32, Logical>),
 }
 
 pub(super) fn execute(server: &mut WaylandServer, command: Command) -> bool {
@@ -23,6 +24,7 @@ pub(super) fn execute(server: &mut WaylandServer, command: Command) -> bool {
             }
         }
         Command::Close(target) => server.close_window(&target),
+        Command::Resize(target, delta) => server.resize_window(&target, delta),
         Command::Move(target, position) => {
             if server.pointer_grabbed()
                 || server
@@ -41,6 +43,7 @@ pub(super) enum Shortcut {
     Previous,
     Close,
     Move(Point<i32, Logical>),
+    Resize(Point<i32, Logical>),
 }
 
 pub(super) struct Invocation {
@@ -55,24 +58,37 @@ impl Shortcuts {
         let pending = Rc::new(RefCell::new(VecDeque::new()));
         let captured = pending.clone();
         server.set_keyboard_filter(move |mods, symbol, target, inhibited| {
-            if !mods.alt || mods.ctrl || mods.logo {
+            if !mods.alt || mods.logo {
                 return KeyboardAction::Forward;
             }
-            if mods.shift && symbol.modified_sym().raw() == keysyms::KEY_F12 {
+            if !mods.ctrl && mods.shift && symbol.modified_sym().raw() == keysyms::KEY_F12 {
                 return KeyboardAction::ToggleShortcutInhibition;
             }
             if inhibited {
                 return KeyboardAction::Forward;
             }
-            let operation = match symbol.modified_sym().raw() {
-                keysyms::KEY_F6 if mods.shift => Shortcut::Previous,
-                keysyms::KEY_F6 => Shortcut::Next,
-                keysyms::KEY_F4 if !mods.shift => Shortcut::Close,
-                keysyms::KEY_Left if mods.shift => Shortcut::Move((-32, 0).into()),
-                keysyms::KEY_Right if mods.shift => Shortcut::Move((32, 0).into()),
-                keysyms::KEY_Up if mods.shift => Shortcut::Move((0, -32).into()),
-                keysyms::KEY_Down if mods.shift => Shortcut::Move((0, 32).into()),
-                _ => return KeyboardAction::Forward,
+            let operation = if mods.ctrl {
+                if mods.shift {
+                    return KeyboardAction::Forward;
+                }
+                match symbol.modified_sym().raw() {
+                    keysyms::KEY_Left => Shortcut::Resize((-32, 0).into()),
+                    keysyms::KEY_Right => Shortcut::Resize((32, 0).into()),
+                    keysyms::KEY_Up => Shortcut::Resize((0, -32).into()),
+                    keysyms::KEY_Down => Shortcut::Resize((0, 32).into()),
+                    _ => return KeyboardAction::Forward,
+                }
+            } else {
+                match symbol.modified_sym().raw() {
+                    keysyms::KEY_F6 if mods.shift => Shortcut::Previous,
+                    keysyms::KEY_F6 => Shortcut::Next,
+                    keysyms::KEY_F4 if !mods.shift => Shortcut::Close,
+                    keysyms::KEY_Left if mods.shift => Shortcut::Move((-32, 0).into()),
+                    keysyms::KEY_Right if mods.shift => Shortcut::Move((32, 0).into()),
+                    keysyms::KEY_Up if mods.shift => Shortcut::Move((0, -32).into()),
+                    keysyms::KEY_Down if mods.shift => Shortcut::Move((0, 32).into()),
+                    _ => return KeyboardAction::Forward,
+                }
             };
             let Some(target) = target else {
                 return KeyboardAction::Forward;

@@ -126,6 +126,15 @@ impl FloatingPolicy {
         let mut changed = false;
         while let Some(invocation) = self.shortcuts.next() {
             match invocation.operation {
+                Shortcut::Resize(delta) => {
+                    if commands::execute(server, Command::Resize(invocation.target.clone(), delta))
+                    {
+                        changed = true;
+                        if !self.recovery.contains(&invocation.target) {
+                            self.recovery.push(invocation.target);
+                        }
+                    }
+                }
                 Shortcut::Move(delta) => {
                     let Some(window) = server.window(&invocation.target) else {
                         continue;

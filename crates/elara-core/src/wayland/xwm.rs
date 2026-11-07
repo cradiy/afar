@@ -394,6 +394,7 @@ impl XWaylandShellHandler for State {
                 parent: None,
                 location: None,
                 resize: None,
+                owner_resize: None,
                 mode: Default::default(),
             },
         );

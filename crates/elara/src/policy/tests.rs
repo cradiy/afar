@@ -40,6 +40,7 @@ use super::*;
 
 mod admission;
 mod movement;
+mod resizing;
 
 #[derive(Default)]
 struct Probe {
@@ -50,6 +51,7 @@ struct Probe {
     button_serial: Option<u32>,
     shortcuts: Option<manager::ZwpKeyboardShortcutsInhibitManagerV1>,
     inhibition: Vec<bool>,
+    sizes: Vec<(i32, i32)>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
@@ -142,7 +144,20 @@ delegate_noop!(Probe: wl_shm_pool::WlShmPool);
 delegate_noop!(Probe: ignore wl_buffer::WlBuffer);
 delegate_noop!(Probe: ignore wl_surface::WlSurface);
 delegate_noop!(Probe: ignore wl_seat::WlSeat);
-delegate_noop!(Probe: ignore xdg_toplevel::XdgToplevel);
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Probe {
+    fn event(
+        probe: &mut Self,
+        _: &xdg_toplevel::XdgToplevel,
+        event: xdg_toplevel::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_toplevel::Event::Configure { width, height, .. } = event {
+            probe.sizes.push((width, height));
+        }
+    }
+}
 delegate_noop!(Probe: manager::ZwpKeyboardShortcutsInhibitManagerV1);
 impl Dispatch<inhibitor::ZwpKeyboardShortcutsInhibitorV1, ()> for Probe {
     fn event(

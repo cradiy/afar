@@ -50,6 +50,7 @@ pub struct Window {
     pub(super) parent: Option<WindowId>,
     pub(super) location: Option<Point<i32, Logical>>,
     pub(super) resize: Option<super::interaction::Resize>,
+    pub(super) owner_resize: Option<super::owner_resize::OwnerResize>,
     pub(super) mode: super::window_mode::ModeState,
 }
 
@@ -314,6 +315,7 @@ impl State {
         if was_mapped && !window.mapped {
             window.location = None;
             window.resize = None;
+            window.owner_resize = None;
             window.mode = Default::default();
             let id = window.id.clone();
             let parent = window.parent.take();
@@ -354,6 +356,7 @@ impl XdgShellHandler for State {
                 parent: None,
                 location: None,
                 resize: None,
+                owner_resize: None,
                 mode: Default::default(),
             },
         );

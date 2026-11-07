@@ -48,6 +48,7 @@ mod input_method;
 mod interaction;
 mod keyboard;
 mod output;
+mod owner_resize;
 mod pointer;
 mod popup;
 mod render;
@@ -481,6 +482,7 @@ impl CompositorHandler for State {
         self.commit_window(surface);
         self.commit_resize(surface);
         self.commit_mode(surface);
+        self.commit_owner_resize(surface);
         self.commit_popup(surface);
         self.refresh_input_popup();
         self.cursor_commit(surface);

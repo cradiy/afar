@@ -22,10 +22,10 @@ pub(super) struct Interaction {
 }
 
 impl super::Window {
-    /// An interactive resize still owns its geometry, including after the grab
-    /// ends while the final configure awaits an acknowledged surface commit.
+    /// A pointer or owner resize still owns its geometry until its final
+    /// configure receives an acknowledged surface commit.
     pub fn is_resizing(&self) -> bool {
-        self.resize.is_some()
+        self.resize.is_some() || self.owner_resize.is_some()
     }
 }
 
@@ -119,6 +119,7 @@ impl State {
         let edges = edge.map(Edges);
         // A new operation supersedes anchoring from an earlier unfinished commit.
         let window = self.windows.get_mut(&id.surface).unwrap();
+        window.owner_resize = None;
         window.resize = edges.map(|edges| {
             let size = constrain_size(&native, initial.size);
             native.with_pending_state(|state| {
@@ -274,14 +275,10 @@ impl State {
                 InputTime::now(),
             );
         }
-        if self
-            .windows
-            .get_mut(&id.surface)
-            .unwrap()
-            .resize
-            .take()
-            .is_some()
-        {
+        let window = self.windows.get_mut(&id.surface).unwrap();
+        let pointer_resize = window.resize.take().is_some();
+        let owner_resize = window.owner_resize.take().is_some();
+        if pointer_resize || owner_resize {
             self.placement_update = true;
         }
     }
