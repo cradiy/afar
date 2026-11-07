@@ -41,6 +41,7 @@ use smithay::{
 };
 
 mod data_device;
+mod dmabuf;
 mod frame;
 mod input_method;
 mod interaction;
@@ -56,6 +57,7 @@ mod transport;
 mod window;
 mod window_mode;
 
+pub use dmabuf::DmabufCapabilities;
 pub use frame::FrameCallbacks;
 pub use output::OutputConfiguration;
 pub use pointer::CursorImage;
@@ -172,6 +174,7 @@ impl WaylandServer {
             keyboard_trigger: None,
             input_method: input_method::InputMethod::new(&display.handle(), keyboard.keymap_file()),
             data_device: data_device::DataDevice::new(&display.handle()),
+            dmabuf: dmabuf::DmabufIntegration::default(),
             seat,
             stacking: Vec::new(),
             seats,
@@ -263,6 +266,7 @@ impl WaylandServer {
     pub fn shutdown(&mut self) -> io::Result<()> {
         self.accepting_clients = false;
         self.remove_output();
+        self.disable_dmabuf();
         self.state.keyboard_activity = InputActivity::Closed;
         self.state.cancel_keyboard();
         self.state.pointer_activity = InputActivity::Closed;
@@ -281,6 +285,11 @@ impl WaylandServer {
 
     fn retire_disconnected_clients(&mut self) -> io::Result<()> {
         let disconnected = std::mem::take(&mut *self.disconnected_clients.lock().unwrap());
+        if !disconnected.is_empty() {
+            self.state
+                .dmabuf
+                .retire_disconnected(&self.display.handle());
+        }
         for id in &disconnected {
             self.transport.retire(id)?;
         }
@@ -366,6 +375,7 @@ struct State {
     keyboard_trigger: Option<keyboard::Trigger>,
     input_method: input_method::InputMethod,
     data_device: data_device::DataDevice,
+    dmabuf: dmabuf::DmabufIntegration,
     seat: smithay::input::Seat<Self>,
     // Back to front; only mapped windows with an accepted placement.
     stacking: Vec<WindowId>,
@@ -412,6 +422,10 @@ impl CompositorHandler for State {
 
     fn new_surface(&mut self, surface: &WlSurface) {
         self.surfaces.insert(surface.id(), surface.clone());
+        smithay::wayland::compositor::add_pre_commit_hook::<Self, _>(
+            surface,
+            dmabuf::block_unverified_buffer,
+        );
     }
 
     fn commit(&mut self, surface: &WlSurface) {

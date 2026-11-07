@@ -51,6 +51,8 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 
 #[path = "nested_output/data_device.rs"]
 mod data_device;
+#[path = "nested_output/dmabuf.rs"]
+mod dmabuf;
 #[path = "nested_output/input_method.rs"]
 mod input_method;
 #[path = "nested_output/interaction.rs"]
@@ -79,6 +81,7 @@ struct Probe {
     resizing: bool,
     size: (i32, i32),
     scaling: scaling::ScaleProbe,
+    dmabuf: dmabuf::DmaProbe,
     keyboard: keyboard::KeyboardProbe,
     pointer: pointer::PointerProbe,
     output: output::OutputProbe,
@@ -179,6 +182,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                     state.data_device.manager = Some(registry.bind(name, 3, qh, ()));
                 }
                 "wl_shm" => state.shm = Some(registry.bind(name, 2, qh, ())),
+                "zwp_linux_dmabuf_v1" => {
+                    assert_eq!(version, 6);
+                    state.dmabuf.manager = Some(registry.bind(name, 6, qh, ()));
+                }
                 "wp_viewporter" => {
                     assert_eq!(version, 1);
                     state.scaling.viewporter = Some(registry.bind(name, 1, qh, ()));
@@ -379,6 +386,7 @@ struct Runtime {
     completed_scene: Option<Vec<SceneElement<GlesRenderer>>>,
     schedule: OutputSchedule,
     wayland: Option<Dispatcher<'static, WaylandSource, Self>>,
+    validate_dmabuf: bool,
     host_focused: bool,
     host_cursor_visible: bool,
 }
@@ -594,6 +602,7 @@ fn main() {
         completed_scene: None,
         schedule: OutputSchedule::new(),
         wayland: None,
+        validate_dmabuf: true,
         host_focused: false,
         host_cursor_visible: true,
     };
@@ -605,6 +614,8 @@ fn main() {
         scale: geometry.scale.x,
         location: (0, 0).into(),
     });
+    let capabilities = runtime.output.dmabuf_capabilities().unwrap();
+    assert!(server.enable_dmabuf(capabilities));
     let mut client = Client::connect(&mut server);
     let surface = client
         .probe
@@ -969,6 +980,11 @@ fn main() {
     let dispatcher = Dispatcher::new(
         WaylandSource::new(server).unwrap(),
         move |event, server, runtime: &mut Runtime| {
+            if runtime.validate_dmabuf {
+                server
+                    .prepare_dmabuf_imports(runtime.output.renderer())
+                    .map_err(std::io::Error::other)?;
+            }
             if server
                 .window(&placement_id)
                 .is_some_and(|window| window.is_mapped() && window.location().is_none())
@@ -977,7 +993,7 @@ fn main() {
                 server.take_output_update();
             }
             pointer::apply_host_cursor(server, runtime);
-            if event.output_update {
+            if event.output_update || server.take_output_update() {
                 runtime.output_updates += 1;
                 if runtime.schedule.request_update() {
                     runtime.output.window().request_redraw();
@@ -1105,6 +1121,7 @@ fn main() {
     }
     window_mode::check(&mut event_loop, &mut runtime, &dispatcher);
     scaling::check(&mut event_loop, &mut runtime, &dispatcher, &window_id);
+    dmabuf::check(&mut event_loop, &mut runtime, &dispatcher, &window_id);
     output::check(
         &mut event_loop,
         &mut runtime,

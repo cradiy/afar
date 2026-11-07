@@ -17,6 +17,7 @@ smithay.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
+smithay = { workspace = true, features = ["backend_gbm"] }
 wayland-client.workspace = true
 wayland-protocols.workspace = true
 wayland-protocols-misc.workspace = true

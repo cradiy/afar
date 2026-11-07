@@ -98,6 +98,22 @@ impl NestedOutput {
         ))
     }
 
+    /// Derives sampling feedback from this renderer's EGL device and import formats.
+    pub fn dmabuf_capabilities(&mut self) -> std::io::Result<crate::wayland::DmabufCapabilities> {
+        let renderer = self.graphics.renderer();
+        let node =
+            smithay::backend::egl::EGLDevice::device_for_display(renderer.egl_context().display())
+                .and_then(|device| device.try_get_render_node())
+                .map_err(std::io::Error::other)?
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "EGL renderer has no render node",
+                    )
+                })?;
+        crate::wayland::DmabufCapabilities::from_renderer(renderer, node)
+    }
+
     pub fn renderer(&mut self) -> &mut GlesRenderer {
         self.graphics.renderer()
     }
