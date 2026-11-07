@@ -64,7 +64,20 @@ impl WaylandServer {
         if self.state.pointer_activity != InputActivity::Enabled || !self.state.pointer_present {
             return;
         }
+        if state == ButtonState::Released && !self.state.pointer.is_button_pressed(button) {
+            return;
+        }
         self.state.refresh_pointer(time);
+        if state == ButtonState::Pressed
+            && self.state.popup_grab.is_some()
+            && self.state.pointer.current_focus().is_none()
+        {
+            let pointer = self.state.pointer.clone();
+            pointer.release_buttons(&mut self.state, SERIAL_COUNTER.next_serial(), time);
+            self.state.dismiss_popup_grab();
+            self.state.refresh_pointer(time);
+            return;
+        }
         let pointer = self.state.pointer.clone();
         let interactive = self.state.interaction.is_some();
         pointer.button(
@@ -139,16 +152,16 @@ impl WaylandServer {
             }
             WinitEvent::PointerLeft => self.state.cancel_pointer(InputTime::now()),
             WinitEvent::Focus(false) if self.state.pointer_activity != InputActivity::Closed => {
-                self.state.dismiss_all_popups();
                 self.state.pointer_activity = InputActivity::Suspended;
+                self.state.suspend_popup_grab();
                 self.state.cancel_pointer(InputTime::now());
             }
             WinitEvent::Focus(true) if self.state.pointer_activity != InputActivity::Closed => {
                 self.state.pointer_activity = InputActivity::Enabled
             }
             WinitEvent::CloseRequested => {
-                self.state.dismiss_all_popups();
                 self.state.pointer_activity = InputActivity::Closed;
+                self.state.suspend_popup_grab();
                 self.state.cancel_pointer(InputTime::now());
             }
             _ => (),
@@ -245,7 +258,8 @@ impl State {
         } else {
             self.window_under(location)
                 .map(|hit| (self.surfaces[&hit.surface].clone(), location - hit.position))
-        };
+        }
+        .filter(|(surface, _)| self.popup_pointer_allowed(&surface.id()));
         let same = old.as_ref() == focus.as_ref().map(|(surface, _)| surface);
         if !same {
             self.set_cursor_image(CursorImage::Named(CursorIcon::Default));

@@ -3,6 +3,9 @@ use elara_core::wayland::{PopupId, WindowId};
 use wayland_client::Proxy;
 use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner};
 
+#[path = "popup/grab.rs"]
+mod grab;
+
 #[derive(Debug)]
 enum Event {
     Configure(u32, (i32, i32, i32, i32)),
@@ -397,4 +400,5 @@ pub(super) fn check(
     println!(
         "passed: nested non-grabbing popups, parent-group pixels, reactive commit ordering, pointer targets, output membership and frame pacing"
     );
+    grab::check(loop_, runtime, client, dispatcher, owner, parent);
 }

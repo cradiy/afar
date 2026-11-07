@@ -335,11 +335,8 @@ impl XdgShellHandler for State {
         self.add_popup(surface, positioner);
     }
 
-    fn grab(&mut self, surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {
-        if let Some(popup) = self.popups.get(&surface.wl_surface().id()) {
-            let id = popup.id().clone();
-            self.dismiss_popup(&id);
-        }
+    fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        self.begin_popup_grab(surface, seat, serial);
     }
 
     fn reposition_request(

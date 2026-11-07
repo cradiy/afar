@@ -3,7 +3,7 @@ use smithay::{
     input::keyboard::{Keycode, xkb},
 };
 use wayland_client::{
-    WEnum,
+    Proxy, WEnum,
     protocol::{wl_keyboard, wl_seat},
 };
 
@@ -15,8 +15,10 @@ pub(super) struct KeyboardProbe {
     resource: Option<wl_keyboard::WlKeyboard>,
     map: Option<xkb::State>,
     pub focused: bool,
+    pub(super) surface: Option<wayland_client::backend::ObjectId>,
+    pub(super) press_serial: u32,
     enter_keys: Vec<u32>,
-    keys: Vec<(u32, wl_keyboard::KeyState)>,
+    pub(super) keys: Vec<(u32, wl_keyboard::KeyState)>,
     uppercase_a: bool,
     depressed: u32,
 }
@@ -72,8 +74,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Probe {
                 keyboard.map = Some(xkb::State::new(&map));
             }
             wl_keyboard::Event::RepeatInfo { rate, delay } => assert_eq!((rate, delay), (25, 600)),
-            wl_keyboard::Event::Enter { keys, .. } => {
+            wl_keyboard::Event::Enter { keys, surface, .. } => {
                 keyboard.focused = true;
+                keyboard.surface = Some(surface.id());
                 keyboard.enter_keys = keys
                     .as_chunks::<4>()
                     .0
@@ -81,7 +84,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Probe {
                     .map(|key| u32::from_ne_bytes(*key))
                     .collect();
             }
-            wl_keyboard::Event::Leave { .. } => keyboard.focused = false,
+            wl_keyboard::Event::Leave { .. } => {
+                keyboard.focused = false;
+                keyboard.surface = None;
+            }
             wl_keyboard::Event::Modifiers {
                 mods_depressed,
                 mods_latched,
@@ -99,9 +105,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Probe {
                     group,
                 );
             }
-            wl_keyboard::Event::Key { key, state, .. } => {
+            wl_keyboard::Event::Key {
+                key, state, serial, ..
+            } => {
                 assert!(keyboard.focused, "key delivered without keyboard focus");
                 let state = state.into_result().unwrap();
+                if state == wl_keyboard::KeyState::Pressed {
+                    keyboard.press_serial = serial;
+                }
                 keyboard.keys.push((key, state));
                 if key == 30 && state == wl_keyboard::KeyState::Pressed {
                     keyboard.uppercase_a = keyboard

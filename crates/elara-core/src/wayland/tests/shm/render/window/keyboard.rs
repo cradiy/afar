@@ -13,7 +13,7 @@ use wayland_client::{
 use super::*;
 
 #[derive(Debug, PartialEq, Eq)]
-enum Event {
+pub(super) enum Event {
     Keymap(String),
     Repeat(i32, i32),
     Enter(u32, Vec<u32>, u32),
@@ -22,7 +22,7 @@ enum Event {
     Modifiers(u32, u32, u32, u32),
 }
 
-type Events = Arc<Mutex<Vec<Event>>>;
+pub(super) type Events = Arc<Mutex<Vec<Event>>>;
 
 impl Dispatch<wl_seat::WlSeat, ()> for Probe {
     fn event(
@@ -101,7 +101,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, Events> for Probe {
 
 delegate_noop!(Probe: wl_touch::WlTouch);
 
-fn bind(client: &mut TestClient, server: &mut WaylandServer) -> (wl_keyboard::WlKeyboard, Events) {
+pub(super) fn bind(
+    client: &mut TestClient,
+    server: &mut WaylandServer,
+) -> (wl_keyboard::WlKeyboard, Events) {
     let events = Events::default();
     let keyboard = client
         .probe
@@ -113,7 +116,7 @@ fn bind(client: &mut TestClient, server: &mut WaylandServer) -> (wl_keyboard::Wl
     (keyboard, events)
 }
 
-fn key(server: &mut WaylandServer, evdev: u32, state: KeyState, time: u32) {
+pub(super) fn key(server: &mut WaylandServer, evdev: u32, state: KeyState, time: u32) {
     server.keyboard_key(Keycode::new(evdev + 8), state, InputTime::from_millis(time));
 }
 
@@ -126,7 +129,7 @@ fn placed(client: &mut TestClient, server: &mut WaylandServer) -> (Native, TestB
     (native, buffer, id)
 }
 
-fn take(events: &Events) -> Vec<Event> {
+pub(super) fn take(events: &Events) -> Vec<Event> {
     std::mem::take(&mut *events.lock().unwrap())
 }
 

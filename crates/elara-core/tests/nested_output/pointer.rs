@@ -14,7 +14,7 @@ pub(super) struct PointerProbe {
     serial: u32,
     pub(super) press_serial: u32,
     motions: usize,
-    buttons: Vec<(u32, wl_pointer::ButtonState)>,
+    pub(super) buttons: Vec<(u32, wl_pointer::ButtonState)>,
     scroll: f64,
     v120: i32,
     frames: usize,

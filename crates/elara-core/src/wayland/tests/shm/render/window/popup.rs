@@ -2,6 +2,8 @@ use super::*;
 use smithay::backend::{input::InputTime, winit::WinitEvent};
 use wayland_client::protocol::wl_output;
 
+mod grab;
+
 #[derive(Debug, PartialEq)]
 enum Event {
     Configure(u32, i32, i32, i32, i32),

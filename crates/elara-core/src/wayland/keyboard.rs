@@ -8,12 +8,19 @@ use smithay::{
         keyboard::{FilterResult, KeyboardSource, Keycode},
     },
     reexports::wayland_protocols::xdg::shell::server::xdg_toplevel,
-    utils::SERIAL_COUNTER,
+    utils::{SERIAL_COUNTER, Serial},
 };
 
 use super::{InputActivity, Resource, State, WaylandServer, WindowId, WlSurface};
 
+pub(super) struct Trigger {
+    pub serial: Serial,
+    pub surface: super::ObjectId,
+}
+
 impl WaylandServer {
+    /// Focused managed window. An explicit popup grab routes keys to its
+    /// topmost mapped popup while keeping this window active.
     pub fn keyboard_focus(&self) -> Option<&WindowId> {
         self.state.keyboard_focus.as_ref()
     }
@@ -31,7 +38,13 @@ impl WaylandServer {
         {
             return false;
         }
-        self.state.change_keyboard_focus(target.cloned())
+        let previous = self.state.keyboard_focus.clone();
+        if self.state.popup_grab.is_some() && self.state.keyboard_focus.as_ref() != target {
+            self.state.dismiss_popup_grab();
+            self.state.refresh_pointer(InputTime::now());
+        }
+        self.state.change_keyboard_focus(target.cloned());
+        self.state.keyboard_focus != previous
     }
 
     /// Feeds an XKB keycode (evdev + 8) from the owner input backend. XKB state
@@ -40,14 +53,17 @@ impl WaylandServer {
     pub fn keyboard_key(&mut self, key: Keycode, state: KeyState, time: InputTime) {
         if self.state.keyboard_activity == InputActivity::Enabled {
             let keyboard = self.state.keyboard.clone();
-            keyboard.input(
-                &mut self.state,
-                key,
-                state,
-                SERIAL_COUNTER.next_serial(),
-                time,
-                |_, _, _| FilterResult::<()>::Forward,
-            );
+            let serial = SERIAL_COUNTER.next_serial();
+            let focus = keyboard.current_focus();
+            keyboard.input(&mut self.state, key, state, serial, time, |data, _, _| {
+                if state == KeyState::Pressed {
+                    data.keyboard_trigger = focus.map(|surface| Trigger {
+                        serial,
+                        surface: surface.id(),
+                    });
+                }
+                FilterResult::<()>::Forward
+            });
         }
     }
 
@@ -63,15 +79,15 @@ impl WaylandServer {
                 self.state.keyboard_activity = InputActivity::Enabled;
             }
             WinitEvent::Focus(false) if self.state.keyboard_activity != InputActivity::Closed => {
-                self.state.dismiss_all_popups();
                 self.state.keyboard_activity = InputActivity::Suspended;
                 self.state.cancel_keyboard();
+                self.state.suspend_popup_grab();
                 self.state.refresh_pointer(InputTime::now());
             }
             WinitEvent::CloseRequested => {
-                self.state.dismiss_all_popups();
                 self.state.keyboard_activity = InputActivity::Closed;
                 self.state.cancel_keyboard();
+                self.state.suspend_popup_grab();
                 self.state.refresh_pointer(InputTime::now());
             }
             _ => (),
@@ -80,10 +96,11 @@ impl WaylandServer {
 }
 
 impl State {
-    fn change_keyboard_focus(&mut self, target: Option<WindowId>) -> bool {
+    pub(super) fn change_keyboard_focus(&mut self, target: Option<WindowId>) -> bool {
         if self.keyboard_focus == target {
             return false;
         }
+        self.keyboard_trigger = None;
         if let Some(old) = self.keyboard_focus.take() {
             self.set_window_activation(&old, false);
         }
@@ -118,6 +135,7 @@ impl State {
     }
 
     pub(super) fn cancel_keyboard(&mut self) {
+        self.keyboard_trigger = None;
         let keyboard = self.keyboard.clone();
         keyboard.release_source(self, KeyboardSource::MAIN);
         self.change_keyboard_focus(None);

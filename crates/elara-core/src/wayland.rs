@@ -112,8 +112,8 @@ impl std::error::Error for InitError {
 impl WaylandServer {
     /// Registers compositor v5, subcompositor v1, SHM v2 with the two required
     /// formats, and stable xdg-shell v7. Toplevels have no WM capabilities;
-    /// non-grabbing popups require an eligible parent and an output. Explicit
-    /// popup grabs are dismissed. Seat v9 (elara-seat0) has
+    /// popups require an eligible parent and an output. Explicit popup grabs
+    /// require an authorized seat input serial and parent chain. Seat v9 (elara-seat0) has
     /// keyboard and pointer, using evdev/pc105/us and repeat rate 25 Hz, delay 600 ms.
     /// xdg-output manager v3 is registered; wl_output v4 is published when the
     /// owner configures the nested output.
@@ -148,6 +148,8 @@ impl WaylandServer {
             windows: HashMap::new(),
             popups: HashMap::new(),
             popup_order: HashMap::new(),
+            popup_grab: None,
+            keyboard_trigger: None,
             stacking: Vec::new(),
             seats,
             keyboard,
@@ -319,6 +321,8 @@ struct State {
     windows: HashMap<ObjectId, Window>,
     popups: HashMap<ObjectId, Popup>,
     popup_order: HashMap<WindowId, Vec<PopupId>>,
+    popup_grab: Option<popup::PopupGrab>,
+    keyboard_trigger: Option<keyboard::Trigger>,
     // Back to front; only mapped windows with an accepted placement.
     stacking: Vec<WindowId>,
     seats: SeatState<Self>,

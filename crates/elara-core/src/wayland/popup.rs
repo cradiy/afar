@@ -10,6 +10,9 @@ use super::{
     scene::surface_geometry,
 };
 
+mod grab;
+pub(super) use grab::PopupGrab;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PopupId {
     pub(super) surface: ObjectId,
@@ -32,6 +35,7 @@ pub struct Popup {
     pub(super) owner: Option<WindowId>,
     mapped: bool,
     dismissed: bool,
+    grab_serial: Option<Serial>,
     in_flight: Option<Serial>,
     reposition: Option<u32>,
 }
@@ -102,6 +106,7 @@ impl State {
                 owner: owner.clone(),
                 mapped: false,
                 dismissed: false,
+                grab_serial: None,
                 in_flight: None,
                 reposition: None,
             },
@@ -215,6 +220,7 @@ impl State {
         }
         self.clear_output_tree(&id.surface);
         self.output_update = true;
+        self.sync_popup_grab();
     }
 
     pub(super) fn dismiss_popup(&mut self, id: &PopupId) {
@@ -490,6 +496,7 @@ impl State {
             if let Some(owner) = owner {
                 self.refresh_window_popups(&owner);
             }
+            self.sync_popup_grab();
         } else {
             self.refresh_popup_parents(surface);
         }
