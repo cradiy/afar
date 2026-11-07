@@ -7,6 +7,8 @@ use wayland_client::protocol::wl_pointer;
 
 use super::*;
 
+mod x11;
+
 #[derive(Debug, PartialEq)]
 pub(super) enum Event {
     Enter(u32, f64, f64, u32),

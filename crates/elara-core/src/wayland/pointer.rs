@@ -85,6 +85,9 @@ impl WaylandServer {
         if !interactive
             && self.state.data_device.drag.is_none()
             && let Some(surface) = pointer.current_focus()
+            && surface
+                .client()
+                .is_some_and(|client| client.get_data::<super::ClientState>().is_some())
         {
             self.state.data_device.input(
                 2 + usize::from(state == ButtonState::Released),
@@ -277,7 +280,6 @@ impl State {
             })
         } else {
             self.window_under(location)
-                .filter(|hit| self.windows[&hit.window.surface].native().is_some())
                 .map(|hit| (self.surfaces[&hit.surface].clone(), location - hit.position))
         }
         .filter(|(surface, _)| self.popup_pointer_allowed(&surface.id()));

@@ -3,6 +3,10 @@ use super::{
     *,
 };
 use elara_core::wayland::{XWaylandEvent, XWaylandOptions};
+use smithay::{
+    backend::input::{Axis, AxisSource, ButtonState, InputTime},
+    input::pointer::AxisFrame,
+};
 use std::{
     ffi::OsStr,
     fs,
@@ -10,9 +14,10 @@ use std::{
     process::{Command, Stdio},
 };
 
-// Each frame update requires a key from the compositor's X11 keyboard path.
+// Frame updates require keyboard and pointer input through the X11 client.
 const PROGRAM: &str = r#"
 import os, sys, tty
+sys.stderr = open(sys.argv[2], 'a', buffering=1)
 tty.setraw(0)
 def paint(color):
     os.write(1, ('\x1b[?25l\x1b]11;' + color + '\x07\x1b[2J\x1b[H').encode())
@@ -24,6 +29,22 @@ for key, color in [(b'J', '#00ff00'), (b'k', '#0000ff')]:
         print('unexpected key', repr(actual), file=sys.stderr, flush=True)
         sys.exit(70)
     paint(color)
+os.write(1, b'\x1b[?1000h\x1b[?1006h')
+os.write(1, b'\x1b[?1000$p')
+mode = b''
+while not mode.endswith(b'y'):
+    mode += os.read(0, 1)
+assert mode == b'\x1b[?1000;1$y', repr(mode)
+with open(sys.argv[1] + '.pointer', 'wb') as ready: ready.write(b'ready')
+for button, ending in [(0, b'M'), (0, b'm'), (65, b'M')]:
+    packet = b''
+    while not packet.endswith((b'M', b'm')):
+        packet += os.read(0, 1)
+    assert packet.startswith(b'\x1b[<') and packet[-1:] == ending, repr(packet)
+    code, x, y = map(int, packet[3:-1].split(b';'))
+    assert code == button and x > 0 and y > 0, repr(packet)
+os.write(1, b'\x1b[?1000l\x1b[?1006l')
+paint('#00ffff')
 while os.read(0, 1): pass
 "#;
 
@@ -78,6 +99,12 @@ pub(super) fn check(
         let kitty = std::env::var_os("ELARA_KITTY_EXECUTABLE")
             .expect("X11 GPU acceptance requires the installed Kitty executable");
         let output = File::create(&log_path).unwrap();
+        let geometry = runtime.output.geometry();
+        let logical = geometry
+            .size
+            .to_f64()
+            .to_logical(geometry.scale)
+            .to_i32_round::<i32>();
         let mut command = Command::new(kitty);
         command.args([
             "--config",
@@ -92,8 +119,6 @@ pub(super) fn check(
             "hide_window_decorations=yes",
             "confirm_os_window_close=0",
             "remember_window_size=no",
-            "initial_window_width=160",
-            "initial_window_height=96",
             "background=#ff0000",
             "background_opacity=1",
             "window_padding_width=0",
@@ -105,9 +130,16 @@ pub(super) fn check(
         ] {
             command.args(["--override", option]);
         }
+        for option in [
+            format!("initial_window_width={}", logical.w),
+            format!("initial_window_height={}", logical.h),
+        ] {
+            command.args(["--override", &option]);
+        }
         command
             .args(["/usr/bin/python3", "-c", PROGRAM])
             .arg(&ready_path)
+            .arg(&log_path)
             .env_remove("WAYLAND_SOCKET")
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("KITTY_LISTEN_ON")
@@ -225,6 +257,92 @@ pub(super) fn check(
                 source.server_mut().flush().unwrap();
             }
         }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready_path.with_extension("pointer").exists() {
+            loop_.dispatch(Duration::from_millis(10), runtime).unwrap();
+            assert!(
+                Instant::now() < deadline,
+                "X11 terminal did not enable mouse reporting"
+            );
+        }
+        dispatcher
+            .as_source_mut()
+            .server_mut()
+            .place_window(&id, (0, 0).into());
+        let pointer_target = dispatcher
+            .as_source_ref()
+            .server()
+            .window(&id)
+            .unwrap()
+            .surface_id()
+            .clone();
+        dispatcher
+            .as_source_mut()
+            .server_mut()
+            .pointer_motion((-1., -1.).into(), InputTime::now());
+        if std::env::var_os("ELARA_TEST_POINTER_INPUT").is_some() {
+            println!("ready: X11 pointer motion");
+        } else {
+            dispatcher.as_source_mut().server_mut().pointer_motion(
+                (f64::from(logical.w) / 2., f64::from(logical.h) / 2.).into(),
+                InputTime::now(),
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            loop_.dispatch(Duration::from_millis(10), runtime).unwrap();
+            let source = dispatcher.as_source_ref();
+            let server = source.server();
+            if server.pointer_focus() == Some(pointer_target.clone())
+                && matches!(
+                    server.cursor_image(),
+                    elara_core::wayland::CursorImage::Surface { .. }
+                )
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "X11 client did not establish pointer focus and cursor"
+            );
+        }
+        if std::env::var_os("ELARA_TEST_POINTER_INPUT").is_some() {
+            println!("ready: X11 pointer buttons and wheel");
+        } else {
+            {
+                let mut source = dispatcher.as_source_mut();
+                let server = source.server_mut();
+                for state in [ButtonState::Pressed, ButtonState::Released] {
+                    server.pointer_button(0x110, state, InputTime::now());
+                }
+            }
+            // Kitty establishes its XI2 valuator baseline on the first frame.
+            // The raw X11 regression separately checks exact notch delivery.
+            for _ in 0..2 {
+                {
+                    let mut source = dispatcher.as_source_mut();
+                    let server = source.server_mut();
+                    server.pointer_axis(
+                        AxisFrame::new(InputTime::now())
+                            .source(AxisSource::Wheel)
+                            .value(Axis::Vertical, 15.)
+                            .v120(Axis::Vertical, 120),
+                    );
+                    server.flush().unwrap();
+                }
+                loop_.dispatch(Duration::from_millis(20), runtime).unwrap();
+            }
+        }
+        drop(wait_color(
+            loop_,
+            runtime,
+            dispatcher,
+            &mut process,
+            &id,
+            0xffffff00,
+            &log_path,
+        ));
+        println!("passed: X11 Kitty received mouse press/release and wheel and repainted");
         let previous_size = dispatcher
             .as_source_ref()
             .server()
@@ -258,7 +376,7 @@ pub(super) fn check(
             dispatcher,
             &mut process,
             &id,
-            0xffff0000,
+            0xffffff00,
             &log_path,
         ));
         dispatcher.as_source_mut().server_mut().keyboard_key(
@@ -266,6 +384,22 @@ pub(super) fn check(
             smithay::backend::input::KeyState::Pressed,
             smithay::backend::input::InputTime::now(),
         );
+        dispatcher
+            .as_source_mut()
+            .server_mut()
+            .pointer_motion((48., 48.).into(), InputTime::now());
+        dispatcher.as_source_mut().server_mut().pointer_button(
+            0x110,
+            ButtonState::Pressed,
+            InputTime::now(),
+        );
+        let pointer_target = dispatcher
+            .as_source_ref()
+            .server()
+            .window(&id)
+            .unwrap()
+            .surface_id()
+            .clone();
         match exit {
             Exit::Close => assert!(dispatcher.as_source_mut().server_mut().close_window(&id)),
             Exit::ClientCrash => process.0.kill().unwrap(),
@@ -294,6 +428,10 @@ pub(super) fn check(
                 .server()
                 .keyboard_focus()
                 .is_none()
+        );
+        assert_ne!(
+            dispatcher.as_source_ref().server().pointer_focus(),
+            Some(pointer_target)
         );
         if let Some(previous) = &previous_focus {
             assert!(

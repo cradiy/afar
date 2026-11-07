@@ -68,6 +68,9 @@ impl DataDeviceHandler for State {
 
     fn allow_dnd(&mut self, seat: &Seat<Self>, origin: &WlSurface, _: Serial) -> bool {
         seat == &self.seat
+            && origin
+                .client()
+                .is_some_and(|client| client.get_data::<super::ClientState>().is_some())
             && self.pointer_activity == InputActivity::Enabled
             && self.keyboard_activity == InputActivity::Enabled
             && self.pointer_present

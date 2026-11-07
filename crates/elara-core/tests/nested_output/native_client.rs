@@ -99,12 +99,24 @@ pub(super) fn wait_color(
         let status = process.0.try_wait().unwrap();
         assert!(
             status.is_none() && Instant::now() < deadline,
-            "GPU client did not produce {expected:#x}; status {status:?}, elapsed {:?}, XWayland {:?}, last pixels {observed:?}: {}",
+            "GPU client did not produce {expected:#x}; status {status:?}, elapsed {:?}, XWayland {:?}, pointer {:?} at {:?}, window {:?}, last pixels {observed:?}: {}",
             started.elapsed(),
             dispatcher.as_source_ref().server().xwayland_status(),
+            dispatcher.as_source_ref().server().pointer_focus(),
+            dispatcher.as_source_ref().server().cursor_position(),
+            dispatcher
+                .as_source_ref()
+                .server()
+                .window(id)
+                .map(|window| (window.surface_id(), window.location(), window.geometry())),
             log(log_path)
         );
         loop_.dispatch(Duration::from_millis(20), runtime).unwrap();
+        assert!(
+            dispatcher.as_source_ref().server().window(id).is_some(),
+            "GPU client window disappeared: {}",
+            log(log_path)
+        );
         let scene = frame(loop_, runtime, dispatcher, id);
         let pixels = gpu_pixels(
             runtime.output.renderer(),

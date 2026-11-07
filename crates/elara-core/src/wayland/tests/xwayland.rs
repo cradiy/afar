@@ -910,7 +910,7 @@ fn installed_x11_windows_share_scene_and_retire_each_surface_association() {
                 .all(|window| window.x11_window_id() != Some(auxiliary))
         );
         server.pointer_motion((20., 20.).into(), smithay::backend::input::InputTime::now());
-        assert!(server.state.pointer.current_focus().is_none());
+        assert_eq!(server.pointer_focus(), Some(id.surface.clone()));
         assert!(server.set_keyboard_focus(Some(&id)));
         assert!(server.set_keyboard_focus(None));
         id

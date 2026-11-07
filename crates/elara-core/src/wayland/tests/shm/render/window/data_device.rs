@@ -453,6 +453,32 @@ fn start(
     app.client.sync(server);
     assert!(server.state.data_device.drag.is_some());
 }
+
+pub(super) fn check_x11_drag_boundary(server: &mut WaylandServer, target: (f64, f64)) {
+    let previous = server.keyboard_focus().cloned();
+    let mut app = App::new(server, (120, 40));
+    let (source, log) = app.source(&["text/plain"]);
+    source.set_actions(wl_data_device_manager::DndAction::Copy);
+    let serial = press(&mut app, server, (120.5, 40.5));
+    app.device
+        .start_drag(Some(&source), &app.native.surface, None, serial);
+    app.client.sync(server);
+    motion(server, target);
+    app.client.sync(server);
+    assert!(server.state.data_device.drag.is_some());
+    assert!(
+        server.pointer_focus().is_none(),
+        "X11 must not receive a native drag"
+    );
+    release(server);
+    app.client.sync(server);
+    assert!(server.state.data_device.drag.is_none());
+    assert_eq!(log.lock().unwrap().cancelled, 1);
+    assert_eq!(app.log.lock().unwrap().drops, 0);
+    assert_eq!(server.keyboard_focus(), previous.as_ref());
+    app.client.disconnect(server);
+}
+
 fn dropped_offer(app: &App) -> (u32, wl_data_offer::WlDataOffer) {
     let log = app.log.lock().unwrap();
     let (_, _, _, serial, offer) = log.entered.as_ref().unwrap();

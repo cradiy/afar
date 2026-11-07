@@ -109,6 +109,7 @@ impl State {
     ) {
         let focus = self
             .window_under(location)
+            .filter(|hit| self.windows[&hit.window.surface].native().is_some())
             .map(|hit| (self.surfaces[&hit.surface].clone(), location - hit.position));
         let previous = &self.data_device.drag.as_ref().unwrap().target;
         if moved || previous != &focus {

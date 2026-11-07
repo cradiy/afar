@@ -17,6 +17,7 @@ pub(super) struct PointerProbe {
     pub(super) buttons: Vec<(u32, wl_pointer::ButtonState)>,
     scroll: f64,
     v120: i32,
+    source: Option<wl_pointer::AxisSource>,
     frames: usize,
 }
 
@@ -56,8 +57,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Probe {
             }
             wl_pointer::Event::AxisValue120 { value120, .. } => pointer.v120 += value120,
             wl_pointer::Event::Frame => pointer.frames += 1,
-            wl_pointer::Event::AxisSource { .. }
-            | wl_pointer::Event::AxisStop { .. }
+            wl_pointer::Event::AxisSource { axis_source } => {
+                pointer.source = Some(axis_source.into_result().unwrap())
+            }
+            wl_pointer::Event::AxisStop { .. }
             | wl_pointer::Event::AxisRelativeDirection { .. } => (),
             _ => panic!("unexpected pointer event"),
         }
@@ -157,6 +160,7 @@ pub(super) fn check(
         client.probe.pointer.buttons.clear();
         client.probe.pointer.scroll = 0.0;
         client.probe.pointer.v120 = 0;
+        client.probe.pointer.source = None;
         let frames = client.probe.pointer.frames;
         println!("ready: native pointer buttons and wheel");
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -180,6 +184,10 @@ pub(super) fn check(
             ]
         );
         assert_ne!(client.probe.pointer.scroll, 0.0);
+        assert_eq!(
+            client.probe.pointer.source,
+            Some(wl_pointer::AxisSource::Wheel)
+        );
         assert!(client.probe.pointer.frames > frames);
         assert_eq!(
             dispatcher.as_source_ref().server().keyboard_focus(),

@@ -44,6 +44,34 @@ impl Canvas {
     }
 
     pub(super) fn draw(&mut self, server: &WaylandServer) -> (Vec<u32>, bool) {
+        let (pixels, changed, _) = self.render(server);
+        (pixels, changed)
+    }
+
+    pub(super) fn draw_frame(&mut self, server: &mut WaylandServer) -> Vec<u32> {
+        let (pixels, _, states) = self.render(server);
+        let callbacks: Vec<_> = server
+            .surfaces()
+            .map(|surface| server.capture_frame_callbacks(&surface.id(), &states))
+            .collect();
+        for callbacks in callbacks {
+            server.send_frame_callbacks(
+                callbacks,
+                Duration::from_micros(smithay::backend::input::InputTime::now().micros()),
+            );
+        }
+        server.flush().unwrap();
+        pixels
+    }
+
+    fn render(
+        &mut self,
+        server: &WaylandServer,
+    ) -> (
+        Vec<u32>,
+        bool,
+        smithay::backend::renderer::element::RenderElementStates,
+    ) {
         let elements = server
             .scene_render_elements(&mut self.renderer, self.origin, self.scale)
             .unwrap();
@@ -62,7 +90,11 @@ impl Canvas {
         result.sync.wait().unwrap();
         drop(target);
         self.age = 1;
-        (read_pixels(&mut self.renderer, &mut self.image), changed)
+        (
+            read_pixels(&mut self.renderer, &mut self.image),
+            changed,
+            result.states,
+        )
     }
 }
 
