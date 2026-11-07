@@ -25,9 +25,12 @@ example constitutes approval of an external contract.
 
 - Obtain explicit user confirmation before introducing an Elara public protocol
   or changing protocol definitions, versions, schemas, serialization, or contract
-  semantics. This applies to IPC, externally exposed commands/events, and custom
-  Wayland extensions as well as changes to existing approved contracts.
-- Review the exact proposed change, reason, affected consumers, and validation
+  semantics specific to Elara. This applies to IPC, externally exposed custom
+  commands/events, and custom Wayland extensions.
+- Existing Linux and Wayland protocol support and adaptation may proceed without
+  separate confirmation within the project's scope. Advertise only implemented
+  and verified standard versions and behavior.
+- Review each custom protocol change, its reason, affected consumers, and validation
   together. Do not implement it first and request approval afterward.
 - Existing standard protocol implementations must follow their specifications.
   Correct implementation defects within the approved contract instead of

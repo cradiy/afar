@@ -37,16 +37,20 @@ decisions as unresolved; the documents do not approve a public protocol.
 - Extensions must not bypass core lifecycle or permission rules. Introduce
   extension mechanisms only when a concrete requirement justifies them.
 
-## Protocol changes require user confirmation
+## Custom protocol changes require user confirmation
 
-- Do not change protocol definitions, versions, request or event schemas,
-  serialization, or externally observable contract semantics without explicit
-  user confirmation. This includes Wayland extensions and Elara IPC contracts.
-- Before such a change, present the exact proposed contract change, its reason,
+- Do not introduce or change Elara-specific protocol definitions, versions,
+  request or event schemas, serialization, or externally observable custom
+  contract semantics without explicit user confirmation. This includes Elara IPC
+  and custom Wayland extensions.
+- Implementing or adapting existing Linux and Wayland protocols within the
+  project's scope does not require separate confirmation. Advertise only the
+  standard versions and behavior that have been implemented and verified.
+- Before a custom protocol change, present the exact proposed contract change, its reason,
   affected consumers, and validation plan. Wait for confirmation before editing
   the contract or implementing the change. Never silently bundle it into a
   refactor, bug fix, or dependency upgrade.
-- Submit the initial design of a new externally exposed protocol for user
+- Submit the initial design of a new externally exposed custom protocol for user
   confirmation before implementing it.
 - Fixing implementation behavior to comply with an unchanged approved protocol
   is ordinary development, not a protocol redesign. Do not alter the contract
@@ -99,6 +103,10 @@ decisions as unresolved; the documents do not approve a public protocol.
   before editing. Preserve unrelated user changes and keep changes scoped.
 - Build one bounded capability at a time with concrete acceptance criteria.
   Do not expand a narrow task into a complete desktop scaffold.
+- Commit each verified milestone and continue to the next bounded foundation
+  step without waiting for another instruction. Do not push Elara unless asked.
+  Verified changes to the Smithay and Winit forks may be committed and pushed
+  automatically; pin Elara to their resulting Git commits.
 - Do not replace, restart, or deploy over the user's active compositor, shell,
   or input method without authorization. Prefer an isolated nested Wayland
   session for early runtime work and state its verification limits.
