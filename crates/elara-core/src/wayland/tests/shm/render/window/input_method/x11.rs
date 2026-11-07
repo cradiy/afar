@@ -358,11 +358,26 @@ fn installed_x11_keyboard_models_handoffs_and_cancellation_preserve_native_input
         KeyState::Pressed,
         10,
     );
+    let shortcuts = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let captured = shortcuts.clone();
+    source
+        .as_source_mut()
+        .server_mut()
+        .set_keyboard_filter(move |_, symbol, target| {
+            if symbol.modified_sym().raw() == smithay::input::keyboard::xkb::keysyms::KEY_F6 {
+                captured.borrow_mut().push(target.cloned());
+                true
+            } else {
+                false
+            }
+        });
     for (i, code) in [(1, 30), (2, 48), (3, 46)] {
         {
             let mut source = source.as_source_mut();
             let server = source.server_mut();
             assert!(server.set_keyboard_focus(Some(&ids[i])));
+            key(server, 64, KeyState::Pressed, 11);
+            key(server, 64, KeyState::Released, 11);
             key(server, code, KeyState::Pressed, 11);
             key(server, code, KeyState::Released, 12);
         }
@@ -370,6 +385,16 @@ fn installed_x11_keyboard_models_handoffs_and_cancellation_preserve_native_input
             observed.extend(incoming.try_iter());
             server.state.x11_keys.is_none() && observed.iter().any(|r| matches!(r,Report::Key(target,k,true,mods) if *target == targets[i] && u32::from(*k) == code+8 && mods & 1 == 1))
         });
+        assert_eq!(
+            &*shortcuts.borrow(),
+            &ids[1..=i].iter().cloned().map(Some).collect::<Vec<_>>()
+        );
+        assert!(
+            !observed
+                .iter()
+                .any(|event| matches!(event, Report::Key(_, 72, _, _))),
+            "a consumed shortcut must not leak through the X11 handoff queue"
+        );
         if i >= 2 {
             assert!(
                 observed
@@ -627,6 +652,8 @@ fn installed_x11_keyboard_models_handoffs_and_cancellation_preserve_native_input
         let mut source = source.as_source_mut();
         let server = source.server_mut();
         assert!(server.set_keyboard_focus(Some(&ids[3])));
+        key(server, 64, KeyState::Pressed, 14);
+        key(server, 64, KeyState::Released, 14);
         key(server, 16, KeyState::Pressed, 14);
         assert!(server.set_keyboard_focus(Some(&native_id)));
     }
@@ -635,6 +662,11 @@ fn installed_x11_keyboard_models_handoffs_and_cancellation_preserve_native_input
             .dispatch(Duration::from_millis(5), &mut Vec::new())
             .unwrap()
     });
+    assert_eq!(
+        shortcuts.borrow().len(),
+        3,
+        "cancelling a pending X11 focus must retire keys without triggering commands"
+    );
     assert!(
         take(&events)
             .iter()

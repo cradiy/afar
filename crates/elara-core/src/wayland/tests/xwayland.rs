@@ -495,15 +495,18 @@ fn scene_pixel(
         allocator::Fourcc,
         renderer::{Bind, Color32F, ExportMem, Offscreen},
     };
+    // Visible transient windows also need callbacks to keep XWayland drawing.
+    let size = server.output_configuration().unwrap().size;
+    let buffer_size = (size.w, size.h).into();
     let elements = server
         .scene_render_elements(renderer, (0, 0).into(), 1.0.into())
         .unwrap();
     let mut image = renderer
-        .create_buffer(Fourcc::Argb8888, (96, 80).into())
+        .create_buffer(Fourcc::Argb8888, buffer_size)
         .unwrap();
     let mut framebuffer = renderer.bind(&mut image).unwrap();
     let mut output = OutputCompositor::new(OutputGeometry {
-        size: (96, 80).into(),
+        size,
         scale: 1.0.into(),
         transform: Transform::Normal,
     });
@@ -531,13 +534,13 @@ fn scene_pixel(
     let mapping = renderer
         .copy_framebuffer(
             &framebuffer,
-            smithay::utils::Rectangle::from_size((96, 80).into()),
+            smithay::utils::Rectangle::from_size(buffer_size),
             Fourcc::Argb8888,
         )
         .unwrap();
     let bytes = renderer.map_texture(&mapping).unwrap();
     u32::from_ne_bytes(
-        bytes[(20 * 96 + 20) * 4..(20 * 96 + 20) * 4 + 4]
+        bytes[((20 * size.w + 20) * 4) as usize..((20 * size.w + 20) * 4 + 4) as usize]
             .try_into()
             .unwrap(),
     )

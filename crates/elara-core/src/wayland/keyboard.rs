@@ -5,7 +5,7 @@ use smithay::{
     },
     input::{
         SeatHandler, SeatState,
-        keyboard::{FilterResult, KeyboardSource, Keycode},
+        keyboard::{FilterResult, KeyboardSource, Keycode, KeysymHandle, ModifiersState},
     },
     reexports::wayland_protocols::xdg::shell::server::xdg_toplevel,
     utils::{SERIAL_COUNTER, Serial},
@@ -23,7 +23,31 @@ pub(super) struct Trigger {
     pub surface: super::ObjectId,
 }
 
+type Filter = dyn FnMut(&ModifiersState, KeysymHandle<'_>, Option<&WindowId>) -> bool;
+
+#[derive(Default)]
+pub(super) struct KeyFilter {
+    callback: Option<Box<Filter>>,
+    intercepted: std::collections::HashSet<Keycode>,
+}
+
 impl WaylandServer {
+    /// Installs the trusted owner's shortcut matcher. It runs once for each
+    /// physical press, after XKB updates and drag cancellation, before input
+    /// method or application delivery. Returning true consumes that press and
+    /// its release, including across focus or matcher changes. Virtual keyboard
+    /// replay never enters this matcher.
+    ///
+    /// During an X11 focus handshake, matching waits with the ordered key queue.
+    /// Retiring that queue on cancellation does not invoke the matcher. The
+    /// callback should record intent; apply operations outside input dispatch.
+    pub fn set_keyboard_filter<F>(&mut self, filter: F)
+    where
+        F: FnMut(&ModifiersState, KeysymHandle<'_>, Option<&WindowId>) -> bool + 'static,
+    {
+        self.state.key_filter.callback = Some(Box::new(filter));
+    }
+
     /// Focused managed window. An explicit popup grab routes keys to its
     /// topmost mapped popup while keeping this window active.
     pub fn keyboard_focus(&self) -> Option<&WindowId> {
@@ -115,6 +139,10 @@ impl State {
     }
 
     pub(super) fn apply_keyboard_key(&mut self, key: Keycode, state: KeyState, time: InputTime) {
+        self.apply_key(key, state, time, true);
+    }
+
+    fn apply_key(&mut self, key: Keycode, state: KeyState, time: InputTime, match_shortcut: bool) {
         self.sync_input_method_grab();
         self.restore_physical_keyboard();
         // Escape belongs to the active drag. Its paired release must not
@@ -138,7 +166,7 @@ impl State {
             .as_ref()
             .and_then(Resource::client)
             .is_some_and(|client| client.get_data::<super::ClientState>().is_some());
-        keyboard.input(self, key, state, serial, time, |data, modifiers, _| {
+        keyboard.input(self, key, state, serial, time, |data, modifiers, symbol| {
             let mods = modifiers.serialized;
             data.input_method.physical_modifiers = [
                 mods.depressed,
@@ -146,6 +174,24 @@ impl State {
                 mods.locked,
                 mods.layout_effective,
             ];
+            let intercepted = match state {
+                KeyState::Pressed => {
+                    if match_shortcut
+                        && let Some(filter) = &mut data.key_filter.callback
+                        && filter(modifiers, symbol, data.keyboard_focus.as_ref())
+                    {
+                        data.key_filter.intercepted.insert(key);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                KeyState::Released => data.key_filter.intercepted.remove(&key),
+            };
+            if intercepted {
+                data.keyboard_trigger = None;
+                return FilterResult::Intercept(());
+            }
             if state == KeyState::Pressed {
                 data.keyboard_trigger =
                     focus
@@ -175,7 +221,7 @@ impl State {
             // The Wayland seat has no target during a pending handoff. Retire
             // its events into physical state without sending them to a new client.
             for (key, state, time) in pending.events {
-                self.apply_keyboard_key(key, state, time);
+                self.apply_key(key, state, time, false);
             }
         }
     }
@@ -263,6 +309,18 @@ impl State {
             self.discard_pending_keys();
         }
         self.restore_physical_keyboard();
+        // release_source bypasses filters, including for input-method grabs.
+        // Retire consumed keys first so the grab cannot receive orphan releases.
+        for key in std::mem::take(&mut self.key_filter.intercepted) {
+            keyboard.input(
+                self,
+                key,
+                KeyState::Released,
+                SERIAL_COUNTER.next_serial(),
+                InputTime::now(),
+                |_, _, _| FilterResult::Intercept(()),
+            );
+        }
         keyboard.release_source(self, KeyboardSource::MAIN);
         let mods = keyboard.modifier_state().serialized;
         self.input_method.physical_modifiers = [

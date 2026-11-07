@@ -490,3 +490,65 @@ fn stale_role_identity_cannot_steal_keyboard_focus_after_recreation_on_the_same_
     assert!(server.set_keyboard_focus(Some(&new_id)));
     assert_eq!(server.keyboard_focus(), Some(&new_id));
 }
+
+#[test]
+fn consumed_shortcuts_stay_out_of_focus_enters_and_keep_their_release_after_filter_replacement() {
+    use std::{cell::RefCell, rc::Rc};
+    let mut server = WaylandServer::new().unwrap();
+    let mut first = TestClient::connect(&mut server);
+    let mut second = TestClient::connect(&mut server);
+    let (_a, _a_buffer, a_id) = placed(&mut first, &mut server);
+    let (_b, _b_buffer, b_id) = placed(&mut second, &mut server);
+    let (_ka, a_keys) = bind(&mut first, &mut server);
+    let (_kb, b_keys) = bind(&mut second, &mut server);
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let captured = actions.clone();
+    server.set_keyboard_filter(move |mods, symbol, target| {
+        if mods.alt && symbol.modified_sym() == xkb::Keysym::new(xkb::keysyms::KEY_F6) {
+            captured.borrow_mut().push(target.cloned());
+            true
+        } else {
+            false
+        }
+    });
+    server.set_keyboard_focus(Some(&a_id));
+    first.sync(&mut server);
+    take(&a_keys);
+    take(&b_keys);
+    key(&mut server, 56, KeyState::Pressed, 1);
+    key(&mut server, 64, KeyState::Pressed, 2);
+    key(&mut server, 64, KeyState::Pressed, 3);
+    first.sync(&mut server);
+    assert_eq!(&*actions.borrow(), &[Some(a_id)]);
+    assert!(
+        !take(&a_keys)
+            .iter()
+            .any(|event| matches!(event, Event::Key(64, _, _, _)))
+    );
+    server.set_keyboard_focus(Some(&b_id));
+    second.sync(&mut server);
+    assert!(
+        matches!(&take(&b_keys)[..], [Event::Enter(_,keys,_), Event::Modifiers(_,0,0,0)] if keys==&[56])
+    );
+    server.set_keyboard_filter(|_, _, _| false);
+    key(&mut server, 64, KeyState::Released, 4);
+    key(&mut server, 56, KeyState::Released, 5);
+    second.sync(&mut server);
+    assert!(matches!(
+        &take(&b_keys)[..],
+        [
+            Event::Key(56, wl_keyboard::KeyState::Released, _, 5),
+            Event::Modifiers(0, 0, 0, 0)
+        ]
+    ));
+    key(&mut server, 64, KeyState::Pressed, 6);
+    key(&mut server, 64, KeyState::Released, 7);
+    second.sync(&mut server);
+    assert!(matches!(
+        &take(&b_keys)[..],
+        [
+            Event::Key(64, wl_keyboard::KeyState::Pressed, _, 6),
+            Event::Key(64, wl_keyboard::KeyState::Released, _, 7)
+        ]
+    ));
+}

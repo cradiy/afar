@@ -362,6 +362,88 @@ impl Ime {
 }
 
 #[test]
+fn shortcut_pairs_and_focus_cancellation_do_not_leak_keys_to_the_input_method() {
+    use std::{cell::Cell, rc::Rc};
+    let mut server = server();
+    let mut ime = Ime::new(&mut server);
+    let mut client = TestClient::connect(&mut server);
+    let (_native, _image, id, text, _text_log) = app(&mut client, &mut server, (1, 2));
+    let (_keyboard, keys) = keyboard::bind(&mut client, &mut server);
+    server.set_keyboard_focus(Some(&id));
+    enable(&text);
+    client.sync(&mut server);
+    ime.sync(&mut server);
+    let _grab = ime.grab(&mut server);
+    ime.keymap(&mut server);
+    let count = Rc::new(Cell::new(0));
+    let captured = count.clone();
+    server.set_keyboard_filter(move |_, symbol, _| {
+        if symbol.modified_sym().raw() == smithay::input::keyboard::xkb::keysyms::KEY_F6 {
+            captured.set(captured.get() + 1);
+            true
+        } else {
+            false
+        }
+    });
+    keyboard::take(&keys);
+    take(&ime.log);
+    keyboard::key(&mut server, 64, KeyState::Pressed, 1);
+    keyboard::key(&mut server, 64, KeyState::Released, 2);
+    keyboard::key(&mut server, 30, KeyState::Pressed, 3);
+    keyboard::key(&mut server, 30, KeyState::Released, 4);
+    ime.sync(&mut server);
+    let events = take(&ime.log);
+    assert_eq!(count.get(), 1);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::Key(64, _, _)))
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::Key(30, _, _)))
+            .count(),
+        2
+    );
+    // Replayed keys are application input, even when their symbol is bound.
+    ime.keyboard.key(5, 64, 1);
+    ime.keyboard.key(6, 64, 0);
+    ime.sync(&mut server);
+    client.sync(&mut server);
+    assert_eq!(count.get(), 1);
+    assert_eq!(
+        keyboard::take(&keys)
+            .iter()
+            .filter(|event| matches!(event, keyboard::Event::Key(64, _, _, _)))
+            .count(),
+        2
+    );
+    keyboard::key(&mut server, 64, KeyState::Pressed, 7);
+    server.handle_keyboard_event(&smithay::backend::winit::WinitEvent::Focus(false));
+    ime.sync(&mut server);
+    assert!(
+        !take(&ime.log)
+            .iter()
+            .any(|event| matches!(event, Event::Key(64, _, _)))
+    );
+    server.handle_keyboard_event(&smithay::backend::winit::WinitEvent::Focus(true));
+    server.set_keyboard_focus(Some(&id));
+    client.sync(&mut server);
+    server.set_keyboard_filter(|_, _, _| false);
+    keyboard::key(&mut server, 64, KeyState::Pressed, 8);
+    keyboard::key(&mut server, 64, KeyState::Released, 9);
+    ime.sync(&mut server);
+    assert_eq!(
+        take(&ime.log)
+            .iter()
+            .filter(|event| matches!(event, Event::Key(64, _, _)))
+            .count(),
+        2
+    );
+}
+
+#[test]
 fn unconsumed_keys_replay_once_and_replay_teardown_releases_held_keys_and_modifiers() {
     for teardown in 0..3 {
         let mut server = server();
