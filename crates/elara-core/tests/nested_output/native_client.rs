@@ -83,6 +83,7 @@ pub(super) fn frame(
     scene
 }
 
+#[track_caller]
 pub(super) fn wait_color(
     loop_: &mut EventLoop<Runtime>,
     runtime: &mut Runtime,
@@ -99,8 +100,10 @@ pub(super) fn wait_color(
         let status = process.0.try_wait().unwrap();
         assert!(
             status.is_none() && Instant::now() < deadline,
-            "GPU client did not produce {expected:#x}; status {status:?}, elapsed {:?}, XWayland {:?}, pointer {:?} at {:?}, window {:?}, last pixels {observed:?}: {}",
+            "GPU client did not produce {expected:#x}; status {status:?}, elapsed {:?}, host focused {}, keyboard {:?}, XWayland {:?}, pointer {:?} at {:?}, window {:?}, last pixels {observed:?}: {}",
             started.elapsed(),
+            runtime.host_focused,
+            dispatcher.as_source_ref().server().keyboard_focus(),
             dispatcher.as_source_ref().server().xwayland_status(),
             dispatcher.as_source_ref().server().pointer_focus(),
             dispatcher.as_source_ref().server().cursor_position(),
