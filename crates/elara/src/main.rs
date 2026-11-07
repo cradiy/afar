@@ -1,0 +1,37 @@
+use std::{io, path::PathBuf, process::ExitCode};
+
+use clap::Parser;
+
+mod policy;
+mod session;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Parser)]
+#[command(version, about = "Run an Elara nested Wayland session")]
+struct Arguments {
+    /// Absolute path of the Wayland listening socket
+    #[arg(long)]
+    socket: Option<PathBuf>,
+}
+
+fn main() -> ExitCode {
+    let arguments = Arguments::parse();
+    let result = socket_path(arguments.socket).and_then(session::run);
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("elara: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn socket_path(explicit: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        return Ok(path);
+    }
+    let directory = std::env::var_os("XDG_RUNTIME_DIR")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "XDG_RUNTIME_DIR is not set"))?;
+    Ok(PathBuf::from(directory).join("elara-0"))
+}

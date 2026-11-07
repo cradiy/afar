@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/elara-core"]
+members = ["crates/elara-core", "crates/elara"]
 resolver = "3"
 
 [workspace.package]
@@ -8,6 +8,8 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
+clap = { version = "4.6.7", features = ["derive"] }
+calloop = { version = "0.14.5", features = ["signals"] }
 smithay = { git = "https://github.com/cradiy/smithay.git", rev = "f5505568abac9faf95586018e567e8f50ecf034f", default-features = false, features = ["wayland_frontend", "renderer_pixman", "backend_winit_wayland", "backend_drm", "desktop", "xwayland"] }
 rustix = { version = "1.1.6", features = ["event", "fs", "net", "process", "time"] }
 getrandom = "0.4.3"

@@ -52,6 +52,12 @@ impl WaylandServer {
             .map(|surface| surface.id())
     }
 
+    /// Whether a grab owns pointer routing, including popup scope. Interaction
+    /// policies must not interpret its button events as ordinary focus clicks.
+    pub fn pointer_grabbed(&self) -> bool {
+        self.state.pointer.is_grabbed() || self.state.popup_grab.is_some()
+    }
+
     /// Desktop logical motion, independent of keyboard focus and stacking.
     pub fn pointer_motion(&mut self, location: Point<f64, Logical>, time: InputTime) {
         if self.state.pointer_activity == InputActivity::Enabled {
