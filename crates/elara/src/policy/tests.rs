@@ -19,6 +19,7 @@ use rustix::{
 use smithay::{
     backend::input::{ButtonState, InputTime, KeyState},
     input::keyboard::Keycode,
+    reexports::wayland_server::{Client as ServerClient, Resource},
 };
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop,
@@ -37,6 +38,7 @@ use wayland_protocols::{
 
 use super::*;
 
+mod admission;
 mod movement;
 
 #[derive(Default)]
@@ -160,6 +162,7 @@ impl Dispatch<inhibitor::ZwpKeyboardShortcutsInhibitorV1, ()> for Probe {
 }
 
 struct Client {
+    server_client: ServerClient,
     connection: Connection,
     queue: EventQueue<Probe>,
     probe: Probe,
@@ -173,11 +176,12 @@ struct Native {
 impl Client {
     fn new(server: &mut WaylandServer) -> Self {
         let (server_socket, socket) = UnixStream::pair().unwrap();
-        server.insert_client(server_socket).unwrap();
+        let server_client = server.insert_client(server_socket).unwrap();
         let connection = Connection::from_socket(socket).unwrap();
         let queue = connection.new_event_queue();
         connection.display().get_registry(&queue.handle(), ());
         let mut client = Self {
+            server_client,
             connection,
             queue,
             probe: Probe::default(),
@@ -266,7 +270,15 @@ impl Client {
         self.commit(server, &surface, size);
         let id = server
             .windows()
-            .find(|window| window.surface_id().protocol_id() == surface.id().protocol_id())
+            .find(|window| {
+                window.surface_id().protocol_id() == surface.id().protocol_id()
+                    && server
+                        .surface(window.surface_id())
+                        .unwrap()
+                        .client()
+                        .unwrap()
+                        == self.server_client
+            })
             .unwrap()
             .id()
             .clone();

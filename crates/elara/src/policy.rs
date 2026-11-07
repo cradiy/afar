@@ -40,12 +40,19 @@ impl FloatingPolicy {
                 .window(id)
                 .is_some_and(|window| window.is_mapped() && window.location().is_some())
         });
-        let pending: Vec<_> = server
+        let mut pending: Vec<_> = server
             .windows()
             .filter(|window| window.is_mapped() && window.location().is_none())
-            .map(|window| (window.id().clone(), window.geometry().unwrap().size))
+            .map(|window| {
+                (
+                    window.mapping_order().unwrap(),
+                    window.id().clone(),
+                    window.geometry().unwrap().size,
+                )
+            })
             .collect();
-        for (id, size) in pending {
+        pending.sort_unstable_by_key(|(order, _, _)| *order);
+        for (_, id, size) in pending {
             server.place_window(
                 &id,
                 (

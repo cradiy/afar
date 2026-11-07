@@ -46,6 +46,7 @@ pub struct Window {
     pub(super) id: WindowId,
     pub(super) protocol: WindowProtocol,
     pub(super) mapped: bool,
+    pub(super) mapping_order: u64,
     pub(super) parent: Option<WindowId>,
     pub(super) location: Option<Point<i32, Logical>>,
     pub(super) resize: Option<super::interaction::Resize>,
@@ -85,6 +86,12 @@ impl Window {
 
     pub fn is_mapped(&self) -> bool {
         self.mapped
+    }
+
+    /// Server-local commit order for this mapping, renewed after each unmap.
+    /// Independent of role creation, client IDs, placement, focus and stacking.
+    pub fn mapping_order(&self) -> Option<u64> {
+        self.mapped.then_some(self.mapping_order)
     }
 
     pub fn parent(&self) -> Option<&WindowId> {
@@ -286,6 +293,13 @@ impl State {
             .unwrap_or(false);
         if was_mapped != window.mapped {
             self.placement_update = true;
+            if window.mapped {
+                self.mapping_sequence = self
+                    .mapping_sequence
+                    .checked_add(1)
+                    .expect("mapping sequence exhausted");
+                window.mapping_order = self.mapping_sequence;
+            }
         }
         // A null-buffer unmap is not the fresh initial commit of a remap.
         if !was_mapped
@@ -336,6 +350,7 @@ impl XdgShellHandler for State {
                 id,
                 protocol: WindowProtocol::Native(native),
                 mapped: false,
+                mapping_order: 0,
                 parent: None,
                 location: None,
                 resize: None,

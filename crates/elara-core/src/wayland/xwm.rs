@@ -390,6 +390,7 @@ impl XWaylandShellHandler for State {
                     window: Box::new(window),
                 },
                 mapped: false,
+                mapping_order: 0,
                 parent: None,
                 location: None,
                 resize: None,
