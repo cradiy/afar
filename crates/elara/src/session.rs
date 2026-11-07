@@ -1,7 +1,8 @@
 use std::{io, path::PathBuf, time::Duration};
 
 use calloop::{
-    Dispatcher, EventLoop, LoopHandle, LoopSignal, PostAction, RegistrationToken,
+    Dispatcher, EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction, RegistrationToken,
+    generic::Generic,
     signals::{Signal, Signals},
 };
 use elara_core::{
@@ -20,7 +21,7 @@ use smithay::{
     reexports::winit::{cursor::Cursor, dpi::PhysicalSize, window::WindowAttributes},
 };
 
-use crate::Result;
+use crate::{Result, input_method::InputMethod};
 
 struct Frame {
     _elements: Vec<SceneElement<GlesRenderer>>,
@@ -38,6 +39,7 @@ struct Session {
     signal: LoopSignal,
     in_flight: Option<RegistrationToken>,
     failed_frame: Option<FailedFrame>,
+    input_method: Option<InputMethod>,
     failure: Option<Box<dyn std::error::Error>>,
     paced_callbacks: Vec<FrameCallbacks>,
     closing: bool,
@@ -50,11 +52,14 @@ struct Session {
     output: NestedOutput,
 }
 
-pub(super) fn run(socket: PathBuf) -> Result<()> {
-    // Worker threads inherit this mask; only the event loop handles termination.
-    let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM])?;
+pub(super) fn run(socket: PathBuf, input_method: Option<PathBuf>) -> Result<()> {
     let server = WaylandServer::new()?;
     let mut source = WaylandSource::bind_absolute(server, socket.clone())?;
+    let input_method = input_method
+        .map(|executable| InputMethod::spawn(source.server_mut(), &executable))
+        .transpose()?;
+    // The service has its original signal mask; graphics workers inherit ours.
+    let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM])?;
     let (mut output, events) = NestedOutput::new(
         WindowAttributes::default()
             .with_title("Elara")
@@ -86,6 +91,22 @@ pub(super) fn run(socket: PathBuf) -> Result<()> {
     }
     let mut event_loop = EventLoop::<Session>::try_new()?;
     let handle = event_loop.handle();
+    let input_method = if let Some((process, fd)) = input_method {
+        handle
+            .insert_source(
+                Generic::new(fd, Interest::READ, Mode::Level),
+                |_, _, session| {
+                    let status = session.input_method.as_mut().unwrap().stop()?;
+                    session.input_method = None;
+                    eprintln!("Input method exited: {}", status.unwrap());
+                    Ok(PostAction::Remove)
+                },
+            )
+            .map_err(|error| error.error)?;
+        Some(process)
+    } else {
+        None
+    };
     let wayland = Dispatcher::new(source, |event, server, session: &mut Session| {
         let imported = server
             .prepare_dmabuf_imports(session.output.renderer())
@@ -109,6 +130,7 @@ pub(super) fn run(socket: PathBuf) -> Result<()> {
         signal: event_loop.get_signal(),
         in_flight: None,
         failed_frame: None,
+        input_method,
         failure: None,
         paced_callbacks: Vec::new(),
         closing: false,
@@ -124,6 +146,11 @@ pub(super) fn run(socket: PathBuf) -> Result<()> {
     let result = event_loop.run(None, &mut session, |_| {});
     session.close();
     session.retire_frame();
+    let service = session
+        .input_method
+        .as_mut()
+        .map(InputMethod::stop)
+        .transpose();
     let mut source = session.wayland.as_source_mut();
     let shutdown = source.server_mut().shutdown();
     let cleanup = source
@@ -134,6 +161,7 @@ pub(super) fn run(socket: PathBuf) -> Result<()> {
         return Err(error);
     }
     result?;
+    service?;
     shutdown?;
     cleanup?;
     Ok(())

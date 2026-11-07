@@ -2,6 +2,7 @@ use std::{io, path::PathBuf, process::ExitCode};
 
 use clap::Parser;
 
+mod input_method;
 mod policy;
 mod session;
 
@@ -13,11 +14,16 @@ struct Arguments {
     /// Absolute path of the Wayland listening socket
     #[arg(long)]
     socket: Option<PathBuf>,
+
+    /// Input method executable, connected through a private WAYLAND_SOCKET
+    #[arg(long)]
+    input_method: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
     let arguments = Arguments::parse();
-    let result = socket_path(arguments.socket).and_then(session::run);
+    let result = socket_path(arguments.socket)
+        .and_then(|socket| session::run(socket, arguments.input_method));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

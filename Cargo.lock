@@ -375,7 +375,9 @@ dependencies = [
  "calloop",
  "clap",
  "elara-core",
+ "rustix 1.1.6",
  "smithay",
+ "tempfile",
 ]
 
 [[package]]

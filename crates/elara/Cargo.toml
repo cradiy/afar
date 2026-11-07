@@ -8,7 +8,11 @@ publish.workspace = true
 elara-core = { path = "../elara-core" }
 clap.workspace = true
 calloop.workspace = true
+rustix.workspace = true
 smithay.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
