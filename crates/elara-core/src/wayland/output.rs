@@ -107,6 +107,7 @@ impl WaylandServer {
                 trees: HashMap::new(),
             });
         }
+        self.state.refresh_fractional_scales();
         self.state.reconfigure_window_modes();
         self.state.refresh_all_popups();
         self.state.refresh_input_popup();

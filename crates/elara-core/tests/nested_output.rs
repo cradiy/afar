@@ -63,6 +63,8 @@ mod output;
 mod pointer;
 #[path = "nested_output/popup.rs"]
 mod popup;
+#[path = "nested_output/scaling.rs"]
+mod scaling;
 #[path = "nested_output/window_mode.rs"]
 mod window_mode;
 
@@ -76,6 +78,7 @@ struct Probe {
     active: bool,
     resizing: bool,
     size: (i32, i32),
+    scaling: scaling::ScaleProbe,
     keyboard: keyboard::KeyboardProbe,
     pointer: pointer::PointerProbe,
     output: output::OutputProbe,
@@ -176,6 +179,14 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                     state.data_device.manager = Some(registry.bind(name, 3, qh, ()));
                 }
                 "wl_shm" => state.shm = Some(registry.bind(name, 2, qh, ())),
+                "wp_viewporter" => {
+                    assert_eq!(version, 1);
+                    state.scaling.viewporter = Some(registry.bind(name, 1, qh, ()));
+                }
+                "wp_fractional_scale_manager_v1" => {
+                    assert_eq!(version, 1);
+                    state.scaling.manager = Some(registry.bind(name, 1, qh, ()));
+                }
                 "xdg_wm_base" => state.xdg = Some(registry.bind(name, 7, qh, ())),
                 "wl_seat" => state.keyboard.seat = Some(registry.bind(name, 9, qh, ())),
                 "zwp_text_input_manager_v3" => {
@@ -1093,6 +1104,7 @@ fn main() {
         );
     }
     window_mode::check(&mut event_loop, &mut runtime, &dispatcher);
+    scaling::check(&mut event_loop, &mut runtime, &dispatcher, &window_id);
     output::check(
         &mut event_loop,
         &mut runtime,

@@ -209,11 +209,13 @@ pub(super) fn check(
     sync(loop_, runtime, client);
     assert_eq!(popup.geometry(), (1, 0, 3, 1));
     popup.xdg.ack_configure(popup.serial());
-    let white = bitmap(client, (3, 1), 0xffffffff);
+    let view = scaling::viewport(client, &popup.surface, (3, 1));
+    let fractional = scaling::fractional(client, &popup.surface);
+    let white = bitmap(client, (6, 2), 0xffffffff);
     let done = Arc::new(AtomicBool::new(false));
     popup.surface.frame(&client.queue.handle(), done.clone());
     popup.surface.attach(Some(&white), 0, 0);
-    popup.surface.damage_buffer(0, 0, 3, 1);
+    popup.surface.damage_buffer(0, 0, 6, 2);
     popup.surface.commit();
     sync(loop_, runtime, client);
     let id = popup.id(dispatcher.as_source_ref().server(), owner);
@@ -384,6 +386,8 @@ pub(super) fn check(
     popup.role.destroy();
     popup.xdg.destroy();
     popup.surface.destroy();
+    fractional.destroy();
+    view.destroy();
     white.destroy();
     pos.destroy();
     child_pos.destroy();

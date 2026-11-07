@@ -266,9 +266,11 @@ pub(super) fn check(
         .as_ref()
         .unwrap()
         .create_surface(&source.queue.handle(), ());
-    let green = input_method::bitmap(&source, (8, 8), 0xff00ff00);
+    let view = scaling::viewport(&source, &icon, (8, 8));
+    let fractional = scaling::fractional(&source, &icon);
+    let green = input_method::bitmap(&source, (16, 16), 0xff00ff00);
     icon.attach(Some(&green), 0, 0);
-    icon.damage_buffer(0, 0, 8, 8);
+    icon.damage_buffer(0, 0, 16, 16);
     icon.commit();
     let drag = manager.create_data_source(&source.queue.handle(), ());
     drag.offer("text/uri-list".into());
@@ -375,6 +377,8 @@ pub(super) fn check(
     clipboard.destroy();
     drag.destroy();
     next.destroy();
+    fractional.destroy();
+    view.destroy();
     icon.destroy();
     green.destroy();
     top.destroy();

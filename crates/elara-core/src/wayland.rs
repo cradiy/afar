@@ -49,6 +49,7 @@ mod output;
 mod pointer;
 mod popup;
 mod render;
+mod scaling;
 mod scene;
 mod source;
 mod transport;
@@ -116,7 +117,7 @@ impl std::error::Error for InitError {
 
 impl WaylandServer {
     /// Registers compositor v5, subcompositor v1, SHM v2 with the two required
-    /// formats, and stable xdg-shell v7. Toplevels have no WM capabilities;
+    /// formats, and stable xdg-shell v7. Toplevels support maximize and fullscreen;
     /// popups require an eligible parent and an output. Explicit popup grabs
     /// require an authorized seat input serial and parent chain. Seat v9 (elara-seat0) has
     /// keyboard and pointer, using evdev/pc105/us and repeat rate 25 Hz, delay 600 ms.
@@ -126,6 +127,7 @@ impl WaylandServer {
     /// interface version 1. Only explicitly authorized connections can bind
     /// the input-method and virtual-keyboard managers.
     /// The data-device manager v3 provides client clipboard and pointer drag-and-drop.
+    /// Viewporter v1 and fractional-scale manager v1 share committed surface geometry.
     pub fn new() -> Result<Self, InitError> {
         let display = Display::new().map_err(InitError::Display)?;
         let transport = transport::Transport::new(display.as_fd()).map_err(InitError::Io)?;
@@ -152,6 +154,12 @@ impl WaylandServer {
                 [WmCapabilities::Maximize, WmCapabilities::Fullscreen],
             ),
             _output_manager: smithay::wayland::output::OutputManagerState::new_with_xdg_output::<
+                State,
+            >(&display.handle()),
+            _viewporter: smithay::wayland::viewporter::ViewporterState::new::<State>(
+                &display.handle(),
+            ),
+            _fractional_scale: smithay::wayland::fractional_scale::FractionalScaleManagerState::new::<
                 State,
             >(&display.handle()),
             output: None,
@@ -370,6 +378,8 @@ struct State {
     interaction: Option<interaction::Interaction>,
     _output_manager: smithay::wayland::output::OutputManagerState,
     output: Option<output::SceneOutput>,
+    _viewporter: smithay::wayland::viewporter::ViewporterState,
+    _fractional_scale: smithay::wayland::fractional_scale::FractionalScaleManagerState,
     cursor_output_dirty: bool,
     keyboard_focus: Option<WindowId>,
     keyboard_activity: InputActivity,

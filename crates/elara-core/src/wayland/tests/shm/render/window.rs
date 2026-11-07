@@ -11,6 +11,7 @@ mod mode;
 mod output;
 mod pointer;
 mod popup;
+mod scaling;
 mod scene;
 
 #[derive(Default)]

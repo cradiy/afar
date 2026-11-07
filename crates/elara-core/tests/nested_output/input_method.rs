@@ -240,9 +240,11 @@ pub(super) fn check(
         .unwrap()
         .create_surface(&ime.queue.handle(), ());
     let role = method.get_input_popup_surface(&surface, &ime.queue.handle(), ());
-    let green = bitmap(&ime, (10, 3), 0xff00ff00);
+    let view = scaling::viewport(&ime, &surface, (10, 3));
+    let fractional = scaling::fractional(&ime, &surface);
+    let green = bitmap(&ime, (20, 6), 0xff00ff00);
     surface.attach(Some(&green), 0, 0);
-    surface.damage_buffer(0, 0, 10, 3);
+    surface.damage_buffer(0, 0, 20, 6);
     surface.commit();
     sync(loop_, runtime, &mut ime);
     let sid = {
@@ -386,6 +388,8 @@ pub(super) fn check(
     second.text.commit();
     sync(loop_, runtime, &mut second.client);
     sync(loop_, runtime, &mut ime);
+    fractional.destroy();
+    view.destroy();
     role.destroy();
     surface.destroy();
     green.destroy();

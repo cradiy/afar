@@ -203,28 +203,30 @@ pub(super) fn check(
         .unwrap()
         .create_surface(&client.queue.handle(), ());
     let cursor_file = File::from(memfd_create(c"elara-test-cursor", MemfdFlags::CLOEXEC).unwrap());
-    cursor_file.set_len(4).unwrap();
+    let view = scaling::viewport(client, &cursor, (1, 1));
+    let fractional = scaling::fractional(client, &cursor);
+    cursor_file.set_len(16).unwrap();
     cursor_file
-        .write_all_at(&0xffffffff_u32.to_ne_bytes(), 0)
+        .write_all_at(&0xffffffff_u32.to_ne_bytes().repeat(4), 0)
         .unwrap();
     let pool = client.probe.shm.as_ref().unwrap().create_pool(
         cursor_file.as_fd(),
-        4,
+        16,
         &client.queue.handle(),
         (),
     );
     let cursor_buffer = pool.create_buffer(
         0,
-        1,
-        1,
-        4,
+        2,
+        2,
+        8,
         wl_shm::Format::Argb8888,
         &client.queue.handle(),
         Arc::new(AtomicUsize::new(0)),
     );
     pool.destroy();
     cursor.attach(Some(&cursor_buffer), 0, 0);
-    cursor.damage_buffer(0, 0, 1, 1);
+    cursor.damage_buffer(0, 0, 2, 2);
     cursor.commit();
     client.probe.pointer.resource.as_ref().unwrap().set_cursor(
         client.probe.pointer.serial,
@@ -266,6 +268,8 @@ pub(super) fn check(
         0,
         0,
     );
+    fractional.destroy();
+    view.destroy();
     cursor.destroy();
     client.sync_with(|| {
         event_loop

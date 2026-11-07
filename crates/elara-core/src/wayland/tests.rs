@@ -22,7 +22,13 @@ use wayland_client::{
         wl_subcompositor, wl_subsurface, wl_surface,
     },
 };
-use wayland_protocols::xdg::shell::client::xdg_wm_base;
+use wayland_protocols::{
+    wp::{
+        fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1},
+        viewporter::client::{wp_viewport, wp_viewporter},
+    },
+    xdg::shell::client::xdg_wm_base,
+};
 
 use super::*;
 
@@ -42,6 +48,8 @@ struct Probe {
     subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     shm: Option<wl_shm::WlShm>,
     formats: Vec<wl_shm::Format>,
+    viewporter: Option<wp_viewporter::WpViewporter>,
+    fractional_scale: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     xdg: Option<xdg_wm_base::XdgWmBase>,
     seat: Option<wl_seat::WlSeat>,
     seat_name: Option<String>,
@@ -203,13 +211,23 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
         qh: &QueueHandle<Self>,
     ) {
         if let wl_registry::Event::Global {
-            name, interface, ..
+            name,
+            interface,
+            version,
         } = event
         {
             match interface.as_str() {
                 "wl_compositor" => state.compositor = Some(registry.bind(name, 5, qh, ())),
                 "wl_subcompositor" => state.subcompositor = Some(registry.bind(name, 1, qh, ())),
                 "wl_shm" => state.shm = Some(registry.bind(name, 2, qh, ())),
+                "wp_viewporter" => {
+                    assert_eq!(version, 1);
+                    state.viewporter = Some(registry.bind(name, 1, qh, ()));
+                }
+                "wp_fractional_scale_manager_v1" => {
+                    assert_eq!(version, 1);
+                    state.fractional_scale = Some(registry.bind(name, 1, qh, ()));
+                }
                 "xdg_wm_base" => state.xdg = Some(registry.bind(name, 7, qh, ())),
                 "wl_seat" => state.seat = Some(registry.bind(name, 9, qh, ())),
                 _ => {}
@@ -475,3 +493,7 @@ fn dropping_server_closes_client_connections_and_invalidates_resources() {
     );
     assert!(read.read().is_err());
 }
+
+delegate_noop!(Probe: wp_viewporter::WpViewporter);
+delegate_noop!(Probe: wp_viewport::WpViewport);
+delegate_noop!(Probe: wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
