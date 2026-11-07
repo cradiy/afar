@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    io,
+    fmt, io,
     os::{
         fd::{AsFd, BorrowedFd},
         unix::net::UnixStream,
@@ -13,11 +13,17 @@ use smithay::{
         Buffer, DamageSnapshot, SurfaceView, on_commit_buffer_handler, with_renderer_surface_state,
     },
     delegate_dispatch2,
+    input::{
+        SeatState,
+        keyboard::{Error as KeyboardError, KeyboardHandle, XkbConfig},
+    },
     reexports::{
         calloop::generic::Generic,
         wayland_server::{
             Client, Display, ListeningSocket, Resource,
-            backend::{ClientData, ClientId, DisconnectReason, InitError, ObjectId},
+            backend::{
+                ClientData, ClientId, DisconnectReason, InitError as DisplayInitError, ObjectId,
+            },
             protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface},
         },
     },
@@ -33,6 +39,7 @@ use smithay::{
 };
 
 mod frame;
+mod keyboard;
 mod render;
 mod scene;
 mod source;
@@ -67,14 +74,56 @@ pub struct WaylandServer {
     accepting_clients: bool,
 }
 
+#[derive(Debug)]
+pub enum InitError {
+    Display(DisplayInitError),
+    Io(io::Error),
+    Keyboard(KeyboardError),
+}
+
+impl fmt::Display for InitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Display(error) => write!(f, "failed to initialize Wayland display: {error}"),
+            Self::Io(error) => write!(f, "failed to initialize Wayland transport: {error}"),
+            Self::Keyboard(error) => write!(f, "failed to initialize keyboard: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for InitError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(match self {
+            Self::Display(error) => error,
+            Self::Io(error) => error,
+            Self::Keyboard(error) => error,
+        })
+    }
+}
+
 impl WaylandServer {
     /// Registers compositor v5, subcompositor v1, SHM v2 with the two required
     /// formats, and stable xdg-shell v7. Toplevels have no WM capabilities;
-    /// popups are dismissed without display or grabs. No seat or output global
-    /// is advertised.
+    /// popups are dismissed without display or grabs. Seat v9 (elara-seat0) has
+    /// only a keyboard, using evdev/pc105/us and repeat rate 25 Hz, delay 600 ms.
+    /// No output global is advertised.
     pub fn new() -> Result<Self, InitError> {
-        let display = Display::new()?;
+        let display = Display::new().map_err(InitError::Display)?;
         let transport = transport::Transport::new(display.as_fd()).map_err(InitError::Io)?;
+        let mut seats = SeatState::new();
+        let mut seat = seats.new_wl_seat(&display.handle(), "elara-seat0");
+        let keyboard = seat
+            .add_keyboard(
+                XkbConfig {
+                    rules: "evdev",
+                    model: "pc105",
+                    layout: "us",
+                    ..XkbConfig::default()
+                },
+                600,
+                25,
+            )
+            .map_err(InitError::Keyboard)?;
         let state = State {
             compositor: CompositorState::new::<State>(&display.handle()),
             shm: ShmState::new::<State>(&display.handle(), []),
@@ -82,6 +131,10 @@ impl WaylandServer {
             surfaces: HashMap::new(),
             windows: HashMap::new(),
             stacking: Vec::new(),
+            seats,
+            keyboard,
+            keyboard_focus: None,
+            keyboard_activity: keyboard::Activity::Enabled,
             output_update: false,
         };
         Ok(Self {
@@ -142,6 +195,8 @@ impl WaylandServer {
     /// holds remain valid. Repeated shutdown is harmless; it cannot be resumed.
     pub fn shutdown(&mut self) -> io::Result<()> {
         self.accepting_clients = false;
+        self.state.keyboard_activity = keyboard::Activity::Closed;
+        self.state.cancel_keyboard();
         // Generic unregisters the descriptor before the socket removes its paths.
         self.listener.take();
         let backend = self.display.handle().backend_handle();
@@ -229,6 +284,10 @@ struct State {
     windows: HashMap<ObjectId, Window>,
     // Back to front; only mapped windows with an accepted placement.
     stacking: Vec<WindowId>,
+    seats: SeatState<Self>,
+    keyboard: KeyboardHandle<Self>,
+    keyboard_focus: Option<WindowId>,
+    keyboard_activity: keyboard::Activity,
     output_update: bool,
 }
 

@@ -1,0 +1,142 @@
+use smithay::{
+    backend::{
+        input::{Event, InputEvent, InputTime, KeyState, KeyboardKeyEvent},
+        winit::WinitEvent,
+    },
+    input::{
+        SeatHandler, SeatState,
+        keyboard::{FilterResult, KeyboardSource, Keycode},
+    },
+    reexports::wayland_protocols::xdg::shell::server::xdg_toplevel,
+    utils::SERIAL_COUNTER,
+};
+
+use super::{Resource, State, WaylandServer, WindowId, WlSurface};
+
+#[derive(PartialEq, Eq)]
+pub(super) enum Activity {
+    Enabled,
+    Suspended,
+    Closed,
+}
+
+impl WaylandServer {
+    pub fn keyboard_focus(&self) -> Option<&WindowId> {
+        self.state.keyboard_focus.as_ref()
+    }
+
+    /// Changes keyboard focus without changing placement or stacking. Only a
+    /// mapped, placed role is eligible. A stale or ineligible target leaves the
+    /// current focus unchanged. Returns whether focus changed. Held keys remain
+    /// on the seat and are included in the new client's enter state.
+    pub fn set_keyboard_focus(&mut self, target: Option<&WindowId>) -> bool {
+        if let Some(id) = target
+            && (self.state.keyboard_activity != Activity::Enabled
+                || !self
+                    .window(id)
+                    .is_some_and(|window| window.location.is_some()))
+        {
+            return false;
+        }
+        self.state.change_keyboard_focus(target.cloned())
+    }
+
+    /// Feeds an XKB keycode (evdev + 8) from the owner input backend. XKB state
+    /// is updated even without focus; all effective transitions are forwarded.
+    /// Clients implement repeat from repeat_info; backend repeat is not injected.
+    pub fn keyboard_key(&mut self, key: Keycode, state: KeyState, time: InputTime) {
+        if self.state.keyboard_activity == Activity::Enabled {
+            let keyboard = self.state.keyboard.clone();
+            keyboard.input(
+                &mut self.state,
+                key,
+                state,
+                SERIAL_COUNTER.next_serial(),
+                time,
+                |_, _, _| FilterResult::<()>::Forward,
+            );
+        }
+    }
+
+    /// Routes nested host keyboard and focus events on the owner event loop.
+    /// Regaining host focus enables input but does not select a client. Losing
+    /// focus or closing releases held keys and clears client activation/focus.
+    pub fn handle_keyboard_event(&mut self, event: &WinitEvent) {
+        match event {
+            WinitEvent::Input(InputEvent::Keyboard { event }) => {
+                self.keyboard_key(event.key_code(), event.state(), event.time());
+            }
+            WinitEvent::Focus(true) if self.state.keyboard_activity != Activity::Closed => {
+                self.state.keyboard_activity = Activity::Enabled;
+            }
+            WinitEvent::Focus(false) if self.state.keyboard_activity != Activity::Closed => {
+                self.state.keyboard_activity = Activity::Suspended;
+                self.state.cancel_keyboard();
+            }
+            WinitEvent::CloseRequested => {
+                self.state.keyboard_activity = Activity::Closed;
+                self.state.cancel_keyboard();
+            }
+            _ => (),
+        }
+    }
+}
+
+impl State {
+    fn change_keyboard_focus(&mut self, target: Option<WindowId>) -> bool {
+        if self.keyboard_focus == target {
+            return false;
+        }
+        if let Some(old) = self.keyboard_focus.take() {
+            self.set_window_activation(&old, false);
+        }
+        let surface = target.as_ref().map(|id| {
+            self.set_window_activation(id, true);
+            self.windows[&id.surface].native.wl_surface().clone()
+        });
+        self.keyboard_focus = target;
+        let keyboard = self.keyboard.clone();
+        keyboard.set_focus(self, surface, SERIAL_COUNTER.next_serial());
+        self.output_update = true;
+        true
+    }
+
+    fn set_window_activation(&mut self, id: &WindowId, active: bool) {
+        let window = &self.windows[&id.surface];
+        // Unmapping already resets role state. Destruction can leave a live
+        // wl_surface while its role is dead; neither needs another configure.
+        if window.native.wl_surface().is_alive()
+            && window.native.xdg_toplevel().is_alive()
+            && window.native.is_initial_configure_sent()
+        {
+            window.native.with_pending_state(|state| {
+                if active {
+                    state.states.set(xdg_toplevel::State::Activated);
+                } else {
+                    state.states.unset(xdg_toplevel::State::Activated);
+                }
+            });
+            window.native.send_pending_configure();
+        }
+    }
+
+    pub(super) fn cancel_keyboard(&mut self) {
+        let keyboard = self.keyboard.clone();
+        keyboard.release_source(self, KeyboardSource::MAIN);
+        self.change_keyboard_focus(None);
+    }
+}
+
+impl SeatHandler for State {
+    type KeyboardFocus = WlSurface;
+    type PointerFocus = WlSurface;
+    type TouchFocus = WlSurface;
+
+    fn seat_state(&mut self) -> &mut SeatState<Self> {
+        &mut self.seats
+    }
+}
+
+// Smithay requires this for its wl_surface pointer target. Neither pointer
+// capability nor a pointer constraints global is registered.
+impl smithay::wayland::pointer_constraints::PointerConstraintsHandler for State {}

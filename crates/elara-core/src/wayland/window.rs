@@ -156,6 +156,13 @@ impl WaylandServer {
 
 impl State {
     pub(super) fn remove_window(&mut self, surface: &ObjectId) {
+        if self
+            .keyboard_focus
+            .as_ref()
+            .is_some_and(|id| &id.surface == surface)
+        {
+            self.cancel_keyboard();
+        }
         if let Some(window) = self.windows.remove(surface) {
             self.stacking.retain(|id| id != &window.id);
             self.reparent_children(&window.id, window.parent);
@@ -208,6 +215,9 @@ impl State {
             let parent = window.parent.take();
             self.stacking.retain(|entry| entry != &id);
             self.reparent_children(&id, parent);
+            if self.keyboard_focus.as_ref() == Some(&id) {
+                self.cancel_keyboard();
+            }
         }
     }
 }

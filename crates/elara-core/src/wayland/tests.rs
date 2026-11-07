@@ -18,8 +18,8 @@ use smithay::{
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop,
     protocol::{
-        wl_buffer, wl_callback, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_subcompositor,
-        wl_subsurface, wl_surface,
+        wl_buffer, wl_callback, wl_compositor, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+        wl_subcompositor, wl_subsurface, wl_surface,
     },
 };
 use wayland_protocols::xdg::shell::client::xdg_wm_base;
@@ -43,6 +43,9 @@ struct Probe {
     shm: Option<wl_shm::WlShm>,
     formats: Vec<wl_shm::Format>,
     xdg: Option<xdg_wm_base::XdgWmBase>,
+    seat: Option<wl_seat::WlSeat>,
+    seat_name: Option<String>,
+    seat_caps: Option<wl_seat::Capability>,
 }
 
 impl TestClient {
@@ -195,6 +198,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                 "wl_subcompositor" => state.subcompositor = Some(registry.bind(name, 1, qh, ())),
                 "wl_shm" => state.shm = Some(registry.bind(name, 2, qh, ())),
                 "xdg_wm_base" => state.xdg = Some(registry.bind(name, 7, qh, ())),
+                "wl_seat" => state.seat = Some(registry.bind(name, 9, qh, ())),
                 _ => {}
             }
         }

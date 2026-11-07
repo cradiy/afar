@@ -49,6 +49,9 @@ use wayland_client::{
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
+#[path = "nested_output/keyboard.rs"]
+mod keyboard;
+
 #[derive(Default)]
 struct Probe {
     compositor: Option<wl_compositor::WlCompositor>,
@@ -56,6 +59,8 @@ struct Probe {
     xdg: Option<xdg_wm_base::XdgWmBase>,
     configures: Vec<u32>,
     closed: bool,
+    active: bool,
+    keyboard: keyboard::KeyboardProbe,
 }
 
 struct Client {
@@ -132,6 +137,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                 "wl_compositor" => state.compositor = Some(registry.bind(name, 5, qh, ())),
                 "wl_shm" => state.shm = Some(registry.bind(name, 2, qh, ())),
                 "xdg_wm_base" => state.xdg = Some(registry.bind(name, 7, qh, ())),
+                "wl_seat" => state.keyboard.seat = Some(registry.bind(name, 9, qh, ())),
                 _ => {}
             }
         }
@@ -176,7 +182,12 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Probe {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            xdg_toplevel::Event::Configure { states, .. } => assert!(states.is_empty()),
+            xdg_toplevel::Event::Configure { states, .. } => {
+                assert!(states.as_chunks::<4>().0.iter().all(
+                    |state| u32::from_ne_bytes(*state) == xdg_toplevel::State::Activated as u32
+                ));
+                probe.active = !states.is_empty();
+            }
             xdg_toplevel::Event::WmCapabilities { capabilities } => {
                 assert!(capabilities.is_empty())
             }
@@ -272,6 +283,8 @@ struct Runtime {
     output_updates: usize,
     completed_scene: Option<Vec<WaylandSurfaceRenderElement<GlesRenderer>>>,
     schedule: OutputSchedule,
+    wayland: Option<Dispatcher<'static, WaylandSource, Self>>,
+    host_focused: bool,
 }
 
 // Enqueue a real client texture draw before injecting failure. The damage
@@ -427,6 +440,15 @@ fn main() {
     event_loop
         .handle()
         .insert_source(events, |event, _, runtime| {
+            if let Some(wayland) = &runtime.wayland {
+                wayland
+                    .as_source_mut()
+                    .server_mut()
+                    .handle_keyboard_event(&event);
+            }
+            if let WinitEvent::Focus(focused) = event {
+                runtime.host_focused = focused;
+            }
             runtime.output.handle_event(&event, &mut runtime.schedule);
             if matches!(event, WinitEvent::Redraw) {
                 runtime.redraws += 1;
@@ -443,6 +465,8 @@ fn main() {
         output_updates: 0,
         completed_scene: None,
         schedule: OutputSchedule::new(),
+        wayland: None,
+        host_focused: false,
     };
     event_loop.dispatch(Duration::ZERO, &mut runtime).unwrap();
     let mut server = WaylandServer::new().unwrap();
@@ -824,6 +848,7 @@ fn main() {
         .handle()
         .register_dispatcher(dispatcher.clone())
         .unwrap();
+    runtime.wayland = Some(dispatcher.clone());
     let before_redraw = runtime.redraws;
     surface.commit();
     client.sync_with(|| {
@@ -892,6 +917,13 @@ fn main() {
     );
     assert!(first_hint.load(Ordering::Relaxed));
     assert!(!later_hint.load(Ordering::Relaxed));
+    keyboard::check(
+        &mut event_loop,
+        &mut runtime,
+        &mut client,
+        &dispatcher,
+        &window_id,
+    );
     let held_surface = dispatcher
         .as_source_ref()
         .server()
@@ -922,6 +954,7 @@ fn main() {
             .unwrap()
             .is_mapped()
     );
+    let updates_before_destroy = runtime.output_updates;
     toplevel.destroy();
     xdg.destroy();
     surface.destroy();
@@ -930,7 +963,15 @@ fn main() {
             .dispatch(Duration::from_secs(2), &mut runtime)
             .unwrap()
     });
-    assert_eq!(runtime.output_updates, 4);
+    assert_eq!(runtime.output_updates, updates_before_destroy + 1);
+    assert!(
+        dispatcher
+            .as_source_ref()
+            .server()
+            .keyboard_focus()
+            .is_none()
+    );
+    assert!(!client.probe.keyboard.focused);
     assert!(!later_hint.load(Ordering::Relaxed));
     assert_eq!(dispatcher.as_source_ref().server().surfaces().len(), 0);
     let clear_scene = Vec::new();
@@ -978,10 +1019,11 @@ fn main() {
         .clear_render_cache(runtime.output.renderer())
         .unwrap();
     dispatcher.as_source_mut().server_mut().shutdown().unwrap();
+    runtime.wayland.take();
     drop(event_loop);
     drop(dispatcher);
     drop(runtime);
     println!(
-        "passed: managed two-client placement, stacking and hit targets, xdg-shell toplevel handshake, remap and close, SHM GPU pixels, targeted renderer cache eviction, offscreen buffer-age preservation, single-frame admission, asynchronous completion, host resize while in flight, failed-draw recovery, callback snapshot pacing, idle, injected zero-size suspend/resume and close, protocol-driven redraw and teardown"
+        "passed: keyboard seat, explicit focus, activation and key cleanup, managed two-client placement, stacking and hit targets, xdg-shell toplevel handshake, remap and close, SHM GPU pixels, targeted renderer cache eviction, offscreen buffer-age preservation, single-frame admission, asynchronous completion, host resize while in flight, failed-draw recovery, callback snapshot pacing, idle, injected zero-size suspend/resume and close, protocol-driven redraw and teardown"
     );
 }
