@@ -59,6 +59,8 @@ mod input_method;
 mod interaction;
 #[path = "nested_output/keyboard.rs"]
 mod keyboard;
+#[path = "nested_output/native_client.rs"]
+mod native_client;
 #[path = "nested_output/output.rs"]
 mod output;
 #[path = "nested_output/pointer.rs"]
@@ -354,6 +356,14 @@ fn check_gpu_pixels_with_clear(
     expected: [u32; 4],
     clear: Color32F,
 ) {
+    assert_eq!(gpu_pixels(renderer, elements, clear), expected);
+}
+
+fn gpu_pixels(
+    renderer: &mut GlesRenderer,
+    elements: &[SceneElement<GlesRenderer>],
+    clear: Color32F,
+) -> [u32; 4] {
     let mut texture: GlesTexture = renderer
         .create_buffer(Fourcc::Abgr8888, (4, 1).into())
         .unwrap();
@@ -385,7 +395,7 @@ fn check_gpu_pixels_with_clear(
         .copied()
         .map(u32::from_ne_bytes)
         .collect();
-    assert_eq!(pixels, expected);
+    pixels.try_into().unwrap()
 }
 
 struct Runtime {
@@ -1134,6 +1144,15 @@ fn main() {
     scaling::check(&mut event_loop, &mut runtime, &dispatcher, &window_id);
     dmabuf::check(&mut event_loop, &mut runtime, &dispatcher, &window_id);
     syncobj::check(&mut event_loop, &mut runtime, &dispatcher, &window_id);
+    if let Some(executable) = std::env::var_os("ELARA_KITTY_EXECUTABLE") {
+        native_client::check(
+            &mut event_loop,
+            &mut runtime,
+            &dispatcher,
+            &window_id,
+            &executable,
+        );
+    }
     output::check(
         &mut event_loop,
         &mut runtime,
