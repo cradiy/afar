@@ -57,17 +57,30 @@ impl TestClient {
 
     fn attach(server: &mut WaylandServer) -> Self {
         let (server_socket, socket) = UnixStream::pair().unwrap();
-        Self::from_sockets(server, server_socket, socket)
+        Self::from_sockets(server, server_socket, socket, false)
+    }
+
+    fn connect_input_method(server: &mut WaylandServer) -> Self {
+        let (server_socket, socket) = UnixStream::pair().unwrap();
+        let mut client = Self::from_sockets(server, server_socket, socket, true);
+        client.sync(server);
+        client
     }
 
     fn from_sockets(
         server: &mut WaylandServer,
         server_socket: UnixStream,
         socket: UnixStream,
+        input_method: bool,
     ) -> Self {
         let server_socket_identity =
             fs::read_link(format!("/proc/self/fd/{}", server_socket.as_raw_fd())).unwrap();
-        let client = server.insert_client(server_socket).unwrap();
+        let client = if input_method {
+            server.insert_input_method_client(server_socket)
+        } else {
+            server.insert_client(server_socket)
+        }
+        .unwrap();
         let data = Arc::downgrade(
             &server
                 .display

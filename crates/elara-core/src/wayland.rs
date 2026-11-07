@@ -40,6 +40,7 @@ use smithay::{
 };
 
 mod frame;
+mod input_method;
 mod interaction;
 mod keyboard;
 mod output;
@@ -117,6 +118,9 @@ impl WaylandServer {
     /// keyboard and pointer, using evdev/pc105/us and repeat rate 25 Hz, delay 600 ms.
     /// xdg-output manager v3 is registered; wl_output v4 is published when the
     /// owner configures the nested output.
+    /// Text-input v3, input-method v2 and virtual-keyboard v1 managers use
+    /// interface version 1. Only explicitly authorized connections can bind
+    /// the input-method and virtual-keyboard managers.
     pub fn new() -> Result<Self, InitError> {
         let display = Display::new().map_err(InitError::Display)?;
         let transport = transport::Transport::new(display.as_fd()).map_err(InitError::Io)?;
@@ -150,6 +154,8 @@ impl WaylandServer {
             popup_order: HashMap::new(),
             popup_grab: None,
             keyboard_trigger: None,
+            input_method: input_method::InputMethod::new(&display.handle(), keyboard.keymap_file()),
+            seat,
             stacking: Vec::new(),
             seats,
             keyboard,
@@ -174,6 +180,17 @@ impl WaylandServer {
 
     /// Takes ownership of an already accepted client connection.
     pub fn insert_client(&mut self, stream: UnixStream) -> io::Result<Client> {
+        self.insert_connection(stream, false)
+    }
+
+    /// Admits an owner-authorized input method connection. Only these connections
+    /// may bind input-method-v2 and virtual-keyboard-v1. The ordinary listener
+    /// never grants this authority; process names and credentials are not used.
+    pub fn insert_input_method_client(&mut self, stream: UnixStream) -> io::Result<Client> {
+        self.insert_connection(stream, true)
+    }
+
+    fn insert_connection(&mut self, stream: UnixStream, input_method: bool) -> io::Result<Client> {
         if !self.accepting_clients {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -184,6 +201,7 @@ impl WaylandServer {
         let client = self.display.handle().insert_client(
             stream,
             Arc::new(ClientState {
+                input_method,
                 compositor: CompositorClientState::default(),
                 disconnected_clients: self.disconnected_clients.clone(),
             }),
@@ -210,6 +228,11 @@ impl WaylandServer {
     /// Flushes outgoing events and retires clients disconnected outside dispatch.
     pub fn flush(&mut self) -> io::Result<()> {
         self.retire_disconnected_clients()?;
+        self.state.refresh_input_method();
+        if self.state.input_method.pointer_dirty {
+            self.state
+                .refresh_pointer(smithay::backend::input::InputTime::now());
+        }
         self.state.refresh_cursor_output();
         self.transport
             .flush(&mut self.display.handle().backend_handle())?;
@@ -323,6 +346,8 @@ struct State {
     popup_order: HashMap<WindowId, Vec<PopupId>>,
     popup_grab: Option<popup::PopupGrab>,
     keyboard_trigger: Option<keyboard::Trigger>,
+    input_method: input_method::InputMethod,
+    seat: smithay::input::Seat<Self>,
     // Back to front; only mapped windows with an accepted placement.
     stacking: Vec<WindowId>,
     seats: SeatState<Self>,
@@ -341,6 +366,7 @@ struct State {
 }
 
 struct ClientState {
+    input_method: bool,
     compositor: CompositorClientState,
     disconnected_clients: Arc<Mutex<Vec<ClientId>>>,
 }
@@ -372,6 +398,7 @@ impl CompositorHandler for State {
         self.commit_window(surface);
         self.commit_resize(surface);
         self.commit_popup(surface);
+        self.refresh_input_popup();
         self.cursor_commit(surface);
         self.refresh_pointer(smithay::backend::input::InputTime::now());
         self.refresh_output_tree(surface);
@@ -385,6 +412,7 @@ impl CompositorHandler for State {
         self.surfaces.remove(&surface.id());
         self.remove_window(&surface.id());
         self.remove_popup(&surface.id(), false);
+        self.retire_input_popup(surface);
         self.retire_cursor(&surface.id());
         self.refresh_popup_parents(surface);
         self.refresh_pointer(smithay::backend::input::InputTime::now());

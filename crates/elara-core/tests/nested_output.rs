@@ -49,6 +49,8 @@ use wayland_client::{
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
+#[path = "nested_output/input_method.rs"]
+mod input_method;
 #[path = "nested_output/interaction.rs"]
 mod interaction;
 #[path = "nested_output/keyboard.rs"]
@@ -73,25 +75,40 @@ struct Probe {
     keyboard: keyboard::KeyboardProbe,
     pointer: pointer::PointerProbe,
     output: output::OutputProbe,
+    input_method: input_method::ImeProbe,
 }
 
 struct Client {
     connection: Connection,
     queue: EventQueue<Probe>,
     probe: Probe,
+    socket: UnixStream,
+    server_id: smithay::reexports::wayland_server::backend::ClientId,
 }
 
 impl Client {
     fn connect(server: &mut WaylandServer) -> Self {
+        Self::connect_role(server, false)
+    }
+
+    fn connect_role(server: &mut WaylandServer, input_method: bool) -> Self {
         let (server_socket, client_socket) = UnixStream::pair().unwrap();
-        server.insert_client(server_socket).unwrap();
-        let connection = Connection::from_socket(client_socket).unwrap();
+        let server_id = if input_method {
+            server.insert_input_method_client(server_socket)
+        } else {
+            server.insert_client(server_socket)
+        }
+        .unwrap()
+        .id();
+        let connection = Connection::from_socket(client_socket.try_clone().unwrap()).unwrap();
         let queue = connection.new_event_queue();
         connection.display().get_registry(&queue.handle(), ());
         let mut client = Self {
             connection,
             queue,
             probe: Probe::default(),
+            socket: client_socket,
+            server_id,
         };
         client.sync(server);
         client
@@ -152,6 +169,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                 "wl_shm" => state.shm = Some(registry.bind(name, 2, qh, ())),
                 "xdg_wm_base" => state.xdg = Some(registry.bind(name, 7, qh, ())),
                 "wl_seat" => state.keyboard.seat = Some(registry.bind(name, 9, qh, ())),
+                "zwp_text_input_manager_v3" => {
+                    state.input_method.text_manager = Some(registry.bind(name, 1, qh, ()))
+                }
+                "zwp_input_method_manager_v2" => {
+                    state.input_method.method_manager = Some(registry.bind(name, 1, qh, ()))
+                }
                 "wl_output" => {
                     assert_eq!(version, 4);
                     state.output.resource = Some(registry.bind(name, 4, qh, ()));
@@ -1012,6 +1035,7 @@ fn main() {
         &window_id,
         &xdg,
     );
+    input_method::check(&mut event_loop, &mut runtime, &dispatcher, &window_id);
     output::check(
         &mut event_loop,
         &mut runtime,

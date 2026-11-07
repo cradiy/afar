@@ -135,6 +135,9 @@ impl State {
     }
 
     pub(in super::super) fn popup_pointer_allowed(&self, surface: &ObjectId) -> bool {
+        if self.input_popup_contains(surface) {
+            return true;
+        }
         self.popup_grab
             .as_ref()
             .is_none_or(|grab| grab.owner.surface.same_client_as(surface))
@@ -224,6 +227,7 @@ impl State {
         let keyboard = self.keyboard.clone();
         if keyboard.current_focus() != target {
             self.keyboard_trigger = None;
+            self.prepare_input_focus_change();
             keyboard.set_focus(self, target, SERIAL_COUNTER.next_serial());
         }
     }

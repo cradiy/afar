@@ -1,0 +1,1101 @@
+use super::*;
+use smithay::backend::input::{InputTime, KeyState};
+use smithay::utils::Point;
+use smithay::wayland::input_method::InputMethodSeat;
+use wayland_protocols::wp::text_input::zv3::client::{
+    zwp_text_input_manager_v3, zwp_text_input_v3,
+};
+use wayland_protocols_misc::{
+    zwp_input_method_v2::client::{
+        zwp_input_method_keyboard_grab_v2, zwp_input_method_manager_v2, zwp_input_method_v2,
+        zwp_input_popup_surface_v2,
+    },
+    zwp_virtual_keyboard_v1::client::{zwp_virtual_keyboard_manager_v1, zwp_virtual_keyboard_v1},
+};
+
+mod runtime;
+
+#[derive(Default)]
+struct Globals {
+    text: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
+    method: Option<zwp_input_method_manager_v2::ZwpInputMethodManagerV2>,
+    keyboard: Option<zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1>,
+    method_name: Option<u32>,
+    keyboard_name: Option<u32>,
+}
+type SharedGlobals = Arc<Mutex<Globals>>;
+impl Dispatch<wl_registry::WlRegistry, SharedGlobals> for Probe {
+    fn event(
+        _: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        globals: &SharedGlobals,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            let mut globals = globals.lock().unwrap();
+            match interface.as_str() {
+                "zwp_text_input_manager_v3" => {
+                    assert_eq!(version, 1);
+                    globals.text = Some(registry.bind(name, 1, qh, ()));
+                }
+                "zwp_input_method_manager_v2" => {
+                    assert_eq!(version, 1);
+                    globals.method_name = Some(name);
+                    globals.method = Some(registry.bind(name, 1, qh, ()));
+                }
+                "zwp_virtual_keyboard_manager_v1" => {
+                    assert_eq!(version, 1);
+                    globals.keyboard_name = Some(name);
+                    globals.keyboard = Some(registry.bind(name, 1, qh, ()));
+                }
+                _ => (),
+            }
+        }
+    }
+}
+delegate_noop!(Probe: zwp_text_input_manager_v3::ZwpTextInputManagerV3);
+delegate_noop!(Probe: zwp_input_method_manager_v2::ZwpInputMethodManagerV2);
+delegate_noop!(Probe: zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1);
+delegate_noop!(Probe: zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1);
+
+#[derive(Debug, PartialEq)]
+enum Event {
+    Enter(u32),
+    Leave(u32),
+    Preedit(String, i32, i32),
+    Commit(String),
+    Delete(u32, u32),
+    TextDone(u32),
+    Activate,
+    Deactivate,
+    ImDone,
+    Unavailable,
+    Rectangle(i32, i32, i32, i32),
+    Key(u32, u32, u32),
+    Mods(u32, u32, u32, u32),
+    Surrounding(String, u32, u32),
+    PopupConfigured,
+    PopupDone,
+}
+#[derive(Default)]
+struct Events {
+    wire: Mutex<Vec<Event>>,
+    serial: AtomicUsize,
+    keymap: Mutex<Vec<u8>>,
+}
+type Log = Arc<Events>;
+fn take(log: &Log) -> Vec<Event> {
+    std::mem::take(&mut *log.wire.lock().unwrap())
+}
+
+impl Dispatch<xdg_popup::XdgPopup, Log> for Probe {
+    fn event(
+        _: &mut Self,
+        _: &xdg_popup::XdgPopup,
+        event: xdg_popup::Event,
+        log: &Log,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        log.wire.lock().unwrap().push(match event {
+            xdg_popup::Event::Configure { .. } => Event::PopupConfigured,
+            xdg_popup::Event::PopupDone => Event::PopupDone,
+            _ => panic!("unexpected popup event"),
+        });
+    }
+}
+
+impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, Log> for Probe {
+    fn event(
+        _: &mut Self,
+        _: &zwp_text_input_v3::ZwpTextInputV3,
+        event: zwp_text_input_v3::Event,
+        log: &Log,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        log.wire.lock().unwrap().push(match event {
+            zwp_text_input_v3::Event::Enter { surface } => Event::Enter(surface.id().protocol_id()),
+            zwp_text_input_v3::Event::Leave { surface } => Event::Leave(surface.id().protocol_id()),
+            zwp_text_input_v3::Event::PreeditString {
+                text,
+                cursor_begin,
+                cursor_end,
+            } => Event::Preedit(text.unwrap_or_default(), cursor_begin, cursor_end),
+            zwp_text_input_v3::Event::CommitString { text } => {
+                Event::Commit(text.unwrap_or_default())
+            }
+            zwp_text_input_v3::Event::DeleteSurroundingText {
+                before_length,
+                after_length,
+            } => Event::Delete(before_length, after_length),
+            zwp_text_input_v3::Event::Done { serial } => Event::TextDone(serial),
+            _ => panic!("unexpected text-input event"),
+        });
+    }
+}
+impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, Log> for Probe {
+    fn event(
+        _: &mut Self,
+        _: &zwp_input_method_v2::ZwpInputMethodV2,
+        event: zwp_input_method_v2::Event,
+        log: &Log,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let event = match event {
+            zwp_input_method_v2::Event::Activate => Event::Activate,
+            zwp_input_method_v2::Event::Deactivate => Event::Deactivate,
+            zwp_input_method_v2::Event::Done => {
+                log.serial.fetch_add(1, Ordering::Relaxed);
+                Event::ImDone
+            }
+            zwp_input_method_v2::Event::Unavailable => Event::Unavailable,
+            zwp_input_method_v2::Event::SurroundingText {
+                text,
+                cursor,
+                anchor,
+            } => Event::Surrounding(text, cursor, anchor),
+            zwp_input_method_v2::Event::ContentType { .. }
+            | zwp_input_method_v2::Event::TextChangeCause { .. } => return,
+            _ => panic!("unexpected input-method event"),
+        };
+        log.wire.lock().unwrap().push(event);
+    }
+}
+impl Dispatch<zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2, Log> for Probe {
+    fn event(
+        _: &mut Self,
+        _: &zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2,
+        event: zwp_input_popup_surface_v2::Event,
+        log: &Log,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwp_input_popup_surface_v2::Event::TextInputRectangle {
+            x,
+            y,
+            width,
+            height,
+        } = event
+        {
+            log.wire
+                .lock()
+                .unwrap()
+                .push(Event::Rectangle(x, y, width, height));
+        }
+    }
+}
+impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, Log> for Probe {
+    fn event(
+        _: &mut Self,
+        _: &zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2,
+        event: zwp_input_method_keyboard_grab_v2::Event,
+        log: &Log,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_input_method_keyboard_grab_v2::Event::Keymap { fd, size, .. } => {
+                let mut bytes = vec![0; size as usize];
+                File::from(fd).read_exact_at(&mut bytes, 0).unwrap();
+                *log.keymap.lock().unwrap() = bytes;
+            }
+            zwp_input_method_keyboard_grab_v2::Event::RepeatInfo { rate, delay } => {
+                assert_eq!((rate, delay), (25, 600))
+            }
+            zwp_input_method_keyboard_grab_v2::Event::Key {
+                serial, key, state, ..
+            } => log
+                .wire
+                .lock()
+                .unwrap()
+                .push(Event::Key(key, state.into(), serial)),
+            zwp_input_method_keyboard_grab_v2::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => log.wire.lock().unwrap().push(Event::Mods(
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+            )),
+            _ => panic!("unexpected input-method keyboard event"),
+        }
+    }
+}
+
+fn globals(client: &mut TestClient, server: &mut WaylandServer) -> SharedGlobals {
+    let globals = SharedGlobals::default();
+    client
+        .connection
+        .display()
+        .get_registry(&client.queue.handle(), globals.clone());
+    client.sync(server);
+    globals
+}
+fn server() -> WaylandServer {
+    let mut server = WaylandServer::new().unwrap();
+    server.configure_output(OutputConfiguration {
+        size: (80, 40).into(),
+        scale: 1.0,
+        location: (0, 0).into(),
+    });
+    server
+}
+fn app(
+    client: &mut TestClient,
+    server: &mut WaylandServer,
+    location: (i32, i32),
+) -> (
+    Native,
+    TestBuffer,
+    WindowId,
+    zwp_text_input_v3::ZwpTextInputV3,
+    Log,
+) {
+    let native = Native::new(client);
+    let image = client.buffer(12, 8, wl_shm::Format::Xrgb8888);
+    native.map(client, server, &image);
+    let id = native.id(server, client);
+    server.place_window(&id, location.into());
+    let log = Log::default();
+    let globals = globals(client, server);
+    let text = globals
+        .lock()
+        .unwrap()
+        .text
+        .as_ref()
+        .unwrap()
+        .get_text_input(
+            client.probe.seat.as_ref().unwrap(),
+            &client.queue.handle(),
+            log.clone(),
+        );
+    client.sync(server);
+    (native, image, id, text, log)
+}
+fn enable(text: &zwp_text_input_v3::ZwpTextInputV3) {
+    text.enable();
+    text.set_cursor_rectangle(3, 4, 2, 2);
+    text.commit();
+}
+struct Ime {
+    client: TestClient,
+    method: zwp_input_method_v2::ZwpInputMethodV2,
+    keyboard: zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
+    log: Log,
+}
+impl Ime {
+    fn new(server: &mut WaylandServer) -> Self {
+        let mut client = TestClient::connect_input_method(server);
+        let globals = globals(&mut client, server);
+        let log = Log::default();
+        let method = globals
+            .lock()
+            .unwrap()
+            .method
+            .as_ref()
+            .unwrap()
+            .get_input_method(
+                client.probe.seat.as_ref().unwrap(),
+                &client.queue.handle(),
+                log.clone(),
+            );
+        let keyboard = globals
+            .lock()
+            .unwrap()
+            .keyboard
+            .as_ref()
+            .unwrap()
+            .create_virtual_keyboard(
+                client.probe.seat.as_ref().unwrap(),
+                &client.queue.handle(),
+                (),
+            );
+        client.sync(server);
+        Self {
+            client,
+            method,
+            keyboard,
+            log,
+        }
+    }
+    fn serial(&self) -> u32 {
+        self.log.serial.load(Ordering::Relaxed) as u32
+    }
+    fn sync(&mut self, server: &mut WaylandServer) {
+        self.client.sync(server);
+    }
+    fn grab(
+        &mut self,
+        server: &mut WaylandServer,
+    ) -> zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2 {
+        let grab = self
+            .method
+            .grab_keyboard(&self.client.queue.handle(), self.log.clone());
+        self.sync(server);
+        grab
+    }
+
+    fn keymap(&mut self, server: &mut WaylandServer) {
+        let bytes = self.log.keymap.lock().unwrap().clone();
+        let file = File::from(
+            rustix::fs::memfd_create(c"elara-ime-keymap", rustix::fs::MemfdFlags::CLOEXEC).unwrap(),
+        );
+        file.set_len(bytes.len() as u64).unwrap();
+        file.write_all_at(&bytes, 0).unwrap();
+        self.keyboard.keymap(1, file.as_fd(), bytes.len() as u32);
+        self.sync(server);
+    }
+}
+
+#[test]
+fn unconsumed_keys_replay_once_and_replay_teardown_releases_held_keys_and_modifiers() {
+    for teardown in 0..3 {
+        let mut server = server();
+        let mut ime = Ime::new(&mut server);
+        let mut a = TestClient::connect(&mut server);
+        let (native, _image, id, text, _log) = app(&mut a, &mut server, (1, 2));
+        let (_ka, keys) = keyboard::bind(&mut a, &mut server);
+        server.set_keyboard_focus(Some(&id));
+        enable(&text);
+        a.sync(&mut server);
+        ime.sync(&mut server);
+        let grab = ime.grab(&mut server);
+        ime.keymap(&mut server);
+        keyboard::take(&keys);
+        take(&ime.log);
+        keyboard::key(&mut server, 30, KeyState::Pressed, 1);
+        keyboard::key(&mut server, 30, KeyState::Released, 2);
+        ime.sync(&mut server);
+        a.sync(&mut server);
+        let serial = take(&ime.log)
+            .iter()
+            .find_map(|event| match event {
+                Event::Key(30, 1, serial) => Some(*serial),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            !keyboard::take(&keys)
+                .iter()
+                .any(|event| matches!(event, keyboard::Event::Key(_, _, _, _)))
+        );
+        let events = SharedEvents::default();
+        let surface = a.create_surface();
+        let xdg = a.probe.xdg.as_ref().unwrap().get_xdg_surface(
+            &surface,
+            &a.queue.handle(),
+            events.clone(),
+        );
+        let pos = a
+            .probe
+            .xdg
+            .as_ref()
+            .unwrap()
+            .create_positioner(&a.queue.handle(), ());
+        pos.set_size(1, 1);
+        pos.set_anchor_rect(0, 0, 1, 1);
+        let popup = xdg.get_popup(Some(&native.xdg), &pos, &a.queue.handle(), events.clone());
+        popup.grab(a.probe.seat.as_ref().unwrap(), serial);
+        surface.commit();
+        a.sync(&mut server);
+        assert_eq!(events.lock().unwrap().dismissed, 1);
+        ime.keyboard.key(1, 30, 1);
+        ime.keyboard.key(1, 30, 1);
+        ime.keyboard.key(2, 30, 0);
+        ime.sync(&mut server);
+        a.sync(&mut server);
+        let events = keyboard::take(&keys);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, keyboard::Event::Key(30, _, _, _)))
+                .count(),
+            2
+        );
+        assert!(
+            !take(&ime.log)
+                .iter()
+                .any(|event| matches!(event, Event::Key(_, _, _)))
+        );
+        ime.keyboard.modifiers(1, 0, 0, 0);
+        ime.keyboard.key(3, 48, 1);
+        ime.sync(&mut server);
+        a.sync(&mut server);
+        keyboard::take(&keys);
+        match teardown {
+            0 => ime.keyboard.destroy(),
+            1 => grab.release(),
+            _ => ime.method.destroy(),
+        }
+        ime.sync(&mut server);
+        a.sync(&mut server);
+        let events = keyboard::take(&keys);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            keyboard::Event::Key(
+                48,
+                wayland_client::protocol::wl_keyboard::KeyState::Released,
+                _,
+                _
+            )
+        )));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, keyboard::Event::Modifiers(0, 0, 0, 0)))
+        );
+        if teardown == 0 {
+            assert!(server.state.input_method.devices.is_empty());
+        }
+    }
+}
+
+#[test]
+fn persistent_keyboard_grab_replays_without_text_input_and_host_focus_loss_clears_modifiers() {
+    let mut server = server();
+    let mut ime = Ime::new(&mut server);
+    let mut a = TestClient::connect(&mut server);
+    let (_native, _image, id, text, _log) = app(&mut a, &mut server, (1, 2));
+    let (_keyboard, keys) = keyboard::bind(&mut a, &mut server);
+    server.set_keyboard_focus(Some(&id));
+    enable(&text);
+    a.sync(&mut server);
+    ime.sync(&mut server);
+    let _grab = ime.grab(&mut server);
+    ime.keymap(&mut server);
+    text.disable();
+    text.commit();
+    a.sync(&mut server);
+    ime.sync(&mut server);
+    assert!(server.state.input_method_grabbed());
+    keyboard::take(&keys);
+    take(&ime.log);
+    keyboard::key(&mut server, 30, KeyState::Pressed, 1);
+    keyboard::key(&mut server, 30, KeyState::Released, 2);
+    ime.sync(&mut server);
+    assert!(
+        take(&ime.log)
+            .iter()
+            .any(|event| matches!(event, Event::Key(30, 1, _)))
+    );
+    ime.keyboard.key(1, 30, 1);
+    ime.keyboard.key(2, 30, 0);
+    ime.sync(&mut server);
+    a.sync(&mut server);
+    assert_eq!(
+        keyboard::take(&keys)
+            .iter()
+            .filter(|event| matches!(event, keyboard::Event::Key(30, _, _, _)))
+            .count(),
+        2
+    );
+
+    keyboard::key(&mut server, 42, KeyState::Pressed, 3);
+    ime.sync(&mut server);
+    ime.keyboard.modifiers(1, 0, 0, 0);
+    ime.keyboard.key(3, 42, 1);
+    ime.sync(&mut server);
+    assert_ne!(
+        server.state.keyboard.modifier_state().serialized.depressed,
+        0
+    );
+    server.handle_keyboard_event(&smithay::backend::winit::WinitEvent::Focus(false));
+    a.sync(&mut server);
+    assert_eq!(
+        server.state.keyboard.modifier_state().serialized.depressed,
+        0
+    );
+    server.handle_keyboard_event(&smithay::backend::winit::WinitEvent::Focus(true));
+    server.set_keyboard_focus(Some(&id));
+    a.sync(&mut server);
+    assert!(
+        keyboard::take(&keys)
+            .iter()
+            .all(|event| !matches!(event, keyboard::Event::Enter(_, held, _) if !held.is_empty()))
+    );
+    assert_eq!(
+        server.state.keyboard.modifier_state().serialized.depressed,
+        0
+    );
+}
+
+#[test]
+fn leaving_a_surface_discards_pending_text_state_and_active_text_object_destruction_allows_another()
+{
+    let mut server = server();
+    let mut ime = Ime::new(&mut server);
+    let mut a = TestClient::connect(&mut server);
+    let mut b = TestClient::connect(&mut server);
+    let (_n, _image, id, text, _log) = app(&mut a, &mut server, (1, 2));
+    let (_bn, _bi, bid, _bt, _bl) = app(&mut b, &mut server, (20, 4));
+    server.set_keyboard_focus(Some(&id));
+    a.sync(&mut server);
+    text.enable();
+    text.set_cursor_rectangle(3, 4, 2, 2);
+    a.sync(&mut server);
+    server.set_keyboard_focus(Some(&bid));
+    server.set_keyboard_focus(Some(&id));
+    a.sync(&mut server);
+    ime.sync(&mut server);
+    take(&ime.log);
+    text.commit();
+    a.sync(&mut server);
+    ime.sync(&mut server);
+    assert!(!take(&ime.log).contains(&Event::Activate));
+    enable(&text);
+    a.sync(&mut server);
+    ime.sync(&mut server);
+    let globals = globals(&mut a, &mut server);
+    let replacement = globals
+        .lock()
+        .unwrap()
+        .text
+        .as_ref()
+        .unwrap()
+        .get_text_input(
+            a.probe.seat.as_ref().unwrap(),
+            &a.queue.handle(),
+            Log::default(),
+        );
+    a.sync(&mut server);
+    text.destroy();
+    a.sync(&mut server);
+    ime.sync(&mut server);
+    take(&ime.log);
+    enable(&replacement);
+    a.sync(&mut server);
+    ime.sync(&mut server);
+    assert!(take(&ime.log).contains(&Event::Activate));
+}
+
+#[test]
+fn persistent_candidate_surface_tracks_new_parents_and_never_reuses_old_frame_ownership() {
+    use crate::composition::{OutputCompositor, OutputGeometry};
+    let mut server = server();
+    let mut ime = Ime::new(&mut server);
+    let candidate = ime.client.create_surface();
+    let _role =
+        ime.method
+            .get_input_popup_surface(&candidate, &ime.client.queue.handle(), ime.log.clone());
+    let image = ime.client.buffer(10, 3, wl_shm::Format::Xrgb8888);
+    write_pixels(&image.file, 0, &[0xff00ff00; 30]);
+    image.attach(&candidate);
+    candidate.commit();
+    ime.sync(&mut server);
+    let cid = ime.client.server_surface(&server, &candidate).id();
+    assert!(server.state.input_popup_origin(&cid).is_none());
+    let mut a = TestClient::connect(&mut server);
+    let (_n, _ai, id, text, _log) = app(&mut a, &mut server, (1, 2));
+    server.set_keyboard_focus(Some(&id));
+    enable(&text);
+    a.sync(&mut server);
+    ime.sync(&mut server);
+    assert_eq!(
+        server.state.input_popup_origin(&cid),
+        Some((4.0, 8.0).into())
+    );
+    let old_id = server.state.input_popup_id(&cid).unwrap();
+    let old_done = Arc::new(AtomicBool::new(false));
+    candidate.frame(&ime.client.queue.handle(), old_done.clone());
+    candidate.commit();
+    ime.sync(&mut server);
+    let mut renderer = PixmanRenderer::new().unwrap();
+    let elements = server
+        .scene_render_elements(&mut renderer, (0, 0).into(), 1.0.into())
+        .unwrap();
+    let mut target_image = renderer
+        .create_buffer(Fourcc::Argb8888, (80, 40).into())
+        .unwrap();
+    let mut target = renderer.bind(&mut target_image).unwrap();
+    let mut output = OutputCompositor::new(OutputGeometry {
+        size: (80, 40).into(),
+        scale: 1.0.into(),
+        transform: Transform::Normal,
+    });
+    let frame = output
+        .render(
+            &mut renderer,
+            &mut target,
+            0,
+            &elements,
+            Color32F::new(0.0, 0.0, 0.0, 1.0),
+        )
+        .unwrap();
+    frame.sync.wait().unwrap();
+    let stale = server.capture_frame_callbacks(&cid, &frame.states);
+    drop(target);
+    let pixels = read_pixels(&mut renderer, &mut target_image);
+    assert_eq!(pixels[8 * 80 + 4], 0xff00ff00);
+    a.disconnect(&mut server);
+    ime.sync(&mut server);
+    assert!(server.state.input_popup_origin(&cid).is_none());
+    let mut b = TestClient::connect(&mut server);
+    let (bn, _bi, bid, btext, _bl) = app(&mut b, &mut server, (20, 4));
+    server.set_keyboard_focus(Some(&bid));
+    enable(&btext);
+    b.sync(&mut server);
+    ime.sync(&mut server);
+    assert_eq!(
+        server.state.input_popup_origin(&cid),
+        Some((23.0, 10.0).into())
+    );
+    assert_ne!(server.state.input_popup_id(&cid).unwrap(), old_id);
+    assert_eq!(
+        take(&ime.log)
+            .into_iter()
+            .rfind(|event| matches!(event, Event::Rectangle(_, _, _, _))),
+        Some(Event::Rectangle(0, -2, 2, 2))
+    );
+    btext.set_cursor_rectangle(3, 4, 2, 2);
+    btext.commit();
+    b.sync(&mut server);
+    ime.sync(&mut server);
+    assert!(
+        take(&ime.log)
+            .into_iter()
+            .all(|event| !matches!(event, Event::Rectangle(_, _, _, _)))
+    );
+    assert_eq!(
+        server.send_frame_callbacks(stale, Duration::from_millis(1)),
+        0
+    );
+    assert!(!old_done.load(Ordering::Relaxed));
+    let hit = server.window_under((23.5, 10.5).into()).unwrap();
+    assert_eq!(hit.window, bid);
+    assert_eq!(hit.surface, cid);
+    let mut canvas = scene::Canvas::new((80, 40), (0, 0), 1.0);
+    assert_eq!(canvas.draw(&server).0[10 * 80 + 23], 0xff00ff00);
+    server.place_window(&bid, (70, 34).into());
+    ime.sync(&mut server);
+    assert_eq!(
+        server.state.input_popup_origin(&cid),
+        Some((70.0, 35.0).into())
+    );
+    btext.enable();
+    btext.commit();
+    b.sync(&mut server);
+    ime.sync(&mut server);
+    assert_eq!(
+        server.state.input_popup_origin(&cid),
+        Some((70.0, 34.0).into())
+    );
+    let configuration = server.output_configuration().unwrap();
+    server.remove_output();
+    ime.sync(&mut server);
+    assert!(server.state.input_popup_origin(&cid).is_none());
+    server.configure_output(configuration);
+    ime.sync(&mut server);
+    assert_eq!(
+        server.state.input_popup_origin(&cid),
+        Some((70.0, 34.0).into())
+    );
+    let (_keyboard, keys) = keyboard::bind(&mut b, &mut server);
+    keyboard::key(&mut server, 30, KeyState::Pressed, 3);
+    keyboard::key(&mut server, 30, KeyState::Released, 4);
+    b.sync(&mut server);
+    let serial = keyboard::take(&keys)
+        .into_iter()
+        .find_map(|event| match event {
+            keyboard::Event::Key(
+                30,
+                wayland_client::protocol::wl_keyboard::KeyState::Pressed,
+                serial,
+                _,
+            ) => Some(serial),
+            _ => None,
+        })
+        .unwrap();
+    let popup_surface = b.create_surface();
+    let events = SharedEvents::default();
+    let base = b.probe.xdg.as_ref().unwrap();
+    let xdg = base.get_xdg_surface(&popup_surface, &b.queue.handle(), events.clone());
+    let positioner = base.create_positioner(&b.queue.handle(), ());
+    positioner.set_size(4, 3);
+    positioner.set_anchor_rect(0, 0, 1, 1);
+    let popup = xdg.get_popup(
+        Some(&bn.xdg),
+        &positioner,
+        &b.queue.handle(),
+        Log::default(),
+    );
+    popup.grab(b.probe.seat.as_ref().unwrap(), serial);
+    popup_surface.commit();
+    b.sync(&mut server);
+    xdg.ack_configure(*events.lock().unwrap().serials.last().unwrap());
+    let popup_image = b.buffer(4, 3, wl_shm::Format::Xrgb8888);
+    popup_image.attach(&popup_surface);
+    popup_surface.commit();
+    b.sync(&mut server);
+    let popup_id = b.server_surface(&server, &popup_surface).id();
+    enable(&btext);
+    b.sync(&mut server);
+    ime.sync(&mut server);
+    assert_eq!(server.state.input_method.focus, Some(popup_id.clone()));
+    let origin = server.state.input_popup_origin(&cid).unwrap();
+    let (_pointer, pointer_events) = pointer::bind(&mut ime.client, &mut server);
+    server.pointer_motion(origin + Point::from((0.5, 0.5)), InputTime::now());
+    server.pointer_button(
+        0x110,
+        smithay::backend::input::ButtonState::Pressed,
+        InputTime::now(),
+    );
+    server.pointer_button(
+        0x110,
+        smithay::backend::input::ButtonState::Released,
+        InputTime::now(),
+    );
+    ime.sync(&mut server);
+    assert_eq!(server.pointer_focus(), Some(cid.clone()));
+    assert_eq!(
+        server.state.keyboard.current_focus().unwrap().id(),
+        popup_id
+    );
+    assert!(server.state.popup_grab.is_some());
+    assert_eq!(
+        pointer::take(&pointer_events)
+            .iter()
+            .filter(|event| matches!(event, pointer::Event::Button(_, _, _)))
+            .count(),
+        2
+    );
+    popup.destroy();
+    b.sync(&mut server);
+    enable(&btext);
+    b.sync(&mut server);
+    ime.sync(&mut server);
+    let globals = globals(&mut ime.client, &mut server);
+    ime.method.destroy();
+    ime.method = globals
+        .lock()
+        .unwrap()
+        .method
+        .as_ref()
+        .unwrap()
+        .get_input_method(
+            ime.client.probe.seat.as_ref().unwrap(),
+            &ime.client.queue.handle(),
+            ime.log.clone(),
+        );
+    let replacement = ime.client.create_surface();
+    let _replacement_role = ime.method.get_input_popup_surface(
+        &replacement,
+        &ime.client.queue.handle(),
+        ime.log.clone(),
+    );
+    image.attach(&replacement);
+    replacement.commit();
+    ime.sync(&mut server);
+    b.sync(&mut server);
+    let replacement_id = ime.client.server_surface(&server, &replacement).id();
+    assert!(server.state.input_popup_origin(&cid).is_none());
+    assert!(server.state.input_popup_origin(&replacement_id).is_none());
+    enable(&btext);
+    b.sync(&mut server);
+    ime.sync(&mut server);
+    assert!(server.state.input_popup_origin(&replacement_id).is_some());
+    server.set_keyboard_focus(None);
+    ime.sync(&mut server);
+    assert!(server.state.input_popup_origin(&cid).is_none());
+    assert!(server.state.input_method.focus.is_none());
+    drop(elements);
+}
+
+#[test]
+fn only_authorized_connections_can_bind_input_method_and_virtual_keyboard_globals() {
+    let mut server = server();
+    let mut app = TestClient::connect(&mut server);
+    let ordinary = globals(&mut app, &mut server);
+    assert!(ordinary.lock().unwrap().text.is_some());
+    assert!(ordinary.lock().unwrap().method.is_none());
+    assert!(ordinary.lock().unwrap().keyboard.is_none());
+    let mut ime = Ime::new(&mut server);
+    let second_log = Log::default();
+    let globals = globals(&mut ime.client, &mut server);
+    let second = globals
+        .lock()
+        .unwrap()
+        .method
+        .as_ref()
+        .unwrap()
+        .get_input_method(
+            ime.client.probe.seat.as_ref().unwrap(),
+            &ime.client.queue.handle(),
+            second_log.clone(),
+        );
+    ime.sync(&mut server);
+    assert_eq!(take(&second_log), [Event::Unavailable]);
+    second.destroy();
+    ime.sync(&mut server);
+    assert!(server.state.seat.input_method().has_instance());
+}
+
+#[test]
+fn input_method_edits_are_atomic_and_stale_commits_cannot_enter_a_new_text_session() {
+    let mut server = server();
+    let mut ime = Ime::new(&mut server);
+    let mut a = TestClient::connect(&mut server);
+    let (_native, _image, id, text, log) = app(&mut a, &mut server, (1, 2));
+    server.set_keyboard_focus(Some(&id));
+    a.sync(&mut server);
+    assert!(
+        take(&log)
+            .iter()
+            .any(|event| matches!(event, Event::Enter(_)))
+    );
+    enable(&text);
+    a.sync(&mut server);
+    ime.sync(&mut server);
+    take(&log);
+    let serial = ime.serial();
+    ime.method.set_preedit_string("ni".into(), 2, 2);
+    ime.method.commit_string("你".into());
+    ime.method.delete_surrounding_text(1, 0);
+    ime.sync(&mut server);
+    a.sync(&mut server);
+    assert!(
+        take(&log).is_empty(),
+        "edits must wait for input-method commit"
+    );
+    ime.method.commit(serial);
+    ime.sync(&mut server);
+    a.sync(&mut server);
+    assert_eq!(
+        take(&log),
+        [
+            Event::Delete(1, 0),
+            Event::Commit("你".into()),
+            Event::Preedit("ni".into(), 2, 2),
+            Event::TextDone(1)
+        ]
+    );
+    let mut b = TestClient::connect(&mut server);
+    let (_n, _im, bid, btext, blog) = app(&mut b, &mut server, (20, 4));
+    server.set_keyboard_focus(Some(&bid));
+    b.sync(&mut server);
+    enable(&btext);
+    b.sync(&mut server);
+    ime.sync(&mut server);
+    take(&blog);
+    ime.method.commit_string("stale".into());
+    ime.method.commit(serial);
+    ime.sync(&mut server);
+    b.sync(&mut server);
+    assert!(take(&blog).is_empty());
+    ime.method.commit_string("好".into());
+    ime.method.commit(ime.serial());
+    ime.sync(&mut server);
+    b.sync(&mut server);
+    assert_eq!(
+        take(&blog),
+        [Event::Commit("好".into()), Event::TextDone(1)]
+    );
+}
+
+#[test]
+fn releasing_or_disconnecting_an_input_method_grab_restores_normal_keyboard_delivery() {
+    for mode in 0..3 {
+        let mut server = server();
+        let mut ime = Ime::new(&mut server);
+        let mut a = TestClient::connect(&mut server);
+        let (_n, _image, id, text, _log) = app(&mut a, &mut server, (1, 2));
+        let (_k, keys) = keyboard::bind(&mut a, &mut server);
+        server.set_keyboard_focus(Some(&id));
+        enable(&text);
+        a.sync(&mut server);
+        ime.sync(&mut server);
+        let grab = ime.grab(&mut server);
+        keyboard::key(&mut server, 30, KeyState::Pressed, 1);
+        keyboard::key(&mut server, 30, KeyState::Released, 2);
+        a.sync(&mut server);
+        ime.sync(&mut server);
+        assert!(
+            !keyboard::take(&keys)
+                .iter()
+                .any(|event| matches!(event, keyboard::Event::Key(_, _, _, _)))
+        );
+        assert!(
+            take(&ime.log)
+                .iter()
+                .any(|event| matches!(event, Event::Key(30, 1, _)))
+        );
+        match mode {
+            0 => {
+                grab.release();
+                ime.sync(&mut server);
+            }
+            1 => ime.client.disconnect(&mut server),
+            _ => {
+                ime.method.destroy();
+                ime.sync(&mut server);
+            }
+        }
+        keyboard::key(&mut server, 48, KeyState::Pressed, 3);
+        keyboard::key(&mut server, 48, KeyState::Released, 4);
+        a.sync(&mut server);
+        assert_eq!(
+            keyboard::take(&keys)
+                .iter()
+                .filter(|event| matches!(event, keyboard::Event::Key(48, _, _, _)))
+                .count(),
+            2
+        );
+    }
+}
+
+#[test]
+fn keys_consumed_by_the_input_method_are_not_announced_as_held_to_other_clients() {
+    let mut server = server();
+    let mut ime = Ime::new(&mut server);
+    let mut a = TestClient::connect(&mut server);
+    let mut b = TestClient::connect(&mut server);
+    let (_n, _image, id, text, _log) = app(&mut a, &mut server, (1, 2));
+    let (_bn, _bi, bid, _bt, _bl) = app(&mut b, &mut server, (20, 4));
+    let (_kb, keys) = keyboard::bind(&mut b, &mut server);
+    server.set_keyboard_focus(Some(&id));
+    enable(&text);
+    a.sync(&mut server);
+    ime.sync(&mut server);
+    let _grab = ime.grab(&mut server);
+    keyboard::key(&mut server, 30, KeyState::Pressed, 1);
+    ime.sync(&mut server);
+    server.set_keyboard_focus(Some(&bid));
+    b.sync(&mut server);
+    assert!(
+        keyboard::take(&keys)
+            .iter()
+            .all(|event| !matches!(event,keyboard::Event::Enter(_,held,_) if held.contains(&30)))
+    );
+    keyboard::key(&mut server, 30, KeyState::Released, 2);
+    b.sync(&mut server);
+    assert!(
+        !keyboard::take(&keys)
+            .iter()
+            .any(|event| matches!(event, keyboard::Event::Key(30, _, _, _)))
+    );
+}
+
+#[test]
+fn replacing_grabs_and_destroying_inert_grabs_cannot_unset_the_active_input_method() {
+    for inert in [false, true] {
+        let mut server = server();
+        let mut ime = Ime::new(&mut server);
+        let mut a = TestClient::connect(&mut server);
+        let (_n, _image, id, text, _log) = app(&mut a, &mut server, (1, 2));
+        server.set_keyboard_focus(Some(&id));
+        enable(&text);
+        a.sync(&mut server);
+        ime.sync(&mut server);
+        let old = ime.grab(&mut server);
+        if inert {
+            let globals = globals(&mut ime.client, &mut server);
+            let second = globals
+                .lock()
+                .unwrap()
+                .method
+                .as_ref()
+                .unwrap()
+                .get_input_method(
+                    ime.client.probe.seat.as_ref().unwrap(),
+                    &ime.client.queue.handle(),
+                    Log::default(),
+                );
+            let child = second.grab_keyboard(&ime.client.queue.handle(), Log::default());
+            child.release();
+            second.destroy();
+            ime.sync(&mut server);
+        } else {
+            let _new = ime.grab(&mut server);
+            old.release();
+            ime.sync(&mut server);
+        }
+        take(&ime.log);
+        keyboard::key(&mut server, 30, KeyState::Pressed, 1);
+        keyboard::key(&mut server, 30, KeyState::Released, 2);
+        ime.sync(&mut server);
+        assert!(
+            take(&ime.log)
+                .iter()
+                .any(|event| matches!(event, Event::Key(30, 1, _))),
+            "inert={inert}"
+        );
+    }
+}
+
+#[test]
+fn hidden_privileged_globals_cannot_be_bound_by_guessing_their_names() {
+    for keyboard in [false, true] {
+        let mut server = server();
+        let mut ime = Ime::new(&mut server);
+        let names = globals(&mut ime.client, &mut server);
+        let mut a = TestClient::connect(&mut server);
+        let registry = a.connection.display().get_registry(&a.queue.handle(), ());
+        if keyboard {
+            let _: zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1 = registry.bind(
+                names.lock().unwrap().keyboard_name.unwrap(),
+                1,
+                &a.queue.handle(),
+                (),
+            );
+        } else {
+            let _: zwp_input_method_manager_v2::ZwpInputMethodManagerV2 = registry.bind(
+                names.lock().unwrap().method_name.unwrap(),
+                1,
+                &a.queue.handle(),
+                (),
+            );
+        }
+        a.connection.flush().unwrap();
+        server.dispatch().unwrap();
+        assert!(a.queue.blocking_dispatch(&mut a.probe).is_err());
+        assert!(a.data.upgrade().is_none());
+        ime.sync(&mut server);
+        assert!(server.state.seat.input_method().has_instance());
+    }
+}
+
+#[test]
+fn surrounding_text_rejects_invalid_utf8_offsets_and_oversized_contexts() {
+    let mut server = server();
+    let mut ime = Ime::new(&mut server);
+    let mut a = TestClient::connect(&mut server);
+    let (_n, _image, id, text, _log) = app(&mut a, &mut server, (1, 2));
+    server.set_keyboard_focus(Some(&id));
+    enable(&text);
+    a.sync(&mut server);
+    ime.sync(&mut server);
+    take(&ime.log);
+    for (value, cursor, anchor) in [
+        ("你".to_owned(), 1, 0),
+        ("你".to_owned(), -1, 0),
+        ("你".to_owned(), 0, 4),
+        ("x".repeat(4001), 0, 0),
+    ] {
+        text.set_surrounding_text(value, cursor, anchor);
+        text.commit();
+        a.sync(&mut server);
+        ime.sync(&mut server);
+        assert!(
+            !take(&ime.log)
+                .iter()
+                .any(|event| matches!(event, Event::Surrounding(_, _, _)))
+        );
+    }
+    text.set_surrounding_text("你".into(), 3, 0);
+    text.commit();
+    a.sync(&mut server);
+    ime.sync(&mut server);
+    assert!(take(&ime.log).contains(&Event::Surrounding("你".into(), 3, 0)));
+}

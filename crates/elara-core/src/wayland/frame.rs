@@ -24,6 +24,7 @@ enum FrameOwner {
     Window(WindowId),
     Cursor(ObjectId),
     Popup(PopupId),
+    InputPopup(super::input_method::InputPopupId),
 }
 
 /// Callback boundaries belonging to one successful composition. Requests stay
@@ -157,6 +158,9 @@ fn frame_owner(server: &WaylandServer, surface: &WlSurface) -> Option<FrameOwner
                     return None;
                 }
                 owner = FrameOwner::Cursor(current.id());
+            }
+            Some(smithay::wayland::input_method::INPUT_POPUP_SURFACE_ROLE) => {
+                owner = FrameOwner::InputPopup(server.state.input_popup_id(&current.id())?);
             }
             Some(SUBSURFACE_ROLE) if parent.is_none() => return None,
             _ => (),

@@ -29,7 +29,7 @@ impl OutputConfiguration {
             refresh: 0,
         }
     }
-    fn bounds(self) -> Rectangle<f64, Logical> {
+    pub(super) fn bounds(self) -> Rectangle<f64, Logical> {
         Rectangle::new(
             self.location.to_f64(),
             self.size.to_f64().to_logical(self.scale),
@@ -108,6 +108,7 @@ impl WaylandServer {
             });
         }
         self.state.refresh_all_popups();
+        self.state.refresh_input_popup();
         // Reconfiguration affects every tree; ordinary input only revisits its affected tree.
         let roots: Vec<_> = self
             .state
@@ -130,6 +131,7 @@ impl WaylandServer {
         let Some(output) = self.state.output.take() else {
             return false;
         };
+        self.state.refresh_input_popup();
         output.output.leave_all();
         self.display.handle().remove_global::<State>(output.global);
         self.state
@@ -225,6 +227,7 @@ impl State {
             .filter(|window| window.mapped && window.location.is_some())
             .map(|window| window.surface_origin())
             .or_else(|| self.popup_root_origin(&root.id()))
+            .or_else(|| self.input_popup_origin(&root.id()))
             .or_else(|| match &self.cursor {
                 CursorImage::Surface { surface, hotspot }
                     if *surface == root.id() && self.pointer_present =>

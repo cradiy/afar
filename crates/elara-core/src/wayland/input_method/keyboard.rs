@@ -1,0 +1,184 @@
+use smithay::{
+    backend::input::{Event, InputEvent, InputTime, KeyState, KeyboardKeyEvent},
+    input::keyboard::Keycode,
+    utils::SERIAL_COUNTER,
+    wayland::{
+        input_method::{InputMethodKeyboardGrab, InputMethodSeat},
+        virtual_keyboard::{
+            VirtualKeyboardBackend, VirtualKeyboardDevice, VirtualKeyboardHandler,
+            VirtualKeyboardSpecialEvent,
+        },
+    },
+};
+
+use super::*;
+
+#[derive(Default)]
+pub(in super::super) struct VirtualKeys {
+    pub(super) forwarded: Vec<Keycode>,
+    modifiers: Option<[u32; 4]>,
+}
+
+impl State {
+    pub(in super::super) fn input_method_grabbed(&self) -> bool {
+        self.keyboard
+            .with_grab(|_, grab| grab.is::<InputMethodKeyboardGrab>())
+            .unwrap_or(false)
+    }
+
+    pub(in super::super) fn restore_physical_keyboard(&mut self) {
+        if !std::mem::take(&mut self.input_method.virtual_state) {
+            return;
+        }
+        let keyboard = self.keyboard.clone();
+        let keymap = self.input_method.physical_keymap.clone();
+        if keyboard.keymap_file().id() != keymap.id() {
+            keyboard
+                .set_keymap_from_keymap_file(self, keymap)
+                .expect("physical keymap was already compiled");
+        }
+        let mods = self.input_method.physical_modifiers;
+        keyboard.with_xkb_state(self, |mut state| {
+            state.set_modifier_mask(mods[0], mods[1], mods[2], mods[3])
+        });
+    }
+
+    pub(in super::super) fn prepare_input_focus_change(&mut self) {
+        let keys: Vec<_> = self
+            .input_method
+            .devices
+            .values_mut()
+            .flat_map(|device| device.forwarded.drain(..))
+            .collect();
+        let keyboard = self.keyboard.clone();
+        for key in keys {
+            keyboard.input_forward_bypassing_grab(
+                self,
+                key,
+                KeyState::Released,
+                SERIAL_COUNTER.next_serial(),
+                InputTime::now(),
+                true,
+            );
+        }
+        self.restore_physical_keyboard();
+    }
+
+    fn virtual_keyboard_allowed(&self, device: &VirtualKeyboardDevice) -> bool {
+        let seat = Seat::<Self>::from_resource(device.wl_seat())
+            .expect("virtual device belongs to a live seat");
+        seat.get_keyboard().as_ref() == Some(&self.keyboard)
+            && self.keyboard_activity == super::super::InputActivity::Enabled
+            && self.keyboard.current_focus().is_some()
+            && self.input_method_grabbed()
+            && seat.input_method().keyboard_grab_client() == device.client()
+    }
+
+    fn activate_virtual_keymap(&mut self, device: &VirtualKeyboardDevice) {
+        let keyboard = self.keyboard.clone();
+        let keymap = device
+            .keymap()
+            .unwrap_or_else(|| self.input_method.physical_keymap.clone());
+        if keyboard.keymap_file().id() != keymap.id() {
+            keyboard
+                .set_keymap_from_keymap_file(self, keymap)
+                .expect("virtual keymap was already compiled");
+        }
+        self.input_method.virtual_state = true;
+        if let Some(mods) = self.input_method.devices[device].modifiers {
+            keyboard.with_xkb_state(self, |mut state| {
+                state.set_modifier_mask(mods[0], mods[1], mods[2], mods[3])
+            });
+        }
+    }
+}
+
+impl VirtualKeyboardHandler for State {
+    fn process_virtual_keyboard_event(&mut self, event: InputEvent<VirtualKeyboardBackend>) {
+        match event {
+            InputEvent::DeviceAdded { device } => {
+                self.input_method
+                    .devices
+                    .insert(device, VirtualKeys::default());
+            }
+            InputEvent::DeviceRemoved { device } => {
+                if let Some(keys) = self.input_method.devices.remove(&device) {
+                    let keyboard = self.keyboard.clone();
+                    for key in keys.forwarded {
+                        keyboard.input_forward_bypassing_grab(
+                            self,
+                            key,
+                            KeyState::Released,
+                            SERIAL_COUNTER.next_serial(),
+                            InputTime::now(),
+                            true,
+                        );
+                    }
+                }
+                self.restore_physical_keyboard();
+            }
+            InputEvent::Special(VirtualKeyboardSpecialEvent::Modifiers {
+                device,
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+            }) => {
+                self.input_method
+                    .devices
+                    .get_mut(&device)
+                    .unwrap()
+                    .modifiers = Some([mods_depressed, mods_latched, mods_locked, group]);
+                if self.virtual_keyboard_allowed(&device) {
+                    self.activate_virtual_keymap(&device);
+                }
+            }
+            InputEvent::Special(VirtualKeyboardSpecialEvent::KeymapChanged { device }) => {
+                if self.virtual_keyboard_allowed(&device) {
+                    self.activate_virtual_keymap(&device);
+                }
+            }
+            InputEvent::Keyboard { event } => {
+                let device = event.device();
+                if !self.virtual_keyboard_allowed(&device) {
+                    return;
+                }
+                let key = event.key_code();
+                let forwarded = &mut self
+                    .input_method
+                    .devices
+                    .get_mut(&device)
+                    .unwrap()
+                    .forwarded;
+                match event.state() {
+                    KeyState::Pressed if !forwarded.contains(&key) => forwarded.push(key),
+                    KeyState::Released if forwarded.contains(&key) => {
+                        forwarded.retain(|held| *held != key)
+                    }
+                    _ => return,
+                }
+                self.activate_virtual_keymap(&device);
+                let keyboard = self.keyboard.clone();
+                let serial = SERIAL_COUNTER.next_serial();
+                if event.state() == KeyState::Pressed {
+                    self.keyboard_trigger =
+                        keyboard
+                            .current_focus()
+                            .map(|surface| super::super::keyboard::Trigger {
+                                serial,
+                                surface: surface.id(),
+                            });
+                }
+                keyboard.input_forward_bypassing_grab(
+                    self,
+                    key,
+                    event.state(),
+                    serial,
+                    event.time(),
+                    true,
+                );
+            }
+            _ => unreachable!("virtual keyboards only emit keyboard and device events"),
+        }
+    }
+}

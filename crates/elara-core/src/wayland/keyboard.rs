@@ -44,6 +44,9 @@ impl WaylandServer {
             self.state.refresh_pointer(InputTime::now());
         }
         self.state.change_keyboard_focus(target.cloned());
+        if self.state.input_method.pointer_dirty {
+            self.state.refresh_pointer(InputTime::now());
+        }
         self.state.keyboard_focus != previous
     }
 
@@ -52,18 +55,34 @@ impl WaylandServer {
     /// Clients implement repeat from repeat_info; backend repeat is not injected.
     pub fn keyboard_key(&mut self, key: Keycode, state: KeyState, time: InputTime) {
         if self.state.keyboard_activity == InputActivity::Enabled {
+            self.state.restore_physical_keyboard();
             let keyboard = self.state.keyboard.clone();
+            let grabbed = self.state.input_method_grabbed();
             let serial = SERIAL_COUNTER.next_serial();
             let focus = keyboard.current_focus();
-            keyboard.input(&mut self.state, key, state, serial, time, |data, _, _| {
-                if state == KeyState::Pressed {
-                    data.keyboard_trigger = focus.map(|surface| Trigger {
-                        serial,
-                        surface: surface.id(),
-                    });
-                }
-                FilterResult::<()>::Forward
-            });
+            keyboard.input(
+                &mut self.state,
+                key,
+                state,
+                serial,
+                time,
+                |data, modifiers, _| {
+                    let mods = modifiers.serialized;
+                    data.input_method.physical_modifiers = [
+                        mods.depressed,
+                        mods.latched,
+                        mods.locked,
+                        mods.layout_effective,
+                    ];
+                    if state == KeyState::Pressed {
+                        data.keyboard_trigger = focus.filter(|_| !grabbed).map(|surface| Trigger {
+                            serial,
+                            surface: surface.id(),
+                        });
+                    }
+                    FilterResult::<()>::Forward
+                },
+            );
         }
     }
 
@@ -109,6 +128,7 @@ impl State {
             self.windows[&id.surface].native.wl_surface().clone()
         });
         self.keyboard_focus = target;
+        self.prepare_input_focus_change();
         let keyboard = self.keyboard.clone();
         keyboard.set_focus(self, surface, SERIAL_COUNTER.next_serial());
         self.output_update = true;
@@ -136,8 +156,16 @@ impl State {
 
     pub(super) fn cancel_keyboard(&mut self) {
         self.keyboard_trigger = None;
+        self.restore_physical_keyboard();
         let keyboard = self.keyboard.clone();
         keyboard.release_source(self, KeyboardSource::MAIN);
+        let mods = keyboard.modifier_state().serialized;
+        self.input_method.physical_modifiers = [
+            mods.depressed,
+            mods.latched,
+            mods.locked,
+            mods.layout_effective,
+        ];
         self.change_keyboard_focus(None);
     }
 }
@@ -157,6 +185,11 @@ impl SeatHandler for State {
 
     fn seat_state(&mut self) -> &mut SeatState<Self> {
         &mut self.seats
+    }
+
+    fn focus_changed(&mut self, _: &smithay::input::Seat<Self>, focused: Option<&WlSurface>) {
+        self.input_method.focus = focused.map(Resource::id);
+        self.hide_input_popup();
     }
 }
 

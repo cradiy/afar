@@ -72,6 +72,7 @@ impl WaylandServer {
         }
         self.state.output_update = true;
         self.state.refresh_window_popups(id);
+        self.state.refresh_input_popup();
         self.state
             .refresh_pointer(smithay::backend::input::InputTime::now());
         let surface = self.state.windows[&id.surface].native.wl_surface().clone();
@@ -113,6 +114,15 @@ impl WaylandServer {
         let mut elements = Vec::new();
         self.append_cursor_elements(renderer, output_origin, scale, &mut elements)?;
         for window in self.stacked_windows() {
+            if let Some((popup, origin)) = self.state.input_popup_for_window(&window.id) {
+                self.append_surface_tree_render_elements(
+                    popup,
+                    renderer,
+                    (origin - output_origin.to_f64()).to_physical(scale),
+                    scale,
+                    &mut elements,
+                )?;
+            }
             for (popup, origin) in self.state.scene_popups(&window.id) {
                 self.append_surface_tree_render_elements(
                     popup.native.wl_surface(),
@@ -150,6 +160,20 @@ impl State {
     }
     pub(super) fn window_under(&self, point: Point<f64, Logical>) -> Option<WindowHit> {
         for window in self.stacked_windows() {
+            if let Some((popup, origin)) = self.input_popup_for_window(&window.id)
+                && let Some((surface, offset)) = under_from_surface_tree(
+                    popup,
+                    point - origin,
+                    (0, 0),
+                    WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE,
+                )
+            {
+                return Some(WindowHit {
+                    window: window.id.clone(),
+                    surface: surface.id(),
+                    position: point - origin - offset.to_f64(),
+                });
+            }
             for (popup, origin) in self.scene_popups(&window.id) {
                 let point = point - origin;
                 if let Some((surface, origin)) = under_from_surface_tree(

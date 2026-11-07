@@ -196,7 +196,7 @@ impl WaylandServer {
 }
 
 impl State {
-    fn surface_origin(&self, surface: &WlSurface) -> Option<Point<f64, Logical>> {
+    pub(super) fn surface_origin(&self, surface: &WlSurface) -> Option<Point<f64, Logical>> {
         let mut current = surface.clone();
         let mut offset = Point::<f64, Logical>::from((0.0, 0.0));
         loop {
@@ -216,12 +216,14 @@ impl State {
                 return window
                     .map(|window| window.surface_origin())
                     .or_else(|| self.popup_root_origin(&current.id()))
+                    .or_else(|| self.input_popup_origin(&current.id()))
                     .map(|origin| origin + offset);
             }
         }
     }
 
     pub(super) fn refresh_pointer(&mut self, time: InputTime) {
+        self.input_method.pointer_dirty = false;
         if self.pointer_present {
             self.sync_pointer(self.pointer.current_location(), time, false);
         }

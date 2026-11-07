@@ -176,6 +176,7 @@ impl State {
             let surface = window.native.wl_surface().clone();
             let owner = window.id.clone();
             self.refresh_window_popups(&owner);
+            self.refresh_input_popup();
             self.refresh_output_tree(&surface);
             self.output_update = true;
         }
