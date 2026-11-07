@@ -20,9 +20,11 @@ use crate::composition::{OutputCompositor, OutputGeometry};
 
 mod completion;
 mod scheduling;
+mod seat;
 
 pub use completion::{FrameCompletion, UnexportableFrame};
 pub use scheduling::OutputSchedule;
+pub use seat::{SeatError, SeatSession, SeatSource};
 
 /// One Wayland-hosted output. Host events remain on the compositor's event loop;
 /// this object owns only its graphics target and per-output composition history.

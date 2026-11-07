@@ -706,6 +706,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "libseat"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6656c69b6e0366ffb83faa232f3e4fda5fc91161722d140f2c95ce2e90b1ef31"
+dependencies = [
+ "errno",
+ "libseat-sys",
+ "log",
+]
+
+[[package]]
+name = "libseat-sys"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8a484fa48be5f62a8d3ffed767779d0ab808cfead91de98ef4362d469097dfb"
+dependencies = [
+ "pkg-config",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1264,7 +1284,7 @@ checksum = "d0d5d4b1981b8bbbb7aed204cae5726d683d5d6ac7e74ec54122ea28f315e7c8"
 [[package]]
 name = "smithay"
 version = "0.7.0"
-source = "git+https://github.com/cradiy/smithay.git?rev=81a5b074658862c3ac555424349e3c1c46a24ebe#81a5b074658862c3ac555424349e3c1c46a24ebe"
+source = "git+https://github.com/cradiy/smithay.git?rev=2f75b5134a61548bfb3df2705a6f20874f9323e6#2f75b5134a61548bfb3df2705a6f20874f9323e6"
 dependencies = [
  "appendlist",
  "bitflags",
@@ -1284,6 +1304,7 @@ dependencies = [
  "indexmap",
  "libc",
  "libloading",
+ "libseat",
  "pixman",
  "pkg-config",
  "portable-atomic",
