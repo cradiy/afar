@@ -1,6 +1,6 @@
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
-use elara_core::wayland::{WaylandServer, WindowId};
+use elara_core::wayland::{KeyboardAction, WaylandServer, WindowId};
 use smithay::input::keyboard::xkb::keysyms;
 
 pub(super) enum Command {
@@ -39,22 +39,30 @@ impl Shortcuts {
     pub fn install(server: &mut WaylandServer) -> Self {
         let pending = Rc::new(RefCell::new(VecDeque::new()));
         let captured = pending.clone();
-        server.set_keyboard_filter(move |mods, symbol, target| {
+        server.set_keyboard_filter(move |mods, symbol, target, inhibited| {
             if !mods.alt || mods.ctrl || mods.logo {
-                return false;
+                return KeyboardAction::Forward;
+            }
+            if mods.shift && symbol.modified_sym().raw() == keysyms::KEY_F12 {
+                return KeyboardAction::ToggleShortcutInhibition;
+            }
+            if inhibited {
+                return KeyboardAction::Forward;
             }
             let operation = match symbol.modified_sym().raw() {
                 keysyms::KEY_F6 if mods.shift => Shortcut::Previous,
                 keysyms::KEY_F6 => Shortcut::Next,
                 keysyms::KEY_F4 if !mods.shift => Shortcut::Close,
-                _ => return false,
+                _ => return KeyboardAction::Forward,
             };
-            let Some(target) = target else { return false };
+            let Some(target) = target else {
+                return KeyboardAction::Forward;
+            };
             captured.borrow_mut().push_back(Invocation {
                 operation,
                 target: target.clone(),
             });
-            true
+            KeyboardAction::Consume
         });
         Self(pending)
     }

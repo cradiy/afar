@@ -35,6 +35,7 @@ use smithay::{
         compositor::{
             CompositorClientState, CompositorHandler, CompositorState, is_sync_subsurface,
         },
+        keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState,
         shell::xdg::XdgShellState,
         shm::{ShmHandler, ShmState},
     },
@@ -52,6 +53,7 @@ mod popup;
 mod render;
 mod scaling;
 mod scene;
+mod shortcut_inhibit;
 mod source;
 mod syncobj;
 mod transport;
@@ -62,6 +64,7 @@ mod xwm;
 
 pub use dmabuf::DmabufCapabilities;
 pub use frame::FrameCallbacks;
+pub use keyboard::KeyboardAction;
 pub use output::OutputConfiguration;
 pub use pointer::CursorImage;
 pub use popup::{Popup, PopupId};
@@ -187,6 +190,7 @@ impl WaylandServer {
             popup_grab: None,
             keyboard_trigger: None,
             key_filter: keyboard::KeyFilter::default(),
+            shortcuts_inhibit: KeyboardShortcutsInhibitState::new::<State>(&display.handle()),
             input_method: input_method::InputMethod::new(&display.handle(), keyboard.keymap_file()),
             data_device: data_device::DataDevice::new(&display.handle()),
             dmabuf: dmabuf::DmabufIntegration::default(),
@@ -411,6 +415,7 @@ struct State {
     popup_grab: Option<popup::PopupGrab>,
     keyboard_trigger: Option<keyboard::Trigger>,
     key_filter: keyboard::KeyFilter,
+    shortcuts_inhibit: KeyboardShortcutsInhibitState,
     input_method: input_method::InputMethod,
     data_device: data_device::DataDevice,
     dmabuf: dmabuf::DmabufIntegration,

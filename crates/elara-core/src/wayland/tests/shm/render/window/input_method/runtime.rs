@@ -223,9 +223,23 @@ fn installed_mirix_composes_chinese_over_an_isolated_authorized_connection() {
         .unwrap();
     let mut server = server();
     let mut app_client = TestClient::connect(&mut server);
-    let (_native, _image, id, text, log) = app(&mut app_client, &mut server, (1, 2));
+    let (native, _image, id, text, log) = app(&mut app_client, &mut server, (1, 2));
     server.set_keyboard_focus(Some(&id));
     app_client.sync(&mut server);
+    let (_inhibitor, _) =
+        super::super::shortcut_inhibit::inhibit(&mut app_client, &mut server, &native.surface);
+    let shortcuts = std::rc::Rc::new(std::cell::Cell::new(0));
+    let captured = shortcuts.clone();
+    server.set_keyboard_filter(move |_, symbol, _, inhibited| {
+        if !inhibited
+            && symbol.modified_sym().raw() == smithay::input::keyboard::xkb::keysyms::KEY_F6
+        {
+            captured.set(captured.get() + 1);
+            KeyboardAction::Consume
+        } else {
+            KeyboardAction::Forward
+        }
+    });
     let (server_socket, socket) = UnixStream::pair().unwrap();
     server.insert_input_method_client(server_socket).unwrap();
     rustix::io::fcntl_setfd(&socket, rustix::io::FdFlags::empty()).unwrap();
@@ -287,8 +301,8 @@ fn installed_mirix_composes_chinese_over_an_isolated_authorized_connection() {
     }
     let (_keyboard, keys) = keyboard::bind(&mut app_client, &mut server);
     keyboard::take(&keys);
-    keyboard::key(&mut server, 63, KeyState::Pressed, 20);
-    keyboard::key(&mut server, 63, KeyState::Released, 21);
+    keyboard::key(&mut server, 64, KeyState::Pressed, 20);
+    keyboard::key(&mut server, 64, KeyState::Released, 21);
     server.flush().unwrap();
     wait(
         &mut app_client,
@@ -299,9 +313,14 @@ fn installed_mirix_composes_chinese_over_an_isolated_authorized_connection() {
             keys.lock()
                 .unwrap()
                 .iter()
-                .filter(|event| matches!(event, keyboard::Event::Key(63, _, _, _)))
+                .filter(|event| matches!(event, keyboard::Event::Key(64, _, _, _)))
                 .count()
                 == 2
         },
+    );
+    assert_eq!(
+        shortcuts.get(),
+        0,
+        "an inhibited key must survive both physical dispatch and Mirix replay"
     );
 }

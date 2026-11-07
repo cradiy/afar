@@ -25,6 +25,7 @@ use wayland_client::{
 use wayland_protocols::{
     wp::{
         fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1},
+        keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1 as shortcut_manager,
         viewporter::client::{wp_viewport, wp_viewporter},
     },
     xdg::shell::client::xdg_wm_base,
@@ -52,6 +53,8 @@ struct Probe {
     fractional_scale: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     xdg: Option<xdg_wm_base::XdgWmBase>,
     seat: Option<wl_seat::WlSeat>,
+    seat_global: Option<u32>,
+    shortcuts: Option<shortcut_manager::ZwpKeyboardShortcutsInhibitManagerV1>,
     seat_name: Option<String>,
     seat_caps: Option<wl_seat::Capability>,
     xwayland_shell_seen: bool,
@@ -231,7 +234,14 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                     state.fractional_scale = Some(registry.bind(name, 1, qh, ()));
                 }
                 "xdg_wm_base" => state.xdg = Some(registry.bind(name, 7, qh, ())),
-                "wl_seat" => state.seat = Some(registry.bind(name, 9, qh, ())),
+                "wl_seat" => {
+                    state.seat_global = Some(name);
+                    state.seat = Some(registry.bind(name, 9, qh, ()));
+                }
+                "zwp_keyboard_shortcuts_inhibit_manager_v1" => {
+                    assert_eq!(version, 1);
+                    state.shortcuts = Some(registry.bind(name, 1, qh, ()));
+                }
                 _ => {}
             }
         }

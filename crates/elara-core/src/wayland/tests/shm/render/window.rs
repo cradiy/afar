@@ -14,6 +14,7 @@ mod pointer;
 mod popup;
 mod scaling;
 mod scene;
+mod shortcut_inhibit;
 
 #[derive(Default)]
 struct Events {

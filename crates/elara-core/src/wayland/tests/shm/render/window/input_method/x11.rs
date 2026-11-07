@@ -363,12 +363,12 @@ fn installed_x11_keyboard_models_handoffs_and_cancellation_preserve_native_input
     source
         .as_source_mut()
         .server_mut()
-        .set_keyboard_filter(move |_, symbol, target| {
+        .set_keyboard_filter(move |_, symbol, target, _| {
             if symbol.modified_sym().raw() == smithay::input::keyboard::xkb::keysyms::KEY_F6 {
                 captured.borrow_mut().push(target.cloned());
-                true
+                KeyboardAction::Consume
             } else {
-                false
+                KeyboardAction::Forward
             }
         });
     for (i, code) in [(1, 30), (2, 48), (3, 46)] {

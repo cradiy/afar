@@ -23,7 +23,21 @@ pub(super) struct Trigger {
     pub surface: super::ObjectId,
 }
 
-type Filter = dyn FnMut(&ModifiersState, KeysymHandle<'_>, Option<&WindowId>) -> bool;
+/// Owner policy decisions for one physical press. The core owns paired release
+/// consumption and applies inhibition changes to the current keyboard surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyboardAction {
+    /// Preserve ordinary input-method and application routing.
+    Forward,
+    /// Consume the press and its release.
+    Consume,
+    /// Toggle the current surface's inhibitor and consume the pair. Without an
+    /// inhibitor, forward the key instead.
+    ToggleShortcutInhibition,
+}
+
+type Filter =
+    dyn FnMut(&ModifiersState, KeysymHandle<'_>, Option<&WindowId>, bool) -> KeyboardAction;
 
 #[derive(Default)]
 pub(super) struct KeyFilter {
@@ -34,16 +48,19 @@ pub(super) struct KeyFilter {
 impl WaylandServer {
     /// Installs the trusted owner's shortcut matcher. It runs once for each
     /// physical press, after XKB updates and drag cancellation, before input
-    /// method or application delivery. Returning true consumes that press and
-    /// its release, including across focus or matcher changes. Virtual keyboard
-    /// replay never enters this matcher.
+    /// method or application delivery. Consumed releases stay paired across focus
+    /// or matcher changes. Virtual keyboard replay never enters this matcher.
+    /// The last argument reports effective inhibition for the keyboard surface.
+    /// Policy should forward ordinary bindings then, reserving only its explicit
+    /// override bindings. No inactive event is sent merely for focus loss.
     ///
     /// During an X11 focus handshake, matching waits with the ordered key queue.
     /// Retiring that queue on cancellation does not invoke the matcher. The
     /// callback should record intent; apply operations outside input dispatch.
     pub fn set_keyboard_filter<F>(&mut self, filter: F)
     where
-        F: FnMut(&ModifiersState, KeysymHandle<'_>, Option<&WindowId>) -> bool + 'static,
+        F: FnMut(&ModifiersState, KeysymHandle<'_>, Option<&WindowId>, bool) -> KeyboardAction
+            + 'static,
     {
         self.state.key_filter.callback = Some(Box::new(filter));
     }
@@ -176,10 +193,26 @@ impl State {
             ];
             let intercepted = match state {
                 KeyState::Pressed => {
-                    if match_shortcut
-                        && let Some(filter) = &mut data.key_filter.callback
-                        && filter(modifiers, symbol, data.keyboard_focus.as_ref())
-                    {
+                    let inhibited = data.shortcuts_inhibited(focus.as_ref());
+                    let action = if match_shortcut {
+                        data.key_filter
+                            .callback
+                            .as_mut()
+                            .map(|filter| {
+                                filter(modifiers, symbol, data.keyboard_focus.as_ref(), inhibited)
+                            })
+                            .unwrap_or(KeyboardAction::Forward)
+                    } else {
+                        KeyboardAction::Forward
+                    };
+                    let consumed = match action {
+                        KeyboardAction::Forward => false,
+                        KeyboardAction::Consume => true,
+                        KeyboardAction::ToggleShortcutInhibition => focus
+                            .as_ref()
+                            .is_some_and(|surface| data.toggle_shortcut_inhibition(surface)),
+                    };
+                    if consumed {
                         data.key_filter.intercepted.insert(key);
                         true
                     } else {

@@ -24,7 +24,13 @@ use wayland_client::{
         wl_shm_pool, wl_surface,
     },
 };
-use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::{
+    wp::keyboard_shortcuts_inhibit::zv1::client::{
+        zwp_keyboard_shortcuts_inhibit_manager_v1 as manager,
+        zwp_keyboard_shortcuts_inhibitor_v1 as inhibitor,
+    },
+    xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
+};
 
 use super::*;
 
@@ -35,6 +41,8 @@ struct Probe {
     shell: Option<xdg_wm_base::XdgWmBase>,
     seat: Option<wl_seat::WlSeat>,
     button_serial: Option<u32>,
+    shortcuts: Option<manager::ZwpKeyboardShortcutsInhibitManagerV1>,
+    inhibition: Vec<bool>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
@@ -59,6 +67,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                 "wl_shm" => probe.shm = Some(registry.bind(name, 1, queue, ())),
                 "xdg_wm_base" => probe.shell = Some(registry.bind(name, version.min(7), queue, ())),
                 "wl_seat" => probe.seat = Some(registry.bind(name, version.min(9), queue, ())),
+                "zwp_keyboard_shortcuts_inhibit_manager_v1" => {
+                    probe.shortcuts = Some(registry.bind(name, 1, queue, ()))
+                }
                 _ => (),
             }
         }
@@ -125,6 +136,23 @@ delegate_noop!(Probe: ignore wl_buffer::WlBuffer);
 delegate_noop!(Probe: ignore wl_surface::WlSurface);
 delegate_noop!(Probe: ignore wl_seat::WlSeat);
 delegate_noop!(Probe: ignore xdg_toplevel::XdgToplevel);
+delegate_noop!(Probe: manager::ZwpKeyboardShortcutsInhibitManagerV1);
+impl Dispatch<inhibitor::ZwpKeyboardShortcutsInhibitorV1, ()> for Probe {
+    fn event(
+        probe: &mut Self,
+        _: &inhibitor::ZwpKeyboardShortcutsInhibitorV1,
+        event: inhibitor::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        probe.inhibition.push(match event {
+            inhibitor::Event::Active => true,
+            inhibitor::Event::Inactive => false,
+            _ => panic!("unexpected inhibitor event"),
+        });
+    }
+}
 
 struct Client {
     connection: Connection,
@@ -395,4 +423,59 @@ fn output_recovery_waits_for_grabs_resize_commits_and_floating_restore() {
         server.window(&window.id).unwrap().geometry().unwrap().size,
         (100, 80).into()
     );
+}
+
+#[test]
+fn reserved_override_restores_window_navigation_and_reenables_inhibition_on_user_request() {
+    use smithay::{backend::input::KeyState, input::keyboard::Keycode};
+    fn chord(server: &mut WaylandServer, policy: &mut FloatingPolicy, keys: &[u32]) {
+        for state in [KeyState::Pressed, KeyState::Released] {
+            for key in keys {
+                server.keyboard_key(Keycode::new(key + 8), state, InputTime::now());
+                policy.dispatch_shortcuts(server);
+            }
+        }
+    }
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = FloatingPolicy::new(&mut server);
+    output(&mut server, (1000, 700), 1.);
+    let mut client = Client::new(&mut server);
+    let first = client.window(&mut server, (100, 80));
+    let second = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    server.set_keyboard_focus(Some(&second.id));
+    let inhibitor = client.probe.shortcuts.as_ref().unwrap().inhibit_shortcuts(
+        &second.surface,
+        client.probe.seat.as_ref().unwrap(),
+        &client.queue.handle(),
+        (),
+    );
+    client.sync(&mut server);
+    chord(&mut server, &mut policy, &[56, 64]);
+    assert_eq!(server.keyboard_focus(), Some(&second.id));
+    chord(&mut server, &mut policy, &[56, 42, 88]);
+    client.sync(&mut server);
+    assert_eq!(client.probe.inhibition, [true, false]);
+    chord(&mut server, &mut policy, &[56, 64]);
+    assert_eq!(
+        server.keyboard_focus(),
+        Some(&first.id),
+        "the reserved binding must restore desktop keyboard navigation"
+    );
+    server.set_keyboard_focus(Some(&second.id));
+    inhibitor.destroy();
+    client.sync(&mut server);
+    let _replacement = client.probe.shortcuts.as_ref().unwrap().inhibit_shortcuts(
+        &second.surface,
+        client.probe.seat.as_ref().unwrap(),
+        &client.queue.handle(),
+        (),
+    );
+    client.sync(&mut server);
+    assert_eq!(client.probe.inhibition.last(), Some(&false));
+    chord(&mut server, &mut policy, &[56, 42, 88]);
+    client.sync(&mut server);
+    assert_eq!(client.probe.inhibition.last(), Some(&true));
+    chord(&mut server, &mut policy, &[56, 64]);
+    assert_eq!(server.keyboard_focus(), Some(&second.id));
 }
