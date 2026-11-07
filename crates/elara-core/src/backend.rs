@@ -153,6 +153,20 @@ impl NestedOutput {
         self.composition.invalidate();
     }
 
+    /// Requests a redraw paced by the host's next frame callback without
+    /// swapping buffers. Use after an unchanged composition that still needs
+    /// to pace client callbacks; idle outputs need no such request.
+    pub fn request_paced_redraw(&self) {
+        let window = self.window();
+        window.pre_present_notify();
+        window
+            .cast_ref::<smithay::reexports::winit::platform::wayland::Window>()
+            .expect("nested output uses the Wayland backend")
+            .surface()
+            .commit();
+        window.request_redraw();
+    }
+
     /// Applies host size and close notifications to output admission. The owner
     /// still handles input and redraw events and retains completion sources.
     /// A resized output cannot bypass an in-flight frame; zero size suspends

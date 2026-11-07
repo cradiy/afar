@@ -42,7 +42,7 @@ use smithay::{
     utils::{Buffer, Physical, Rectangle, Scale, Transform, user_data::UserDataMap},
 };
 use wayland_client::{
-    Connection, Dispatch, EventQueue, QueueHandle, delegate_noop,
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop,
     protocol::{
         wl_buffer, wl_callback, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
     },
@@ -773,6 +773,47 @@ fn main() {
     assert_eq!(
         runtime.redraws, before_idle,
         "idle output kept requesting redraws"
+    );
+
+    // An independent callback on the host surface must have arrived before
+    // the paced redraw. Merely queuing an immediate redraw cannot pass this.
+    let host_surface = runtime
+        .output
+        .window()
+        .cast_ref::<smithay::reexports::winit::platform::wayland::Window>()
+        .unwrap()
+        .surface()
+        .clone();
+    let host_connection = Connection::from_backend(host_surface.backend().upgrade().unwrap());
+    let mut host_queue = host_connection.new_event_queue::<Probe>();
+    let host_done = Arc::new(AtomicBool::new(false));
+    host_surface.frame(&host_queue.handle(), host_done.clone());
+    for _ in 0..3 {
+        runtime.output.request_paced_redraw();
+    }
+    wait_for_redraw(&mut event_loop, &mut runtime, before_idle);
+    host_queue.dispatch_pending(&mut client.probe).unwrap();
+    assert!(
+        host_done.load(Ordering::Relaxed),
+        "redraw bypassed the host frame callback"
+    );
+    assert_eq!(runtime.redraws, before_idle + 1);
+    let paced = render_scene(&mut runtime, &elements, clear);
+    assert!(
+        !paced.submitted,
+        "callback pacing swapped an unchanged buffer"
+    );
+    elements = retire_scene(&mut event_loop, &mut runtime, paced.sync, elements);
+    let after_paced = runtime.redraws;
+    event_loop
+        .dispatch(Duration::from_millis(50), &mut runtime)
+        .unwrap();
+    assert_eq!(
+        runtime.redraws, after_paced,
+        "paced redraw did not return to idle"
+    );
+    println!(
+        "passed: host frame callback paces unchanged composition without a buffer swap or idle redraw loop"
     );
 
     runtime.output.invalidate();
