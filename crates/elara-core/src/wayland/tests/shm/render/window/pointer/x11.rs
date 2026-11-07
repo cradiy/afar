@@ -87,7 +87,8 @@ fn installed_x11_pointer_cursor_grabs_and_retirement_share_native_routing() {
             | EventMask::LEAVE_WINDOW
             | EventMask::POINTER_MOTION
             | EventMask::BUTTON_PRESS
-            | EventMask::BUTTON_RELEASE;
+            | EventMask::BUTTON_RELEASE
+            | EventMask::STRUCTURE_NOTIFY;
         let mut ids = Vec::new();
         for _ in 0..2 {
             let id = conn.generate_id().unwrap();
@@ -210,10 +211,27 @@ fn installed_x11_pointer_cursor_grabs_and_retirement_share_native_routing() {
         server.place_window(&ids[0], (12, 24).into());
         server.place_window(&ids[1], (70, 24).into());
         let order: Vec<_> = server.stacked_windows().map(|w| w.id().clone()).collect();
-        server.pointer_motion((22.75, 34.25).into(), time());
-        assert_eq!(server.pointer_focus(), Some(ids[0].surface.clone()));
         order
     };
+    // XWM placement and Wayland input use separate connections. Observe the
+    // X server's placement before asserting the first enter's root coordinates.
+    until(&mut loop_, &source, |_| {
+        let log = events.lock().unwrap();
+        [(xids[0], 12, 24), (xids[1], 70, 24)]
+            .iter()
+            .all(|(window, x, y)| {
+                log.iter().any(|event| {
+                    matches!(event, XEvent::ConfigureNotify(e)
+                if e.window == *window && e.x == *x && e.y == *y)
+                })
+            })
+    });
+    {
+        let mut source = source.as_source_mut();
+        let server = source.server_mut();
+        server.pointer_motion((22.75, 34.25).into(), time());
+        assert_eq!(server.pointer_focus(), Some(ids[0].surface.clone()));
+    }
     until(&mut loop_, &source, |_| {
         events.lock().unwrap().iter().any(|event|
         matches!(event, XEvent::EnterNotify(e) if e.event == xids[0] && (e.event_x,e.event_y)==(10,10) && (e.root_x,e.root_y)==(22,34)))
@@ -419,23 +437,24 @@ fn installed_x11_pointer_cursor_grabs_and_retirement_share_native_routing() {
             .is_button_pressed(0x110)
     );
     // Host cancellation and a real X client disconnect retire the remaining target.
-    for event in [
-        smithay::backend::winit::WinitEvent::PointerLeft,
-        smithay::backend::winit::WinitEvent::Focus(false),
-    ] {
+    for suspend in [false, true] {
         let mut source = source.as_source_mut();
         let server = source.server_mut();
         server.pointer_motion((80., 34.).into(), time());
         server.pointer_button(0x110, ButtonState::Pressed, time());
-        server.handle_pointer_event(&event, (10, 20).into(), 1.5.into());
+        if suspend {
+            server.set_input_active(false);
+        } else {
+            server.handle_pointer_event(
+                &smithay::backend::winit::WinitEvent::PointerLeft,
+                (10, 20).into(),
+                1.5.into(),
+            );
+        }
         assert!(server.pointer_focus().is_none());
         assert!(!server.state.pointer.is_button_pressed(0x110));
         assert!(matches!(server.cursor_image(), CursorImage::Named(_)));
-        server.handle_pointer_event(
-            &smithay::backend::winit::WinitEvent::Focus(true),
-            (10, 20).into(),
-            1.5.into(),
-        );
+        server.set_input_active(true);
     }
     source
         .as_source_mut()

@@ -99,8 +99,7 @@ impl State {
                 && matches!(&popup.parent, Some(Parent::Popup(parent)) if *parent == grab.top)
         });
         if !seat_matches
-            || self.keyboard_activity != InputActivity::Enabled
-            || self.pointer_activity != InputActivity::Enabled
+            || self.input_activity != InputActivity::Enabled
             || !self.eligible_grab_window(&owner)
             || self.interaction.is_some()
             || !(pointer_action || keyboard_action || inherited)
@@ -158,7 +157,6 @@ impl State {
     pub(in super::super) fn suspend_popup_grab(&mut self) {
         if let Some(grab) = &mut self.popup_grab {
             grab.restore = None;
-            self.cancel_keyboard();
         }
         self.dismiss_all_popups();
     }
@@ -188,9 +186,7 @@ impl State {
         }
         let target = if let Some(top) = top {
             grab.top = top.clone();
-            if self.keyboard_activity != InputActivity::Enabled
-                || self.pointer_activity != InputActivity::Enabled
-            {
+            if self.input_activity != InputActivity::Enabled {
                 self.popup_grab = Some(grab);
                 self.change_keyboard_focus(None);
                 return;
@@ -217,9 +213,7 @@ impl State {
                 self.cancel_keyboard();
             }
             let restore = grab.restore.filter(|id| {
-                self.keyboard_activity == InputActivity::Enabled
-                    && self.pointer_activity == InputActivity::Enabled
-                    && self.eligible_grab_window(id)
+                self.input_activity == InputActivity::Enabled && self.eligible_grab_window(id)
             });
             self.change_keyboard_focus(restore.clone());
             restore.map(|id| self.windows[&id.surface].surface().clone())

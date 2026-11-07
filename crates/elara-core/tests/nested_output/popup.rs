@@ -367,7 +367,7 @@ pub(super) fn check(
     dispatcher
         .as_source_mut()
         .server_mut()
-        .handle_pointer_event(&WinitEvent::Focus(false), (0, 0).into(), 1.0.into());
+        .set_input_active(false);
     sync(loop_, runtime, client);
     assert!(
         !dispatcher
@@ -395,7 +395,7 @@ pub(super) fn check(
     dispatcher
         .as_source_mut()
         .server_mut()
-        .handle_pointer_event(&WinitEvent::Focus(true), (0, 0).into(), 1.0.into());
+        .set_input_active(true);
     dispatcher
         .as_source_mut()
         .server_mut()

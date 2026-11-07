@@ -1,9 +1,6 @@
 use std::{cell::Cell, rc::Rc};
 
-use smithay::{
-    backend::{input::KeyState, winit::WinitEvent},
-    input::keyboard::xkb::keysyms,
-};
+use smithay::{backend::input::KeyState, input::keyboard::xkb::keysyms};
 use wayland_client::protocol::wl_keyboard;
 use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibitor_v1 as inhibitor;
 
@@ -134,8 +131,8 @@ fn inhibition_only_applies_to_its_keyboard_surface_and_survives_seat_release_and
     );
     server.set_keyboard_focus(Some(&bid));
     a.sync(&mut server);
-    server.handle_keyboard_event(&WinitEvent::Focus(false));
-    server.handle_keyboard_event(&WinitEvent::Focus(true));
+    server.set_input_active(false);
+    server.set_input_active(true);
     server.set_keyboard_focus(Some(&aid));
     a.sync(&mut server);
     take_keys(&ak);
@@ -147,14 +144,14 @@ fn inhibition_only_applies_to_its_keyboard_surface_and_survives_seat_release_and
     a.sync(&mut server);
     assert_eq!(received(&ak), f6());
     key(&mut server, 64, KeyState::Pressed, 3);
-    server.handle_keyboard_event(&WinitEvent::Focus(false));
+    server.set_input_active(false);
     a.sync(&mut server);
     assert_eq!(
         received(&ak),
         f6(),
         "host focus loss must release an application-owned inhibited key"
     );
-    server.handle_keyboard_event(&WinitEvent::Focus(true));
+    server.set_input_active(true);
     server.set_keyboard_focus(Some(&aid));
     a.sync(&mut server);
     assert!(

@@ -616,11 +616,7 @@ fn drag_cancellation_retires_sources_targets_origin_host_and_output_without_drop
                 a.native.surface.commit();
                 a.client.sync(&mut server);
             }
-            3 => server.handle_pointer_event(
-                &smithay::backend::winit::WinitEvent::Focus(false),
-                (0, 0).into(),
-                1.0.into(),
-            ),
+            3 => server.set_input_active(false),
             4 => {
                 server.remove_output();
             }

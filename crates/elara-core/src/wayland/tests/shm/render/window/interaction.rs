@@ -526,19 +526,11 @@ fn window_and_host_teardown_cancel_both_operations_without_orphan_releases() {
                     client.sync(&mut server);
                 }
                 3 => client.disconnect(&mut server),
-                4 => server.handle_pointer_event(
-                    &WinitEvent::Focus(false),
-                    (0, 0).into(),
-                    1.0.into(),
-                ),
+                4 => server.set_input_active(false),
                 5 => {
                     server.handle_pointer_event(&WinitEvent::PointerLeft, (0, 0).into(), 1.0.into())
                 }
-                6 => server.handle_pointer_event(
-                    &WinitEvent::CloseRequested,
-                    (0, 0).into(),
-                    1.0.into(),
-                ),
+                6 => server.close_input(),
                 _ => {
                     server.shutdown().unwrap();
                 }
@@ -553,7 +545,7 @@ fn window_and_host_teardown_cancel_both_operations_without_orphan_releases() {
                 assert!(server.window(&id).unwrap().is_mapped());
             }
             if case < 6 {
-                server.handle_pointer_event(&WinitEvent::Focus(true), (0, 0).into(), 1.0.into());
+                server.set_input_active(true);
                 motion(&mut server, 21.0, 11.0);
                 healthy.sync(&mut server);
                 pointer::take(&other_events);

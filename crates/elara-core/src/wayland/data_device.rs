@@ -71,8 +71,7 @@ impl DataDeviceHandler for State {
             && origin
                 .client()
                 .is_some_and(|client| client.get_data::<super::ClientState>().is_some())
-            && self.pointer_activity == InputActivity::Enabled
-            && self.keyboard_activity == InputActivity::Enabled
+            && self.input_activity == InputActivity::Enabled
             && self.pointer_present
             && self.output.is_some()
             && self.interaction.is_none()
@@ -87,7 +86,7 @@ impl DataDeviceHandler for State {
     }
 
     fn allow_selection(&mut self, seat: &Seat<Self>, serial: Serial) -> bool {
-        if seat != &self.seat || self.keyboard_activity != InputActivity::Enabled {
+        if seat != &self.seat || self.input_activity != InputActivity::Enabled {
             return false;
         }
         let Some(focus) = self.keyboard.current_focus().filter(|surface| {

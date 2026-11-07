@@ -1,5 +1,5 @@
 use super::*;
-use smithay::backend::{input::InputTime, winit::WinitEvent};
+use smithay::backend::input::InputTime;
 use wayland_client::protocol::wl_output;
 
 mod grab;
@@ -429,7 +429,7 @@ fn reposition_tokens_keep_wire_order_and_skip_superseded_pending_requests() {
 
 #[test]
 fn parent_host_and_output_lifecycles_dismiss_nested_popups_once_in_reverse_order() {
-    for case in 0..9 {
+    for case in 0..8 {
         let mut server = server();
         let mut client = TestClient::connect(&mut server);
         let log = Log::default();
@@ -468,20 +468,19 @@ fn parent_host_and_output_lifecycles_dismiss_nested_popups_once_in_reverse_order
             2 => parent.surface.destroy(),
             3 => popup.surface.destroy(),
             4 => {
-                server.handle_pointer_event(&WinitEvent::Focus(false), (0, 0).into(), 1.0.into());
+                server.set_input_active(false);
             }
             5 => {
                 server.remove_output();
             }
             6 => {
-                server.handle_pointer_event(&WinitEvent::CloseRequested, (0, 0).into(), 1.0.into());
+                server.close_input();
             }
-            7 => server.handle_keyboard_event(&WinitEvent::Focus(false)),
             _ => {
                 client.disconnect(&mut server);
             }
         }
-        if case != 8 {
+        if case != 7 {
             client.sync(&mut server);
             let dones: Vec<_> = take(&log)
                 .into_iter()

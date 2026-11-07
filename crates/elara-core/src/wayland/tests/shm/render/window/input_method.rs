@@ -420,14 +420,14 @@ fn shortcut_pairs_and_focus_cancellation_do_not_leak_keys_to_the_input_method() 
         2
     );
     keyboard::key(&mut server, 64, KeyState::Pressed, 7);
-    server.handle_keyboard_event(&smithay::backend::winit::WinitEvent::Focus(false));
+    server.set_input_active(false);
     ime.sync(&mut server);
     assert!(
         !take(&ime.log)
             .iter()
             .any(|event| matches!(event, Event::Key(64, _, _)))
     );
-    server.handle_keyboard_event(&smithay::backend::winit::WinitEvent::Focus(true));
+    server.set_input_active(true);
     server.set_keyboard_focus(Some(&id));
     client.sync(&mut server);
     server.set_keyboard_filter(|_, _, _, _| KeyboardAction::Forward);
@@ -595,13 +595,13 @@ fn persistent_keyboard_grab_replays_without_text_input_and_host_focus_loss_clear
         server.state.keyboard.modifier_state().serialized.depressed,
         0
     );
-    server.handle_keyboard_event(&smithay::backend::winit::WinitEvent::Focus(false));
+    server.set_input_active(false);
     a.sync(&mut server);
     assert_eq!(
         server.state.keyboard.modifier_state().serialized.depressed,
         0
     );
-    server.handle_keyboard_event(&smithay::backend::winit::WinitEvent::Focus(true));
+    server.set_input_active(true);
     server.set_keyboard_focus(Some(&id));
     a.sync(&mut server);
     assert!(

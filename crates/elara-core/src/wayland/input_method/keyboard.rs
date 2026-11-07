@@ -93,7 +93,7 @@ impl State {
         let seat = Seat::<Self>::from_resource(device.wl_seat())
             .expect("virtual device belongs to a live seat");
         seat.get_keyboard().as_ref() == Some(&self.keyboard)
-            && self.keyboard_activity == super::super::InputActivity::Enabled
+            && self.input_activity == super::super::InputActivity::Enabled
             && self.input_method.focus.is_some()
             && self.input_method_grabbed()
             && seat.input_method().keyboard_grab_client() == device.client()

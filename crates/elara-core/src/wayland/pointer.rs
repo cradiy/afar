@@ -60,14 +60,14 @@ impl WaylandServer {
 
     /// Desktop logical motion, independent of keyboard focus and stacking.
     pub fn pointer_motion(&mut self, location: Point<f64, Logical>, time: InputTime) {
-        if self.state.pointer_activity == InputActivity::Enabled {
+        if self.state.input_activity == InputActivity::Enabled {
             self.state.pointer_present = true;
             self.state.sync_pointer(location, time, true);
         }
     }
 
     pub fn pointer_button(&mut self, button: u32, state: ButtonState, time: InputTime) {
-        if self.state.pointer_activity != InputActivity::Enabled || !self.state.pointer_present {
+        if self.state.input_activity != InputActivity::Enabled || !self.state.pointer_present {
             return;
         }
         if state == ButtonState::Released && !self.state.pointer.is_button_pressed(button) {
@@ -122,7 +122,7 @@ impl WaylandServer {
     }
 
     pub fn pointer_axis(&mut self, frame: AxisFrame) {
-        if self.state.pointer_activity != InputActivity::Enabled || !self.state.pointer_present {
+        if self.state.input_activity != InputActivity::Enabled || !self.state.pointer_present {
             return;
         }
         self.state.refresh_pointer(frame.time);
@@ -133,6 +133,7 @@ impl WaylandServer {
 
     /// Winit positions are host physical pixels. The nested output's scale and
     /// desktop logical origin convert them to the same space used by rendering.
+    /// The owner handles seat activation and closure through the input lifecycle API.
     pub fn handle_pointer_event(
         &mut self,
         event: &WinitEvent,
@@ -174,19 +175,6 @@ impl WaylandServer {
                 self.pointer_axis(frame);
             }
             WinitEvent::PointerLeft => self.state.cancel_pointer(InputTime::now()),
-            WinitEvent::Focus(false) if self.state.pointer_activity != InputActivity::Closed => {
-                self.state.pointer_activity = InputActivity::Suspended;
-                self.state.suspend_popup_grab();
-                self.state.cancel_pointer(InputTime::now());
-            }
-            WinitEvent::Focus(true) if self.state.pointer_activity != InputActivity::Closed => {
-                self.state.pointer_activity = InputActivity::Enabled
-            }
-            WinitEvent::CloseRequested => {
-                self.state.pointer_activity = InputActivity::Closed;
-                self.state.suspend_popup_grab();
-                self.state.cancel_pointer(InputTime::now());
-            }
             _ => (),
         }
     }

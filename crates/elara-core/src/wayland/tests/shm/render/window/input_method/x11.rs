@@ -571,15 +571,9 @@ fn installed_x11_keyboard_models_handoffs_and_cancellation_preserve_native_input
         KeyState::Pressed,
         44,
     );
-    source
-        .as_source_mut()
-        .server_mut()
-        .handle_keyboard_event(&smithay::backend::winit::WinitEvent::Focus(false));
+    source.as_source_mut().server_mut().set_input_active(false);
     assert!(source.as_source_ref().server().keyboard_focus().is_none());
-    source
-        .as_source_mut()
-        .server_mut()
-        .handle_keyboard_event(&smithay::backend::winit::WinitEvent::Focus(true));
+    source.as_source_mut().server_mut().set_input_active(true);
     assert!(
         source
             .as_source_mut()

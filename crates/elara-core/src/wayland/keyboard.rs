@@ -78,7 +78,7 @@ impl WaylandServer {
     /// on the seat and are included in the new client's enter state.
     pub fn set_keyboard_focus(&mut self, target: Option<&WindowId>) -> bool {
         if let Some(id) = target
-            && (self.state.keyboard_activity != InputActivity::Enabled
+            && (self.state.input_activity != InputActivity::Enabled
                 || !self.window(id).is_some_and(|window| {
                     window.is_mapped()
                         && window.location.is_some()
@@ -109,37 +109,18 @@ impl WaylandServer {
         self.state.keyboard_key(key, state, time);
     }
 
-    /// Routes nested host keyboard and focus events on the owner event loop.
-    /// Regaining host focus enables input but does not select a client. Losing
-    /// focus or closing releases held keys and clears client activation/focus.
+    /// Routes nested host key transitions on the owner event loop. The owner
+    /// handles seat activation and closure through the input lifecycle API.
     pub fn handle_keyboard_event(&mut self, event: &WinitEvent) {
-        match event {
-            WinitEvent::Input(InputEvent::Keyboard { event }) => {
-                self.keyboard_key(event.key_code(), event.state(), event.time());
-            }
-            WinitEvent::Focus(true) if self.state.keyboard_activity != InputActivity::Closed => {
-                self.state.keyboard_activity = InputActivity::Enabled;
-            }
-            WinitEvent::Focus(false) if self.state.keyboard_activity != InputActivity::Closed => {
-                self.state.keyboard_activity = InputActivity::Suspended;
-                self.state.cancel_keyboard();
-                self.state.suspend_popup_grab();
-                self.state.refresh_pointer(InputTime::now());
-            }
-            WinitEvent::CloseRequested => {
-                self.state.keyboard_activity = InputActivity::Closed;
-                self.state.cancel_keyboard();
-                self.state.suspend_popup_grab();
-                self.state.refresh_pointer(InputTime::now());
-            }
-            _ => (),
+        if let WinitEvent::Input(InputEvent::Keyboard { event }) = event {
+            self.keyboard_key(event.key_code(), event.state(), event.time());
         }
     }
 }
 
 impl State {
     pub(super) fn keyboard_key(&mut self, key: Keycode, state: KeyState, time: InputTime) {
-        if self.keyboard_activity != InputActivity::Enabled {
+        if self.input_activity != InputActivity::Enabled {
             return;
         }
         if let Some(pending) = &mut self.x11_keys {

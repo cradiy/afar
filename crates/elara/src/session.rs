@@ -245,6 +245,11 @@ impl Session {
         {
             let mut source = source.as_source_mut();
             let server = source.server_mut();
+            match &event {
+                WinitEvent::Focus(active) => server.set_input_active(*active),
+                WinitEvent::CloseRequested => server.close_input(),
+                _ => (),
+            }
             if matches!(&event, WinitEvent::Input(InputEvent::PointerButton { event }) if event.state() == ButtonState::Pressed)
             {
                 crate::policy::focus_click(server);

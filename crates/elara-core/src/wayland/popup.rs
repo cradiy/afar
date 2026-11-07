@@ -116,8 +116,7 @@ impl State {
         }
         if self.output.is_none()
             || self.popups[&id.surface].owner.is_none()
-            || self.keyboard_activity != InputActivity::Enabled
-            || self.pointer_activity != InputActivity::Enabled
+            || self.input_activity != InputActivity::Enabled
         {
             self.dismiss_popup(&id);
         }

@@ -1,8 +1,5 @@
 use smithay::{
-    backend::{
-        input::{InputTime, KeyState},
-        winit::WinitEvent,
-    },
+    backend::input::{InputTime, KeyState},
     input::keyboard::{Keycode, xkb},
 };
 use wayland_client::{
@@ -363,7 +360,7 @@ fn host_focus_loss_cancels_keys_and_requires_explicit_client_focus_after_return(
     key(&mut server, 42, KeyState::Pressed, 40);
     client.sync(&mut server);
     take(&events);
-    server.handle_keyboard_event(&WinitEvent::Focus(false));
+    server.set_input_active(false);
     client.sync(&mut server);
     let canceled = take(&events);
     assert!(
@@ -379,12 +376,12 @@ fn host_focus_loss_cancels_keys_and_requires_explicit_client_focus_after_return(
     );
     assert!(server.keyboard_focus().is_none());
     assert_eq!(activation(&native), [false, true, false]);
-    server.handle_keyboard_event(&WinitEvent::Focus(false));
+    server.set_input_active(false);
     key(&mut server, 42, KeyState::Pressed, 41);
     assert!(!server.set_keyboard_focus(Some(&id)));
     client.sync(&mut server);
     assert!(take(&events).is_empty());
-    server.handle_keyboard_event(&WinitEvent::Focus(true));
+    server.set_input_active(true);
     assert!(server.keyboard_focus().is_none());
     server.set_keyboard_focus(Some(&id));
     client.sync(&mut server);
@@ -392,16 +389,16 @@ fn host_focus_loss_cancels_keys_and_requires_explicit_client_focus_after_return(
         matches!(&take(&events)[..], [Event::Enter(_, keys, _), Event::Modifiers(0,0,0,0)] if keys.is_empty())
     );
     key(&mut server, 30, KeyState::Pressed, 42);
-    server.handle_keyboard_event(&WinitEvent::CloseRequested);
+    server.close_input();
     assert!(server.keyboard_focus().is_none());
     assert!(!server.set_keyboard_focus(Some(&id)));
-    server.handle_keyboard_event(&WinitEvent::Focus(true));
+    server.set_input_active(true);
     assert!(
         !server.set_keyboard_focus(Some(&id)),
         "a closed host must not resume"
     );
     server.shutdown().unwrap();
-    server.handle_keyboard_event(&WinitEvent::Focus(true));
+    server.set_input_active(true);
     assert!(!server.set_keyboard_focus(Some(&id)));
 }
 

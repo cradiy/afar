@@ -590,6 +590,16 @@ fn main() {
         .handle()
         .insert_source(events, |event, _, runtime| {
             if let Some(wayland) = &runtime.wayland {
+                match &event {
+                    WinitEvent::Focus(active) => wayland
+                        .as_source_mut()
+                        .server_mut()
+                        .set_input_active(*active),
+                    WinitEvent::CloseRequested => {
+                        wayland.as_source_mut().server_mut().close_input()
+                    }
+                    _ => (),
+                }
                 wayland
                     .as_source_mut()
                     .server_mut()

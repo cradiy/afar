@@ -351,7 +351,7 @@ fn invalid_grab_parents_and_mapping_order_are_protocol_errors_isolated_to_the_cl
 
 #[test]
 fn popup_grab_lifecycle_cleanup_does_not_restore_dead_windows_or_leave_input_captured() {
-    for case in 0..9 {
+    for case in 0..8 {
         let mut server = server();
         let mut a = TestClient::connect(&mut server);
         let mut b = TestClient::connect(&mut server);
@@ -367,7 +367,7 @@ fn popup_grab_lifecycle_cleanup_does_not_restore_dead_windows_or_leave_input_cap
         grab(&popup, &a, serial);
         let image = solid(&a, (2, 2), 0xffffffff);
         popup.map(&mut a, &mut server, &image);
-        if case == 8 {
+        if case == 7 {
             let child_pos = positioner(&a, (1, 1), (0, 0), false);
             let child = Pop::new(&a, &popup.xdg, &child_pos, &log);
             grab(&child, &a, serial);
@@ -382,15 +382,12 @@ fn popup_grab_lifecycle_cleanup_does_not_restore_dead_windows_or_leave_input_cap
             }
             1 => parent.top.destroy(),
             2 => a.disconnect(&mut server),
-            3 => server.handle_keyboard_event(&WinitEvent::Focus(false)),
-            4 => server.handle_pointer_event(&WinitEvent::Focus(false), (0, 0).into(), 1.0.into()),
-            5 => {
+            3 => server.set_input_active(false),
+            4 => {
                 server.remove_output();
             }
+            5 => server.close_input(),
             6 => {
-                server.handle_pointer_event(&WinitEvent::CloseRequested, (0, 0).into(), 1.0.into())
-            }
-            7 => {
                 original.top.destroy();
                 b.sync(&mut server);
                 original.xdg.destroy();
@@ -410,20 +407,20 @@ fn popup_grab_lifecycle_cleanup_does_not_restore_dead_windows_or_leave_input_cap
             a.sync(&mut server);
         }
         b.sync(&mut server);
-        if case == 8 {
+        if case == 7 {
             assert!(!keyboard::take(&ke).iter().any(|event| matches!(event, keyboard::Event::Enter(id, _, _) if *id == popup.surface.id().protocol_id())));
         }
         assert!(server.state.popup_grab.is_none(), "case {case}");
         assert_eq!(
             server.keyboard_focus(),
-            if matches!(case, 3 | 4 | 6 | 7) {
+            if matches!(case, 3 | 5 | 6) {
                 None
             } else {
                 Some(&bid)
             },
             "case {case}"
         );
-        if matches!(case, 3 | 4 | 6) {
+        if matches!(case, 3 | 5) {
             assert!(server.state.keyboard.pressed_keys().is_empty());
         }
         button(&mut server, ButtonState::Released);

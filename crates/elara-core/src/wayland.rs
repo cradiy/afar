@@ -44,6 +44,7 @@ use smithay::{
 mod data_device;
 mod dmabuf;
 mod frame;
+mod input_activity;
 mod input_method;
 mod interaction;
 mod keyboard;
@@ -202,12 +203,11 @@ impl WaylandServer {
             seats,
             keyboard,
             pointer,
-            pointer_activity: InputActivity::Enabled,
+            input_activity: InputActivity::Enabled,
             pointer_present: false,
             cursor: CursorImage::Named(smithay::input::pointer::CursorIcon::Default),
             interaction: None,
             keyboard_focus: None,
-            keyboard_activity: InputActivity::Enabled,
             output_update: false,
             placement_update: false,
         };
@@ -298,14 +298,10 @@ impl WaylandServer {
     /// holds remain valid. Repeated shutdown is harmless; it cannot be resumed.
     pub fn shutdown(&mut self) -> io::Result<()> {
         self.accepting_clients = false;
+        self.close_input();
         self.stop_xwayland()?;
         self.remove_output();
         self.disable_dmabuf();
-        self.state.keyboard_activity = InputActivity::Closed;
-        self.state.cancel_keyboard();
-        self.state.pointer_activity = InputActivity::Closed;
-        self.state
-            .cancel_pointer(smithay::backend::input::InputTime::now());
         // Generic unregisters the descriptor before the socket removes its paths.
         self.listener.take();
         let backend = self.display.handle().backend_handle();
@@ -429,7 +425,7 @@ struct State {
     seats: SeatState<Self>,
     keyboard: KeyboardHandle<Self>,
     pointer: PointerHandle<Self>,
-    pointer_activity: InputActivity,
+    input_activity: InputActivity,
     pointer_present: bool,
     cursor: CursorImage,
     interaction: Option<interaction::Interaction>,
@@ -439,7 +435,6 @@ struct State {
     _fractional_scale: smithay::wayland::fractional_scale::FractionalScaleManagerState,
     cursor_output_dirty: bool,
     keyboard_focus: Option<WindowId>,
-    keyboard_activity: InputActivity,
     output_update: bool,
     placement_update: bool,
 }

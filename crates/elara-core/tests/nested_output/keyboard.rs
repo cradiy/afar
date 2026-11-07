@@ -152,7 +152,7 @@ pub(super) fn check(
         dispatcher
             .as_source_mut()
             .server_mut()
-            .handle_keyboard_event(&WinitEvent::Focus(true));
+            .set_input_active(true);
     }
     assert!(
         dispatcher
@@ -221,7 +221,7 @@ pub(super) fn check(
     dispatcher
         .as_source_mut()
         .server_mut()
-        .handle_keyboard_event(&WinitEvent::Focus(false));
+        .set_input_active(false);
     client.sync_with(|| {
         event_loop
             .dispatch(Duration::from_millis(20), runtime)
@@ -231,7 +231,7 @@ pub(super) fn check(
     dispatcher
         .as_source_mut()
         .server_mut()
-        .handle_keyboard_event(&WinitEvent::Focus(true));
+        .set_input_active(true);
     assert!(
         dispatcher
             .as_source_ref()

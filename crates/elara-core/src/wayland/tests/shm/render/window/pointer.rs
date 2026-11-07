@@ -414,11 +414,7 @@ fn disappearing_targets_and_host_lifecycle_release_buttons_without_retargeting_t
                 a.sync(&mut server);
             }
             3 => a.disconnect(&mut server),
-            4 => server.handle_pointer_event(
-                &smithay::backend::winit::WinitEvent::Focus(false),
-                (0, 0).into(),
-                1.0.into(),
-            ),
+            4 => server.set_input_active(false),
             _ => server.handle_pointer_event(
                 &smithay::backend::winit::WinitEvent::PointerLeft,
                 (0, 0).into(),
@@ -426,11 +422,7 @@ fn disappearing_targets_and_host_lifecycle_release_buttons_without_retargeting_t
             ),
         }
         assert!(server.pointer_focus().is_none(), "case {case}");
-        server.handle_pointer_event(
-            &smithay::backend::winit::WinitEvent::Focus(true),
-            (0, 0).into(),
-            1.0.into(),
-        );
+        server.set_input_active(true);
         motion(&mut server, 4.5, 0.5);
         b.sync(&mut server);
         take(&eb);
@@ -443,16 +435,8 @@ fn disappearing_targets_and_host_lifecycle_release_buttons_without_retargeting_t
             buttons(&take(&eb)),
             [(0x110, wl_pointer::ButtonState::Pressed)]
         );
-        server.handle_pointer_event(
-            &smithay::backend::winit::WinitEvent::CloseRequested,
-            (0, 0).into(),
-            1.0.into(),
-        );
-        server.handle_pointer_event(
-            &smithay::backend::winit::WinitEvent::Focus(true),
-            (0, 0).into(),
-            1.0.into(),
-        );
+        server.close_input();
+        server.set_input_active(true);
         motion(&mut server, 1.0, 0.5);
         assert!(server.pointer_focus().is_none());
     }
