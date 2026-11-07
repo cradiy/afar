@@ -18,6 +18,8 @@ use smithay::reexports::calloop::{EventLoop, Interest, Mode, generic::Generic};
 
 use super::*;
 
+mod graphics;
+
 const CHILD: &str = "ELARA_SEAT_TEST_CONTROL";
 const SERVER: u16 = 1 << 15;
 const DEVICE: &str = "/dev/dri/elara-test";
@@ -89,6 +91,7 @@ fn peer(
                 "--exact",
                 &format!("backend::seat::tests::{test}"),
                 "--nocapture",
+                "--include-ignored",
             ])
             .env("LIBSEAT_BACKEND", "seatd")
             .env("SEATD_SOCK", socket)
@@ -96,6 +99,21 @@ fn peer(
             .spawn()
             .unwrap(),
     );
+    for socket in [&observer, &listener] {
+        let mut fds = [PollFd::new(socket, PollFlags::IN)];
+        poll(
+            &mut fds,
+            Some(&Timespec {
+                tv_sec: 5,
+                tv_nsec: 0,
+            }),
+        )
+        .unwrap();
+        assert!(
+            fds[0].revents().contains(PollFlags::IN),
+            "seat test child did not connect"
+        );
+    }
     let (mut control, _) = observer.accept().unwrap();
     let (mut socket, _) = listener.accept().unwrap();
     for stream in [&socket, &control] {
@@ -114,7 +132,7 @@ fn peer(
     assert!(child.0.wait().unwrap().success());
 }
 
-fn open_device(socket: &mut UnixStream) -> UnixStream {
+fn device_request(socket: &mut UnixStream) {
     let (opcode, body) = receive(socket);
     assert_eq!(opcode, 3);
     assert_eq!(
@@ -122,11 +140,11 @@ fn open_device(socket: &mut UnixStream) -> UnixStream {
         DEVICE.len() + 1
     );
     assert_eq!(&body[2..], format!("{DEVICE}\0").as_bytes());
-    // A socket descriptor exercises ownership without opening a physical device.
-    let (device, peer) = UnixStream::pair().unwrap();
-    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+}
+
+fn device_reply(socket: &mut UnixStream, device: std::os::fd::BorrowedFd<'_>) {
     let body = message(SERVER | 3, &17i32.to_ne_bytes());
-    let fds = [device.as_fd()];
+    let fds = [device];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut ancillary = SendAncillaryBuffer::new(&mut space);
     assert!(ancillary.push(SendAncillaryMessage::ScmRights(&fds)));
@@ -140,6 +158,14 @@ fn open_device(socket: &mut UnixStream) -> UnixStream {
         .unwrap(),
         body.len()
     );
+}
+
+fn open_device(socket: &mut UnixStream) -> UnixStream {
+    device_request(socket);
+    // A socket descriptor exercises ownership without opening a physical device.
+    let (device, peer) = UnixStream::pair().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    device_reply(socket, device.as_fd());
     peer
 }
 

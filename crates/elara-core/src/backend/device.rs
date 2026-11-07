@@ -1,0 +1,106 @@
+use std::{fmt, io};
+
+use smithay::{
+    backend::{
+        allocator::{
+            Allocator, Fourcc, Modifier,
+            gbm::{GbmAllocator, GbmBuffer, GbmBufferFlags},
+        },
+        drm::{CreateDrmNodeError, DrmNode, NodeType},
+        renderer::gles::{GbmRendererError, GlesRenderer},
+    },
+    utils::DeviceFd,
+};
+
+#[derive(Debug)]
+pub enum DeviceRendererError {
+    Node(CreateDrmNodeError),
+    UnsupportedNode(NodeType),
+    Renderer(GbmRendererError),
+}
+
+impl fmt::Display for DeviceRendererError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Node(error) => write!(f, "invalid graphics device: {error}"),
+            Self::UnsupportedNode(node) => write!(f, "unsupported graphics node type: {node:?}"),
+            Self::Renderer(error) => write!(f, "failed to initialize device renderer: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for DeviceRendererError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Node(error) => Some(error),
+            Self::Renderer(error) => Some(error),
+            Self::UnsupportedNode(_) => None,
+        }
+    }
+}
+
+/// One device's context and output allocator. Creating it never requests DRM
+/// master or changes KMS state; the direct-output owner manages presentation.
+#[derive(Debug)]
+pub struct DeviceRenderer {
+    renderer: GlesRenderer,
+    allocator: DeviceAllocator,
+    node: DrmNode,
+}
+
+/// Every allocated GBM buffer keeps its device lease, including buffers that
+/// outlive the allocator or renderer during frame retirement.
+#[derive(Debug, Clone)]
+pub struct DeviceAllocator {
+    allocator: GbmAllocator<DeviceFd>,
+    device: DeviceFd,
+}
+
+impl DeviceRenderer {
+    pub fn new(device: DeviceFd) -> Result<Self, DeviceRendererError> {
+        let node = DrmNode::from_file(&device).map_err(DeviceRendererError::Node)?;
+        if !matches!(node.ty(), NodeType::Primary | NodeType::Render) {
+            return Err(DeviceRendererError::UnsupportedNode(node.ty()));
+        }
+        let (renderer, gbm) =
+            GlesRenderer::from_gbm_fd(device.clone()).map_err(DeviceRendererError::Renderer)?;
+        let allocator = DeviceAllocator {
+            allocator: GbmAllocator::new(gbm, GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT),
+            device,
+        };
+        Ok(Self {
+            renderer,
+            allocator,
+            node,
+        })
+    }
+
+    pub fn node(&self) -> DrmNode {
+        self.node
+    }
+
+    pub fn renderer(&mut self) -> &mut GlesRenderer {
+        &mut self.renderer
+    }
+
+    pub fn allocator(&mut self) -> &mut DeviceAllocator {
+        &mut self.allocator
+    }
+}
+
+impl Allocator for DeviceAllocator {
+    type Buffer = GbmBuffer;
+    type Error = io::Error;
+
+    fn create_buffer(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: Fourcc,
+        modifiers: &[Modifier],
+    ) -> io::Result<GbmBuffer> {
+        self.allocator
+            .create_buffer(width, height, format, modifiers)
+            .map(|buffer| buffer.with_owner(self.device.clone()))
+    }
+}

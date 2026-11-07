@@ -19,10 +19,12 @@ use smithay::{
 use crate::composition::{OutputCompositor, OutputGeometry};
 
 mod completion;
+mod device;
 mod scheduling;
 mod seat;
 
 pub use completion::{FrameCompletion, UnexportableFrame};
+pub use device::{DeviceAllocator, DeviceRenderer, DeviceRendererError};
 pub use scheduling::OutputSchedule;
 pub use seat::{SeatError, SeatSession, SeatSource};
 
