@@ -15,6 +15,15 @@ pub(super) struct OutputProbe {
     pub(super) members: HashSet<wayland_client::backend::ObjectId>,
 }
 impl OutputProbe {
+    pub fn replace_output(&mut self, output: wl_output::WlOutput, qh: &QueueHandle<Probe>) {
+        if let Some(xdg) = self.xdg.take() {
+            xdg.destroy();
+        }
+        if let Some(previous) = self.resource.replace(output) {
+            previous.release();
+        }
+        self.bind_xdg(qh);
+    }
     pub fn bind_xdg(&mut self, qh: &QueueHandle<Probe>) {
         if self.xdg.is_none()
             && let (Some(manager), Some(output)) = (&self.manager, &self.resource)
@@ -143,6 +152,9 @@ pub(super) fn check(
     dispatcher: &Dispatcher<'static, WaylandSource, Runtime>,
     root: &elara_core::wayland::WindowId,
 ) {
+    // Replacing the output needs one roundtrip to bind the new global and
+    // another to receive its wl_output and xdg_output metadata.
+    sync(event_loop, runtime, client);
     sync(event_loop, runtime, client);
     let before = runtime.output.geometry();
     client.probe.output.check(

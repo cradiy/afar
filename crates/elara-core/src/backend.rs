@@ -118,6 +118,27 @@ impl NestedOutput {
         self.graphics.renderer()
     }
 
+    /// Opens the renderer's render node, without taking a KMS master lease.
+    pub fn explicit_sync_capabilities(
+        &mut self,
+    ) -> std::io::Result<crate::wayland::ExplicitSyncCapabilities> {
+        use smithay::{backend::drm::DrmDeviceFd, utils::DeviceFd};
+        let node = self.dmabuf_capabilities()?.device();
+        let path = node.dev_path().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "renderer render node has no path",
+            )
+        })?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?;
+        crate::wayland::ExplicitSyncCapabilities::from_device(DrmDeviceFd::new(DeviceFd::from(
+            std::os::fd::OwnedFd::from(file),
+        )))
+    }
+
     pub fn window(&self) -> &dyn Window {
         self.graphics.window()
     }

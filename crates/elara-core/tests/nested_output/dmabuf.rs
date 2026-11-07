@@ -99,10 +99,10 @@ impl Dispatch<feedback::ZwpLinuxDmabufFeedbackV1, Shared> for Probe {
         }
     }
 }
-fn sync(loop_: &mut EventLoop<Runtime>, runtime: &mut Runtime, client: &mut Client) {
+pub(super) fn sync(loop_: &mut EventLoop<Runtime>, runtime: &mut Runtime, client: &mut Client) {
     client.sync_with(|| loop_.dispatch(Duration::from_millis(20), runtime).unwrap());
 }
-fn parameters(client: &Client, dma: &Dmabuf) -> params::ZwpLinuxBufferParamsV1 {
+pub(super) fn parameters(client: &Client, dma: &Dmabuf) -> params::ZwpLinuxBufferParamsV1 {
     let params = client
         .probe
         .dmabuf
@@ -128,7 +128,7 @@ fn parameters(client: &Client, dma: &Dmabuf) -> params::ZwpLinuxBufferParamsV1 {
     }
     params
 }
-fn allocate(
+pub(super) fn allocate(
     allocator: &mut GbmAllocator<File>,
     renderer: &mut GlesRenderer,
     pixels: [u32; 4],
@@ -416,6 +416,12 @@ pub(super) fn check(
         .as_source_mut()
         .server_mut()
         .enable_dmabuf(runtime.output.dmabuf_capabilities().unwrap());
+    assert!(
+        dispatcher
+            .as_source_mut()
+            .server_mut()
+            .enable_explicit_sync(runtime.output.explicit_sync_capabilities().unwrap())
+    );
     default.destroy();
     per_surface.destroy();
     buffer.destroy();

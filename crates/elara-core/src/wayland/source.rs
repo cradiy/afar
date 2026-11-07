@@ -132,6 +132,7 @@ impl EventSource for WaylandSource {
         let server = &mut self.server;
         self.readiness.process_events(readiness, token, |_, _| {
             let dispatched = server.display.dispatch_clients(&mut server.state)?;
+            server.resolve_acquires()?;
             let event = WaylandEvent {
                 requests: dispatched,
                 output_update: server.take_output_update(),

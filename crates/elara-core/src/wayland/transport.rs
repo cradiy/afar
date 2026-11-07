@@ -24,11 +24,17 @@ struct ClientSocket {
 }
 
 impl Transport {
-    pub(super) fn new(display: BorrowedFd<'_>) -> io::Result<Self> {
+    pub(super) fn new(display: BorrowedFd<'_>, acquire: BorrowedFd<'_>) -> io::Result<Self> {
         let poll = epoll::create(epoll::CreateFlags::CLOEXEC)?;
         epoll::add(
             &poll,
             display,
+            epoll::EventData::new_u64(0),
+            epoll::EventFlags::IN,
+        )?;
+        epoll::add(
+            &poll,
+            acquire,
             epoll::EventData::new_u64(0),
             epoll::EventFlags::IN,
         )?;

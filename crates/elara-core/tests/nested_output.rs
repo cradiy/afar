@@ -67,12 +67,15 @@ mod pointer;
 mod popup;
 #[path = "nested_output/scaling.rs"]
 mod scaling;
+#[path = "nested_output/syncobj.rs"]
+mod syncobj;
 #[path = "nested_output/window_mode.rs"]
 mod window_mode;
 
 #[derive(Default)]
 struct Probe {
     compositor: Option<wl_compositor::WlCompositor>,
+    subcompositor: Option<wayland_client::protocol::wl_subcompositor::WlSubcompositor>,
     shm: Option<wl_shm::WlShm>,
     xdg: Option<xdg_wm_base::XdgWmBase>,
     configures: Vec<u32>,
@@ -82,6 +85,7 @@ struct Probe {
     size: (i32, i32),
     scaling: scaling::ScaleProbe,
     dmabuf: dmabuf::DmaProbe,
+    syncobj: Option<syncobj::manager::WpLinuxDrmSyncobjManagerV1>,
     keyboard: keyboard::KeyboardProbe,
     pointer: pointer::PointerProbe,
     output: output::OutputProbe,
@@ -177,6 +181,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
         {
             match interface.as_str() {
                 "wl_compositor" => state.compositor = Some(registry.bind(name, 5, qh, ())),
+                "wl_subcompositor" => state.subcompositor = Some(registry.bind(name, 1, qh, ())),
+                "wp_linux_drm_syncobj_manager_v1" => {
+                    assert_eq!(version, 1);
+                    state.syncobj = Some(registry.bind(name, 1, qh, ()));
+                }
                 "wl_data_device_manager" => {
                     assert_eq!(version, 3);
                     state.data_device.manager = Some(registry.bind(name, 3, qh, ()));
@@ -204,8 +213,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                 }
                 "wl_output" => {
                     assert_eq!(version, 4);
-                    state.output.resource = Some(registry.bind(name, 4, qh, ()));
-                    state.output.bind_xdg(qh);
+                    state
+                        .output
+                        .replace_output(registry.bind(name, 4, qh, ()), qh);
                 }
                 "zxdg_output_manager_v1" => {
                     assert_eq!(version, 3);
@@ -616,6 +626,7 @@ fn main() {
     });
     let capabilities = runtime.output.dmabuf_capabilities().unwrap();
     assert!(server.enable_dmabuf(capabilities));
+    assert!(server.enable_explicit_sync(runtime.output.explicit_sync_capabilities().unwrap()));
     let mut client = Client::connect(&mut server);
     let surface = client
         .probe
@@ -1122,6 +1133,7 @@ fn main() {
     window_mode::check(&mut event_loop, &mut runtime, &dispatcher);
     scaling::check(&mut event_loop, &mut runtime, &dispatcher, &window_id);
     dmabuf::check(&mut event_loop, &mut runtime, &dispatcher, &window_id);
+    syncobj::check(&mut event_loop, &mut runtime, &dispatcher, &window_id);
     output::check(
         &mut event_loop,
         &mut runtime,

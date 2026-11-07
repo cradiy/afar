@@ -72,6 +72,11 @@ pub(super) struct DmabufIntegration {
     pending: HashMap<WeakDmabuf, Pending>,
 }
 impl DmabufIntegration {
+    pub(super) fn device(&self) -> Option<DrmNode> {
+        self.backend
+            .as_ref()
+            .map(|backend| backend.capabilities.node)
+    }
     pub(super) fn retire_disconnected(&mut self, display: &DisplayHandle) {
         for (_, pending) in self.pending.extract_if(|_, pending| {
             display
@@ -122,6 +127,7 @@ impl WaylandServer {
         let Some(backend) = self.state.dmabuf.backend.take() else {
             return false;
         };
+        self.withdraw_explicit_sync();
         self.state
             .dmabuf
             .state

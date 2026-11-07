@@ -53,6 +53,7 @@ mod render;
 mod scaling;
 mod scene;
 mod source;
+mod syncobj;
 mod transport;
 mod window;
 mod window_mode;
@@ -64,6 +65,7 @@ pub use pointer::CursorImage;
 pub use popup::{Popup, PopupId};
 pub use scene::{SceneElement, WindowHit};
 pub use source::{WaylandEvent, WaylandSource};
+pub use syncobj::ExplicitSyncCapabilities;
 pub use window::{Window, WindowId};
 pub use window_mode::WindowMode;
 
@@ -132,7 +134,9 @@ impl WaylandServer {
     /// Viewporter v1 and fractional-scale manager v1 share committed surface geometry.
     pub fn new() -> Result<Self, InitError> {
         let display = Display::new().map_err(InitError::Display)?;
-        let transport = transport::Transport::new(display.as_fd()).map_err(InitError::Io)?;
+        let syncobj = syncobj::SyncobjIntegration::new().map_err(InitError::Io)?;
+        let transport = transport::Transport::new(display.as_fd(), syncobj.poll.as_fd())
+            .map_err(InitError::Io)?;
         let mut seats = SeatState::new();
         let mut seat = seats.new_wl_seat(&display.handle(), "elara-seat0");
         let pointer = seat.add_pointer();
@@ -175,6 +179,7 @@ impl WaylandServer {
             input_method: input_method::InputMethod::new(&display.handle(), keyboard.keymap_file()),
             data_device: data_device::DataDevice::new(&display.handle()),
             dmabuf: dmabuf::DmabufIntegration::default(),
+            syncobj,
             seat,
             stacking: Vec::new(),
             seats,
@@ -311,7 +316,7 @@ impl WaylandServer {
                 Err(error) => return Err(error),
             }
         }
-        Ok(())
+        self.resolve_acquires()
     }
 
     /// Resolves a backend identity, including its client and object generation.
@@ -376,6 +381,7 @@ struct State {
     input_method: input_method::InputMethod,
     data_device: data_device::DataDevice,
     dmabuf: dmabuf::DmabufIntegration,
+    syncobj: syncobj::SyncobjIntegration,
     seat: smithay::input::Seat<Self>,
     // Back to front; only mapped windows with an accepted placement.
     stacking: Vec<WindowId>,
@@ -426,6 +432,10 @@ impl CompositorHandler for State {
             surface,
             dmabuf::block_unverified_buffer,
         );
+        smithay::wayland::compositor::add_pre_commit_hook::<Self, _>(
+            surface,
+            syncobj::block_acquire,
+        );
     }
 
     fn commit(&mut self, surface: &WlSurface) {
@@ -445,6 +455,7 @@ impl CompositorHandler for State {
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
+        self.syncobj.retire_surface(surface);
         self.retire_output_surface(surface);
         self.surfaces.remove(&surface.id());
         self.remove_window(&surface.id());
