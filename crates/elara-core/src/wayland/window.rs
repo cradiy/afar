@@ -33,6 +33,7 @@ pub struct Window {
     pub(super) mapped: bool,
     pub(super) parent: Option<WindowId>,
     pub(super) location: Option<Point<i32, Logical>>,
+    pub(super) resize: Option<super::interaction::Resize>,
 }
 
 impl Window {
@@ -112,7 +113,9 @@ impl WaylandServer {
             size.w >= 0 && size.h >= 0,
             "configure dimensions must be nonnegative"
         );
-        let window = self.window(id)?;
+        self.window(id)?;
+        self.state.supersede_interaction(id);
+        let window = self.window(id).unwrap();
         window
             .native
             .with_pending_state(|state| state.size = Some(size));
@@ -211,6 +214,7 @@ impl State {
         }
         if was_mapped && !window.mapped {
             window.location = None;
+            window.resize = None;
             let id = window.id.clone();
             let parent = window.parent.take();
             self.stacking.retain(|entry| entry != &id);
@@ -246,6 +250,7 @@ impl XdgShellHandler for State {
                 mapped: false,
                 parent: None,
                 location: None,
+                resize: None,
             },
         );
     }
@@ -291,6 +296,28 @@ impl XdgShellHandler for State {
             .parent = parent;
         self.raise_window_branch(&native.wl_surface().id());
         self.refresh_pointer(smithay::backend::input::InputTime::now());
+    }
+
+    fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        self.begin_interaction(surface, seat, serial, None);
+    }
+
+    fn resize_request(
+        &mut self,
+        surface: ToplevelSurface,
+        seat: wl_seat::WlSeat,
+        serial: Serial,
+        edges: smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
+    ) {
+        self.begin_interaction(surface, seat, serial, Some(edges));
+    }
+
+    fn ack_configure(
+        &mut self,
+        surface: WlSurface,
+        configure: smithay::wayland::shell::xdg::Configure,
+    ) {
+        self.ack_resize(&surface, configure);
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {

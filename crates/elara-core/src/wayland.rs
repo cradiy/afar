@@ -40,6 +40,7 @@ use smithay::{
 };
 
 mod frame;
+mod interaction;
 mod keyboard;
 mod pointer;
 mod render;
@@ -141,6 +142,7 @@ impl WaylandServer {
             pointer_activity: InputActivity::Enabled,
             pointer_present: false,
             cursor: CursorImage::Named(smithay::input::pointer::CursorIcon::Default),
+            interaction: None,
             keyboard_focus: None,
             keyboard_activity: InputActivity::Enabled,
             output_update: false,
@@ -308,6 +310,7 @@ struct State {
     pointer_activity: InputActivity,
     pointer_present: bool,
     cursor: CursorImage,
+    interaction: Option<interaction::Interaction>,
     keyboard_focus: Option<WindowId>,
     keyboard_activity: InputActivity,
     output_update: bool,
@@ -343,6 +346,7 @@ impl CompositorHandler for State {
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
         self.commit_window(surface);
+        self.commit_resize(surface);
         self.cursor_commit(surface);
         self.refresh_pointer(smithay::backend::input::InputTime::now());
         if !is_sync_subsurface(surface) {

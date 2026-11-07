@@ -62,10 +62,11 @@ impl WaylandServer {
         if !self.window(id).is_some_and(|window| window.mapped) {
             return false;
         }
-        let window = self.state.windows.get_mut(&id.surface).unwrap();
-        if window.location == Some(location) {
+        if self.window(id).unwrap().location == Some(location) {
             return false;
         }
+        self.state.supersede_interaction(id);
+        let window = self.state.windows.get_mut(&id.surface).unwrap();
         let inserted = window.location.replace(location).is_none();
         if inserted {
             // Insert below descendants that may already have placements.

@@ -66,6 +66,7 @@ impl WaylandServer {
         }
         self.state.refresh_pointer(time);
         let pointer = self.state.pointer.clone();
+        let interactive = self.state.interaction.is_some();
         pointer.button(
             &mut self.state,
             &ButtonEvent {
@@ -76,6 +77,9 @@ impl WaylandServer {
             },
         );
         pointer.frame(&mut self.state);
+        if interactive && self.state.interaction.is_none() {
+            pointer.release_buttons(&mut self.state, SERIAL_COUNTER.next_serial(), time);
+        }
         if !pointer.is_grabbed() {
             self.state.refresh_pointer(time);
         }
@@ -207,6 +211,9 @@ impl State {
 
     fn sync_pointer(&mut self, location: Point<f64, Logical>, time: InputTime, moved: bool) {
         let pointer = self.pointer.clone();
+        if !self.interaction_valid() {
+            pointer.release_buttons(self, SERIAL_COUNTER.next_serial(), time);
+        }
         let mut old = pointer.current_focus();
         if old
             .as_ref()
@@ -275,7 +282,7 @@ impl State {
         self.set_cursor_image(CursorImage::Named(CursorIcon::Default));
     }
 
-    fn set_cursor_image(&mut self, image: CursorImage) {
+    pub(super) fn set_cursor_image(&mut self, image: CursorImage) {
         if self.cursor != image {
             self.cursor = image;
             self.output_update = true;

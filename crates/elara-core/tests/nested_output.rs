@@ -49,6 +49,8 @@ use wayland_client::{
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
+#[path = "nested_output/interaction.rs"]
+mod interaction;
 #[path = "nested_output/keyboard.rs"]
 mod keyboard;
 #[path = "nested_output/pointer.rs"]
@@ -62,6 +64,8 @@ struct Probe {
     configures: Vec<u32>,
     closed: bool,
     active: bool,
+    resizing: bool,
+    size: (i32, i32),
     keyboard: keyboard::KeyboardProbe,
     pointer: pointer::PointerProbe,
 }
@@ -185,11 +189,25 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Probe {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            xdg_toplevel::Event::Configure { states, .. } => {
-                assert!(states.as_chunks::<4>().0.iter().all(
-                    |state| u32::from_ne_bytes(*state) == xdg_toplevel::State::Activated as u32
-                ));
-                probe.active = !states.is_empty();
+            xdg_toplevel::Event::Configure {
+                width,
+                height,
+                states,
+            } => {
+                assert!(
+                    states
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|state| matches!(u32::from_ne_bytes(*state), 3 | 4))
+                );
+                probe.active = states.as_chunks::<4>().0.iter().any(|state| {
+                    u32::from_ne_bytes(*state) == xdg_toplevel::State::Activated as u32
+                });
+                probe.resizing = states.as_chunks::<4>().0.iter().any(|state| {
+                    u32::from_ne_bytes(*state) == xdg_toplevel::State::Resizing as u32
+                });
+                probe.size = (width, height);
             }
             xdg_toplevel::Event::WmCapabilities { capabilities } => {
                 assert!(capabilities.is_empty())
@@ -944,6 +962,16 @@ fn main() {
         &surface,
         &xdg,
     );
+    if std::env::var_os("ELARA_TEST_INTERACTION_INPUT").is_some() {
+        interaction::check(
+            &mut event_loop,
+            &mut runtime,
+            &mut client,
+            &dispatcher,
+            &window_id,
+            (&surface, &xdg, &toplevel),
+        );
+    }
     let held_surface = dispatcher
         .as_source_ref()
         .server()

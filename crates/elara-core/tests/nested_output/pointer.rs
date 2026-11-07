@@ -12,6 +12,7 @@ pub(super) struct PointerProbe {
     pub resource: Option<wl_pointer::WlPointer>,
     pub focused: bool,
     serial: u32,
+    pub(super) press_serial: u32,
     motions: usize,
     buttons: Vec<(u32, wl_pointer::ButtonState)>,
     scroll: f64,
@@ -37,8 +38,16 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Probe {
             }
             wl_pointer::Event::Leave { .. } => pointer.focused = false,
             wl_pointer::Event::Motion { .. } => pointer.motions += 1,
-            wl_pointer::Event::Button { button, state, .. } => {
+            wl_pointer::Event::Button {
+                button,
+                state,
+                serial,
+                ..
+            } => {
                 assert!(pointer.focused);
+                if state == wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed) {
+                    pointer.press_serial = serial;
+                }
                 pointer.buttons.push((button, state.into_result().unwrap()));
             }
             wl_pointer::Event::Axis { value, .. } => {
@@ -66,7 +75,7 @@ pub(super) fn apply_host_cursor(server: &WaylandServer, runtime: &mut Runtime) {
     }
 }
 
-fn dispatch_passive(
+pub(super) fn dispatch_passive(
     event_loop: &mut EventLoop<Runtime>,
     runtime: &mut Runtime,
     client: &mut Client,

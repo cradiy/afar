@@ -8,11 +8,11 @@ use wayland_client::protocol::wl_pointer;
 use super::*;
 
 #[derive(Debug, PartialEq)]
-enum Event {
+pub(super) enum Event {
     Enter(u32, f64, f64, u32),
     Leave(u32),
     Motion(f64, f64),
-    Button(u32, wl_pointer::ButtonState),
+    Button(u32, wl_pointer::ButtonState, u32),
     Axis(wl_pointer::Axis, f64),
     Source(wl_pointer::AxisSource),
     Stop(wl_pointer::Axis),
@@ -20,7 +20,7 @@ enum Event {
     Direction(wl_pointer::Axis, wl_pointer::AxisRelativeDirection),
     Frame,
 }
-type Events = Arc<Mutex<Vec<Event>>>;
+pub(super) type Events = Arc<Mutex<Vec<Event>>>;
 
 impl Dispatch<wl_pointer::WlPointer, Events> for Probe {
     fn event(
@@ -44,9 +44,12 @@ impl Dispatch<wl_pointer::WlPointer, Events> for Probe {
                 surface_y,
                 ..
             } => Event::Motion(surface_x, surface_y),
-            wl_pointer::Event::Button { button, state, .. } => {
-                Event::Button(button, state.into_result().unwrap())
-            }
+            wl_pointer::Event::Button {
+                button,
+                state,
+                serial,
+                ..
+            } => Event::Button(button, state.into_result().unwrap(), serial),
             wl_pointer::Event::Axis { axis, value, .. } => {
                 Event::Axis(axis.into_result().unwrap(), value)
             }
@@ -68,7 +71,10 @@ impl Dispatch<wl_pointer::WlPointer, Events> for Probe {
     }
 }
 
-fn bind(client: &mut TestClient, server: &mut WaylandServer) -> (wl_pointer::WlPointer, Events) {
+pub(super) fn bind(
+    client: &mut TestClient,
+    server: &mut WaylandServer,
+) -> (wl_pointer::WlPointer, Events) {
     let events = Events::default();
     let pointer = client
         .probe
@@ -79,7 +85,7 @@ fn bind(client: &mut TestClient, server: &mut WaylandServer) -> (wl_pointer::WlP
     client.sync(server);
     (pointer, events)
 }
-fn take(events: &Events) -> Vec<Event> {
+pub(super) fn take(events: &Events) -> Vec<Event> {
     std::mem::take(&mut *events.lock().unwrap())
 }
 fn time() -> InputTime {
@@ -115,11 +121,11 @@ fn enter(events: &Events) -> u32 {
         })
         .unwrap()
 }
-fn buttons(events: &[Event]) -> Vec<(u32, wl_pointer::ButtonState)> {
+pub(super) fn buttons(events: &[Event]) -> Vec<(u32, wl_pointer::ButtonState)> {
     events
         .iter()
         .filter_map(|event| {
-            if let Event::Button(button, state) = event {
+            if let Event::Button(button, state, _) = event {
                 Some((*button, *state))
             } else {
                 None
