@@ -45,6 +45,7 @@ struct Session {
     closing: bool,
     host_focused: bool,
     host_cursor: Option<CursorImage>,
+    policy: crate::policy::FloatingPolicy,
     registration: RegistrationToken,
     wayland: Dispatcher<'static, WaylandSource, Self>,
     schedule: OutputSchedule,
@@ -53,7 +54,8 @@ struct Session {
 }
 
 pub(super) fn run(socket: PathBuf, input_method: Option<PathBuf>) -> Result<()> {
-    let server = WaylandServer::new()?;
+    let mut server = WaylandServer::new()?;
+    let policy = crate::policy::FloatingPolicy::new(&mut server);
     let mut source = WaylandSource::bind_absolute(server, socket.clone())?;
     let input_method = input_method
         .map(|executable| InputMethod::spawn(source.server_mut(), &executable))
@@ -112,7 +114,12 @@ pub(super) fn run(socket: PathBuf, input_method: Option<PathBuf>) -> Result<()> 
             .prepare_dmabuf_imports(session.output.renderer())
             .map_err(io::Error::other)?;
         if event.output_update || imported > 0 {
-            crate::policy::reconcile_windows(server, session.host_focused);
+            session
+                .policy
+                .reconcile_windows(server, session.host_focused);
+        }
+        let commands = session.policy.dispatch_shortcuts(server);
+        if event.output_update || imported > 0 || commands {
             session.apply_cursor(server);
             session.redraw();
         }
@@ -136,6 +143,7 @@ pub(super) fn run(socket: PathBuf, input_method: Option<PathBuf>) -> Result<()> 
         closing: false,
         host_focused: false,
         host_cursor: None,
+        policy,
         registration,
         wayland,
         schedule: OutputSchedule::new(),
@@ -213,13 +221,14 @@ impl Session {
             }
             let geometry = self.output.geometry();
             server.handle_keyboard_event(&event);
+            self.policy.dispatch_shortcuts(server);
             server.handle_pointer_event(&event, (0, 0).into(), geometry.scale);
             server.handle_output_event(&event, (0, 0).into());
             if let WinitEvent::Focus(focused) = &event {
                 self.host_focused = *focused;
             }
             if matches!(event, WinitEvent::Focus(true)) {
-                crate::policy::reconcile_windows(server, self.host_focused);
+                self.policy.reconcile_windows(server, self.host_focused);
             }
             self.apply_cursor(server);
             if let Err(error) = server.flush() {

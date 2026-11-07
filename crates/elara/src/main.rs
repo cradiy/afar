@@ -2,6 +2,7 @@ use std::{io, path::PathBuf, process::ExitCode};
 
 use clap::Parser;
 
+mod commands;
 mod input_method;
 mod policy;
 mod session;
@@ -9,7 +10,11 @@ mod session;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Parser)]
-#[command(version, about = "Run an Elara nested Wayland session")]
+#[command(
+    version,
+    about = "Run an Elara nested Wayland session",
+    after_help = "Window shortcuts:\n  Alt+F6        Focus next window\n  Alt+Shift+F6  Focus previous window\n  Alt+F4        Request window close"
+)]
 struct Arguments {
     /// Absolute path of the Wayland listening socket
     #[arg(long)]
