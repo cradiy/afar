@@ -46,6 +46,7 @@ impl State {
 
     fn end_drag(&mut self) {
         if let Some(drag) = self.data_device.drag.take() {
+            self.placement_update = true;
             if let Some((icon, _)) = drag.icon {
                 self.clear_output_tree(&icon.id());
             }

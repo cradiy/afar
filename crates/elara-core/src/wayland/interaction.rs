@@ -196,6 +196,7 @@ impl State {
         let Some(interaction) = self.interaction.take() else {
             return;
         };
+        self.placement_update = true;
         if let Some(window) = self.windows.get_mut(&interaction.window.surface)
             && window.id == interaction.window
             && let Some(native) = window.native().cloned()
@@ -257,6 +258,7 @@ impl State {
         window.location = Some(location);
         if finished {
             window.resize = None;
+            self.placement_update = true;
         }
     }
 
@@ -272,7 +274,16 @@ impl State {
                 InputTime::now(),
             );
         }
-        self.windows.get_mut(&id.surface).unwrap().resize = None;
+        if self
+            .windows
+            .get_mut(&id.surface)
+            .unwrap()
+            .resize
+            .take()
+            .is_some()
+        {
+            self.placement_update = true;
+        }
     }
 
     pub(super) fn ack_resize(&mut self, surface: &WlSurface, configure: Configure) {

@@ -87,6 +87,7 @@ impl WaylandServer {
         }
         let pointer = self.state.pointer.clone();
         let interactive = self.state.interaction.is_some();
+        let grabbed = pointer.is_grabbed();
         let serial = SERIAL_COUNTER.next_serial();
         if !interactive
             && self.state.data_device.drag.is_none()
@@ -115,6 +116,7 @@ impl WaylandServer {
             pointer.release_buttons(&mut self.state, SERIAL_COUNTER.next_serial(), time);
         }
         if !pointer.is_grabbed() {
+            self.state.placement_update |= grabbed;
             self.state.refresh_pointer(time);
         }
     }

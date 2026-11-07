@@ -212,6 +212,7 @@ impl State {
             self.popup_grab = Some(grab);
             Some(surface)
         } else {
+            self.placement_update = true;
             if !self.eligible_grab_window(&grab.owner) {
                 self.cancel_keyboard();
             }

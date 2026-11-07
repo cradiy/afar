@@ -271,6 +271,9 @@ impl State {
         }
         self.sync_input_method_grab();
         self.output_update = true;
+        if self.keyboard_focus.is_none() {
+            self.placement_update = true;
+        }
         true
     }
 

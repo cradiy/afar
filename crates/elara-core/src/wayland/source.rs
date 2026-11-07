@@ -20,6 +20,10 @@ use super::WaylandServer;
 pub struct WaylandEvent {
     pub requests: usize,
     pub output_update: bool,
+    /// Mapping, removal, output bounds, focus loss or completed interactions
+    /// require the owner's placement/focus policy to reconsider desktop state.
+    /// Ordinary pixel commits, cursor changes and pointer motion do not.
+    pub placement_update: bool,
     pub xwayland_update: bool,
 }
 
@@ -106,14 +110,16 @@ impl EventSource for WaylandSource {
     {
         if self.output_token == Some(token) {
             let output_update = self.server.take_output_update();
+            let placement_update = self.server.take_placement_update();
             let xwayland_update = std::mem::take(&mut self.server.xwayland.update);
-            if !output_update && !xwayland_update {
+            if !output_update && !placement_update && !xwayland_update {
                 return Ok(PostAction::Continue);
             }
             let action = callback(
                 WaylandEvent {
                     requests: 0,
                     output_update,
+                    placement_update,
                     xwayland_update,
                 },
                 &mut self.server,
@@ -141,6 +147,7 @@ impl EventSource for WaylandSource {
             let event = WaylandEvent {
                 requests: dispatched,
                 output_update: server.take_output_update(),
+                placement_update: server.take_placement_update(),
                 xwayland_update: std::mem::take(&mut server.xwayland.update),
             };
             let action = callback(event, server)?;
@@ -185,14 +192,15 @@ impl EventSource for WaylandSource {
         self.server.flush()?;
         // Flush or another source can retire surfaces without incoming requests.
         // Deliver their update through Calloop before it blocks on socket I/O.
-        Ok(
-            (self.server.state.output_update || self.server.xwayland.update).then(|| {
+        Ok((self.server.state.output_update
+            || self.server.state.placement_update
+            || self.server.xwayland.update)
+            .then(|| {
                 (
                     Readiness::EMPTY,
                     self.output_token
                         .expect("registered Wayland source has an output token"),
                 )
-            }),
-        )
+            }))
     }
 }

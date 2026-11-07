@@ -503,6 +503,12 @@ impl XwmHandler for State {
         if matches!(
             property,
             WmWindowProperty::Hints | WmWindowProperty::Protocols
+        ) {
+            self.placement_update = true;
+        }
+        if matches!(
+            property,
+            WmWindowProperty::Hints | WmWindowProperty::Protocols
         ) && window.input_model() == smithay::xwayland::xwm::WmInputModel::None
             && self
                 .keyboard_focus

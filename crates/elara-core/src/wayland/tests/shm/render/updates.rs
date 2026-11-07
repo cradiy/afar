@@ -115,6 +115,7 @@ fn output_updates_are_delivered_once_even_when_shutdown_has_no_incoming_request(
         [WaylandEvent {
             requests: 0,
             output_update: true,
+            placement_update: false,
             xwayland_update: false,
         }]
     );
@@ -149,6 +150,7 @@ fn output_updates_are_delivered_once_even_when_shutdown_has_no_incoming_request(
         [WaylandEvent {
             requests: 0,
             output_update: true,
+            placement_update: false,
             xwayland_update: false,
         }]
     );

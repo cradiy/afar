@@ -9,6 +9,7 @@ mod interaction;
 mod keyboard;
 mod mode;
 mod output;
+mod placement;
 mod pointer;
 mod popup;
 mod scaling;

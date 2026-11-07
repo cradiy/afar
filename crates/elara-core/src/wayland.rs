@@ -203,6 +203,7 @@ impl WaylandServer {
             keyboard_focus: None,
             keyboard_activity: InputActivity::Enabled,
             output_update: false,
+            placement_update: false,
         };
         Ok(Self {
             transport,
@@ -260,6 +261,14 @@ impl WaylandServer {
     /// flag when delivering its event to the compositor owner.
     pub fn take_output_update(&mut self) -> bool {
         std::mem::take(&mut self.state.output_update)
+    }
+
+    /// Consumes coalesced owner placement/focus work. Mapping, removal, output
+    /// bounds and completed interactions require this work; ordinary pixel and
+    /// cursor commits do not. Imports may apply blocked commits during an owner
+    /// callback, after WaylandSource captured its event.
+    pub fn take_placement_update(&mut self) -> bool {
+        std::mem::take(&mut self.state.placement_update)
     }
 
     /// Flushes outgoing events and retires clients disconnected outside dispatch.
@@ -424,6 +433,7 @@ struct State {
     keyboard_focus: Option<WindowId>,
     keyboard_activity: InputActivity,
     output_update: bool,
+    placement_update: bool,
 }
 
 struct ClientState {

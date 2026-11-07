@@ -237,6 +237,7 @@ impl State {
             self.cancel_keyboard();
         }
         if let Some(window) = self.windows.remove(surface) {
+            self.placement_update = true;
             self.stacking.retain(|id| id != &window.id);
             self.reparent_children(&window.id, window.parent);
         }
@@ -283,6 +284,9 @@ impl State {
             WindowProtocol::X11 { window, .. } => window.alive() && window.is_mapped(),
         } && with_renderer_surface_state(surface, |state| state.buffer().is_some())
             .unwrap_or(false);
+        if was_mapped != window.mapped {
+            self.placement_update = true;
+        }
         // A null-buffer unmap is not the fresh initial commit of a remap.
         if !was_mapped
             && !window.mapped

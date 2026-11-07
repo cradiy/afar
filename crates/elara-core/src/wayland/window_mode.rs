@@ -249,6 +249,7 @@ impl State {
             .as_ref()
             .is_some_and(|transition| transition.first.is_some_and(|first| serial >= first));
         if applies {
+            self.placement_update = true;
             let transition = window.mode.transition.take().unwrap();
             window.mode.applied = transition.target.mode;
             window.mode.area = transition.target.area;

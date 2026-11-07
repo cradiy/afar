@@ -127,6 +127,7 @@ impl WaylandServer {
         self.state
             .refresh_pointer(smithay::backend::input::InputTime::now());
         self.state.output_update = true;
+        self.state.placement_update = true;
         true
     }
 
@@ -145,6 +146,7 @@ impl WaylandServer {
         self.state
             .refresh_pointer(smithay::backend::input::InputTime::now());
         self.state.output_update = true;
+        self.state.placement_update = true;
         true
     }
 

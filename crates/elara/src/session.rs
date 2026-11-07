@@ -139,13 +139,14 @@ pub(super) fn run(socket: PathBuf, input_method: Option<PathBuf>, xwayland: bool
         let imported = server
             .prepare_dmabuf_imports(session.output.renderer())
             .map_err(io::Error::other)?;
-        if event.output_update || imported > 0 {
+        let placement_update = server.take_placement_update() || event.placement_update;
+        if placement_update {
             session
                 .policy
                 .reconcile_windows(server, session.host_focused);
         }
         let commands = session.policy.dispatch_shortcuts(server);
-        if (!event.output_update && imported == 0) || commands {
+        if commands {
             session.policy.recover_windows(server);
         }
         if event.output_update || imported > 0 || commands {
