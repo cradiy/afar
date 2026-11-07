@@ -636,7 +636,7 @@ fn persistent_candidate_surface_tracks_new_parents_and_never_reuses_old_frame_ow
         )
         .unwrap();
     frame.sync.wait().unwrap();
-    let stale = server.capture_frame_callbacks(&cid, &frame.states);
+    let stale = server.capture_scene_frame_callbacks(&frame.states);
     drop(target);
     let pixels = read_pixels(&mut renderer, &mut target_image);
     assert_eq!(pixels[8 * 80 + 4], 0xff00ff00);
@@ -670,7 +670,10 @@ fn persistent_candidate_surface_tracks_new_parents_and_never_reuses_old_frame_ow
             .all(|event| !matches!(event, Event::Rectangle(_, _, _, _)))
     );
     assert_eq!(
-        server.send_frame_callbacks(stale, Duration::from_millis(1)),
+        stale
+            .into_iter()
+            .map(|callbacks| server.send_frame_callbacks(callbacks, Duration::from_millis(1)))
+            .sum::<usize>(),
         0
     );
     assert!(!old_done.load(Ordering::Relaxed));

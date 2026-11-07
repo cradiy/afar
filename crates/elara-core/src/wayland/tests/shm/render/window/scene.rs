@@ -50,10 +50,7 @@ impl Canvas {
 
     pub(super) fn draw_frame(&mut self, server: &mut WaylandServer) -> Vec<u32> {
         let (pixels, _, states) = self.render(server);
-        let callbacks: Vec<_> = server
-            .surfaces()
-            .map(|surface| server.capture_frame_callbacks(&surface.id(), &states))
-            .collect();
+        let callbacks = server.capture_scene_frame_callbacks(&states);
         for callbacks in callbacks {
             server.send_frame_callbacks(
                 callbacks,
@@ -64,7 +61,7 @@ impl Canvas {
         pixels
     }
 
-    fn render(
+    pub(super) fn render(
         &mut self,
         server: &WaylandServer,
     ) -> (
@@ -102,6 +99,89 @@ fn solid(client: &TestClient, size: (i32, i32), color: u32) -> TestBuffer {
     let buffer = client.buffer(size.0, size.1, wl_shm::Format::Xrgb8888);
     write_pixels(&buffer.file, 0, &vec![color; (size.0 * size.1) as usize]);
     buffer
+}
+
+#[test]
+fn scene_callback_batches_exclude_hidden_late_and_retired_trees() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut a = TestClient::connect(&mut server);
+    let mut b = TestClient::connect(&mut server);
+    let first = Native::new(&a);
+    let second = Native::new(&b);
+    let hidden = Native::new(&a);
+    let image_a = solid(&a, (4, 1), RED);
+    let image_b = solid(&b, (3, 1), BLUE);
+    first.map(&mut a, &mut server, &image_a);
+    second.map(&mut b, &mut server, &image_b);
+    hidden.map(&mut a, &mut server, &image_a);
+    let aid = first.id(&server, &a);
+    let bid = second.id(&server, &b);
+    let hid = hidden.id(&server, &a);
+    server.place_window(&aid, (0, 0).into());
+    server.place_window(&bid, (4, 0).into());
+    let child = a.create_surface();
+    let _sub = a.subsurface(&child, &first.surface);
+    let child_image = solid(&a, (1, 1), GREEN);
+    child_image.attach(&child);
+    child.commit();
+    first.surface.commit();
+    a.sync(&mut server);
+    let (pointer, pointer_events) = pointer::bind(&mut a, &mut server);
+    server.pointer_motion((2., 0.).into(), smithay::backend::input::InputTime::now());
+    a.sync(&mut server);
+    let serial = pointer::take(&pointer_events)
+        .into_iter()
+        .find_map(|event| match event {
+            pointer::Event::Enter(_, _, _, serial) => Some(serial),
+            _ => None,
+        })
+        .unwrap();
+    let cursor = a.create_surface();
+    let cursor_image = solid(&a, (1, 1), WHITE);
+    cursor_image.attach(&cursor);
+    pointer.set_cursor(serial, Some(&cursor), 0, 0);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    a.request_frame(&first.surface, 1, &events);
+    a.request_frame(&child, 2, &events);
+    a.request_frame(&cursor, 3, &events);
+    b.request_frame(&second.surface, 4, &events);
+    a.request_frame(&hidden.surface, 5, &events);
+    child.commit();
+    first.surface.commit();
+    cursor.commit();
+    second.surface.commit();
+    hidden.surface.commit();
+    a.sync(&mut server);
+    b.sync(&mut server);
+    let mut canvas = Canvas::new((8, 2), (0, 0), 1.0);
+    let (_, _, states) = canvas.render(&server);
+    let batch = server.capture_scene_frame_callbacks(&states);
+    a.request_frame(&first.surface, 6, &events);
+    first.surface.commit();
+    second.surface.attach(None, 0, 0);
+    second.surface.commit();
+    a.sync(&mut server);
+    b.sync(&mut server);
+    let sent: usize = batch
+        .into_iter()
+        .map(|callbacks| server.send_frame_callbacks(callbacks, Duration::from_millis(10)))
+        .sum();
+    assert_eq!(sent, 3);
+    a.sync(&mut server);
+    b.sync(&mut server);
+    events.lock().unwrap().sort_unstable();
+    assert_eq!(*events.lock().unwrap(), [(1, 10), (2, 10), (3, 10)]);
+    server.place_window(&hid, (5, 0).into());
+    canvas.draw_frame(&mut server);
+    a.sync(&mut server);
+    let mut sequences: Vec<_> = events
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(sequence, _)| *sequence)
+        .collect();
+    sequences.sort_unstable();
+    assert_eq!(sequences, [1, 2, 3, 5, 6]);
 }
 
 fn order(server: &WaylandServer) -> Vec<WindowId> {

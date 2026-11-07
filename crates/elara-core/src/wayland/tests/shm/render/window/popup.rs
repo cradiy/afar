@@ -667,7 +667,7 @@ fn compose_popup(
     id: &PopupId,
 ) -> (
     Vec<crate::wayland::SceneElement<PixmanRenderer>>,
-    FrameCallbacks,
+    Vec<FrameCallbacks>,
     FrameCallbacks,
 ) {
     use crate::composition::{OutputCompositor, OutputGeometry};
@@ -693,8 +693,7 @@ fn compose_popup(
         )
         .unwrap();
     result.sync.wait().unwrap();
-    let first =
-        server.capture_frame_callbacks(server.popup(id).unwrap().surface_id(), &result.states);
+    let first = server.capture_scene_frame_callbacks(&result.states);
     let second =
         server.capture_frame_callbacks(server.popup(id).unwrap().surface_id(), &result.states);
     (elements, first, second)
@@ -739,7 +738,10 @@ fn popup_subsurfaces_share_output_and_pacing_but_old_roles_cannot_reuse_frame_sn
     let mut renderer = PixmanRenderer::new().unwrap();
     let (elements, callbacks, _) = compose_popup(&server, &mut renderer, &id);
     assert_eq!(
-        server.send_frame_callbacks(callbacks, Duration::from_millis(1)),
+        callbacks
+            .into_iter()
+            .map(|callbacks| server.send_frame_callbacks(callbacks, Duration::from_millis(1)))
+            .sum::<usize>(),
         2
     );
     client.sync(&mut server);
@@ -756,7 +758,10 @@ fn popup_subsurfaces_share_output_and_pacing_but_old_roles_cannot_reuse_frame_sn
     server.remove_output();
     client.sync(&mut server);
     assert_eq!(
-        server.send_frame_callbacks(after_hide, Duration::from_millis(2)),
+        after_hide
+            .into_iter()
+            .map(|callbacks| server.send_frame_callbacks(callbacks, Duration::from_millis(2)))
+            .sum::<usize>(),
         0
     );
     assert!(!old_done.load(Ordering::Relaxed));
@@ -791,7 +796,10 @@ fn popup_subsurfaces_share_output_and_pacing_but_old_roles_cannot_reuse_frame_sn
     assert!(!new_done.load(Ordering::Relaxed));
     let (new_scene, current, _) = compose_popup(&server, &mut renderer, &new_id);
     assert_eq!(
-        server.send_frame_callbacks(current, Duration::from_millis(4)),
+        current
+            .into_iter()
+            .map(|callbacks| server.send_frame_callbacks(callbacks, Duration::from_millis(4)))
+            .sum::<usize>(),
         2
     );
     client.sync(&mut server);

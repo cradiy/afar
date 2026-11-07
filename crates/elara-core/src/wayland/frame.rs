@@ -39,6 +39,43 @@ pub struct FrameCallbacks {
 }
 
 impl WaylandServer {
+    /// Captures the visible scene's callback boundaries after composition.
+    /// The backend retains these with the submitted frame and sends them when
+    /// pacing permits. Hidden trees and later commits do not join this batch.
+    pub fn capture_scene_frame_callbacks(
+        &self,
+        visibility: &RenderElementStates,
+    ) -> Vec<FrameCallbacks> {
+        let mut callbacks = Vec::new();
+        let mut capture = |surface: &WlSurface| {
+            let requests = self.capture_frame_callbacks(&surface.id(), visibility);
+            if !requests.boundaries.is_empty() {
+                callbacks.push(requests);
+            }
+        };
+        if self.state.pointer_present
+            && let CursorImage::Surface { surface, .. } = &self.state.cursor
+        {
+            capture(self.surface(surface).expect("active cursor is registered"));
+        }
+        if let Some((surface, _, _)) = self.state.drag_icon() {
+            capture(surface);
+        }
+        for window in self.stacked_windows() {
+            if let Some((surface, _)) = self.state.input_popup_for_window(&window.id) {
+                capture(surface);
+            }
+            for (popup, _) in self.state.scene_popups(&window.id) {
+                capture(popup.native.wl_surface());
+            }
+            capture(window.surface());
+            if window.mode.backdrop.is_some() && self.state.output.is_some() {
+                break;
+            }
+        }
+        callbacks
+    }
+
     /// Captures committed callback boundaries immediately after successful
     /// composition, before dispatching more client requests. A composition with
     /// no damage still provides visibility. Pending and synchronized cached

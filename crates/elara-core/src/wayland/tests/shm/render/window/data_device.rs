@@ -486,6 +486,48 @@ fn dropped_offer(app: &App) -> (u32, wl_data_offer::WlDataOffer) {
 }
 
 #[test]
+fn scene_frame_batches_do_not_cross_drag_icon_generations() {
+    let mut server = server();
+    let mut app = App::new(&mut server, (0, 0));
+    let icon = app.client.create_surface();
+    let image = pixels(&app.client, 2);
+    image.attach(&icon);
+    icon.commit();
+    start(&mut app, &mut server, None, Some(&icon));
+    let old_done = Arc::new(AtomicBool::new(false));
+    icon.frame(&app.client.queue.handle(), old_done.clone());
+    icon.commit();
+    app.client.sync(&mut server);
+    let mut canvas = scene::Canvas::new((8, 2), (0, 0), 1.0);
+    let (_, _, visibility) = canvas.render(&server);
+    let stale = server.capture_scene_frame_callbacks(&visibility);
+    release(&mut server);
+    app.client.sync(&mut server);
+    assert!(server.state.data_device.drag.is_none());
+    start(&mut app, &mut server, None, Some(&icon));
+    let new_done = Arc::new(AtomicBool::new(false));
+    icon.frame(&app.client.queue.handle(), new_done.clone());
+    icon.commit();
+    app.client.sync(&mut server);
+    assert_eq!(
+        stale
+            .into_iter()
+            .map(|callbacks| server.send_frame_callbacks(callbacks, Duration::from_millis(1)))
+            .sum::<usize>(),
+        0
+    );
+    app.client.sync(&mut server);
+    assert!(!old_done.load(Ordering::Relaxed));
+    assert!(!new_done.load(Ordering::Relaxed));
+    canvas.draw_frame(&mut server);
+    app.client.sync(&mut server);
+    assert!(old_done.load(Ordering::Relaxed));
+    assert!(new_done.load(Ordering::Relaxed));
+    release(&mut server);
+    app.client.sync(&mut server);
+}
+
+#[test]
 fn drag_copy_move_and_ask_transfer_after_drop_and_finish_once_without_changing_keyboard_focus() {
     use wl_data_device_manager::DndAction as Action;
     for preferred in [Action::Copy, Action::Move, Action::Ask] {
