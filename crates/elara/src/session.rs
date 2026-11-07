@@ -1,4 +1,4 @@
-use std::{io, path::PathBuf, time::Duration};
+use std::{io, path::PathBuf, process::Stdio, time::Duration};
 
 use calloop::{
     Dispatcher, EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction, RegistrationToken,
@@ -9,7 +9,7 @@ use elara_core::{
     backend::{FrameCompletion, NestedOutput, OutputSchedule, UnexportableFrame},
     wayland::{
         CursorImage, FrameCallbacks, OutputConfiguration, SceneElement, WaylandServer,
-        WaylandSource,
+        WaylandSource, XWaylandEvent, XWaylandOptions,
     },
 };
 use smithay::{
@@ -53,7 +53,7 @@ struct Session {
     output: NestedOutput,
 }
 
-pub(super) fn run(socket: PathBuf, input_method: Option<PathBuf>) -> Result<()> {
+pub(super) fn run(socket: PathBuf, input_method: Option<PathBuf>, xwayland: bool) -> Result<()> {
     let mut server = WaylandServer::new()?;
     let policy = crate::policy::FloatingPolicy::new(&mut server);
     let mut source = WaylandSource::bind_absolute(server, socket.clone())?;
@@ -91,6 +91,16 @@ pub(super) fn run(socket: PathBuf, input_method: Option<PathBuf>) -> Result<()> 
         }
         Err(error) => return Err(error.into()),
     }
+    if xwayland {
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "XDG_RUNTIME_DIR is not set"))?;
+        source.server_mut().start_xwayland(XWaylandOptions {
+            executable: "Xwayland".into(),
+            runtime_directory: runtime.into(),
+            startup_timeout: Duration::from_secs(5),
+            stderr: Stdio::inherit(),
+        })?;
+    }
     let mut event_loop = EventLoop::<Session>::try_new()?;
     let handle = event_loop.handle();
     let input_method = if let Some((process, fd)) = input_method {
@@ -110,6 +120,22 @@ pub(super) fn run(socket: PathBuf, input_method: Option<PathBuf>) -> Result<()> 
         None
     };
     let wayland = Dispatcher::new(source, |event, server, session: &mut Session| {
+        if event.xwayland_update {
+            while let Some(event) = server.take_xwayland_event() {
+                match event {
+                    XWaylandEvent::Ready {
+                        display,
+                        xauthority,
+                    } => eprintln!(
+                        "XWayland ready: DISPLAY={display} XAUTHORITY={}",
+                        xauthority.display()
+                    ),
+                    XWaylandEvent::Exited { status, reason } => {
+                        eprintln!("XWayland exited: {status} ({reason:?})")
+                    }
+                }
+            }
+        }
         let imported = server
             .prepare_dmabuf_imports(session.output.renderer())
             .map_err(io::Error::other)?;

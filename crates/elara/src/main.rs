@@ -23,12 +23,16 @@ struct Arguments {
     /// Input method executable, connected through a private WAYLAND_SOCKET
     #[arg(long)]
     input_method: Option<PathBuf>,
+
+    /// Start an authenticated local XWayland server for X11 applications
+    #[arg(long)]
+    xwayland: bool,
 }
 
 fn main() -> ExitCode {
     let arguments = Arguments::parse();
     let result = socket_path(arguments.socket)
-        .and_then(|socket| session::run(socket, arguments.input_method));
+        .and_then(|socket| session::run(socket, arguments.input_method, arguments.xwayland));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
