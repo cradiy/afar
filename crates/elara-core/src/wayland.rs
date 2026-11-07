@@ -27,6 +27,7 @@ use smithay::{
         compositor::{
             CompositorClientState, CompositorHandler, CompositorState, is_sync_subsurface,
         },
+        shell::xdg::XdgShellState,
         shm::{ShmHandler, ShmState},
     },
 };
@@ -35,9 +36,11 @@ mod frame;
 mod render;
 mod source;
 mod transport;
+mod window;
 
 pub use frame::FrameCallbacks;
 pub use source::{WaylandEvent, WaylandSource};
+pub use window::{Window, WindowId};
 
 /// A coherent metadata snapshot that holds its committed buffer for a consumer.
 /// Pixel storage remains shared; this does not copy the image.
@@ -63,14 +66,19 @@ pub struct WaylandServer {
 }
 
 impl WaylandServer {
-    /// Registers compositor v5, subcompositor v1, and SHM v2 with the two required formats.
+    /// Registers compositor v5, subcompositor v1, SHM v2 with the two required
+    /// formats, and stable xdg-shell v7. Toplevels have no WM capabilities;
+    /// popups are dismissed without display or grabs. No seat or output global
+    /// is advertised.
     pub fn new() -> Result<Self, InitError> {
         let display = Display::new()?;
         let transport = transport::Transport::new(display.as_fd()).map_err(InitError::Io)?;
         let state = State {
             compositor: CompositorState::new::<State>(&display.handle()),
             shm: ShmState::new::<State>(&display.handle(), []),
+            xdg_shell: XdgShellState::new_with_capabilities::<State>(&display.handle(), []),
             surfaces: HashMap::new(),
+            windows: HashMap::new(),
             output_update: false,
         };
         Ok(Self {
@@ -213,7 +221,9 @@ impl AsFd for WaylandServer {
 struct State {
     compositor: CompositorState,
     shm: ShmState,
+    xdg_shell: XdgShellState,
     surfaces: HashMap<ObjectId, WlSurface>,
+    windows: HashMap<ObjectId, Window>,
     output_update: bool,
 }
 
@@ -246,6 +256,7 @@ impl CompositorHandler for State {
 
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
+        self.commit_window(surface);
         if !is_sync_subsurface(surface) {
             self.output_update = true;
         }
@@ -253,6 +264,7 @@ impl CompositorHandler for State {
 
     fn destroyed(&mut self, surface: &WlSurface) {
         self.surfaces.remove(&surface.id());
+        self.remove_window(&surface.id());
         self.output_update = true;
     }
 

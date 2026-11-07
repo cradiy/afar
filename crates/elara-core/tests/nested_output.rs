@@ -47,11 +47,15 @@ use wayland_client::{
         wl_buffer, wl_callback, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
     },
 };
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 #[derive(Default)]
 struct Probe {
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
+    xdg: Option<xdg_wm_base::XdgWmBase>,
+    configures: Vec<u32>,
+    closed: bool,
 }
 
 struct Client {
@@ -127,8 +131,58 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
             match interface.as_str() {
                 "wl_compositor" => state.compositor = Some(registry.bind(name, 5, qh, ())),
                 "wl_shm" => state.shm = Some(registry.bind(name, 2, qh, ())),
+                "xdg_wm_base" => state.xdg = Some(registry.bind(name, 7, qh, ())),
                 _ => {}
             }
+        }
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Probe {
+    fn event(
+        _: &mut Self,
+        base: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            base.pong(serial);
+        }
+    }
+}
+impl Dispatch<xdg_surface::XdgSurface, ()> for Probe {
+    fn event(
+        probe: &mut Self,
+        _: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            probe.configures.push(serial);
+        }
+    }
+}
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Probe {
+    fn event(
+        probe: &mut Self,
+        _: &xdg_toplevel::XdgToplevel,
+        event: xdg_toplevel::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_toplevel::Event::Configure { states, .. } => assert!(states.is_empty()),
+            xdg_toplevel::Event::WmCapabilities { capabilities } => {
+                assert!(capabilities.is_empty())
+            }
+            xdg_toplevel::Event::Close => probe.closed = true,
+            xdg_toplevel::Event::ConfigureBounds { .. } => (),
+            _ => panic!("unexpected toplevel event"),
         }
     }
 }
@@ -396,6 +450,20 @@ fn main() {
         .as_ref()
         .unwrap()
         .create_surface(&client.queue.handle(), ());
+    let xdg =
+        client
+            .probe
+            .xdg
+            .as_ref()
+            .unwrap()
+            .get_xdg_surface(&surface, &client.queue.handle(), ());
+    let toplevel = xdg.get_toplevel(&client.queue.handle(), ());
+    xdg.set_window_geometry(0, 0, 4, 1);
+    surface.commit();
+    client.sync(&mut server);
+    let window_id = server.windows().next().unwrap().id().clone();
+    assert!(!server.window(&window_id).unwrap().is_mapped());
+    xdg.ack_configure(*client.probe.configures.last().unwrap());
     let file = File::from(memfd_create(c"elara-nested-test", MemfdFlags::CLOEXEC).unwrap());
     file.set_len(16).unwrap();
     let pixels: Vec<_> = [0xffff0000_u32, 0xff00ff00, 0xff0000ff, 0xffffffff]
@@ -426,8 +494,8 @@ fn main() {
     client.sync(&mut server);
     let id = server.surfaces().next().unwrap().id();
     let elements = server
-        .surface_tree_render_elements(
-            &id,
+        .window_render_elements(
+            &window_id,
             runtime.output.renderer(),
             (0.0, 0.0).into(),
             1.0.into(),
@@ -466,8 +534,8 @@ fn main() {
     let elements = retire_scene(&mut event_loop, &mut runtime, first.sync, elements);
     check_gpu_pixels(runtime.output.renderer(), &elements);
     let fresh = server
-        .surface_tree_render_elements(
-            &id,
+        .window_render_elements(
+            &window_id,
             runtime.output.renderer(),
             (0.0, 0.0).into(),
             1.0.into(),
@@ -603,8 +671,8 @@ fn main() {
     assert!(server.surface_content(&id).is_none());
     assert_eq!(releases.load(Ordering::Relaxed), 0);
     let empty = server
-        .surface_tree_render_elements(
-            &id,
+        .window_render_elements(
+            &window_id,
             runtime.output.renderer(),
             (0.0, 0.0).into(),
             1.0.into(),
@@ -638,6 +706,14 @@ fn main() {
         .register_dispatcher(dispatcher.clone())
         .unwrap();
     let before_redraw = runtime.redraws;
+    surface.commit();
+    client.sync_with(|| {
+        event_loop
+            .dispatch(Duration::from_secs(2), &mut runtime)
+            .unwrap()
+    });
+    assert_eq!(client.probe.configures.len(), 2);
+    xdg.ack_configure(*client.probe.configures.last().unwrap());
     let first_hint = Arc::new(AtomicBool::new(false));
     let later_hint = Arc::new(AtomicBool::new(false));
     surface.frame(&client.queue.handle(), first_hint.clone());
@@ -649,13 +725,13 @@ fn main() {
             .dispatch(Duration::from_secs(2), &mut runtime)
             .unwrap()
     });
-    assert_eq!(runtime.output_updates, 1);
+    assert_eq!(runtime.output_updates, 2);
     wait_for_redraw(&mut event_loop, &mut runtime, before_redraw);
     let remapped = dispatcher
         .as_source_ref()
         .server()
-        .surface_tree_render_elements(
-            &id,
+        .window_render_elements(
+            &window_id,
             runtime.output.renderer(),
             (0.0, 0.0).into(),
             1.0.into(),
@@ -675,7 +751,7 @@ fn main() {
             .dispatch(Duration::from_secs(2), &mut runtime)
             .unwrap()
     });
-    assert_eq!(runtime.output_updates, 2);
+    assert_eq!(runtime.output_updates, 3);
     assert!(!first_hint.load(Ordering::Relaxed));
     assert!(!later_hint.load(Ordering::Relaxed));
     let before_pacing = runtime.redraws;
@@ -697,7 +773,7 @@ fn main() {
             .unwrap()
     });
     assert_eq!(
-        runtime.output_updates, 2,
+        runtime.output_updates, 3,
         "roundtrip incorrectly requested output work"
     );
     assert!(first_hint.load(Ordering::Relaxed));
@@ -712,13 +788,35 @@ fn main() {
         state.texture(context.clone()).unwrap().clone()
     })
     .unwrap();
+    assert!(
+        dispatcher
+            .as_source_mut()
+            .server_mut()
+            .close_window(&window_id)
+    );
+    client.sync_with(|| {
+        event_loop
+            .dispatch(Duration::from_secs(2), &mut runtime)
+            .unwrap()
+    });
+    assert!(client.probe.closed);
+    assert!(
+        dispatcher
+            .as_source_ref()
+            .server()
+            .window(&window_id)
+            .unwrap()
+            .is_mapped()
+    );
+    toplevel.destroy();
+    xdg.destroy();
     surface.destroy();
     client.sync_with(|| {
         event_loop
             .dispatch(Duration::from_secs(2), &mut runtime)
             .unwrap()
     });
-    assert_eq!(runtime.output_updates, 3);
+    assert_eq!(runtime.output_updates, 4);
     assert!(!later_hint.load(Ordering::Relaxed));
     assert_eq!(dispatcher.as_source_ref().server().surfaces().len(), 0);
     let clear_scene = Vec::new();
@@ -770,6 +868,6 @@ fn main() {
     drop(dispatcher);
     drop(runtime);
     println!(
-        "passed: SHM GPU pixels, targeted renderer cache eviction, offscreen buffer-age preservation, single-frame admission, asynchronous completion, host resize while in flight, failed-draw recovery, callback snapshot pacing, idle, injected zero-size suspend/resume and close, protocol-driven redraw and teardown"
+        "passed: xdg-shell toplevel handshake, remap and close, SHM GPU pixels, targeted renderer cache eviction, offscreen buffer-age preservation, single-frame admission, asynchronous completion, host resize while in flight, failed-draw recovery, callback snapshot pacing, idle, injected zero-size suspend/resume and close, protocol-driven redraw and teardown"
     );
 }

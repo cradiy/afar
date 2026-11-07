@@ -6,13 +6,22 @@ use smithay::{
         utils::RendererSurfaceStateUserData,
     },
     reexports::wayland_server::Resource,
-    wayland::compositor::{
-        SUBSURFACE_ROLE, SurfaceAttributes, SurfaceData, TraversalAction, get_parent, get_role,
-        with_states, with_surface_tree_downward,
+    wayland::{
+        compositor::{
+            SUBSURFACE_ROLE, SurfaceAttributes, SurfaceData, TraversalAction, get_parent, get_role,
+            with_states, with_surface_tree_downward,
+        },
+        shell::xdg::{XDG_POPUP_ROLE, XDG_TOPLEVEL_ROLE},
     },
 };
 
-use super::{ObjectId, WaylandServer, WlSurface};
+use super::{ObjectId, WaylandServer, WindowId, WlSurface};
+
+#[derive(Debug, PartialEq, Eq)]
+enum FrameOwner {
+    Unmanaged,
+    Window(WindowId),
+}
 
 /// Callback boundaries belonging to one successful composition. Requests stay
 /// in their surface's committed queue until sent, so cancelling this snapshot
@@ -20,6 +29,7 @@ use super::{ObjectId, WaylandServer, WlSurface};
 #[derive(Debug)]
 #[must_use]
 pub struct FrameCallbacks {
+    owner: FrameOwner,
     boundaries: Vec<(ObjectId, ObjectId)>,
 }
 
@@ -34,14 +44,16 @@ impl WaylandServer {
         visibility: &RenderElementStates,
     ) -> FrameCallbacks {
         let mut callbacks = FrameCallbacks {
+            owner: FrameOwner::Unmanaged,
             boundaries: Vec::new(),
         };
         let Some(root) = self.surface(root) else {
             return callbacks;
         };
-        if !ancestors_mapped(root) {
+        let Some(owner) = frame_owner(self, root) else {
             return callbacks;
-        }
+        };
+        callbacks.owner = owner;
         with_surface_tree_downward(
             root,
             (),
@@ -84,7 +96,7 @@ impl WaylandServer {
             let Some(surface) = self.surface(&surface) else {
                 continue;
             };
-            if !ancestors_mapped(surface) {
+            if frame_owner(self, surface).as_ref() != Some(&callbacks.owner) {
                 continue;
             }
             with_states(surface, |states| {
@@ -116,18 +128,29 @@ fn mapped(states: &SurfaceData) -> bool {
         .is_some_and(|state| state.lock().unwrap().buffer().is_some())
 }
 
-fn ancestors_mapped(surface: &WlSurface) -> bool {
+fn frame_owner(server: &WaylandServer, surface: &WlSurface) -> Option<FrameOwner> {
     let mut current = surface.clone();
+    let mut owner = FrameOwner::Unmanaged;
     loop {
         let parent = get_parent(&current);
-        if get_role(&current) == Some(SUBSURFACE_ROLE) && parent.is_none() {
-            return false;
+        match get_role(&current) {
+            Some(XDG_TOPLEVEL_ROLE) => {
+                let window = server
+                    .state
+                    .windows
+                    .get(&current.id())
+                    .filter(|window| window.is_mapped())?;
+                owner = FrameOwner::Window(window.id().clone());
+            }
+            Some(XDG_POPUP_ROLE) => return None,
+            Some(SUBSURFACE_ROLE) if parent.is_none() => return None,
+            _ => (),
         }
         if !with_states(&current, mapped) {
-            return false;
+            return None;
         }
         let Some(parent) = parent else {
-            return true;
+            return Some(owner);
         };
         current = parent;
     }

@@ -25,6 +25,7 @@ mod shutdown;
 mod source;
 mod tree;
 mod updates;
+mod window;
 
 type ElementSnapshot = WaylandSurfaceRenderElement<PixmanRenderer>;
 

@@ -22,6 +22,7 @@ use wayland_client::{
         wl_subsurface, wl_surface,
     },
 };
+use wayland_protocols::xdg::shell::client::xdg_wm_base;
 
 use super::*;
 
@@ -41,6 +42,7 @@ struct Probe {
     subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     shm: Option<wl_shm::WlShm>,
     formats: Vec<wl_shm::Format>,
+    xdg: Option<xdg_wm_base::XdgWmBase>,
 }
 
 impl TestClient {
@@ -192,6 +194,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                 "wl_compositor" => state.compositor = Some(registry.bind(name, 5, qh, ())),
                 "wl_subcompositor" => state.subcompositor = Some(registry.bind(name, 1, qh, ())),
                 "wl_shm" => state.shm = Some(registry.bind(name, 2, qh, ())),
+                "xdg_wm_base" => state.xdg = Some(registry.bind(name, 7, qh, ())),
                 _ => {}
             }
         }
