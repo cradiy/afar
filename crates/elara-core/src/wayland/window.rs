@@ -34,6 +34,7 @@ pub struct Window {
     pub(super) parent: Option<WindowId>,
     pub(super) location: Option<Point<i32, Logical>>,
     pub(super) resize: Option<super::interaction::Resize>,
+    pub(super) mode: super::window_mode::ModeState,
 }
 
 impl Window {
@@ -104,7 +105,8 @@ impl WaylandServer {
             .filter(|window| window.id == *id)
     }
 
-    /// Suggests a logical content size; zero lets the client choose that axis.
+    /// Suggests a floating logical content size; zero lets the client choose that
+    /// axis. Constrained modes and pending mode transitions reject owner resizing.
     /// Before the first empty commit, the hint stays pending. Otherwise returns
     /// the sent configure serial. An acknowledgement does not change mapping or
     /// content until the client commits. Stale identities cannot target a new role.
@@ -113,7 +115,9 @@ impl WaylandServer {
             size.w >= 0 && size.h >= 0,
             "configure dimensions must be nonnegative"
         );
-        self.window(id)?;
+        if !self.window(id)?.accepts_floating_operation() {
+            return None;
+        }
         self.state.supersede_interaction(id);
         let window = self.window(id).unwrap();
         window
@@ -215,11 +219,14 @@ impl State {
                 .unwrap_or(false);
         // A null-buffer unmap is not the fresh initial commit of a remap.
         if !was_mapped && !window.mapped && !window.native.is_initial_configure_sent() {
-            window.native.send_configure();
+            let serial = window.native.send_configure();
+            self.initial_mode_configure(surface, serial);
         }
+        let window = self.windows.get_mut(&surface.id()).unwrap();
         if was_mapped && !window.mapped {
             window.location = None;
             window.resize = None;
+            window.mode = Default::default();
             let id = window.id.clone();
             let parent = window.parent.take();
             self.dismiss_window_popups(&id);
@@ -229,12 +236,6 @@ impl State {
                 self.cancel_keyboard();
             }
         }
-    }
-}
-
-fn reply_actual_state(surface: ToplevelSurface) {
-    if surface.is_initial_configure_sent() {
-        surface.send_configure();
     }
 }
 
@@ -257,6 +258,7 @@ impl XdgShellHandler for State {
                 parent: None,
                 location: None,
                 resize: None,
+                mode: Default::default(),
             },
         );
     }
@@ -354,19 +356,19 @@ impl XdgShellHandler for State {
     }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
-        reply_actual_state(surface);
+        self.request_mode(surface, Some(true), None);
     }
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
-        reply_actual_state(surface);
+        self.request_mode(surface, Some(false), None);
     }
     fn fullscreen_request(
         &mut self,
         surface: ToplevelSurface,
         _output: Option<smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
     ) {
-        reply_actual_state(surface);
+        self.request_mode(surface, None, Some(true));
     }
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
-        reply_actual_state(surface);
+        self.request_mode(surface, None, Some(false));
     }
 }

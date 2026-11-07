@@ -14,7 +14,7 @@ use std::{
 use elara_core::{
     backend::{FrameCompletion, NestedFrame, NestedOutput, NestedRenderError, OutputSchedule},
     composition::{OutputCompositor, OutputGeometry},
-    wayland::{OutputConfiguration, WaylandServer, WaylandSource},
+    wayland::{OutputConfiguration, SceneElement, WaylandServer, WaylandSource},
 };
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
@@ -26,7 +26,7 @@ use smithay::{
         renderer::{
             Bind, Color32F, ExportMem, Offscreen, Renderer,
             damage::Error as DamageError,
-            element::{Element, Id, RenderElement, surface::WaylandSurfaceRenderElement},
+            element::{Element, Id, RenderElement},
             gles::{GlesError, GlesFrame, GlesRenderer, GlesTexture},
             pixman::PixmanRenderer,
             sync::SyncPoint,
@@ -63,6 +63,8 @@ mod output;
 mod pointer;
 #[path = "nested_output/popup.rs"]
 mod popup;
+#[path = "nested_output/window_mode.rs"]
+mod window_mode;
 
 #[derive(Default)]
 struct Probe {
@@ -246,7 +248,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Probe {
                         .as_chunks::<4>()
                         .0
                         .iter()
-                        .all(|state| matches!(u32::from_ne_bytes(*state), 3 | 4))
+                        .all(|state| matches!(u32::from_ne_bytes(*state), 1..=4))
                 );
                 probe.active = states.as_chunks::<4>().0.iter().any(|state| {
                     u32::from_ne_bytes(*state) == xdg_toplevel::State::Activated as u32
@@ -257,7 +259,14 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Probe {
                 probe.size = (width, height);
             }
             xdg_toplevel::Event::WmCapabilities { capabilities } => {
-                assert!(capabilities.is_empty())
+                let mut capabilities: Vec<_> = capabilities
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|bytes| u32::from_ne_bytes(*bytes))
+                    .collect();
+                capabilities.sort_unstable();
+                assert_eq!(capabilities, [2, 3]);
             }
             xdg_toplevel::Event::Close => probe.closed = true,
             xdg_toplevel::Event::ConfigureBounds { .. } => (),
@@ -300,8 +309,22 @@ const RGBW: [u32; 4] = [0xff0000ff, 0xff00ff00, 0xffff0000, 0xffffffff];
 
 fn check_gpu_pixels(
     renderer: &mut GlesRenderer,
-    elements: &[WaylandSurfaceRenderElement<GlesRenderer>],
+    elements: &[SceneElement<GlesRenderer>],
     expected: [u32; 4],
+) {
+    check_gpu_pixels_with_clear(
+        renderer,
+        elements,
+        expected,
+        Color32F::new(0.0, 0.0, 0.0, 1.0),
+    );
+}
+
+fn check_gpu_pixels_with_clear(
+    renderer: &mut GlesRenderer,
+    elements: &[SceneElement<GlesRenderer>],
+    expected: [u32; 4],
+    clear: Color32F,
 ) {
     let mut texture: GlesTexture = renderer
         .create_buffer(Fourcc::Abgr8888, (4, 1).into())
@@ -313,13 +336,7 @@ fn check_gpu_pixels(
         transform: Transform::Normal,
     });
     compositor
-        .render(
-            renderer,
-            &mut target,
-            0,
-            elements,
-            Color32F::new(0.0, 0.0, 0.0, 1.0),
-        )
+        .render(renderer, &mut target, 0, elements, clear)
         .unwrap()
         .sync
         .wait()
@@ -348,7 +365,7 @@ struct Runtime {
     redraws: usize,
     resize_events: usize,
     output_updates: usize,
-    completed_scene: Option<Vec<WaylandSurfaceRenderElement<GlesRenderer>>>,
+    completed_scene: Option<Vec<SceneElement<GlesRenderer>>>,
     schedule: OutputSchedule,
     wayland: Option<Dispatcher<'static, WaylandSource, Self>>,
     host_focused: bool,
@@ -357,7 +374,7 @@ struct Runtime {
 
 // Enqueue a real client texture draw before injecting failure. The damage
 // tracker must finish the frame explicitly and return its completion fence.
-struct FailAfterDraw<'a>(&'a WaylandSurfaceRenderElement<GlesRenderer>);
+struct FailAfterDraw<'a>(&'a SceneElement<GlesRenderer>);
 
 impl Element for FailAfterDraw<'_> {
     fn id(&self) -> &Id {
@@ -395,7 +412,7 @@ impl RenderElement<GlesRenderer> for FailAfterDraw<'_> {
 
 fn render_scene(
     runtime: &mut Runtime,
-    elements: &[WaylandSurfaceRenderElement<GlesRenderer>],
+    elements: &[SceneElement<GlesRenderer>],
     clear: Color32F,
 ) -> NestedFrame {
     assert!(
@@ -418,7 +435,7 @@ fn wait_for_redraw(event_loop: &mut EventLoop<Runtime>, runtime: &mut Runtime, p
 fn resize_output(
     event_loop: &mut EventLoop<Runtime>,
     runtime: &mut Runtime,
-    elements: &[WaylandSurfaceRenderElement<GlesRenderer>],
+    elements: &[SceneElement<GlesRenderer>],
     clear: Color32F,
 ) -> NestedFrame {
     let previous = runtime.output.geometry();
@@ -448,8 +465,8 @@ fn retire_scene(
     event_loop: &mut EventLoop<Runtime>,
     runtime: &mut Runtime,
     sync: SyncPoint,
-    elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>>,
-) -> Vec<WaylandSurfaceRenderElement<GlesRenderer>> {
+    elements: Vec<SceneElement<GlesRenderer>>,
+) -> Vec<SceneElement<GlesRenderer>> {
     // Keep one frame in flight. The loop remains available for protocol and
     // host events while its completion source owns the scene snapshot.
     assert!(runtime.completed_scene.is_none());
@@ -478,9 +495,9 @@ fn retire_scene(
 fn settle_output(
     event_loop: &mut EventLoop<Runtime>,
     runtime: &mut Runtime,
-    mut elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>>,
+    mut elements: Vec<SceneElement<GlesRenderer>>,
     clear: Color32F,
-) -> Vec<WaylandSurfaceRenderElement<GlesRenderer>> {
+) -> Vec<SceneElement<GlesRenderer>> {
     for _ in 0..8 {
         event_loop
             .dispatch(Duration::from_millis(100), runtime)
@@ -1075,6 +1092,7 @@ fn main() {
             &window_id,
         );
     }
+    window_mode::check(&mut event_loop, &mut runtime, &dispatcher);
     output::check(
         &mut event_loop,
         &mut runtime,

@@ -1,5 +1,11 @@
 use smithay::{
-    backend::renderer::{ImportAll, Renderer, element::surface::WaylandSurfaceRenderElement},
+    backend::renderer::{
+        ImportAll, Renderer,
+        element::{
+            Kind, render_elements, solid::SolidColorRenderElement,
+            surface::WaylandSurfaceRenderElement,
+        },
+    },
     desktop::{
         WindowSurfaceType,
         utils::{bbox_from_surface_tree, under_from_surface_tree},
@@ -9,6 +15,12 @@ use smithay::{
 };
 
 use super::{ObjectId, Resource, State, WaylandServer, Window, WindowId};
+
+render_elements! {
+    pub SceneElement<R> where R: ImportAll;
+    Surface=WaylandSurfaceRenderElement<R>,
+    Backdrop=SolidColorRenderElement,
+}
 
 /// An input-region hit in desktop logical coordinates. The position is relative
 /// to the hit wl_surface, after subtracting placement and subsurface offsets.
@@ -54,9 +66,16 @@ impl WaylandServer {
 
     /// Accepts a placement for a mapped window. First placement inserts and
     /// raises its branch; moving an existing window preserves stacking. Returns
-    /// whether the scene changed. Stale or unmapped targets are rejected.
+    /// whether the scene changed. Stale or unmapped targets are rejected. First
+    /// placement admits constrained windows at their committed mode geometry;
+    /// later owner movement is restricted to windows in stable floating mode.
     pub fn place_window(&mut self, id: &WindowId, location: Point<i32, Logical>) -> bool {
         if !self.window(id).is_some_and(|window| window.mapped) {
+            return false;
+        }
+        if self.window(id).unwrap().location.is_some()
+            && !self.window(id).unwrap().accepts_floating_operation()
+        {
             return false;
         }
         if self.window(id).unwrap().location == Some(location) {
@@ -64,7 +83,8 @@ impl WaylandServer {
         }
         self.state.supersede_interaction(id);
         let window = self.state.windows.get_mut(&id.surface).unwrap();
-        let inserted = window.location.replace(location).is_none();
+        let inserted = window.location.is_none();
+        window.place_mode(location);
         if inserted {
             // Insert below descendants that may already have placements.
             self.state.stacking.insert(0, id.clone());
@@ -106,7 +126,7 @@ impl WaylandServer {
         renderer: &mut R,
         output_origin: Point<i32, Logical>,
         scale: Scale<f64>,
-    ) -> Result<Vec<WaylandSurfaceRenderElement<R>>, R::Error>
+    ) -> Result<Vec<SceneElement<R>>, R::Error>
     where
         R: Renderer + ImportAll,
         R::TextureId: Clone + 'static,
@@ -149,6 +169,24 @@ impl WaylandServer {
                 scale,
                 &mut elements,
             )?;
+            if let Some(backdrop) = &window.mode.backdrop
+                && let Some(output) = &self.state.output
+            {
+                elements.push(
+                    SolidColorRenderElement::from_buffer(
+                        backdrop,
+                        (output.configuration.location - output_origin)
+                            .to_f64()
+                            .to_physical(scale)
+                            .to_i32_round(),
+                        scale,
+                        1.0,
+                        Kind::Unspecified,
+                    )
+                    .into(),
+                );
+                break;
+            }
         }
         Ok(elements)
     }
@@ -198,18 +236,26 @@ impl State {
                     });
                 }
             }
-            let point = point - window.surface_origin();
+            let local_point = point - window.surface_origin();
             if let Some((surface, origin)) = under_from_surface_tree(
                 window.native.wl_surface(),
-                point,
+                local_point,
                 (0, 0),
                 WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE,
             ) {
                 return Some(WindowHit {
                     window: window.id.clone(),
                     surface: surface.id(),
-                    position: point - origin.to_f64(),
+                    position: local_point - origin.to_f64(),
                 });
+            }
+            if window.mode.backdrop.is_some()
+                && self
+                    .output
+                    .as_ref()
+                    .is_some_and(|output| output.configuration.bounds().contains(point))
+            {
+                return None;
             }
         }
         None

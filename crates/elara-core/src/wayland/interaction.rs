@@ -98,11 +98,12 @@ impl State {
         if root != *native.wl_surface() {
             return;
         }
-        let Some(window) = self
-            .windows
-            .get(&root.id())
-            .filter(|window| window.native == native && window.mapped && window.location.is_some())
-        else {
+        let Some(window) = self.windows.get(&root.id()).filter(|window| {
+            window.native == native
+                && window.mapped
+                && window.location.is_some()
+                && window.accepts_floating_operation()
+        }) else {
             return;
         };
         let initial = Rectangle::new(window.location.unwrap(), window.geometry().unwrap().size);
@@ -292,7 +293,10 @@ impl State {
     }
 }
 
-fn constrain_size(native: &ToplevelSurface, size: Size<i32, Logical>) -> Size<i32, Logical> {
+pub(super) fn constrain_size(
+    native: &ToplevelSurface,
+    size: Size<i32, Logical>,
+) -> Size<i32, Logical> {
     with_states(native.wl_surface(), |states| {
         let mut cached = states.cached_state.get::<SurfaceCachedState>();
         let current = cached.current();

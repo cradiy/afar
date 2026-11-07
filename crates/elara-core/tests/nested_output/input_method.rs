@@ -343,6 +343,45 @@ pub(super) fn check(
         second.client.probe.keyboard.surface.as_ref(),
         Some(&second.surface.id())
     );
+    // A centered fullscreen parent must move its live input popup with it.
+    second.top.set_fullscreen(None);
+    sync(loop_, runtime, &mut second.client);
+    second
+        .xdg
+        .ack_configure(*second.client.probe.configures.last().unwrap());
+    second.surface.commit();
+    sync(loop_, runtime, &mut second.client);
+    let logical_size = configuration
+        .size
+        .to_f64()
+        .to_logical(configuration.scale)
+        .to_i32_round::<i32>();
+    let popup_origin = ((logical_size.w - 12) / 2 + 3, (logical_size.h - 8) / 2 + 6);
+    let pixels = dispatcher
+        .as_source_ref()
+        .server()
+        .scene_render_elements(runtime.output.renderer(), popup_origin.into(), 1.0.into())
+        .unwrap();
+    check_gpu_pixels(runtime.output.renderer(), &pixels, [0xff00ff00; 4]);
+    drop(pixels);
+    assert_eq!(
+        dispatcher.as_source_ref().server().keyboard_focus(),
+        Some(&second.owner)
+    );
+    second.top.unset_fullscreen();
+    sync(loop_, runtime, &mut second.client);
+    second
+        .xdg
+        .ack_configure(*second.client.probe.configures.last().unwrap());
+    second.surface.commit();
+    sync(loop_, runtime, &mut second.client);
+    let pixels = dispatcher
+        .as_source_ref()
+        .server()
+        .scene_render_elements(runtime.output.renderer(), (23, 10).into(), 1.0.into())
+        .unwrap();
+    check_gpu_pixels(runtime.output.renderer(), &pixels, [0xff00ff00; 4]);
+    drop(pixels);
     second.text.disable();
     second.text.commit();
     sync(loop_, runtime, &mut second.client);

@@ -107,6 +107,7 @@ impl WaylandServer {
                 trees: HashMap::new(),
             });
         }
+        self.state.reconfigure_window_modes();
         self.state.refresh_all_popups();
         self.state.refresh_input_popup();
         // Reconfiguration affects every tree; ordinary input only revisits its affected tree.
@@ -122,17 +123,21 @@ impl WaylandServer {
         self.state.cursor_output_dirty = true;
         self.state.refresh_cursor_output();
         self.state.refresh_drag_icon_output();
+        self.state
+            .refresh_pointer(smithay::backend::input::InputTime::now());
         self.state.output_update = true;
         true
     }
 
-    /// Retires output membership and the global without destroying or moving windows.
+    /// Retires output membership and the global. Constrained windows return to
+    /// their saved floating placement; their pending restore size still needs a commit.
     pub fn remove_output(&mut self) -> bool {
         self.state.cancel_drag();
         self.state.dismiss_all_popups();
         let Some(output) = self.state.output.take() else {
             return false;
         };
+        self.state.remove_window_modes_output();
         self.state.refresh_input_popup();
         output.output.leave_all();
         self.display.handle().remove_global::<State>(output.global);

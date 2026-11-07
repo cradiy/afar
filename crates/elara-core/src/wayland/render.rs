@@ -83,17 +83,18 @@ impl WaylandServer {
         Ok(elements)
     }
 
-    pub(super) fn append_surface_tree_render_elements<R>(
+    pub(super) fn append_surface_tree_render_elements<R, E>(
         &self,
         root: &WlSurface,
         renderer: &mut R,
         location: Point<f64, Physical>,
         scale: Scale<f64>,
-        elements: &mut Vec<WaylandSurfaceRenderElement<R>>,
+        elements: &mut Vec<E>,
     ) -> Result<(), R::Error>
     where
         R: Renderer + ImportAll,
         R::TextureId: Clone + 'static,
+        E: From<WaylandSurfaceRenderElement<R>>,
     {
         let mut error = None;
         let failed = Cell::new(false);
@@ -121,7 +122,7 @@ impl WaylandServer {
                     1.0,
                     Kind::Unspecified,
                 ) {
-                    Ok(Some(element)) => elements.push(element),
+                    Ok(Some(element)) => elements.push(element.into()),
                     Ok(None) => {}
                     Err(err) => {
                         failed.set(true);

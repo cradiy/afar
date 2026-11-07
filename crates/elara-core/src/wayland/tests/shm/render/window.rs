@@ -7,6 +7,7 @@ mod data_device;
 mod input_method;
 mod interaction;
 mod keyboard;
+mod mode;
 mod output;
 mod pointer;
 mod popup;
@@ -184,10 +185,7 @@ fn native_window_waits_for_initial_commit_ack_and_buffer_and_keeps_resize_asynch
     assert!(native.events.lock().unwrap().serials.is_empty());
     let serial = native.initial(&mut client, &mut server);
     assert_eq!(native.events.lock().unwrap().sizes, [(2, 1)]);
-    assert_eq!(
-        native.events.lock().unwrap().capabilities,
-        [Vec::<u8>::new()]
-    );
+    mode::assert_capabilities(&native.events.lock().unwrap().capabilities[0]);
     assert_eq!(native.events.lock().unwrap().states, [Vec::<u8>::new()]);
     native.xdg.ack_configure(serial);
     client.sync(&mut server);
@@ -377,7 +375,7 @@ fn malformed_native_requests_disconnect_only_the_offender_with_the_standard_erro
 }
 
 #[test]
-fn popups_are_dismissed_and_optional_window_states_are_not_granted() {
+fn popups_are_dismissed_and_window_modes_without_an_output_are_denied() {
     let mut server = WaylandServer::new().unwrap();
     let mut client = TestClient::connect(&mut server);
     let parent = Native::new(&client);

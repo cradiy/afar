@@ -180,16 +180,17 @@ impl WaylandServer {
         }
     }
 
-    pub(super) fn append_cursor_elements<R>(
+    pub(super) fn append_cursor_elements<R, E>(
         &self,
         renderer: &mut R,
         origin: Point<i32, Logical>,
         scale: Scale<f64>,
-        elements: &mut Vec<WaylandSurfaceRenderElement<R>>,
+        elements: &mut Vec<E>,
     ) -> Result<(), R::Error>
     where
         R: Renderer + ImportAll,
         R::TextureId: Clone + 'static,
+        E: From<WaylandSurfaceRenderElement<R>>,
     {
         if let (Some(position), CursorImage::Surface { surface, hotspot }) =
             (self.cursor_position(), &self.state.cursor)

@@ -1,0 +1,315 @@
+use smithay::{
+    backend::renderer::element::solid::SolidColorBuffer,
+    reexports::wayland_protocols::xdg::shell::server::{xdg_toplevel, xdg_wm_base},
+    utils::{Logical, Point, Rectangle, Serial, Size},
+    wayland::{compositor::get_parent, shell::xdg::ToplevelSurface},
+};
+
+use super::{Resource, State, Window, WlSurface};
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum WindowMode {
+    #[default]
+    Floating,
+    Maximized,
+    Fullscreen,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Target {
+    mode: WindowMode,
+    area: Option<Rectangle<i32, Logical>>,
+}
+
+#[derive(Debug)]
+struct Transition {
+    target: Target,
+    first: Option<Serial>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct ModeState {
+    maximized: bool,
+    fullscreen: bool,
+    applied: WindowMode,
+    area: Option<Rectangle<i32, Logical>>,
+    floating_location: Option<Point<i32, Logical>>,
+    floating_size: Option<Size<i32, Logical>>,
+    transition: Option<Transition>,
+    pub(super) backdrop: Option<SolidColorBuffer>,
+}
+
+impl Window {
+    /// The mode applied by a client buffer commit, independent of pending requests.
+    pub fn mode(&self) -> WindowMode {
+        self.mode.applied
+    }
+
+    pub(super) fn accepts_floating_operation(&self) -> bool {
+        self.mode.applied == WindowMode::Floating && self.mode.transition.is_none()
+    }
+
+    pub(super) fn place_mode(&mut self, location: Point<i32, Logical>) {
+        self.mode.floating_location = Some(location);
+        self.location = Some(location);
+        self.position_mode(self.geometry().unwrap().size);
+    }
+
+    fn position_mode(&mut self, size: Size<i32, Logical>) {
+        if self.location.is_none() {
+            return;
+        }
+        self.location = match self.mode.applied {
+            WindowMode::Floating => self.mode.floating_location.or(self.location),
+            WindowMode::Maximized => Some(self.mode.area.unwrap().loc),
+            WindowMode::Fullscreen => {
+                let area = self.mode.area.unwrap();
+                Some(
+                    area.loc
+                        + Point::from(((area.size.w - size.w) / 2, (area.size.h - size.h) / 2)),
+                )
+            }
+        };
+    }
+
+    fn remember_floating(&mut self, size: Size<i32, Logical>) {
+        self.mode.floating_location = self.location.or(self.mode.floating_location);
+        self.mode.floating_size = Some(size);
+    }
+}
+
+impl State {
+    pub(super) fn request_mode(
+        &mut self,
+        native: ToplevelSurface,
+        maximized: Option<bool>,
+        fullscreen: Option<bool>,
+    ) {
+        let id = native.wl_surface().id();
+        let Some(window) = self.windows.get(&id) else {
+            return;
+        };
+        let window_id = window.id.clone();
+        self.supersede_interaction(&window_id);
+        let window = self.windows.get_mut(&id).unwrap();
+        if let Some(value) = maximized {
+            window.mode.maximized = value && self.output.is_some();
+        }
+        if let Some(value) = fullscreen {
+            window.mode.fullscreen = value && self.output.is_some();
+        }
+        self.configure_mode(&id, true);
+    }
+
+    fn configure_mode(&mut self, id: &super::ObjectId, reply: bool) {
+        let area = self.output.as_ref().map(|output| {
+            let configuration = output.configuration;
+            Rectangle::new(
+                configuration.location,
+                configuration
+                    .size
+                    .to_f64()
+                    .to_logical(configuration.scale)
+                    .to_i32_round(),
+            )
+        });
+        let window = self.windows.get_mut(id).unwrap();
+        let mode = if window.mode.fullscreen {
+            WindowMode::Fullscreen
+        } else if window.mode.maximized {
+            WindowMode::Maximized
+        } else {
+            WindowMode::Floating
+        };
+        let target = Target {
+            mode,
+            area: if mode == WindowMode::Floating {
+                None
+            } else {
+                area
+            },
+        };
+        // One geometry transition is in flight. Later intent coalesces until a
+        // commit applies it; activation and repeated replies carry the same plan.
+        if window
+            .mode
+            .transition
+            .as_ref()
+            .is_some_and(|transition| transition.first.is_some())
+        {
+            if reply && window.native.is_initial_configure_sent() {
+                window.native.send_configure();
+            }
+            return;
+        }
+        let applied = Target {
+            mode: window.mode.applied,
+            area: window.mode.area,
+        };
+        if target != applied || window.mode.transition.is_some() {
+            if window.mode.applied == WindowMode::Floating
+                && window.mode.transition.is_none()
+                && window.mapped
+            {
+                window.remember_floating(window.geometry().unwrap().size);
+            }
+            let size = match target.area {
+                Some(area) => area.size,
+                None => window
+                    .mode
+                    .floating_size
+                    .map(|size| super::interaction::constrain_size(&window.native, size))
+                    .unwrap_or_else(|| (0, 0).into()),
+            };
+            window.native.with_pending_state(|state| {
+                state.states.unset(xdg_toplevel::State::Maximized);
+                state.states.unset(xdg_toplevel::State::Fullscreen);
+                state.states.unset(xdg_toplevel::State::Resizing);
+                match mode {
+                    WindowMode::Maximized => state.states.set(xdg_toplevel::State::Maximized),
+                    WindowMode::Fullscreen => state.states.set(xdg_toplevel::State::Fullscreen),
+                    WindowMode::Floating => false,
+                };
+                state.fullscreen_output = None;
+                state.size = Some(size);
+            });
+            let first = window
+                .native
+                .is_initial_configure_sent()
+                .then(|| window.native.send_configure());
+            window.mode.transition = Some(Transition { target, first });
+        } else if reply && window.native.is_initial_configure_sent() {
+            window.native.send_configure();
+        }
+    }
+
+    pub(super) fn initial_mode_configure(&mut self, surface: &WlSurface, serial: Serial) {
+        if let Some(transition) = self
+            .windows
+            .get_mut(&surface.id())
+            .unwrap()
+            .mode
+            .transition
+            .as_mut()
+        {
+            transition.first = Some(serial);
+        }
+    }
+
+    pub(super) fn commit_mode(&mut self, surface: &WlSurface) {
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        let Some(window) = self
+            .windows
+            .get_mut(&root.id())
+            .filter(|window| window.mapped)
+        else {
+            return;
+        };
+        let (serial, configured_size, maximized, fullscreen) =
+            window.native.with_cached_state(|state| {
+                let configure = state
+                    .last_acked
+                    .as_ref()
+                    .expect("mapped windows have a committed configure");
+                (
+                    configure.serial,
+                    configure.state.size,
+                    configure
+                        .state
+                        .states
+                        .contains(xdg_toplevel::State::Maximized),
+                    configure
+                        .state
+                        .states
+                        .contains(xdg_toplevel::State::Fullscreen),
+                )
+            });
+        let geometry = window.geometry().unwrap();
+        if let Some(size) = configured_size
+            && ((maximized && geometry.size != size)
+                || (fullscreen && (geometry.size.w > size.w || geometry.size.h > size.h)))
+        {
+            window.native.client().xdg_wm_base().post_error(
+                xdg_wm_base::Error::InvalidSurfaceState,
+                "window geometry does not obey its committed maximized/fullscreen configure",
+            );
+            return;
+        }
+        if window.mode.applied == WindowMode::Floating && !maximized && !fullscreen {
+            window.remember_floating(geometry.size);
+        }
+        let applies = window
+            .mode
+            .transition
+            .as_ref()
+            .is_some_and(|transition| transition.first.is_some_and(|first| serial >= first));
+        if applies {
+            let transition = window.mode.transition.take().unwrap();
+            window.mode.applied = transition.target.mode;
+            window.mode.area = transition.target.area;
+            if window.mode.applied == WindowMode::Fullscreen {
+                let size = self
+                    .output
+                    .as_ref()
+                    .unwrap()
+                    .configuration
+                    .bounds()
+                    .size
+                    .to_i32_ceil();
+                window
+                    .mode
+                    .backdrop
+                    .get_or_insert_with(|| SolidColorBuffer::new(size, [0., 0., 0., 1.]));
+            } else {
+                window.mode.backdrop = None;
+            }
+        }
+        window.position_mode(geometry.size);
+        if applies {
+            self.configure_mode(&root.id(), false);
+        }
+    }
+
+    pub(super) fn reconfigure_window_modes(&mut self) {
+        let ids: Vec<_> = self.windows.keys().cloned().collect();
+        for id in ids {
+            if let Some(output) = &self.output
+                && let Some(backdrop) = &mut self.windows.get_mut(&id).unwrap().mode.backdrop
+            {
+                backdrop.resize(output.configuration.bounds().size.to_i32_ceil());
+            }
+            self.configure_mode(&id, false);
+        }
+    }
+
+    pub(super) fn remove_window_modes_output(&mut self) {
+        let ids: Vec<_> = self.windows.keys().cloned().collect();
+        for id in ids {
+            let window = self.windows.get_mut(&id).unwrap();
+            let mode = &mut window.mode;
+            if mode.applied == WindowMode::Floating && mode.transition.is_none() {
+                continue;
+            }
+            mode.maximized = false;
+            mode.fullscreen = false;
+            mode.applied = WindowMode::Floating;
+            mode.area = None;
+            mode.backdrop = None;
+            // A fresh floating configure is a barrier against old output plans.
+            mode.transition = Some(Transition {
+                target: Target {
+                    mode: WindowMode::Floating,
+                    area: None,
+                },
+                first: None,
+            });
+            if window.location.is_some() {
+                window.location = window.mode.floating_location.or(window.location);
+            }
+            self.configure_mode(&id, false);
+        }
+    }
+}

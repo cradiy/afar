@@ -20,6 +20,7 @@ use smithay::{
     },
     reexports::{
         calloop::generic::Generic,
+        wayland_protocols::xdg::shell::server::xdg_toplevel::WmCapabilities,
         wayland_server::{
             Client, Display, ListeningSocket, Resource,
             backend::{
@@ -52,14 +53,16 @@ mod scene;
 mod source;
 mod transport;
 mod window;
+mod window_mode;
 
 pub use frame::FrameCallbacks;
 pub use output::OutputConfiguration;
 pub use pointer::CursorImage;
 pub use popup::{Popup, PopupId};
-pub use scene::WindowHit;
+pub use scene::{SceneElement, WindowHit};
 pub use source::{WaylandEvent, WaylandSource};
 pub use window::{Window, WindowId};
+pub use window_mode::WindowMode;
 
 /// A coherent metadata snapshot that holds its committed buffer for a consumer.
 /// Pixel storage remains shared; this does not copy the image.
@@ -144,7 +147,10 @@ impl WaylandServer {
         let state = State {
             compositor: CompositorState::new::<State>(&display.handle()),
             shm: ShmState::new::<State>(&display.handle(), []),
-            xdg_shell: XdgShellState::new_with_capabilities::<State>(&display.handle(), []),
+            xdg_shell: XdgShellState::new_with_capabilities::<State>(
+                &display.handle(),
+                [WmCapabilities::Maximize, WmCapabilities::Fullscreen],
+            ),
             _output_manager: smithay::wayland::output::OutputManagerState::new_with_xdg_output::<
                 State,
             >(&display.handle()),
@@ -402,6 +408,7 @@ impl CompositorHandler for State {
         on_commit_buffer_handler::<Self>(surface);
         self.commit_window(surface);
         self.commit_resize(surface);
+        self.commit_mode(surface);
         self.commit_popup(surface);
         self.refresh_input_popup();
         self.cursor_commit(surface);

@@ -278,15 +278,9 @@ fn all_resize_edges_anchor_committed_geometry_and_ack_alone_does_not_resize() {
         button(&mut server, 0x110, ButtonState::Released);
         client.sync(&mut server);
         assert!(!latest(&native).2);
-        assert!(
-            native
-                .events
-                .lock()
-                .unwrap()
-                .capabilities
-                .iter()
-                .all(Vec::is_empty)
-        );
+        for capabilities in &native.events.lock().unwrap().capabilities {
+            super::mode::assert_capabilities(capabilities);
+        }
     }
 }
 

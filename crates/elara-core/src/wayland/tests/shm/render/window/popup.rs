@@ -666,7 +666,7 @@ fn compose_popup(
     renderer: &mut PixmanRenderer,
     id: &PopupId,
 ) -> (
-    Vec<smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<PixmanRenderer>>,
+    Vec<crate::wayland::SceneElement<PixmanRenderer>>,
     FrameCallbacks,
     FrameCallbacks,
 ) {

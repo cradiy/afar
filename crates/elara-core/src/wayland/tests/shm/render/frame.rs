@@ -37,7 +37,7 @@ impl Dispatch<wl_callback::WlCallback, FrameRequest> for Probe {
 }
 
 impl TestClient {
-    fn request_frame(
+    pub(super) fn request_frame(
         &self,
         surface: &wl_surface::WlSurface,
         sequence: u32,
