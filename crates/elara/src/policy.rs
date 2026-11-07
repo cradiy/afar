@@ -1,5 +1,5 @@
 use elara_core::wayland::{WaylandServer, WindowId, WindowMode};
-use smithay::utils::{Logical, Rectangle};
+use smithay::utils::{Logical, Point, Rectangle, Size};
 
 use crate::commands::{self, Command, Shortcut, Shortcuts};
 
@@ -108,20 +108,10 @@ impl FloatingPolicy {
             }
             let current = window.location().unwrap();
             let size = window.geometry().unwrap().size;
-            let position = (
-                current.x.clamp(
-                    output.location.x,
-                    output.location.x + (area.w - size.w).max(0),
-                ),
-                current.y.clamp(
-                    output.location.y,
-                    output.location.y + (area.h - size.h).max(0),
-                ),
-            )
-                .into();
+            let position = reachable_position(Rectangle::new(output.location, area), size, current);
             // A mode transition can still reject a move. Keep its recovery
             // pending until the client commits that transition.
-            position != current && !server.place_window(id, position)
+            position != current && !commands::execute(server, Command::Move(id.clone(), position))
         });
     }
 
@@ -129,6 +119,24 @@ impl FloatingPolicy {
         let mut changed = false;
         while let Some(invocation) = self.shortcuts.next() {
             match invocation.operation {
+                Shortcut::Move(delta) => {
+                    let Some(window) = server.window(&invocation.target) else {
+                        continue;
+                    };
+                    let (Some(bounds), Some(current), Some(geometry)) =
+                        (self.bounds, window.location(), window.geometry())
+                    else {
+                        continue;
+                    };
+                    let requested = (
+                        current.x.saturating_add(delta.x),
+                        current.y.saturating_add(delta.y),
+                    )
+                        .into();
+                    let position = reachable_position(bounds, geometry.size, requested);
+                    changed |=
+                        commands::execute(server, Command::Move(invocation.target, position));
+                }
                 Shortcut::Close => {
                     changed |= commands::execute(server, Command::Close(invocation.target))
                 }
@@ -154,6 +162,22 @@ impl FloatingPolicy {
         }
         changed
     }
+}
+
+fn reachable_position(
+    bounds: Rectangle<i32, Logical>,
+    size: Size<i32, Logical>,
+    requested: Point<i32, Logical>,
+) -> Point<i32, Logical> {
+    (
+        requested
+            .x
+            .clamp(bounds.loc.x, bounds.loc.x + (bounds.size.w - size.w).max(0)),
+        requested
+            .y
+            .clamp(bounds.loc.y, bounds.loc.y + (bounds.size.h - size.h).max(0)),
+    )
+        .into()
 }
 
 pub(super) fn focus_click(server: &mut WaylandServer) {

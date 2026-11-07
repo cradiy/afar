@@ -1,11 +1,15 @@
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
 use elara_core::wayland::{KeyboardAction, WaylandServer, WindowId};
-use smithay::input::keyboard::xkb::keysyms;
+use smithay::{
+    input::keyboard::xkb::keysyms,
+    utils::{Logical, Point},
+};
 
 pub(super) enum Command {
     Focus(WindowId),
     Close(WindowId),
+    Move(WindowId, Point<i32, Logical>),
 }
 
 pub(super) fn execute(server: &mut WaylandServer, command: Command) -> bool {
@@ -19,6 +23,16 @@ pub(super) fn execute(server: &mut WaylandServer, command: Command) -> bool {
             }
         }
         Command::Close(target) => server.close_window(&target),
+        Command::Move(target, position) => {
+            if server.pointer_grabbed()
+                || server
+                    .window(&target)
+                    .is_some_and(|window| window.is_resizing())
+            {
+                return false;
+            }
+            server.place_window(&target, position)
+        }
     }
 }
 
@@ -26,6 +40,7 @@ pub(super) enum Shortcut {
     Next,
     Previous,
     Close,
+    Move(Point<i32, Logical>),
 }
 
 pub(super) struct Invocation {
@@ -53,6 +68,10 @@ impl Shortcuts {
                 keysyms::KEY_F6 if mods.shift => Shortcut::Previous,
                 keysyms::KEY_F6 => Shortcut::Next,
                 keysyms::KEY_F4 if !mods.shift => Shortcut::Close,
+                keysyms::KEY_Left if mods.shift => Shortcut::Move((-32, 0).into()),
+                keysyms::KEY_Right if mods.shift => Shortcut::Move((32, 0).into()),
+                keysyms::KEY_Up if mods.shift => Shortcut::Move((0, -32).into()),
+                keysyms::KEY_Down if mods.shift => Shortcut::Move((0, 32).into()),
                 _ => return KeyboardAction::Forward,
             };
             let Some(target) = target else {

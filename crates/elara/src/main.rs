@@ -13,7 +13,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[command(
     version,
     about = "Run an Elara nested Wayland session",
-    after_help = "Window shortcuts:\n  Alt+F6        Focus next window\n  Alt+Shift+F6  Focus previous window\n  Alt+F4        Request window close\n  Alt+Shift+F12 Toggle the focused surface's shortcut inhibitor"
+    after_help = "Window shortcuts:\n  Alt+F6          Focus next window\n  Alt+Shift+F6    Focus previous window\n  Alt+F4          Request window close\n  Alt+Shift+Arrow Move the floating window by 32 logical pixels\n  Alt+Shift+F12   Toggle the focused surface's shortcut inhibitor"
 )]
 struct Arguments {
     /// Absolute path of the Wayland listening socket

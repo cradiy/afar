@@ -16,7 +16,10 @@ use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fs::{MemfdFlags, memfd_create},
 };
-use smithay::backend::input::{ButtonState, InputTime};
+use smithay::{
+    backend::input::{ButtonState, InputTime, KeyState},
+    input::keyboard::Keycode,
+};
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop,
     protocol::{
@@ -33,6 +36,8 @@ use wayland_protocols::{
 };
 
 use super::*;
+
+mod movement;
 
 #[derive(Default)]
 struct Probe {
@@ -281,6 +286,15 @@ fn output(server: &mut WaylandServer, size: (i32, i32), scale: f64) {
     });
 }
 
+fn chord(server: &mut WaylandServer, policy: &mut FloatingPolicy, keys: &[u32]) {
+    for state in [KeyState::Pressed, KeyState::Released] {
+        for key in keys {
+            server.keyboard_key(Keycode::new(key + 8), state, InputTime::now());
+            policy.dispatch_shortcuts(server);
+        }
+    }
+}
+
 #[test]
 fn output_shrink_recovers_existing_windows_without_changing_focus_or_stacking() {
     let mut server = WaylandServer::new().unwrap();
@@ -427,15 +441,6 @@ fn output_recovery_waits_for_grabs_resize_commits_and_floating_restore() {
 
 #[test]
 fn reserved_override_restores_window_navigation_and_reenables_inhibition_on_user_request() {
-    use smithay::{backend::input::KeyState, input::keyboard::Keycode};
-    fn chord(server: &mut WaylandServer, policy: &mut FloatingPolicy, keys: &[u32]) {
-        for state in [KeyState::Pressed, KeyState::Released] {
-            for key in keys {
-                server.keyboard_key(Keycode::new(key + 8), state, InputTime::now());
-                policy.dispatch_shortcuts(server);
-            }
-        }
-    }
     let mut server = WaylandServer::new().unwrap();
     let mut policy = FloatingPolicy::new(&mut server);
     output(&mut server, (1000, 700), 1.);
