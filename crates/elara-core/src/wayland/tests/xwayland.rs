@@ -469,6 +469,7 @@ fn dropping_a_running_server_reaps_before_retiring_process_resources() {
     drop(client_socket);
 }
 
+#[track_caller]
 pub(super) fn until(
     loop_: &mut EventLoop<Vec<WaylandEvent>>,
     source: &Dispatcher<'static, WaylandSource, Vec<WaylandEvent>>,
@@ -495,7 +496,7 @@ fn scene_pixel(
         allocator::Fourcc,
         renderer::{Bind, Color32F, ExportMem, Offscreen},
     };
-    // Visible transient windows also need callbacks to keep XWayland drawing.
+    // Pace the complete scene, including the client cursor and transients.
     let size = server.output_configuration().unwrap().size;
     let buffer_size = (size.w, size.h).into();
     let elements = server
@@ -520,10 +521,7 @@ fn scene_pixel(
         )
         .unwrap();
     result.sync.wait().unwrap();
-    let callbacks: Vec<_> = server
-        .stacked_windows()
-        .map(|window| server.capture_frame_callbacks(window.surface_id(), &result.states))
-        .collect();
+    let callbacks = server.capture_scene_frame_callbacks(&result.states);
     for callbacks in callbacks {
         server.send_frame_callbacks(
             callbacks,
@@ -539,11 +537,10 @@ fn scene_pixel(
         )
         .unwrap();
     let bytes = renderer.map_texture(&mapping).unwrap();
-    u32::from_ne_bytes(
-        bytes[((20 * size.w + 20) * 4) as usize..((20 * size.w + 20) * 4 + 4) as usize]
-            .try_into()
-            .unwrap(),
-    )
+    // The pointer is at (20, 20); its asynchronous cursor must not cover the probe.
+    let sample = (50, 30);
+    let offset = ((sample.1 * size.w + sample.0) * 4) as usize;
+    u32::from_ne_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }
 
 #[test]
@@ -920,6 +917,10 @@ fn installed_x11_windows_share_scene_and_retire_each_surface_association() {
     };
     until(&mut loop_, &source, |server| {
         server.window(&id).unwrap().geometry().unwrap().size == (70, 40).into()
+    });
+    until(&mut loop_, &source, |server| {
+        matches!(server.cursor_image(), CursorImage::Surface { surface, .. }
+            if server.surface_content(surface).is_some())
     });
     let mut renderer = smithay::backend::renderer::pixman::PixmanRenderer::new().unwrap();
     until(&mut loop_, &source, |server| {
