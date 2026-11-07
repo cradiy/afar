@@ -34,11 +34,13 @@ use smithay::{
 
 mod frame;
 mod render;
+mod scene;
 mod source;
 mod transport;
 mod window;
 
 pub use frame::FrameCallbacks;
+pub use scene::WindowHit;
 pub use source::{WaylandEvent, WaylandSource};
 pub use window::{Window, WindowId};
 
@@ -79,6 +81,7 @@ impl WaylandServer {
             xdg_shell: XdgShellState::new_with_capabilities::<State>(&display.handle(), []),
             surfaces: HashMap::new(),
             windows: HashMap::new(),
+            stacking: Vec::new(),
             output_update: false,
         };
         Ok(Self {
@@ -224,6 +227,8 @@ struct State {
     xdg_shell: XdgShellState,
     surfaces: HashMap<ObjectId, WlSurface>,
     windows: HashMap<ObjectId, Window>,
+    // Back to front; only mapped windows with an accepted placement.
+    stacking: Vec<WindowId>,
     output_update: bool,
 }
 

@@ -218,9 +218,12 @@ delegate_noop!(Probe: ignore wl_shm::WlShm);
 delegate_noop!(Probe: wl_shm_pool::WlShmPool);
 delegate_noop!(Probe: wl_surface::WlSurface);
 
+const RGBW: [u32; 4] = [0xff0000ff, 0xff00ff00, 0xffff0000, 0xffffffff];
+
 fn check_gpu_pixels(
     renderer: &mut GlesRenderer,
     elements: &[WaylandSurfaceRenderElement<GlesRenderer>],
+    expected: [u32; 4],
 ) {
     let mut texture: GlesTexture = renderer
         .create_buffer(Fourcc::Abgr8888, (4, 1).into())
@@ -259,7 +262,7 @@ fn check_gpu_pixels(
         .copied()
         .map(u32::from_ne_bytes)
         .collect();
-    assert_eq!(pixels, [0xff0000ff, 0xff00ff00, 0xffff0000, 0xffffffff]);
+    assert_eq!(pixels, expected);
 }
 
 struct Runtime {
@@ -493,15 +496,11 @@ fn main() {
     surface.commit();
     client.sync(&mut server);
     let id = server.surfaces().next().unwrap().id();
+    assert!(server.place_window(&window_id, (0, 0).into()));
     let elements = server
-        .window_render_elements(
-            &window_id,
-            runtime.output.renderer(),
-            (0.0, 0.0).into(),
-            1.0.into(),
-        )
+        .scene_render_elements(runtime.output.renderer(), (0, 0).into(), 1.0.into())
         .unwrap();
-    check_gpu_pixels(runtime.output.renderer(), &elements);
+    check_gpu_pixels(runtime.output.renderer(), &elements, RGBW);
 
     let clear = Color32F::new(0.0, 0.0, 0.0, 1.0);
     let first = render_scene(&mut runtime, &elements, clear);
@@ -532,14 +531,9 @@ fn main() {
     );
     assert_eq!(releases.load(Ordering::Relaxed), 0);
     let elements = retire_scene(&mut event_loop, &mut runtime, first.sync, elements);
-    check_gpu_pixels(runtime.output.renderer(), &elements);
+    check_gpu_pixels(runtime.output.renderer(), &elements, RGBW);
     let fresh = server
-        .window_render_elements(
-            &window_id,
-            runtime.output.renderer(),
-            (0.0, 0.0).into(),
-            1.0.into(),
-        )
+        .scene_render_elements(runtime.output.renderer(), (0, 0).into(), 1.0.into())
         .unwrap();
     let fresh_texture_id = with_renderer_surface_state(server.surface(&id).unwrap(), |state| {
         state.texture(context.clone()).unwrap().tex_id()
@@ -556,7 +550,7 @@ fn main() {
         "old context cache still owns the texture"
     );
     drop(old_texture);
-    check_gpu_pixels(runtime.output.renderer(), &fresh);
+    check_gpu_pixels(runtime.output.renderer(), &fresh, RGBW);
     server.clear_render_cache(&mut cpu).unwrap();
     drop(cpu_element);
     assert_eq!(
@@ -567,7 +561,7 @@ fn main() {
     );
     let elements = fresh;
     let mut elements = settle_output(&mut event_loop, &mut runtime, elements, clear);
-    check_gpu_pixels(runtime.output.renderer(), &elements);
+    check_gpu_pixels(runtime.output.renderer(), &elements, RGBW);
     let after_offscreen = render_scene(&mut runtime, &elements, clear);
     elements = retire_scene(
         &mut event_loop,
@@ -624,6 +618,128 @@ fn main() {
     elements = retire_scene(&mut event_loop, &mut runtime, recovered.sync, elements);
     elements = settle_output(&mut event_loop, &mut runtime, elements, clear);
 
+    // Compose a second real native client through the managed scene, then raise
+    // and move it without changing either client's committed content.
+    let mut overlay_client = Client::connect(&mut server);
+    let overlay_surface = overlay_client
+        .probe
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&overlay_client.queue.handle(), ());
+    let overlay_xdg = overlay_client.probe.xdg.as_ref().unwrap().get_xdg_surface(
+        &overlay_surface,
+        &overlay_client.queue.handle(),
+        (),
+    );
+    let overlay_top = overlay_xdg.get_toplevel(&overlay_client.queue.handle(), ());
+    overlay_surface.commit();
+    overlay_client.sync(&mut server);
+    overlay_xdg.ack_configure(*overlay_client.probe.configures.last().unwrap());
+    let overlay_pool = overlay_client.probe.shm.as_ref().unwrap().create_pool(
+        file.as_fd(),
+        16,
+        &overlay_client.queue.handle(),
+        (),
+    );
+    let overlay_buffer = overlay_pool.create_buffer(
+        0,
+        1,
+        1,
+        4,
+        wl_shm::Format::Xrgb8888,
+        &overlay_client.queue.handle(),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    overlay_pool.destroy();
+    overlay_surface.attach(Some(&overlay_buffer), 0, 0);
+    overlay_surface.commit();
+    overlay_client.sync(&mut server);
+    let overlay_id = server
+        .windows()
+        .find(|window| window.id() != &window_id)
+        .unwrap()
+        .id()
+        .clone();
+    assert!(server.place_window(&overlay_id, (1, 0).into()));
+    let overlay = server
+        .scene_render_elements(runtime.output.renderer(), (0, 0).into(), 1.0.into())
+        .unwrap();
+    check_gpu_pixels(
+        runtime.output.renderer(),
+        &overlay,
+        [RGBW[0], RGBW[0], RGBW[2], RGBW[3]],
+    );
+    assert_eq!(
+        server.window_under((1.5, 0.5).into()).unwrap().window,
+        overlay_id
+    );
+    if runtime.schedule.request_update() {
+        runtime.output.window().request_redraw();
+    }
+    let frame = render_scene(&mut runtime, &overlay, clear);
+    assert!(frame.submitted);
+    drop(retire_scene(
+        &mut event_loop,
+        &mut runtime,
+        frame.sync,
+        overlay,
+    ));
+    assert!(server.raise_window(&window_id));
+    let raised = server
+        .scene_render_elements(runtime.output.renderer(), (0, 0).into(), 1.0.into())
+        .unwrap();
+    check_gpu_pixels(runtime.output.renderer(), &raised, RGBW);
+    assert_eq!(
+        server.window_under((1.5, 0.5).into()).unwrap().window,
+        window_id
+    );
+    if runtime.schedule.request_update() {
+        runtime.output.window().request_redraw();
+    }
+    let frame = render_scene(&mut runtime, &raised, clear);
+    assert!(frame.submitted);
+    drop(retire_scene(
+        &mut event_loop,
+        &mut runtime,
+        frame.sync,
+        raised,
+    ));
+    assert!(server.raise_window(&overlay_id));
+    assert!(server.place_window(&overlay_id, (2, 0).into()));
+    let moved = server
+        .scene_render_elements(runtime.output.renderer(), (0, 0).into(), 1.0.into())
+        .unwrap();
+    check_gpu_pixels(
+        runtime.output.renderer(),
+        &moved,
+        [RGBW[0], RGBW[1], RGBW[0], RGBW[3]],
+    );
+    if runtime.schedule.request_update() {
+        runtime.output.window().request_redraw();
+    }
+    let frame = render_scene(&mut runtime, &moved, clear);
+    assert!(frame.submitted);
+    drop(retire_scene(
+        &mut event_loop,
+        &mut runtime,
+        frame.sync,
+        moved,
+    ));
+    overlay_top.destroy();
+    overlay_xdg.destroy();
+    overlay_surface.destroy();
+    overlay_client.sync(&mut server);
+    overlay_buffer.destroy();
+    overlay_client.sync(&mut server);
+    assert_eq!(server.stacked_windows().len(), 1);
+    if runtime.schedule.request_update() {
+        runtime.output.window().request_redraw();
+    }
+    let frame = render_scene(&mut runtime, &elements, clear);
+    elements = retire_scene(&mut event_loop, &mut runtime, frame.sync, elements);
+    elements = settle_output(&mut event_loop, &mut runtime, elements, clear);
+
     // Inject the zero-size boundary because Wayland hosts can clamp their
     // windows to a positive minimum instead of delivering a zero-size configure.
     let geometry = runtime.output.geometry();
@@ -671,12 +787,7 @@ fn main() {
     assert!(server.surface_content(&id).is_none());
     assert_eq!(releases.load(Ordering::Relaxed), 0);
     let empty = server
-        .window_render_elements(
-            &window_id,
-            runtime.output.renderer(),
-            (0.0, 0.0).into(),
-            1.0.into(),
-        )
+        .scene_render_elements(runtime.output.renderer(), (0, 0).into(), 1.0.into())
         .unwrap();
     let unmapped = render_scene(&mut runtime, &empty, clear);
     let empty = retire_scene(&mut event_loop, &mut runtime, unmapped.sync, empty);
@@ -689,9 +800,17 @@ fn main() {
     // Join protocol notifications to the real host's redraw source. The fixture
     // above has already rendered the completed unmap.
     server.take_output_update();
+    let placement_id = window_id.clone();
     let dispatcher = Dispatcher::new(
         WaylandSource::new(server).unwrap(),
-        |event, _, runtime: &mut Runtime| {
+        move |event, server, runtime: &mut Runtime| {
+            if server
+                .window(&placement_id)
+                .is_some_and(|window| window.is_mapped() && window.location().is_none())
+            {
+                server.place_window(&placement_id, (0, 0).into());
+                server.take_output_update();
+            }
             if event.output_update {
                 runtime.output_updates += 1;
                 if runtime.schedule.request_update() {
@@ -730,12 +849,7 @@ fn main() {
     let remapped = dispatcher
         .as_source_ref()
         .server()
-        .window_render_elements(
-            &window_id,
-            runtime.output.renderer(),
-            (0.0, 0.0).into(),
-            1.0.into(),
-        )
+        .scene_render_elements(runtime.output.renderer(), (0, 0).into(), 1.0.into())
         .unwrap();
     let frame = render_scene(&mut runtime, &remapped, clear);
     let callbacks = dispatcher
@@ -868,6 +982,6 @@ fn main() {
     drop(dispatcher);
     drop(runtime);
     println!(
-        "passed: xdg-shell toplevel handshake, remap and close, SHM GPU pixels, targeted renderer cache eviction, offscreen buffer-age preservation, single-frame admission, asynchronous completion, host resize while in flight, failed-draw recovery, callback snapshot pacing, idle, injected zero-size suspend/resume and close, protocol-driven redraw and teardown"
+        "passed: managed two-client placement, stacking and hit targets, xdg-shell toplevel handshake, remap and close, SHM GPU pixels, targeted renderer cache eviction, offscreen buffer-age preservation, single-frame admission, asynchronous completion, host resize while in flight, failed-draw recovery, callback snapshot pacing, idle, injected zero-size suspend/resume and close, protocol-driven redraw and teardown"
     );
 }

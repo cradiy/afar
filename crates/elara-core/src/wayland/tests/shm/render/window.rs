@@ -3,6 +3,8 @@ use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surfa
 
 use super::*;
 
+mod scene;
+
 #[derive(Default)]
 struct Events {
     serials: Vec<u32>,

@@ -10,7 +10,7 @@ use smithay::{
     wayland::compositor::{SurfaceData, TraversalAction, with_states, with_surface_tree_downward},
 };
 
-use super::{ObjectId, WaylandServer};
+use super::{ObjectId, WaylandServer, WlSurface};
 
 impl WaylandServer {
     /// Evicts this context's surface imports and renderer-owned caches without
@@ -79,6 +79,22 @@ impl WaylandServer {
             return Ok(Vec::new());
         };
         let mut elements = Vec::new();
+        self.append_surface_tree_render_elements(root, renderer, location, scale, &mut elements)?;
+        Ok(elements)
+    }
+
+    pub(super) fn append_surface_tree_render_elements<R>(
+        &self,
+        root: &WlSurface,
+        renderer: &mut R,
+        location: Point<f64, Physical>,
+        scale: Scale<f64>,
+        elements: &mut Vec<WaylandSurfaceRenderElement<R>>,
+    ) -> Result<(), R::Error>
+    where
+        R: Renderer + ImportAll,
+        R::TextureId: Clone + 'static,
+    {
         let mut error = None;
         let failed = Cell::new(false);
         with_surface_tree_downward(
@@ -117,7 +133,7 @@ impl WaylandServer {
         );
         match error {
             Some(error) => Err(error),
-            None => Ok(elements),
+            None => Ok(()),
         }
     }
 }

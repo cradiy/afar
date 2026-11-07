@@ -20,18 +20,19 @@ use super::{ObjectId, Resource, State, WaylandServer, WlSurface};
 /// Recreating a role on the same wl_surface creates a different window identity.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WindowId {
-    surface: ObjectId,
+    pub(super) surface: ObjectId,
     role: ObjectId,
 }
 
 /// One native toplevel. Protocol configure state and committed buffers remain
-/// owned by Smithay; this record owns only the managed mapping state.
+/// owned by Smithay; this record owns mapping, placement, and parent membership.
 #[derive(Debug)]
 pub struct Window {
-    id: WindowId,
-    native: ToplevelSurface,
-    mapped: bool,
-    parent: Option<WindowId>,
+    pub(super) id: WindowId,
+    pub(super) native: ToplevelSurface,
+    pub(super) mapped: bool,
+    pub(super) parent: Option<WindowId>,
+    pub(super) location: Option<Point<i32, Logical>>,
 }
 
 impl Window {
@@ -156,6 +157,7 @@ impl WaylandServer {
 impl State {
     pub(super) fn remove_window(&mut self, surface: &ObjectId) {
         if let Some(window) = self.windows.remove(surface) {
+            self.stacking.retain(|id| id != &window.id);
             self.reparent_children(&window.id, window.parent);
         }
     }
@@ -201,8 +203,10 @@ impl State {
             window.native.send_configure();
         }
         if was_mapped && !window.mapped {
+            window.location = None;
             let id = window.id.clone();
             let parent = window.parent.take();
+            self.stacking.retain(|entry| entry != &id);
             self.reparent_children(&id, parent);
         }
     }
@@ -231,6 +235,7 @@ impl XdgShellHandler for State {
                 native,
                 mapped: false,
                 parent: None,
+                location: None,
             },
         );
     }
@@ -273,6 +278,7 @@ impl XdgShellHandler for State {
             .get_mut(&native.wl_surface().id())
             .expect("native role is registered")
             .parent = parent;
+        self.raise_window_branch(&native.wl_surface().id());
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {

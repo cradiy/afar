@@ -1,0 +1,375 @@
+use crate::composition::{OutputCompositor, OutputGeometry};
+use smithay::utils::{Logical, Point, Scale};
+use wayland_client::protocol::wl_region;
+
+use super::*;
+
+delegate_noop!(Probe: wl_region::WlRegion);
+
+const RED: u32 = 0xffff0000;
+const GREEN: u32 = 0xff00ff00;
+const BLUE: u32 = 0xff0000ff;
+const WHITE: u32 = 0xffffffff;
+const BLACK: u32 = 0xff000000;
+
+struct Canvas {
+    renderer: PixmanRenderer,
+    image: Image<'static, 'static>,
+    output: OutputCompositor,
+    origin: Point<i32, Logical>,
+    scale: Scale<f64>,
+    age: usize,
+}
+
+impl Canvas {
+    fn new(size: (i32, i32), origin: (i32, i32), scale: f64) -> Self {
+        let mut renderer = PixmanRenderer::new().unwrap();
+        let image = renderer
+            .create_buffer(Fourcc::Argb8888, size.into())
+            .unwrap();
+        Self {
+            renderer,
+            image,
+            output: OutputCompositor::new(OutputGeometry {
+                size: size.into(),
+                scale: scale.into(),
+                transform: Transform::Normal,
+            }),
+            origin: origin.into(),
+            scale: scale.into(),
+            age: 0,
+        }
+    }
+
+    fn draw(&mut self, server: &WaylandServer) -> (Vec<u32>, bool) {
+        let elements = server
+            .scene_render_elements(&mut self.renderer, self.origin, self.scale)
+            .unwrap();
+        let mut target = self.renderer.bind(&mut self.image).unwrap();
+        let result = self
+            .output
+            .render(
+                &mut self.renderer,
+                &mut target,
+                self.age,
+                &elements,
+                Color32F::new(0.0, 0.0, 0.0, 1.0),
+            )
+            .unwrap();
+        let changed = result.damage.is_some();
+        result.sync.wait().unwrap();
+        drop(target);
+        self.age = 1;
+        (read_pixels(&mut self.renderer, &mut self.image), changed)
+    }
+}
+
+fn solid(client: &TestClient, size: (i32, i32), color: u32) -> TestBuffer {
+    let buffer = client.buffer(size.0, size.1, wl_shm::Format::Xrgb8888);
+    write_pixels(&buffer.file, 0, &vec![color; (size.0 * size.1) as usize]);
+    buffer
+}
+
+fn order(server: &WaylandServer) -> Vec<WindowId> {
+    server
+        .stacked_windows()
+        .map(|window| window.id().clone())
+        .collect()
+}
+
+#[test]
+fn placement_stacking_damage_and_lifecycle_agree_for_overlapping_clients() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut first = TestClient::connect(&mut server);
+    let mut second = TestClient::connect(&mut server);
+    let red = Native::new(&first);
+    let blue = Native::new(&second);
+    let red_buffer = solid(&first, (3, 1), RED);
+    let blue_buffer = solid(&second, (2, 1), BLUE);
+    red.map(&mut first, &mut server, &red_buffer);
+    blue.map(&mut second, &mut server, &blue_buffer);
+    let red_id = red.id(&server, &first);
+    let blue_id = blue.id(&server, &second);
+    let mut canvas = Canvas::new((5, 1), (0, 0), 1.0);
+    assert_eq!(canvas.draw(&server).0, [BLACK; 5]);
+    assert!(server.window_under((1.5, 0.5).into()).is_none());
+    assert!(server.place_window(&red_id, (0, 0).into()));
+    assert!(server.place_window(&blue_id, (1, 0).into()));
+    assert_eq!(canvas.draw(&server).0, [RED, BLUE, BLUE, BLACK, BLACK]);
+    let hit = server.window_under((1.25, 0.5).into()).unwrap();
+    assert_eq!(hit.window, blue_id);
+    assert_eq!(hit.position, (0.25, 0.5).into());
+    assert!(server.raise_window(&red_id));
+    assert_eq!(canvas.draw(&server).0, [RED, RED, RED, BLACK, BLACK]);
+    assert_eq!(
+        server.window_under((1.25, 0.5).into()).unwrap().window,
+        red_id
+    );
+    assert!(server.place_window(&red_id, (2, 0).into()));
+    assert_eq!(order(&server), [red_id.clone(), blue_id.clone()]);
+    assert_eq!(canvas.draw(&server).0, [BLACK, BLUE, RED, RED, RED]);
+    assert_eq!(
+        server.window_under((1.25, 0.5).into()).unwrap().window,
+        blue_id
+    );
+    assert_eq!(
+        server.window_under((2.25, 0.5).into()).unwrap().window,
+        red_id
+    );
+    server.take_output_update();
+    assert!(!server.place_window(&red_id, (2, 0).into()));
+    assert!(!server.raise_window(&red_id));
+    assert!(!server.take_output_update());
+    assert!(!canvas.draw(&server).1);
+
+    first.disconnect(&mut server);
+    assert!(!server.place_window(&red_id, (0, 0).into()));
+    assert!(!server.raise_window(&red_id));
+    assert_eq!(canvas.draw(&server).0, [BLACK, BLUE, BLUE, BLACK, BLACK]);
+    blue.surface.attach(None, 0, 0);
+    blue.surface.commit();
+    second.sync(&mut server);
+    assert!(order(&server).is_empty());
+    assert!(!server.place_window(&blue_id, (0, 0).into()));
+    assert_eq!(canvas.draw(&server).0, [BLACK; 5]);
+    blue.map(&mut second, &mut server, &blue_buffer);
+    assert_eq!(canvas.draw(&server).0, [BLACK; 5]);
+    assert!(server.place_window(&blue_id, (0, 0).into()));
+    assert_eq!(canvas.draw(&server).0, [BLUE, BLUE, BLACK, BLACK, BLACK]);
+    blue.top.destroy();
+    second.sync(&mut server);
+    assert_eq!(canvas.draw(&server).0, [BLACK; 5]);
+    assert!(order(&server).is_empty());
+    server.shutdown().unwrap();
+    assert!(order(&server).is_empty());
+}
+
+#[test]
+fn raising_and_late_placement_preserve_transient_ancestor_order() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut client = TestClient::connect(&mut server);
+    let grand = Native::new(&client);
+    let parent = Native::new(&client);
+    let child = Native::new(&client);
+    let other = Native::new(&client);
+    let grand_buffer = solid(&client, (3, 1), RED);
+    let parent_buffer = solid(&client, (2, 1), BLUE);
+    let child_buffer = solid(&client, (1, 1), GREEN);
+    let other_buffer = solid(&client, (4, 1), WHITE);
+    grand.map(&mut client, &mut server, &grand_buffer);
+    parent.map(&mut client, &mut server, &parent_buffer);
+    child.map(&mut client, &mut server, &child_buffer);
+    other.map(&mut client, &mut server, &other_buffer);
+    let g = grand.id(&server, &client);
+    let p = parent.id(&server, &client);
+    let c = child.id(&server, &client);
+    let o = other.id(&server, &client);
+    parent.top.set_parent(Some(&grand.top));
+    child.top.set_parent(Some(&parent.top));
+    client.sync(&mut server);
+    for id in [&c, &g, &o, &p] {
+        server.place_window(id, (0, 0).into());
+    }
+    assert_eq!(order(&server), [c.clone(), p.clone(), o.clone(), g.clone()]);
+    let mut canvas = Canvas::new((4, 1), (0, 0), 1.0);
+    assert_eq!(canvas.draw(&server).0, [GREEN, BLUE, WHITE, WHITE]);
+    assert!(server.raise_window(&g));
+    assert_eq!(order(&server), [c.clone(), p.clone(), g.clone(), o.clone()]);
+    assert_eq!(canvas.draw(&server).0, [GREEN, BLUE, RED, WHITE]);
+    other.top.set_parent(Some(&grand.top));
+    client.sync(&mut server);
+    assert_eq!(order(&server), [o.clone(), c.clone(), p.clone(), g.clone()]);
+    assert_eq!(canvas.draw(&server).0, [WHITE; 4]);
+    assert!(server.raise_window(&p));
+    assert_eq!(canvas.draw(&server).0, [GREEN, BLUE, WHITE, WHITE]);
+    parent.surface.attach(None, 0, 0);
+    parent.surface.commit();
+    client.sync(&mut server);
+    assert_eq!(server.window(&c).unwrap().parent(), Some(&g));
+    assert_eq!(server.window(&c).unwrap().location(), Some((0, 0).into()));
+    assert_eq!(order(&server), [c.clone(), o.clone(), g.clone()]);
+    assert_eq!(canvas.draw(&server).0, [GREEN, WHITE, WHITE, WHITE]);
+    grand.top.destroy();
+    client.sync(&mut server);
+    assert!(server.window(&c).unwrap().parent().is_none());
+    assert!(server.window(&o).unwrap().parent().is_none());
+    assert_eq!(order(&server), [c, o]);
+}
+
+#[test]
+fn input_regions_and_subsurface_order_use_the_same_geometry_origin_as_rendering() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut client = TestClient::connect(&mut server);
+    let native = Native::new(&client);
+    let child = client.create_surface();
+    let role = client.subsurface(&child, &native.surface);
+    role.set_position(-1, 1);
+    let root_buffer = solid(&client, (3, 2), RED);
+    let child_buffer = solid(&client, (2, 1), BLUE);
+    child_buffer.attach(&child);
+    child.commit();
+    native.xdg.set_window_geometry(1, 0, 1, 2);
+    native.map(&mut client, &mut server, &root_buffer);
+    let id = native.id(&server, &client);
+    let root_id = server.window(&id).unwrap().surface_id().clone();
+    let child_id = client.server_surface(&server, &child).id();
+    server.place_window(&id, (10, 5).into());
+    let hit = server.window_under((8.5, 6.5).into()).unwrap();
+    assert_eq!(hit.surface, child_id);
+    assert_eq!(hit.position, (0.5, 0.5).into());
+    let hit = server.window_under((9.5, 5.5).into()).unwrap();
+    assert_eq!(hit.surface, root_id);
+    assert_eq!(hit.position, (0.5, 0.5).into());
+    let mut canvas = Canvas::new((4, 2), (8, 5), 1.0);
+    assert_eq!(
+        canvas.draw(&server).0,
+        [BLACK, RED, RED, RED, BLUE, BLUE, RED, RED]
+    );
+    let region = client
+        .probe
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_region(&client.queue.handle(), ());
+    region.add(1, 0, 1, 2);
+    native.surface.set_input_region(Some(&region));
+    native.surface.commit();
+    client.sync(&mut server);
+    assert!(server.window_under((9.5, 5.5).into()).is_none());
+    assert_eq!(
+        server.window_under((10.5, 5.5).into()).unwrap().surface,
+        root_id
+    );
+    region.subtract(1, 0, 1, 2);
+    child.set_input_region(Some(&region));
+    child.commit();
+    client.sync(&mut server);
+    assert_eq!(
+        server.window_under((8.5, 6.5).into()).unwrap().surface,
+        child_id
+    );
+    native.surface.commit();
+    client.sync(&mut server);
+    assert!(server.window_under((8.5, 6.5).into()).is_none());
+    assert!(
+        !canvas.draw(&server).1,
+        "input-only commits must not repaint pixels"
+    );
+    child.set_input_region(None);
+    child.commit();
+    role.set_position(1, 0);
+    native.surface.commit();
+    client.sync(&mut server);
+    assert_eq!(
+        server.window_under((10.5, 5.5).into()).unwrap().surface,
+        child_id
+    );
+    role.place_below(&native.surface);
+    native.surface.commit();
+    client.sync(&mut server);
+    assert_eq!(
+        server.window_under((10.5, 5.5).into()).unwrap().surface,
+        root_id
+    );
+    assert_eq!(
+        server.window_under((11.5, 5.5).into()).unwrap().surface,
+        child_id
+    );
+}
+
+#[test]
+fn geometry_clamping_buffer_transform_and_fractional_output_scale_share_coordinates() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut client = TestClient::connect(&mut server);
+    let native = Native::new(&client);
+    let buffer = solid(&client, (4, 2), RED);
+    native.surface.set_buffer_scale(2);
+    native.surface.set_buffer_transform(ClientTransform::_90);
+    native.xdg.set_window_geometry(0, 1, 4, 4);
+    native.map(&mut client, &mut server, &buffer);
+    let id = native.id(&server, &client);
+    assert_eq!(
+        server.window(&id).unwrap().geometry(),
+        Some(Rectangle::new((0, 1).into(), (1, 1).into()))
+    );
+    server.place_window(&id, (-2, -3).into());
+    let hit = server.window_under((-1.75, -3.75).into()).unwrap();
+    assert_eq!(hit.position, (0.25, 0.25).into());
+    assert!(server.window_under((-1.0, -3.0).into()).is_none());
+    let mut canvas = Canvas::new((8, 8), (-4, -6), 1.5);
+    let (pixels, _) = canvas.draw(&server);
+    let mut expected = vec![BLACK; 64];
+    for row in 3..6 {
+        expected[row * 8 + 3..row * 8 + 5].fill(RED);
+    }
+    assert_eq!(pixels, expected);
+    server.place_window(&id, (i32::MIN, i32::MIN).into());
+    assert_eq!(
+        server
+            .window_under((f64::from(i32::MIN) + 0.25, f64::from(i32::MIN) - 0.75).into())
+            .unwrap()
+            .position,
+        (0.25, 0.25).into()
+    );
+    server.place_window(&id, (-2, -3).into());
+    native.xdg.set_window_geometry(0, 0, 1, 1);
+    native.surface.commit();
+    client.sync(&mut server);
+    assert_eq!(
+        server.window(&id).unwrap().location(),
+        Some((-2, -3).into())
+    );
+    assert_eq!(
+        server.window_under((-1.75, -2.75).into()).unwrap().position,
+        (0.25, 0.25).into()
+    );
+    assert!(server.window_under((-1.75, -3.75).into()).is_none());
+}
+
+#[test]
+fn owner_placement_changes_wake_the_output_source_without_client_requests() {
+    use smithay::reexports::calloop::{Dispatcher, EventLoop, PostAction};
+    let mut server = WaylandServer::new().unwrap();
+    let mut client = TestClient::connect(&mut server);
+    let native = Native::new(&client);
+    let buffer = pixels(&client, 1);
+    native.map(&mut client, &mut server, &buffer);
+    let id = native.id(&server, &client);
+    server.take_output_update();
+    let mut event_loop = EventLoop::<Vec<WaylandEvent>>::try_new().unwrap();
+    let dispatcher = Dispatcher::new(
+        WaylandSource::new(server).unwrap(),
+        |event, _, updates: &mut Vec<_>| {
+            updates.push(event);
+            Ok(PostAction::Continue)
+        },
+    );
+    event_loop
+        .handle()
+        .register_dispatcher(dispatcher.clone())
+        .unwrap();
+    let mut updates = Vec::new();
+    dispatcher
+        .as_source_mut()
+        .server_mut()
+        .place_window(&id, (0, 0).into());
+    event_loop.dispatch(Duration::ZERO, &mut updates).unwrap();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].requests, 0);
+    assert!(updates[0].output_update);
+    updates.clear();
+    dispatcher
+        .as_source_mut()
+        .server_mut()
+        .place_window(&id, (3, 2).into());
+    event_loop.dispatch(Duration::ZERO, &mut updates).unwrap();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].requests, 0);
+    updates.clear();
+    dispatcher
+        .as_source_mut()
+        .server_mut()
+        .place_window(&id, (3, 2).into());
+    event_loop.dispatch(Duration::ZERO, &mut updates).unwrap();
+    assert!(updates.is_empty());
+}
