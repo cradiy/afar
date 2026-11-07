@@ -7,7 +7,7 @@ use smithay::{
 };
 use wayland_client::{
     WEnum,
-    protocol::{wl_keyboard, wl_pointer, wl_touch},
+    protocol::{wl_keyboard, wl_touch},
 };
 
 use super::*;
@@ -99,7 +99,6 @@ impl Dispatch<wl_keyboard::WlKeyboard, Events> for Probe {
     }
 }
 
-delegate_noop!(Probe: wl_pointer::WlPointer);
 delegate_noop!(Probe: wl_touch::WlTouch);
 
 fn bind(client: &mut TestClient, server: &mut WaylandServer) -> (wl_keyboard::WlKeyboard, Events) {
@@ -163,7 +162,10 @@ fn keyboard_handshake_focus_and_activation_route_only_to_the_explicit_target() {
     let (a, _a_buffer, a_id) = placed(&mut first, &mut server);
     let (b, _b_buffer, b_id) = placed(&mut second, &mut server);
     assert_eq!(first.probe.seat_name.as_deref(), Some("elara-seat0"));
-    assert_eq!(first.probe.seat_caps, Some(wl_seat::Capability::Keyboard));
+    assert_eq!(
+        first.probe.seat_caps,
+        Some(wl_seat::Capability::Keyboard | wl_seat::Capability::Pointer)
+    );
     let (_a_keyboard, a_events) = bind(&mut first, &mut server);
     let (_b_keyboard, b_events) = bind(&mut second, &mut server);
     let initial = take(&a_events);
@@ -426,7 +428,7 @@ fn keyboard_rebinding_sends_keymap_before_existing_focus_and_seat_release_preser
 }
 
 #[test]
-fn unadvertised_pointer_and_touch_requests_disconnect_only_the_offending_client() {
+fn unadvertised_touch_request_disconnects_only_the_offending_client() {
     let mut server = WaylandServer::new().unwrap();
     let mut healthy = TestClient::connect(&mut server);
     let (_native, _buffer, id) = placed(&mut healthy, &mut server);
@@ -434,14 +436,13 @@ fn unadvertised_pointer_and_touch_requests_disconnect_only_the_offending_client(
     server.set_keyboard_focus(Some(&id));
     healthy.sync(&mut server);
     take(&events);
-    for pointer in [true, false] {
+    {
         let mut bad = TestClient::connect(&mut server);
-        let seat = bad.probe.seat.as_ref().unwrap();
-        if pointer {
-            seat.get_pointer(&bad.queue.handle(), ());
-        } else {
-            seat.get_touch(&bad.queue.handle(), ());
-        }
+        bad.probe
+            .seat
+            .as_ref()
+            .unwrap()
+            .get_touch(&bad.queue.handle(), ());
         bad.connection.flush().unwrap();
         server.dispatch().unwrap();
         assert!(bad.queue.blocking_dispatch(&mut bad.probe).is_err());

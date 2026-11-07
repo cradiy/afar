@@ -51,6 +51,8 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 
 #[path = "nested_output/keyboard.rs"]
 mod keyboard;
+#[path = "nested_output/pointer.rs"]
+mod pointer;
 
 #[derive(Default)]
 struct Probe {
@@ -61,6 +63,7 @@ struct Probe {
     closed: bool,
     active: bool,
     keyboard: keyboard::KeyboardProbe,
+    pointer: pointer::PointerProbe,
 }
 
 struct Client {
@@ -285,6 +288,7 @@ struct Runtime {
     schedule: OutputSchedule,
     wayland: Option<Dispatcher<'static, WaylandSource, Self>>,
     host_focused: bool,
+    host_cursor_visible: bool,
 }
 
 // Enqueue a real client texture draw before injecting failure. The damage
@@ -445,6 +449,11 @@ fn main() {
                     .as_source_mut()
                     .server_mut()
                     .handle_keyboard_event(&event);
+                wayland.as_source_mut().server_mut().handle_pointer_event(
+                    &event,
+                    (0, 0).into(),
+                    runtime.output.geometry().scale,
+                );
             }
             if let WinitEvent::Focus(focused) = event {
                 runtime.host_focused = focused;
@@ -467,6 +476,7 @@ fn main() {
         schedule: OutputSchedule::new(),
         wayland: None,
         host_focused: false,
+        host_cursor_visible: true,
     };
     event_loop.dispatch(Duration::ZERO, &mut runtime).unwrap();
     let mut server = WaylandServer::new().unwrap();
@@ -835,6 +845,7 @@ fn main() {
                 server.place_window(&placement_id, (0, 0).into());
                 server.take_output_update();
             }
+            pointer::apply_host_cursor(server, runtime);
             if event.output_update {
                 runtime.output_updates += 1;
                 if runtime.schedule.request_update() {
@@ -924,6 +935,15 @@ fn main() {
         &dispatcher,
         &window_id,
     );
+    let pointer_buffer = pointer::check(
+        &mut event_loop,
+        &mut runtime,
+        &mut client,
+        &dispatcher,
+        &window_id,
+        &surface,
+        &xdg,
+    );
     let held_surface = dispatcher
         .as_source_ref()
         .server()
@@ -972,6 +992,8 @@ fn main() {
             .is_none()
     );
     assert!(!client.probe.keyboard.focused);
+    assert!(!client.probe.pointer.focused);
+    assert!(runtime.host_cursor_visible);
     assert!(!later_hint.load(Ordering::Relaxed));
     assert_eq!(dispatcher.as_source_ref().server().surfaces().len(), 0);
     let clear_scene = Vec::new();
@@ -1008,6 +1030,7 @@ fn main() {
     });
     assert_eq!(releases.load(Ordering::Relaxed), 2);
     buffer.destroy();
+    pointer_buffer.destroy();
     client.sync_with(|| {
         event_loop
             .dispatch(Duration::from_secs(2), &mut runtime)
@@ -1024,6 +1047,6 @@ fn main() {
     drop(dispatcher);
     drop(runtime);
     println!(
-        "passed: keyboard seat, explicit focus, activation and key cleanup, managed two-client placement, stacking and hit targets, xdg-shell toplevel handshake, remap and close, SHM GPU pixels, targeted renderer cache eviction, offscreen buffer-age preservation, single-frame admission, asynchronous completion, host resize while in flight, failed-draw recovery, callback snapshot pacing, idle, injected zero-size suspend/resume and close, protocol-driven redraw and teardown"
+        "passed: pointer routing, grabs, scroll and cursor pixels, keyboard seat, explicit focus, activation and key cleanup, managed two-client placement, stacking and hit targets, xdg-shell toplevel handshake, remap and close, SHM GPU pixels, targeted renderer cache eviction, offscreen buffer-age preservation, single-frame admission, asynchronous completion, host resize while in flight, failed-draw recovery, callback snapshot pacing, idle, injected zero-size suspend/resume and close, protocol-driven redraw and teardown"
     );
 }

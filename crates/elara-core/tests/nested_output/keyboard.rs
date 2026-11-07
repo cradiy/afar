@@ -33,8 +33,12 @@ impl Dispatch<wl_seat::WlSeat, ()> for Probe {
         match event {
             wl_seat::Event::Name { name } => assert_eq!(name, "elara-seat0"),
             wl_seat::Event::Capabilities { capabilities } => {
-                assert_eq!(capabilities, WEnum::Value(wl_seat::Capability::Keyboard));
+                assert_eq!(
+                    capabilities,
+                    WEnum::Value(wl_seat::Capability::Keyboard | wl_seat::Capability::Pointer)
+                );
                 probe.keyboard.resource = Some(seat.get_keyboard(qh, ()));
+                probe.pointer.resource = Some(seat.get_pointer(qh, ()));
             }
             _ => panic!("unexpected seat event"),
         }

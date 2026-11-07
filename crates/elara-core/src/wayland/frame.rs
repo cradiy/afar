@@ -11,16 +11,18 @@ use smithay::{
             SUBSURFACE_ROLE, SurfaceAttributes, SurfaceData, TraversalAction, get_parent, get_role,
             with_states, with_surface_tree_downward,
         },
+        seat::CURSOR_IMAGE_ROLE,
         shell::xdg::{XDG_POPUP_ROLE, XDG_TOPLEVEL_ROLE},
     },
 };
 
-use super::{ObjectId, WaylandServer, WindowId, WlSurface};
+use super::{CursorImage, ObjectId, WaylandServer, WindowId, WlSurface};
 
 #[derive(Debug, PartialEq, Eq)]
 enum FrameOwner {
     Unmanaged,
     Window(WindowId),
+    Cursor(ObjectId),
 }
 
 /// Callback boundaries belonging to one successful composition. Requests stay
@@ -143,6 +145,14 @@ fn frame_owner(server: &WaylandServer, surface: &WlSurface) -> Option<FrameOwner
                 owner = FrameOwner::Window(window.id().clone());
             }
             Some(XDG_POPUP_ROLE) => return None,
+            Some(CURSOR_IMAGE_ROLE) => {
+                if !server.state.pointer_present
+                    || !matches!(&server.state.cursor, CursorImage::Surface { surface, .. } if *surface == current.id())
+                {
+                    return None;
+                }
+                owner = FrameOwner::Cursor(current.id());
+            }
             Some(SUBSURFACE_ROLE) if parent.is_none() => return None,
             _ => (),
         }

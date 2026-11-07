@@ -258,6 +258,7 @@ impl XdgShellHandler for State {
             .is_some_and(|window| window.id.role == native.xdg_toplevel().id())
         {
             self.remove_window(&id);
+            self.refresh_pointer(smithay::backend::input::InputTime::now());
             self.output_update = true;
         }
     }
@@ -289,6 +290,7 @@ impl XdgShellHandler for State {
             .expect("native role is registered")
             .parent = parent;
         self.raise_window_branch(&native.wl_surface().id());
+        self.refresh_pointer(smithay::backend::input::InputTime::now());
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {

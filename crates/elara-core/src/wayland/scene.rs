@@ -36,7 +36,7 @@ impl Window {
         })
     }
 
-    fn surface_origin(&self) -> Point<f64, Logical> {
+    pub(super) fn surface_origin(&self) -> Point<f64, Logical> {
         self.location
             .expect("scene window has a placement")
             .to_f64()
@@ -52,11 +52,7 @@ impl WaylandServer {
     /// Placed windows in front-to-back order. Protocol mapping alone does not
     /// select a placement or insert a window into the scene.
     pub fn stacked_windows(&self) -> impl DoubleEndedIterator<Item = &Window> + ExactSizeIterator {
-        self.state
-            .stacking
-            .iter()
-            .rev()
-            .map(|id| self.window(id).expect("stacked window is registered"))
+        self.state.stacked_windows()
     }
 
     /// Accepts a placement for a mapped window. First placement inserts and
@@ -77,6 +73,8 @@ impl WaylandServer {
             self.state.raise_window_branch(&id.surface);
         }
         self.state.output_update = true;
+        self.state
+            .refresh_pointer(smithay::backend::input::InputTime::now());
         true
     }
 
@@ -89,7 +87,12 @@ impl WaylandServer {
         {
             return false;
         }
-        self.state.raise_window_branch(&id.surface)
+        let changed = self.state.raise_window_branch(&id.surface);
+        if changed {
+            self.state
+                .refresh_pointer(smithay::backend::input::InputTime::now());
+        }
+        changed
     }
 
     /// Imports the scene in front-to-back order. The output origin is desktop
@@ -107,6 +110,7 @@ impl WaylandServer {
         R::TextureId: Clone + 'static,
     {
         let mut elements = Vec::new();
+        self.append_cursor_elements(renderer, output_origin, scale, &mut elements)?;
         for window in self.stacked_windows() {
             let origin = (window.surface_origin() - output_origin.to_f64()).to_physical(scale);
             self.append_surface_tree_render_elements(
@@ -123,6 +127,18 @@ impl WaylandServer {
     /// Finds the frontmost placed surface whose committed input region contains
     /// this desktop logical point. Visual opacity does not imply input coverage.
     pub fn window_under(&self, point: Point<f64, Logical>) -> Option<WindowHit> {
+        self.state.window_under(point)
+    }
+}
+
+impl State {
+    fn stacked_windows(&self) -> impl DoubleEndedIterator<Item = &Window> + ExactSizeIterator {
+        self.stacking
+            .iter()
+            .rev()
+            .map(|id| &self.windows[&id.surface])
+    }
+    pub(super) fn window_under(&self, point: Point<f64, Logical>) -> Option<WindowHit> {
         for window in self.stacked_windows() {
             let point = point - window.surface_origin();
             if let Some((surface, origin)) = under_from_surface_tree(
@@ -140,9 +156,7 @@ impl WaylandServer {
         }
         None
     }
-}
 
-impl State {
     pub(super) fn raise_window_branch(&mut self, surface: &ObjectId) -> bool {
         let windows = &self.windows;
         let in_branch = |candidate: &WindowId| {

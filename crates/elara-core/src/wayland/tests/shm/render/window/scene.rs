@@ -12,7 +12,7 @@ const BLUE: u32 = 0xff0000ff;
 const WHITE: u32 = 0xffffffff;
 const BLACK: u32 = 0xff000000;
 
-struct Canvas {
+pub(super) struct Canvas {
     renderer: PixmanRenderer,
     image: Image<'static, 'static>,
     output: OutputCompositor,
@@ -22,8 +22,10 @@ struct Canvas {
 }
 
 impl Canvas {
-    fn new(size: (i32, i32), origin: (i32, i32), scale: f64) -> Self {
+    pub(super) fn new(size: (i32, i32), origin: (i32, i32), scale: f64) -> Self {
         let mut renderer = PixmanRenderer::new().unwrap();
+        renderer.upscale_filter(TextureFilter::Nearest).unwrap();
+        renderer.downscale_filter(TextureFilter::Nearest).unwrap();
         let image = renderer
             .create_buffer(Fourcc::Argb8888, size.into())
             .unwrap();
@@ -41,7 +43,7 @@ impl Canvas {
         }
     }
 
-    fn draw(&mut self, server: &WaylandServer) -> (Vec<u32>, bool) {
+    pub(super) fn draw(&mut self, server: &WaylandServer) -> (Vec<u32>, bool) {
         let elements = server
             .scene_render_elements(&mut self.renderer, self.origin, self.scale)
             .unwrap();

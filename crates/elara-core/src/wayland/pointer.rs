@@ -1,0 +1,338 @@
+use smithay::{
+    backend::{
+        input::{
+            AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputEvent, InputTime,
+            PointerAxisEvent, PointerButtonEvent,
+        },
+        renderer::{
+            ImportAll, Renderer, element::surface::WaylandSurfaceRenderElement,
+            utils::with_renderer_surface_state,
+        },
+        winit::WinitEvent,
+    },
+    input::pointer::{
+        AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, CursorImageSurfaceData, MotionEvent,
+    },
+    utils::{Logical, Physical, Point, SERIAL_COUNTER, Scale},
+    wayland::{
+        compositor::{SurfaceAttributes, get_parent, get_role, with_states},
+        seat::CURSOR_IMAGE_ROLE,
+    },
+};
+
+use super::{InputActivity, ObjectId, Resource, State, WaylandServer, WlSurface};
+
+/// Applied cursor geometry. set_cursor replaces the hotspot; committed surface
+/// offsets move it in logical space. It is independent of window placement.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CursorImage {
+    Named(CursorIcon),
+    Hidden,
+    Surface {
+        surface: ObjectId,
+        hotspot: Point<f64, Logical>,
+    },
+}
+
+impl WaylandServer {
+    pub fn cursor_image(&self) -> &CursorImage {
+        &self.state.cursor
+    }
+
+    pub fn cursor_position(&self) -> Option<Point<f64, Logical>> {
+        self.state
+            .pointer_present
+            .then(|| self.state.pointer.current_location())
+    }
+
+    pub fn pointer_focus(&self) -> Option<ObjectId> {
+        self.state
+            .pointer
+            .current_focus()
+            .map(|surface| surface.id())
+    }
+
+    /// Desktop logical motion, independent of keyboard focus and stacking.
+    pub fn pointer_motion(&mut self, location: Point<f64, Logical>, time: InputTime) {
+        if self.state.pointer_activity == InputActivity::Enabled {
+            self.state.pointer_present = true;
+            self.state.sync_pointer(location, time, true);
+        }
+    }
+
+    pub fn pointer_button(&mut self, button: u32, state: ButtonState, time: InputTime) {
+        if self.state.pointer_activity != InputActivity::Enabled || !self.state.pointer_present {
+            return;
+        }
+        self.state.refresh_pointer(time);
+        let pointer = self.state.pointer.clone();
+        pointer.button(
+            &mut self.state,
+            &ButtonEvent {
+                serial: SERIAL_COUNTER.next_serial(),
+                time,
+                button,
+                state,
+            },
+        );
+        pointer.frame(&mut self.state);
+        if !pointer.is_grabbed() {
+            self.state.refresh_pointer(time);
+        }
+    }
+
+    pub fn pointer_axis(&mut self, frame: AxisFrame) {
+        if self.state.pointer_activity != InputActivity::Enabled || !self.state.pointer_present {
+            return;
+        }
+        self.state.refresh_pointer(frame.time);
+        let pointer = self.state.pointer.clone();
+        pointer.axis(&mut self.state, frame);
+        pointer.frame(&mut self.state);
+    }
+
+    /// Winit positions are host physical pixels. The nested output's scale and
+    /// desktop logical origin convert them to the same space used by rendering.
+    pub fn handle_pointer_event(
+        &mut self,
+        event: &WinitEvent,
+        origin: Point<i32, Logical>,
+        scale: Scale<f64>,
+    ) {
+        match event {
+            WinitEvent::Input(InputEvent::PointerMotionAbsolute { event }) => {
+                let position = Point::<f64, Physical>::from((event.x(), event.y()))
+                    .to_logical(scale)
+                    + origin.to_f64();
+                self.pointer_motion(position, event.time());
+            }
+            WinitEvent::Input(InputEvent::PointerButton { event }) => {
+                self.pointer_button(event.button_code(), event.state(), event.time())
+            }
+            WinitEvent::Input(InputEvent::PointerAxis { event }) => {
+                let mut frame = AxisFrame::new(event.time()).source(event.source());
+                for axis in [Axis::Horizontal, Axis::Vertical] {
+                    let v120 = event.amount_v120(axis);
+                    // Match Smithay's wheel-to-logical conversion: 15 units per notch.
+                    let amount = event
+                        .amount(axis)
+                        .unwrap_or_else(|| v120.unwrap_or(0.0) * 15.0 / 120.0);
+                    if amount != 0.0 {
+                        frame = frame
+                            .value(axis, amount)
+                            .relative_direction(axis, event.relative_direction(axis));
+                        if let Some(value) = v120 {
+                            // Winit line deltas use f32; recover integral v120
+                            // values without truncating floating-point error.
+                            frame = frame.v120(axis, value.round() as i32);
+                        }
+                    }
+                    if event.source() == AxisSource::Finger && event.amount(axis) == Some(0.0) {
+                        frame = frame.stop(axis);
+                    }
+                }
+                self.pointer_axis(frame);
+            }
+            WinitEvent::PointerLeft => self.state.cancel_pointer(InputTime::now()),
+            WinitEvent::Focus(false) if self.state.pointer_activity != InputActivity::Closed => {
+                self.state.pointer_activity = InputActivity::Suspended;
+                self.state.cancel_pointer(InputTime::now());
+            }
+            WinitEvent::Focus(true) if self.state.pointer_activity != InputActivity::Closed => {
+                self.state.pointer_activity = InputActivity::Enabled
+            }
+            WinitEvent::CloseRequested => {
+                self.state.pointer_activity = InputActivity::Closed;
+                self.state.cancel_pointer(InputTime::now());
+            }
+            _ => (),
+        }
+    }
+
+    pub(super) fn append_cursor_elements<R>(
+        &self,
+        renderer: &mut R,
+        origin: Point<i32, Logical>,
+        scale: Scale<f64>,
+        elements: &mut Vec<WaylandSurfaceRenderElement<R>>,
+    ) -> Result<(), R::Error>
+    where
+        R: Renderer + ImportAll,
+        R::TextureId: Clone + 'static,
+    {
+        if let (Some(position), CursorImage::Surface { surface, hotspot }) =
+            (self.cursor_position(), &self.state.cursor)
+        {
+            let cursor = self.surface(surface).expect("active cursor is registered");
+            self.append_surface_tree_render_elements(
+                cursor,
+                renderer,
+                (position - *hotspot - origin.to_f64()).to_physical(scale),
+                scale,
+                elements,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl State {
+    fn surface_origin(&self, surface: &WlSurface) -> Option<Point<f64, Logical>> {
+        let mut current = surface.clone();
+        let mut offset = Point::<f64, Logical>::from((0.0, 0.0));
+        loop {
+            if !self.surfaces.contains_key(&current.id()) {
+                return None;
+            }
+            offset += with_renderer_surface_state(&current, |state| {
+                state.view().map(|view| view.offset.to_f64())
+            })??;
+            if let Some(parent) = get_parent(&current) {
+                current = parent;
+            } else {
+                let window = self
+                    .windows
+                    .get(&current.id())
+                    .filter(|window| window.mapped && window.location.is_some())?;
+                return Some(window.surface_origin() + offset);
+            }
+        }
+    }
+
+    pub(super) fn refresh_pointer(&mut self, time: InputTime) {
+        if self.pointer_present {
+            self.sync_pointer(self.pointer.current_location(), time, false);
+        }
+    }
+
+    fn sync_pointer(&mut self, location: Point<f64, Logical>, time: InputTime, moved: bool) {
+        let pointer = self.pointer.clone();
+        let mut old = pointer.current_focus();
+        if old
+            .as_ref()
+            .is_some_and(|surface| self.surface_origin(surface).is_none())
+        {
+            pointer.release_buttons(self, SERIAL_COUNTER.next_serial(), time);
+            pointer.motion(
+                self,
+                None,
+                &MotionEvent {
+                    location,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                },
+            );
+            pointer.frame(self);
+            old = None;
+        }
+        let focus = if pointer.is_grabbed() {
+            old.clone().map(|surface| {
+                let origin = self.surface_origin(&surface).unwrap();
+                (surface, origin)
+            })
+        } else {
+            self.window_under(location)
+                .map(|hit| (self.surfaces[&hit.surface].clone(), location - hit.position))
+        };
+        let same = old.as_ref() == focus.as_ref().map(|(surface, _)| surface);
+        if !same {
+            self.set_cursor_image(CursorImage::Named(CursorIcon::Default));
+        }
+        if moved
+            || !same
+            || pointer.current_focus_origin() != focus.as_ref().map(|(_, origin)| *origin)
+        {
+            pointer.motion(
+                self,
+                focus,
+                &MotionEvent {
+                    location,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                },
+            );
+            pointer.frame(self);
+        }
+        if moved && matches!(self.cursor, CursorImage::Surface { .. }) {
+            self.output_update = true;
+        }
+    }
+
+    pub(super) fn cancel_pointer(&mut self, time: InputTime) {
+        let pointer = self.pointer.clone();
+        self.pointer_present = false;
+        pointer.release_buttons(self, SERIAL_COUNTER.next_serial(), time);
+        pointer.motion(
+            self,
+            None,
+            &MotionEvent {
+                location: pointer.current_location(),
+                serial: SERIAL_COUNTER.next_serial(),
+                time,
+            },
+        );
+        pointer.frame(self);
+        self.set_cursor_image(CursorImage::Named(CursorIcon::Default));
+    }
+
+    fn set_cursor_image(&mut self, image: CursorImage) {
+        if self.cursor != image {
+            self.cursor = image;
+            self.output_update = true;
+        }
+    }
+
+    pub(super) fn change_cursor(&mut self, image: CursorImageStatus) {
+        let image = match image {
+            CursorImageStatus::Hidden => CursorImage::Hidden,
+            CursorImageStatus::Named(icon) => CursorImage::Named(icon),
+            CursorImageStatus::Surface(surface) => {
+                let hotspot = with_states(&surface, |states| {
+                    states
+                        .data_map
+                        .get::<CursorImageSurfaceData>()
+                        .unwrap()
+                        .lock()
+                        .unwrap()
+                        .hotspot
+                        .to_f64()
+                });
+                CursorImage::Surface {
+                    surface: surface.id(),
+                    hotspot,
+                }
+            }
+        };
+        self.set_cursor_image(image);
+    }
+
+    pub(super) fn cursor_commit(&mut self, surface: &WlSurface) {
+        if get_role(surface) == Some(CURSOR_IMAGE_ROLE) {
+            let delta = with_states(surface, |states| {
+                states
+                    .cached_state
+                    .get::<SurfaceAttributes>()
+                    .current()
+                    .buffer_delta
+                    .take()
+            });
+            if let (
+                Some(delta),
+                CursorImage::Surface {
+                    surface: id,
+                    hotspot,
+                },
+            ) = (delta, &mut self.cursor)
+                && *id == surface.id()
+            {
+                *hotspot -= delta.to_f64();
+            }
+        }
+    }
+
+    pub(super) fn retire_cursor(&mut self, surface: &ObjectId) {
+        if matches!(&self.cursor, CursorImage::Surface { surface: id, .. } if id == surface) {
+            self.set_cursor_image(CursorImage::Named(CursorIcon::Default));
+        }
+    }
+}

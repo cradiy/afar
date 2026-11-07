@@ -11,14 +11,7 @@ use smithay::{
     utils::SERIAL_COUNTER,
 };
 
-use super::{Resource, State, WaylandServer, WindowId, WlSurface};
-
-#[derive(PartialEq, Eq)]
-pub(super) enum Activity {
-    Enabled,
-    Suspended,
-    Closed,
-}
+use super::{InputActivity, Resource, State, WaylandServer, WindowId, WlSurface};
 
 impl WaylandServer {
     pub fn keyboard_focus(&self) -> Option<&WindowId> {
@@ -31,7 +24,7 @@ impl WaylandServer {
     /// on the seat and are included in the new client's enter state.
     pub fn set_keyboard_focus(&mut self, target: Option<&WindowId>) -> bool {
         if let Some(id) = target
-            && (self.state.keyboard_activity != Activity::Enabled
+            && (self.state.keyboard_activity != InputActivity::Enabled
                 || !self
                     .window(id)
                     .is_some_and(|window| window.location.is_some()))
@@ -45,7 +38,7 @@ impl WaylandServer {
     /// is updated even without focus; all effective transitions are forwarded.
     /// Clients implement repeat from repeat_info; backend repeat is not injected.
     pub fn keyboard_key(&mut self, key: Keycode, state: KeyState, time: InputTime) {
-        if self.state.keyboard_activity == Activity::Enabled {
+        if self.state.keyboard_activity == InputActivity::Enabled {
             let keyboard = self.state.keyboard.clone();
             keyboard.input(
                 &mut self.state,
@@ -66,15 +59,15 @@ impl WaylandServer {
             WinitEvent::Input(InputEvent::Keyboard { event }) => {
                 self.keyboard_key(event.key_code(), event.state(), event.time());
             }
-            WinitEvent::Focus(true) if self.state.keyboard_activity != Activity::Closed => {
-                self.state.keyboard_activity = Activity::Enabled;
+            WinitEvent::Focus(true) if self.state.keyboard_activity != InputActivity::Closed => {
+                self.state.keyboard_activity = InputActivity::Enabled;
             }
-            WinitEvent::Focus(false) if self.state.keyboard_activity != Activity::Closed => {
-                self.state.keyboard_activity = Activity::Suspended;
+            WinitEvent::Focus(false) if self.state.keyboard_activity != InputActivity::Closed => {
+                self.state.keyboard_activity = InputActivity::Suspended;
                 self.state.cancel_keyboard();
             }
             WinitEvent::CloseRequested => {
-                self.state.keyboard_activity = Activity::Closed;
+                self.state.keyboard_activity = InputActivity::Closed;
                 self.state.cancel_keyboard();
             }
             _ => (),
@@ -132,11 +125,19 @@ impl SeatHandler for State {
     type PointerFocus = WlSurface;
     type TouchFocus = WlSurface;
 
+    fn cursor_image(
+        &mut self,
+        _seat: &smithay::input::Seat<Self>,
+        image: smithay::input::pointer::CursorImageStatus,
+    ) {
+        self.change_cursor(image);
+    }
+
     fn seat_state(&mut self) -> &mut SeatState<Self> {
         &mut self.seats
     }
 }
 
-// Smithay requires this for its wl_surface pointer target. Neither pointer
-// capability nor a pointer constraints global is registered.
+// Smithay requires this for its wl_surface pointer target. No pointer
+// constraints global is registered.
 impl smithay::wayland::pointer_constraints::PointerConstraintsHandler for State {}

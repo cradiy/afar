@@ -16,6 +16,7 @@ use smithay::{
     input::{
         SeatState,
         keyboard::{Error as KeyboardError, KeyboardHandle, XkbConfig},
+        pointer::PointerHandle,
     },
     reexports::{
         calloop::generic::Generic,
@@ -40,6 +41,7 @@ use smithay::{
 
 mod frame;
 mod keyboard;
+mod pointer;
 mod render;
 mod scene;
 mod source;
@@ -47,6 +49,7 @@ mod transport;
 mod window;
 
 pub use frame::FrameCallbacks;
+pub use pointer::CursorImage;
 pub use scene::WindowHit;
 pub use source::{WaylandEvent, WaylandSource};
 pub use window::{Window, WindowId};
@@ -105,13 +108,14 @@ impl WaylandServer {
     /// Registers compositor v5, subcompositor v1, SHM v2 with the two required
     /// formats, and stable xdg-shell v7. Toplevels have no WM capabilities;
     /// popups are dismissed without display or grabs. Seat v9 (elara-seat0) has
-    /// only a keyboard, using evdev/pc105/us and repeat rate 25 Hz, delay 600 ms.
+    /// keyboard and pointer, using evdev/pc105/us and repeat rate 25 Hz, delay 600 ms.
     /// No output global is advertised.
     pub fn new() -> Result<Self, InitError> {
         let display = Display::new().map_err(InitError::Display)?;
         let transport = transport::Transport::new(display.as_fd()).map_err(InitError::Io)?;
         let mut seats = SeatState::new();
         let mut seat = seats.new_wl_seat(&display.handle(), "elara-seat0");
+        let pointer = seat.add_pointer();
         let keyboard = seat
             .add_keyboard(
                 XkbConfig {
@@ -133,8 +137,12 @@ impl WaylandServer {
             stacking: Vec::new(),
             seats,
             keyboard,
+            pointer,
+            pointer_activity: InputActivity::Enabled,
+            pointer_present: false,
+            cursor: CursorImage::Named(smithay::input::pointer::CursorIcon::Default),
             keyboard_focus: None,
-            keyboard_activity: keyboard::Activity::Enabled,
+            keyboard_activity: InputActivity::Enabled,
             output_update: false,
         };
         Ok(Self {
@@ -195,8 +203,11 @@ impl WaylandServer {
     /// holds remain valid. Repeated shutdown is harmless; it cannot be resumed.
     pub fn shutdown(&mut self) -> io::Result<()> {
         self.accepting_clients = false;
-        self.state.keyboard_activity = keyboard::Activity::Closed;
+        self.state.keyboard_activity = InputActivity::Closed;
         self.state.cancel_keyboard();
+        self.state.pointer_activity = InputActivity::Closed;
+        self.state
+            .cancel_pointer(smithay::backend::input::InputTime::now());
         // Generic unregisters the descriptor before the socket removes its paths.
         self.listener.take();
         let backend = self.display.handle().backend_handle();
@@ -276,6 +287,13 @@ impl AsFd for WaylandServer {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum InputActivity {
+    Enabled,
+    Suspended,
+    Closed,
+}
+
 struct State {
     compositor: CompositorState,
     shm: ShmState,
@@ -286,8 +304,12 @@ struct State {
     stacking: Vec<WindowId>,
     seats: SeatState<Self>,
     keyboard: KeyboardHandle<Self>,
+    pointer: PointerHandle<Self>,
+    pointer_activity: InputActivity,
+    pointer_present: bool,
+    cursor: CursorImage,
     keyboard_focus: Option<WindowId>,
-    keyboard_activity: keyboard::Activity,
+    keyboard_activity: InputActivity,
     output_update: bool,
 }
 
@@ -321,6 +343,8 @@ impl CompositorHandler for State {
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
         self.commit_window(surface);
+        self.cursor_commit(surface);
+        self.refresh_pointer(smithay::backend::input::InputTime::now());
         if !is_sync_subsurface(surface) {
             self.output_update = true;
         }
@@ -329,10 +353,13 @@ impl CompositorHandler for State {
     fn destroyed(&mut self, surface: &WlSurface) {
         self.surfaces.remove(&surface.id());
         self.remove_window(&surface.id());
+        self.retire_cursor(&surface.id());
+        self.refresh_pointer(smithay::backend::input::InputTime::now());
         self.output_update = true;
     }
 
     fn subsurface_destroyed(&mut self, _surface: &WlSurface, _parent: &WlSurface) {
+        self.refresh_pointer(smithay::backend::input::InputTime::now());
         self.output_update = true;
     }
 }
