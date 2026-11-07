@@ -20,11 +20,13 @@ use crate::composition::{OutputCompositor, OutputGeometry};
 
 mod completion;
 mod device;
+mod discovery;
 mod scheduling;
 mod seat;
 
 pub use completion::{FrameCompletion, UnexportableFrame};
 pub use device::{DeviceAllocator, DeviceRenderer, DeviceRendererError};
+pub use discovery::{DrmConnector, DrmConnectorChange, DrmOutputDevice, DrmOutputError};
 pub use scheduling::OutputSchedule;
 pub use seat::{SeatError, SeatSession, SeatSource};
 
