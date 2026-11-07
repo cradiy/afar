@@ -595,9 +595,19 @@ fn installed_x11_keyboard_models_handoffs_and_cancellation_preserve_native_input
     observed.clear();
     until(&mut loop_, &source, |_| {
         observed.extend(incoming.try_iter());
-        observed
+        if observed
             .iter()
             .any(|r| matches!(r,Report::Snapshot(0,0,states) if states.iter().all(|v| !v)))
+        {
+            return true;
+        }
+        // The XWM and this client use separate X11 connections. Observe a fresh
+        // snapshot after a stale reply instead of waiting on that reply forever.
+        if observed.iter().any(|r| matches!(r, Report::Snapshot(..))) {
+            observed.retain(|r| !matches!(r, Report::Snapshot(..)));
+            send.send(Command::Snapshot).unwrap();
+        }
+        false
     });
     assert_eq!(
         source.as_source_ref().server().keyboard_focus(),
