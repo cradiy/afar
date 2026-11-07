@@ -145,6 +145,9 @@ pub(super) fn run(socket: PathBuf, input_method: Option<PathBuf>, xwayland: bool
                 .reconcile_windows(server, session.host_focused);
         }
         let commands = session.policy.dispatch_shortcuts(server);
+        if (!event.output_update && imported == 0) || commands {
+            session.policy.recover_windows(server);
+        }
         if event.output_update || imported > 0 || commands {
             session.apply_cursor(server);
             session.redraw();
@@ -247,9 +250,17 @@ impl Session {
             }
             let geometry = self.output.geometry();
             server.handle_keyboard_event(&event);
-            self.policy.dispatch_shortcuts(server);
+            let commands = self.policy.dispatch_shortcuts(server);
             server.handle_pointer_event(&event, (0, 0).into(), geometry.scale);
             server.handle_output_event(&event, (0, 0).into());
+            if commands
+                || matches!(
+                    &event,
+                    WinitEvent::Input(InputEvent::PointerButton { .. }) | WinitEvent::Focus(_)
+                )
+            {
+                self.policy.recover_windows(server);
+            }
             if let WinitEvent::Focus(focused) = &event {
                 self.host_focused = *focused;
             }

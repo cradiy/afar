@@ -1,10 +1,16 @@
-use elara_core::wayland::{WaylandServer, WindowId};
+use elara_core::wayland::{WaylandServer, WindowId, WindowMode};
+use smithay::utils::{Logical, Rectangle};
 
 use crate::commands::{self, Command, Shortcut, Shortcuts};
+
+#[cfg(test)]
+mod tests;
 
 pub(super) struct FloatingPolicy {
     order: Vec<WindowId>,
     shortcuts: Shortcuts,
+    bounds: Option<Rectangle<i32, Logical>>,
+    recovery: Vec<WindowId>,
 }
 
 impl FloatingPolicy {
@@ -12,11 +18,15 @@ impl FloatingPolicy {
         Self {
             order: Vec::new(),
             shortcuts: Shortcuts::install(server),
+            bounds: None,
+            recovery: Vec::new(),
         }
     }
 
     pub fn reconcile_windows(&mut self, server: &mut WaylandServer, active: bool) {
         let Some(output) = server.output_configuration() else {
+            self.bounds = None;
+            self.recovery.clear();
             return;
         };
         let area = output
@@ -24,6 +34,7 @@ impl FloatingPolicy {
             .to_f64()
             .to_logical(output.scale)
             .to_i32_round::<i32>();
+        let bounds = Rectangle::new(output.location, area);
         self.order.retain(|id| {
             server
                 .window(id)
@@ -38,8 +49,8 @@ impl FloatingPolicy {
             server.place_window(
                 &id,
                 (
-                    ((area.w - size.w) / 2).max(0),
-                    ((area.h - size.h) / 2).max(0),
+                    output.location.x + ((area.w - size.w) / 2).max(0),
+                    output.location.y + ((area.h - size.h) / 2).max(0),
                 )
                     .into(),
             );
@@ -48,6 +59,17 @@ impl FloatingPolicy {
                 commands::execute(server, Command::Focus(id));
             }
         }
+        if self.bounds != Some(bounds) {
+            self.bounds = Some(bounds);
+            self.recovery.clone_from(&self.order);
+        } else {
+            self.recovery.retain(|id| {
+                server
+                    .window(id)
+                    .is_some_and(|window| window.is_mapped() && window.location().is_some())
+            });
+        }
+        self.recover_windows(server);
         if active && server.keyboard_focus().is_none() {
             let candidates: Vec<_> = server
                 .stacked_windows()
@@ -60,6 +82,47 @@ impl FloatingPolicy {
                 }
             }
         }
+    }
+
+    pub fn recover_windows(&mut self, server: &mut WaylandServer) {
+        if self.recovery.is_empty() || server.pointer_grabbed() {
+            return;
+        }
+        let Some(output) = server.output_configuration() else {
+            return;
+        };
+        let area = output
+            .size
+            .to_f64()
+            .to_logical(output.scale)
+            .to_i32_round::<i32>();
+        self.recovery.retain(|id| {
+            let Some(window) = server
+                .window(id)
+                .filter(|window| window.is_mapped() && window.location().is_some())
+            else {
+                return false;
+            };
+            if window.mode() != WindowMode::Floating || window.is_resizing() {
+                return true;
+            }
+            let current = window.location().unwrap();
+            let size = window.geometry().unwrap().size;
+            let position = (
+                current.x.clamp(
+                    output.location.x,
+                    output.location.x + (area.w - size.w).max(0),
+                ),
+                current.y.clamp(
+                    output.location.y,
+                    output.location.y + (area.h - size.h).max(0),
+                ),
+            )
+                .into();
+            // A mode transition can still reject a move. Keep its recovery
+            // pending until the client commits that transition.
+            position != current && !server.place_window(id, position)
+        });
     }
 
     pub fn dispatch_shortcuts(&mut self, server: &mut WaylandServer) -> bool {

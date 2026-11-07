@@ -21,6 +21,14 @@ pub(super) struct Interaction {
     edges: Option<Edges>,
 }
 
+impl super::Window {
+    /// An interactive resize still owns its geometry, including after the grab
+    /// ends while the final configure awaits an acknowledged surface commit.
+    pub fn is_resizing(&self) -> bool {
+        self.resize.is_some()
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Resize {
     anchor: Rectangle<i32, Logical>,
