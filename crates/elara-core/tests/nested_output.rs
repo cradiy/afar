@@ -14,7 +14,7 @@ use std::{
 use elara_core::{
     backend::{FrameCompletion, NestedFrame, NestedOutput, NestedRenderError, OutputSchedule},
     composition::{OutputCompositor, OutputGeometry},
-    wayland::{WaylandServer, WaylandSource},
+    wayland::{OutputConfiguration, WaylandServer, WaylandSource},
 };
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
@@ -53,6 +53,8 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 mod interaction;
 #[path = "nested_output/keyboard.rs"]
 mod keyboard;
+#[path = "nested_output/output.rs"]
+mod output;
 #[path = "nested_output/pointer.rs"]
 mod pointer;
 
@@ -68,6 +70,7 @@ struct Probe {
     size: (i32, i32),
     keyboard: keyboard::KeyboardProbe,
     pointer: pointer::PointerProbe,
+    output: output::OutputProbe,
 }
 
 struct Client {
@@ -137,7 +140,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
         qh: &QueueHandle<Self>,
     ) {
         if let wl_registry::Event::Global {
-            name, interface, ..
+            name,
+            interface,
+            version,
         } = event
         {
             match interface.as_str() {
@@ -145,6 +150,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                 "wl_shm" => state.shm = Some(registry.bind(name, 2, qh, ())),
                 "xdg_wm_base" => state.xdg = Some(registry.bind(name, 7, qh, ())),
                 "wl_seat" => state.keyboard.seat = Some(registry.bind(name, 9, qh, ())),
+                "wl_output" => {
+                    assert_eq!(version, 4);
+                    state.output.resource = Some(registry.bind(name, 4, qh, ()));
+                    state.output.bind_xdg(qh);
+                }
+                "zxdg_output_manager_v1" => {
+                    assert_eq!(version, 3);
+                    state.output.manager = Some(registry.bind(name, 3, qh, ()));
+                    state.output.bind_xdg(qh);
+                }
                 _ => {}
             }
         }
@@ -248,7 +263,6 @@ impl Dispatch<wl_buffer::WlBuffer, Arc<AtomicUsize>> for Probe {
 delegate_noop!(Probe: wl_compositor::WlCompositor);
 delegate_noop!(Probe: ignore wl_shm::WlShm);
 delegate_noop!(Probe: wl_shm_pool::WlShmPool);
-delegate_noop!(Probe: wl_surface::WlSurface);
 
 const RGBW: [u32; 4] = [0xff0000ff, 0xff00ff00, 0xffff0000, 0xffffffff];
 
@@ -472,6 +486,10 @@ fn main() {
                     (0, 0).into(),
                     runtime.output.geometry().scale,
                 );
+                wayland
+                    .as_source_mut()
+                    .server_mut()
+                    .handle_output_event(&event, (0, 0).into());
             }
             if let WinitEvent::Focus(focused) = event {
                 runtime.host_focused = focused;
@@ -498,6 +516,12 @@ fn main() {
     };
     event_loop.dispatch(Duration::ZERO, &mut runtime).unwrap();
     let mut server = WaylandServer::new().unwrap();
+    let geometry = runtime.output.geometry();
+    server.configure_output(OutputConfiguration {
+        size: geometry.size,
+        scale: geometry.scale.x,
+        location: (0, 0).into(),
+    });
     let mut client = Client::connect(&mut server);
     let surface = client
         .probe
@@ -851,6 +875,12 @@ fn main() {
     event_loop.dispatch(Duration::ZERO, &mut runtime).unwrap();
     // Join protocol notifications to the real host's redraw source. The fixture
     // above has already rendered the completed unmap.
+    let geometry = runtime.output.geometry();
+    server.configure_output(OutputConfiguration {
+        size: geometry.size,
+        scale: geometry.scale.x,
+        location: (0, 0).into(),
+    });
     server.take_output_update();
     let placement_id = window_id.clone();
     let dispatcher = Dispatcher::new(
@@ -972,6 +1002,13 @@ fn main() {
             (&surface, &xdg, &toplevel),
         );
     }
+    output::check(
+        &mut event_loop,
+        &mut runtime,
+        &mut client,
+        &dispatcher,
+        &window_id,
+    );
     let held_surface = dispatcher
         .as_source_ref()
         .server()

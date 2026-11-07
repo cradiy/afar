@@ -5,6 +5,7 @@ use super::*;
 
 mod interaction;
 mod keyboard;
+mod output;
 mod pointer;
 mod scene;
 

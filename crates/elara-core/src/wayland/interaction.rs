@@ -172,6 +172,8 @@ impl State {
             }
         } else {
             window.location = Some((interaction.initial.loc.to_f64() + delta).to_i32_round());
+            let surface = window.native.wl_surface().clone();
+            self.refresh_output_tree(&surface);
             self.output_update = true;
         }
     }

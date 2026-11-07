@@ -1,0 +1,285 @@
+use std::collections::HashMap;
+
+use smithay::{
+    backend::{renderer::utils::RendererSurfaceStateUserData, winit::WinitEvent},
+    output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
+    reexports::wayland_server::backend::GlobalId,
+    utils::{IsAlive, Logical, Physical, Point, Rectangle, Size, Transform},
+    wayland::{
+        compositor::{TraversalAction, get_parent, with_surface_tree_downward},
+        output::OutputHandler,
+    },
+};
+
+use super::{CursorImage, ObjectId, Resource, State, WaylandServer, WlSurface};
+
+/// Client-visible geometry of the single nested output. Framebuffer orientation
+/// belongs to the renderer and is not a display transform.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OutputConfiguration {
+    pub size: Size<i32, Physical>,
+    pub scale: f64,
+    pub location: Point<i32, Logical>,
+}
+
+impl OutputConfiguration {
+    fn mode(self) -> Mode {
+        Mode {
+            size: self.size,
+            refresh: 0,
+        }
+    }
+    fn bounds(self) -> Rectangle<f64, Logical> {
+        Rectangle::new(
+            self.location.to_f64(),
+            self.size.to_f64().to_logical(self.scale),
+        )
+    }
+}
+
+pub(super) struct SceneOutput {
+    output: Output,
+    global: GlobalId,
+    configuration: OutputConfiguration,
+    trees: HashMap<ObjectId, HashMap<ObjectId, bool>>,
+}
+
+impl WaylandServer {
+    pub fn output_configuration(&self) -> Option<OutputConfiguration> {
+        self.state
+            .output
+            .as_ref()
+            .map(|output| output.configuration)
+    }
+
+    /// Publishes or updates the single nested output. A no-op emits no events.
+    /// The owner supplies a positive mode and finite positive isotropic scale.
+    /// Shutdown is terminal; publishing then is rejected.
+    pub fn configure_output(&mut self, configuration: OutputConfiguration) -> bool {
+        assert!(configuration.size.w > 0 && configuration.size.h > 0);
+        assert!(configuration.scale.is_finite() && configuration.scale > 0.0);
+        if !self.accepting_clients {
+            return false;
+        }
+        if let Some(output) = &mut self.state.output {
+            let previous = output.configuration;
+            if previous == configuration {
+                return false;
+            }
+            let mode = (previous.size != configuration.size).then(|| configuration.mode());
+            if let Some(mode) = mode {
+                // A resize replaces the virtual mode, rather than retaining every host size.
+                output.output.delete_mode(previous.mode());
+                output.output.set_preferred(mode);
+            }
+            output.output.change_current_state(
+                mode,
+                None,
+                (previous.scale != configuration.scale)
+                    .then_some(Scale::Fractional(configuration.scale)),
+                (previous.location != configuration.location).then_some(configuration.location),
+            );
+            output.configuration = configuration;
+        } else {
+            let output = Output::new_with_description(
+                "elara-nested-0".into(),
+                PhysicalProperties {
+                    size: (0, 0).into(),
+                    subpixel: Subpixel::Unknown,
+                    make: "Elara".into(),
+                    model: "Nested".into(),
+                    serial_number: String::new(),
+                },
+                "Elara nested output".into(),
+            );
+            output.set_preferred(configuration.mode());
+            output.change_current_state(
+                Some(configuration.mode()),
+                Some(Transform::Normal),
+                Some(Scale::Fractional(configuration.scale)),
+                Some(configuration.location),
+            );
+            let global = output.create_global::<State>(&self.display.handle());
+            self.state.output = Some(SceneOutput {
+                output,
+                global,
+                configuration,
+                trees: HashMap::new(),
+            });
+        }
+        // Reconfiguration affects every tree; ordinary input only revisits its affected tree.
+        let roots: Vec<_> = self
+            .state
+            .windows
+            .values()
+            .map(|window| window.native.wl_surface().clone())
+            .collect();
+        for root in roots {
+            self.state.refresh_output_tree(&root);
+        }
+        self.state.cursor_output_dirty = true;
+        self.state.refresh_cursor_output();
+        self.state.output_update = true;
+        true
+    }
+
+    /// Retires output membership and the global without destroying or moving windows.
+    pub fn remove_output(&mut self) -> bool {
+        let Some(output) = self.state.output.take() else {
+            return false;
+        };
+        output.output.leave_all();
+        self.display.handle().remove_global::<State>(output.global);
+        self.state.output_update = true;
+        true
+    }
+
+    /// Zero size suspends rendering while retaining the last valid output mode.
+    /// Close removes the global. Later resize events cannot republish a removed
+    /// output; the owner must explicitly configure a replacement backend.
+    pub fn handle_output_event(&mut self, event: &WinitEvent, location: Point<i32, Logical>) {
+        match event {
+            WinitEvent::Resized { size, scale_factor }
+                if self.state.output.is_some() && size.w > 0 && size.h > 0 =>
+            {
+                self.configure_output(OutputConfiguration {
+                    size: *size,
+                    scale: *scale_factor,
+                    location,
+                });
+            }
+            WinitEvent::CloseRequested => {
+                self.remove_output();
+            }
+            _ => (),
+        }
+    }
+}
+
+impl State {
+    pub(super) fn clear_output_tree(&mut self, root: &ObjectId) {
+        if let Some(output) = &mut self.output
+            && let Some(tree) = output.trees.remove(root)
+        {
+            for id in tree.keys() {
+                if let Some(surface) = self.surfaces.get(id) {
+                    output.output.leave(surface);
+                }
+            }
+        }
+    }
+
+    pub(super) fn retire_output_surface(&mut self, surface: &WlSurface) {
+        let Some(output) = &mut self.output else {
+            return;
+        };
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        with_surface_tree_downward(
+            surface,
+            (),
+            |_, _, _| TraversalAction::DoChildren(()),
+            |surface, _, _| {
+                output.output.leave(surface);
+                if let Some(tree) = output.trees.get_mut(&root.id()) {
+                    tree.remove(&surface.id());
+                }
+            },
+            |_, _, _| true,
+        );
+        if root == *surface {
+            self.clear_output_tree(&root.id());
+        } else {
+            self.refresh_output_tree(&root);
+        }
+    }
+
+    pub(super) fn refresh_cursor_output(&mut self) {
+        if !std::mem::take(&mut self.cursor_output_dirty) {
+            return;
+        }
+        if let CursorImage::Surface { surface, .. } = &self.cursor
+            && let Some(surface) = self.surfaces.get(surface).cloned()
+        {
+            self.refresh_output_tree(&surface);
+        }
+    }
+
+    pub(super) fn refresh_output_tree(&mut self, surface: &WlSurface) {
+        if self.output.is_none() {
+            return;
+        }
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        let origin = self
+            .windows
+            .get(&root.id())
+            .filter(|window| window.mapped && window.location.is_some())
+            .map(|window| window.surface_origin())
+            .or_else(|| match &self.cursor {
+                CursorImage::Surface { surface, hotspot }
+                    if *surface == root.id() && self.pointer_present =>
+                {
+                    Some(self.pointer.current_location() - *hotspot)
+                }
+                _ => None,
+            });
+        let output = self.output.as_mut().unwrap();
+        // Reuse the membership index. Marks reconcile detached children without
+        // allocating a new set or scanning unrelated windows on pointer motion.
+        let mut tree = output.trees.remove(&root.id()).unwrap_or_default();
+        tree.values_mut().for_each(|seen| *seen = false);
+        if let Some(origin) = origin {
+            let bounds = output.configuration.bounds();
+            with_surface_tree_downward(
+                &root,
+                origin,
+                |surface, states, origin| {
+                    if !surface.alive() {
+                        return TraversalAction::SkipChildren;
+                    }
+                    let view = states
+                        .data_map
+                        .get::<RendererSurfaceStateUserData>()
+                        .and_then(|data| data.lock().unwrap().view());
+                    match view {
+                        Some(view) => TraversalAction::DoChildren(*origin + view.offset.to_f64()),
+                        None => TraversalAction::SkipChildren,
+                    }
+                },
+                |surface, states, origin| {
+                    if !surface.alive() {
+                        return;
+                    }
+                    let Some(view) = states
+                        .data_map
+                        .get::<RendererSurfaceStateUserData>()
+                        .and_then(|data| data.lock().unwrap().view())
+                    else {
+                        return;
+                    };
+                    let area = Rectangle::new(*origin + view.offset.to_f64(), view.dst.to_f64());
+                    if bounds.overlaps(area) && tree.insert(surface.id(), true).is_none() {
+                        output.output.enter(surface);
+                    }
+                },
+                |_, _, _| true,
+            );
+        }
+        tree.retain(|id, seen| {
+            if !*seen && let Some(surface) = self.surfaces.get(id) {
+                output.output.leave(surface);
+            }
+            *seen
+        });
+        if !tree.is_empty() {
+            output.trees.insert(root.id(), tree);
+        }
+    }
+}
+
+impl OutputHandler for State {}

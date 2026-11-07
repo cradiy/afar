@@ -76,6 +76,8 @@ impl WaylandServer {
         self.state.output_update = true;
         self.state
             .refresh_pointer(smithay::backend::input::InputTime::now());
+        let surface = self.state.windows[&id.surface].native.wl_surface().clone();
+        self.state.refresh_output_tree(&surface);
         true
     }
 

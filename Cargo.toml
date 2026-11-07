@@ -8,7 +8,7 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
-smithay = { git = "https://github.com/cradiy/smithay.git", rev = "ed712486df7b403ffb9889fdfb98eef71bc2145c", default-features = false, features = ["wayland_frontend", "renderer_pixman", "backend_winit_wayland", "desktop"] }
+smithay = { git = "https://github.com/cradiy/smithay.git", rev = "e2cbe9f7349bdce5cc33b9fc6b825c6c7ea0d3e6", default-features = false, features = ["wayland_frontend", "renderer_pixman", "backend_winit_wayland", "desktop"] }
 rustix = { version = "1.1.6", features = ["event", "fs", "net"] }
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client"] }

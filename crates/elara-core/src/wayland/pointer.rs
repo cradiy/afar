@@ -262,7 +262,9 @@ impl State {
         }
         if moved && matches!(self.cursor, CursorImage::Surface { .. }) {
             self.output_update = true;
+            self.cursor_output_dirty = true;
         }
+        self.refresh_cursor_output();
     }
 
     pub(super) fn cancel_pointer(&mut self, time: InputTime) {
@@ -284,7 +286,14 @@ impl State {
 
     pub(super) fn set_cursor_image(&mut self, image: CursorImage) {
         if self.cursor != image {
+            if let CursorImage::Surface { surface, .. } = &self.cursor
+                && !matches!(&image, CursorImage::Surface { surface: next, .. } if next == surface)
+            {
+                let surface = surface.clone();
+                self.clear_output_tree(&surface);
+            }
             self.cursor = image;
+            self.cursor_output_dirty = true;
             self.output_update = true;
         }
     }

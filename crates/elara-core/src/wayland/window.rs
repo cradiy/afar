@@ -159,6 +159,7 @@ impl WaylandServer {
 
 impl State {
     pub(super) fn remove_window(&mut self, surface: &ObjectId) {
+        self.clear_output_tree(surface);
         if self
             .keyboard_focus
             .as_ref()

@@ -42,6 +42,7 @@ use smithay::{
 mod frame;
 mod interaction;
 mod keyboard;
+mod output;
 mod pointer;
 mod render;
 mod scene;
@@ -50,6 +51,7 @@ mod transport;
 mod window;
 
 pub use frame::FrameCallbacks;
+pub use output::OutputConfiguration;
 pub use pointer::CursorImage;
 pub use scene::WindowHit;
 pub use source::{WaylandEvent, WaylandSource};
@@ -110,7 +112,8 @@ impl WaylandServer {
     /// formats, and stable xdg-shell v7. Toplevels have no WM capabilities;
     /// popups are dismissed without display or grabs. Seat v9 (elara-seat0) has
     /// keyboard and pointer, using evdev/pc105/us and repeat rate 25 Hz, delay 600 ms.
-    /// No output global is advertised.
+    /// xdg-output manager v3 is registered; wl_output v4 is published when the
+    /// owner configures the nested output.
     pub fn new() -> Result<Self, InitError> {
         let display = Display::new().map_err(InitError::Display)?;
         let transport = transport::Transport::new(display.as_fd()).map_err(InitError::Io)?;
@@ -133,6 +136,11 @@ impl WaylandServer {
             compositor: CompositorState::new::<State>(&display.handle()),
             shm: ShmState::new::<State>(&display.handle(), []),
             xdg_shell: XdgShellState::new_with_capabilities::<State>(&display.handle(), []),
+            _output_manager: smithay::wayland::output::OutputManagerState::new_with_xdg_output::<
+                State,
+            >(&display.handle()),
+            output: None,
+            cursor_output_dirty: false,
             surfaces: HashMap::new(),
             windows: HashMap::new(),
             stacking: Vec::new(),
@@ -195,6 +203,7 @@ impl WaylandServer {
     /// Flushes outgoing events and retires clients disconnected outside dispatch.
     pub fn flush(&mut self) -> io::Result<()> {
         self.retire_disconnected_clients()?;
+        self.state.refresh_cursor_output();
         self.transport
             .flush(&mut self.display.handle().backend_handle())?;
         self.retire_disconnected_clients()
@@ -205,6 +214,7 @@ impl WaylandServer {
     /// holds remain valid. Repeated shutdown is harmless; it cannot be resumed.
     pub fn shutdown(&mut self) -> io::Result<()> {
         self.accepting_clients = false;
+        self.remove_output();
         self.state.keyboard_activity = InputActivity::Closed;
         self.state.cancel_keyboard();
         self.state.pointer_activity = InputActivity::Closed;
@@ -311,6 +321,9 @@ struct State {
     pointer_present: bool,
     cursor: CursorImage,
     interaction: Option<interaction::Interaction>,
+    _output_manager: smithay::wayland::output::OutputManagerState,
+    output: Option<output::SceneOutput>,
+    cursor_output_dirty: bool,
     keyboard_focus: Option<WindowId>,
     keyboard_activity: InputActivity,
     output_update: bool,
@@ -349,12 +362,14 @@ impl CompositorHandler for State {
         self.commit_resize(surface);
         self.cursor_commit(surface);
         self.refresh_pointer(smithay::backend::input::InputTime::now());
+        self.refresh_output_tree(surface);
         if !is_sync_subsurface(surface) {
             self.output_update = true;
         }
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
+        self.retire_output_surface(surface);
         self.surfaces.remove(&surface.id());
         self.remove_window(&surface.id());
         self.retire_cursor(&surface.id());
@@ -362,8 +377,10 @@ impl CompositorHandler for State {
         self.output_update = true;
     }
 
-    fn subsurface_destroyed(&mut self, _surface: &WlSurface, _parent: &WlSurface) {
+    fn subsurface_destroyed(&mut self, surface: &WlSurface, parent: &WlSurface) {
         self.refresh_pointer(smithay::backend::input::InputTime::now());
+        self.refresh_output_tree(parent);
+        self.refresh_output_tree(surface);
         self.output_update = true;
     }
 }
