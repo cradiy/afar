@@ -110,15 +110,19 @@ impl FloatingPolicy {
             else {
                 return false;
             };
-            if window.mode() != WindowMode::Floating || window.is_resizing() {
+            if window.mode() != WindowMode::Floating
+                || window.is_resizing()
+                || window.is_changing_mode()
+            {
                 return true;
             }
             let current = window.location().unwrap();
             let size = window.geometry().unwrap().size;
             let position = reachable_position(Rectangle::new(output.location, area), size, current);
-            // A mode transition can still reject a move. Keep its recovery
-            // pending until the client commits that transition.
-            position != current && !commands::execute(server, Command::Move(id.clone(), position))
+            if position != current {
+                commands::execute(server, Command::Move(id.clone(), position));
+            }
+            false
         });
     }
 
@@ -129,6 +133,14 @@ impl FloatingPolicy {
                 Shortcut::Resize(delta) => {
                     if commands::execute(server, Command::Resize(invocation.target.clone(), delta))
                     {
+                        changed = true;
+                        if !self.recovery.contains(&invocation.target) {
+                            self.recovery.push(invocation.target);
+                        }
+                    }
+                }
+                Shortcut::Mode(action) => {
+                    if commands::execute(server, Command::Mode(invocation.target.clone(), action)) {
                         changed = true;
                         if !self.recovery.contains(&invocation.target) {
                             self.recovery.push(invocation.target);

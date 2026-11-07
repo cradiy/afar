@@ -1,6 +1,8 @@
 use super::*;
 use crate::wayland::WindowMode;
 
+mod owner;
+
 pub(super) fn assert_capabilities(bytes: &[u8]) {
     let mut capabilities: Vec<_> = bytes
         .as_chunks::<4>()

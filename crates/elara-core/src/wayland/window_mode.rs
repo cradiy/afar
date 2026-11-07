@@ -5,7 +5,7 @@ use smithay::{
     wayland::{compositor::get_parent, shell::xdg::ToplevelSurface},
 };
 
-use super::{Resource, State, Window, WlSurface};
+use super::{Resource, State, WaylandServer, Window, WindowId, WlSurface};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum WindowMode {
@@ -13,6 +13,16 @@ pub enum WindowMode {
     Floating,
     Maximized,
     Fullscreen,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowModeAction {
+    /// Leave fullscreen for maximized mode, or toggle maximization otherwise.
+    ToggleMaximize,
+    /// Toggle fullscreen, retaining the maximized state underneath it.
+    ToggleFullscreen,
+    /// Clear both fullscreen and maximized intent.
+    Restore,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +53,11 @@ impl Window {
     /// The mode applied by a client buffer commit, independent of pending requests.
     pub fn mode(&self) -> WindowMode {
         self.mode.applied
+    }
+
+    /// A mode or output-area transition still awaits its acknowledged buffer commit.
+    pub fn is_changing_mode(&self) -> bool {
+        self.mode.transition.is_some()
     }
 
     pub(super) fn accepts_floating_operation(&self) -> bool {
@@ -78,12 +93,44 @@ impl Window {
     }
 }
 
+impl WaylandServer {
+    /// Changes mode intent for a placed native window on the current output.
+    /// Toggles use desired state, including uncommitted changes, and coalesce
+    /// behind the active mode configure. Scene geometry changes only on commit.
+    /// Pointer grabs and stale, unplaced or X11 targets are rejected. Returns
+    /// whether intent changed; neither focus nor stacking is changed.
+    pub fn change_window_mode(&mut self, id: &WindowId, action: WindowModeAction) -> bool {
+        if self.output_configuration().is_none() || self.pointer_grabbed() {
+            return false;
+        }
+        let Some(window) = self.window(id).filter(|window| window.location.is_some()) else {
+            return false;
+        };
+        let Some(native) = window.native().cloned() else {
+            return false;
+        };
+        let old = (window.mode.maximized, window.mode.fullscreen);
+        let desired = match action {
+            WindowModeAction::ToggleMaximize => (!old.0 || old.1, false),
+            WindowModeAction::ToggleFullscreen => (old.0, !old.1),
+            WindowModeAction::Restore => (false, false),
+        };
+        if desired == old {
+            return false;
+        }
+        self.state
+            .request_mode(native, Some(desired.0), Some(desired.1), false);
+        true
+    }
+}
+
 impl State {
     pub(super) fn request_mode(
         &mut self,
         native: ToplevelSurface,
         maximized: Option<bool>,
         fullscreen: Option<bool>,
+        reply: bool,
     ) {
         let id = native.wl_surface().id();
         let Some(window) = self.windows.get(&id) else {
@@ -98,7 +145,7 @@ impl State {
         if let Some(value) = fullscreen {
             window.mode.fullscreen = value && self.output.is_some();
         }
-        self.configure_mode(&id, true);
+        self.configure_mode(&id, reply);
     }
 
     fn configure_mode(&mut self, id: &super::ObjectId, reply: bool) {

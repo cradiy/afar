@@ -39,6 +39,7 @@ use wayland_protocols::{
 use super::*;
 
 mod admission;
+mod modes;
 mod movement;
 mod resizing;
 

@@ -455,19 +455,19 @@ impl XdgShellHandler for State {
     }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
-        self.request_mode(surface, Some(true), None);
+        self.request_mode(surface, Some(true), None, true);
     }
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
-        self.request_mode(surface, Some(false), None);
+        self.request_mode(surface, Some(false), None, true);
     }
     fn fullscreen_request(
         &mut self,
         surface: ToplevelSurface,
         _output: Option<smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
     ) {
-        self.request_mode(surface, None, Some(true));
+        self.request_mode(surface, None, Some(true), true);
     }
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
-        self.request_mode(surface, None, Some(false));
+        self.request_mode(surface, None, Some(false), true);
     }
 }

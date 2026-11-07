@@ -1,6 +1,6 @@
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
-use elara_core::wayland::{KeyboardAction, WaylandServer, WindowId};
+use elara_core::wayland::{KeyboardAction, WaylandServer, WindowId, WindowModeAction};
 use smithay::{
     input::keyboard::xkb::keysyms,
     utils::{Logical, Point},
@@ -11,6 +11,7 @@ pub(super) enum Command {
     Close(WindowId),
     Move(WindowId, Point<i32, Logical>),
     Resize(WindowId, Point<i32, Logical>),
+    Mode(WindowId, WindowModeAction),
 }
 
 pub(super) fn execute(server: &mut WaylandServer, command: Command) -> bool {
@@ -25,6 +26,7 @@ pub(super) fn execute(server: &mut WaylandServer, command: Command) -> bool {
         }
         Command::Close(target) => server.close_window(&target),
         Command::Resize(target, delta) => server.resize_window(&target, delta),
+        Command::Mode(target, action) => server.change_window_mode(&target, action),
         Command::Move(target, position) => {
             if server.pointer_grabbed()
                 || server
@@ -44,6 +46,7 @@ pub(super) enum Shortcut {
     Close,
     Move(Point<i32, Logical>),
     Resize(Point<i32, Logical>),
+    Mode(WindowModeAction),
 }
 
 pub(super) struct Invocation {
@@ -83,6 +86,11 @@ impl Shortcuts {
                     keysyms::KEY_F6 if mods.shift => Shortcut::Previous,
                     keysyms::KEY_F6 => Shortcut::Next,
                     keysyms::KEY_F4 if !mods.shift => Shortcut::Close,
+                    keysyms::KEY_F10 if mods.shift => Shortcut::Mode(WindowModeAction::Restore),
+                    keysyms::KEY_F10 => Shortcut::Mode(WindowModeAction::ToggleMaximize),
+                    keysyms::KEY_F11 if !mods.shift => {
+                        Shortcut::Mode(WindowModeAction::ToggleFullscreen)
+                    }
                     keysyms::KEY_Left if mods.shift => Shortcut::Move((-32, 0).into()),
                     keysyms::KEY_Right if mods.shift => Shortcut::Move((32, 0).into()),
                     keysyms::KEY_Up if mods.shift => Shortcut::Move((0, -32).into()),
