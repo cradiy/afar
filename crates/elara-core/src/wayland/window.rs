@@ -159,6 +159,10 @@ impl WaylandServer {
 
 impl State {
     pub(super) fn remove_window(&mut self, surface: &ObjectId) {
+        if let Some(window) = self.windows.get(surface) {
+            let owner = window.id.clone();
+            self.dismiss_window_popups(&owner);
+        }
         self.clear_output_tree(surface);
         if self
             .keyboard_focus
@@ -218,6 +222,7 @@ impl State {
             window.resize = None;
             let id = window.id.clone();
             let parent = window.parent.take();
+            self.dismiss_window_popups(&id);
             self.stacking.retain(|entry| entry != &id);
             self.reparent_children(&id, parent);
             if self.keyboard_focus.as_ref() == Some(&id) {
@@ -318,24 +323,37 @@ impl XdgShellHandler for State {
         surface: WlSurface,
         configure: smithay::wayland::shell::xdg::Configure,
     ) {
-        self.ack_resize(&surface, configure);
+        match configure {
+            smithay::wayland::shell::xdg::Configure::Popup(configure) => {
+                self.ack_popup(&surface, configure.serial)
+            }
+            configure => self.ack_resize(&surface, configure),
+        }
     }
 
-    fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
-        surface.send_popup_done();
+    fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        self.add_popup(surface, positioner);
     }
 
     fn grab(&mut self, surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {
-        surface.send_popup_done();
+        if let Some(popup) = self.popups.get(&surface.wl_surface().id()) {
+            let id = popup.id().clone();
+            self.dismiss_popup(&id);
+        }
     }
 
     fn reposition_request(
         &mut self,
         surface: PopupSurface,
-        _positioner: PositionerState,
-        _token: u32,
+        positioner: PositionerState,
+        token: u32,
     ) {
-        surface.send_popup_done();
+        self.reposition_popup(surface, positioner, token);
+    }
+
+    fn popup_destroyed(&mut self, surface: PopupSurface) {
+        self.remove_popup(&surface.wl_surface().id(), true);
+        self.refresh_pointer(smithay::backend::input::InputTime::now());
     }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {

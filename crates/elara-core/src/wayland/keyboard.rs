@@ -63,12 +63,16 @@ impl WaylandServer {
                 self.state.keyboard_activity = InputActivity::Enabled;
             }
             WinitEvent::Focus(false) if self.state.keyboard_activity != InputActivity::Closed => {
+                self.state.dismiss_all_popups();
                 self.state.keyboard_activity = InputActivity::Suspended;
                 self.state.cancel_keyboard();
+                self.state.refresh_pointer(InputTime::now());
             }
             WinitEvent::CloseRequested => {
+                self.state.dismiss_all_popups();
                 self.state.keyboard_activity = InputActivity::Closed;
                 self.state.cancel_keyboard();
+                self.state.refresh_pointer(InputTime::now());
             }
             _ => (),
         }

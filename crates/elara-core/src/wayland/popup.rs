@@ -1,0 +1,538 @@
+use smithay::{
+    backend::renderer::utils::with_renderer_surface_state,
+    reexports::wayland_protocols::xdg::shell::server::xdg_wm_base,
+    utils::{Logical, Point, Rectangle, Serial},
+    wayland::shell::xdg::{PopupSurface, PositionerState},
+};
+
+use super::{
+    InputActivity, ObjectId, Resource, State, WaylandServer, WindowId, WlSurface,
+    scene::surface_geometry,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PopupId {
+    pub(super) surface: ObjectId,
+    role: ObjectId,
+}
+
+#[derive(Debug, Clone)]
+enum Parent {
+    Window(WindowId),
+    Popup(PopupId),
+}
+
+/// Mapping and parent identity for one popup role. Smithay owns its configure
+/// queue and committed protocol state; popups do not become managed windows.
+#[derive(Debug)]
+pub struct Popup {
+    id: PopupId,
+    pub(super) native: PopupSurface,
+    parent: Option<Parent>,
+    pub(super) owner: Option<WindowId>,
+    mapped: bool,
+    dismissed: bool,
+    in_flight: Option<Serial>,
+    reposition: Option<u32>,
+}
+
+impl Popup {
+    pub fn id(&self) -> &PopupId {
+        &self.id
+    }
+    pub fn surface_id(&self) -> &ObjectId {
+        &self.id.surface
+    }
+    pub fn is_mapped(&self) -> bool {
+        self.mapped
+    }
+    pub fn geometry(&self) -> Option<Rectangle<i32, Logical>> {
+        self.mapped
+            .then(|| surface_geometry(self.native.wl_surface()))
+    }
+}
+
+impl WaylandServer {
+    pub fn popups(&self) -> impl ExactSizeIterator<Item = &Popup> {
+        self.state.popups.values()
+    }
+    pub fn popup(&self, id: &PopupId) -> Option<&Popup> {
+        self.state
+            .popups
+            .get(&id.surface)
+            .filter(|popup| popup.id == *id)
+    }
+    /// Desktop logical top left of the committed effective popup geometry.
+    pub fn popup_location(&self, id: &PopupId) -> Option<Point<f64, Logical>> {
+        self.state.popup_location(id)
+    }
+}
+
+impl State {
+    pub(super) fn add_popup(&mut self, native: PopupSurface, positioner: PositionerState) {
+        let parent = native.get_parent_surface().and_then(|surface| {
+            if let Some(window) = self
+                .windows
+                .get(&surface.id())
+                .filter(|window| window.mapped && window.location.is_some())
+            {
+                Some(Parent::Window(window.id.clone()))
+            } else {
+                self.popups
+                    .get(&surface.id())
+                    .filter(|popup| !popup.dismissed)
+                    .map(|popup| Parent::Popup(popup.id.clone()))
+            }
+        });
+        let owner = parent.as_ref().and_then(|parent| match parent {
+            Parent::Window(id) => Some(id.clone()),
+            Parent::Popup(id) => self.popups[&id.surface].owner.clone(),
+        });
+        let id = PopupId {
+            surface: native.wl_surface().id(),
+            role: native.xdg_popup().id(),
+        };
+        native.with_pending_state(|state| state.positioner = positioner);
+        self.popups.insert(
+            id.surface.clone(),
+            Popup {
+                id: id.clone(),
+                native,
+                parent,
+                owner: owner.clone(),
+                mapped: false,
+                dismissed: false,
+                in_flight: None,
+                reposition: None,
+            },
+        );
+        if let Some(owner) = owner {
+            self.popup_order.entry(owner).or_default().push(id.clone());
+        }
+        if self.output.is_none()
+            || self.popups[&id.surface].owner.is_none()
+            || self.keyboard_activity != InputActivity::Enabled
+            || self.pointer_activity != InputActivity::Enabled
+        {
+            self.dismiss_popup(&id);
+        }
+    }
+
+    fn parent_origin(&self, parent: &Parent) -> Option<Point<f64, Logical>> {
+        match parent {
+            Parent::Window(id) => self
+                .windows
+                .get(&id.surface)
+                .filter(|window| window.id == *id && window.mapped)
+                .and_then(|window| window.location)
+                .map(|location| location.to_f64()),
+            Parent::Popup(id) => self.popup_location(id),
+        }
+    }
+
+    pub(super) fn popup_location(&self, id: &PopupId) -> Option<Point<f64, Logical>> {
+        self.output.as_ref()?;
+        let mut id = id;
+        let mut location = Point::<f64, Logical>::from((0.0, 0.0));
+        loop {
+            let popup = self
+                .popups
+                .get(&id.surface)
+                .filter(|popup| popup.id == *id && popup.mapped && !popup.dismissed)?;
+            location += popup
+                .native
+                .with_committed_state(|state| state.map(|state| state.geometry.loc.to_f64()))?;
+            match popup.parent.as_ref()? {
+                Parent::Window(id) => {
+                    return self
+                        .parent_origin(&Parent::Window(id.clone()))
+                        .map(|origin| origin + location);
+                }
+                Parent::Popup(parent) => {
+                    id = parent;
+                }
+            }
+        }
+    }
+
+    pub(super) fn popup_surface_origin(&self, id: &PopupId) -> Option<Point<f64, Logical>> {
+        let popup = self.popups.get(&id.surface)?;
+        Some(self.popup_location(id)? - popup.geometry()?.loc.to_f64())
+    }
+
+    pub(super) fn popup_root_origin(&self, surface: &ObjectId) -> Option<Point<f64, Logical>> {
+        self.popups
+            .get(surface)
+            .and_then(|popup| self.popup_surface_origin(&popup.id))
+    }
+
+    pub(super) fn scene_popups<'a>(
+        &'a self,
+        owner: &'a WindowId,
+    ) -> impl Iterator<Item = (&'a Popup, Point<f64, Logical>)> {
+        self.popup_order
+            .get(owner)
+            .into_iter()
+            .flatten()
+            .rev()
+            .filter_map(|id| {
+                self.popups
+                    .get(&id.surface)
+                    .and_then(|popup| self.popup_surface_origin(id).map(|origin| (popup, origin)))
+            })
+    }
+
+    fn is_popup_descendant(&self, id: &PopupId, ancestor: &PopupId) -> bool {
+        let mut id = id;
+        loop {
+            if id == ancestor {
+                return true;
+            }
+            match self
+                .popups
+                .get(&id.surface)
+                .and_then(|popup| popup.parent.as_ref())
+            {
+                Some(Parent::Popup(parent)) => id = parent,
+                _ => return false,
+            }
+        }
+    }
+
+    fn dismiss_one_popup(&mut self, id: &PopupId) {
+        let Some(popup) = self
+            .popups
+            .get_mut(&id.surface)
+            .filter(|popup| popup.id == *id && !popup.dismissed)
+        else {
+            return;
+        };
+        popup.dismissed = true;
+        popup.mapped = false;
+        popup.reposition = None;
+        if popup.native.xdg_popup().is_alive() {
+            popup.native.send_popup_done();
+        }
+        self.clear_output_tree(&id.surface);
+        self.output_update = true;
+    }
+
+    pub(super) fn dismiss_popup(&mut self, id: &PopupId) {
+        let owner = self
+            .popups
+            .get(&id.surface)
+            .and_then(|popup| popup.owner.clone());
+        if let Some(owner) = owner {
+            let length = self.popup_order[&owner].len();
+            for index in (0..length).rev() {
+                let candidate = self.popup_order[&owner][index].clone();
+                if self.is_popup_descendant(&candidate, id) {
+                    self.dismiss_one_popup(&candidate);
+                }
+            }
+        } else {
+            self.dismiss_one_popup(id);
+        }
+    }
+
+    pub(super) fn dismiss_window_popups(&mut self, owner: &WindowId) {
+        let length = self.popup_order.get(owner).map_or(0, Vec::len);
+        for index in (0..length).rev() {
+            let id = self.popup_order[owner][index].clone();
+            self.dismiss_one_popup(&id);
+        }
+    }
+
+    pub(super) fn dismiss_all_popups(&mut self) {
+        let owners: Vec<_> = self.popup_order.keys().cloned().collect();
+        for owner in owners {
+            self.dismiss_window_popups(&owner);
+        }
+    }
+
+    pub(super) fn remove_popup(&mut self, id: &ObjectId, role_destroyed: bool) {
+        let Some(popup) = self.popups.get(id) else {
+            return;
+        };
+        let key = popup.id.clone();
+        let owner = popup.owner.clone();
+        if role_destroyed
+            && !popup.dismissed
+            && popup.native.client().xdg_wm_base().is_alive()
+            && let Some(owner) = &owner
+            && let Some(top) = self.popup_order[owner].iter().rev().find(|candidate| {
+                let node = &self.popups[&candidate.surface];
+                !node.dismissed && (**candidate == key || node.native.xdg_popup().is_alive())
+            })
+            && *top != key
+        {
+            popup.native.client().xdg_wm_base().post_error(
+                xdg_wm_base::Error::NotTheTopmostPopup,
+                "only the topmost popup may be destroyed",
+            );
+        }
+        self.dismiss_popup(&key);
+        self.popups.remove(id);
+        if let Some(owner) = owner
+            && let Some(order) = self.popup_order.get_mut(&owner)
+        {
+            order.retain(|candidate| *candidate != key);
+            if order.is_empty() {
+                self.popup_order.remove(&owner);
+            }
+        }
+    }
+
+    fn constrain_popup(&mut self, id: &PopupId, client_request: bool) -> bool {
+        let popup = &self.popups[&id.surface];
+        let Some(parent) = popup.parent.as_ref() else {
+            return false;
+        };
+        let Some(origin) = self.parent_origin(parent) else {
+            return false;
+        };
+        let positioner = popup.native.with_pending_state(|state| state.positioner);
+        let parent_size = positioner
+            .parent_size
+            .or_else(|| match parent {
+                Parent::Window(id) => self
+                    .windows
+                    .get(&id.surface)
+                    .and_then(|window| window.geometry())
+                    .map(|geometry| geometry.size),
+                Parent::Popup(id) => self
+                    .popups
+                    .get(&id.surface)
+                    .and_then(Popup::geometry)
+                    .map(|geometry| geometry.size),
+            })
+            .expect("mapped parent has geometry");
+        let anchor = positioner.anchor_rect;
+        if anchor.loc.x < 0
+            || anchor.loc.y < 0
+            || i64::from(anchor.loc.x) + i64::from(anchor.size.w) > i64::from(parent_size.w)
+            || i64::from(anchor.loc.y) + i64::from(anchor.size.h) > i64::from(parent_size.h)
+        {
+            if client_request {
+                popup.native.client().xdg_wm_base().post_error(
+                    xdg_wm_base::Error::InvalidPositioner,
+                    "popup anchor must lie within its parent geometry",
+                );
+            }
+            return false;
+        }
+        let Some(configuration) = self.output.as_ref().map(|output| output.configuration) else {
+            return false;
+        };
+        let bounds = Rectangle::new(
+            (configuration.location.to_f64() - origin).to_i32_round(),
+            configuration
+                .size
+                .to_f64()
+                .to_logical(configuration.scale)
+                .to_i32_round(),
+        );
+        // Positioner helpers use i32 arithmetic. A legal wire offset may still
+        // produce unrepresentable intermediate geometry; cancel that popup.
+        let representable =
+            |anchor: i32, extent: i32, offset: i32, size: i32, start: i32, length: i32| {
+                let values = [
+                    i64::from(anchor) + i64::from(offset) - i64::from(size),
+                    i64::from(anchor) + i64::from(extent) + i64::from(offset) + i64::from(size),
+                    i64::from(start),
+                    i64::from(start) + i64::from(length),
+                ];
+                let low = *values.iter().min().unwrap();
+                let high = *values.iter().max().unwrap();
+                low >= i64::from(i32::MIN)
+                    && high <= i64::from(i32::MAX)
+                    && high - low <= i64::from(i32::MAX)
+            };
+        if bounds.size.w <= 0
+            || bounds.size.h <= 0
+            || !representable(
+                anchor.loc.x,
+                anchor.size.w,
+                positioner.offset.x,
+                positioner.rect_size.w,
+                bounds.loc.x,
+                bounds.size.w,
+            )
+            || !representable(
+                anchor.loc.y,
+                anchor.size.h,
+                positioner.offset.y,
+                positioner.rect_size.h,
+                bounds.loc.y,
+                bounds.size.h,
+            )
+        {
+            return false;
+        }
+        popup.native.with_pending_state(|state| {
+            state.geometry = state.positioner.get_unconstrained_geometry(bounds)
+        });
+        true
+    }
+
+    fn send_popup_pending(&mut self, id: &PopupId) {
+        let popup = self.popups.get_mut(&id.surface).unwrap();
+        if popup.dismissed || popup.in_flight.is_some() {
+            return;
+        }
+        if !popup.native.is_initial_configure_sent() {
+            popup.in_flight = Some(
+                popup
+                    .native
+                    .send_configure()
+                    .expect("initial popup configure is permitted"),
+            );
+        } else if popup.mapped {
+            if let Some(token) = popup.reposition.take() {
+                popup.in_flight = Some(popup.native.send_repositioned(token));
+            } else if popup
+                .native
+                .with_committed_state(|state| state.is_some_and(|state| state.positioner.reactive))
+            {
+                popup.in_flight = popup
+                    .native
+                    .send_pending_configure()
+                    .expect("committed reactive positioner permits reconfiguration");
+            }
+        }
+    }
+
+    pub(super) fn refresh_window_popups(&mut self, owner: &WindowId) {
+        let length = self.popup_order.get(owner).map_or(0, Vec::len);
+        for index in 0..length {
+            let id = self.popup_order[owner][index].clone();
+            let popup = &self.popups[&id.surface];
+            if popup.dismissed {
+                continue;
+            }
+            let root_valid = self.windows.get(&owner.surface).is_some_and(|window| {
+                window.id == *owner && window.mapped && window.location.is_some()
+            });
+            if !root_valid || self.output.is_none() {
+                self.dismiss_popup(&id);
+                continue;
+            }
+            let mapped = popup.mapped;
+            let refresh = !popup.native.is_initial_configure_sent()
+                || popup.reposition.is_some()
+                || popup
+                    .native
+                    .with_pending_state(|state| state.positioner.reactive);
+            if refresh && !self.constrain_popup(&id, false) {
+                if mapped {
+                    self.dismiss_popup(&id);
+                }
+                continue;
+            }
+            // A popup's first configure is sent only by its initial surface commit.
+            if self.popups[&id.surface].native.is_initial_configure_sent() {
+                self.send_popup_pending(&id);
+            }
+            let surface = self.popups[&id.surface].native.wl_surface().clone();
+            self.refresh_output_tree(&surface);
+        }
+    }
+
+    pub(super) fn refresh_all_popups(&mut self) {
+        let owners: Vec<_> = self.popup_order.keys().cloned().collect();
+        for owner in owners {
+            self.refresh_window_popups(&owner);
+        }
+    }
+
+    pub(super) fn refresh_popup_parents(&mut self, surface: &WlSurface) {
+        let mut root = surface.clone();
+        while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
+            root = parent;
+        }
+        let owner = self
+            .windows
+            .get(&root.id())
+            .map(|window| window.id.clone())
+            .or_else(|| {
+                self.popups
+                    .get(&root.id())
+                    .and_then(|popup| popup.owner.clone())
+            });
+        if let Some(owner) = owner {
+            self.refresh_window_popups(&owner);
+        }
+    }
+
+    pub(super) fn commit_popup(&mut self, surface: &WlSurface) {
+        if let Some(popup) = self.popups.get_mut(&surface.id()) {
+            if popup.dismissed {
+                return;
+            }
+            let was_mapped = popup.mapped;
+            popup.mapped = popup
+                .native
+                .with_cached_state(|state| state.last_acked.is_some())
+                && with_renderer_surface_state(surface, |state| state.buffer().is_some())
+                    .unwrap_or(false);
+            let id = popup.id.clone();
+            let owner = popup.owner.clone();
+            if was_mapped && !popup.mapped {
+                self.dismiss_popup(&id);
+                return;
+            }
+            let initial = !self.popups[&id.surface].native.is_initial_configure_sent();
+            if !self.constrain_popup(&id, initial) {
+                self.dismiss_popup(&id);
+                return;
+            }
+            self.send_popup_pending(&id);
+            if let Some(owner) = owner {
+                self.refresh_window_popups(&owner);
+            }
+        } else {
+            self.refresh_popup_parents(surface);
+        }
+    }
+
+    pub(super) fn ack_popup(&mut self, surface: &WlSurface, serial: Serial) {
+        if let Some(popup) = self.popups.get_mut(&surface.id())
+            && popup.in_flight.is_some_and(|pending| serial >= pending)
+        {
+            popup.in_flight = None;
+            let id = popup.id.clone();
+            if !popup.dismissed && self.constrain_popup(&id, false) {
+                self.send_popup_pending(&id);
+            }
+        }
+    }
+
+    pub(super) fn reposition_popup(
+        &mut self,
+        native: PopupSurface,
+        positioner: PositionerState,
+        token: u32,
+    ) {
+        let Some(popup) = self
+            .popups
+            .get_mut(&native.wl_surface().id())
+            .filter(|popup| !popup.dismissed)
+        else {
+            return;
+        };
+        let id = popup.id.clone();
+        if !popup.mapped {
+            self.dismiss_popup(&id);
+            return;
+        }
+        popup
+            .native
+            .with_pending_state(|state| state.positioner = positioner);
+        popup.reposition = Some(token);
+        if self.constrain_popup(&id, true) {
+            self.send_popup_pending(&id);
+        } else {
+            self.dismiss_popup(&id);
+        }
+    }
+}

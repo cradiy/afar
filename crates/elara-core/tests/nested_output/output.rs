@@ -12,7 +12,7 @@ pub(super) struct OutputProbe {
     logical_size: (i32, i32),
     scale: i32,
     done: usize,
-    members: HashSet<wayland_client::backend::ObjectId>,
+    pub(super) members: HashSet<wayland_client::backend::ObjectId>,
 }
 impl OutputProbe {
     pub fn bind_xdg(&mut self, qh: &QueueHandle<Probe>) {

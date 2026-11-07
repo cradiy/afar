@@ -5,6 +5,7 @@ use smithay::{
         utils::{bbox_from_surface_tree, under_from_surface_tree},
     },
     utils::{Logical, Point, Rectangle, Scale},
+    wayland::{compositor::with_states, shell::xdg::SurfaceCachedState},
 };
 
 use super::{ObjectId, Resource, State, WaylandServer, Window, WindowId};
@@ -28,12 +29,8 @@ impl Window {
     /// Committed geometry clamped to the mapped surface tree's bounds, or the
     /// full bounds when the client has not supplied an intersecting hint.
     pub fn geometry(&self) -> Option<Rectangle<i32, Logical>> {
-        self.mapped.then(|| {
-            let bounds = bbox_from_surface_tree(self.native.wl_surface(), (0, 0));
-            self.geometry_hint()
-                .and_then(|geometry| geometry.intersection(bounds))
-                .unwrap_or(bounds)
-        })
+        self.mapped
+            .then(|| surface_geometry(self.native.wl_surface()))
     }
 
     pub(super) fn surface_origin(&self) -> Point<f64, Logical> {
@@ -74,6 +71,7 @@ impl WaylandServer {
             self.state.raise_window_branch(&id.surface);
         }
         self.state.output_update = true;
+        self.state.refresh_window_popups(id);
         self.state
             .refresh_pointer(smithay::backend::input::InputTime::now());
         let surface = self.state.windows[&id.surface].native.wl_surface().clone();
@@ -115,6 +113,15 @@ impl WaylandServer {
         let mut elements = Vec::new();
         self.append_cursor_elements(renderer, output_origin, scale, &mut elements)?;
         for window in self.stacked_windows() {
+            for (popup, origin) in self.state.scene_popups(&window.id) {
+                self.append_surface_tree_render_elements(
+                    popup.native.wl_surface(),
+                    renderer,
+                    (origin - output_origin.to_f64()).to_physical(scale),
+                    scale,
+                    &mut elements,
+                )?;
+            }
             let origin = (window.surface_origin() - output_origin.to_f64()).to_physical(scale);
             self.append_surface_tree_render_elements(
                 window.native.wl_surface(),
@@ -143,6 +150,21 @@ impl State {
     }
     pub(super) fn window_under(&self, point: Point<f64, Logical>) -> Option<WindowHit> {
         for window in self.stacked_windows() {
+            for (popup, origin) in self.scene_popups(&window.id) {
+                let point = point - origin;
+                if let Some((surface, origin)) = under_from_surface_tree(
+                    popup.native.wl_surface(),
+                    point,
+                    (0, 0),
+                    WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE,
+                ) {
+                    return Some(WindowHit {
+                        window: window.id.clone(),
+                        surface: surface.id(),
+                        position: point - origin.to_f64(),
+                    });
+                }
+            }
             let point = point - window.surface_origin();
             if let Some((surface, origin)) = under_from_surface_tree(
                 window.native.wl_surface(),
@@ -186,4 +208,17 @@ impl State {
         self.output_update = true;
         true
     }
+}
+
+pub(super) fn surface_geometry(surface: &super::WlSurface) -> Rectangle<i32, Logical> {
+    let bounds = bbox_from_surface_tree(surface, (0, 0));
+    with_states(surface, |states| {
+        states
+            .cached_state
+            .get::<SurfaceCachedState>()
+            .current()
+            .geometry
+    })
+    .and_then(|geometry| geometry.intersection(bounds))
+    .unwrap_or(bounds)
 }

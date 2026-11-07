@@ -57,6 +57,8 @@ mod keyboard;
 mod output;
 #[path = "nested_output/pointer.rs"]
 mod pointer;
+#[path = "nested_output/popup.rs"]
+mod popup;
 
 #[derive(Default)]
 struct Probe {
@@ -1002,6 +1004,14 @@ fn main() {
             (&surface, &xdg, &toplevel),
         );
     }
+    popup::check(
+        &mut event_loop,
+        &mut runtime,
+        &mut client,
+        &dispatcher,
+        &window_id,
+        &xdg,
+    );
     output::check(
         &mut event_loop,
         &mut runtime,

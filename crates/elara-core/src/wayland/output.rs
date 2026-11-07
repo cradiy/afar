@@ -40,7 +40,7 @@ impl OutputConfiguration {
 pub(super) struct SceneOutput {
     output: Output,
     global: GlobalId,
-    configuration: OutputConfiguration,
+    pub(super) configuration: OutputConfiguration,
     trees: HashMap<ObjectId, HashMap<ObjectId, bool>>,
 }
 
@@ -107,6 +107,7 @@ impl WaylandServer {
                 trees: HashMap::new(),
             });
         }
+        self.state.refresh_all_popups();
         // Reconfiguration affects every tree; ordinary input only revisits its affected tree.
         let roots: Vec<_> = self
             .state
@@ -125,11 +126,14 @@ impl WaylandServer {
 
     /// Retires output membership and the global without destroying or moving windows.
     pub fn remove_output(&mut self) -> bool {
+        self.state.dismiss_all_popups();
         let Some(output) = self.state.output.take() else {
             return false;
         };
         output.output.leave_all();
         self.display.handle().remove_global::<State>(output.global);
+        self.state
+            .refresh_pointer(smithay::backend::input::InputTime::now());
         self.state.output_update = true;
         true
     }
@@ -220,6 +224,7 @@ impl State {
             .get(&root.id())
             .filter(|window| window.mapped && window.location.is_some())
             .map(|window| window.surface_origin())
+            .or_else(|| self.popup_root_origin(&root.id()))
             .or_else(|| match &self.cursor {
                 CursorImage::Surface { surface, hotspot }
                     if *surface == root.id() && self.pointer_present =>

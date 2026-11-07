@@ -44,6 +44,7 @@ mod interaction;
 mod keyboard;
 mod output;
 mod pointer;
+mod popup;
 mod render;
 mod scene;
 mod source;
@@ -53,6 +54,7 @@ mod window;
 pub use frame::FrameCallbacks;
 pub use output::OutputConfiguration;
 pub use pointer::CursorImage;
+pub use popup::{Popup, PopupId};
 pub use scene::WindowHit;
 pub use source::{WaylandEvent, WaylandSource};
 pub use window::{Window, WindowId};
@@ -110,7 +112,8 @@ impl std::error::Error for InitError {
 impl WaylandServer {
     /// Registers compositor v5, subcompositor v1, SHM v2 with the two required
     /// formats, and stable xdg-shell v7. Toplevels have no WM capabilities;
-    /// popups are dismissed without display or grabs. Seat v9 (elara-seat0) has
+    /// non-grabbing popups require an eligible parent and an output. Explicit
+    /// popup grabs are dismissed. Seat v9 (elara-seat0) has
     /// keyboard and pointer, using evdev/pc105/us and repeat rate 25 Hz, delay 600 ms.
     /// xdg-output manager v3 is registered; wl_output v4 is published when the
     /// owner configures the nested output.
@@ -143,6 +146,8 @@ impl WaylandServer {
             cursor_output_dirty: false,
             surfaces: HashMap::new(),
             windows: HashMap::new(),
+            popups: HashMap::new(),
+            popup_order: HashMap::new(),
             stacking: Vec::new(),
             seats,
             keyboard,
@@ -312,6 +317,8 @@ struct State {
     xdg_shell: XdgShellState,
     surfaces: HashMap<ObjectId, WlSurface>,
     windows: HashMap<ObjectId, Window>,
+    popups: HashMap<ObjectId, Popup>,
+    popup_order: HashMap<WindowId, Vec<PopupId>>,
     // Back to front; only mapped windows with an accepted placement.
     stacking: Vec<WindowId>,
     seats: SeatState<Self>,
@@ -360,6 +367,7 @@ impl CompositorHandler for State {
         on_commit_buffer_handler::<Self>(surface);
         self.commit_window(surface);
         self.commit_resize(surface);
+        self.commit_popup(surface);
         self.cursor_commit(surface);
         self.refresh_pointer(smithay::backend::input::InputTime::now());
         self.refresh_output_tree(surface);
@@ -372,12 +380,15 @@ impl CompositorHandler for State {
         self.retire_output_surface(surface);
         self.surfaces.remove(&surface.id());
         self.remove_window(&surface.id());
+        self.remove_popup(&surface.id(), false);
         self.retire_cursor(&surface.id());
+        self.refresh_popup_parents(surface);
         self.refresh_pointer(smithay::backend::input::InputTime::now());
         self.output_update = true;
     }
 
     fn subsurface_destroyed(&mut self, surface: &WlSurface, parent: &WlSurface) {
+        self.refresh_popup_parents(parent);
         self.refresh_pointer(smithay::backend::input::InputTime::now());
         self.refresh_output_tree(parent);
         self.refresh_output_tree(surface);

@@ -139,6 +139,7 @@ impl WaylandServer {
             }
             WinitEvent::PointerLeft => self.state.cancel_pointer(InputTime::now()),
             WinitEvent::Focus(false) if self.state.pointer_activity != InputActivity::Closed => {
+                self.state.dismiss_all_popups();
                 self.state.pointer_activity = InputActivity::Suspended;
                 self.state.cancel_pointer(InputTime::now());
             }
@@ -146,6 +147,7 @@ impl WaylandServer {
                 self.state.pointer_activity = InputActivity::Enabled
             }
             WinitEvent::CloseRequested => {
+                self.state.dismiss_all_popups();
                 self.state.pointer_activity = InputActivity::Closed;
                 self.state.cancel_pointer(InputTime::now());
             }
@@ -197,8 +199,11 @@ impl State {
                 let window = self
                     .windows
                     .get(&current.id())
-                    .filter(|window| window.mapped && window.location.is_some())?;
-                return Some(window.surface_origin() + offset);
+                    .filter(|window| window.mapped && window.location.is_some());
+                return window
+                    .map(|window| window.surface_origin())
+                    .or_else(|| self.popup_root_origin(&current.id()))
+                    .map(|origin| origin + offset);
             }
         }
     }

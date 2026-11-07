@@ -7,6 +7,7 @@ mod interaction;
 mod keyboard;
 mod output;
 mod pointer;
+mod popup;
 mod scene;
 
 #[derive(Default)]

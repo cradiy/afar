@@ -16,13 +16,14 @@ use smithay::{
     },
 };
 
-use super::{CursorImage, ObjectId, WaylandServer, WindowId, WlSurface};
+use super::{CursorImage, ObjectId, PopupId, WaylandServer, WindowId, WlSurface};
 
 #[derive(Debug, PartialEq, Eq)]
 enum FrameOwner {
     Unmanaged,
     Window(WindowId),
     Cursor(ObjectId),
+    Popup(PopupId),
 }
 
 /// Callback boundaries belonging to one successful composition. Requests stay
@@ -144,7 +145,11 @@ fn frame_owner(server: &WaylandServer, surface: &WlSurface) -> Option<FrameOwner
                     .filter(|window| window.is_mapped())?;
                 owner = FrameOwner::Window(window.id().clone());
             }
-            Some(XDG_POPUP_ROLE) => return None,
+            Some(XDG_POPUP_ROLE) => {
+                let popup = server.state.popups.get(&current.id())?;
+                server.state.popup_location(popup.id())?;
+                owner = FrameOwner::Popup(popup.id().clone());
+            }
             Some(CURSOR_IMAGE_ROLE) => {
                 if !server.state.pointer_present
                     || !matches!(&server.state.cursor, CursorImage::Surface { surface, .. } if *surface == current.id())
