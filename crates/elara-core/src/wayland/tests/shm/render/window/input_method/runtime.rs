@@ -37,6 +37,180 @@ fn wait(
     }
 }
 
+fn compose(
+    app_client: &mut TestClient,
+    server: &mut WaylandServer,
+    process: &mut Process,
+    log_path: &std::path::Path,
+    log: &Log,
+) {
+    take(log);
+    for (index, code) in [49, 23, 35, 30, 24, 57].into_iter().enumerate() {
+        keyboard::key(server, code, KeyState::Pressed, index as u32 * 2 + 1);
+        keyboard::key(server, code, KeyState::Released, index as u32 * 2 + 2);
+        server.flush().unwrap();
+        wait(app_client, server, process, log_path, |_| {
+            let wire = log.wire.lock().unwrap();
+            if code == 57 {
+                wire.iter()
+                    .any(|event| matches!(event,Event::Commit(text) if !text.is_empty()))
+            } else {
+                wire.iter()
+                    .filter(|event| matches!(event,Event::Preedit(text,_,_) if !text.is_empty()))
+                    .count()
+                    > index
+            }
+        });
+    }
+    let events = take(log);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event,Event::Preedit(text,_,_) if !text.is_empty()))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event,Event::Commit(text) if text.contains("你好"))),
+        "events={events:?}"
+    );
+}
+
+fn switch_through_x11(
+    client: &mut TestClient,
+    server: &mut WaylandServer,
+    process: &mut Process,
+    log_path: &std::path::Path,
+    directory: &std::path::Path,
+    native: (&WindowId, &zwp_text_input_v3::ZwpTextInputV3),
+    executable: std::ffi::OsString,
+) {
+    let (native, text) = native;
+    use smithay::reexports::x11rb::{
+        connection::Connection as _,
+        protocol::{
+            Event as XEvent,
+            xproto::{ConnectionExt, CreateWindowAux, EventMask, WindowClass},
+        },
+        rust_connection::{DefaultStream, RustConnection},
+    };
+    use std::sync::mpsc;
+    server
+        .start_xwayland(XWaylandOptions {
+            executable: executable.into(),
+            runtime_directory: directory.into(),
+            startup_timeout: Duration::from_secs(5),
+            stderr: Stdio::from(File::create(directory.join("xwayland.log")).unwrap()),
+        })
+        .unwrap();
+    wait(client, server, process, log_path, |server| {
+        server.xwayland_status() == XWaylandStatus::Ready
+    });
+    let (display, authority) = match server.take_xwayland_event().unwrap() {
+        XWaylandEvent::Ready {
+            display,
+            xauthority,
+        } => (display, xauthority),
+        event => panic!("XWayland failed: {event:?}"),
+    };
+    let auth = crate::wayland::tests::xwayland::cookie(&authority);
+    let (created, receive) = mpsc::channel();
+    let (typed, received) = mpsc::channel();
+    let (stop, stopped) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let socket = UnixStream::connect(format!(
+            "/tmp/.X11-unix/X{}",
+            display.trim_start_matches(':')
+        ))
+        .unwrap();
+        let conn = RustConnection::connect_to_stream_with_auth_info(
+            DefaultStream::from_unix_stream(socket).unwrap().0,
+            0,
+            b"MIT-MAGIC-COOKIE-1".to_vec(),
+            auth,
+        )
+        .unwrap();
+        let window = conn.generate_id().unwrap();
+        conn.create_window(
+            0,
+            window,
+            conn.setup().roots[0].root,
+            0,
+            0,
+            40,
+            30,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new()
+                .background_pixel(0x224466)
+                .event_mask(EventMask::KEY_PRESS | EventMask::KEY_RELEASE),
+        )
+        .unwrap();
+        conn.map_window(window).unwrap();
+        conn.flush().unwrap();
+        created.send(window).unwrap();
+        loop {
+            if let XEvent::KeyRelease(event) = conn.wait_for_event().unwrap() {
+                assert_eq!(
+                    event.detail, 44,
+                    "a physical j must reach X11 while Mirix is suspended"
+                );
+                typed.send(()).unwrap();
+                break;
+            }
+        }
+        stopped.recv().unwrap();
+    });
+    let xid = std::cell::Cell::new(None);
+    wait(client, server, process, log_path, |_| {
+        if let Ok(id) = receive.try_recv() {
+            xid.set(Some(id));
+        }
+        xid.get().is_some()
+    });
+    wait(client, server, process, log_path, |server| {
+        server
+            .windows()
+            .any(|window| window.x11_window_id() == xid.get() && window.is_mapped())
+    });
+    let id = server
+        .windows()
+        .find(|window| window.x11_window_id() == xid.get())
+        .unwrap()
+        .id()
+        .clone();
+    assert!(server.place_window(&id, (20, 20).into()));
+    assert!(server.state.input_method_grabbed());
+    assert!(server.set_keyboard_focus(Some(&id)));
+    wait(client, server, process, log_path, |server| {
+        server.state.x11_keys.is_none()
+    });
+    assert!(!server.state.input_method_grabbed());
+    keyboard::key(server, 36, KeyState::Pressed, 30);
+    keyboard::key(server, 36, KeyState::Released, 31);
+    server.flush().unwrap();
+    wait(client, server, process, log_path, |_| {
+        received.try_recv().is_ok()
+    });
+    assert!(server.set_keyboard_focus(Some(native)));
+    enable(text);
+    client.sync(server);
+    wait(client, server, process, log_path, |server| {
+        server.state.input_method_grabbed()
+    });
+    stop.send(()).unwrap();
+    worker.join().unwrap();
+    server.stop_xwayland().unwrap();
+    wait(client, server, process, log_path, |server| {
+        server.xwayland_status() == XWaylandStatus::Stopped
+    });
+    assert!(matches!(
+        server.take_xwayland_event(),
+        Some(XWaylandEvent::Exited { .. })
+    ));
+}
+
 #[test]
 #[ignore = "requires ELARA_MIRIX_EXECUTABLE and ELARA_MIRIX_METHODS; run with --test-threads=1"]
 fn installed_mirix_composes_chinese_over_an_isolated_authorized_connection() {
@@ -98,43 +272,19 @@ fn installed_mirix_composes_chinese_over_an_isolated_authorized_connection() {
         &log_path,
         |server| server.state.input_method_grabbed(),
     );
-    for (index, code) in [49, 23, 35, 30, 24, 57].into_iter().enumerate() {
-        keyboard::key(&mut server, code, KeyState::Pressed, index as u32 * 2 + 1);
-        keyboard::key(&mut server, code, KeyState::Released, index as u32 * 2 + 2);
-        server.flush().unwrap();
-        wait(
+    compose(&mut app_client, &mut server, &mut process, &log_path, &log);
+    if let Some(xwayland) = std::env::var_os("ELARA_XWAYLAND_EXECUTABLE") {
+        switch_through_x11(
             &mut app_client,
             &mut server,
             &mut process,
             &log_path,
-            |_| {
-                let wire = log.wire.lock().unwrap();
-                if code == 57 {
-                    wire.iter()
-                        .any(|event| matches!(event,Event::Commit(text) if !text.is_empty()))
-                } else {
-                    wire.iter()
-                        .filter(
-                            |event| matches!(event,Event::Preedit(text,_,_) if !text.is_empty()),
-                        )
-                        .count()
-                        > index
-                }
-            },
+            directory.path(),
+            (&id, &text),
+            xwayland,
         );
+        compose(&mut app_client, &mut server, &mut process, &log_path, &log);
     }
-    let events = take(&log);
-    assert!(
-        events
-            .iter()
-            .any(|event| matches!(event,Event::Preedit(text,_,_) if !text.is_empty()))
-    );
-    assert!(
-        events
-            .iter()
-            .any(|event| matches!(event,Event::Commit(text) if text.contains("你好"))),
-        "events={events:?}"
-    );
     let (_keyboard, keys) = keyboard::bind(&mut app_client, &mut server);
     keyboard::take(&keys);
     keyboard::key(&mut server, 63, KeyState::Pressed, 20);

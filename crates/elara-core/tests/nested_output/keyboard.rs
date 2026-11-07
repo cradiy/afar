@@ -17,7 +17,7 @@ pub(super) struct KeyboardProbe {
     pub focused: bool,
     pub(super) surface: Option<wayland_client::backend::ObjectId>,
     pub(super) press_serial: u32,
-    enter_keys: Vec<u32>,
+    pub(super) enter_keys: Vec<u32>,
     pub(super) keys: Vec<(u32, wl_keyboard::KeyState)>,
     uppercase_a: bool,
     depressed: u32,

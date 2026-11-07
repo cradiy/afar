@@ -31,6 +31,7 @@ pub(super) struct InputMethod {
     pub devices: HashMap<VirtualKeyboardDevice, VirtualKeys>,
     pub physical_modifiers: [u32; 4],
     pub virtual_state: bool,
+    suspended_grab: Option<smithay::wayland::input_method::InputMethodKeyboardGrab>,
     pub pointer_dirty: bool,
 }
 
@@ -74,6 +75,7 @@ impl InputMethod {
             devices: HashMap::new(),
             physical_modifiers: [0; 4],
             virtual_state: false,
+            suspended_grab: None,
             pointer_dirty: false,
         }
     }
@@ -230,6 +232,7 @@ impl State {
     }
 
     pub(super) fn refresh_input_method(&mut self) {
+        self.sync_input_method_grab();
         let has_instance = self.seat.input_method().has_instance();
         let replay_state = self.input_method.virtual_state
             || self

@@ -52,6 +52,9 @@ impl Runtime {
                         "_NET_WM_NAME",
                         "_NET_CLIENT_LIST",
                         "_NET_CLIENT_LIST_STACKING",
+                        "_NET_ACTIVE_WINDOW",
+                        "_NET_WM_STATE",
+                        "_NET_WM_STATE_FOCUSED",
                     ]),
                     true,
                 )
@@ -69,11 +72,12 @@ impl Runtime {
         self.event_loop.dispatch(Duration::ZERO, state)?;
         if let Some(result) = state.xwm_setup.take() {
             let prepared = result.map_err(|error| io::Error::other(error.to_string()))?;
-            state.xwm = Some(
-                prepared
-                    .register(self.event_loop.handle(), display)
-                    .map_err(|error| io::Error::other(error.to_string()))?,
-            );
+            let mut wm = prepared
+                .register(self.event_loop.handle(), display)
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            wm.set_keyboard_focus(None)
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            state.xwm = Some(wm);
             return Ok(true);
         }
         Ok(false)
@@ -405,6 +409,27 @@ impl XwmHandler for State {
         assert_eq!(wm.id(), id, "XWM events belong to the current instance");
         wm
     }
+    fn keyboard_focus_ready(&mut self, _: XwmId, window: X11Surface) {
+        let Some(pending) = self.x11_keys.as_ref() else {
+            return;
+        };
+        if self.keyboard_focus.as_ref() != Some(&pending.window)
+            || self.windows[&pending.window.surface].x11() != Some(&window)
+        {
+            return;
+        }
+        let pending = self.x11_keys.take().unwrap();
+        let surface = self.windows[&pending.window.surface].surface().clone();
+        let keyboard = self.keyboard.clone();
+        keyboard.set_focus(
+            self,
+            Some(surface),
+            smithay::utils::SERIAL_COUNTER.next_serial(),
+        );
+        for (key, state, time) in pending.events {
+            self.apply_keyboard_key(key, state, time);
+        }
+    }
     fn new_window(&mut self, _: XwmId, window: X11Surface) {
         self.record_x11_window(&window);
     }
@@ -475,6 +500,17 @@ impl XwmHandler for State {
     ) {
     }
     fn property_notify(&mut self, _: XwmId, window: X11Surface, property: WmWindowProperty) {
+        if matches!(
+            property,
+            WmWindowProperty::Hints | WmWindowProperty::Protocols
+        ) && window.input_model() == smithay::xwayland::xwm::WmInputModel::None
+            && self
+                .keyboard_focus
+                .as_ref()
+                .is_some_and(|id| self.windows[&id.surface].x11() == Some(&window))
+        {
+            self.cancel_keyboard();
+        }
         if property == WmWindowProperty::TransientFor {
             self.update_x11_parent_intent(&window);
             self.refresh_x11_parents();

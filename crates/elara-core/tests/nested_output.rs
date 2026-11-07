@@ -1156,7 +1156,13 @@ fn main() {
         );
     }
     if let Some(executable) = std::env::var_os("ELARA_XWAYLAND_EXECUTABLE") {
-        x11_client::check(&mut event_loop, &mut runtime, &dispatcher, &executable);
+        x11_client::check(
+            &mut event_loop,
+            &mut runtime,
+            &dispatcher,
+            &executable,
+            &mut client,
+        );
     }
     output::check(
         &mut event_loop,

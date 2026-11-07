@@ -10,23 +10,21 @@ use std::{
     process::{Command, Stdio},
 };
 
-// File commands change the independent terminal's rendered background without
-// enabling an X11 keyboard or pointer path in the compositor.
+// Each frame update requires a key from the compositor's X11 keyboard path.
 const PROGRAM: &str = r#"
-import os, sys, time
-path = sys.argv[1]
+import os, sys, tty
+tty.setraw(0)
 def paint(color):
     os.write(1, ('\x1b[?25l\x1b]11;' + color + '\x07\x1b[2J\x1b[H').encode())
-previous = None
-while True:
-    with open(path) as source: color = source.read()
-    if color != previous:
-        paint(color)
-        print('painted', color, file=sys.stderr, flush=True)
-        if previous is None:
-            with open(sys.argv[2], 'wb') as ready: ready.write(b'ready')
-        previous = color
-    time.sleep(.005)
+paint('#ff0000')
+with open(sys.argv[1], 'wb') as ready: ready.write(b'ready')
+for key, color in [(b'J', '#00ff00'), (b'k', '#0000ff')]:
+    actual = os.read(0, 1)
+    if actual != key:
+        print('unexpected key', repr(actual), file=sys.stderr, flush=True)
+        sys.exit(70)
+    paint(color)
+while os.read(0, 1): pass
 "#;
 
 pub(super) fn check(
@@ -34,6 +32,7 @@ pub(super) fn check(
     runtime: &mut Runtime,
     dispatcher: &Dispatcher<'static, WaylandSource, Runtime>,
     xwayland: &OsStr,
+    native: &mut Client,
 ) {
     enum Exit {
         Close,
@@ -44,9 +43,7 @@ pub(super) fn check(
         let directory = tempfile::tempdir().unwrap();
         let log_path = directory.path().join("x11-client.log");
         let x_log_path = directory.path().join("xwayland.log");
-        let command_path = directory.path().join("color");
         let ready_path = directory.path().join("ready");
-        fs::write(&command_path, "#ff0000").unwrap();
         dispatcher
             .as_source_mut()
             .server_mut()
@@ -110,7 +107,6 @@ pub(super) fn check(
         }
         command
             .args(["/usr/bin/python3", "-c", PROGRAM])
-            .arg(&command_path)
             .arg(&ready_path)
             .env_remove("WAYLAND_SOCKET")
             .env_remove("WAYLAND_DISPLAY")
@@ -160,12 +156,18 @@ pub(super) fn check(
                 .server_mut()
                 .place_window(&id, (17, 19).into())
         );
-        assert!(
-            !dispatcher
-                .as_source_mut()
-                .server_mut()
-                .set_keyboard_focus(Some(&id))
-        );
+        // Shift is held across the native-to-X11 handoff, including any
+        // asynchronous timestamp/focus response before key delivery is opened.
+        {
+            let mut source = dispatcher.as_source_mut();
+            let server = source.server_mut();
+            server.keyboard_key(
+                smithay::input::keyboard::Keycode::new(50),
+                smithay::backend::input::KeyState::Pressed,
+                smithay::backend::input::InputTime::now(),
+            );
+            assert!(server.set_keyboard_focus(Some(&id)));
+        }
         // The configured background can map before the terminal's PTY child
         // starts. Admit update commands only after that child is reading them.
         while !ready_path.exists() {
@@ -186,10 +188,24 @@ pub(super) fn check(
             0xff0000ff,
             &log_path,
         );
-        for (text, color) in [("#00ff00", 0xff00ff00), ("#0000ff", 0xffff0000)] {
-            let temporary = directory.path().join("next-color");
-            fs::write(&temporary, text).unwrap();
-            fs::rename(temporary, &command_path).unwrap();
+        for (code, color) in [(44, 0xff00ff00), (45, 0xffff0000)] {
+            if code == 44 && std::env::var_os("ELARA_TEST_KEYBOARD_INPUT").is_some() {
+                println!("ready: X11 keyboard input (J)");
+            } else {
+                let mut source = dispatcher.as_source_mut();
+                let server = source.server_mut();
+                for state in [
+                    smithay::backend::input::KeyState::Pressed,
+                    smithay::backend::input::KeyState::Released,
+                ] {
+                    server.keyboard_key(
+                        smithay::input::keyboard::Keycode::new(code),
+                        state,
+                        smithay::backend::input::InputTime::now(),
+                    );
+                }
+                server.flush().unwrap();
+            }
             drop(wait_color(
                 loop_,
                 runtime,
@@ -199,6 +215,15 @@ pub(super) fn check(
                 color,
                 &log_path,
             ));
+            if code == 44 {
+                let mut source = dispatcher.as_source_mut();
+                source.server_mut().keyboard_key(
+                    smithay::input::keyboard::Keycode::new(50),
+                    smithay::backend::input::KeyState::Released,
+                    smithay::backend::input::InputTime::now(),
+                );
+                source.server_mut().flush().unwrap();
+            }
         }
         let previous_size = dispatcher
             .as_source_ref()
@@ -236,6 +261,11 @@ pub(super) fn check(
             0xffff0000,
             &log_path,
         ));
+        dispatcher.as_source_mut().server_mut().keyboard_key(
+            smithay::input::keyboard::Keycode::new(50),
+            smithay::backend::input::KeyState::Pressed,
+            smithay::backend::input::InputTime::now(),
+        );
         match exit {
             Exit::Close => assert!(dispatcher.as_source_mut().server_mut().close_window(&id)),
             Exit::ClientCrash => process.0.kill().unwrap(),
@@ -258,9 +288,25 @@ pub(super) fn check(
                 fs::read_to_string(&log_path).unwrap()
             );
         }
-        assert_eq!(
-            dispatcher.as_source_ref().server().keyboard_focus(),
-            previous_focus.as_ref()
+        assert!(
+            dispatcher
+                .as_source_ref()
+                .server()
+                .keyboard_focus()
+                .is_none()
+        );
+        if let Some(previous) = &previous_focus {
+            assert!(
+                dispatcher
+                    .as_source_mut()
+                    .server_mut()
+                    .set_keyboard_focus(Some(previous))
+            );
+        }
+        native.sync_with(|| loop_.dispatch(Duration::from_millis(10), runtime).unwrap());
+        assert!(
+            native.probe.keyboard.enter_keys.is_empty(),
+            "X11 exit leaked a held key into the restored native window"
         );
         if !matches!(exit, Exit::ServerStop) {
             dispatcher
@@ -300,6 +346,6 @@ pub(super) fn check(
             .unwrap();
     }
     println!(
-        "passed: real X11 Kitty GPU pixels, repeated redraw, constrained resize, WM_DELETE_WINDOW, client crash, live XWayland teardown, retained snapshots and native focus isolation"
+        "passed: real X11 Kitty GPU pixels, repeated redraw, constrained resize, WM_DELETE_WINDOW, client crash, live XWayland teardown, retained snapshots, keyboard handoff and native focus restoration"
     );
 }

@@ -13,6 +13,11 @@ use smithay::{
 
 use super::{InputActivity, Resource, State, WaylandServer, WindowId, WlSurface};
 
+pub(super) struct PendingKeys {
+    pub window: WindowId,
+    pub events: std::collections::VecDeque<(Keycode, KeyState, InputTime)>,
+}
+
 pub(super) struct Trigger {
     pub serial: Serial,
     pub surface: super::ObjectId,
@@ -26,15 +31,20 @@ impl WaylandServer {
     }
 
     /// Changes keyboard focus without changing placement or stacking. Only a
-    /// mapped, placed native role is eligible. A stale or ineligible target
+    /// mapped, placed role accepting keyboard input is eligible. X11 delivery
+    /// waits for its asynchronous XWM handshake. A stale or ineligible target
     /// leaves the current focus unchanged. Returns whether focus changed. Held keys remain
     /// on the seat and are included in the new client's enter state.
     pub fn set_keyboard_focus(&mut self, target: Option<&WindowId>) -> bool {
         if let Some(id) = target
             && (self.state.keyboard_activity != InputActivity::Enabled
-                || !self
-                    .window(id)
-                    .is_some_and(|window| window.location.is_some() && window.native().is_some()))
+                || !self.window(id).is_some_and(|window| {
+                    window.is_mapped()
+                        && window.location.is_some()
+                        && window.x11().is_none_or(|window| {
+                            window.input_model() != smithay::xwayland::xwm::WmInputModel::None
+                        })
+                }))
         {
             return false;
         }
@@ -51,60 +61,11 @@ impl WaylandServer {
     }
 
     /// Feeds an XKB keycode (evdev + 8) from the owner input backend. XKB state
-    /// is updated even without focus; all effective transitions are forwarded.
-    /// Clients implement repeat from repeat_info; backend repeat is not injected.
+    /// is updated even without focus. A pending X11 handoff temporarily queues
+    /// transitions in order until its target is ready. Clients implement repeat
+    /// from repeat_info; backend repeat is not injected.
     pub fn keyboard_key(&mut self, key: Keycode, state: KeyState, time: InputTime) {
-        if self.state.keyboard_activity == InputActivity::Enabled {
-            self.state.restore_physical_keyboard();
-            // Escape belongs to the active drag. Its paired release must not
-            // reach the client after cancellation restored ordinary routing.
-            if key.raw() == 9
-                && (self.state.data_device.cancel_key
-                    || (state == KeyState::Pressed && self.state.data_device.drag.is_some()))
-            {
-                self.state.data_device.cancel_key = state == KeyState::Pressed;
-                if state == KeyState::Pressed {
-                    self.state.cancel_drag();
-                    self.state.refresh_pointer(time);
-                }
-                return;
-            }
-            let keyboard = self.state.keyboard.clone();
-            let grabbed = self.state.input_method_grabbed();
-            let serial = SERIAL_COUNTER.next_serial();
-            let focus = keyboard.current_focus();
-            keyboard.input(
-                &mut self.state,
-                key,
-                state,
-                serial,
-                time,
-                |data, modifiers, _| {
-                    let mods = modifiers.serialized;
-                    data.input_method.physical_modifiers = [
-                        mods.depressed,
-                        mods.latched,
-                        mods.locked,
-                        mods.layout_effective,
-                    ];
-                    if state == KeyState::Pressed {
-                        data.keyboard_trigger =
-                            focus.clone().filter(|_| !grabbed).map(|surface| Trigger {
-                                serial,
-                                surface: surface.id(),
-                            });
-                    }
-                    if !grabbed && let Some(surface) = &focus {
-                        data.data_device.input(
-                            usize::from(state == KeyState::Released),
-                            serial,
-                            surface.id(),
-                        );
-                    }
-                    FilterResult::<()>::Forward
-                },
-            );
-        }
+        self.state.keyboard_key(key, state, time);
     }
 
     /// Routes nested host keyboard and focus events on the owner event loop.
@@ -136,30 +97,146 @@ impl WaylandServer {
 }
 
 impl State {
+    pub(super) fn keyboard_key(&mut self, key: Keycode, state: KeyState, time: InputTime) {
+        if self.keyboard_activity != InputActivity::Enabled {
+            return;
+        }
+        if let Some(pending) = &mut self.x11_keys {
+            // An unresponsive X11 client must not retain unbounded backend input.
+            if pending.events.len() == 256 {
+                self.cancel_keyboard();
+                self.xwm_error = Some("X11 keyboard handoff input queue is full".into());
+            } else {
+                pending.events.push_back((key, state, time));
+            }
+            return;
+        }
+        self.apply_keyboard_key(key, state, time);
+    }
+
+    pub(super) fn apply_keyboard_key(&mut self, key: Keycode, state: KeyState, time: InputTime) {
+        self.sync_input_method_grab();
+        self.restore_physical_keyboard();
+        // Escape belongs to the active drag. Its paired release must not
+        // reach the client after cancellation restored ordinary routing.
+        if key.raw() == 9
+            && (self.data_device.cancel_key
+                || (state == KeyState::Pressed && self.data_device.drag.is_some()))
+        {
+            self.data_device.cancel_key = state == KeyState::Pressed;
+            if state == KeyState::Pressed {
+                self.cancel_drag();
+                self.refresh_pointer(time);
+            }
+            return;
+        }
+        let keyboard = self.keyboard.clone();
+        let grabbed = self.input_method_grabbed();
+        let serial = SERIAL_COUNTER.next_serial();
+        let focus = keyboard.current_focus();
+        let native = focus
+            .as_ref()
+            .and_then(Resource::client)
+            .is_some_and(|client| client.get_data::<super::ClientState>().is_some());
+        keyboard.input(self, key, state, serial, time, |data, modifiers, _| {
+            let mods = modifiers.serialized;
+            data.input_method.physical_modifiers = [
+                mods.depressed,
+                mods.latched,
+                mods.locked,
+                mods.layout_effective,
+            ];
+            if state == KeyState::Pressed {
+                data.keyboard_trigger =
+                    focus
+                        .clone()
+                        .filter(|_| !grabbed && native)
+                        .map(|surface| Trigger {
+                            serial,
+                            surface: surface.id(),
+                        });
+            }
+            if !grabbed
+                && native
+                && let Some(surface) = &focus
+            {
+                data.data_device.input(
+                    usize::from(state == KeyState::Released),
+                    serial,
+                    surface.id(),
+                );
+            }
+            FilterResult::<()>::Forward
+        });
+    }
+
+    fn discard_pending_keys(&mut self) {
+        if let Some(pending) = self.x11_keys.take() {
+            // The Wayland seat has no target during a pending handoff. Retire
+            // its events into physical state without sending them to a new client.
+            for (key, state, time) in pending.events {
+                self.apply_keyboard_key(key, state, time);
+            }
+        }
+    }
+
     pub(super) fn change_keyboard_focus(&mut self, target: Option<WindowId>) -> bool {
         if self.keyboard_focus == target {
             return false;
         }
+        let keyboard = self.keyboard.clone();
+        if self.x11_keys.is_some() {
+            keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
+            self.discard_pending_keys();
+        }
         self.keyboard_trigger = None;
+        self.prepare_input_focus_change();
+        let was_x11 = self
+            .keyboard_focus
+            .as_ref()
+            .is_some_and(|id| self.windows[&id.surface].x11().is_some());
         if let Some(old) = self.keyboard_focus.take() {
             self.set_window_activation(&old, false);
         }
+        let x11 = target
+            .as_ref()
+            .and_then(|id| self.windows[&id.surface].x11().cloned());
         let surface = target.as_ref().map(|id| {
             self.set_window_activation(id, true);
             self.windows[&id.surface].surface().clone()
         });
-        self.keyboard_focus = target;
-        self.prepare_input_focus_change();
-        self.data_device_focus(&self.seat.clone(), surface.as_ref());
-        let keyboard = self.keyboard.clone();
-        keyboard.set_focus(self, surface, SERIAL_COUNTER.next_serial());
+        self.keyboard_focus = target.clone();
+        if let Some(x11) = x11 {
+            keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
+            self.data_device_focus(&self.seat.clone(), None);
+            self.x11_keys = Some(PendingKeys {
+                window: target.unwrap(),
+                events: Default::default(),
+            });
+            let result = self.xwm.as_mut().unwrap().set_keyboard_focus(Some(&x11));
+            self.xwm_result(result);
+        } else {
+            if was_x11 {
+                let result = self.xwm.as_mut().unwrap().set_keyboard_focus(None);
+                self.xwm_result(result);
+            }
+            self.data_device_focus(&self.seat.clone(), surface.as_ref());
+            keyboard.set_focus(self, surface, SERIAL_COUNTER.next_serial());
+        }
+        self.sync_input_method_grab();
         self.output_update = true;
         true
     }
 
     fn set_window_activation(&mut self, id: &WindowId, active: bool) {
         let window = &self.windows[&id.surface];
-        let native = window.native().expect("keyboard focus owns a native role");
+        if let Some(x11) = window.x11().filter(|window| window.alive()).cloned() {
+            self.xwm_result(x11.set_activated(active));
+            return;
+        }
+        let Some(native) = window.native() else {
+            return;
+        };
         // Unmapping already resets role state. Destruction can leave a live
         // wl_surface while its role is dead; neither needs another configure.
         if window.surface().is_alive()
@@ -180,8 +257,12 @@ impl State {
     pub(super) fn cancel_keyboard(&mut self) {
         self.data_device.cancel_key = false;
         self.keyboard_trigger = None;
-        self.restore_physical_keyboard();
         let keyboard = self.keyboard.clone();
+        if self.x11_keys.is_some() {
+            keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
+            self.discard_pending_keys();
+        }
+        self.restore_physical_keyboard();
         keyboard.release_source(self, KeyboardSource::MAIN);
         let mods = keyboard.modifier_state().serialized;
         self.input_method.physical_modifiers = [
@@ -212,7 +293,13 @@ impl SeatHandler for State {
     }
 
     fn focus_changed(&mut self, _: &smithay::input::Seat<Self>, focused: Option<&WlSurface>) {
-        self.input_method.focus = focused.map(Resource::id);
+        self.input_method.focus = focused
+            .filter(|surface| {
+                surface
+                    .client()
+                    .is_some_and(|client| client.get_data::<super::ClientState>().is_some())
+            })
+            .map(Resource::id);
         self.hide_input_popup();
     }
 }

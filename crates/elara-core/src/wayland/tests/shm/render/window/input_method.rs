@@ -14,6 +14,7 @@ use wayland_protocols_misc::{
 };
 
 mod runtime;
+mod x11;
 
 #[derive(Default)]
 struct Globals {

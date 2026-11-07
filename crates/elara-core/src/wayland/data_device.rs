@@ -87,7 +87,11 @@ impl DataDeviceHandler for State {
         if seat != &self.seat || self.keyboard_activity != InputActivity::Enabled {
             return false;
         }
-        let Some(focus) = self.keyboard.current_focus() else {
+        let Some(focus) = self.keyboard.current_focus().filter(|surface| {
+            surface
+                .client()
+                .is_some_and(|client| client.get_data::<super::ClientState>().is_some())
+        }) else {
             return false;
         };
         self.keyboard.last_enter() == Some(serial)

@@ -15,7 +15,7 @@ use std::{
     sync::mpsc,
 };
 
-fn options(
+pub(super) fn options(
     executable: &std::path::Path,
     runtime: &std::path::Path,
     timeout: Duration,
@@ -27,7 +27,7 @@ fn options(
         stderr: Stdio::null(),
     }
 }
-fn next_event(
+pub(super) fn next_event(
     loop_: &mut EventLoop<Vec<WaylandEvent>>,
     source: &Dispatcher<'static, WaylandSource, Vec<WaylandEvent>>,
     notifications: &mut Vec<WaylandEvent>,
@@ -47,7 +47,7 @@ fn next_event(
             .unwrap();
     }
 }
-fn attach(
+pub(super) fn attach(
     server: WaylandServer,
 ) -> (
     EventLoop<'static, Vec<WaylandEvent>>,
@@ -161,7 +161,7 @@ fn startup_failure_timeout_and_restart_retire_owned_endpoints_without_polling() 
     );
 }
 
-fn cookie(path: &std::path::Path) -> Vec<u8> {
+pub(super) fn cookie(path: &std::path::Path) -> Vec<u8> {
     let mut file = fs::File::open(path).unwrap();
     let mut number = [0; 2];
     file.read_exact(&mut number).unwrap();
@@ -469,7 +469,7 @@ fn dropping_a_running_server_reaps_before_retiring_process_resources() {
     drop(client_socket);
 }
 
-fn until(
+pub(super) fn until(
     loop_: &mut EventLoop<Vec<WaylandEvent>>,
     source: &Dispatcher<'static, WaylandSource, Vec<WaylandEvent>>,
     mut condition: impl FnMut(&mut WaylandServer) -> bool,
@@ -804,6 +804,9 @@ fn installed_x11_windows_share_scene_and_retire_each_surface_association() {
             b"_NET_WM_NAME",
             b"_NET_CLIENT_LIST",
             b"_NET_CLIENT_LIST_STACKING",
+            b"_NET_ACTIVE_WINDOW",
+            b"_NET_WM_STATE",
+            b"_NET_WM_STATE_FOCUSED",
         ]
         .into_iter()
         .map(atom)
@@ -908,10 +911,8 @@ fn installed_x11_windows_share_scene_and_retire_each_surface_association() {
         );
         server.pointer_motion((20., 20.).into(), smithay::backend::input::InputTime::now());
         assert!(server.state.pointer.current_focus().is_none());
-        assert!(
-            !server.set_keyboard_focus(Some(&id)),
-            "X11 input is not enabled in this milestone"
-        );
+        assert!(server.set_keyboard_focus(Some(&id)));
+        assert!(server.set_keyboard_focus(None));
         id
     };
     until(&mut loop_, &source, |server| {

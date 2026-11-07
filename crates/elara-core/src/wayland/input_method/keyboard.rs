@@ -20,6 +20,31 @@ pub(in super::super) struct VirtualKeys {
 }
 
 impl State {
+    pub(in super::super) fn sync_input_method_grab(&mut self) {
+        let keyboard = self.keyboard.clone();
+        let x11 = self
+            .keyboard_focus
+            .as_ref()
+            .is_some_and(|id| self.windows[&id.surface].x11().is_some());
+        if x11 {
+            let grab = keyboard
+                .with_grab(|_, grab| grab.downcast_ref::<InputMethodKeyboardGrab>().cloned())
+                .flatten();
+            if let Some(grab) = grab {
+                self.prepare_input_focus_change();
+                self.input_method.suspended_grab = Some(grab);
+                keyboard.unset_grab(self);
+            }
+        } else if !self.seat.input_method().keyboard_grabbed() {
+            self.input_method.suspended_grab = None;
+        } else if self.keyboard_focus.is_some()
+            && let Some(grab) = self.input_method.suspended_grab.take()
+            && !keyboard.is_grabbed()
+        {
+            keyboard.set_grab(self, grab, SERIAL_COUNTER.next_serial());
+        }
+    }
+
     pub(in super::super) fn input_method_grabbed(&self) -> bool {
         self.keyboard
             .with_grab(|_, grab| grab.is::<InputMethodKeyboardGrab>())
@@ -69,7 +94,7 @@ impl State {
             .expect("virtual device belongs to a live seat");
         seat.get_keyboard().as_ref() == Some(&self.keyboard)
             && self.keyboard_activity == super::super::InputActivity::Enabled
-            && self.keyboard.current_focus().is_some()
+            && self.input_method.focus.is_some()
             && self.input_method_grabbed()
             && seat.input_method().keyboard_grab_client() == device.client()
     }
