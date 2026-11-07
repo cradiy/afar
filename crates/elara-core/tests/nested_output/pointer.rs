@@ -163,7 +163,12 @@ pub(super) fn check(
         while client.probe.pointer.buttons.len() < 2 || client.probe.pointer.v120 == 0 {
             assert!(
                 Instant::now() < deadline,
-                "host pointer button/scroll timed out"
+                "host pointer button/scroll timed out: buttons={:?}, scroll={}, v120={}, focused={}, host_focus={}",
+                client.probe.pointer.buttons,
+                client.probe.pointer.scroll,
+                client.probe.pointer.v120,
+                client.probe.pointer.focused,
+                runtime.host_focused
             );
             dispatch_passive(event_loop, runtime, client);
         }

@@ -49,6 +49,8 @@ use wayland_client::{
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
+#[path = "nested_output/data_device.rs"]
+mod data_device;
 #[path = "nested_output/input_method.rs"]
 mod input_method;
 #[path = "nested_output/interaction.rs"]
@@ -76,6 +78,7 @@ struct Probe {
     pointer: pointer::PointerProbe,
     output: output::OutputProbe,
     input_method: input_method::ImeProbe,
+    data_device: data_device::DataProbe,
 }
 
 struct Client {
@@ -166,6 +169,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
         {
             match interface.as_str() {
                 "wl_compositor" => state.compositor = Some(registry.bind(name, 5, qh, ())),
+                "wl_data_device_manager" => {
+                    assert_eq!(version, 3);
+                    state.data_device.manager = Some(registry.bind(name, 3, qh, ()));
+                }
                 "wl_shm" => state.shm = Some(registry.bind(name, 2, qh, ())),
                 "xdg_wm_base" => state.xdg = Some(registry.bind(name, 7, qh, ())),
                 "wl_seat" => state.keyboard.seat = Some(registry.bind(name, 9, qh, ())),
@@ -487,6 +494,29 @@ fn settle_output(
     panic!("unchanged output did not stop submitting with buffer age");
 }
 
+fn compose_callbacks(
+    loop_: &mut EventLoop<Runtime>,
+    runtime: &mut Runtime,
+    dispatcher: &Dispatcher<'static, WaylandSource, Runtime>,
+    surface: &smithay::reexports::wayland_server::backend::ObjectId,
+) -> elara_core::wayland::FrameCallbacks {
+    let scale = runtime.output.geometry().scale;
+    let elements = dispatcher
+        .as_source_ref()
+        .server()
+        .scene_render_elements(runtime.output.renderer(), (0, 0).into(), scale)
+        .unwrap();
+    if runtime.schedule.request_update() {
+        runtime.output.window().request_redraw();
+    }
+    let frame = render_scene(runtime, &elements, Color32F::new(0.0, 0.0, 0.0, 1.0));
+    let callbacks = dispatcher
+        .as_source_ref()
+        .server()
+        .capture_frame_callbacks(surface, &frame.states);
+    drop(retire_scene(loop_, runtime, frame.sync, elements));
+    callbacks
+}
 fn main() {
     // This target runs on the main thread and requires an explicit Wayland/EGL
     // session. It is opt-in so ordinary tests never open a host window.
@@ -1036,6 +1066,15 @@ fn main() {
         &xdg,
     );
     input_method::check(&mut event_loop, &mut runtime, &dispatcher, &window_id);
+    if std::env::var_os("ELARA_TEST_DATA_DEVICE_INPUT").is_some() {
+        data_device::check(
+            &mut event_loop,
+            &mut runtime,
+            &mut client,
+            &dispatcher,
+            &window_id,
+        );
+    }
     output::check(
         &mut event_loop,
         &mut runtime,

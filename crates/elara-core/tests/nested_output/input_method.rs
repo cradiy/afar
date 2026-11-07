@@ -87,7 +87,7 @@ impl Dispatch<zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2, ()> for Probe 
 fn sync(loop_: &mut EventLoop<Runtime>, runtime: &mut Runtime, client: &mut Client) {
     client.sync_with(|| loop_.dispatch(Duration::from_millis(20), runtime).unwrap());
 }
-fn bitmap(client: &Client, size: (i32, i32), color: u32) -> wl_buffer::WlBuffer {
+pub(super) fn bitmap(client: &Client, size: (i32, i32), color: u32) -> wl_buffer::WlBuffer {
     let file = File::from(memfd_create(c"elara-ime-native", MemfdFlags::CLOEXEC).unwrap());
     let bytes = color.to_ne_bytes().repeat((size.0 * size.1) as usize);
     file.set_len(bytes.len() as u64).unwrap();
@@ -209,29 +209,6 @@ impl App {
         sync(loop_, runtime, &mut self.client);
     }
 }
-fn compose(
-    loop_: &mut EventLoop<Runtime>,
-    runtime: &mut Runtime,
-    dispatcher: &Dispatcher<'static, WaylandSource, Runtime>,
-    surface: &smithay::reexports::wayland_server::backend::ObjectId,
-) -> elara_core::wayland::FrameCallbacks {
-    let scale = runtime.output.geometry().scale;
-    let elements = dispatcher
-        .as_source_ref()
-        .server()
-        .scene_render_elements(runtime.output.renderer(), (0, 0).into(), scale)
-        .unwrap();
-    if runtime.schedule.request_update() {
-        runtime.output.window().request_redraw();
-    }
-    let frame = render_scene(runtime, &elements, Color32F::new(0.0, 0.0, 0.0, 1.0));
-    let callbacks = dispatcher
-        .as_source_ref()
-        .server()
-        .capture_frame_callbacks(surface, &frame.states);
-    drop(retire_scene(loop_, runtime, frame.sync, elements));
-    callbacks
-}
 pub(super) fn check(
     loop_: &mut EventLoop<Runtime>,
     runtime: &mut Runtime,
@@ -316,7 +293,7 @@ pub(super) fn check(
     surface.frame(&ime.queue.handle(), old_done.clone());
     surface.commit();
     sync(loop_, runtime, &mut ime);
-    let stale = compose(loop_, runtime, dispatcher, &sid);
+    let stale = compose_callbacks(loop_, runtime, dispatcher, &sid);
     first.client.socket.shutdown(Shutdown::Both).unwrap();
     let deadline = Instant::now() + Duration::from_secs(2);
     while dispatcher
@@ -352,7 +329,7 @@ pub(super) fn check(
     surface.frame(&ime.queue.handle(), done.clone());
     surface.commit();
     sync(loop_, runtime, &mut ime);
-    let callbacks = compose(loop_, runtime, dispatcher, &sid);
+    let callbacks = compose_callbacks(loop_, runtime, dispatcher, &sid);
     assert_eq!(
         dispatcher
             .as_source_mut()

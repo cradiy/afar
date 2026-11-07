@@ -56,6 +56,19 @@ impl WaylandServer {
     pub fn keyboard_key(&mut self, key: Keycode, state: KeyState, time: InputTime) {
         if self.state.keyboard_activity == InputActivity::Enabled {
             self.state.restore_physical_keyboard();
+            // Escape belongs to the active drag. Its paired release must not
+            // reach the client after cancellation restored ordinary routing.
+            if key.raw() == 9
+                && (self.state.data_device.cancel_key
+                    || (state == KeyState::Pressed && self.state.data_device.drag.is_some()))
+            {
+                self.state.data_device.cancel_key = state == KeyState::Pressed;
+                if state == KeyState::Pressed {
+                    self.state.cancel_drag();
+                    self.state.refresh_pointer(time);
+                }
+                return;
+            }
             let keyboard = self.state.keyboard.clone();
             let grabbed = self.state.input_method_grabbed();
             let serial = SERIAL_COUNTER.next_serial();
@@ -75,10 +88,18 @@ impl WaylandServer {
                         mods.layout_effective,
                     ];
                     if state == KeyState::Pressed {
-                        data.keyboard_trigger = focus.filter(|_| !grabbed).map(|surface| Trigger {
+                        data.keyboard_trigger =
+                            focus.clone().filter(|_| !grabbed).map(|surface| Trigger {
+                                serial,
+                                surface: surface.id(),
+                            });
+                    }
+                    if !grabbed && let Some(surface) = &focus {
+                        data.data_device.input(
+                            usize::from(state == KeyState::Released),
                             serial,
-                            surface: surface.id(),
-                        });
+                            surface.id(),
+                        );
                     }
                     FilterResult::<()>::Forward
                 },
@@ -129,6 +150,7 @@ impl State {
         });
         self.keyboard_focus = target;
         self.prepare_input_focus_change();
+        self.data_device_focus(&self.seat.clone(), surface.as_ref());
         let keyboard = self.keyboard.clone();
         keyboard.set_focus(self, surface, SERIAL_COUNTER.next_serial());
         self.output_update = true;
@@ -155,6 +177,7 @@ impl State {
     }
 
     pub(super) fn cancel_keyboard(&mut self) {
+        self.data_device.cancel_key = false;
         self.keyboard_trigger = None;
         self.restore_physical_keyboard();
         let keyboard = self.keyboard.clone();

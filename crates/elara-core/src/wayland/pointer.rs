@@ -69,6 +69,7 @@ impl WaylandServer {
         }
         self.state.refresh_pointer(time);
         if state == ButtonState::Pressed
+            && self.state.data_device.drag.is_none()
             && self.state.popup_grab.is_some()
             && self.state.pointer.current_focus().is_none()
         {
@@ -80,10 +81,21 @@ impl WaylandServer {
         }
         let pointer = self.state.pointer.clone();
         let interactive = self.state.interaction.is_some();
+        let serial = SERIAL_COUNTER.next_serial();
+        if !interactive
+            && self.state.data_device.drag.is_none()
+            && let Some(surface) = pointer.current_focus()
+        {
+            self.state.data_device.input(
+                2 + usize::from(state == ButtonState::Released),
+                serial,
+                surface.id(),
+            );
+        }
         pointer.button(
             &mut self.state,
             &ButtonEvent {
-                serial: SERIAL_COUNTER.next_serial(),
+                serial,
                 time,
                 button,
                 state,
@@ -230,6 +242,11 @@ impl State {
     }
 
     fn sync_pointer(&mut self, location: Point<f64, Logical>, time: InputTime, moved: bool) {
+        self.refresh_drag();
+        if self.data_device.drag.is_some() {
+            self.drag_motion(location, time, moved);
+            return;
+        }
         let pointer = self.pointer.clone();
         if !self.interaction_valid() {
             pointer.release_buttons(self, SERIAL_COUNTER.next_serial(), time);
@@ -289,6 +306,7 @@ impl State {
     }
 
     pub(super) fn cancel_pointer(&mut self, time: InputTime) {
+        self.cancel_drag();
         let pointer = self.pointer.clone();
         self.pointer_present = false;
         pointer.release_buttons(self, SERIAL_COUNTER.next_serial(), time);

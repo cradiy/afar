@@ -39,6 +39,7 @@ use smithay::{
     },
 };
 
+mod data_device;
 mod frame;
 mod input_method;
 mod interaction;
@@ -121,6 +122,7 @@ impl WaylandServer {
     /// Text-input v3, input-method v2 and virtual-keyboard v1 managers use
     /// interface version 1. Only explicitly authorized connections can bind
     /// the input-method and virtual-keyboard managers.
+    /// The data-device manager v3 provides client clipboard and pointer drag-and-drop.
     pub fn new() -> Result<Self, InitError> {
         let display = Display::new().map_err(InitError::Display)?;
         let transport = transport::Transport::new(display.as_fd()).map_err(InitError::Io)?;
@@ -155,6 +157,7 @@ impl WaylandServer {
             popup_grab: None,
             keyboard_trigger: None,
             input_method: input_method::InputMethod::new(&display.handle(), keyboard.keymap_file()),
+            data_device: data_device::DataDevice::new(&display.handle()),
             seat,
             stacking: Vec::new(),
             seats,
@@ -229,6 +232,7 @@ impl WaylandServer {
     pub fn flush(&mut self) -> io::Result<()> {
         self.retire_disconnected_clients()?;
         self.state.refresh_input_method();
+        self.state.refresh_drag();
         if self.state.input_method.pointer_dirty {
             self.state
                 .refresh_pointer(smithay::backend::input::InputTime::now());
@@ -347,6 +351,7 @@ struct State {
     popup_grab: Option<popup::PopupGrab>,
     keyboard_trigger: Option<keyboard::Trigger>,
     input_method: input_method::InputMethod,
+    data_device: data_device::DataDevice,
     seat: smithay::input::Seat<Self>,
     // Back to front; only mapped windows with an accepted placement.
     stacking: Vec<WindowId>,
@@ -400,6 +405,7 @@ impl CompositorHandler for State {
         self.commit_popup(surface);
         self.refresh_input_popup();
         self.cursor_commit(surface);
+        self.drag_icon_commit(surface);
         self.refresh_pointer(smithay::backend::input::InputTime::now());
         self.refresh_output_tree(surface);
         if !is_sync_subsurface(surface) {

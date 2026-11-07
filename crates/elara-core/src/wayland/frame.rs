@@ -25,6 +25,7 @@ enum FrameOwner {
     Cursor(ObjectId),
     Popup(PopupId),
     InputPopup(super::input_method::InputPopupId),
+    DragIcon(ObjectId, u64),
 }
 
 /// Callback boundaries belonging to one successful composition. Requests stay
@@ -163,6 +164,13 @@ fn frame_owner(server: &WaylandServer, surface: &WlSurface) -> Option<FrameOwner
                 owner = FrameOwner::InputPopup(server.state.input_popup_id(&current.id())?);
             }
             Some(SUBSURFACE_ROLE) if parent.is_none() => return None,
+            Some(smithay::wayland::selection::data_device::DND_ICON_ROLE) => {
+                let (icon, _, generation) = server.state.drag_icon()?;
+                if icon != &current {
+                    return None;
+                }
+                owner = FrameOwner::DragIcon(current.id(), generation);
+            }
             _ => (),
         }
         if !with_states(&current, mapped) {

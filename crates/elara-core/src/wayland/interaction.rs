@@ -67,6 +67,7 @@ impl State {
         edge: Option<xdg_toplevel::ResizeEdge>,
     ) {
         if self.interaction.is_some()
+            || self.data_device.drag.is_some()
             || self.popup_grab.is_some()
             || !self.pointer_present
             || self.pointer_activity != InputActivity::Enabled

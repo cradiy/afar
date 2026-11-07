@@ -121,12 +121,14 @@ impl WaylandServer {
         }
         self.state.cursor_output_dirty = true;
         self.state.refresh_cursor_output();
+        self.state.refresh_drag_icon_output();
         self.state.output_update = true;
         true
     }
 
     /// Retires output membership and the global without destroying or moving windows.
     pub fn remove_output(&mut self) -> bool {
+        self.state.cancel_drag();
         self.state.dismiss_all_popups();
         let Some(output) = self.state.output.take() else {
             return false;
@@ -228,6 +230,7 @@ impl State {
             .map(|window| window.surface_origin())
             .or_else(|| self.popup_root_origin(&root.id()))
             .or_else(|| self.input_popup_origin(&root.id()))
+            .or_else(|| self.drag_icon_origin(&root.id()))
             .or_else(|| match &self.cursor {
                 CursorImage::Surface { surface, hotspot }
                     if *surface == root.id() && self.pointer_present =>

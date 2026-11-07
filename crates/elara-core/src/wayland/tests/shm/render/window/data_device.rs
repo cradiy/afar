@@ -1,0 +1,921 @@
+use super::*;
+use std::{
+    io::{Read, Write},
+    os::fd::OwnedFd,
+};
+use wayland_client::{
+    event_created_child,
+    protocol::{wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source},
+};
+
+#[derive(Default)]
+struct Registry {
+    manager: Option<wl_data_device_manager::WlDataDeviceManager>,
+    version: u32,
+}
+type Globals = Arc<Mutex<Registry>>;
+impl Dispatch<wl_registry::WlRegistry, Globals> for Probe {
+    fn event(
+        _: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        data: &Globals,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+            && interface == "wl_data_device_manager"
+        {
+            assert_eq!(version, 3);
+            let mut data = data.lock().unwrap();
+            data.manager = Some(registry.bind(name, data.version, qh, ()));
+        }
+    }
+}
+delegate_noop!(Probe: wl_data_device_manager::WlDataDeviceManager);
+
+#[derive(Default)]
+struct DeviceEvents {
+    selection: Option<wl_data_offer::WlDataOffer>,
+    selections: usize,
+    entered: Option<(
+        wl_surface::WlSurface,
+        f64,
+        f64,
+        u32,
+        Option<wl_data_offer::WlDataOffer>,
+    )>,
+    leaves: usize,
+    drops: usize,
+    motions: Vec<(f64, f64)>,
+    order: Vec<&'static str>,
+}
+type DeviceLog = Arc<Mutex<DeviceEvents>>;
+#[derive(Default)]
+struct OfferEvents {
+    mimes: Vec<String>,
+    actions: Vec<wl_data_device_manager::DndAction>,
+    source_actions: Option<wl_data_device_manager::DndAction>,
+}
+type OfferLog = Arc<Mutex<OfferEvents>>;
+impl Dispatch<wl_data_device::WlDataDevice, DeviceLog> for Probe {
+    fn event(
+        _: &mut Self,
+        _: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        data: &DeviceLog,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let mut data = data.lock().unwrap();
+        match event {
+            wl_data_device::Event::Selection { id } => {
+                data.selection = id;
+                data.selections += 1;
+                data.order.push("selection");
+            }
+            wl_data_device::Event::DataOffer { .. } => (),
+            wl_data_device::Event::Enter {
+                serial,
+                surface,
+                x,
+                y,
+                id,
+            } => data.entered = Some((surface, x, y, serial, id)),
+            wl_data_device::Event::Leave => data.leaves += 1,
+            wl_data_device::Event::Drop => data.drops += 1,
+            wl_data_device::Event::Motion { x, y, .. } => data.motions.push((x, y)),
+            _ => panic!("unexpected data-device event"),
+        }
+    }
+    event_created_child!(Probe, wl_data_device::WlDataDevice, [0 => (wl_data_offer::WlDataOffer, OfferLog::default())]);
+}
+impl Dispatch<wayland_client::protocol::wl_keyboard::WlKeyboard, DeviceLog> for Probe {
+    fn event(
+        _: &mut Self,
+        _: &wayland_client::protocol::wl_keyboard::WlKeyboard,
+        event: wayland_client::protocol::wl_keyboard::Event,
+        data: &DeviceLog,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(
+            event,
+            wayland_client::protocol::wl_keyboard::Event::Enter { .. }
+        ) {
+            data.lock().unwrap().order.push("enter");
+        }
+    }
+}
+impl Dispatch<wl_data_offer::WlDataOffer, OfferLog> for Probe {
+    fn event(
+        _: &mut Self,
+        _: &wl_data_offer::WlDataOffer,
+        event: wl_data_offer::Event,
+        data: &OfferLog,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let mut data = data.lock().unwrap();
+        match event {
+            wl_data_offer::Event::Offer { mime_type } => data.mimes.push(mime_type),
+            wl_data_offer::Event::Action { dnd_action } => {
+                data.actions.push(dnd_action.into_result().unwrap())
+            }
+            wl_data_offer::Event::SourceActions { source_actions } => {
+                data.source_actions = Some(source_actions.into_result().unwrap())
+            }
+            _ => panic!("unexpected data-offer event"),
+        }
+    }
+}
+#[derive(Default)]
+struct SourceEvents {
+    sends: Vec<(String, OwnedFd)>,
+    cancelled: usize,
+    dropped: usize,
+    finished: usize,
+    actions: Vec<wl_data_device_manager::DndAction>,
+    accepted: Vec<Option<String>>,
+}
+type SourceLog = Arc<Mutex<SourceEvents>>;
+impl Dispatch<wl_data_source::WlDataSource, SourceLog> for Probe {
+    fn event(
+        _: &mut Self,
+        _: &wl_data_source::WlDataSource,
+        event: wl_data_source::Event,
+        data: &SourceLog,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let mut data = data.lock().unwrap();
+        match event {
+            wl_data_source::Event::Send { mime_type, fd } => data.sends.push((mime_type, fd)),
+            wl_data_source::Event::Cancelled => data.cancelled += 1,
+            wl_data_source::Event::DndDropPerformed => data.dropped += 1,
+            wl_data_source::Event::DndFinished => data.finished += 1,
+            wl_data_source::Event::Action { dnd_action } => {
+                data.actions.push(dnd_action.into_result().unwrap())
+            }
+            wl_data_source::Event::Target { mime_type } => data.accepted.push(mime_type),
+            _ => panic!("unexpected data-source event"),
+        }
+    }
+}
+
+struct App {
+    client: TestClient,
+    manager: wl_data_device_manager::WlDataDeviceManager,
+    device: wl_data_device::WlDataDevice,
+    log: DeviceLog,
+    native: Native,
+    _image: TestBuffer,
+    id: WindowId,
+    _keyboard: wayland_client::protocol::wl_keyboard::WlKeyboard,
+    keys: keyboard::Events,
+}
+impl App {
+    fn new(server: &mut WaylandServer, position: (i32, i32)) -> Self {
+        Self::with_version(server, position, 3)
+    }
+    fn with_version(server: &mut WaylandServer, position: (i32, i32), version: u32) -> Self {
+        let mut client = TestClient::connect(server);
+        let globals = Arc::new(Mutex::new(Registry {
+            manager: None,
+            version,
+        }));
+        client
+            .connection
+            .display()
+            .get_registry(&client.queue.handle(), globals.clone());
+        client.sync(server);
+        let manager = globals.lock().unwrap().manager.clone().unwrap();
+        let log = DeviceLog::default();
+        let device = manager.get_data_device(
+            client.probe.seat.as_ref().unwrap(),
+            &client.queue.handle(),
+            log.clone(),
+        );
+        let native = Native::new(&client);
+        let image = pixels(&client, 8);
+        native.map(&mut client, server, &image);
+        let id = native.id(server, &client);
+        server.place_window(&id, position.into());
+        let (keyboard, keys) = keyboard::bind(&mut client, server);
+        Self {
+            client,
+            manager,
+            device,
+            log,
+            native,
+            _image: image,
+            id,
+            _keyboard: keyboard,
+            keys,
+        }
+    }
+    fn focus(&mut self, server: &mut WaylandServer) -> u32 {
+        server.set_keyboard_focus(Some(&self.id));
+        self.client.sync(server);
+        self.keys
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                keyboard::Event::Enter(_, _, serial) => Some(*serial),
+                _ => None,
+            })
+            .unwrap()
+    }
+    fn source(&self, mimes: &[&str]) -> (wl_data_source::WlDataSource, SourceLog) {
+        let log = SourceLog::default();
+        let source = self
+            .manager
+            .create_data_source(&self.client.queue.handle(), log.clone());
+        for mime in mimes {
+            source.offer((*mime).into());
+        }
+        (source, log)
+    }
+    fn offer(&self) -> wl_data_offer::WlDataOffer {
+        self.log.lock().unwrap().selection.clone().unwrap()
+    }
+}
+fn server() -> WaylandServer {
+    let mut server = WaylandServer::new().unwrap();
+    server.configure_output(OutputConfiguration {
+        size: (80, 40).into(),
+        scale: 1.0,
+        location: (0, 0).into(),
+    });
+    server
+}
+fn receive(offer: &wl_data_offer::WlDataOffer, mime: &str) -> UnixStream {
+    let (reader, writer) = UnixStream::pair().unwrap();
+    reader
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    offer.receive(mime.into(), writer.as_fd());
+    reader
+}
+
+#[test]
+fn clipboard_focus_serials_mime_transfers_replacement_and_source_exit() {
+    let mut server = server();
+    let mut a = App::new(&mut server, (0, 0));
+    let mut b = App::new(&mut server, (12, 0));
+    let serial = a.focus(&mut server);
+    let (source, log) = a.source(&["text/plain;charset=utf-8", "text/uri-list"]);
+    a.device
+        .set_selection(Some(&source), serial.wrapping_add(500));
+    a.client.sync(&mut server);
+    assert!(a.log.lock().unwrap().selection.is_none());
+    a.device.set_selection(Some(&source), serial);
+    a.client.sync(&mut server);
+    b.client.sync(&mut server);
+    assert!(b.log.lock().unwrap().selection.is_none());
+    let _observer = b
+        .client
+        .probe
+        .seat
+        .as_ref()
+        .unwrap()
+        .get_keyboard(&b.client.queue.handle(), b.log.clone());
+    b.client.sync(&mut server);
+    b.log.lock().unwrap().order.clear();
+    b.focus(&mut server);
+    assert_eq!(b.log.lock().unwrap().order, ["selection", "enter"]);
+    let offer = b.offer();
+    assert_eq!(
+        offer.data::<OfferLog>().unwrap().lock().unwrap().mimes,
+        ["text/plain;charset=utf-8", "text/uri-list"]
+    );
+    for (mime, bytes) in [
+        ("text/plain;charset=utf-8", "你好，Wayland".as_bytes()),
+        ("text/uri-list", b"file:///tmp/a.txt\r\n".as_slice()),
+    ] {
+        let mut reader = receive(&offer, mime);
+        b.client.sync(&mut server);
+        a.client.sync(&mut server);
+        let (requested, fd) = log.lock().unwrap().sends.pop().unwrap();
+        assert_eq!(requested, mime);
+        let mut writer = File::from(fd);
+        writer.write_all(bytes).unwrap();
+        drop(writer);
+        let mut actual = Vec::new();
+        reader.read_to_end(&mut actual).unwrap();
+        assert_eq!(actual, bytes);
+    }
+    a.device.set_selection(None, serial);
+    a.client.sync(&mut server);
+    b.client.sync(&mut server);
+    assert!(b.log.lock().unwrap().selection.is_some());
+    let bserial = b.focus(&mut server);
+    b.device.set_selection(None, bserial);
+    b.client.sync(&mut server);
+    a.client.sync(&mut server);
+    assert!(b.log.lock().unwrap().selection.is_none());
+    assert_eq!(log.lock().unwrap().cancelled, 1);
+    let (next, _) = b.source(&["text/plain"]);
+    b.device.set_selection(Some(&next), bserial);
+    b.client.sync(&mut server);
+    a.focus(&mut server);
+    assert!(a.log.lock().unwrap().selection.is_some());
+    b.client.disconnect(&mut server);
+    a.client.sync(&mut server);
+    assert!(a.log.lock().unwrap().selection.is_none());
+}
+
+#[test]
+fn clipboard_old_offers_stay_invalid_after_focus_returns_and_selection_changes() {
+    let mut server = server();
+    let mut a = App::new(&mut server, (0, 0));
+    let mut b = App::new(&mut server, (12, 0));
+    let serial = a.focus(&mut server);
+    let (source, log) = a.source(&["text/plain"]);
+    a.device.set_selection(Some(&source), serial);
+    a.client.sync(&mut server);
+    b.focus(&mut server);
+    let stale = b.offer();
+    a.focus(&mut server);
+    b.focus(&mut server);
+    let current = b.offer();
+    for (offer, mime) in [(&stale, "text/plain"), (&current, "image/png")] {
+        let mut reader = receive(offer, mime);
+        b.client.sync(&mut server);
+        a.client.sync(&mut server);
+        assert!(log.lock().unwrap().sends.is_empty());
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+    }
+    let (new_source, _) = b.source(&["text/plain"]);
+    let serial = b.focus(&mut server);
+    b.device.set_selection(Some(&new_source), serial);
+    b.client.sync(&mut server);
+    a.client.sync(&mut server);
+    let mut reader = receive(&current, "text/plain");
+    b.client.sync(&mut server);
+    a.client.sync(&mut server);
+    assert!(log.lock().unwrap().sends.is_empty());
+    assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn clipboard_slow_large_transfer_does_not_hold_the_compositor_loop() {
+    let mut server = server();
+    let mut a = App::new(&mut server, (0, 0));
+    let mut b = App::new(&mut server, (12, 0));
+    let serial = a.focus(&mut server);
+    let (source, log) = a.source(&["application/octet-stream"]);
+    a.device.set_selection(Some(&source), serial);
+    a.client.sync(&mut server);
+    b.focus(&mut server);
+    let mut reader = receive(&b.offer(), "application/octet-stream");
+    b.client.sync(&mut server);
+    a.client.sync(&mut server);
+    let (_, fd) = log.lock().unwrap().sends.pop().unwrap();
+    let mut writer = UnixStream::from(fd);
+    writer.set_nonblocking(true).unwrap();
+    let bytes = vec![0x5a; 2 * 1024 * 1024];
+    let mut written = 0;
+    loop {
+        match writer.write(&bytes[written..]) {
+            Ok(n) => {
+                written += n;
+                assert!(written < bytes.len());
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Err(error) => panic!("{error}"),
+        }
+    }
+    let mut c = TestClient::connect(&mut server);
+    let surface = c.create_surface();
+    surface.commit();
+    c.sync(&mut server);
+    assert!(
+        server
+            .surface(&c.server_surface(&server, &surface).id())
+            .is_some()
+    );
+    writer.set_nonblocking(false).unwrap();
+    let remaining = bytes[written..].to_vec();
+    let sender = std::thread::spawn(move || writer.write_all(&remaining).unwrap());
+    let mut actual = Vec::new();
+    reader.read_to_end(&mut actual).unwrap();
+    sender.join().unwrap();
+    assert_eq!(actual, bytes);
+}
+
+fn press(app: &mut App, server: &mut WaylandServer, point: (f64, f64)) -> u32 {
+    let (_pointer, events) = pointer::bind(&mut app.client, server);
+    server.pointer_motion(point.into(), smithay::backend::input::InputTime::now());
+    server.pointer_button(
+        0x110,
+        smithay::backend::input::ButtonState::Pressed,
+        smithay::backend::input::InputTime::now(),
+    );
+    app.client.sync(server);
+    pointer::take(&events)
+        .into_iter()
+        .find_map(|event| match event {
+            pointer::Event::Button(
+                _,
+                wayland_client::protocol::wl_pointer::ButtonState::Pressed,
+                serial,
+            ) => Some(serial),
+            _ => None,
+        })
+        .unwrap()
+}
+fn motion(server: &mut WaylandServer, point: (f64, f64)) {
+    server.pointer_motion(point.into(), smithay::backend::input::InputTime::now());
+}
+fn release(server: &mut WaylandServer) {
+    server.pointer_button(
+        0x110,
+        smithay::backend::input::ButtonState::Released,
+        smithay::backend::input::InputTime::now(),
+    );
+}
+fn start(
+    app: &mut App,
+    server: &mut WaylandServer,
+    source: Option<&wl_data_source::WlDataSource>,
+    icon: Option<&wl_surface::WlSurface>,
+) {
+    let serial = press(app, server, (0.5, 0.5));
+    app.device
+        .start_drag(source, &app.native.surface, icon, serial);
+    app.client.sync(server);
+    assert!(server.state.data_device.drag.is_some());
+}
+fn dropped_offer(app: &App) -> (u32, wl_data_offer::WlDataOffer) {
+    let log = app.log.lock().unwrap();
+    let (_, _, _, serial, offer) = log.entered.as_ref().unwrap();
+    (*serial, offer.clone().unwrap())
+}
+
+#[test]
+fn drag_copy_move_and_ask_transfer_after_drop_and_finish_once_without_changing_keyboard_focus() {
+    use wl_data_device_manager::DndAction as Action;
+    for preferred in [Action::Copy, Action::Move, Action::Ask] {
+        let mut server = server();
+        let mut a = App::new(&mut server, (0, 0));
+        let mut b = App::new(&mut server, (12, 0));
+        a.focus(&mut server);
+        let (source, log) = a.source(&["text/uri-list"]);
+        source.set_actions(Action::Copy | Action::Move | Action::Ask);
+        start(&mut a, &mut server, Some(&source), None);
+        motion(&mut server, (13.25, 0.5));
+        b.client.sync(&mut server);
+        let (serial, offer) = dropped_offer(&b);
+        {
+            let log = b.log.lock().unwrap();
+            let (surface, x, y, _, _) = log.entered.as_ref().unwrap();
+            assert_eq!(surface, &b.native.surface);
+            assert_eq!((*x, *y), (1.25, 0.5));
+        }
+        offer.accept(serial, Some("text/uri-list".into()));
+        offer.set_actions(Action::Copy | Action::Move | Action::Ask, preferred);
+        b.client.sync(&mut server);
+        a.client.sync(&mut server);
+        assert_eq!(
+            log.lock().unwrap().accepted.last(),
+            Some(&Some("text/uri-list".into()))
+        );
+        assert_eq!(log.lock().unwrap().actions.last(), Some(&preferred));
+        assert_eq!(server.keyboard_focus(), Some(&a.id));
+        release(&mut server);
+        b.client.sync(&mut server);
+        a.client.sync(&mut server);
+        assert!(server.state.data_device.drag.is_none());
+        assert_eq!(b.log.lock().unwrap().drops, 1);
+        assert_eq!(b.log.lock().unwrap().leaves, 0);
+        let mut reader = receive(&offer, "text/uri-list");
+        b.client.sync(&mut server);
+        a.client.sync(&mut server);
+        let (_, fd) = log.lock().unwrap().sends.pop().unwrap();
+        let mut writer = File::from(fd);
+        writer.write_all(b"file:///tmp/drag.txt\r\n").unwrap();
+        drop(writer);
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"file:///tmp/drag.txt\r\n");
+        if preferred == Action::Ask {
+            offer.set_actions(Action::Move, Action::Move);
+        }
+        offer.finish();
+        b.client.sync(&mut server);
+        a.client.sync(&mut server);
+        assert_eq!(log.lock().unwrap().dropped, 1);
+        assert_eq!(log.lock().unwrap().finished, 1);
+        assert_eq!(log.lock().unwrap().cancelled, 0);
+    }
+}
+
+#[test]
+fn drag_cancellation_retires_sources_targets_origin_host_and_output_without_dropping() {
+    use wl_data_device_manager::DndAction as Action;
+    for reason in 0..7 {
+        let mut server = server();
+        let mut a = App::new(&mut server, (0, 0));
+        let mut b = App::new(&mut server, (12, 0));
+        a.focus(&mut server);
+        let (source, log) = a.source(&["text/plain"]);
+        source.set_actions(Action::Copy);
+        start(&mut a, &mut server, Some(&source), None);
+        motion(&mut server, (12.5, 0.5));
+        b.client.sync(&mut server);
+        let (serial, offer) = dropped_offer(&b);
+        offer.accept(serial, Some("text/plain".into()));
+        offer.set_actions(Action::Copy, Action::Copy);
+        b.client.sync(&mut server);
+        match reason {
+            0 => {
+                source.destroy();
+                a.client.sync(&mut server);
+            }
+            1 => {
+                b.native.destroy();
+                b.client.sync(&mut server);
+            }
+            2 => {
+                a.native.surface.attach(None, 0, 0);
+                a.native.surface.commit();
+                a.client.sync(&mut server);
+            }
+            3 => server.handle_pointer_event(
+                &smithay::backend::winit::WinitEvent::Focus(false),
+                (0, 0).into(),
+                1.0.into(),
+            ),
+            4 => {
+                server.remove_output();
+            }
+            6 => {
+                keyboard::take(&a.keys);
+                keyboard::key(
+                    &mut server,
+                    1,
+                    smithay::backend::input::KeyState::Pressed,
+                    10,
+                );
+                keyboard::key(
+                    &mut server,
+                    1,
+                    smithay::backend::input::KeyState::Released,
+                    11,
+                );
+            }
+            _ => server.handle_pointer_event(
+                &smithay::backend::winit::WinitEvent::PointerLeft,
+                (0, 0).into(),
+                1.0.into(),
+            ),
+        }
+        a.client.sync(&mut server);
+        b.client.sync(&mut server);
+        assert!(server.state.data_device.drag.is_none(), "reason {reason}");
+        assert!(!server.state.pointer.is_button_pressed(0x110));
+        assert_eq!(b.log.lock().unwrap().drops, 0);
+        if reason == 6 {
+            assert!(
+                keyboard::take(&a.keys)
+                    .iter()
+                    .all(|event| !matches!(event, keyboard::Event::Key(1, _, _, _)))
+            );
+        }
+        if reason != 0 {
+            assert_eq!(log.lock().unwrap().cancelled, 1, "reason {reason}");
+        }
+    }
+}
+
+#[test]
+fn drag_without_a_source_only_sends_events_within_the_initiating_client() {
+    let mut server = server();
+    let mut a = App::new(&mut server, (0, 0));
+    let mut b = App::new(&mut server, (12, 0));
+    let own = Native::new(&a.client);
+    let image = pixels(&a.client, 8);
+    own.map(&mut a.client, &mut server, &image);
+    let id = own.id(&server, &a.client);
+    server.place_window(&id, (24, 0).into());
+    start(&mut a, &mut server, None, None);
+    motion(&mut server, (12.5, 0.5));
+    motion(&mut server, (13.5, 0.5));
+    b.client.sync(&mut server);
+    assert!(b.log.lock().unwrap().entered.is_none());
+    assert!(b.log.lock().unwrap().motions.is_empty());
+    motion(&mut server, (24.5, 0.5));
+    a.client.sync(&mut server);
+    {
+        let log = a.log.lock().unwrap();
+        let (surface, _, _, _, offer) = log.entered.as_ref().unwrap();
+        assert_eq!(surface, &own.surface);
+        assert!(offer.is_none());
+    }
+    release(&mut server);
+    a.client.sync(&mut server);
+    b.client.sync(&mut server);
+    assert_eq!(a.log.lock().unwrap().drops, 1);
+    assert_eq!(b.log.lock().unwrap().drops, 0);
+}
+
+#[test]
+fn drag_requests_cannot_borrow_another_clients_grab_or_replace_its_origin() {
+    let mut server = server();
+    let mut a = App::new(&mut server, (0, 0));
+    let mut b = App::new(&mut server, (12, 0));
+    let serial = press(&mut a, &mut server, (0.5, 0.5));
+    let (foreign, _) = b.source(&["text/plain"]);
+    b.device
+        .start_drag(Some(&foreign), &b.native.surface, None, serial);
+    b.client.sync(&mut server);
+    assert!(server.state.data_device.drag.is_none());
+    let other = a.client.create_surface();
+    let (source, _) = a.source(&["text/plain"]);
+    a.device.start_drag(Some(&source), &other, None, serial);
+    a.client.sync(&mut server);
+    assert!(server.state.data_device.drag.is_none());
+    release(&mut server);
+    a.device
+        .start_drag(Some(&source), &a.native.surface, None, serial);
+    a.client.sync(&mut server);
+    assert!(server.state.data_device.drag.is_none());
+}
+
+fn rejected(client: &mut TestClient, server: &mut WaylandServer, interface: &str, code: u32) {
+    client.connection.flush().unwrap();
+    server.dispatch().unwrap();
+    assert!(
+        client.data.upgrade().is_none(),
+        "invalid request was accepted"
+    );
+    assert!(client.queue.blocking_dispatch(&mut client.probe).is_err());
+    let error = client.connection.protocol_error().unwrap();
+    assert_eq!(error.object_interface, interface);
+    assert_eq!(error.code, code);
+}
+
+#[test]
+fn data_device_protocol_errors_only_disconnect_the_offending_client() {
+    use wl_data_device_manager::DndAction as Action;
+    for case in 0..12 {
+        let mut server = server();
+        let mut a = App::new(&mut server, (0, 0));
+        let mut b = App::new(&mut server, (12, 0));
+        let serial = a.focus(&mut server);
+        let (source, _) = a.source(&["text/plain"]);
+        if case < 7 {
+            let (interface, code, target_bad) = match case {
+                0 => {
+                    source.set_actions(Action::from_bits_retain(8));
+                    (
+                        "wl_data_source",
+                        wl_data_source::Error::InvalidActionMask as u32,
+                        false,
+                    )
+                }
+                1 => {
+                    source.set_actions(Action::Copy);
+                    source.set_actions(Action::Move);
+                    (
+                        "wl_data_source",
+                        wl_data_source::Error::InvalidSource as u32,
+                        false,
+                    )
+                }
+                2 => {
+                    source.set_actions(Action::Copy);
+                    a.device.set_selection(Some(&source), serial);
+                    (
+                        "wl_data_source",
+                        wl_data_source::Error::InvalidSource as u32,
+                        false,
+                    )
+                }
+                3 => {
+                    a.device.set_selection(Some(&source), serial);
+                    a.client.sync(&mut server);
+                    a.device.set_selection(Some(&source), serial);
+                    (
+                        "wl_data_device",
+                        wl_data_device::Error::UsedSource as u32,
+                        false,
+                    )
+                }
+                4 => {
+                    a.device.set_selection(Some(&source), serial);
+                    a.client.sync(&mut server);
+                    source.set_actions(Action::Copy);
+                    (
+                        "wl_data_source",
+                        wl_data_source::Error::InvalidSource as u32,
+                        false,
+                    )
+                }
+                5 | 6 => {
+                    a.device.set_selection(Some(&source), serial);
+                    a.client.sync(&mut server);
+                    b.focus(&mut server);
+                    if case == 5 {
+                        b.offer().finish();
+                    } else {
+                        b.offer().set_actions(Action::Copy, Action::Copy);
+                    }
+                    (
+                        "wl_data_offer",
+                        if case == 5 {
+                            wl_data_offer::Error::InvalidFinish
+                        } else {
+                            wl_data_offer::Error::InvalidOffer
+                        } as u32,
+                        true,
+                    )
+                }
+                _ => unreachable!(),
+            };
+            if target_bad {
+                rejected(&mut b.client, &mut server, interface, code);
+                a.client.sync(&mut server);
+                assert!(server.window(&a.id).is_some());
+            } else {
+                rejected(&mut a.client, &mut server, interface, code);
+                b.client.sync(&mut server);
+                assert!(server.window(&b.id).is_some());
+            }
+        } else {
+            source.set_actions(Action::Copy | Action::Move | Action::Ask);
+            start(&mut a, &mut server, Some(&source), None);
+            motion(&mut server, (12.5, 0.5));
+            b.client.sync(&mut server);
+            let (enter, offer) = dropped_offer(&b);
+            offer.accept(enter, Some("text/plain".into()));
+            let code = match case {
+                7 => {
+                    offer.set_actions(Action::Copy, Action::Copy);
+                    b.client.sync(&mut server);
+                    offer.finish();
+                    wl_data_offer::Error::InvalidFinish
+                }
+                8 => {
+                    offer.set_actions(Action::from_bits_retain(8), Action::None);
+                    wl_data_offer::Error::InvalidActionMask
+                }
+                9 => {
+                    offer.set_actions(Action::Copy, Action::Move);
+                    wl_data_offer::Error::InvalidAction
+                }
+                10 => {
+                    offer.set_actions(Action::Ask, Action::Ask);
+                    b.client.sync(&mut server);
+                    release(&mut server);
+                    b.client.sync(&mut server);
+                    offer.finish();
+                    wl_data_offer::Error::InvalidFinish
+                }
+                11 => {
+                    offer.set_actions(Action::Copy, Action::Copy);
+                    b.client.sync(&mut server);
+                    release(&mut server);
+                    b.client.sync(&mut server);
+                    offer.finish();
+                    b.client.sync(&mut server);
+                    let _reader = receive(&offer, "text/plain");
+                    wl_data_offer::Error::InvalidFinish
+                }
+                _ => unreachable!(),
+            };
+            rejected(&mut b.client, &mut server, "wl_data_offer", code as u32);
+            a.client.sync(&mut server);
+            assert!(server.window(&a.id).is_some());
+        }
+    }
+}
+
+#[test]
+fn drag_requires_acceptance_and_compatible_actions_and_cancels_abandoned_drops() {
+    use wl_data_device_manager::DndAction as Action;
+    for case in 0..6 {
+        let mut server = server();
+        let mut a = App::new(&mut server, (0, 0));
+        let mut b = App::new(&mut server, (12, 0));
+        let (source, log) = a.source(&["text/plain"]);
+        source.set_actions(Action::Copy);
+        start(&mut a, &mut server, Some(&source), None);
+        motion(&mut server, (12.5, 0.5));
+        b.client.sync(&mut server);
+        let (enter, offer) = dropped_offer(&b);
+        if case != 0 {
+            offer.accept(
+                if case == 1 {
+                    enter.wrapping_add(1)
+                } else {
+                    enter
+                },
+                Some("text/plain".into()),
+            );
+        }
+        offer.set_actions(
+            if case == 2 {
+                Action::Move
+            } else {
+                Action::Copy
+            },
+            if case == 2 {
+                Action::Move
+            } else {
+                Action::Copy
+            },
+        );
+        b.client.sync(&mut server);
+        if case == 5 {
+            offer.destroy();
+            b.client.sync(&mut server);
+        }
+        release(&mut server);
+        b.client.sync(&mut server);
+        a.client.sync(&mut server);
+        if case < 3 || case == 5 {
+            assert_eq!(b.log.lock().unwrap().drops, 0);
+            assert_eq!(log.lock().unwrap().cancelled, 1);
+        } else {
+            assert_eq!(b.log.lock().unwrap().drops, 1);
+            if case == 3 {
+                offer.destroy();
+                b.client.sync(&mut server);
+            } else {
+                b.client.disconnect(&mut server);
+            }
+            a.client.sync(&mut server);
+            assert_eq!(log.lock().unwrap().cancelled, 1);
+            assert_eq!(log.lock().unwrap().finished, 0);
+        }
+    }
+}
+
+#[test]
+fn data_device_negotiated_versions_do_not_send_unavailable_action_or_finish_events() {
+    use wl_data_device_manager::DndAction as Action;
+    for (source_version, target_version) in [(1, 3), (3, 1)] {
+        let mut server = server();
+        let mut a = App::with_version(&mut server, (0, 0), source_version);
+        let mut b = App::with_version(&mut server, (12, 0), target_version);
+        let (source, log) = a.source(&["text/plain"]);
+        if source_version == 3 {
+            source.set_actions(Action::Copy);
+        }
+        start(&mut a, &mut server, Some(&source), None);
+        motion(&mut server, (12.5, 0.5));
+        b.client.sync(&mut server);
+        let (serial, offer) = dropped_offer(&b);
+        offer.accept(serial, Some("text/plain".into()));
+        if target_version == 3 {
+            offer.set_actions(Action::Copy, Action::Copy);
+        }
+        b.client.sync(&mut server);
+        release(&mut server);
+        b.client.sync(&mut server);
+        assert_eq!(b.log.lock().unwrap().drops, 1);
+        let mut reader = receive(&offer, "text/plain");
+        b.client.sync(&mut server);
+        a.client.sync(&mut server);
+        let (_, fd) = log.lock().unwrap().sends.pop().unwrap();
+        let mut writer = File::from(fd);
+        writer.write_all(b"copy").unwrap();
+        drop(writer);
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"copy");
+        if target_version == 3 {
+            offer.finish();
+        } else {
+            offer.destroy();
+        }
+        b.client.sync(&mut server);
+        a.client.sync(&mut server);
+        if source_version == 3 {
+            assert_eq!(log.lock().unwrap().finished, 1);
+        } else {
+            assert!(log.lock().unwrap().actions.is_empty());
+            assert_eq!(log.lock().unwrap().finished, 0);
+        }
+        let (cancelled, cancelled_log) = a.source(&["text/plain"]);
+        if source_version == 3 {
+            cancelled.set_actions(Action::Copy);
+        }
+        start(&mut a, &mut server, Some(&cancelled), None);
+        motion(&mut server, (79.5, 39.5));
+        release(&mut server);
+        a.client.sync(&mut server);
+        assert_eq!(
+            cancelled_log.lock().unwrap().cancelled,
+            usize::from(source_version == 3)
+        );
+    }
+}

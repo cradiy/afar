@@ -3,6 +3,7 @@ use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surfa
 
 use super::*;
 
+mod data_device;
 mod input_method;
 mod interaction;
 mod keyboard;

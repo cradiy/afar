@@ -113,6 +113,15 @@ impl WaylandServer {
     {
         let mut elements = Vec::new();
         self.append_cursor_elements(renderer, output_origin, scale, &mut elements)?;
+        if let Some((surface, origin, _)) = self.state.drag_icon() {
+            self.append_surface_tree_render_elements(
+                surface,
+                renderer,
+                (origin - output_origin.to_f64()).to_physical(scale),
+                scale,
+                &mut elements,
+            )?;
+        }
         for window in self.stacked_windows() {
             if let Some((popup, origin)) = self.state.input_popup_for_window(&window.id) {
                 self.append_surface_tree_render_elements(

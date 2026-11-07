@@ -160,6 +160,13 @@ impl VirtualKeyboardHandler for State {
                 self.activate_virtual_keymap(&device);
                 let keyboard = self.keyboard.clone();
                 let serial = SERIAL_COUNTER.next_serial();
+                if let Some(surface) = keyboard.current_focus() {
+                    self.data_device.input(
+                        usize::from(event.state() == KeyState::Released),
+                        serial,
+                        surface.id(),
+                    );
+                }
                 if event.state() == KeyState::Pressed {
                     self.keyboard_trigger =
                         keyboard
