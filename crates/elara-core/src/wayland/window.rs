@@ -238,12 +238,11 @@ impl State {
         if let Some(window) = self.windows.get(surface) {
             let owner = window.id.clone();
             self.activation.forget_target(&owner);
-            self.dismiss_window_popups(&owner);
+            self.dismiss_root_popups(&owner.surface);
         }
         self.clear_output_tree(surface);
         if self
-            .keyboard_focus
-            .as_ref()
+            .focused_window()
             .is_some_and(|id| &id.surface == surface)
         {
             self.cancel_keyboard();
@@ -324,10 +323,10 @@ impl State {
             let id = window.id.clone();
             let parent = window.parent.take();
             self.activation.forget_target(&id);
-            self.dismiss_window_popups(&id);
+            self.dismiss_root_popups(&id.surface);
             self.stacking.retain(|entry| entry != &id);
             self.reparent_children(&id, parent);
-            if self.keyboard_focus.as_ref() == Some(&id) {
+            if self.focused_window() == Some(&id) {
                 self.cancel_keyboard();
             }
         }

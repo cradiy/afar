@@ -164,6 +164,11 @@ impl State {
             )
         });
         let window = self.windows.get_mut(id).unwrap();
+        let area = if window.mode.maximized && !window.mode.fullscreen {
+            self.layers.work_area
+        } else {
+            area
+        };
         let Some(native) = window.native().cloned() else {
             return;
         };

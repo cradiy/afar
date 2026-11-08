@@ -18,7 +18,12 @@ use smithay::backend::{
     session::Event as SeatEvent,
 };
 
-use crate::{Result, cursor::NativeCursor, input_method::InputMethod, policy::FloatingPolicy};
+use crate::{
+    Result,
+    cursor::NativeCursor,
+    policy::FloatingPolicy,
+    services::{DesktopService, ServiceKind},
+};
 mod bindings;
 mod device;
 mod input;
@@ -66,8 +71,10 @@ struct Session {
     failed_frame: Option<FailedFrame>,
     cursor: Option<NativeCursor>,
     cursor_timer: Option<RegistrationToken>,
-    input_method: Option<InputMethod>,
+    input_method: Option<DesktopService>,
+    shell: Option<DesktopService>,
     input_method_token: Option<RegistrationToken>,
+    shell_token: Option<RegistrationToken>,
     policy: FloatingPolicy,
     bindings: VtBindings,
     pointer_initialized: bool,
@@ -79,6 +86,7 @@ struct Session {
 pub(super) fn run(
     socket: PathBuf,
     input_method: Option<PathBuf>,
+    shell: Option<PathBuf>,
     xwayland: bool,
     path: PathBuf,
     connector: String,
@@ -98,7 +106,14 @@ pub(super) fn run(
     let policy = FloatingPolicy::new(&mut server);
     let mut source = WaylandSource::bind_absolute(server, socket.clone())?;
     let input_method = input_method
-        .map(|executable| InputMethod::spawn(source.server_mut(), &executable))
+        .map(|executable| {
+            DesktopService::spawn(source.server_mut(), &executable, ServiceKind::InputMethod)
+        })
+        .transpose()?;
+    let shell = shell
+        .map(|executable| {
+            DesktopService::spawn(source.server_mut(), &executable, ServiceKind::Shell)
+        })
         .transpose()?;
     let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM])?;
     let (seat, seat_source) = SeatSession::new()?;
@@ -160,6 +175,8 @@ pub(super) fn run(
         cursor: Some(cursor),
         cursor_timer: None,
         input_method: None,
+        shell: None,
+        shell_token: None,
         input_method_token: None,
         policy,
         bindings: VtBindings::default(),
@@ -181,6 +198,23 @@ pub(super) fn run(
                             session.input_method = None;
                             session.input_method_token = None;
                             eprintln!("Input method exited: {}", status.unwrap());
+                            Ok(PostAction::Remove)
+                        },
+                    )
+                    .map_err(|error| error.error)?,
+            );
+        }
+        if let Some((process, fd)) = shell {
+            session.shell = Some(process);
+            session.shell_token = Some(
+                handle
+                    .insert_source(
+                        Generic::new(fd, Interest::READ, Mode::Level),
+                        |_, _, session| {
+                            let status = session.shell.as_mut().unwrap().stop()?;
+                            session.shell = None;
+                            session.shell_token = None;
+                            eprintln!("Shell exited: {}", status.unwrap());
                             Ok(PostAction::Remove)
                         },
                     )

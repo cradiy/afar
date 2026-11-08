@@ -6,8 +6,8 @@ use smithay::{
 };
 
 use super::{
-    InputActivity, ObjectId, Resource, State, WaylandServer, WindowId, WlSurface,
-    scene::surface_geometry,
+    InputActivity, ObjectId, Resource, State, WaylandServer, WlSurface,
+    scene::{SceneOwner, surface_geometry},
 };
 
 mod grab;
@@ -21,7 +21,7 @@ pub struct PopupId {
 
 #[derive(Debug, Clone)]
 enum Parent {
-    Window(WindowId),
+    Root(SceneOwner),
     Popup(PopupId),
 }
 
@@ -32,7 +32,7 @@ pub struct Popup {
     id: PopupId,
     pub(super) native: PopupSurface,
     parent: Option<Parent>,
-    pub(super) owner: Option<WindowId>,
+    pub(super) owner: Option<SceneOwner>,
     mapped: bool,
     dismissed: bool,
     grab_serial: Option<Serial>,
@@ -73,6 +73,43 @@ impl WaylandServer {
 }
 
 impl State {
+    pub(super) fn attach_layer_popup(
+        &mut self,
+        parent: smithay::wayland::shell::wlr_layer::LayerSurface,
+        native: PopupSurface,
+    ) {
+        let parent = self
+            .layers
+            .surfaces
+            .iter()
+            .find(|layer| layer.native == parent)
+            .map(|layer| layer.id.clone());
+        let Some(parent) = parent else {
+            native.send_popup_done();
+            return;
+        };
+        let Some(popup) = self.popups.get_mut(&native.wl_surface().id()) else {
+            return;
+        };
+        if popup.dismissed {
+            return;
+        }
+        if popup.parent.is_some() || popup.native.is_initial_configure_sent() {
+            self.layer(&parent).unwrap().native.shell_surface().post_error(
+                smithay::reexports::wayland_protocols_wlr::layer_shell::v1::server::zwlr_layer_surface_v1::Error::InvalidSurfaceState,
+                "a layer popup must acquire its parent before the initial commit",
+            );
+            return;
+        }
+        let owner = SceneOwner::Layer(parent);
+        popup.parent = Some(Parent::Root(owner.clone()));
+        popup.owner = Some(owner.clone());
+        self.popup_order
+            .entry(owner.surface().clone())
+            .or_default()
+            .push(popup.id.clone());
+    }
+
     pub(super) fn add_popup(&mut self, native: PopupSurface, positioner: PositionerState) {
         let parent = native.get_parent_surface().and_then(|surface| {
             if let Some(window) = self
@@ -80,7 +117,7 @@ impl State {
                 .get(&surface.id())
                 .filter(|window| window.mapped && window.location.is_some())
             {
-                Some(Parent::Window(window.id.clone()))
+                Some(Parent::Root(SceneOwner::Window(window.id.clone())))
             } else {
                 self.popups
                     .get(&surface.id())
@@ -89,7 +126,7 @@ impl State {
             }
         });
         let owner = parent.as_ref().and_then(|parent| match parent {
-            Parent::Window(id) => Some(id.clone()),
+            Parent::Root(id) => Some(id.clone()),
             Parent::Popup(id) => self.popups[&id.surface].owner.clone(),
         });
         let id = PopupId {
@@ -112,10 +149,17 @@ impl State {
             },
         );
         if let Some(owner) = owner {
-            self.popup_order.entry(owner).or_default().push(id.clone());
+            self.popup_order
+                .entry(owner.surface().clone())
+                .or_default()
+                .push(id.clone());
         }
         if self.output.is_none()
-            || self.popups[&id.surface].owner.is_none()
+            || (self.popups[&id.surface].owner.is_none()
+                && self.popups[&id.surface]
+                    .native
+                    .get_parent_surface()
+                    .is_some())
             || self.input_activity != InputActivity::Enabled
         {
             self.dismiss_popup(&id);
@@ -124,12 +168,7 @@ impl State {
 
     fn parent_origin(&self, parent: &Parent) -> Option<Point<f64, Logical>> {
         match parent {
-            Parent::Window(id) => self
-                .windows
-                .get(&id.surface)
-                .filter(|window| window.id == *id && window.mapped)
-                .and_then(|window| window.location)
-                .map(|location| location.to_f64()),
+            Parent::Root(id) => self.scene_owner_origin(id),
             Parent::Popup(id) => self.popup_location(id),
         }
     }
@@ -147,10 +186,8 @@ impl State {
                 .native
                 .with_committed_state(|state| state.map(|state| state.geometry.loc.to_f64()))?;
             match popup.parent.as_ref()? {
-                Parent::Window(id) => {
-                    return self
-                        .parent_origin(&Parent::Window(id.clone()))
-                        .map(|origin| origin + location);
+                Parent::Root(id) => {
+                    return self.scene_owner_origin(id).map(|origin| origin + location);
                 }
                 Parent::Popup(parent) => {
                     id = parent;
@@ -172,7 +209,7 @@ impl State {
 
     pub(super) fn scene_popups<'a>(
         &'a self,
-        owner: &'a WindowId,
+        owner: &ObjectId,
     ) -> impl Iterator<Item = (&'a Popup, Point<f64, Logical>)> {
         self.popup_order
             .get(owner)
@@ -228,9 +265,9 @@ impl State {
             .get(&id.surface)
             .and_then(|popup| popup.owner.clone());
         if let Some(owner) = owner {
-            let length = self.popup_order[&owner].len();
+            let length = self.popup_order[owner.surface()].len();
             for index in (0..length).rev() {
-                let candidate = self.popup_order[&owner][index].clone();
+                let candidate = self.popup_order[owner.surface()][index].clone();
                 if self.is_popup_descendant(&candidate, id) {
                     self.dismiss_one_popup(&candidate);
                 }
@@ -240,7 +277,7 @@ impl State {
         }
     }
 
-    pub(super) fn dismiss_window_popups(&mut self, owner: &WindowId) {
+    pub(super) fn dismiss_root_popups(&mut self, owner: &ObjectId) {
         let length = self.popup_order.get(owner).map_or(0, Vec::len);
         for index in (0..length).rev() {
             let id = self.popup_order[owner][index].clone();
@@ -251,7 +288,7 @@ impl State {
     pub(super) fn dismiss_all_popups(&mut self) {
         let owners: Vec<_> = self.popup_order.keys().cloned().collect();
         for owner in owners {
-            self.dismiss_window_popups(&owner);
+            self.dismiss_root_popups(&owner);
         }
     }
 
@@ -265,10 +302,13 @@ impl State {
             && !popup.dismissed
             && popup.native.client().xdg_wm_base().is_alive()
             && let Some(owner) = &owner
-            && let Some(top) = self.popup_order[owner].iter().rev().find(|candidate| {
-                let node = &self.popups[&candidate.surface];
-                !node.dismissed && (**candidate == key || node.native.xdg_popup().is_alive())
-            })
+            && let Some(top) = self.popup_order[owner.surface()]
+                .iter()
+                .rev()
+                .find(|candidate| {
+                    let node = &self.popups[&candidate.surface];
+                    !node.dismissed && (**candidate == key || node.native.xdg_popup().is_alive())
+                })
             && *top != key
         {
             popup.native.client().xdg_wm_base().post_error(
@@ -279,11 +319,11 @@ impl State {
         self.dismiss_popup(&key);
         self.popups.remove(id);
         if let Some(owner) = owner
-            && let Some(order) = self.popup_order.get_mut(&owner)
+            && let Some(order) = self.popup_order.get_mut(owner.surface())
         {
             order.retain(|candidate| *candidate != key);
             if order.is_empty() {
-                self.popup_order.remove(&owner);
+                self.popup_order.remove(owner.surface());
             }
         }
     }
@@ -300,11 +340,7 @@ impl State {
         let parent_size = positioner
             .parent_size
             .or_else(|| match parent {
-                Parent::Window(id) => self
-                    .windows
-                    .get(&id.surface)
-                    .and_then(|window| window.geometry())
-                    .map(|geometry| geometry.size),
+                Parent::Root(id) => self.scene_owner_size(id),
                 Parent::Popup(id) => self
                     .popups
                     .get(&id.surface)
@@ -407,7 +443,7 @@ impl State {
         }
     }
 
-    pub(super) fn refresh_window_popups(&mut self, owner: &WindowId) {
+    pub(super) fn refresh_root_popups(&mut self, owner: &ObjectId) {
         let length = self.popup_order.get(owner).map_or(0, Vec::len);
         for index in 0..length {
             let id = self.popup_order[owner][index].clone();
@@ -415,9 +451,10 @@ impl State {
             if popup.dismissed {
                 continue;
             }
-            let root_valid = self.windows.get(&owner.surface).is_some_and(|window| {
-                window.id == *owner && window.mapped && window.location.is_some()
-            });
+            let root_valid = popup
+                .owner
+                .as_ref()
+                .is_some_and(|owner| self.eligible_scene_owner(owner));
             if !root_valid || self.output.is_none() {
                 self.dismiss_popup(&id);
                 continue;
@@ -446,7 +483,7 @@ impl State {
     pub(super) fn refresh_all_popups(&mut self) {
         let owners: Vec<_> = self.popup_order.keys().cloned().collect();
         for owner in owners {
-            self.refresh_window_popups(&owner);
+            self.refresh_root_popups(&owner);
         }
     }
 
@@ -455,23 +492,20 @@ impl State {
         while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
             root = parent;
         }
-        let owner = self
-            .windows
-            .get(&root.id())
-            .map(|window| window.id.clone())
-            .or_else(|| {
-                self.popups
-                    .get(&root.id())
-                    .and_then(|popup| popup.owner.clone())
-            });
+        let owner = self.surface_owner(&root);
         if let Some(owner) = owner {
-            self.refresh_window_popups(&owner);
+            self.refresh_root_popups(owner.surface());
         }
     }
 
     pub(super) fn commit_popup(&mut self, surface: &WlSurface) {
         if let Some(popup) = self.popups.get_mut(&surface.id()) {
             if popup.dismissed {
+                return;
+            }
+            if popup.owner.is_none() {
+                let id = popup.id.clone();
+                self.dismiss_popup(&id);
                 return;
             }
             let was_mapped = popup.mapped;
@@ -493,7 +527,7 @@ impl State {
             }
             self.send_popup_pending(&id);
             if let Some(owner) = owner {
-                self.refresh_window_popups(&owner);
+                self.refresh_root_popups(owner.surface());
             }
             self.sync_popup_grab();
         } else {

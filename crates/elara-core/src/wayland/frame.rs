@@ -24,6 +24,7 @@ pub(super) enum FrameOwner {
     Lock(ObjectId, ObjectId),
     Window(WindowId, u64),
     Cursor(ObjectId),
+    Layer(super::layer::LayerId, u64),
     Popup(PopupId),
     InputPopup(super::input_method::InputPopupId),
     DragIcon(ObjectId, u64),
@@ -59,32 +60,13 @@ impl WaylandServer {
     }
 
     pub(super) fn for_each_scene_root(&self, mut capture: impl FnMut(&WlSurface)) {
-        if self.state.pointer_present
-            && let CursorImage::Surface { surface, .. } = &self.state.cursor
-        {
-            capture(self.surface(surface).expect("active cursor is registered"));
-        }
-        if self.session_locked() {
-            if let Some(surface) = self.state.lock_surface() {
-                capture(surface.wl_surface());
+        let _: std::ops::ControlFlow<()> = self.state.visit_scene(|node| {
+            match node {
+                super::scene::SceneNode::Tree { surface, .. } => capture(surface),
+                super::scene::SceneNode::Backdrop { .. } => return std::ops::ControlFlow::Break(()),
             }
-            return;
-        }
-        if let Some((surface, _, _)) = self.state.drag_icon() {
-            capture(surface);
-        }
-        for window in self.stacked_windows() {
-            if let Some((surface, _)) = self.state.input_popup_for_window(&window.id) {
-                capture(surface);
-            }
-            for (popup, _) in self.state.scene_popups(&window.id) {
-                capture(popup.native.wl_surface());
-            }
-            capture(window.surface());
-            if window.mode.backdrop.is_some() && self.state.output.is_some() {
-                break;
-            }
-        }
+            std::ops::ControlFlow::Continue(())
+        });
     }
 
     /// Captures committed callback boundaries immediately after successful
@@ -204,6 +186,18 @@ pub(super) fn frame_owner(server: &WaylandServer, surface: &WlSurface) -> Option
                     .get(&current.id())
                     .filter(|window| window.is_mapped())?;
                 owner = FrameOwner::Window(window.id().clone(), window.mapping_order().unwrap());
+            }
+            Some(smithay::wayland::shell::wlr_layer::LAYER_SURFACE_ROLE) => {
+                if server.session_locked() {
+                    return None;
+                }
+                let layer = server
+                    .state
+                    .layers
+                    .surfaces
+                    .iter()
+                    .find(|layer| layer.native.wl_surface() == &current && layer.mapped)?;
+                owner = FrameOwner::Layer(layer.id.clone(), layer.generation);
             }
             Some(XDG_POPUP_ROLE) => {
                 let popup = server.state.popups.get(&current.id())?;

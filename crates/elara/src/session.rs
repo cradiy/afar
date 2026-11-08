@@ -21,7 +21,10 @@ use smithay::{
     reexports::winit::{cursor::Cursor, dpi::PhysicalSize, window::WindowAttributes},
 };
 
-use crate::{Result, input_method::InputMethod};
+use crate::{
+    Result,
+    services::{DesktopService, ServiceKind},
+};
 
 struct Frame {
     _elements: Vec<SceneElement<GlesRenderer>>,
@@ -40,7 +43,8 @@ struct Session {
     signal: LoopSignal,
     in_flight: Option<RegistrationToken>,
     failed_frame: Option<FailedFrame>,
-    input_method: Option<InputMethod>,
+    input_method: Option<DesktopService>,
+    shell: Option<DesktopService>,
     failure: Option<Box<dyn std::error::Error>>,
     paced_callbacks: Vec<FrameCallbacks>,
     closing: bool,
@@ -54,12 +58,24 @@ struct Session {
     output: NestedOutput,
 }
 
-pub(super) fn run(socket: PathBuf, input_method: Option<PathBuf>, xwayland: bool) -> Result<()> {
+pub(super) fn run(
+    socket: PathBuf,
+    input_method: Option<PathBuf>,
+    shell: Option<PathBuf>,
+    xwayland: bool,
+) -> Result<()> {
     let mut server = WaylandServer::new()?;
     let policy = crate::policy::FloatingPolicy::new(&mut server);
     let mut source = WaylandSource::bind_absolute(server, socket.clone())?;
     let input_method = input_method
-        .map(|executable| InputMethod::spawn(source.server_mut(), &executable))
+        .map(|executable| {
+            DesktopService::spawn(source.server_mut(), &executable, ServiceKind::InputMethod)
+        })
+        .transpose()?;
+    let shell = shell
+        .map(|executable| {
+            DesktopService::spawn(source.server_mut(), &executable, ServiceKind::Shell)
+        })
         .transpose()?;
     // The service has its original signal mask; graphics workers inherit ours.
     let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM])?;
@@ -124,6 +140,22 @@ pub(super) fn run(socket: PathBuf, input_method: Option<PathBuf>, xwayland: bool
     } else {
         None
     };
+    let shell = if let Some((process, fd)) = shell {
+        handle
+            .insert_source(
+                Generic::new(fd, Interest::READ, Mode::Level),
+                |_, _, session| {
+                    let status = session.shell.as_mut().unwrap().stop()?;
+                    session.shell = None;
+                    eprintln!("Shell exited: {}", status.unwrap());
+                    Ok(PostAction::Remove)
+                },
+            )
+            .map_err(|error| error.error)?;
+        Some(process)
+    } else {
+        None
+    };
     let wayland = Dispatcher::new(source, |event, server, session: &mut Session| {
         if event.xwayland_update {
             while let Some(event) = server.take_xwayland_event() {
@@ -173,6 +205,7 @@ pub(super) fn run(socket: PathBuf, input_method: Option<PathBuf>, xwayland: bool
         in_flight: None,
         failed_frame: None,
         input_method,
+        shell,
         failure: None,
         paced_callbacks: Vec::new(),
         closing: false,
@@ -192,8 +225,9 @@ pub(super) fn run(socket: PathBuf, input_method: Option<PathBuf>, xwayland: bool
     let service = session
         .input_method
         .as_mut()
-        .map(InputMethod::stop)
+        .map(DesktopService::stop)
         .transpose();
+    let shell = session.shell.as_mut().map(DesktopService::stop).transpose();
     let mut source = session.wayland.as_source_mut();
     let shutdown = source.server_mut().shutdown();
     let cleanup = source
@@ -205,6 +239,7 @@ pub(super) fn run(socket: PathBuf, input_method: Option<PathBuf>, xwayland: bool
     }
     result?;
     service?;
+    shell?;
     shutdown?;
     cleanup?;
     Ok(())

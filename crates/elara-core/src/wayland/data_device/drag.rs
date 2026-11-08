@@ -140,9 +140,13 @@ impl State {
         let focus = self
             .surface_under(location)
             .filter(|hit| {
-                hit.window
-                    .as_ref()
-                    .is_some_and(|window| self.windows[&window.surface].native().is_some())
+                self.surface_owner(&hit.surface)
+                    .is_some_and(|owner| match owner {
+                        super::super::scene::SceneOwner::Window(window) => {
+                            self.windows[&window.surface].native().is_some()
+                        }
+                        super::super::scene::SceneOwner::Layer(_) => true,
+                    })
             })
             .map(|hit| (hit.surface, hit.origin));
         let previous = &self.data_device.drag.as_ref().unwrap().target;

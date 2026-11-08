@@ -23,8 +23,7 @@ impl State {
     pub(in super::super) fn sync_input_method_grab(&mut self) {
         let keyboard = self.keyboard.clone();
         let x11 = self
-            .keyboard_focus
-            .as_ref()
+            .focused_window()
             .is_some_and(|id| self.windows[&id.surface].x11().is_some());
         if x11 || self.session_lock.active() {
             let grab = keyboard

@@ -42,6 +42,8 @@ mod dnd;
 mod gestures;
 #[path = "direct_session/idle.rs"]
 mod idle;
+#[path = "direct_session/layer.rs"]
+mod layer;
 #[path = "direct_session/native_client.rs"]
 mod native_client;
 #[path = "direct_session/output_power.rs"]
@@ -165,6 +167,7 @@ type RelativeMotion = (u64, (f64, f64), (f64, f64));
 
 #[derive(Default)]
 struct Probe {
+    layers: layer::Layers,
     capture: pointer_capture::Capture,
     gestures: gestures::Gestures,
     touch: touch::Touch,
@@ -215,6 +218,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
         } = event
         {
             match interface.as_str() {
+                "zwlr_layer_shell_v1" => {
+                    assert_eq!(version, 5);
+                    state.layers.manager = Some(registry.bind(name, 5, qh, ()));
+                }
                 "wl_data_device_manager" => {
                     assert_eq!(version, 3);
                     state.dnd.manager = Some(registry.bind(name, 3, qh, ()));
@@ -646,6 +653,10 @@ fn main() {
             .trim(),
         "0x1af4"
     );
+    if std::env::args().nth(1).as_deref() == Some("--layer-shell-client") {
+        layer::client();
+        return;
+    }
     rejected_connector_retires_device_owners();
     let directory = tempfile::tempdir().unwrap();
     let seat_socket = directory.path().join("seat.sock");
@@ -656,7 +667,23 @@ fn main() {
     let broker = thread::spawn(move || broker(listener, broker_resumed));
     let executable = std::env::var_os("ELARA_NATIVE_BINARY").unwrap();
     let error_path = directory.path().join("elara.log");
+    let shell_ready = directory.path().join("shell.ready");
+    let shell = directory.path().join("shell");
+    std::fs::write(
+        &shell,
+        b"#!/bin/bash\nexec \"$ELARA_NATIVE_TEST_BINARY\" --layer-shell-client\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let mut command = Command::new(executable);
+    command
+        .arg("--shell")
+        .arg(&shell)
+        .env("ELARA_NATIVE_TEST_BINARY", std::env::current_exe().unwrap())
+        .env("ELARA_NATIVE_SHELL_READY", &shell_ready);
     command
         .args([
             "--drm-device",
@@ -690,6 +717,21 @@ fn main() {
         );
         thread::sleep(Duration::from_millis(10));
     }
+    while !shell_ready.exists()
+        || !std::fs::read_to_string(&error_path)
+            .unwrap()
+            .contains("Shell exited: exit status: 0")
+    {
+        assert!(
+            Instant::now() < deadline && child.0.try_wait().unwrap().is_none(),
+            "native shell acceptance failed: {}",
+            std::fs::read_to_string(&error_path).unwrap()
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    println!(
+        "native session: trusted layer shell KMS presentation, remapping and service exit passed"
+    );
     let connection =
         Connection::from_socket(UnixStream::connect(&wayland_socket).unwrap()).unwrap();
     let mut queue = connection.new_event_queue();
@@ -698,6 +740,10 @@ fn main() {
     let mut state = Probe::default();
     queue.roundtrip(&mut state).unwrap();
     queue.roundtrip(&mut state).unwrap();
+    assert!(
+        state.layers.manager.is_none(),
+        "the ordinary listener granted shell authority"
+    );
     let _relative = state
         .relative_pointer
         .as_ref()

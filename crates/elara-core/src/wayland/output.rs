@@ -250,6 +250,7 @@ impl WaylandServer {
     }
 
     fn refresh_output_configuration(&mut self) {
+        self.state.arrange_layers();
         self.state.configure_lock_surface();
         self.state.refresh_fractional_scales();
         self.state.reconfigure_window_modes();
@@ -282,6 +283,7 @@ impl WaylandServer {
         let Some(output) = self.state.output.take() else {
             return false;
         };
+        self.state.close_layers();
         self.state.output_power.removed();
         self.state.activation.clear();
         self.state.input_serials.clear();
@@ -410,6 +412,7 @@ impl State {
             .filter(|window| window.mapped && window.location.is_some())
             .map(|window| window.surface_origin())
             .or_else(|| self.lock_surface_origin(&root))
+            .or_else(|| self.layer_origin(&root.id()))
             .or_else(|| self.popup_root_origin(&root.id()))
             .or_else(|| self.input_popup_origin(&root.id()))
             .or_else(|| self.drag_icon_origin(&root.id()))

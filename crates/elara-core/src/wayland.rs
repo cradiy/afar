@@ -51,6 +51,7 @@ mod input_activity;
 mod input_method;
 mod interaction;
 mod keyboard;
+mod layer;
 mod output;
 mod output_power;
 mod owner_resize;
@@ -205,6 +206,7 @@ impl WaylandServer {
             touch: touch::Touch::default(),
             presentation: None,
             session_lock: session_lock::Lock::default(),
+            layers: layer::Layers::new(&display.handle()),
             _viewporter: smithay::wayland::viewporter::ViewporterState::new::<State>(
                 &display.handle(),
             ),
@@ -258,17 +260,17 @@ impl WaylandServer {
 
     /// Takes ownership of an already accepted client connection.
     pub fn insert_client(&mut self, stream: UnixStream) -> io::Result<Client> {
-        self.insert_connection(stream, false)
+        self.insert_connection(stream, ClientRole::Application)
     }
 
     /// Admits an owner-authorized input method connection. Only these connections
     /// may bind input-method-v2 and virtual-keyboard-v1. The ordinary listener
     /// never grants this authority; process names and credentials are not used.
     pub fn insert_input_method_client(&mut self, stream: UnixStream) -> io::Result<Client> {
-        self.insert_connection(stream, true)
+        self.insert_connection(stream, ClientRole::InputMethod)
     }
 
-    fn insert_connection(&mut self, stream: UnixStream, input_method: bool) -> io::Result<Client> {
+    fn insert_connection(&mut self, stream: UnixStream, role: ClientRole) -> io::Result<Client> {
         if !self.accepting_clients {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -279,7 +281,7 @@ impl WaylandServer {
         let client = self.display.handle().insert_client(
             stream,
             Arc::new(ClientState {
-                input_method,
+                role,
                 compositor: CompositorClientState::default(),
                 disconnected_clients: self.disconnected_clients.clone(),
             }),
@@ -316,6 +318,7 @@ impl WaylandServer {
         self.retire_disconnected_clients()?;
         self.drive_xwayland()?;
         self.state.refresh_session_lock();
+        self.state.refresh_layer_focus();
         self.state.refresh_input_method();
         self.state.refresh_drag();
         self.state.apply_constraint_hint();
@@ -450,7 +453,7 @@ struct State {
     windows: HashMap<ObjectId, Window>,
     mapping_sequence: u64,
     popups: HashMap<ObjectId, Popup>,
-    popup_order: HashMap<WindowId, Vec<PopupId>>,
+    popup_order: HashMap<ObjectId, Vec<PopupId>>,
     popup_grab: Option<popup::PopupGrab>,
     keyboard_trigger: Option<keyboard::Trigger>,
     key_filter: keyboard::KeyFilter,
@@ -474,6 +477,7 @@ struct State {
     touch: touch::Touch,
     presentation: Option<smithay::wayland::presentation::PresentationState>,
     session_lock: session_lock::Lock,
+    layers: layer::Layers,
     pointer: PointerHandle<Self>,
     input_activity: InputActivity,
     pointer_present: bool,
@@ -487,13 +491,20 @@ struct State {
     _viewporter: smithay::wayland::viewporter::ViewporterState,
     _fractional_scale: smithay::wayland::fractional_scale::FractionalScaleManagerState,
     cursor_output_dirty: bool,
-    keyboard_focus: Option<WindowId>,
+    keyboard_focus: Option<scene::SceneOwner>,
     output_update: bool,
     placement_update: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClientRole {
+    Application,
+    InputMethod,
+    Shell,
+}
+
 struct ClientState {
-    input_method: bool,
+    role: ClientRole,
     compositor: CompositorClientState,
     disconnected_clients: Arc<Mutex<Vec<ClientId>>>,
 }
@@ -527,6 +538,7 @@ impl CompositorHandler for State {
 
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
+        self.commit_layer(surface);
         self.pointer_constraints.surface_committed(&surface.id());
         self.commit_window(surface);
         self.commit_resize(surface);
@@ -548,6 +560,7 @@ impl CompositorHandler for State {
         self.syncobj.retire_surface(surface);
         self.retire_output_surface(surface);
         self.surfaces.remove(&surface.id());
+        self.remove_layer(&surface.id());
         self.remove_window(&surface.id());
         self.remove_popup(&surface.id(), false);
         self.retire_input_popup(surface);

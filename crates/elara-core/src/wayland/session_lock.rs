@@ -51,7 +51,7 @@ impl WaylandServer {
             |client| {
                 client
                     .get_data::<super::ClientState>()
-                    .is_some_and(|data| !data.input_method)
+                    .is_some_and(|data| data.role != super::ClientRole::InputMethod)
             },
         ));
     }

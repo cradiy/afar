@@ -39,6 +39,7 @@ use wayland_protocols::{
 use super::*;
 
 mod admission;
+mod layer;
 mod modes;
 mod movement;
 mod resizing;
@@ -193,6 +194,13 @@ impl Client {
     fn new(server: &mut WaylandServer) -> Self {
         let (server_socket, socket) = UnixStream::pair().unwrap();
         let server_client = server.insert_client(server_socket).unwrap();
+        Self::connected(server, server_client, socket)
+    }
+    fn connected(
+        server: &mut WaylandServer,
+        server_client: ServerClient,
+        socket: UnixStream,
+    ) -> Self {
         let connection = Connection::from_socket(socket).unwrap();
         let queue = connection.new_event_queue();
         connection.display().get_registry(&queue.handle(), ());

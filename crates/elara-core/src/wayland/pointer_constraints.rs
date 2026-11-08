@@ -148,7 +148,7 @@ impl State {
             .as_ref()
             .is_some_and(|(surface, window)| {
                 focus.as_ref().is_none_or(|focus| focus.id() != *surface)
-                    || self.keyboard_focus.as_ref() != Some(window)
+                    || self.focused_window() != Some(window)
             })
         {
             self.pointer_constraints.blocked = None;
@@ -174,7 +174,7 @@ impl State {
         .then(|| self.window_under(position))
         .flatten()
         .filter(|hit| {
-            self.keyboard_focus.as_ref() == Some(&hit.window)
+            self.focused_window() == Some(&hit.window)
                 && hit.surface.same_client_as(&hit.window.surface)
                 && focus
                     .as_ref()
@@ -266,7 +266,7 @@ impl State {
         };
         if self.pointer_constraints.active.is_some()
             || self.input_activity != InputActivity::Enabled
-            || self.keyboard_focus.as_ref() != Some(&window)
+            || self.focused_window() != Some(&window)
             || self.pointer.current_focus().as_ref() != Some(&surface)
         {
             return;

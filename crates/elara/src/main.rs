@@ -5,8 +5,8 @@ use clap::Parser;
 mod commands;
 mod cursor;
 mod direct;
-mod input_method;
 mod policy;
+mod services;
 mod session;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -34,6 +34,10 @@ struct Arguments {
     #[arg(long)]
     input_method: Option<PathBuf>,
 
+    /// Desktop shell executable, authorized through a private WAYLAND_SOCKET
+    #[arg(long)]
+    shell: Option<PathBuf>,
+
     /// Start an authenticated local XWayland server for X11 applications
     #[arg(long)]
     xwayland: bool,
@@ -46,11 +50,17 @@ fn main() -> ExitCode {
             (Some(device), Some(connector)) => direct::run(
                 socket,
                 arguments.input_method,
+                arguments.shell,
                 arguments.xwayland,
                 device,
                 connector,
             ),
-            (None, None) => session::run(socket, arguments.input_method, arguments.xwayland),
+            (None, None) => session::run(
+                socket,
+                arguments.input_method,
+                arguments.shell,
+                arguments.xwayland,
+            ),
             _ => unreachable!("clap requires the DRM device and connector together"),
         }
     });

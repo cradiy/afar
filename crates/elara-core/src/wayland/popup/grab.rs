@@ -1,6 +1,6 @@
 use smithay::{
     backend::input::InputTime, input::Seat, reexports::wayland_server::protocol::wl_seat::WlSeat,
-    utils::SERIAL_COUNTER, wayland::compositor::get_parent,
+    utils::SERIAL_COUNTER,
 };
 
 use super::*;
@@ -9,38 +9,17 @@ use super::*;
 /// owned by the existing popup and window records.
 pub(in super::super) struct PopupGrab {
     top: PopupId,
-    owner: WindowId,
-    restore: Option<WindowId>,
+    owner: SceneOwner,
+    restore: Option<SceneOwner>,
+}
+
+impl PopupGrab {
+    pub(in super::super) fn owner(&self) -> &SceneOwner {
+        &self.owner
+    }
 }
 
 impl State {
-    fn eligible_grab_window(&self, id: &WindowId) -> bool {
-        self.windows.get(&id.surface).is_some_and(|window| {
-            window.id == *id
-                && window.mapped
-                && window.location.is_some()
-                && window.surface().is_alive()
-                && window
-                    .native()
-                    .is_some_and(|native| native.xdg_toplevel().is_alive())
-        })
-    }
-
-    fn input_owner(&self, surface: &WlSurface) -> Option<&WindowId> {
-        let mut root = surface.clone();
-        while let Some(parent) = get_parent(&root) {
-            root = parent;
-        }
-        self.windows
-            .get(&root.id())
-            .map(|window| &window.id)
-            .or_else(|| {
-                self.popups
-                    .get(&root.id())
-                    .and_then(|popup| popup.owner.as_ref())
-            })
-    }
-
     pub(in super::super) fn begin_popup_grab(
         &mut self,
         native: PopupSurface,
@@ -52,7 +31,10 @@ impl State {
             return;
         }
         let id = popup.id.clone();
-        let owner = popup.owner.clone().expect("eligible popup has an owner");
+        let Some(owner) = popup.owner.clone() else {
+            self.dismiss_popup(&id);
+            return;
+        };
         if let Some(Parent::Popup(parent)) = &popup.parent {
             let parent = &self.popups[&parent.surface];
             if parent.grab_serial.is_none() {
@@ -64,7 +46,7 @@ impl State {
             }
         }
         if let Some(grab) = &self.popup_grab
-            && grab.owner.surface.same_client_as(&id.surface)
+            && grab.owner.surface().same_client_as(&id.surface)
             && popup.parent.as_ref().is_none_or(
                 |parent| !matches!(parent, Parent::Popup(parent) if *parent == grab.top),
             )
@@ -82,18 +64,18 @@ impl State {
         let pointer_action = self.pointer.has_grab(serial)
             && self.pointer.grab_start_data().is_some_and(|start| {
                 self.pointer.is_button_pressed(start.button)
-                    && start
-                        .focus
-                        .as_ref()
-                        .is_some_and(|(surface, _)| self.input_owner(surface) == Some(&owner))
+                    && start.focus.as_ref().is_some_and(|(surface, _)| {
+                        self.surface_owner(surface).as_ref() == Some(&owner)
+                    })
             });
         let touch_action = self
             .touch_action(serial)
-            .is_some_and(|(_, _, surface)| self.input_owner(&surface) == Some(&owner));
+            .is_some_and(|(_, _, surface)| self.surface_owner(&surface).as_ref() == Some(&owner));
         let keyboard_action = self.keyboard_trigger.as_ref().is_some_and(|trigger| {
             trigger.serial == serial
                 && self.keyboard.current_focus().is_some_and(|surface| {
-                    surface.id() == trigger.surface && self.input_owner(&surface) == Some(&owner)
+                    surface.id() == trigger.surface
+                        && self.surface_owner(&surface).as_ref() == Some(&owner)
                 })
         });
         let inherited = self.popup_grab.as_ref().is_some_and(|grab| {
@@ -103,7 +85,7 @@ impl State {
         });
         if !seat_matches
             || self.input_activity != InputActivity::Enabled
-            || !self.eligible_grab_window(&owner)
+            || !self.eligible_scene_owner(&owner)
             || self.interaction.is_some()
             || !(pointer_action || touch_action || keyboard_action || inherited)
             || self
@@ -144,7 +126,7 @@ impl State {
         }
         self.popup_grab
             .as_ref()
-            .is_none_or(|grab| grab.owner.surface.same_client_as(surface))
+            .is_none_or(|grab| grab.owner.surface().same_client_as(surface))
     }
 
     pub(in super::super) fn dismiss_popup_grab(&mut self) {
@@ -174,7 +156,7 @@ impl State {
             if !popup.dismissed
                 && popup.native.wl_surface().is_alive()
                 && popup.native.xdg_popup().is_alive()
-                && self.eligible_grab_window(&grab.owner)
+                && self.eligible_scene_owner(&grab.owner)
             {
                 break;
             }
@@ -194,7 +176,11 @@ impl State {
                 self.change_keyboard_focus(None);
                 return;
             }
-            self.change_keyboard_focus(Some(grab.owner.clone()));
+            if matches!(&grab.owner, SceneOwner::Layer(id) if !self.layer_accepts_keyboard(id)) {
+                self.popup_grab = Some(grab);
+                return;
+            }
+            self.change_scene_focus(Some(grab.owner.clone()));
             let mut id = top;
             let surface = loop {
                 let popup = &self.popups[&id.surface];
@@ -204,7 +190,7 @@ impl State {
                 match &popup.parent {
                     Some(Parent::Popup(parent)) => id = parent.clone(),
                     _ => {
-                        break self.windows[&grab.owner.surface].surface().clone();
+                        break self.scene_owner_surface(&grab.owner).unwrap().clone();
                     }
                 }
             };
@@ -212,14 +198,21 @@ impl State {
             Some(surface)
         } else {
             self.placement_update = true;
-            if !self.eligible_grab_window(&grab.owner) {
+            if !self.eligible_scene_owner(&grab.owner)
+                && self.keyboard_focus.as_ref() == Some(&grab.owner)
+            {
                 self.cancel_keyboard();
             }
             let restore = grab.restore.filter(|id| {
-                self.input_activity == InputActivity::Enabled && self.eligible_grab_window(id)
+                self.input_activity == InputActivity::Enabled
+                    && self.eligible_scene_owner(id)
+                    && match id {
+                        SceneOwner::Layer(id) => self.layer_accepts_keyboard(id),
+                        SceneOwner::Window(_) => true,
+                    }
             });
-            self.change_keyboard_focus(restore.clone());
-            restore.map(|id| self.windows[&id.surface].surface().clone())
+            self.change_scene_focus(restore.clone());
+            restore.and_then(|id| self.scene_owner_surface(&id).cloned())
         };
         let keyboard = self.keyboard.clone();
         if keyboard.current_focus() != target {

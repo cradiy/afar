@@ -13,7 +13,9 @@ use smithay::{
     utils::{SERIAL_COUNTER, Serial},
 };
 
-use super::{InputActivity, Resource, State, WaylandServer, WindowId, WlSurface};
+use super::{
+    InputActivity, Resource, State, WaylandServer, WindowId, WlSurface, scene::SceneOwner,
+};
 
 pub(super) struct PendingKeys {
     pub window: WindowId,
@@ -76,7 +78,13 @@ impl WaylandServer {
     /// Focused managed window. An explicit popup grab routes keys to its
     /// topmost mapped popup while keeping this window active.
     pub fn keyboard_focus(&self) -> Option<&WindowId> {
-        self.state.keyboard_focus.as_ref()
+        self.state.focused_window()
+    }
+
+    /// A window handoff, shell surface or delivered protocol focus currently
+    /// owns the keyboard. A shell target is not a managed window.
+    pub fn has_keyboard_focus(&self) -> bool {
+        self.state.keyboard_focus.is_some() || self.state.keyboard.current_focus().is_some()
     }
 
     /// Changes keyboard focus without changing placement or stacking. Only a
@@ -85,7 +93,7 @@ impl WaylandServer {
     /// leaves the current focus unchanged. Returns whether focus changed. Held keys remain
     /// on the seat and are included in the new client's enter state.
     pub fn set_keyboard_focus(&mut self, target: Option<&WindowId>) -> bool {
-        if self.session_locked() {
+        if self.session_locked() || self.state.exclusive_layer().is_some() {
             return false;
         }
         if let Some(id) = target
@@ -101,7 +109,8 @@ impl WaylandServer {
             return false;
         }
         let previous = self.state.keyboard_focus.clone();
-        if self.state.popup_grab.is_some() && self.state.keyboard_focus.as_ref() != target {
+        self.state.layers.restore = None;
+        if self.state.popup_grab.is_some() && self.state.focused_window() != target {
             self.state.dismiss_popup_grab();
             self.state.refresh_pointer(InputTime::now());
         }
@@ -193,7 +202,12 @@ impl State {
                             .callback
                             .as_mut()
                             .map(|filter| {
-                                filter(modifiers, symbol, data.keyboard_focus.as_ref(), inhibited)
+                                filter(
+                                    modifiers,
+                                    symbol,
+                                    data.keyboard_focus.as_ref().and_then(SceneOwner::window),
+                                    inhibited,
+                                )
                             })
                             .unwrap_or(KeyboardAction::Forward)
                     } else {
@@ -253,7 +267,15 @@ impl State {
         }
     }
 
+    pub(super) fn focused_window(&self) -> Option<&WindowId> {
+        self.keyboard_focus.as_ref().and_then(SceneOwner::window)
+    }
+
     pub(super) fn change_keyboard_focus(&mut self, target: Option<WindowId>) -> bool {
+        self.change_scene_focus(target.map(SceneOwner::Window))
+    }
+
+    pub(super) fn change_scene_focus(&mut self, target: Option<SceneOwner>) -> bool {
         if target.is_some() && self.session_lock.active() {
             return false;
         }
@@ -267,26 +289,32 @@ impl State {
         }
         self.keyboard_trigger = None;
         self.prepare_input_focus_change();
+        if matches!(target, Some(SceneOwner::Window(_))) {
+            self.layers.restore = None;
+        }
         let was_x11 = self
-            .keyboard_focus
-            .as_ref()
+            .focused_window()
             .is_some_and(|id| self.windows[&id.surface].x11().is_some());
-        if let Some(old) = self.keyboard_focus.take() {
+        if let Some(SceneOwner::Window(old)) = self.keyboard_focus.take() {
             self.set_window_activation(&old, false);
         }
         let x11 = target
             .as_ref()
+            .and_then(SceneOwner::window)
             .and_then(|id| self.windows[&id.surface].x11().cloned());
-        let surface = target.as_ref().map(|id| {
-            self.set_window_activation(id, true);
-            self.windows[&id.surface].surface().clone()
+        let surface = target.as_ref().map(|owner| match owner {
+            SceneOwner::Window(id) => {
+                self.set_window_activation(id, true);
+                self.windows[&id.surface].surface().clone()
+            }
+            SceneOwner::Layer(id) => self.layer(id).unwrap().native.wl_surface().clone(),
         });
         self.keyboard_focus = target.clone();
         if let Some(x11) = x11 {
             keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
             self.selection_focus(&self.seat.clone(), None);
             self.x11_keys = Some(PendingKeys {
-                window: target.unwrap(),
+                window: target.unwrap().window().unwrap().clone(),
                 events: Default::default(),
             });
             let result = self.xwm.as_mut().unwrap().set_keyboard_focus(Some(&x11));

@@ -232,7 +232,7 @@ impl State {
             window.location = Some((interaction.initial.loc.to_f64() + delta).to_i32_round());
             let surface = window.surface().clone();
             let owner = window.id.clone();
-            self.refresh_window_popups(&owner);
+            self.refresh_root_popups(&owner.surface);
             self.refresh_input_popup();
             self.refresh_output_tree(&surface);
             self.output_update = true;

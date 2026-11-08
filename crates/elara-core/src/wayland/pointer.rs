@@ -4,10 +4,7 @@ use smithay::{
             AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
             InputTime, PointerAxisEvent, PointerButtonEvent,
         },
-        renderer::{
-            ImportAll, Renderer, element::surface::WaylandSurfaceRenderElement,
-            utils::with_renderer_surface_state,
-        },
+        renderer::utils::with_renderer_surface_state,
         winit::{WinitEvent, WinitInput},
     },
     input::pointer::{
@@ -119,6 +116,12 @@ impl WaylandServer {
             self.state.refresh_pointer(time);
             return;
         }
+        if state == ButtonState::Pressed
+            && !self.state.pointer.is_grabbed()
+            && let Some(surface) = self.state.pointer.current_focus()
+        {
+            self.state.focus_layer_input(&surface);
+        }
         let pointer = self.state.pointer.clone();
         let interactive = self.state.pointer_interacting();
         let grabbed = pointer.is_grabbed();
@@ -192,33 +195,6 @@ impl WaylandServer {
             _ => (),
         }
     }
-
-    pub(super) fn append_cursor_elements<R, E>(
-        &self,
-        renderer: &mut R,
-        origin: Point<i32, Logical>,
-        scale: Scale<f64>,
-        elements: &mut Vec<E>,
-    ) -> Result<(), R::Error>
-    where
-        R: Renderer + ImportAll,
-        R::TextureId: Clone + 'static,
-        E: From<WaylandSurfaceRenderElement<R>>,
-    {
-        if let (Some(position), CursorImage::Surface { surface, hotspot }) =
-            (self.cursor_position(), &self.state.cursor)
-        {
-            let cursor = self.surface(surface).expect("active cursor is registered");
-            self.append_surface_tree_render_elements(
-                cursor,
-                renderer,
-                (position - *hotspot - origin.to_f64()).to_physical(scale),
-                scale,
-                elements,
-            )?;
-        }
-        Ok(())
-    }
 }
 
 pub(super) fn axis_frame<B: InputBackend>(event: &B::PointerAxisEvent) -> AxisFrame {
@@ -266,6 +242,7 @@ impl State {
                 return window
                     .map(|window| window.surface_origin())
                     .or_else(|| self.lock_surface_origin(&current))
+                    .or_else(|| self.layer_origin(&current.id()))
                     .or_else(|| self.popup_root_origin(&current.id()))
                     .or_else(|| self.input_popup_origin(&current.id()))
                     .map(|origin| origin + offset);

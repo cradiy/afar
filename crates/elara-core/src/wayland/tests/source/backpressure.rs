@@ -5,7 +5,8 @@ use super::*;
 fn slow_client(server: &mut WaylandServer) -> TestClient {
     let (server_socket, socket) = UnixStream::pair().unwrap();
     set_socket_send_buffer_size(&server_socket, 4096).unwrap();
-    let mut client = TestClient::from_sockets(server, server_socket, socket, false);
+    let mut client =
+        TestClient::from_sockets(server, server_socket, socket, ClientRole::Application);
     client.sync(server);
     client
 }

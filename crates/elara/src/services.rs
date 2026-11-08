@@ -11,18 +11,38 @@ use std::{
 use elara_core::wayland::WaylandServer;
 use rustix::process::{Pid, PidfdFlags, Signal, kill_process_group, pidfd_open};
 
-pub(super) struct InputMethod {
+#[derive(Clone, Copy)]
+pub(super) enum ServiceKind {
+    InputMethod,
+    Shell,
+}
+
+impl ServiceKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::InputMethod => "input method",
+            Self::Shell => "shell",
+        }
+    }
+}
+
+pub(super) struct DesktopService {
+    kind: ServiceKind,
     child: Option<Child>,
 }
 
-impl InputMethod {
+impl DesktopService {
     /// Spawn before the session masks termination signals or creates workers.
     pub(super) fn spawn(
         server: &mut WaylandServer,
         executable: &Path,
+        kind: ServiceKind,
     ) -> io::Result<(Self, OwnedFd)> {
         let (server_socket, socket) = UnixStream::pair()?;
-        server.insert_input_method_client(server_socket)?;
+        match kind {
+            ServiceKind::InputMethod => server.insert_input_method_client(server_socket),
+            ServiceKind::Shell => server.insert_shell_client(server_socket),
+        }?;
         let child = Command::new(executable)
             // Command installs stdin without a process-wide CLOEXEC exception.
             .stdin(Stdio::from(OwnedFd::from(socket)))
@@ -35,10 +55,13 @@ impl InputMethod {
             .map_err(|error| {
                 io::Error::new(
                     error.kind(),
-                    format!("start input method {}: {error}", executable.display()),
+                    format!("start {} {}: {error}", kind.name(), executable.display()),
                 )
             })?;
-        let process = Self { child: Some(child) };
+        let process = Self {
+            kind,
+            child: Some(child),
+        };
         let pid = Pid::from_raw(process.child.as_ref().unwrap().id() as i32).unwrap();
         let fd = pidfd_open(pid, PidfdFlags::empty())?;
         Ok((process, fd))
@@ -60,10 +83,10 @@ impl InputMethod {
     }
 }
 
-impl Drop for InputMethod {
+impl Drop for DesktopService {
     fn drop(&mut self) {
         if let Err(error) = self.stop() {
-            eprintln!("stop input method: {error}");
+            eprintln!("stop {}: {error}", self.kind.name());
         }
     }
 }
@@ -94,8 +117,9 @@ mod tests {
         .unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
         let mut server = WaylandServer::new().unwrap();
-        let (mut process, fd) = InputMethod::spawn(&mut server, &executable).unwrap();
-        let mut event_loop = EventLoop::<InputMethod>::try_new().unwrap();
+        let (mut process, fd) =
+            DesktopService::spawn(&mut server, &executable, ServiceKind::InputMethod).unwrap();
+        let mut event_loop = EventLoop::<DesktopService>::try_new().unwrap();
         event_loop
             .handle()
             .insert_source(
@@ -143,7 +167,8 @@ mod tests {
         fs::write(&executable, "#!/bin/sh\nexec sleep 60\n").unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
         let mut server = WaylandServer::new().unwrap();
-        let (process, fd) = InputMethod::spawn(&mut server, &executable).unwrap();
+        let (process, fd) =
+            DesktopService::spawn(&mut server, &executable, ServiceKind::InputMethod).unwrap();
         let pid = Pid::from_raw(process.child.as_ref().unwrap().id() as i32).unwrap();
         drop(process);
         let mut descriptors = [PollFd::new(&fd, PollFlags::IN)];

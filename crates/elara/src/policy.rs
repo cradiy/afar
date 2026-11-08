@@ -24,17 +24,12 @@ impl FloatingPolicy {
     }
 
     pub fn reconcile_windows(&mut self, server: &mut WaylandServer, active: bool) {
-        let Some(output) = server.output_configuration() else {
+        let Some(bounds) = server.output_work_area() else {
             self.bounds = None;
             self.recovery.clear();
             return;
         };
-        let area = output
-            .size
-            .to_f64()
-            .to_logical(output.scale)
-            .to_i32_round::<i32>();
-        let bounds = Rectangle::new(output.location, area);
+        let area = bounds.size;
         self.order.retain(|id| {
             server
                 .window(id)
@@ -56,8 +51,8 @@ impl FloatingPolicy {
             server.place_window(
                 &id,
                 (
-                    output.location.x + ((area.w - size.w) / 2).max(0),
-                    output.location.y + ((area.h - size.h) / 2).max(0),
+                    bounds.loc.x + ((area.w - size.w) / 2).max(0),
+                    bounds.loc.y + ((area.h - size.h) / 2).max(0),
                 )
                     .into(),
             );
@@ -77,7 +72,7 @@ impl FloatingPolicy {
             });
         }
         self.recover_windows(server);
-        if active && server.keyboard_focus().is_none() {
+        if active && !server.has_keyboard_focus() {
             let candidates: Vec<_> = server
                 .stacked_windows()
                 .map(|window| window.id().clone())
@@ -98,14 +93,9 @@ impl FloatingPolicy {
         if self.recovery.is_empty() || server.pointer_grabbed() || server.touch_grabbed() {
             return;
         }
-        let Some(output) = server.output_configuration() else {
+        let Some(bounds) = server.output_work_area() else {
             return;
         };
-        let area = output
-            .size
-            .to_f64()
-            .to_logical(output.scale)
-            .to_i32_round::<i32>();
         self.recovery.retain(|id| {
             let Some(window) = server
                 .window(id)
@@ -121,7 +111,7 @@ impl FloatingPolicy {
             }
             let current = window.location().unwrap();
             let size = window.geometry().unwrap().size;
-            let position = reachable_position(Rectangle::new(output.location, area), size, current);
+            let position = reachable_position(bounds, size, current);
             if position != current {
                 commands::execute(server, Command::Move(id.clone(), position));
             }
@@ -132,30 +122,56 @@ impl FloatingPolicy {
     pub fn dispatch_shortcuts(&mut self, server: &mut WaylandServer) -> bool {
         let mut changed = false;
         while let Some(invocation) = self.shortcuts.next() {
-            match invocation.operation {
+            let (operation, target) = match invocation {
+                commands::Invocation::Window { operation, target } => (operation, target),
+                commands::Invocation::Cycle { origin, previous } => {
+                    let index = if let Some(origin) = origin {
+                        let Some(index) = self.order.iter().position(|id| *id == origin) else {
+                            continue;
+                        };
+                        Some(index)
+                    } else {
+                        None
+                    };
+                    let count = self.order.len();
+                    for step in usize::from(index.is_some())..count {
+                        let next = match (index, previous) {
+                            (Some(index), true) => (index + count - step) % count,
+                            (Some(index), false) => (index + step) % count,
+                            (None, true) => count - 1 - step,
+                            (None, false) => step,
+                        };
+                        let target = self.order[next].clone();
+                        changed |= commands::execute(server, Command::Focus(target.clone()));
+                        if server.keyboard_focus() == Some(&target) {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            };
+            match operation {
                 Shortcut::ReleasePointer => {
-                    changed |=
-                        commands::execute(server, Command::ReleasePointer(invocation.target));
+                    changed |= commands::execute(server, Command::ReleasePointer(target));
                 }
                 Shortcut::Resize(delta) => {
-                    if commands::execute(server, Command::Resize(invocation.target.clone(), delta))
-                    {
+                    if commands::execute(server, Command::Resize(target.clone(), delta)) {
                         changed = true;
-                        if !self.recovery.contains(&invocation.target) {
-                            self.recovery.push(invocation.target);
+                        if !self.recovery.contains(&target) {
+                            self.recovery.push(target);
                         }
                     }
                 }
                 Shortcut::Mode(action) => {
-                    if commands::execute(server, Command::Mode(invocation.target.clone(), action)) {
+                    if commands::execute(server, Command::Mode(target.clone(), action)) {
                         changed = true;
-                        if !self.recovery.contains(&invocation.target) {
-                            self.recovery.push(invocation.target);
+                        if !self.recovery.contains(&target) {
+                            self.recovery.push(target);
                         }
                     }
                 }
                 Shortcut::Move(delta) => {
-                    let Some(window) = server.window(&invocation.target) else {
+                    let Some(window) = server.window(&target) else {
                         continue;
                     };
                     let (Some(bounds), Some(current), Some(geometry)) =
@@ -169,30 +185,9 @@ impl FloatingPolicy {
                     )
                         .into();
                     let position = reachable_position(bounds, geometry.size, requested);
-                    changed |=
-                        commands::execute(server, Command::Move(invocation.target, position));
+                    changed |= commands::execute(server, Command::Move(target, position));
                 }
-                Shortcut::Close => {
-                    changed |= commands::execute(server, Command::Close(invocation.target))
-                }
-                Shortcut::Next | Shortcut::Previous => {
-                    let Some(index) = self.order.iter().position(|id| *id == invocation.target)
-                    else {
-                        continue;
-                    };
-                    let count = self.order.len();
-                    for step in 1..count {
-                        let next = match invocation.operation {
-                            Shortcut::Previous => (index + count - step) % count,
-                            _ => (index + step) % count,
-                        };
-                        let target = self.order[next].clone();
-                        changed |= commands::execute(server, Command::Focus(target.clone()));
-                        if server.keyboard_focus() == Some(&target) {
-                            break;
-                        }
-                    }
-                }
+                Shortcut::Close => changed |= commands::execute(server, Command::Close(target)),
             }
         }
         changed

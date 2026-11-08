@@ -81,6 +81,9 @@ impl State {
             return;
         };
         if self.touch.contacts.is_empty() {
+            if let Some(hit) = self.touch_focus(location) {
+                self.focus_layer_input(&hit.surface);
+            }
             self.touch.target = self.touch_focus(location).map(|hit| Target {
                 origin: hit.origin,
                 surface: hit.surface,

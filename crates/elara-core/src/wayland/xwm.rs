@@ -415,7 +415,7 @@ impl XwmHandler for State {
         let Some(pending) = self.x11_keys.as_ref() else {
             return;
         };
-        if self.keyboard_focus.as_ref() != Some(&pending.window)
+        if self.focused_window() != Some(&pending.window)
             || self.windows[&pending.window.surface].x11() != Some(&window)
         {
             return;
@@ -513,8 +513,7 @@ impl XwmHandler for State {
             WmWindowProperty::Hints | WmWindowProperty::Protocols
         ) && window.input_model() == smithay::xwayland::xwm::WmInputModel::None
             && self
-                .keyboard_focus
-                .as_ref()
+                .focused_window()
                 .is_some_and(|id| self.windows[&id.surface].x11() == Some(&window))
         {
             self.cancel_keyboard();

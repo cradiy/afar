@@ -11,6 +11,7 @@ mod input_coordinates;
 mod input_method;
 mod interaction;
 mod keyboard;
+mod layer;
 mod mode;
 mod output;
 mod owner_resize;

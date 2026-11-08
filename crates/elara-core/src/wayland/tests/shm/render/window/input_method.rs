@@ -371,6 +371,79 @@ impl Ime {
 }
 
 #[test]
+fn layer_text_input_routes_commits_and_candidate_geometry_then_retires_them_on_unmap() {
+    use wayland_protocols_wlr::layer_shell::v1::client::{
+        zwlr_layer_shell_v1, zwlr_layer_surface_v1,
+    };
+    let mut server = server();
+    let mut ime = Ime::new(&mut server);
+    let mut shell = super::layer::Shell::new(&mut server, ClientRole::Shell);
+    let panel = shell.layer(
+        zwlr_layer_shell_v1::Layer::Top,
+        (12, 8),
+        zwlr_layer_surface_v1::Anchor::Top | zwlr_layer_surface_v1::Anchor::Left,
+        -1,
+        zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive,
+    );
+    let _panel = panel.map(&mut shell, &mut server, (12, 8), 0xff0000ff);
+    let managers = globals(&mut shell.client, &mut server);
+    let log = Log::default();
+    let text = managers
+        .lock()
+        .unwrap()
+        .text
+        .as_ref()
+        .unwrap()
+        .get_text_input(
+            shell.client.probe.seat.as_ref().unwrap(),
+            &shell.client.queue.handle(),
+            log.clone(),
+        );
+    shell.client.sync(&mut server);
+    enable(&text);
+    shell.client.sync(&mut server);
+    ime.sync(&mut server);
+    assert!(take(&ime.log).contains(&Event::Activate));
+    ime.method.commit_string("shell input".into());
+    ime.method.commit(ime.serial());
+    ime.sync(&mut server);
+    shell.client.sync(&mut server);
+    assert!(take(&log).contains(&Event::Commit("shell input".into())));
+    let candidate = ime.client.create_surface();
+    let _role =
+        ime.method
+            .get_input_popup_surface(&candidate, &ime.client.queue.handle(), ime.log.clone());
+    let image = ime.client.buffer(10, 3, wl_shm::Format::Xrgb8888);
+    write_pixels(&image.file, 0, &[0xff00ff00; 30]);
+    image.attach(&candidate);
+    candidate.commit();
+    ime.sync(&mut server);
+    let candidate_id = ime.client.server_surface(&server, &candidate).id();
+    assert_eq!(
+        server.state.input_popup_origin(&candidate_id),
+        Some((3., 6.).into())
+    );
+    let mut canvas = super::scene::Canvas::new((80, 40), (0, 0), 1.);
+    assert_eq!(canvas.draw(&server).0[6 * 80 + 3], 0xff00ff00);
+    server.pointer_motion((3.5, 6.5).into(), InputTime::now());
+    assert_eq!(server.pointer_focus(), Some(candidate_id.clone()));
+    panel.surface.attach(None, 0, 0);
+    panel.surface.commit();
+    shell.client.sync(&mut server);
+    ime.sync(&mut server);
+    assert!(server.state.input_popup_origin(&candidate_id).is_none());
+    assert!(!server.has_keyboard_focus());
+    assert!(take(&ime.log).contains(&Event::Deactivate));
+    assert!(
+        canvas
+            .draw(&server)
+            .0
+            .iter()
+            .all(|pixel| *pixel == 0xff000000)
+    );
+}
+
+#[test]
 fn physical_indicators_survive_virtual_keymap_replay_and_seat_pause() {
     let mut server = server();
     let mut ime = Ime::new(&mut server);

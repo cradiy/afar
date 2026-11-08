@@ -45,17 +45,21 @@ pub(super) fn execute(server: &mut WaylandServer, command: Command) -> bool {
 
 pub(super) enum Shortcut {
     ReleasePointer,
-    Next,
-    Previous,
     Close,
     Move(Point<i32, Logical>),
     Resize(Point<i32, Logical>),
     Mode(WindowModeAction),
 }
 
-pub(super) struct Invocation {
-    pub operation: Shortcut,
-    pub target: WindowId,
+pub(super) enum Invocation {
+    Window {
+        operation: Shortcut,
+        target: WindowId,
+    },
+    Cycle {
+        origin: Option<WindowId>,
+        previous: bool,
+    },
 }
 
 pub(super) struct Shortcuts(Rc<RefCell<VecDeque<Invocation>>>);
@@ -76,6 +80,13 @@ impl Shortcuts {
             if inhibited && !release_pointer {
                 return KeyboardAction::Forward;
             }
+            if !mods.ctrl && symbol.modified_sym().raw() == keysyms::KEY_F6 {
+                captured.borrow_mut().push_back(Invocation::Cycle {
+                    origin: target.cloned(),
+                    previous: mods.shift,
+                });
+                return KeyboardAction::Consume;
+            }
             let operation = if release_pointer {
                 Shortcut::ReleasePointer
             } else if mods.ctrl {
@@ -91,8 +102,6 @@ impl Shortcuts {
                 }
             } else {
                 match symbol.modified_sym().raw() {
-                    keysyms::KEY_F6 if mods.shift => Shortcut::Previous,
-                    keysyms::KEY_F6 => Shortcut::Next,
                     keysyms::KEY_F4 if !mods.shift => Shortcut::Close,
                     keysyms::KEY_F10 if mods.shift => Shortcut::Mode(WindowModeAction::Restore),
                     keysyms::KEY_F10 => Shortcut::Mode(WindowModeAction::ToggleMaximize),
@@ -109,7 +118,7 @@ impl Shortcuts {
             let Some(target) = target else {
                 return KeyboardAction::Forward;
             };
-            captured.borrow_mut().push_back(Invocation {
+            captured.borrow_mut().push_back(Invocation::Window {
                 operation,
                 target: target.clone(),
             });

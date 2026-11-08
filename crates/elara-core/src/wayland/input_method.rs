@@ -14,7 +14,7 @@ use smithay::{
     },
 };
 
-use super::{ClientState, ObjectId, PopupId, Resource, State, WindowId, WlSurface};
+use super::{ClientState, ObjectId, PopupId, Resource, State, WlSurface, scene::SceneOwner};
 
 mod keyboard;
 pub(super) use keyboard::VirtualKeys;
@@ -43,7 +43,7 @@ pub(super) struct InputPopupId {
 }
 
 enum ParentRole {
-    Window(WindowId),
+    Root(SceneOwner),
     Popup(PopupId),
 }
 
@@ -51,7 +51,7 @@ struct InputPopup {
     native: PopupSurface,
     id: InputPopupId,
     parent_role: ParentRole,
-    owner: WindowId,
+    owner: SceneOwner,
     sent_rectangle: Option<Rectangle<i32, Logical>>,
     origin: Option<Point<f64, Logical>>,
 }
@@ -61,7 +61,7 @@ impl InputMethod {
         let trusted = |client: &smithay::reexports::wayland_server::Client| {
             client
                 .get_data::<ClientState>()
-                .is_some_and(|state| state.input_method)
+                .is_some_and(|state| state.role == super::ClientRole::InputMethod)
         };
         Self {
             _text: TextInputManagerState::new::<State>(display),
@@ -82,7 +82,7 @@ impl InputMethod {
 }
 
 impl State {
-    fn input_popup_role(&self, parent: &WlSurface) -> Option<(ParentRole, WindowId)> {
+    fn input_popup_role(&self, parent: &WlSurface) -> Option<(ParentRole, SceneOwner)> {
         let mut root = parent.clone();
         while let Some(parent) = get_parent(&root) {
             root = parent;
@@ -92,7 +92,19 @@ impl State {
             .get(&root.id())
             .filter(|window| window.mapped && window.location.is_some())
         {
-            return Some((ParentRole::Window(window.id.clone()), window.id.clone()));
+            return Some((
+                ParentRole::Root(SceneOwner::Window(window.id.clone())),
+                SceneOwner::Window(window.id.clone()),
+            ));
+        }
+        if let Some(layer) = self
+            .layers
+            .surfaces
+            .iter()
+            .find(|layer| layer.native.wl_surface() == &root && layer.mapped)
+        {
+            let owner = SceneOwner::Layer(layer.id.clone());
+            return Some((ParentRole::Root(owner.clone()), owner));
         }
         self.popups.get(&root.id()).and_then(|popup| {
             self.popup_location(popup.id())?;
@@ -122,9 +134,8 @@ impl State {
             return None;
         }
         match &popup.parent_role {
-            ParentRole::Window(id) => {
-                let window = self.windows.get(&id.surface)?;
-                if window.id != *id || !window.mapped || window.location.is_none() {
+            ParentRole::Root(id) => {
+                if !self.eligible_scene_owner(id) {
                     return None;
                 }
             }
@@ -156,15 +167,15 @@ impl State {
         Some(Point::from((x, y)) - tree.loc.to_f64())
     }
 
-    pub(super) fn input_popup_for_window(
+    pub(super) fn input_popup_for_owner(
         &self,
-        owner: &WindowId,
+        owner: &ObjectId,
     ) -> Option<(&WlSurface, Point<f64, Logical>)> {
         let popup = self
             .input_method
             .popup
             .as_ref()
-            .filter(|popup| popup.owner == *owner)?;
+            .filter(|popup| popup.owner.surface() == owner)?;
         Some((
             popup.native.wl_surface(),
             self.input_popup_origin(&popup.native.wl_surface().id())?,

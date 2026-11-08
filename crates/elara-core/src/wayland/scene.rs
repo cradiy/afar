@@ -1,9 +1,15 @@
+use std::ops::ControlFlow;
+
+use smithay::wayland::shell::wlr_layer::Layer;
 use smithay::{
     backend::renderer::{
         ImportAll, ImportMem, Renderer,
         element::{
-            Kind, memory::MemoryRenderBufferRenderElement, render_elements,
-            solid::SolidColorRenderElement, surface::WaylandSurfaceRenderElement,
+            Kind,
+            memory::MemoryRenderBufferRenderElement,
+            render_elements,
+            solid::{SolidColorBuffer, SolidColorRenderElement},
+            surface::WaylandSurfaceRenderElement,
         },
     },
     desktop::{
@@ -32,12 +38,47 @@ pub struct WindowHit {
     pub position: Point<f64, Logical>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum SceneOwner {
+    Window(WindowId),
+    Layer(super::layer::LayerId),
+}
+
+impl SceneOwner {
+    pub(super) fn surface(&self) -> &ObjectId {
+        match self {
+            Self::Window(id) => &id.surface,
+            Self::Layer(id) => &id.surface,
+        }
+    }
+
+    pub(super) fn window(&self) -> Option<&WindowId> {
+        match self {
+            Self::Window(id) => Some(id),
+            Self::Layer(_) => None,
+        }
+    }
+}
+
 /// A scene hit owns its exact surface and desktop origin. Some input targets,
 /// such as lock surfaces, do not belong to a managed window.
 pub(super) struct SurfaceHit {
     pub surface: WlSurface,
     pub origin: Point<f64, Logical>,
     pub window: Option<WindowId>,
+}
+
+pub(super) enum SceneNode<'a> {
+    Tree {
+        surface: &'a WlSurface,
+        origin: Point<f64, Logical>,
+        window: Option<&'a WindowId>,
+        input: bool,
+    },
+    Backdrop {
+        buffer: &'a SolidColorBuffer,
+        area: Rectangle<f64, Logical>,
+    },
 }
 
 impl Window {
@@ -108,7 +149,7 @@ impl WaylandServer {
             self.state.raise_window_branch(&id.surface);
         }
         self.state.output_update = true;
-        self.state.refresh_window_popups(id);
+        self.state.refresh_root_popups(&id.surface);
         self.state.refresh_input_popup();
         self.state
             .refresh_pointer(smithay::backend::input::InputTime::now());
@@ -156,75 +197,43 @@ impl WaylandServer {
         R::TextureId: Clone + 'static,
     {
         let mut elements = Vec::new();
-        self.append_cursor_elements(renderer, output_origin, scale, &mut elements)?;
-        if self.session_locked() {
-            if let Some(surface) = self.state.lock_surface() {
-                let origin = self.state.output.as_ref().unwrap().configuration.location;
-                self.append_surface_tree_render_elements(
-                    surface.wl_surface(),
-                    renderer,
-                    (origin - output_origin).to_f64().to_physical(scale),
-                    scale,
-                    &mut elements,
-                )?;
-            }
-            return Ok(elements);
-        }
-        if let Some((surface, origin, _)) = self.state.drag_icon() {
-            self.append_surface_tree_render_elements(
-                surface,
-                renderer,
-                (origin - output_origin.to_f64()).to_physical(scale),
-                scale,
-                &mut elements,
-            )?;
-        }
-        for window in self.stacked_windows() {
-            if let Some((popup, origin)) = self.state.input_popup_for_window(&window.id) {
-                self.append_surface_tree_render_elements(
-                    popup,
-                    renderer,
-                    (origin - output_origin.to_f64()).to_physical(scale),
-                    scale,
-                    &mut elements,
-                )?;
-            }
-            for (popup, origin) in self.state.scene_popups(&window.id) {
-                self.append_surface_tree_render_elements(
-                    popup.native.wl_surface(),
-                    renderer,
-                    (origin - output_origin.to_f64()).to_physical(scale),
-                    scale,
-                    &mut elements,
-                )?;
-            }
-            let origin = (window.surface_origin() - output_origin.to_f64()).to_physical(scale);
-            self.append_surface_tree_render_elements(
-                window.surface(),
-                renderer,
-                origin,
-                scale,
-                &mut elements,
-            )?;
-            if let Some(backdrop) = &window.mode.backdrop
-                && let Some(output) = &self.state.output
-            {
-                elements.push(
-                    SolidColorRenderElement::from_buffer(
-                        backdrop,
-                        (output.configuration.location - output_origin)
-                            .to_f64()
-                            .to_physical(scale)
-                            .to_i32_round(),
+        let result = self.state.visit_scene(|node| {
+            match node {
+                SceneNode::Tree {
+                    surface, origin, ..
+                } => {
+                    if let Err(error) = self.append_surface_tree_render_elements(
+                        surface,
+                        renderer,
+                        (origin - output_origin.to_f64()).to_physical(scale),
                         scale,
-                        1.0,
-                        Kind::Unspecified,
-                    )
-                    .into(),
-                );
-                break;
+                        &mut elements,
+                    ) {
+                        return ControlFlow::Break(Err(error));
+                    }
+                }
+                SceneNode::Backdrop { buffer, area } => {
+                    elements.push(
+                        SolidColorRenderElement::from_buffer(
+                            buffer,
+                            (area.loc - output_origin.to_f64())
+                                .to_physical(scale)
+                                .to_i32_round(),
+                            scale,
+                            1.0,
+                            Kind::Unspecified,
+                        )
+                        .into(),
+                    );
+                    return ControlFlow::Break(Ok(()));
+                }
             }
+            ControlFlow::Continue(())
+        });
+        if let ControlFlow::Break(result) = result {
+            result?;
         }
+
         Ok(elements)
     }
 
@@ -252,50 +261,233 @@ impl State {
     }
 
     pub(super) fn surface_under(&self, point: Point<f64, Logical>) -> Option<SurfaceHit> {
-        let hit_tree =
-            |root: &WlSurface, origin: Point<f64, Logical>, window: Option<&WindowId>| {
-                under_from_surface_tree(
-                    root,
-                    point - origin,
-                    (0, 0),
-                    WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE,
-                )
-                .map(|(surface, offset)| SurfaceHit {
+        self.visit_scene(|node| {
+            match node {
+                SceneNode::Tree {
                     surface,
-                    origin: origin + offset.to_f64(),
-                    window: window.cloned(),
-                })
-            };
+                    origin,
+                    window,
+                    input: true,
+                } => {
+                    if let Some((surface, offset)) = under_from_surface_tree(
+                        surface,
+                        point - origin,
+                        (0, 0),
+                        WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE,
+                    ) {
+                        return ControlFlow::Break(Some(SurfaceHit {
+                            surface,
+                            origin: origin + offset.to_f64(),
+                            window: window.cloned(),
+                        }));
+                    }
+                }
+                SceneNode::Backdrop { area, .. } if area.contains(point) => {
+                    return ControlFlow::Break(None);
+                }
+                _ => (),
+            }
+            ControlFlow::Continue(())
+        })
+        .break_value()
+        .flatten()
+    }
+
+    pub(super) fn visit_scene<B>(
+        &self,
+        mut visit: impl FnMut(SceneNode<'_>) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
+        if self.pointer_present
+            && let super::CursorImage::Surface { surface, hotspot } = &self.cursor
+        {
+            visit(SceneNode::Tree {
+                surface: &self.surfaces[surface],
+                origin: self.pointer.current_location() - *hotspot,
+                window: None,
+                input: false,
+            })?;
+        }
         if self.session_lock.active() {
-            let surface = self.lock_surface()?;
-            let origin = self.output.as_ref()?.configuration.location.to_f64();
-            return hit_tree(surface.wl_surface(), origin, None);
+            if let Some(surface) = self.lock_surface() {
+                visit(SceneNode::Tree {
+                    surface: surface.wl_surface(),
+                    origin: self
+                        .output
+                        .as_ref()
+                        .unwrap()
+                        .configuration
+                        .location
+                        .to_f64(),
+                    window: None,
+                    input: true,
+                })?;
+            }
+            return ControlFlow::Continue(());
+        }
+        if let Some((surface, origin, _)) = self.drag_icon() {
+            visit(SceneNode::Tree {
+                surface,
+                origin,
+                window: None,
+                input: false,
+            })?;
+        }
+        for layer in [Layer::Overlay, Layer::Top] {
+            for surface in self.scene_layers(layer) {
+                self.visit_scene_branch(
+                    surface.native.wl_surface(),
+                    surface.location.unwrap().to_f64(),
+                    None,
+                    &mut visit,
+                )?;
+            }
         }
         for window in self.stacked_windows() {
-            if let Some((popup, origin)) = self.input_popup_for_window(&window.id)
-                && let Some(hit) = hit_tree(popup, origin, Some(&window.id))
+            self.visit_scene_branch(
+                window.surface(),
+                window.surface_origin(),
+                Some(&window.id),
+                &mut visit,
+            )?;
+            if let Some(buffer) = &window.mode.backdrop
+                && let Some(output) = &self.output
             {
-                return Some(hit);
-            }
-            for (popup, origin) in self.scene_popups(&window.id) {
-                if let Some(hit) = hit_tree(popup.native.wl_surface(), origin, Some(&window.id)) {
-                    return Some(hit);
-                }
-            }
-            if let Some(hit) = hit_tree(window.surface(), window.surface_origin(), Some(&window.id))
-            {
-                return Some(hit);
-            }
-            if window.mode.backdrop.is_some()
-                && self
-                    .output
-                    .as_ref()
-                    .is_some_and(|output| output.configuration.bounds().contains(point))
-            {
-                return None;
+                visit(SceneNode::Backdrop {
+                    buffer,
+                    area: output.configuration.bounds(),
+                })?;
             }
         }
-        None
+        for layer in [Layer::Bottom, Layer::Background] {
+            for surface in self.scene_layers(layer) {
+                self.visit_scene_branch(
+                    surface.native.wl_surface(),
+                    surface.location.unwrap().to_f64(),
+                    None,
+                    &mut visit,
+                )?;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn visit_scene_branch<B>(
+        &self,
+        surface: &WlSurface,
+        origin: Point<f64, Logical>,
+        window: Option<&WindowId>,
+        visit: &mut impl FnMut(SceneNode<'_>) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
+        if let Some((popup, origin)) = self.input_popup_for_owner(&surface.id()) {
+            visit(SceneNode::Tree {
+                surface: popup,
+                origin,
+                window,
+                input: true,
+            })?;
+        }
+        for (popup, origin) in self.scene_popups(&surface.id()) {
+            visit(SceneNode::Tree {
+                surface: popup.native.wl_surface(),
+                origin,
+                window,
+                input: true,
+            })?;
+        }
+        visit(SceneNode::Tree {
+            surface,
+            origin,
+            window,
+            input: true,
+        })
+    }
+
+    pub(super) fn surface_owner(&self, surface: &WlSurface) -> Option<SceneOwner> {
+        let mut root = surface.clone();
+        while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
+            root = parent;
+        }
+        self.windows
+            .get(&root.id())
+            .map(|window| SceneOwner::Window(window.id.clone()))
+            .or_else(|| {
+                self.layers
+                    .surfaces
+                    .iter()
+                    .find(|layer| layer.native.wl_surface() == &root)
+                    .map(|layer| SceneOwner::Layer(layer.id.clone()))
+            })
+            .or_else(|| {
+                self.popups
+                    .get(&root.id())
+                    .and_then(|popup| popup.owner.clone())
+            })
+    }
+
+    pub(super) fn eligible_scene_owner(&self, owner: &SceneOwner) -> bool {
+        match owner {
+            SceneOwner::Window(id) => self.windows.get(&id.surface).is_some_and(|window| {
+                window.id == *id
+                    && window.mapped
+                    && window.location.is_some()
+                    && window.surface().is_alive()
+                    && (window
+                        .native()
+                        .is_some_and(|native| native.xdg_toplevel().is_alive())
+                        || window.x11().is_some_and(|native| {
+                            native.alive()
+                                && native.input_model()
+                                    != smithay::xwayland::xwm::WmInputModel::None
+                        }))
+            }),
+            SceneOwner::Layer(id) => self.layer(id).is_some_and(|layer| {
+                layer.mapped && layer.location.is_some() && layer.native.alive()
+            }),
+        }
+    }
+
+    pub(super) fn scene_owner_origin(&self, owner: &SceneOwner) -> Option<Point<f64, Logical>> {
+        match owner {
+            SceneOwner::Window(id) => self
+                .windows
+                .get(&id.surface)
+                .filter(|window| window.id == *id && window.mapped)
+                .and_then(|window| window.location)
+                .map(|location| location.to_f64()),
+            SceneOwner::Layer(id) => self
+                .layer(id)
+                .filter(|layer| layer.mapped)
+                .and_then(|layer| layer.location)
+                .map(|location| location.to_f64()),
+        }
+    }
+
+    pub(super) fn scene_owner_surface(&self, owner: &SceneOwner) -> Option<&WlSurface> {
+        match owner {
+            SceneOwner::Window(id) => self
+                .windows
+                .get(&id.surface)
+                .filter(|window| window.id == *id)
+                .map(|window| window.surface()),
+            SceneOwner::Layer(id) => self.layer(id).map(|layer| layer.native.wl_surface()),
+        }
+    }
+
+    pub(super) fn scene_owner_size(
+        &self,
+        owner: &SceneOwner,
+    ) -> Option<smithay::utils::Size<i32, Logical>> {
+        match owner {
+            SceneOwner::Window(id) => self
+                .windows
+                .get(&id.surface)
+                .filter(|window| window.id == *id)
+                .and_then(|window| window.geometry())
+                .map(|geometry| geometry.size),
+            SceneOwner::Layer(id) => {
+                with_renderer_surface_size(self.layer(id)?.native.wl_surface())
+            }
+        }
     }
 
     pub(super) fn raise_window_branch(&mut self, surface: &ObjectId) -> bool {
@@ -338,4 +530,11 @@ pub(super) fn surface_geometry(surface: &super::WlSurface) -> Rectangle<i32, Log
     })
     .and_then(|geometry| geometry.intersection(bounds))
     .unwrap_or(bounds)
+}
+
+fn with_renderer_surface_size(surface: &WlSurface) -> Option<smithay::utils::Size<i32, Logical>> {
+    smithay::backend::renderer::utils::with_renderer_surface_state(surface, |state| {
+        state.view().map(|view| view.dst)
+    })
+    .flatten()
 }
