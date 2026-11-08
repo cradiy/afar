@@ -1,6 +1,51 @@
-use smithay::backend::input::InputTime;
+use std::time::Instant;
 
-use super::{InputActivity, State, WaylandServer};
+use smithay::{backend::input::InputTime, utils::Serial};
+
+use super::{InputActivity, ObjectId, Resource, State, WaylandServer, WlSurface};
+
+struct DeliveredInput {
+    serial: Serial,
+    surface: ObjectId,
+    when: Instant,
+}
+
+/// Latest delivered keyboard/pointer press and release. Client focus changes
+/// retire authority; same-client popup transitions retain it. Timestamps keep
+/// repeated token requests from renewing an old input event.
+#[derive(Default)]
+pub(super) struct InputSerials([Option<DeliveredInput>; 4]);
+
+impl InputSerials {
+    pub fn clear(&mut self) {
+        self.0 = Default::default();
+    }
+
+    pub fn record(&mut self, index: usize, serial: Serial, surface: ObjectId) {
+        self.0[index] = Some(DeliveredInput {
+            serial,
+            surface,
+            when: Instant::now(),
+        });
+    }
+
+    pub fn focus(&mut self, surface: Option<&WlSurface>) {
+        for record in &mut self.0 {
+            if record.as_ref().is_some_and(|old| {
+                surface.is_none_or(|surface| !surface.id().same_client_as(&old.surface))
+            }) {
+                *record = None;
+            }
+        }
+    }
+
+    pub fn delivered(&self, serial: Serial, surface: &ObjectId) -> Option<Instant> {
+        self.0.iter().flatten().find_map(|record| {
+            (record.serial == serial && surface.same_client_as(&record.surface))
+                .then_some(record.when)
+        })
+    }
+}
 
 impl WaylandServer {
     /// Enables or suspends the owner's complete seat input. Suspension disables
@@ -37,6 +82,8 @@ impl WaylandServer {
 
 impl State {
     fn cancel_input(&mut self) {
+        self.activation.clear();
+        self.input_serials.clear();
         self.cancel_keyboard();
         self.suspend_popup_grab();
         self.cancel_pointer(InputTime::now());

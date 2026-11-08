@@ -220,7 +220,7 @@ impl State {
                 && native
                 && let Some(surface) = &focus
             {
-                data.data_device.input(
+                data.input_serials.record(
                     usize::from(state == KeyState::Released),
                     serial,
                     surface.id(),

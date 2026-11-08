@@ -259,6 +259,8 @@ impl WaylandServer {
         let Some(output) = self.state.output.take() else {
             return false;
         };
+        self.state.activation.clear();
+        self.state.input_serials.clear();
         self.state.remove_window_modes_output();
         self.state.refresh_input_popup();
         output.output.leave_all();

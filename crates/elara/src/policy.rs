@@ -89,6 +89,9 @@ impl FloatingPolicy {
                 }
             }
         }
+        if active && let Some(target) = server.take_activation_request() {
+            commands::execute(server, Command::Focus(target));
+        }
     }
 
     pub fn recover_windows(&mut self, server: &mut WaylandServer) {

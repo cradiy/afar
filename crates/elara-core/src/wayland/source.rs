@@ -20,8 +20,8 @@ use super::WaylandServer;
 pub struct WaylandEvent {
     pub requests: usize,
     pub output_update: bool,
-    /// Mapping, removal, output bounds, focus loss or completed interactions
-    /// require the owner's placement/focus policy to reconsider desktop state.
+    /// Mapping, removal, output bounds, focus loss, validated activation and
+    /// completed interactions require the owner's placement/focus policy to reconsider desktop state.
     /// Ordinary pixel commits, cursor changes and pointer motion do not.
     pub placement_update: bool,
     pub xwayland_update: bool,

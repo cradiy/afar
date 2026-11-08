@@ -42,6 +42,7 @@ use smithay::{
     },
 };
 
+mod activation;
 mod data_device;
 mod dmabuf;
 mod frame;
@@ -145,6 +146,8 @@ impl WaylandServer {
     /// Primary-selection manager v1 provides an independent native client selection.
     /// Viewporter v1 and fractional-scale manager v1 share committed surface geometry.
     /// Cursor-shape manager v2 selects named pointer images.
+    /// Xdg-activation v1 grants single-use native activation from delivered input,
+    /// expiring ten seconds after that input. Seat/output loss revokes these grants.
     pub fn new() -> Result<Self, InitError> {
         let display = Display::new().map_err(InitError::Display)?;
         let syncobj = syncobj::SyncobjIntegration::new().map_err(InitError::Io)?;
@@ -201,6 +204,8 @@ impl WaylandServer {
             shortcuts_inhibit: KeyboardShortcutsInhibitState::new::<State>(&display.handle()),
             input_method: input_method::InputMethod::new(&display.handle(), keyboard.keymap_file()),
             data_device: data_device::DataDevice::new(&display.handle()),
+            activation: activation::Activation::new(&display.handle()),
+            input_serials: input_activity::InputSerials::default(),
             dmabuf: dmabuf::DmabufIntegration::default(),
             syncobj,
             seat,
@@ -275,8 +280,8 @@ impl WaylandServer {
     }
 
     /// Consumes coalesced owner placement/focus work. Mapping, removal, output
-    /// bounds and completed interactions require this work; ordinary pixel and
-    /// cursor commits do not. Imports may apply blocked commits during an owner
+    /// bounds, validated activation and completed interactions require this work.
+    /// Ordinary pixel and cursor commits do not. Imports may apply blocked commits during an owner
     /// callback, after WaylandSource captured its event.
     pub fn take_placement_update(&mut self) -> bool {
         std::mem::take(&mut self.state.placement_update)
@@ -422,6 +427,8 @@ struct State {
     shortcuts_inhibit: KeyboardShortcutsInhibitState,
     input_method: input_method::InputMethod,
     data_device: data_device::DataDevice,
+    activation: activation::Activation,
+    input_serials: input_activity::InputSerials,
     dmabuf: dmabuf::DmabufIntegration,
     syncobj: syncobj::SyncobjIntegration,
     seat: smithay::input::Seat<Self>,

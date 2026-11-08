@@ -96,7 +96,7 @@ impl WaylandServer {
                 .client()
                 .is_some_and(|client| client.get_data::<super::ClientState>().is_some())
         {
-            self.state.data_device.input(
+            self.state.input_serials.record(
                 2 + usize::from(state == ButtonState::Released),
                 serial,
                 surface.id(),

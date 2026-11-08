@@ -9,7 +9,7 @@ use smithay::{
     },
 };
 
-use super::{InputActivity, ObjectId, Resource, State, WlSurface};
+use super::{InputActivity, Resource, State, WlSurface};
 
 mod drag;
 
@@ -17,9 +17,6 @@ pub(super) struct DataDevice {
     state: DataDeviceState,
     primary: PrimarySelectionState,
     display: DisplayHandle,
-    // Latest delivered press/release for keyboard and pointer. Focus changes
-    // discard other clients' authority; same-client popup transitions preserve it.
-    serials: [Option<(Serial, ObjectId)>; 4],
     pub drag: Option<drag::Drag>,
     pub cancel_key: bool,
     next_drag: u64,
@@ -33,27 +30,16 @@ impl DataDevice {
                 client.get_data::<super::ClientState>().is_some()
             }),
             display: display.clone(),
-            serials: std::array::from_fn(|_| None),
             drag: None,
             cancel_key: false,
             next_drag: 0,
         }
     }
-
-    pub fn input(&mut self, index: usize, serial: Serial, surface: ObjectId) {
-        self.serials[index] = Some((serial, surface));
-    }
 }
 
 impl State {
     pub(super) fn selection_focus(&mut self, seat: &Seat<Self>, surface: Option<&WlSurface>) {
-        for record in &mut self.data_device.serials {
-            if record.as_ref().is_some_and(|(_, old)| {
-                surface.is_none_or(|surface| !surface.id().same_client_as(old))
-            }) {
-                *record = None;
-            }
-        }
+        self.input_serials.focus(surface);
         let client = surface.and_then(Resource::client);
         set_data_device_focus::<Self>(&self.data_device.display, seat, client.clone());
         set_primary_focus::<Self>(&self.data_device.display, seat, client);
@@ -109,12 +95,7 @@ impl DataDeviceHandler for State {
                     .keyboard
                     .last_enter()
                     .is_some_and(|enter| serial >= enter))
-            || self
-                .data_device
-                .serials
-                .iter()
-                .flatten()
-                .any(|(sent, surface)| *sent == serial && surface.same_client_as(&focus.id()))
+            || self.input_serials.delivered(serial, &focus.id()).is_some()
     }
 }
 

@@ -32,6 +32,8 @@ use wayland_protocols::{
     xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
 };
 
+use wayland_protocols::xdg::activation::v1::client::{xdg_activation_token_v1, xdg_activation_v1};
+
 #[path = "direct_session/native_client.rs"]
 mod native_client;
 
@@ -149,6 +151,10 @@ struct Probe {
     shm: Option<wl_shm::WlShm>,
     xdg: Option<xdg_wm_base::XdgWmBase>,
     pointer: Option<wl_pointer::WlPointer>,
+    seat: Option<wl_seat::WlSeat>,
+    activation: Option<xdg_activation_v1::XdgActivationV1>,
+    activation_token: Option<String>,
+    button_serial: Option<u32>,
     cursor_shapes: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     pointer_enter: Option<u32>,
     pointer_surface: Option<u32>,
@@ -175,6 +181,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                 "wl_compositor" => state.compositor = Some(registry.bind(name, 5, qh, ())),
                 "wl_shm" => state.shm = Some(registry.bind(name, 2, qh, ())),
                 "xdg_wm_base" => state.xdg = Some(registry.bind(name, 7, qh, ())),
+                "xdg_activation_v1" => state.activation = Some(registry.bind(name, 1, qh, ())),
                 "wp_cursor_shape_manager_v1" => {
                     state.cursor_shapes = Some(registry.bind(name, 2, qh, ()));
                 }
@@ -182,6 +189,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                     let seat: wl_seat::WlSeat = registry.bind(name, 9, qh, ());
                     seat.get_keyboard(qh, ());
                     state.pointer = Some(seat.get_pointer(qh, ()));
+                    state.seat = Some(seat);
                 }
                 _ => (),
             }
@@ -229,14 +237,34 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Probe {
             }
             wl_pointer::Event::Leave { .. } => state.pointer_surface = None,
             wl_pointer::Event::Button {
+                serial,
                 button,
                 state: wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed),
                 ..
-            } => state.buttons.push((state.focus.unwrap(), button)),
+            } => {
+                state.button_serial = Some(serial);
+                state.buttons.push((state.focus.unwrap(), button));
+            }
             _ => (),
         }
     }
 }
+delegate_noop!(Probe: xdg_activation_v1::XdgActivationV1);
+impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, ()> for Probe {
+    fn event(
+        state: &mut Self,
+        _: &xdg_activation_token_v1::XdgActivationTokenV1,
+        event: xdg_activation_token_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_activation_token_v1::Event::Done { token } = event {
+            state.activation_token = Some(token);
+        }
+    }
+}
+
 impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Probe {
     fn event(
         _: &mut Self,
@@ -506,6 +534,28 @@ fn main() {
     until(&connection, &mut queue, &mut state, |state| {
         state.buttons.contains(&(second, 272))
     });
+    let activation = state.activation.as_ref().unwrap().clone();
+    let token = activation.get_activation_token(&qh, ());
+    token.set_serial(state.button_serial.unwrap(), state.seat.as_ref().unwrap());
+    token.set_surface(&windows[1].0);
+    token.commit();
+    until(&connection, &mut queue, &mut state, |state| {
+        state.activation_token.is_some()
+    });
+    let value = state.activation_token.take().unwrap();
+    token.destroy();
+    activation.activate(value.clone(), &windows[0].0);
+    until(&connection, &mut queue, &mut state, |state| {
+        state.focus == Some(first)
+    });
+    activation.activate(value, &windows[1].0);
+    queue.roundtrip(&mut state).unwrap();
+    assert_eq!(
+        state.focus,
+        Some(first),
+        "an activation token cannot be replayed"
+    );
+    println!("native session: delivered pointer input authorizes one shared focus command");
     let cursor = state.compositor.as_ref().unwrap().create_surface(&qh, ());
     let mut cursor_file = File::from(memfd_create("native-cursor", MemfdFlags::CLOEXEC).unwrap());
     cursor_file.write_all(&[255u8; 8 * 8 * 4]).unwrap();

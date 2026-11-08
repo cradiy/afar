@@ -234,6 +234,7 @@ impl State {
     pub(super) fn remove_window(&mut self, surface: &ObjectId) {
         if let Some(window) = self.windows.get(surface) {
             let owner = window.id.clone();
+            self.activation.forget_target(&owner);
             self.dismiss_window_popups(&owner);
         }
         self.clear_output_tree(surface);
@@ -319,6 +320,7 @@ impl State {
             window.mode = Default::default();
             let id = window.id.clone();
             let parent = window.parent.take();
+            self.activation.forget_target(&id);
             self.dismiss_window_popups(&id);
             self.stacking.retain(|entry| entry != &id);
             self.reparent_children(&id, parent);

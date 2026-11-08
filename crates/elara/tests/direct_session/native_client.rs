@@ -125,6 +125,7 @@ pub(super) fn run(socket: &Path, directory: &Path) {
         .env("XDG_STATE_HOME", directory.join("kitty-state"))
         .env_remove("WAYLAND_SOCKET").env_remove("DISPLAY")
         .env_remove("KITTY_LISTEN_ON").env_remove("KITTY_WINDOW_ID")
+        .env_remove("XDG_ACTIVATION_TOKEN")
         .stdin(Stdio::null()).stdout(Stdio::from(output.try_clone().unwrap()))
         .stderr(Stdio::from(output)).process_group(0);
     let mut program = Program(Some(command.spawn().unwrap()));

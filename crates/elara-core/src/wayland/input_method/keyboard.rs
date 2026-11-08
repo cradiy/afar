@@ -186,7 +186,7 @@ impl VirtualKeyboardHandler for State {
                 let keyboard = self.keyboard.clone();
                 let serial = SERIAL_COUNTER.next_serial();
                 if let Some(surface) = keyboard.current_focus() {
-                    self.data_device.input(
+                    self.input_serials.record(
                         usize::from(event.state() == KeyState::Released),
                         serial,
                         surface.id(),
