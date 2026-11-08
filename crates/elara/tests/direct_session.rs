@@ -198,6 +198,7 @@ struct Probe {
     focus: Option<u32>,
     focus_changes: usize,
     configured: Vec<u32>,
+    suspensions: HashMap<u32, Vec<bool>>,
     frames: usize,
     keys: Vec<(u32, u32)>,
     buttons: Vec<(u32, u32)>,
@@ -824,8 +825,9 @@ fn main() {
         "native session: presentation feedback follows completed flips, including unchanged content"
     );
     windows[1].2.set_minimized();
+    let second_top = windows[1].2.id().protocol_id();
     until(&connection, &mut queue, &mut state, |state| {
-        state.focus == Some(first)
+        state.focus == Some(first) && state.suspensions[&second_top].last() == Some(&true)
     });
     let minimized_frame = 0xffff_1000;
     let visible_frame = 0xffff_1001;
@@ -848,11 +850,31 @@ fn main() {
     assert!(!state.presented.contains_key(&minimized_frame));
     marker("MINIMIZE_RESTORE");
     until(&connection, &mut queue, &mut state, |state| {
-        state.focus == Some(second) && state.presented.contains_key(&minimized_frame)
+        state.focus == Some(second)
+            && state.presented.contains_key(&minimized_frame)
+            && state.suspensions[&second_top].last() == Some(&false)
     });
     assert!(state.presented[&minimized_frame].0 > state.presented[&visible_frame].0);
     println!(
         "native session: minimized window withholds presentation and keyboard restoration presents retained content"
+    );
+    let previous_resume = resumed.load(Ordering::SeqCst);
+    let before = state.suspensions[&second_top].len();
+    marker("SUSPEND_VT");
+    until(&connection, &mut queue, &mut state, |state| {
+        let states = &state.suspensions[&second_top][before..];
+        resumed.load(Ordering::SeqCst) > previous_resume
+            && states.contains(&true)
+            && states.last() == Some(&false)
+    });
+    let previous = state.frames;
+    windows[1].0.frame(&qh, ());
+    windows[1].0.commit();
+    until(&connection, &mut queue, &mut state, |state| {
+        state.frames > previous && state.focus == Some(second)
+    });
+    println!(
+        "native session: suspended configure follows VT pause and resume before client frame pacing restarts"
     );
     marker("CAPS_ON");
     wait_keyboard_led("capslock", true);
@@ -991,11 +1013,13 @@ fn main() {
     );
     native_client::run(&wayland_socket, directory.path());
     let locked = session_lock::run(&connection, &mut queue, &mut state, &qh, None);
+    assert_eq!(state.suspensions[&second_top].last(), Some(&true));
     marker("NUM_ON");
     wait_keyboard_led("numlock", true);
+    let previous_resume = resumed.load(Ordering::SeqCst);
     marker("VT");
     until(&connection, &mut queue, &mut state, |_| {
-        resumed.load(Ordering::SeqCst) > 0
+        resumed.load(Ordering::SeqCst) > previous_resume
     });
     let previous = state.frames;
     locked.surface.frame(&qh, ());
@@ -1017,6 +1041,7 @@ fn main() {
         &resumed,
     );
     locked.finish(&connection, &mut queue, &mut state);
+    assert_eq!(state.suspensions[&second_top].last(), Some(&false));
     println!("native session: locked seat resume, unlock and physical keyboard indicators passed");
     output_power::lock_while_dark(&connection, &mut queue, &mut state, &qh);
     idle::run(&connection, &mut queue, &mut state, &windows[1].0, &qh);

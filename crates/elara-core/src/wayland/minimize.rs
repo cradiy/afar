@@ -121,6 +121,7 @@ impl State {
         self.refresh_input_popup();
         self.refresh_pointer(InputTime::now());
         for (id, _) in changes {
+            self.refresh_window_suspension(&self.windows[&id.surface]);
             let surface = self.windows[&id.surface].surface().clone();
             self.refresh_output_tree(&surface);
             self.refresh_managed_toplevel(&id.surface);

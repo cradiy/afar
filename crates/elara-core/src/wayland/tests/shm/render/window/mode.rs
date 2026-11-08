@@ -35,7 +35,7 @@ fn output(server: &mut WaylandServer, size: (i32, i32), scale: f64, location: (i
     }
 }
 
-fn latest(native: &Native) -> (u32, (i32, i32), Vec<u32>) {
+pub(super) fn latest(native: &Native) -> (u32, (i32, i32), Vec<u32>) {
     let events = native.events.lock().unwrap();
     (
         *events.serials.last().unwrap(),

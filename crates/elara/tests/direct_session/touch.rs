@@ -331,13 +331,24 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Probe {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if state.touch.configuring == Some(toplevel.id().protocol_id())
-            && let xdg_toplevel::Event::Configure {
-                width,
-                height,
-                states,
-            } = event
+        if let xdg_toplevel::Event::Configure {
+            width,
+            height,
+            states,
+        } = event
         {
+            let suspended =
+                states.as_chunks::<4>().0.iter().any(|bytes| {
+                    u32::from_ne_bytes(*bytes) == xdg_toplevel::State::Suspended as u32
+                });
+            state
+                .suspensions
+                .entry(toplevel.id().protocol_id())
+                .or_default()
+                .push(suspended);
+            if state.touch.configuring != Some(toplevel.id().protocol_id()) {
+                return;
+            }
             let resizing =
                 states.as_chunks::<4>().0.iter().any(|bytes| {
                     u32::from_ne_bytes(*bytes) == xdg_toplevel::State::Resizing as u32

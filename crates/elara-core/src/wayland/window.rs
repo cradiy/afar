@@ -328,9 +328,10 @@ impl State {
         // A null-buffer unmap is not the fresh initial commit of a remap.
         if !was_mapped
             && !window.mapped
-            && let Some(native) = window.native()
+            && let Some(native) = window.native().cloned()
             && !native.is_initial_configure_sent()
         {
+            self.refresh_window_suspension(&self.windows[&surface.id()]);
             let serial = native.send_configure();
             self.initial_mode_configure(surface, serial);
         }

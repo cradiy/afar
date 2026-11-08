@@ -102,6 +102,7 @@ pub(super) fn run(
     }
     let cursor = NativeCursor::load()?;
     let mut server = WaylandServer::new()?;
+    server.set_rendering_active(false);
     server.set_input_active(false);
     let policy = FloatingPolicy::new(&mut server);
     let mut source = WaylandSource::bind_absolute(server, socket.clone())?;

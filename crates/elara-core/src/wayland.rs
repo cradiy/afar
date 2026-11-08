@@ -70,6 +70,7 @@ mod scene;
 mod session_lock;
 mod shortcut_inhibit;
 mod source;
+mod suspension;
 mod syncobj;
 mod toplevel_management;
 mod touch;
@@ -190,6 +191,7 @@ impl WaylandServer {
         let state = State {
             compositor: CompositorState::new::<State>(&display.handle()),
             shm: ShmState::new::<State>(&display.handle(), []),
+            rendering_active: true,
             xwayland_shell: None,
             xwm: None,
             x11_keys: None,
@@ -454,6 +456,7 @@ enum InputActivity {
 struct State {
     compositor: CompositorState,
     shm: ShmState,
+    rendering_active: bool,
     xdg_shell: XdgShellState,
     foreign_toplevels: foreign_toplevel::Toplevels,
     xdg_foreign: XdgForeignState,

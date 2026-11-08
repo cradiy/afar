@@ -40,6 +40,10 @@ pub(super) struct Manager;
 pub(super) struct Control;
 
 impl Power {
+    pub(super) fn enabled(&self) -> bool {
+        self.enabled
+    }
+
     pub(super) fn installed(&mut self) {
         self.pending = self.global.is_some();
     }
@@ -125,6 +129,7 @@ impl WaylandServer {
         power.retire_controls();
         power.enabled = enabled;
         power.pending = false;
+        self.state.refresh_window_suspensions();
     }
 }
 
@@ -200,6 +205,7 @@ impl Dispatch2<control::ZwlrOutputPowerV1, State> for Control {
                 };
                 state.output_power.enabled = enabled;
                 state.output_power.pending = true;
+                state.refresh_window_suspensions();
                 state.output_update = true;
             }
             control::Request::Destroy => (),

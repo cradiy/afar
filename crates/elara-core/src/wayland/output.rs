@@ -274,6 +274,7 @@ impl WaylandServer {
         self.state.output_update = true;
         self.state.placement_update = true;
         self.state.refresh_managed_outputs();
+        self.state.refresh_window_suspensions();
     }
 
     /// Retires output membership and the global. Constrained windows return to
@@ -286,6 +287,7 @@ impl WaylandServer {
         };
         self.state.close_layers();
         self.state.output_power.removed();
+        self.state.refresh_window_suspensions();
         self.state.activation.clear();
         self.state.input_serials.clear();
         self.state.remove_window_modes_output();
@@ -305,21 +307,23 @@ impl WaylandServer {
     /// output; the owner must explicitly configure a replacement backend.
     pub fn handle_output_event(&mut self, event: &WinitEvent, location: Point<i32, Logical>) {
         match event {
-            WinitEvent::Resized { size, scale_factor }
-                if self.state.output.is_some() && size.w > 0 && size.h > 0 =>
-            {
-                self.configure_output(OutputConfiguration {
-                    size: *size,
-                    refresh_millihertz: self
-                        .state
-                        .output
-                        .as_ref()
-                        .unwrap()
-                        .configuration
-                        .refresh_millihertz,
-                    scale: *scale_factor,
-                    location,
-                });
+            WinitEvent::Resized { size, scale_factor } if self.state.output.is_some() => {
+                let active = size.w > 0 && size.h > 0;
+                self.set_rendering_active(active);
+                if active {
+                    self.configure_output(OutputConfiguration {
+                        size: *size,
+                        refresh_millihertz: self
+                            .state
+                            .output
+                            .as_ref()
+                            .unwrap()
+                            .configuration
+                            .refresh_millihertz,
+                        scale: *scale_factor,
+                        location,
+                    });
+                }
             }
             WinitEvent::CloseRequested => {
                 self.remove_output();

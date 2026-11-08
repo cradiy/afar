@@ -25,6 +25,7 @@ mod scaling;
 mod scene;
 mod session_lock;
 mod shortcut_inhibit;
+mod suspension;
 mod toplevel_management;
 mod touch;
 mod xdg_foreign;
@@ -202,7 +203,12 @@ fn native_window_waits_for_initial_commit_ack_and_buffer_and_keeps_resize_asynch
     let serial = native.initial(&mut client, &mut server);
     assert_eq!(native.events.lock().unwrap().sizes, [(2, 1)]);
     mode::assert_capabilities(&native.events.lock().unwrap().capabilities[0]);
-    assert_eq!(native.events.lock().unwrap().states, [Vec::<u8>::new()]);
+    assert_eq!(
+        native.events.lock().unwrap().states,
+        [(xdg_toplevel::State::Suspended as u32)
+            .to_ne_bytes()
+            .to_vec()]
+    );
     native.xdg.ack_configure(serial);
     client.sync(&mut server);
     assert!(!server.window(&id).unwrap().is_mapped());
@@ -428,7 +434,9 @@ fn popups_are_dismissed_and_window_modes_without_an_output_are_denied() {
     client.sync(&mut server);
     let events = parent.events.lock().unwrap();
     assert_eq!(events.serials.len(), before + 4);
-    assert!(events.states.iter().all(Vec::is_empty));
+    assert!(events.states.iter().all(|states| {
+        states.as_slice() == (xdg_toplevel::State::Suspended as u32).to_ne_bytes()
+    }));
 }
 
 #[test]

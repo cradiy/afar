@@ -16,6 +16,10 @@ impl Session {
         self.wayland
             .as_source_mut()
             .server_mut()
+            .set_rendering_active(false);
+        self.wayland
+            .as_source_mut()
+            .server_mut()
             .set_input_active(false);
         self.active = false;
         self.cancel_cursor_timer();
@@ -86,6 +90,7 @@ impl Session {
                     && device.graphics.as_source_mut().device().kms().is_active()
             });
         server.set_input_active(self.active);
+        server.set_rendering_active(self.active);
         if self.active {
             if !self.pointer_initialized {
                 let output = server.output_configuration().unwrap();

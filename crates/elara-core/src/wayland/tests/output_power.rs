@@ -11,7 +11,7 @@ struct Globals {
 }
 type SharedGlobals = Arc<Mutex<Globals>>;
 #[derive(Debug, PartialEq, Eq)]
-enum Event {
+pub(super) enum Event {
     Mode(bool),
     Failed,
 }
@@ -68,12 +68,12 @@ impl Dispatch<control::ZwlrOutputPowerV1, Log> for Probe {
         });
     }
 }
-struct Controller {
-    client: TestClient,
+pub(super) struct Controller {
+    pub(super) client: TestClient,
     globals: SharedGlobals,
 }
 impl Controller {
-    fn new(server: &mut WaylandServer) -> Self {
+    pub(super) fn new(server: &mut WaylandServer) -> Self {
         let mut client = TestClient::connect(server);
         let globals = SharedGlobals::default();
         client
@@ -83,7 +83,7 @@ impl Controller {
         client.sync(server);
         Self { client, globals }
     }
-    fn control(
+    pub(super) fn control(
         &mut self,
         server: &mut WaylandServer,
         output: usize,

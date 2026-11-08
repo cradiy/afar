@@ -144,12 +144,15 @@ fn activation(native: &Native) -> Vec<bool> {
                 .iter()
                 .map(|state| u32::from_ne_bytes(*state))
                 .collect();
-            assert!(
-                states
-                    .iter()
-                    .all(|state| *state == xdg_toplevel::State::Activated as u32)
-            );
-            !states.is_empty()
+            assert!(states.iter().all(|state| {
+                [
+                    xdg_toplevel::State::Activated as u32,
+                    xdg_toplevel::State::Suspended as u32,
+                ]
+                .contains(state)
+            }));
+            assert!(states.contains(&(xdg_toplevel::State::Suspended as u32)));
+            states.contains(&(xdg_toplevel::State::Activated as u32))
         })
         .collect()
 }
