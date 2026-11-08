@@ -35,6 +35,7 @@ struct Snapshot {
     app_id: String,
     mode: WindowMode,
     activated: bool,
+    minimized: bool,
     parent: Option<WindowId>,
     output: Option<Output>,
 }
@@ -71,6 +72,7 @@ fn states(snapshot: &Snapshot, version: u32) -> Vec<u8> {
             handle::State::Maximized,
         ),
         (snapshot.activated, handle::State::Activated),
+        (snapshot.minimized, handle::State::Minimized),
         (
             snapshot.mode == WindowMode::Fullscreen && version >= 2,
             handle::State::Fullscreen,
@@ -175,6 +177,7 @@ impl State {
                 .replace('\0', "\u{fffd}"),
             mode: window.mode(),
             activated: self.focused_window() == Some(&window.id),
+            minimized: window.is_minimized(),
             parent: window.parent.clone(),
             output: self.toplevel_output(&window.id.surface),
         }
@@ -249,6 +252,7 @@ impl State {
             }
             if snapshot.mode != managed.snapshot.mode
                 || snapshot.activated != managed.snapshot.activated
+                || snapshot.minimized != managed.snapshot.minimized
             {
                 handle.state(states(&snapshot, handle.version()));
                 changed = true;
@@ -418,10 +422,15 @@ impl Dispatch2<handle::ZwlrForeignToplevelHandleV1, State> for Target {
                 WindowModeAction::SetFullscreen(true)
             }
             handle::Request::UnsetFullscreen => WindowModeAction::SetFullscreen(false),
-            // The core has no minimized state or task-rectangle animation.
-            handle::Request::SetMinimized
-            | handle::Request::UnsetMinimized
-            | handle::Request::Destroy => return,
+            handle::Request::SetMinimized => {
+                state.set_window_minimized(&self.window, true);
+                return;
+            }
+            handle::Request::UnsetMinimized => {
+                state.set_window_minimized(&self.window, false);
+                return;
+            }
+            handle::Request::Destroy => return,
             _ => unreachable!(),
         };
         state.change_window_mode(&self.window, action);

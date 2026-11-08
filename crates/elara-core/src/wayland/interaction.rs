@@ -127,6 +127,7 @@ impl State {
         let Some(window) = self.windows.get(&root.id()).filter(|window| {
             window.native() == Some(&native)
                 && window.mapped
+                && !window.is_minimized()
                 && window.location.is_some()
                 && window.accepts_floating_operation()
         }) else {
@@ -200,7 +201,10 @@ impl State {
             self.windows
                 .get(&interaction.window.surface)
                 .is_some_and(|window| {
-                    window.id == interaction.window && window.mapped && window.location.is_some()
+                    window.id == interaction.window
+                        && window.mapped
+                        && !window.is_minimized()
+                        && window.location.is_some()
                 })
         })
     }

@@ -34,6 +34,7 @@ impl WaylandServer {
         }
         let Some(window) = self.window(id).filter(|window| {
             window.location.is_some()
+                && !window.is_minimized()
                 && window.accepts_floating_operation()
                 && window.resize.is_none()
         }) else {

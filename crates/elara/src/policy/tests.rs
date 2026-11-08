@@ -40,6 +40,7 @@ use super::*;
 
 mod admission;
 mod layer;
+mod minimize;
 mod modes;
 mod movement;
 mod resizing;

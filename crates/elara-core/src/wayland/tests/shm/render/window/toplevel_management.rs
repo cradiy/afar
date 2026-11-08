@@ -116,8 +116,6 @@ fn shell_controls_share_core_activation_and_publish_modes_only_after_acknowledge
     let configures = first.events.lock().unwrap().serials.len();
     let updates = events(&handles[0]).lock().unwrap().events.len();
     handles[0].set_maximized();
-    handles[0].set_minimized();
-    handles[0].unset_minimized();
     watcher.sync(&mut server);
     app.sync(&mut server);
     assert_eq!(first.events.lock().unwrap().serials.len(), configures);

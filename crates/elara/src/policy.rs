@@ -57,7 +57,7 @@ impl FloatingPolicy {
                     .into(),
             );
             self.order.push(id.clone());
-            if active {
+            if active && !server.window(&id).unwrap().is_minimized() {
                 commands::execute(server, Command::Focus(id));
             }
         }
@@ -75,6 +75,7 @@ impl FloatingPolicy {
         if active && !server.has_keyboard_focus() {
             let candidates: Vec<_> = server
                 .stacked_windows()
+                .filter(|window| !window.is_minimized())
                 .map(|window| window.id().clone())
                 .collect();
             for id in candidates {
@@ -103,7 +104,8 @@ impl FloatingPolicy {
             else {
                 return false;
             };
-            if window.mode() != WindowMode::Floating
+            if window.is_minimized()
+                || window.mode() != WindowMode::Floating
                 || window.is_resizing()
                 || window.is_changing_mode()
             {
@@ -188,6 +190,9 @@ impl FloatingPolicy {
                     changed |= commands::execute(server, Command::Move(target, position));
                 }
                 Shortcut::Close => changed |= commands::execute(server, Command::Close(target)),
+                Shortcut::Minimize => {
+                    changed |= commands::execute(server, Command::Minimize(target))
+                }
             }
         }
         changed

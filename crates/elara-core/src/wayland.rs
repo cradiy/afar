@@ -53,6 +53,7 @@ mod input_method;
 mod interaction;
 mod keyboard;
 mod layer;
+mod minimize;
 mod output;
 mod output_power;
 mod owner_resize;
@@ -196,7 +197,11 @@ impl WaylandServer {
             xwm_error: None,
             xdg_shell: XdgShellState::new_with_capabilities::<State>(
                 &display.handle(),
-                [WmCapabilities::Maximize, WmCapabilities::Fullscreen],
+                [
+                    WmCapabilities::Maximize,
+                    WmCapabilities::Fullscreen,
+                    WmCapabilities::Minimize,
+                ],
             ),
             foreign_toplevels: foreign_toplevel::Toplevels::new(&display.handle())
                 .map_err(InitError::Io)?,

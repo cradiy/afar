@@ -60,6 +60,46 @@ fn last_enter(events: &keyboard::Events) -> u32 {
 }
 
 #[test]
+fn minimizing_a_popup_grab_owner_dismisses_its_tree_without_restoring_hidden_focus() {
+    let mut server = server();
+    let mut client = TestClient::connect(&mut server);
+    let log = Log::default();
+    let (native, _buffer, id) = make_parent(&mut client, &mut server, &log, (0, 0));
+    let (_keyboard, keys) = keyboard::bind(&mut client, &mut server);
+    server.activate_window(&id);
+    let serial = key_trigger(&mut client, &mut server, &keys);
+    let pos = positioner(&client, (2, 1), (0, 0), false);
+    let popup = Pop::new(&client, &native.xdg, &pos, &log);
+    grab(&popup, &client, serial);
+    let buffer = solid(&client, (2, 1), 0xffffffff);
+    popup.map(&mut client, &mut server, &buffer);
+    let child = Pop::new(&client, &popup.xdg, &pos, &log);
+    grab(&child, &client, serial);
+    child.map(&mut client, &mut server, &buffer);
+    assert!(server.state.popup_grab.is_some());
+    take(&log);
+    native.top.set_minimized();
+    client.sync(&mut server);
+    assert!(server.state.popup_grab.is_none());
+    assert!(server.keyboard_focus().is_none());
+    let dismissed: Vec<_> = take(&log)
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Done(id) => Some(id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        dismissed,
+        [child.role.id().protocol_id(), popup.role.id().protocol_id()]
+    );
+    server.activate_window(&id);
+    assert!(server.popup_location(&popup.id(&client, &server)).is_none());
+    assert!(server.popup_location(&child.id(&client, &server)).is_none());
+    assert_eq!(server.keyboard_focus(), Some(&id));
+}
+
+#[test]
 fn pointer_grabs_route_to_nested_popups_and_restore_the_original_window_without_raising() {
     let mut server = server();
     let mut a = TestClient::connect(&mut server);

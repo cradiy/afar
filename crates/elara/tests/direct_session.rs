@@ -823,6 +823,37 @@ fn main() {
     println!(
         "native session: presentation feedback follows completed flips, including unchanged content"
     );
+    windows[1].2.set_minimized();
+    until(&connection, &mut queue, &mut state, |state| {
+        state.focus == Some(first)
+    });
+    let minimized_frame = 0xffff_1000;
+    let visible_frame = 0xffff_1001;
+    windows[1].0.frame(&qh, ());
+    state
+        .presentation
+        .as_ref()
+        .unwrap()
+        .feedback(&windows[1].0, &qh, minimized_frame);
+    windows[1].0.commit();
+    state
+        .presentation
+        .as_ref()
+        .unwrap()
+        .feedback(&windows[0].0, &qh, visible_frame);
+    windows[0].0.commit();
+    until(&connection, &mut queue, &mut state, |state| {
+        state.presented.contains_key(&visible_frame)
+    });
+    assert!(!state.presented.contains_key(&minimized_frame));
+    marker("MINIMIZE_RESTORE");
+    until(&connection, &mut queue, &mut state, |state| {
+        state.focus == Some(second) && state.presented.contains_key(&minimized_frame)
+    });
+    assert!(state.presented[&minimized_frame].0 > state.presented[&visible_frame].0);
+    println!(
+        "native session: minimized window withholds presentation and keyboard restoration presents retained content"
+    );
     marker("CAPS_ON");
     wait_keyboard_led("capslock", true);
     marker("CAPS_OFF");

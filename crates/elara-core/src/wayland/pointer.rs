@@ -239,10 +239,9 @@ impl State {
             if let Some(parent) = get_parent(&current) {
                 current = parent;
             } else {
-                let window = self
-                    .windows
-                    .get(&current.id())
-                    .filter(|window| window.mapped && window.location.is_some());
+                let window = self.windows.get(&current.id()).filter(|window| {
+                    window.mapped && !window.is_minimized() && window.location.is_some()
+                });
                 return window
                     .map(|window| window.surface_origin())
                     .or_else(|| self.lock_surface_origin(&current))

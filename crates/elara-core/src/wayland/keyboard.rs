@@ -121,6 +121,17 @@ impl WaylandServer {
 
 impl State {
     pub(super) fn activate_window(&mut self, target: &WindowId) -> bool {
+        if self.session_lock.active()
+            || self.exclusive_layer().is_some()
+            || self.input_activity != InputActivity::Enabled
+        {
+            return false;
+        }
+        if self.window(target).is_some_and(|window| {
+            window.mapped && window.location.is_some() && window.is_minimized()
+        }) {
+            self.set_window_minimized(target, false);
+        }
         let changed = self.set_keyboard_focus(Some(target));
         if self.focused_window() != Some(target) {
             return false;
@@ -136,6 +147,7 @@ impl State {
             && (self.input_activity != InputActivity::Enabled
                 || !self.window(id).is_some_and(|window| {
                     window.is_mapped()
+                        && !window.is_minimized()
                         && window.location.is_some()
                         && window.x11().is_none_or(|window| {
                             window.input_model() != smithay::xwayland::xwm::WmInputModel::None

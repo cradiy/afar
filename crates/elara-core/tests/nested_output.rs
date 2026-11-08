@@ -298,7 +298,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Probe {
                     .map(|bytes| u32::from_ne_bytes(*bytes))
                     .collect();
                 capabilities.sort_unstable();
-                assert_eq!(capabilities, [2, 3]);
+                assert_eq!(capabilities, [2, 3, 4]);
             }
             xdg_toplevel::Event::Close => probe.closed = true,
             xdg_toplevel::Event::ConfigureBounds { .. } => (),

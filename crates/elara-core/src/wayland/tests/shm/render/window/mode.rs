@@ -15,7 +15,8 @@ pub(super) fn assert_capabilities(bytes: &[u8]) {
         capabilities,
         [
             xdg_toplevel::WmCapabilities::Maximize as u32,
-            xdg_toplevel::WmCapabilities::Fullscreen as u32
+            xdg_toplevel::WmCapabilities::Fullscreen as u32,
+            xdg_toplevel::WmCapabilities::Minimize as u32,
         ]
     );
 }

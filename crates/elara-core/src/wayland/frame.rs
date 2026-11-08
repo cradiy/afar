@@ -22,7 +22,7 @@ use super::{CursorImage, ObjectId, PopupId, WaylandServer, WindowId, WlSurface};
 pub(super) enum FrameOwner {
     Unmanaged,
     Lock(ObjectId, ObjectId),
-    Window(WindowId, u64),
+    Window(WindowId, u64, u64),
     Cursor(ObjectId),
     Layer(super::layer::LayerId, u64),
     Popup(PopupId),
@@ -184,8 +184,12 @@ pub(super) fn frame_owner(server: &WaylandServer, surface: &WlSurface) -> Option
                     .state
                     .windows
                     .get(&current.id())
-                    .filter(|window| window.is_mapped())?;
-                owner = FrameOwner::Window(window.id().clone(), window.mapping_order().unwrap());
+                    .filter(|window| window.is_mapped() && !window.is_minimized())?;
+                owner = FrameOwner::Window(
+                    window.id().clone(),
+                    window.mapping_order().unwrap(),
+                    window.visibility_generation(),
+                );
             }
             Some(smithay::wayland::shell::wlr_layer::LAYER_SURFACE_ROLE) => {
                 if server.session_locked() {

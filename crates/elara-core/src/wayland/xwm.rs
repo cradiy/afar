@@ -351,6 +351,7 @@ impl State {
             if self.windows[&id.surface].parent != parent {
                 self.windows.get_mut(&id.surface).unwrap().parent = parent;
                 self.raise_window_branch(&id.surface);
+                self.refresh_minimized_branch(&id.surface);
                 self.refresh_managed_toplevel(&id.surface);
             }
         }
@@ -399,6 +400,7 @@ impl XWaylandShellHandler for State {
                 mode: Default::default(),
                 foreign: None,
                 management: None,
+                visibility: Default::default(),
             },
         );
         // Either channel may arrive first. If this is the X11 notification after

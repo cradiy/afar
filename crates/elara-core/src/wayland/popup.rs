@@ -112,11 +112,9 @@ impl State {
 
     pub(super) fn add_popup(&mut self, native: PopupSurface, positioner: PositionerState) {
         let parent = native.get_parent_surface().and_then(|surface| {
-            if let Some(window) = self
-                .windows
-                .get(&surface.id())
-                .filter(|window| window.mapped && window.location.is_some())
-            {
+            if let Some(window) = self.windows.get(&surface.id()).filter(|window| {
+                window.mapped && !window.is_minimized() && window.location.is_some()
+            }) {
                 Some(Parent::Root(SceneOwner::Window(window.id.clone())))
             } else {
                 self.popups

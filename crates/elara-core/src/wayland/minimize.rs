@@ -1,0 +1,131 @@
+use smithay::backend::input::InputTime;
+
+use super::{InputActivity, ObjectId, State, WaylandServer, Window, WindowId};
+
+#[derive(Debug, Default)]
+pub(super) struct Visibility {
+    requested: bool,
+    hidden: bool,
+    generation: u64,
+}
+
+impl Window {
+    /// Minimization of this window or an ancestor currently hides it. Mapping,
+    /// placement, mode intent and toplevel-list identity remain intact.
+    pub fn is_minimized(&self) -> bool {
+        self.visibility.hidden
+    }
+
+    pub(super) fn visibility_generation(&self) -> u64 {
+        self.visibility.generation
+    }
+}
+
+impl WaylandServer {
+    /// Minimize a mapped native window, or restore it and its minimized
+    /// ancestors without granting focus. An explicit activation restores and
+    /// focuses through the shared core operation. Independently minimized
+    /// descendants remain minimized when an ancestor is restored.
+    pub fn set_window_minimized(&mut self, id: &WindowId, minimized: bool) -> bool {
+        self.state.set_window_minimized(id, minimized)
+    }
+}
+
+impl State {
+    pub(super) fn set_window_minimized(&mut self, id: &WindowId, minimized: bool) -> bool {
+        if self.session_lock.active() || self.input_activity != InputActivity::Enabled {
+            return false;
+        }
+        let Some(window) = self
+            .window(id)
+            .filter(|window| window.mapped && window.native().is_some())
+        else {
+            return false;
+        };
+        if minimized {
+            if window.visibility.requested {
+                return false;
+            }
+            self.windows
+                .get_mut(&id.surface)
+                .unwrap()
+                .visibility
+                .requested = true;
+            self.refresh_minimized_branch(&id.surface);
+            return true;
+        }
+        if !window.is_minimized() {
+            return false;
+        }
+        let mut current = Some(id.clone());
+        let mut root = id.surface.clone();
+        while let Some(id) = current {
+            let window = self.windows.get_mut(&id.surface).unwrap();
+            if window.visibility.requested {
+                window.visibility.requested = false;
+                root = id.surface.clone();
+            }
+            current = window.parent.clone();
+        }
+        self.refresh_minimized_branch(&root);
+        true
+    }
+
+    pub(super) fn refresh_minimized_branch(&mut self, root: &ObjectId) {
+        let changes: Vec<_> = self
+            .windows
+            .values()
+            .filter_map(|window| {
+                if !super::scene::window_in_branch(&self.windows, &window.id, root) {
+                    return None;
+                }
+                let mut ancestor = window;
+                let hidden = loop {
+                    if ancestor.visibility.requested {
+                        break true;
+                    }
+                    let Some(parent) = &ancestor.parent else {
+                        break false;
+                    };
+                    ancestor = &self.windows[&parent.surface];
+                };
+                (hidden != window.visibility.hidden).then(|| (window.id.clone(), hidden))
+            })
+            .collect();
+        if changes.is_empty() {
+            return;
+        }
+        // Publish eligibility for the whole branch before any focus or grab
+        // cleanup can attempt to restore a descendant.
+        for (id, hidden) in &changes {
+            let visibility = &mut self.windows.get_mut(&id.surface).unwrap().visibility;
+            visibility.hidden = *hidden;
+            visibility.generation = visibility
+                .generation
+                .checked_add(1)
+                .expect("visibility generation exhausted");
+        }
+        for (id, hidden) in &changes {
+            if *hidden {
+                self.activation.forget_target(id);
+                self.supersede_interaction(id);
+                self.dismiss_root_popups(&id.surface);
+            }
+        }
+        if self
+            .focused_window()
+            .is_some_and(|id| self.windows[&id.surface].is_minimized())
+        {
+            self.cancel_keyboard();
+        }
+        self.refresh_input_popup();
+        self.refresh_pointer(InputTime::now());
+        for (id, _) in changes {
+            let surface = self.windows[&id.surface].surface().clone();
+            self.refresh_output_tree(&surface);
+            self.refresh_managed_toplevel(&id.surface);
+        }
+        self.output_update = true;
+        self.placement_update = true;
+    }
+}

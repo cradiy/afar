@@ -90,7 +90,7 @@ impl State {
         if let Some(window) = self
             .windows
             .get(&root.id())
-            .filter(|window| window.mapped && window.location.is_some())
+            .filter(|window| window.mapped && !window.is_minimized() && window.location.is_some())
         {
             return Some((
                 ParentRole::Root(SceneOwner::Window(window.id.clone())),

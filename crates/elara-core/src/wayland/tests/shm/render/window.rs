@@ -13,6 +13,7 @@ mod input_method;
 mod interaction;
 mod keyboard;
 mod layer;
+mod minimize;
 mod mode;
 mod output;
 mod owner_resize;

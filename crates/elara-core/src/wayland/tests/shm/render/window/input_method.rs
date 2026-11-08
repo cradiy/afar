@@ -794,6 +794,68 @@ fn leaving_a_surface_discards_pending_text_state_and_active_text_object_destruct
 }
 
 #[test]
+fn minimizing_a_native_text_input_retires_candidates_and_reactivation_owns_a_fresh_session() {
+    let mut server = server();
+    let mut ime = Ime::new(&mut server);
+    let mut client = TestClient::connect(&mut server);
+    let (native, _image, id, text, log) = app(&mut client, &mut server, (1, 2));
+    server.activate_window(&id);
+    enable(&text);
+    client.sync(&mut server);
+    ime.sync(&mut server);
+    let candidate = ime.client.create_surface();
+    let _role =
+        ime.method
+            .get_input_popup_surface(&candidate, &ime.client.queue.handle(), ime.log.clone());
+    let image = ime.client.buffer(10, 3, wl_shm::Format::Xrgb8888);
+    write_pixels(&image.file, 0, &[0xff00ff00; 30]);
+    image.attach(&candidate);
+    let done = Arc::new(AtomicBool::new(false));
+    candidate.frame(&ime.client.queue.handle(), done.clone());
+    candidate.commit();
+    ime.sync(&mut server);
+    let cid = ime.client.server_surface(&server, &candidate).id();
+    let previous = server.state.input_popup_id(&cid).unwrap();
+    let serial = ime.serial();
+    let mut canvas = scene::Canvas::new((80, 40), (0, 0), 1.);
+    let (_, _, states) = canvas.render(&server);
+    let stale = server.capture_scene_frame_callbacks(&states);
+    take(&ime.log);
+    take(&log);
+    native.top.set_minimized();
+    client.sync(&mut server);
+    ime.sync(&mut server);
+    assert!(server.state.input_popup_origin(&cid).is_none());
+    assert!(take(&ime.log).contains(&Event::Deactivate));
+    ime.method.commit_string("hidden session".into());
+    ime.method.commit(serial);
+    ime.sync(&mut server);
+    client.sync(&mut server);
+    assert!(
+        !take(&log)
+            .iter()
+            .any(|event| matches!(event, Event::Commit(_)))
+    );
+    server.set_window_minimized(&id, false);
+    assert!(server.state.input_popup_origin(&cid).is_none());
+    server.activate_window(&id);
+    client.sync(&mut server);
+    enable(&text);
+    client.sync(&mut server);
+    ime.sync(&mut server);
+    assert_ne!(server.state.input_popup_id(&cid).unwrap(), previous);
+    for callbacks in stale {
+        assert_eq!(
+            server.send_frame_callbacks(callbacks, Duration::from_secs(1)),
+            0
+        );
+    }
+    ime.sync(&mut server);
+    assert!(!done.load(Ordering::Relaxed));
+    assert_eq!(canvas.draw(&server).0[8 * 80 + 4], 0xff00ff00);
+}
+
+#[test]
 fn candidate_surface_cannot_capture_the_active_applications_pointer() {
     use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1 as constraints;
     let mut server = server();

@@ -12,6 +12,7 @@ pub(super) enum Command {
     Move(WindowId, Point<i32, Logical>),
     Resize(WindowId, Point<i32, Logical>),
     Mode(WindowId, WindowModeAction),
+    Minimize(WindowId),
     ReleasePointer(WindowId),
 }
 
@@ -22,12 +23,13 @@ pub(super) fn execute(server: &mut WaylandServer, command: Command) -> bool {
         Command::Close(target) => server.close_window(&target),
         Command::Resize(target, delta) => server.resize_window(&target, delta),
         Command::Mode(target, action) => server.change_window_mode(&target, action),
+        Command::Minimize(target) => server.set_window_minimized(&target, true),
         Command::Move(target, position) => {
             if server.pointer_grabbed()
                 || server.touch_grabbed()
                 || server
                     .window(&target)
-                    .is_some_and(|window| window.is_resizing())
+                    .is_some_and(|window| window.is_resizing() || window.is_minimized())
             {
                 return false;
             }
@@ -42,6 +44,7 @@ pub(super) enum Shortcut {
     Move(Point<i32, Logical>),
     Resize(Point<i32, Logical>),
     Mode(WindowModeAction),
+    Minimize,
 }
 
 pub(super) enum Invocation {
@@ -96,6 +99,7 @@ impl Shortcuts {
             } else {
                 match symbol.modified_sym().raw() {
                     keysyms::KEY_F4 if !mods.shift => Shortcut::Close,
+                    keysyms::KEY_F9 if !mods.shift => Shortcut::Minimize,
                     keysyms::KEY_F10 if mods.shift => Shortcut::Mode(WindowModeAction::Restore),
                     keysyms::KEY_F10 => Shortcut::Mode(WindowModeAction::ToggleMaximize),
                     keysyms::KEY_F11 if !mods.shift => {

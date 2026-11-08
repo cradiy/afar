@@ -54,6 +54,7 @@ pub struct Window {
     pub(super) mode: super::window_mode::ModeState,
     pub(super) foreign: Option<smithay::wayland::foreign_toplevel_list::ForeignToplevelHandle>,
     pub(super) management: Option<super::toplevel_management::Managed>,
+    pub(super) visibility: super::minimize::Visibility,
 }
 
 impl Window {
@@ -213,7 +214,10 @@ impl WaylandServer {
         R: Renderer + ImportAll,
         R::TextureId: Clone + 'static,
     {
-        match self.window(id).filter(|window| window.mapped) {
+        match self
+            .window(id)
+            .filter(|window| window.mapped && !window.is_minimized())
+        {
             Some(window) => {
                 self.surface_tree_render_elements(window.surface_id(), renderer, location, scale)
             }
@@ -294,6 +298,7 @@ impl State {
             });
         }
         for surface in changed {
+            self.refresh_minimized_branch(&surface);
             self.refresh_managed_toplevel(&surface);
         }
     }
@@ -335,6 +340,7 @@ impl State {
             window.resize = None;
             window.owner_resize = None;
             window.mode = Default::default();
+            window.visibility = Default::default();
             let id = window.id.clone();
             let parent = window.parent.take();
             self.activation.forget_target(&id);
@@ -352,7 +358,11 @@ impl State {
         {
             self.refresh_x11_parents();
         }
-        self.windows[&surface.id()].mapped != was_mapped
+        let changed = self.windows[&surface.id()].mapped != was_mapped;
+        if changed {
+            self.refresh_minimized_branch(&surface.id());
+        }
+        changed
     }
 }
 
@@ -380,6 +390,7 @@ impl XdgShellHandler for State {
                 mode: Default::default(),
                 foreign: None,
                 management: None,
+                visibility: Default::default(),
             },
         );
     }
@@ -424,6 +435,7 @@ impl XdgShellHandler for State {
             .expect("native role is registered")
             .parent = parent;
         self.raise_window_branch(&native.wl_surface().id());
+        self.refresh_minimized_branch(&native.wl_surface().id());
         self.refresh_pointer(smithay::backend::input::InputTime::now());
         self.refresh_managed_toplevel(&native.wl_surface().id());
     }
@@ -487,6 +499,16 @@ impl XdgShellHandler for State {
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
         self.request_mode(surface, Some(true), None, true);
+    }
+    fn minimize_request(&mut self, surface: ToplevelSurface) {
+        if let Some(window) = self
+            .windows
+            .get(&surface.wl_surface().id())
+            .filter(|window| window.native() == Some(&surface))
+        {
+            let id = window.id.clone();
+            self.set_window_minimized(&id, true);
+        }
     }
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
         self.request_mode(surface, Some(false), None, true);

@@ -344,6 +344,9 @@ impl State {
             }
         }
         for window in self.stacked_windows() {
+            if window.is_minimized() {
+                continue;
+            }
             self.visit_scene_branch(
                 window.surface(),
                 window.surface_origin(),
@@ -430,6 +433,7 @@ impl State {
             SceneOwner::Window(id) => self.windows.get(&id.surface).is_some_and(|window| {
                 window.id == *id
                     && window.mapped
+                    && !window.is_minimized()
                     && window.location.is_some()
                     && window.surface().is_alive()
                     && (window
@@ -452,7 +456,7 @@ impl State {
             SceneOwner::Window(id) => self
                 .windows
                 .get(&id.surface)
-                .filter(|window| window.id == *id && window.mapped)
+                .filter(|window| window.id == *id && window.mapped && !window.is_minimized())
                 .and_then(|window| window.location)
                 .map(|location| location.to_f64()),
             SceneOwner::Layer(id) => self
@@ -493,18 +497,7 @@ impl State {
 
     pub(super) fn raise_window_branch(&mut self, surface: &ObjectId) -> bool {
         let windows = &self.windows;
-        let in_branch = |candidate: &WindowId| {
-            let mut window = &windows[&candidate.surface];
-            loop {
-                if &window.id.surface == surface {
-                    return true;
-                }
-                let Some(parent) = &window.parent else {
-                    return false;
-                };
-                window = &windows[&parent.surface];
-            }
-        };
+        let in_branch = |candidate: &WindowId| window_in_branch(windows, candidate, surface);
         let Some(last_outside) = self.stacking.iter().rposition(|id| !in_branch(id)) else {
             return false;
         };
@@ -517,6 +510,23 @@ impl State {
         self.sync_x11_stacking();
         self.output_update = true;
         true
+    }
+}
+
+pub(super) fn window_in_branch(
+    windows: &std::collections::HashMap<ObjectId, Window>,
+    id: &WindowId,
+    root: &ObjectId,
+) -> bool {
+    let mut window = &windows[&id.surface];
+    loop {
+        if &window.id.surface == root {
+            return true;
+        }
+        let Some(parent) = &window.parent else {
+            return false;
+        };
+        window = &windows[&parent.surface];
     }
 }
 

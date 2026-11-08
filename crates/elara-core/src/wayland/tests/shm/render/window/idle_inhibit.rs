@@ -86,6 +86,36 @@ fn activity(server: &mut WaylandServer, observer: &mut Observer) -> Vec<(u32, Ev
 }
 
 #[test]
+fn minimized_visibility_and_a_late_pre_minimize_frame_cannot_keep_idle_inhibited() {
+    let mut server = server();
+    let (mut client, native, _buffer, id) = app(&mut server, 0xffff0000);
+    let manager = bind_manager(&mut client, &mut server);
+    let _inhibitor = manager.create_inhibitor(&native.surface, &client.queue.handle(), ());
+    client.sync(&mut server);
+    let mut canvas = Canvas::new((8, 4), (0, 0), 1.);
+    let (_, _, states) = canvas.render(&server);
+    let displayed = server.capture_scene_visibility(&states).unwrap();
+    let stale = server.capture_scene_visibility(&states).unwrap();
+    server.present_scene_visibility(displayed);
+    server.flush().unwrap();
+    let mut observer = Observer::new(&mut server);
+    let _normal = observer.watch(0, false, 0, 0);
+    observer.sync(&mut server);
+    assert!(observer.take().is_empty());
+    server.set_window_minimized(&id, true);
+    observer.sync(&mut server);
+    assert_eq!(observer.take(), [(0, Event::Idle)]);
+    server.set_window_minimized(&id, false);
+    server.present_scene_visibility(stale);
+    assert_eq!(
+        activity(&mut server, &mut observer),
+        [(0, Event::Resumed), (0, Event::Idle)]
+    );
+    present(&mut server, &mut canvas);
+    assert_eq!(activity(&mut server, &mut observer), [(0, Event::Resumed)]);
+}
+
+#[test]
 fn presented_visibility_counts_inhibitors_without_resuming_already_idle_observers() {
     let mut server = server();
     let (mut client, native, _buffer, _) = app(&mut server, 0xffff0000);
