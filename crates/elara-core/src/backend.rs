@@ -22,6 +22,7 @@ mod completion;
 mod device;
 mod devices;
 mod discovery;
+mod gbm;
 mod kms;
 mod scheduling;
 mod seat;
@@ -34,8 +35,10 @@ pub use discovery::{
     DrmConnectorChange, DrmOutputError, DrmOutputEvent, DrmOutputSnapshot, DrmOutputSource,
     DrmProbe, DrmProbeKind,
 };
+pub use gbm::{GbmFrame, GbmOutput, GbmOutputError, GbmRendered};
 pub use kms::{
-    KmsDevice, KmsError, KmsEvent, KmsOutputId, KmsOutputInfo, KmsSource, KmsSubmitError,
+    KmsDevice, KmsError, KmsEvent, KmsFramebuffer, KmsOutputId, KmsOutputInfo, KmsSource,
+    KmsSubmitError,
 };
 pub use scheduling::OutputSchedule;
 pub use seat::{SeatError, SeatSession, SeatSource};

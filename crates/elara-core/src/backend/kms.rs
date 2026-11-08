@@ -38,6 +38,7 @@ pub enum KmsError {
     FramePending,
     RenderingPending,
     UnexpectedPageFlip(crtc::Handle),
+    StaleFrame,
 }
 
 impl fmt::Display for KmsError {
@@ -62,6 +63,7 @@ impl fmt::Display for KmsError {
             Self::FramePending => f.write_str("CRTC still has an unacknowledged page flip"),
             Self::RenderingPending => f.write_str("frame rendering has not completed"),
             Self::UnexpectedPageFlip(crtc) => write!(f, "untracked page flip on {crtc:?}"),
+            Self::StaleFrame => f.write_str("frame predates the current KMS activation"),
         }
     }
 }
@@ -114,6 +116,12 @@ pub struct KmsSubmitError<F> {
     pub frame: F,
 }
 
+/// A framebuffer owned by one opened device instance. Implementations retain
+/// their framebuffer and buffer lease until the frame is retired.
+pub trait KmsFramebuffer: AsRef<framebuffer::Handle> {
+    fn probe(&self) -> &DrmProbe;
+}
+
 impl<F> fmt::Debug for KmsSubmitError<F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KmsSubmitError")
@@ -162,9 +170,29 @@ pub struct KmsDevice<F> {
     retired: Vec<F>,
     drm: DrmDevice,
     probe: DrmProbe,
+    activation: u64,
 }
 
-impl<F: AsRef<framebuffer::Handle>> KmsDevice<F> {
+impl<F: KmsFramebuffer> KmsDevice<F> {
+    pub(super) fn surface(&self, id: &KmsOutputId) -> Result<&DrmSurface, KmsError> {
+        self.active()?;
+        self.outputs
+            .get(id)
+            .map(|output| &output.surface)
+            .ok_or(KmsError::UnknownOutput)
+    }
+
+    pub(super) fn device_fd(&self) -> DeviceFd {
+        self.drm.device_fd().device_fd()
+    }
+
+    pub(super) fn probe(&self) -> &DrmProbe {
+        &self.probe
+    }
+
+    pub(super) fn activation(&self) -> u64 {
+        self.activation
+    }
     pub fn is_active(&self) -> bool {
         self.drm.is_active()
     }
@@ -199,6 +227,10 @@ impl<F: AsRef<framebuffer::Handle>> KmsDevice<F> {
             submission.frame = None;
         }
         self.retired.clear();
+        self.activation = self
+            .activation
+            .checked_add(1)
+            .expect("KMS activation counter exhausted");
         Ok(())
     }
 
@@ -284,10 +316,13 @@ impl<F: AsRef<framebuffer::Handle>> KmsDevice<F> {
         id: &KmsOutputId,
         frame: F,
         sync: &SyncPoint,
-    ) -> Result<(), KmsSubmitError<F>> {
+    ) -> Result<&F, KmsSubmitError<F>> {
         let result = (|| {
             self.active()?;
             let output = self.outputs.get(id).ok_or(KmsError::UnknownOutput)?;
+            if frame.probe() != &self.probe {
+                return Err(KmsError::DeviceInstance);
+            }
             let pending = self.pending.get(&id.0.crtc).unwrap();
             if pending.is_some() {
                 return Err(KmsError::FramePending);
@@ -306,12 +341,13 @@ impl<F: AsRef<framebuffer::Handle>> KmsDevice<F> {
         if let Err(error) = result {
             return Err(KmsSubmitError { error, frame });
         }
-        *self.pending.get_mut(&id.0.crtc).unwrap() = Some(Submission {
+        let pending = self.pending.get_mut(&id.0.crtc).unwrap();
+        *pending = Some(Submission {
             output: id.clone(),
             frame: Some(frame),
             presentable: true,
         });
-        Ok(())
+        Ok(pending.as_ref().unwrap().frame.as_ref().unwrap())
     }
 
     pub fn remove_output(&mut self, id: &KmsOutputId) -> Result<(), KmsError> {
@@ -401,7 +437,7 @@ pub struct KmsSource<F> {
     notifier: DrmDeviceNotifier,
 }
 
-impl<F: AsRef<framebuffer::Handle>> KmsSource<F> {
+impl<F: KmsFramebuffer> KmsSource<F> {
     pub fn new(fd: DeviceFd, probe: DrmProbe) -> Result<Self, KmsError> {
         let node = DrmNode::from_file(&fd).map_err(KmsError::Node)?;
         if node.ty() != NodeType::Primary || node != probe.node() {
@@ -416,6 +452,7 @@ impl<F: AsRef<framebuffer::Handle>> KmsSource<F> {
                 retired: Vec::new(),
                 drm,
                 probe,
+                activation: 0,
             },
             notifier,
         })
@@ -429,7 +466,7 @@ impl<F: AsRef<framebuffer::Handle>> KmsSource<F> {
     }
 }
 
-impl<F: AsRef<framebuffer::Handle>> EventSource for KmsSource<F> {
+impl<F: KmsFramebuffer> EventSource for KmsSource<F> {
     type Event = KmsEvent;
     type Metadata = KmsDevice<F>;
     type Ret = ();

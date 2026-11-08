@@ -104,3 +104,9 @@ impl Allocator for DeviceAllocator {
             .map(|buffer| buffer.with_owner(self.device.clone()))
     }
 }
+
+impl DeviceAllocator {
+    pub(super) fn device(&self) -> &DeviceFd {
+        &self.device
+    }
+}
