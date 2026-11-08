@@ -83,7 +83,6 @@ pub(super) fn run(
     let output = state.lock_test.output.as_ref().unwrap();
     let first = manager.get_output_power(output, qh, 0);
     let second = manager.get_output_power(output, qh, 1);
-    manager.destroy();
     until(connection, queue, state, |state| {
         state.power.modes == [vec![true], vec![true]]
     });
@@ -153,5 +152,53 @@ pub(super) fn run(
     queue.roundtrip(state).unwrap();
     println!(
         "native session: output power follows real KMS state, retains locked input and idle activity, defers frames and stays dark across VT activation"
+    );
+}
+
+pub(super) fn assert_dark() {
+    let device = Control(
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/dri/card0")
+            .unwrap(),
+    );
+    for crtc in device.resource_handles().unwrap().crtcs() {
+        assert_eq!(
+            device.get_crtc(*crtc).unwrap().framebuffer(),
+            None,
+            "lock confirmation must leave every powered-off CRTC cleared"
+        );
+    }
+}
+
+pub(super) fn lock_while_dark(
+    connection: &Connection,
+    queue: &mut EventQueue<Probe>,
+    state: &mut Probe,
+    qh: &QueueHandle<Probe>,
+) {
+    state.power.modes = Default::default();
+    let power = state.power.manager.as_ref().unwrap().get_output_power(
+        state.lock_test.output.as_ref().unwrap(),
+        qh,
+        0,
+    );
+    until(connection, queue, state, |state| {
+        state.power.modes[0] == [true]
+    });
+    power.set_mode(control::Mode::Off);
+    until(connection, queue, state, |state| {
+        state.power.modes[0] == [true, false]
+    });
+    assert_dark();
+    println!("native session: requesting lock after completed output power-off");
+    let locked = super::session_lock::run(connection, queue, state, qh, Some(&power));
+    assert_eq!(state.power.modes[0], [true, false, true]);
+    locked.finish(connection, queue, state);
+    power.destroy();
+    queue.roundtrip(state).unwrap();
+    println!(
+        "native session: a dark output confirms locking without wake and restores protected input before unlocking"
     );
 }

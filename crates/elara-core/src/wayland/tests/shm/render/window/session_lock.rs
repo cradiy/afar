@@ -368,3 +368,43 @@ fn stale_protected_frames_cannot_confirm_a_reconfigured_or_replaced_output() {
     let mut canvas = Canvas::new((12, 6), (0, 0), 1.);
     assert_eq!(canvas.draw(&server).0, [0xff000000; 72]);
 }
+
+#[test]
+fn cached_power_state_cannot_confirm_a_lock_without_an_active_backend_clear() {
+    let mut server = WaylandServer::new().unwrap();
+    server.enable_session_lock();
+    server.enable_output_power();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            size: (8, 4).into(),
+            refresh_millihertz: 0,
+            scale: 1.,
+            location: (0, 0).into(),
+        },
+    );
+    let (_client, _native, _image, id) = app(&mut server);
+    server.set_output_powered(true);
+    server.set_output_powered(false);
+    let mut locker = Locker::new(&mut server);
+    locker.map(&mut server);
+    let mut canvas = Canvas::new((8, 4), (0, 0), 1.);
+    assert_eq!(locker.log.lock().unwrap().locked, 0);
+    assert_eq!(canvas.draw(&server).0, [0xff000000; 32]);
+    server.set_input_active(false);
+    server.confirm_cleared_output_lock();
+    locker.client.sync(&mut server);
+    assert_eq!(locker.log.lock().unwrap().locked, 0);
+    server.set_input_active(true);
+    server.confirm_cleared_output_lock();
+    locker.client.sync(&mut server);
+    assert_eq!(locker.log.lock().unwrap().locked, 1);
+    assert!(!server.set_keyboard_focus(Some(&id)));
+    assert_eq!(canvas.draw(&server).0, [0xff00ff00; 32]);
+    server.confirm_cleared_output_lock();
+    locker.client.sync(&mut server);
+    assert_eq!(locker.log.lock().unwrap().locked, 1);
+    locker.unlock(&mut server);
+    assert!(!server.session_locked());
+    assert_eq!(canvas.draw(&server).0, [0xffff0000; 32]);
+}

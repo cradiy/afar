@@ -236,7 +236,7 @@ fn backend_failures_invalidate_controls_and_bad_modes_isolate_the_offender() {
     take(&failed_log);
     failed.set_mode(control::Mode::Off);
     client.client.sync(&mut server);
-    server.fail_output_power();
+    server.fail_output_power(true);
     client.client.sync(&mut server);
     assert_eq!(take(&failed_log), [Event::Failed]);
     assert!(server.output_powered());
@@ -267,4 +267,26 @@ fn backend_failures_invalidate_controls_and_bad_modes_isolate_the_offender() {
     healthy.set_mode(control::Mode::Off);
     client.client.sync(&mut server);
     assert_eq!(server.output_power_request(), Some(false));
+}
+
+#[test]
+fn a_failed_clear_keeps_admission_for_an_enabled_frame_that_is_not_displayed_yet() {
+    let mut server = server();
+    let mut client = Controller::new(&mut server);
+    let (control, log) = client.control(&mut server, 0);
+    assert_eq!(take(&log), [Event::Mode(false)]);
+    control.set_mode(control::Mode::Off);
+    client.client.sync(&mut server);
+    server.fail_output_power(true);
+    client.client.sync(&mut server);
+    assert_eq!(take(&log), [Event::Failed]);
+    assert!(!server.output_powered());
+    assert!(
+        server.output_power_enabled(),
+        "failure must allow the pending enabled scene to finish and repaint"
+    );
+    assert_eq!(server.output_power_request(), None);
+    server.set_output_powered(true);
+    let (_replacement, log) = client.control(&mut server, 1);
+    assert_eq!(take(&log), [Event::Mode(true)]);
 }

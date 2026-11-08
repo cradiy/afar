@@ -117,12 +117,13 @@ impl WaylandServer {
         }
     }
 
-    /// A backend failure invalidates existing controllers. Keep the actual
-    /// desktop state and permit a later controller to try a new operation.
-    pub fn fail_output_power(&mut self) {
+    /// A backend failure invalidates existing controllers. Retain the backend's
+    /// unchanged rendering admission, which can differ from displayed power
+    /// while an enabling frame is still in flight.
+    pub fn fail_output_power(&mut self, enabled: bool) {
         let power = &mut self.state.output_power;
         power.retire_controls();
-        power.enabled = power.powered;
+        power.enabled = enabled;
         power.pending = false;
     }
 }

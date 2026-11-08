@@ -85,15 +85,39 @@ impl WaylandServer {
         {
             return;
         }
-        if let Some(confirmation) = session.confirmation.take() {
-            confirmation.lock();
-            self.state.output_update = true;
+        if self.state.confirm_session_lock() {
+            self.state.refresh_session_lock();
+        }
+    }
+
+    /// The native owner has cleared scanout and disabled rendering admission.
+    /// Cached protocol power state alone must never authorize confirmation.
+    pub(crate) fn confirm_cleared_output_lock(&mut self) {
+        if self.state.confirm_session_lock() {
             self.state.refresh_session_lock();
         }
     }
 }
 
 impl State {
+    fn confirm_session_lock(&mut self) -> bool {
+        if self.input_activity != InputActivity::Enabled || self.output.is_none() {
+            return false;
+        }
+        let Some(session) = &mut self.session_lock.session else {
+            return false;
+        };
+        if !session.owner.is_alive() {
+            return false;
+        }
+        let Some(confirmation) = session.confirmation.take() else {
+            return false;
+        };
+        confirmation.lock();
+        self.output_update = true;
+        true
+    }
+
     pub(super) fn lock_surface(&self) -> Option<&LockSurface> {
         let session = self.session_lock.session.as_ref()?;
         if session.confirmation.is_some() || !session.owner.is_alive() {

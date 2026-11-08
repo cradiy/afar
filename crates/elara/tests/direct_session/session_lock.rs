@@ -3,6 +3,7 @@ use wayland_protocols::ext::session_lock::v1::client::{
     ext_session_lock_manager_v1 as manager, ext_session_lock_surface_v1 as role,
     ext_session_lock_v1 as lock,
 };
+use wayland_protocols_wlr::output_power_management::v1::client::zwlr_output_power_v1 as power;
 
 #[derive(Default)]
 pub(super) struct LockState {
@@ -75,14 +76,21 @@ pub(super) fn run(
     queue: &mut EventQueue<Probe>,
     state: &mut Probe,
     qh: &QueueHandle<Probe>,
+    restore: Option<&power::ZwlrOutputPowerV1>,
 ) -> Locked {
     queue.roundtrip(state).unwrap();
+    state.lock_test.locked = false;
+    state.lock_test.configure = None;
     let lock = state.lock_test.manager.as_ref().unwrap().lock(qh, ());
     let surface = state.compositor.as_ref().unwrap().create_surface(qh, ());
     let role = lock.get_lock_surface(&surface, state.lock_test.output.as_ref().unwrap(), qh, ());
     until(connection, queue, state, |state| {
         state.lock_test.configure.is_some() && state.lock_test.locked
     });
+    if let Some(power) = restore {
+        super::output_power::assert_dark();
+        power.set_mode(power::Mode::On);
+    }
     let (serial, width, height) = state.lock_test.configure.unwrap();
     role.ack_configure(serial);
     let bytes: Vec<_> = std::iter::repeat_n(0xff00ff00u32.to_ne_bytes(), (width * height) as usize)
@@ -119,7 +127,11 @@ pub(super) fn run(
         state.frames > previous && state.focus == Some(id) && state.presented.contains_key(&id)
     });
     let keys = state.keys.len();
-    marker("SESSION_LOCK_KEYS");
+    marker(if restore.is_some() {
+        "DARK_LOCK_KEYS"
+    } else {
+        "SESSION_LOCK_KEYS"
+    });
     until(connection, queue, state, |state| {
         state.keys[keys..].contains(&(id, 30))
     });

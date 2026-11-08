@@ -11,31 +11,36 @@ impl Session {
         device: &mut DirectDevice,
         server: &mut WaylandServer,
     ) -> bool {
-        let Some(enabled) = server.output_power_request() else {
-            return false;
-        };
         if !device.kms().is_active() {
             return false;
         }
-        match device.set_output_enabled(enabled) {
-            Ok(redraw) => {
-                if !enabled {
-                    self.cancel_cursor_timer();
-                    server.set_output_powered(false);
-                } else if server.output_powered() {
-                    server.set_output_powered(true);
+        let redraw = if let Some(enabled) = server.output_power_request() {
+            match device.set_output_enabled(enabled) {
+                Ok(redraw) => {
+                    if !enabled {
+                        self.cancel_cursor_timer();
+                        server.set_output_powered(false);
+                    } else if server.output_powered() {
+                        server.set_output_powered(true);
+                    }
+                    redraw
                 }
-                redraw
+                Err(DirectDeviceError::Kms(KmsError::FramePending)) => false,
+                Err(error) => {
+                    eprintln!(
+                        "Cannot set output power {}: {error}",
+                        if enabled { "on" } else { "off" }
+                    );
+                    // A no-op succeeds. Failure leaves the opposite admission state
+                    // intact, even when its first enabled frame is not displayed yet.
+                    server.fail_output_power(!enabled);
+                    false
+                }
             }
-            Err(DirectDeviceError::Kms(KmsError::FramePending)) => false,
-            Err(error) => {
-                eprintln!(
-                    "Cannot set output power {}: {error}",
-                    if enabled { "on" } else { "off" }
-                );
-                server.fail_output_power();
-                false
-            }
-        }
+        } else {
+            false
+        };
+        device.confirm_lock_on_disabled_output(server);
+        redraw
     }
 }

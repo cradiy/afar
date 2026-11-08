@@ -160,6 +160,14 @@ impl DirectDevice {
             .map_err(DirectDeviceError::Kms)
     }
 
+    /// Confirm an outstanding lock without waking an output whose scanout is
+    /// already cleared and whose rendering admission remains disabled.
+    pub fn confirm_lock_on_disabled_output(&self, server: &mut WaylandServer) {
+        if let Some((_, output)) = &self.output {
+            output.confirm_lock_on_disabled_output(&self.kms, server);
+        }
+    }
+
     /// Call synchronously from SeatSource, before it acknowledges disable.
     /// Outstanding GPU work still retires through its completion source.
     pub fn seat_event(&mut self, event: SeatEvent) -> Result<bool, DirectDeviceError> {

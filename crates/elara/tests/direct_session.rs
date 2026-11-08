@@ -880,7 +880,7 @@ fn main() {
         "native session: relative device motion survives output clipping and follows the implicit grab"
     );
     native_client::run(&wayland_socket, directory.path());
-    let locked = session_lock::run(&connection, &mut queue, &mut state, &qh);
+    let locked = session_lock::run(&connection, &mut queue, &mut state, &qh, None);
     marker("NUM_ON");
     wait_keyboard_led("numlock", true);
     marker("VT");
@@ -908,6 +908,7 @@ fn main() {
     );
     locked.finish(&connection, &mut queue, &mut state);
     println!("native session: locked seat resume, unlock and physical keyboard indicators passed");
+    output_power::lock_while_dark(&connection, &mut queue, &mut state, &qh);
     idle::run(&connection, &mut queue, &mut state, &windows[1].0, &qh);
     let removed = std::env::var("ELARA_NATIVE_REMOVE_GPU").as_deref() == Ok("1");
     if removed {

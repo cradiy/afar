@@ -28,6 +28,8 @@ use wayland_client::{
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
+#[path = "scene/locking.rs"]
+mod locking;
 #[path = "scene/output.rs"]
 mod output;
 
@@ -37,6 +39,7 @@ struct NativeState {
     shm: Option<wl_shm::WlShm>,
     xdg: Option<xdg_wm_base::XdgWmBase>,
     output: output::OutputProbe,
+    locking: locking::LockProbe,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for NativeState {
@@ -56,7 +59,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for NativeState {
                 "wl_compositor" => state.compositor = Some(registry.bind(name, 5, qh, ())),
                 "wl_shm" => state.shm = Some(registry.bind(name, 2, qh, ())),
                 "xdg_wm_base" => state.xdg = Some(registry.bind(name, 7, qh, ())),
-                _ => state.output.global(registry, name, &interface, qh),
+                _ => {
+                    state.output.global(registry, name, &interface, qh);
+                    state.locking.global(registry, name, &interface, qh);
+                }
             }
         } else if let wl_registry::Event::GlobalRemove { name } = event {
             state.output.events.push(output::Event::Removed(name));
@@ -298,6 +304,7 @@ fn native_scene_callbacks_follow_kms_and_gpu_resources_survive_unmap_and_session
         registration,
     } = super::fixture::GbmHarness::new();
     let mut server = WaylandServer::new().unwrap();
+    server.enable_session_lock();
     let (description, selected) = kms
         .as_source_ref()
         .device()
@@ -452,6 +459,16 @@ fn native_scene_callbacks_follow_kms_and_gpu_resources_survive_unmap_and_session
     );
     client.sync(&mut event_loop, &mut observed);
     assert_eq!(paced.load(Ordering::Relaxed), 1);
+
+    locking::disabled_output(
+        &mut output,
+        &kms,
+        &mut graphics,
+        &wayland,
+        &mut client,
+        &mut event_loop,
+        &mut observed,
+    );
 
     let cancelled = client.frame(&surface);
     surface.commit();

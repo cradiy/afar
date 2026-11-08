@@ -435,6 +435,18 @@ impl DirectOutput {
         }
     }
 
+    /// A disabled live output has no scanout framebuffer. Its old GPU frames
+    /// cannot be submitted after re-enabling because their power epoch retired.
+    pub fn confirm_lock_on_disabled_output(
+        &self,
+        kms: &KmsDevice<GbmFrame>,
+        server: &mut WaylandServer,
+    ) {
+        if !self.enabled && kms.is_active() && kms.output(&self.id).is_some() {
+            server.confirm_cleared_output_lock();
+        }
+    }
+
     pub fn close(&mut self) {
         self.schedule.close();
         self.cancel_ready();
