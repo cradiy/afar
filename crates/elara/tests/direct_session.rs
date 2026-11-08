@@ -40,6 +40,8 @@ use wayland_protocols::xdg::activation::v1::client::{xdg_activation_token_v1, xd
 mod capture;
 #[path = "direct_session/dnd.rs"]
 mod dnd;
+#[path = "direct_session/fifo.rs"]
+mod fifo;
 #[path = "direct_session/gestures.rs"]
 mod gestures;
 #[path = "direct_session/idle.rs"]
@@ -295,6 +297,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                 "wp_commit_timing_manager_v1" => {
                     assert_eq!(version, 1);
                     state.layers.timing = Some(registry.bind(name, 1, qh, ()));
+                }
+                "wp_fifo_manager_v1" => {
+                    assert_eq!(version, 1);
+                    state.layers.fifo = Some(registry.bind(name, 1, qh, ()));
                 }
                 "xdg_wm_base" => state.xdg = Some(registry.bind(name, 7, qh, ())),
                 "xdg_activation_v1" => state.activation = Some(registry.bind(name, 1, qh, ())),
@@ -778,7 +784,7 @@ fn main() {
         thread::sleep(Duration::from_millis(2));
     }
     println!(
-        "native session: trusted layer shell, timed single-pixel content and output capture pixels, cursor options, presentation timestamps and remapping passed"
+        "native session: trusted layer shell, FIFO refresh gates, timed single-pixel content and output capture pixels, cursor options, presentation timestamps and remapping passed"
     );
     let connection =
         Connection::from_socket(UnixStream::connect(&wayland_socket).unwrap()).unwrap();

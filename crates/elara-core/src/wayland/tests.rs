@@ -26,6 +26,7 @@ use wayland_protocols::{
     wp::{
         commit_timing::v1::client::{wp_commit_timer_v1, wp_commit_timing_manager_v1},
         cursor_shape::v1::client::wp_cursor_shape_manager_v1,
+        fifo::v1::client::{wp_fifo_manager_v1, wp_fifo_v1},
         fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1},
         keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1 as shortcut_manager,
         single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1,
@@ -59,6 +60,7 @@ struct Probe {
     shm: Option<wl_shm::WlShm>,
     single_pixel: Option<wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1>,
     commit_timing: Option<wp_commit_timing_manager_v1::WpCommitTimingManagerV1>,
+    fifo: Option<wp_fifo_manager_v1::WpFifoManagerV1>,
     formats: Vec<wl_shm::Format>,
     viewporter: Option<wp_viewporter::WpViewporter>,
     fractional_scale: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
@@ -247,6 +249,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                 "wp_commit_timing_manager_v1" => {
                     assert_eq!(version, 1);
                     state.commit_timing = Some(registry.bind(name, 1, qh, ()));
+                }
+                "wp_fifo_manager_v1" => {
+                    assert_eq!(version, 1);
+                    state.fifo = Some(registry.bind(name, 1, qh, ()));
                 }
                 "wp_viewporter" => {
                     assert_eq!(version, 1);
@@ -549,5 +555,7 @@ delegate_noop!(Probe: wp_viewporter::WpViewporter);
 delegate_noop!(Probe: wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1);
 delegate_noop!(Probe: wp_commit_timing_manager_v1::WpCommitTimingManagerV1);
 delegate_noop!(Probe: wp_commit_timer_v1::WpCommitTimerV1);
+delegate_noop!(Probe: wp_fifo_manager_v1::WpFifoManagerV1);
+delegate_noop!(Probe: wp_fifo_v1::WpFifoV1);
 delegate_noop!(Probe: wp_viewport::WpViewport);
 delegate_noop!(Probe: wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);

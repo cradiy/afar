@@ -52,6 +52,7 @@ impl WaylandServer {
             &self.display.handle(),
             clock as u32,
         ));
+        self.state.fifo.enable(&self.display.handle());
         if clock == ClockId::Monotonic {
             self.state.commit_timing.enable(&self.display.handle());
         }

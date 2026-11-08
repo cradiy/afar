@@ -16,7 +16,8 @@ use super::{
 use crate::{
     composition::OutputGeometry,
     wayland::{
-        FrameCallbacks, LockFrame, SceneElement, ScenePresentation, SceneVisibility, WaylandServer,
+        FrameCallbacks, LockFrame, SceneElement, SceneFifo, ScenePresentation, SceneVisibility,
+        WaylandServer,
     },
 };
 
@@ -59,6 +60,7 @@ pub struct DirectFrame {
     lock: Option<LockFrame>,
     visibility: Option<SceneVisibility>,
     capture: Option<CaptureReadback>,
+    fifo: Option<SceneFifo>,
     rendered: Result<bool, GbmOutputError>,
     sync: Option<SyncPoint>,
     owner: Rc<()>,
@@ -129,6 +131,7 @@ struct ReadyFrame {
     lock: Option<LockFrame>,
     visibility: Option<SceneVisibility>,
     capture: Option<CaptureReadback>,
+    fifo: Option<SceneFifo>,
 }
 
 enum Phase {
@@ -141,6 +144,7 @@ enum Phase {
         lock: Option<LockFrame>,
         visibility: Option<SceneVisibility>,
         capture: Option<CaptureReadback>,
+        fifo: Option<SceneFifo>,
     },
 }
 
@@ -227,7 +231,7 @@ impl DirectOutput {
         if server.output_capture_pending() {
             self.output.invalidate();
         }
-        let (rendered, mut sync, callbacks, presentation, visibility) =
+        let (rendered, mut sync, callbacks, presentation, visibility, fifo) =
             match self.output.render(graphics, &mut target, &elements, clear) {
                 Ok(rendered) => (
                     Ok(rendered.damaged),
@@ -235,10 +239,11 @@ impl DirectOutput {
                     server.capture_scene_frame_callbacks(&rendered.states),
                     server.capture_scene_presentation(&rendered.states),
                     server.capture_scene_visibility(&rendered.states),
+                    server.capture_scene_fifo(),
                 ),
                 Err(error) => {
                     let sync = error.completion_sync().cloned();
-                    (Err(error), sync, Vec::new(), None, None)
+                    (Err(error), sync, Vec::new(), None, None, None)
                 }
             };
         let capture = if rendered.is_ok()
@@ -272,6 +277,7 @@ impl DirectOutput {
             lock: server.capture_lock_frame(),
             visibility,
             capture,
+            fifo,
             rendered,
             sync,
             owner: self.owner.clone(),
@@ -302,6 +308,7 @@ impl DirectOutput {
             lock,
             visibility,
             mut capture,
+            fifo,
             rendered,
             activation,
             power_epoch,
@@ -332,6 +339,7 @@ impl DirectOutput {
             && presentation.is_none()
             && lock.is_none()
             && visibility.is_none()
+            && fifo.is_none()
         {
             return Ok(self.finish());
         }
@@ -342,6 +350,7 @@ impl DirectOutput {
             lock,
             visibility,
             capture,
+            fifo,
         });
         self.submit_ready(kms)
     }
@@ -382,6 +391,7 @@ impl DirectOutput {
             lock,
             visibility,
             capture,
+            fifo,
         } = std::mem::replace(&mut self.phase, Phase::Idle)
         else {
             unreachable!()
@@ -434,6 +444,9 @@ impl DirectOutput {
             }
             for callbacks in callbacks {
                 sent += server.send_frame_callbacks(callbacks, time);
+            }
+            if let Some(fifo) = fifo {
+                server.present_scene_fifo(fifo);
             }
             if let Err(error) = server.flush() {
                 self.schedule.close();
@@ -542,6 +555,7 @@ impl DirectOutput {
                     lock: frame.lock,
                     visibility: frame.visibility,
                     capture: frame.capture,
+                    fifo: frame.fifo,
                 };
                 Ok(DirectProgress::default())
             }

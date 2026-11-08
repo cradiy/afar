@@ -32,9 +32,7 @@ use smithay::{
     utils::{Buffer as BufferCoord, Transform},
     wayland::{
         buffer::BufferHandler,
-        compositor::{
-            CompositorClientState, CompositorHandler, CompositorState, is_sync_subsurface,
-        },
+        compositor::{CompositorClientState, CompositorHandler, CompositorState},
         cursor_shape::CursorShapeManagerState,
         keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState,
         shell::xdg::XdgShellState,
@@ -49,6 +47,7 @@ mod capture;
 mod commit_timing;
 mod data_device;
 mod dmabuf;
+mod fifo;
 mod foreign_toplevel;
 mod frame;
 mod idle;
@@ -85,6 +84,7 @@ mod xwm;
 
 pub(crate) use capture::CaptureRequest;
 pub use dmabuf::DmabufCapabilities;
+pub(crate) use fifo::SceneFifo;
 pub use frame::FrameCallbacks;
 pub use idle::SceneVisibility;
 pub use keyboard::KeyboardAction;
@@ -255,6 +255,7 @@ impl WaylandServer {
             idle,
             capture: None,
             commit_timing,
+            fifo: fifo::Fifo::default(),
             dmabuf: dmabuf::DmabufIntegration::default(),
             syncobj,
             seat,
@@ -414,7 +415,9 @@ impl WaylandServer {
             }
         }
         self.resolve_acquires()?;
-        self.resolve_timed_commits()
+        self.resolve_timed_commits()?;
+        self.resolve_fifos();
+        Ok(())
     }
 
     /// Resolves a backend identity, including its client and object generation.
@@ -497,6 +500,7 @@ struct State {
     idle: idle::Idle,
     capture: Option<capture::Capture>,
     commit_timing: commit_timing::Timing,
+    fifo: fifo::Fifo,
     dmabuf: dmabuf::DmabufIntegration,
     syncobj: syncobj::SyncobjIntegration,
     seat: smithay::input::Seat<Self>,
@@ -580,10 +584,12 @@ impl CompositorHandler for State {
             surface,
             commit_timing::block_timestamp,
         );
+        smithay::wayland::compositor::add_pre_commit_hook::<Self, _>(surface, fifo::track);
     }
 
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
+        self.commit_fifo(surface);
         self.commit_layer(surface);
         self.pointer_constraints.surface_committed(&surface.id());
         let mapping_changed = self.commit_window(surface);
@@ -599,15 +605,14 @@ impl CompositorHandler for State {
         if mapping_changed {
             self.refresh_foreign_toplevel(&surface.id());
         }
-        if !is_sync_subsurface(surface) {
-            self.output_update = true;
-        }
+        self.output_update = true;
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
         self.idle.forget_inhibiting_surface(&surface.id());
         self.syncobj.retire_surface(surface);
         self.commit_timing.retire_surface(surface);
+        self.fifo.retire_surface(&surface.id());
         self.retire_output_surface(surface);
         self.surfaces.remove(&surface.id());
         self.remove_layer(&surface.id());

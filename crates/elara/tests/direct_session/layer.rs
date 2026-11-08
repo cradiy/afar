@@ -1,6 +1,7 @@
 use super::*;
 use wayland_protocols::wp::{
     commit_timing::v1::client::{wp_commit_timer_v1, wp_commit_timing_manager_v1},
+    fifo::v1::client::wp_fifo_manager_v1,
     single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1 as pixels,
     viewporter::client::{wp_viewport, wp_viewporter},
 };
@@ -14,6 +15,7 @@ pub(super) struct Layers {
     pub pixels: Option<pixels::WpSinglePixelBufferManagerV1>,
     pub viewporter: Option<wp_viewporter::WpViewporter>,
     pub timing: Option<wp_commit_timing_manager_v1::WpCommitTimingManagerV1>,
+    pub fifo: Option<wp_fifo_manager_v1::WpFifoManagerV1>,
     configures: Vec<(u32, u32, u32)>,
 }
 delegate_noop!(Probe: shell::ZwlrLayerShellV1);
@@ -168,6 +170,9 @@ pub(super) fn client() {
             color,
             round as u32,
         );
+        if round == 2 {
+            super::fifo::run(&connection, &mut queue, &mut state, &qh, &surface);
+        }
         surface.attach(None, 0, 0);
         surface.commit();
         queue.roundtrip(&mut state).unwrap();

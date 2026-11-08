@@ -145,6 +145,7 @@ impl EventSource for WaylandSource {
             server.drive_xwayland()?;
             server.resolve_acquires()?;
             server.resolve_timed_commits()?;
+            server.resolve_fifos();
             let event = WaylandEvent {
                 requests: dispatched,
                 output_update: server.take_output_update(),

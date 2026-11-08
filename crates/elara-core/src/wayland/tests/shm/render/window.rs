@@ -6,6 +6,7 @@ use super::*;
 mod activation;
 mod capture;
 mod data_device;
+mod fifo;
 mod foreign_toplevel;
 mod idle_inhibit;
 mod input_activity;
