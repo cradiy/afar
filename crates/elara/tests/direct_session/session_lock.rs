@@ -10,6 +10,7 @@ pub(super) struct LockState {
     pub manager: Option<manager::ExtSessionLockManagerV1>,
     pub output: Option<wl_output::WlOutput>,
     locked: bool,
+    next_feedback: u32,
     configure: Option<(u32, u32, u32)>,
 }
 delegate_noop!(Probe: manager::ExtSessionLockManagerV1);
@@ -71,17 +72,20 @@ impl Locked {
         queue.roundtrip(state).unwrap();
     }
 }
-pub(super) fn run(
+pub(super) fn request(state: &mut Probe, qh: &QueueHandle<Probe>) -> lock::ExtSessionLockV1 {
+    state.lock_test.locked = false;
+    state.lock_test.configure = None;
+    state.lock_test.manager.as_ref().unwrap().lock(qh, ())
+}
+
+pub(super) fn map(
     connection: &Connection,
     queue: &mut EventQueue<Probe>,
     state: &mut Probe,
     qh: &QueueHandle<Probe>,
+    lock: lock::ExtSessionLockV1,
     restore: Option<&power::ZwlrOutputPowerV1>,
 ) -> Locked {
-    queue.roundtrip(state).unwrap();
-    state.lock_test.locked = false;
-    state.lock_test.configure = None;
-    let lock = state.lock_test.manager.as_ref().unwrap().lock(qh, ());
     let surface = state.compositor.as_ref().unwrap().create_surface(qh, ());
     let role = lock.get_lock_surface(&surface, state.lock_test.output.as_ref().unwrap(), qh, ());
     until(connection, queue, state, |state| {
@@ -117,15 +121,40 @@ pub(super) fn run(
     let previous = state.frames;
     surface.frame(qh, ());
     let id = surface.id().protocol_id();
+    let feedback = 10_000 + state.lock_test.next_feedback;
+    state.lock_test.next_feedback += 1;
     state
         .presentation
         .as_ref()
         .unwrap()
-        .feedback(&surface, qh, id);
+        .feedback(&surface, qh, feedback);
     surface.commit();
     until(connection, queue, state, |state| {
-        state.frames > previous && state.focus == Some(id) && state.presented.contains_key(&id)
+        state.frames > previous
+            && state.focus == Some(id)
+            && state.presented.contains_key(&feedback)
     });
+    Locked {
+        lock,
+        surface,
+        role,
+        buffer,
+        pool,
+        _file: file,
+    }
+}
+
+pub(super) fn run(
+    connection: &Connection,
+    queue: &mut EventQueue<Probe>,
+    state: &mut Probe,
+    qh: &QueueHandle<Probe>,
+    restore: Option<&power::ZwlrOutputPowerV1>,
+) -> Locked {
+    queue.roundtrip(state).unwrap();
+    let lock = request(state, qh);
+    let locked = map(connection, queue, state, qh, lock, restore);
+    let id = locked.surface.id().protocol_id();
     let keys = state.keys.len();
     marker(if restore.is_some() {
         "DARK_LOCK_KEYS"
@@ -143,12 +172,9 @@ pub(super) fn run(
     println!(
         "native session: lock confirmation, protected presentation and exclusive physical keyboard input passed"
     );
-    Locked {
-        lock,
-        surface,
-        role,
-        buffer,
-        pool,
-        _file: file,
-    }
+    locked
+}
+
+pub(super) fn confirmed(state: &Probe) -> bool {
+    state.lock_test.locked
 }

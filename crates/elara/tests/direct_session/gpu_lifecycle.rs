@@ -7,6 +7,7 @@ pub(super) fn run(
     qh: &QueueHandle<Probe>,
     surface: &wl_surface::WlSurface,
 ) {
+    connector_lock(connection, queue, state, qh, surface);
     let clock = state.presentation_clock;
     let protocol_globals: HashMap<_, _> = state
         .globals
@@ -64,27 +65,35 @@ pub(super) fn run(
             .unwrap_or_else(|error| client_failed(state, error));
         assert_eq!(state.frames, frames, "headless output completed a frame");
         assert!(!state.presented.contains_key(&feedback));
+        let lock = (round == 0).then(|| session_lock::request(state, qh));
+        if lock.is_some() {
+            queue
+                .roundtrip(state)
+                .unwrap_or_else(|error| client_failed(state, error));
+            until(connection, queue, state, session_lock::confirmed);
+            assert!(state.focus.is_none());
+            println!("native session: headless locking confirmed without waiting for GPU return");
+        }
         std::fs::write("/sys/bus/pci/rescan", b"1\n").unwrap();
         until(connection, queue, state, |state| {
             state.output_global.is_some()
                 && state.output_generation > old_output
                 && state.output_mode.is_some()
-                && state.focus.is_some()
                 && state
                     .globals
                     .values()
                     .any(|name| name == "zwp_linux_dmabuf_v1")
         });
-        until(connection, queue, state, |state| {
-            state.frames > frames && state.presented.contains_key(&feedback)
+        let locked = lock.map(|lock| {
+            until(connection, queue, state, session_lock::confirmed);
+            assert!(state.focus.is_none());
+            assert!(
+                !state.presented.contains_key(&feedback),
+                "desktop content was presented while locking"
+            );
+            session_lock::map(connection, queue, state, qh, lock, None)
         });
-        assert_eq!(state.presentation_clock, clock);
-        assert_eq!(state.presentation_outputs[&feedback].len(), 1);
-        assert!(
-            state.presented[&feedback]
-                .3
-                .contains(wp_presentation_feedback::Kind::HwCompletion)
-        );
+        until(connection, queue, state, |state| state.focus.is_some());
         let before = state.keys.len();
         let target = state.focus.unwrap();
         marker(if round == 0 {
@@ -95,6 +104,23 @@ pub(super) fn run(
         until(connection, queue, state, |state| {
             state.keys[before..].contains(&(target, 44))
         });
+        if let Some(locked) = locked {
+            assert!(
+                !state.presented.contains_key(&feedback),
+                "desktop content was presented before unlock"
+            );
+            locked.finish(connection, queue, state);
+        }
+        until(connection, queue, state, |state| {
+            state.frames > frames && state.presented.contains_key(&feedback)
+        });
+        assert_eq!(state.presentation_clock, clock);
+        assert_eq!(state.presentation_outputs[&feedback].len(), 1);
+        assert!(
+            state.presented[&feedback]
+                .3
+                .contains(wp_presentation_feedback::Kind::HwCompletion)
+        );
         println!(
             "native session: GPU removal/return round {round} {} -> {} retained clients, restored input and presented pending content",
             old_node.display(),
@@ -128,4 +154,70 @@ fn primary_node() -> std::path::PathBuf {
                 .is_some_and(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
         })
         .unwrap()
+}
+
+fn connector_lock(
+    connection: &Connection,
+    queue: &mut EventQueue<Probe>,
+    state: &mut Probe,
+    qh: &QueueHandle<Probe>,
+    surface: &wl_surface::WlSurface,
+) {
+    let prefix = format!("{}-", primary_node().file_name().unwrap().to_str().unwrap());
+    let status = std::fs::read_dir("/sys/class/drm")
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with(&prefix)
+        })
+        .unwrap()
+        .join("status");
+    std::fs::write(&status, b"off\n").unwrap();
+    // The sysfs override reprobes without a hotplug notification. Deliver the
+    // changed card through the same kernel/udev path as a connector event.
+    std::fs::write(primary_node().join("uevent"), b"change\n").unwrap();
+    until(connection, queue, state, |state| {
+        state.output_global.is_none()
+    });
+    let lock = session_lock::request(state, qh);
+    until(connection, queue, state, session_lock::confirmed);
+    output_power::assert_dark();
+    assert!(state.focus.is_none());
+    let feedback = 9010;
+    state
+        .presentation
+        .as_ref()
+        .unwrap()
+        .feedback(surface, qh, feedback);
+    surface.frame(qh, ());
+    surface.commit();
+    queue
+        .roundtrip(state)
+        .unwrap_or_else(|error| client_failed(state, error));
+    assert!(!state.presented.contains_key(&feedback));
+    std::fs::write(&status, b"detect\n").unwrap();
+    std::fs::write(primary_node().join("uevent"), b"change\n").unwrap();
+    until(connection, queue, state, |state| {
+        state.output_mode.is_some()
+    });
+    assert!(state.focus.is_none());
+    let locked = session_lock::map(connection, queue, state, qh, lock, None);
+    let target = locked.surface.id().protocol_id();
+    let before = state.keys.len();
+    marker("CONNECTOR_LOCK_KEYS");
+    until(connection, queue, state, |state| {
+        state.keys[before..].contains(&(target, 44))
+    });
+    assert!(!state.presented.contains_key(&feedback));
+    locked.finish(connection, queue, state);
+    until(connection, queue, state, |state| {
+        state.presented.contains_key(&feedback)
+    });
+    println!(
+        "native session: connector loss clears real KMS scanout, confirms headless locking and restores protected input before desktop presentation"
+    );
 }

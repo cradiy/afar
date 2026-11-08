@@ -263,6 +263,24 @@ impl Session {
         Ok(())
     }
 
+    pub(super) fn has_no_scanout(&self) -> bool {
+        self.seat.is_active()
+            && self.candidate.is_none()
+            && self
+                .device
+                .as_ref()
+                .is_none_or(|device| match device.state {
+                    DeviceState::Retiring => true,
+                    DeviceState::Removed => false,
+                    DeviceState::Connected => {
+                        // Active KMS opens and resumes reset all planes. Removing
+                        // the last output also clears it before retiring ownership.
+                        device.output.is_none()
+                            && device.graphics.as_source_ref().device().kms().is_active()
+                    }
+                })
+    }
+
     pub(super) fn maintain_device(&mut self) -> Result<()> {
         if self
             .device
@@ -288,7 +306,16 @@ impl Session {
             drop(graphics);
             drop(device);
         }
-        self.attach_available()
+        self.attach_available()?;
+        if self.has_no_scanout() {
+            let mut source = self.wayland.as_source_mut();
+            if source.server().output_configuration().is_none()
+                && source.server_mut().confirm_headless_session_lock()
+            {
+                source.server_mut().flush()?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn outputs(&mut self, snapshot: &DrmOutputSnapshot) -> Result<()> {

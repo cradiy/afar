@@ -398,6 +398,9 @@ impl Session {
     }
 
     fn update(&mut self, server: &mut WaylandServer, placement: bool, output: bool) -> Result<()> {
+        if self.has_no_scanout() && server.output_configuration().is_none() {
+            server.confirm_headless_session_lock();
+        }
         if let Some(graphics) = self
             .device
             .as_ref()

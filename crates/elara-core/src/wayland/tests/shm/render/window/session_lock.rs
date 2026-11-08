@@ -370,6 +370,58 @@ fn stale_protected_frames_cannot_confirm_a_reconfigured_or_replaced_output() {
 }
 
 #[test]
+fn headless_lock_requires_backend_confirmation_and_protects_the_returning_output() {
+    let mut server = server();
+    let (_normal, _native, _image, id) = app(&mut server);
+    let configuration = server.output_configuration().unwrap();
+    server.set_input_active(false);
+    server.remove_output();
+    let mut client = TestClient::connect(&mut server);
+    let globals = SharedGlobals::default();
+    client
+        .connection
+        .display()
+        .get_registry(&client.queue.handle(), globals.clone());
+    client.sync(&mut server);
+    let log = Log::default();
+    let lock = globals
+        .lock()
+        .unwrap()
+        .manager
+        .as_ref()
+        .unwrap()
+        .lock(&client.queue.handle(), log.clone());
+    client.sync(&mut server);
+    assert!(server.session_locked());
+    assert_eq!(log.lock().unwrap().finished, 0);
+    assert_eq!(log.lock().unwrap().locked, 0);
+    assert!(server.capture_lock_frame().is_none());
+    assert!(!server.set_keyboard_focus(Some(&id)));
+    server.flush().unwrap();
+    client.sync(&mut server);
+    assert_eq!(
+        log.lock().unwrap().locked,
+        0,
+        "logical output removal alone must not confirm locking"
+    );
+    server.confirm_headless_session_lock();
+    client.sync(&mut server);
+    assert_eq!(log.lock().unwrap().locked, 1);
+    server.publish_output(OutputDescription::nested(), configuration);
+    server.set_input_active(true);
+    client.sync(&mut server);
+    assert_eq!(server.keyboard_focus(), None);
+    assert!(!server.set_keyboard_focus(Some(&id)));
+    assert_eq!(log.lock().unwrap().locked, 1);
+    let mut canvas = Canvas::new((8, 4), (0, 0), 1.);
+    assert_eq!(canvas.draw(&server).0, [0xff000000; 32]);
+    lock.unlock_and_destroy();
+    client.sync(&mut server);
+    assert!(!server.session_locked());
+    assert_eq!(canvas.draw(&server).0, [0xffff0000; 32]);
+}
+
+#[test]
 fn cached_power_state_cannot_confirm_a_lock_without_an_active_backend_clear() {
     let mut server = WaylandServer::new().unwrap();
     server.enable_session_lock();

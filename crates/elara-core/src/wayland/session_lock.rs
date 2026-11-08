@@ -62,6 +62,21 @@ impl WaylandServer {
         self.state.session_lock.active()
     }
 
+    /// Confirm only after the backend proves that all scanout outputs are gone.
+    /// An empty logical output list alone does not establish this guarantee.
+    pub fn confirm_headless_session_lock(&mut self) -> bool {
+        assert!(
+            self.state.output.is_none(),
+            "headless confirmation requires no published output"
+        );
+        if self.state.input_activity != InputActivity::Closed && self.state.confirm_lock_owner() {
+            self.state.refresh_session_lock();
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn capture_lock_frame(&self) -> Option<LockFrame> {
         let session = self.state.session_lock.session.as_ref()?;
         session.confirmation.as_ref()?;
@@ -104,6 +119,10 @@ impl State {
         if self.input_activity != InputActivity::Enabled || self.output.is_none() {
             return false;
         }
+        self.confirm_lock_owner()
+    }
+
+    fn confirm_lock_owner(&mut self) -> bool {
         let Some(session) = &mut self.session_lock.session else {
             return false;
         };
@@ -217,10 +236,7 @@ impl SessionLockHandler for State {
     }
 
     fn lock(&mut self, confirmation: SessionLocker) {
-        if self.session_lock.active()
-            || self.output.is_none()
-            || self.input_activity == InputActivity::Closed
-        {
+        if self.session_lock.active() || self.input_activity == InputActivity::Closed {
             return;
         }
         self.cancel_input();
