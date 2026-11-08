@@ -153,7 +153,9 @@ impl Session {
         if commands
             || matches!(
                 event,
-                InputEvent::PointerButton { .. } | InputEvent::TouchDown { .. }
+                InputEvent::PointerButton { .. }
+                    | InputEvent::TouchDown { .. }
+                    | InputEvent::TouchUp { .. }
             )
         {
             self.policy.recover_windows(server);

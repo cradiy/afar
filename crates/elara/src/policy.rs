@@ -95,7 +95,7 @@ impl FloatingPolicy {
     }
 
     pub fn recover_windows(&mut self, server: &mut WaylandServer) {
-        if self.recovery.is_empty() || server.pointer_grabbed() || server.window_interacting() {
+        if self.recovery.is_empty() || server.pointer_grabbed() || server.touch_grabbed() {
             return;
         }
         let Some(output) = server.output_configuration() else {

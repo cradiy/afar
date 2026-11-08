@@ -146,6 +146,7 @@ int main(int argc, char **argv) {
                 case 'D': screen_event(0, 5000, 3000, 0); break;
                 case 'M': screen_event(0, 7500, 5000, 0); break;
                 case 'R': screen_event(0, 5000, 3000, 0); break;
+                case 'F': screen_event(0, 5800, 3000, 0); break;
                 case 'U': screen_event(0, 0, 0, 1); break;
                 default: return 2;
             }

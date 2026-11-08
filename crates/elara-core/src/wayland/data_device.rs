@@ -55,24 +55,28 @@ impl DataDeviceHandler for State {
         &mut self.data_device.state
     }
 
-    fn allow_dnd(&mut self, seat: &Seat<Self>, origin: &WlSurface, _: Serial) -> bool {
+    fn allow_dnd(&mut self, seat: &Seat<Self>, origin: &WlSurface, serial: Serial) -> bool {
         !self.session_lock.active()
             && seat == &self.seat
             && origin
                 .client()
                 .is_some_and(|client| client.get_data::<super::ClientState>().is_some())
             && self.input_activity == InputActivity::Enabled
-            && self.pointer_present
             && self.output.is_some()
             && self.interaction.is_none()
             && self.data_device.drag.is_none()
-            && self.pointer.grab_start_data().is_some_and(|start| {
-                start
-                    .focus
-                    .as_ref()
-                    .is_some_and(|(surface, _)| surface == origin)
-            })
             && self.surface_origin(origin).is_some()
+            && ((self.pointer_present
+                && self.pointer.has_grab(serial)
+                && self.pointer.grab_start_data().is_some_and(|start| {
+                    start
+                        .focus
+                        .as_ref()
+                        .is_some_and(|(surface, _)| surface == origin)
+                }))
+                || self
+                    .touch_action(serial)
+                    .is_some_and(|(_, _, surface)| surface == *origin))
     }
 
     fn allow_selection(&mut self, seat: &Seat<Self>, serial: Serial) -> bool {

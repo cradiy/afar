@@ -109,7 +109,7 @@ impl WaylandServer {
         self.state.notify_activity();
         self.state.refresh_pointer(time);
         if state == ButtonState::Pressed
-            && self.state.data_device.drag.is_none()
+            && !self.state.pointer_drag_active()
             && self.state.popup_grab.is_some()
             && self.state.pointer.current_focus().is_none()
         {
@@ -124,7 +124,7 @@ impl WaylandServer {
         let grabbed = pointer.is_grabbed();
         let serial = SERIAL_COUNTER.next_serial();
         if !interactive
-            && self.state.data_device.drag.is_none()
+            && !self.state.pointer_drag_active()
             && let Some(surface) = pointer.current_focus()
             && surface
                 .client()
@@ -290,7 +290,7 @@ impl State {
         moved: bool,
     ) {
         self.refresh_drag();
-        if self.data_device.drag.is_some() {
+        if self.pointer_drag_active() {
             self.drag_motion(location, time, moved);
             return;
         }
@@ -374,7 +374,9 @@ impl State {
 
     pub(super) fn cancel_pointer(&mut self, time: InputTime) {
         self.cancel_gesture(time);
-        self.cancel_drag();
+        if self.pointer_drag_active() {
+            self.cancel_drag();
+        }
         let pointer = self.pointer.clone();
         self.pointer_present = false;
         pointer.release_buttons(self, SERIAL_COUNTER.next_serial(), time);

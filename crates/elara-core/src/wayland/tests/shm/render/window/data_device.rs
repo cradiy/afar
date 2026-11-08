@@ -9,6 +9,7 @@ use wayland_client::{
 };
 
 mod primary;
+mod touch;
 
 #[derive(Default)]
 struct Registry {
@@ -988,4 +989,22 @@ fn data_device_negotiated_versions_do_not_send_unavailable_action_or_finish_even
             usize::from(source_version == 3)
         );
     }
+}
+
+#[test]
+fn pointer_drag_keeps_the_active_implicit_grab_when_another_button_remains_held() {
+    use smithay::backend::input::{ButtonState, InputTime};
+    let mut server = server();
+    let mut app = App::new(&mut server, (0, 0));
+    let serial = press(&mut app, &mut server, (0.5, 0.5));
+    server.pointer_button(273, ButtonState::Pressed, InputTime::now());
+    release(&mut server);
+    app.device
+        .start_drag(None, &app.native.surface, None, serial);
+    app.client.sync(&mut server);
+    assert!(server.state.data_device.drag.is_some());
+    server.pointer_button(273, ButtonState::Released, InputTime::now());
+    app.client.sync(&mut server);
+    assert!(server.state.data_device.drag.is_none());
+    assert_eq!(app.log.lock().unwrap().drops, 1);
 }

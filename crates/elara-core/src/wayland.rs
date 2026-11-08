@@ -152,7 +152,7 @@ impl WaylandServer {
     /// Text-input v3, input-method v2 and virtual-keyboard v1 managers use
     /// interface version 1. Only explicitly authorized connections can bind
     /// the input-method and virtual-keyboard managers.
-    /// The data-device manager v3 provides client clipboard and pointer drag-and-drop.
+    /// The data-device manager v3 provides client clipboard and pointer/touch drag-and-drop.
     /// Primary-selection manager v1 provides an independent native client selection.
     /// Viewporter v1 and fractional-scale manager v1 share committed surface geometry.
     /// Cursor-shape manager v2 selects named pointer images.

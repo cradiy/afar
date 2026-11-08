@@ -36,6 +36,8 @@ use wayland_protocols::{
 
 use wayland_protocols::xdg::activation::v1::client::{xdg_activation_token_v1, xdg_activation_v1};
 
+#[path = "direct_session/dnd.rs"]
+mod dnd;
 #[path = "direct_session/gestures.rs"]
 mod gestures;
 #[path = "direct_session/idle.rs"]
@@ -166,6 +168,7 @@ struct Probe {
     capture: pointer_capture::Capture,
     gestures: gestures::Gestures,
     touch: touch::Touch,
+    dnd: dnd::Dnd,
     idle: idle::Idle,
     power: output_power::Power,
     lock_test: session_lock::LockState,
@@ -212,6 +215,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
         } = event
         {
             match interface.as_str() {
+                "wl_data_device_manager" => {
+                    assert_eq!(version, 3);
+                    state.dnd.manager = Some(registry.bind(name, 3, qh, ()));
+                }
                 "zwp_pointer_gestures_v1" => {
                     assert_eq!(version, 3);
                     state.gestures.manager = Some(registry.bind(name, 3, qh, ()));
@@ -809,7 +816,7 @@ fn main() {
         &mut state,
         &qh,
         child.0.id(),
-        (&windows[1].0, &windows[1].2),
+        (&windows[1].0, &windows[1].2, &windows[0].0),
     );
     pointer_capture::run(&connection, &mut queue, &mut state, &windows[1].0, &qh);
     let token = activation.get_activation_token(&qh, ());

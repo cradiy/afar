@@ -1,10 +1,11 @@
 use super::super::{CursorImage, ObjectId, Resource, State, WlSurface};
 use smithay::{
-    backend::input::InputTime,
+    backend::input::{InputTime, TouchSlot},
     input::{
         Seat,
         dnd::{DnDGrab, DndGrabHandler, DndTarget, GrabType, Source},
         pointer::{Focus, MotionEvent},
+        touch::{GrabStartData as TouchStart, MotionEvent as TouchMotion},
     },
     utils::{Logical, Point, SERIAL_COUNTER, Serial},
     wayland::{
@@ -14,7 +15,15 @@ use smithay::{
 };
 use std::sync::Arc;
 
+#[derive(Clone, Copy)]
+enum Input {
+    Pointer,
+    Touch(TouchSlot),
+}
+
 pub(in super::super) struct Drag {
+    input: Input,
+    position: Point<f64, Logical>,
     origin: WlSurface,
     source: Arc<dyn Source>,
     icon: Option<(WlSurface, Point<f64, Logical>)>,
@@ -26,13 +35,9 @@ impl State {
     pub(in super::super) fn drag_icon(&self) -> Option<(&WlSurface, Point<f64, Logical>, u64)> {
         let drag = self.data_device.drag.as_ref()?;
         let (surface, offset) = drag.icon.as_ref()?;
-        surface.is_alive().then(|| {
-            (
-                surface,
-                self.pointer.current_location() + *offset,
-                drag.generation,
-            )
-        })
+        surface
+            .is_alive()
+            .then(|| (surface, drag.position + *offset, drag.generation))
     }
 
     pub(in super::super) fn drag_icon_origin(
@@ -50,21 +55,40 @@ impl State {
             if let Some((icon, _)) = drag.icon {
                 self.clear_output_tree(&icon.id());
             }
-            self.set_cursor_image(CursorImage::Named(
-                smithay::input::pointer::CursorIcon::Default,
-            ));
+            if matches!(drag.input, Input::Pointer) {
+                self.set_cursor_image(CursorImage::Named(
+                    smithay::input::pointer::CursorIcon::Default,
+                ));
+            }
             self.output_update = true;
         }
     }
 
+    pub(in super::super) fn pointer_drag_active(&self) -> bool {
+        matches!(
+            self.data_device.drag.as_ref().map(|drag| drag.input),
+            Some(Input::Pointer)
+        )
+    }
+
+    pub(in super::super) fn touch_drag_slot(&self) -> Option<TouchSlot> {
+        match self.data_device.drag.as_ref()?.input {
+            Input::Touch(slot) => Some(slot),
+            Input::Pointer => None,
+        }
+    }
+
     pub(in super::super) fn cancel_drag(&mut self) {
-        if self.data_device.drag.is_none() {
+        let Some(drag) = &self.data_device.drag else {
+            return;
+        };
+        if matches!(drag.input, Input::Touch(_)) {
+            self.touch_handle().unwrap().unset_grab(self);
             return;
         }
         let pointer = self.pointer.clone();
         let time = InputTime::now();
-        // Clear the pending destination before restoring the default grab, so
-        // synthetic releases cannot reach a client that never received a press.
+        // Retire the destination before releasing held input.
         pointer.motion(
             self,
             None,
@@ -100,6 +124,11 @@ impl State {
             self.clear_output_tree(&surface.id());
             self.output_update = true;
         }
+        if let Some(drag) = &self.data_device.drag
+            && matches!(drag.input, Input::Touch(_))
+        {
+            self.drag_motion(drag.position, InputTime::now(), false);
+        }
     }
 
     pub(in super::super) fn drag_motion(
@@ -115,17 +144,36 @@ impl State {
         let previous = &self.data_device.drag.as_ref().unwrap().target;
         if moved || previous != &focus {
             self.data_device.drag.as_mut().unwrap().target = focus.clone();
-            let pointer = self.pointer.clone();
-            pointer.motion(
-                self,
-                focus,
-                &MotionEvent {
-                    location,
-                    serial: SERIAL_COUNTER.next_serial(),
-                    time,
-                },
-            );
-            pointer.frame(self);
+            let drag = self.data_device.drag.as_mut().unwrap();
+            drag.position = location;
+            match drag.input {
+                Input::Pointer => {
+                    let pointer = self.pointer.clone();
+                    pointer.motion(
+                        self,
+                        focus,
+                        &MotionEvent {
+                            location,
+                            serial: SERIAL_COUNTER.next_serial(),
+                            time,
+                        },
+                    );
+                    pointer.frame(self);
+                }
+                Input::Touch(slot) => {
+                    let touch = self.touch_handle().unwrap();
+                    touch.motion(
+                        self,
+                        focus,
+                        &TouchMotion {
+                            slot,
+                            location,
+                            time,
+                        },
+                    );
+                    touch.frame(self);
+                }
+            }
         }
         self.refresh_drag_icon_output();
         if moved && self.drag_icon().is_some() {
@@ -171,26 +219,56 @@ impl WaylandDndGrabHandler for State {
         serial: Serial,
         kind: GrabType,
     ) {
-        assert_eq!(kind, GrabType::Pointer);
-        let pointer = self.pointer.clone();
-        let start = pointer
-            .grab_start_data()
-            .expect("authorized implicit pointer grab");
-        let origin = start.focus.as_ref().unwrap().0.clone();
-        let grab = DnDGrab::new_pointer(&self.data_device.display, start, source, seat);
+        let (input, location, origin, grab) = match kind {
+            GrabType::Pointer => {
+                let start = self
+                    .pointer
+                    .grab_start_data()
+                    .expect("authorized pointer drag");
+                let origin = start.focus.as_ref().unwrap().0.clone();
+                let grab = DnDGrab::new_pointer(&self.data_device.display, start, source, seat);
+                (
+                    Input::Pointer,
+                    self.pointer.current_location(),
+                    origin,
+                    grab,
+                )
+            }
+            GrabType::Touch => {
+                let (slot, location, origin) =
+                    self.touch_action(serial).expect("authorized touch drag");
+                let start = TouchStart {
+                    focus: Some((origin.clone(), self.surface_origin(&origin).unwrap())),
+                    slot,
+                    location,
+                };
+                let grab = DnDGrab::new_touch(&self.data_device.display, start, source, seat);
+                self.cancel_touch_delivery();
+                (Input::Touch(slot), location, origin, grab)
+            }
+        };
         self.data_device.next_drag += 1;
         self.data_device.drag = Some(Drag {
+            input,
+            position: location,
             origin,
             source: grab.source(),
-            icon: icon.map(|surface| (surface, (0.0, 0.0).into())),
+            icon: icon.map(|surface| (surface, (0., 0.).into())),
             target: None,
             generation: self.data_device.next_drag,
         });
-        pointer.set_grab(self, grab, serial, Focus::Clear);
-        self.set_cursor_image(CursorImage::Named(
-            smithay::input::pointer::CursorIcon::Grabbing,
-        ));
-        self.drag_motion(pointer.current_location(), InputTime::now(), false);
+        match input {
+            Input::Pointer => {
+                self.pointer
+                    .clone()
+                    .set_grab(self, grab, serial, Focus::Clear);
+                self.set_cursor_image(CursorImage::Named(
+                    smithay::input::pointer::CursorIcon::Grabbing,
+                ));
+            }
+            Input::Touch(_) => self.touch_handle().unwrap().set_grab(self, grab, serial),
+        }
+        self.drag_motion(location, InputTime::now(), false);
         self.output_update = true;
     }
 }

@@ -29,7 +29,7 @@ impl WaylandServer {
         if self.session_locked() {
             return false;
         }
-        if self.pointer_grabbed() || self.window_interacting() {
+        if self.pointer_grabbed() || self.touch_grabbed() {
             return false;
         }
         let Some(window) = self.window(id).filter(|window| {

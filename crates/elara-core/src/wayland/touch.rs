@@ -8,7 +8,7 @@ use smithay::{
     utils::{Logical, Point, SERIAL_COUNTER, Serial},
 };
 
-use super::{InputActivity, Resource, State, WlSurface};
+use super::{InputActivity, Resource, State, WaylandServer, WlSurface};
 
 pub(super) struct Contact {
     pub device: Option<Device>,
@@ -30,7 +30,21 @@ pub(super) struct Touch {
     pending: bool,
 }
 
+impl WaylandServer {
+    /// Whether a client touch sequence or compositor window/data grab owns input.
+    /// Consumed contacts remain suppressed after their grab ends.
+    pub fn touch_grabbed(&self) -> bool {
+        (self.state.touch.target.is_some() && !self.state.touch.contacts.is_empty())
+            || self.state.interaction_touch_slot().is_some()
+            || self.state.touch_drag_slot().is_some()
+    }
+}
+
 impl State {
+    pub(super) fn touch_handle(&self) -> Option<TouchHandle<Self>> {
+        self.touch.handle.clone()
+    }
+
     pub(super) fn set_touch_available(&mut self, available: bool) {
         if available == self.touch.handle.is_some() {
             return;
@@ -127,11 +141,16 @@ impl State {
             return;
         }
         self.notify_activity();
+        self.refresh_drag();
         self.refresh_touch();
         let Some(contact) = self.touch.contacts.get_mut(&slot) else {
             return;
         };
         contact.location = location;
+        if self.touch_drag_slot() == Some(slot) {
+            self.drag_motion(location, time, true);
+            return;
+        }
         if self.interaction_touch_slot() == Some(slot) {
             self.interaction_motion(location);
             self.refresh_pointer(time);
@@ -157,8 +176,20 @@ impl State {
             return;
         }
         self.notify_activity();
+        self.refresh_drag();
         self.refresh_touch();
         if self.touch.contacts.remove(&slot).is_none() {
+            return;
+        }
+        if self.touch_drag_slot() == Some(slot) {
+            self.touch_handle().unwrap().up(
+                self,
+                &UpEvent {
+                    slot,
+                    time,
+                    serial: SERIAL_COUNTER.next_serial(),
+                },
+            );
             return;
         }
         if self.interaction_touch_slot() == Some(slot) {
@@ -234,6 +265,9 @@ impl State {
     }
 
     pub(super) fn cancel_touch(&mut self) {
+        if self.touch_drag_slot().is_some() {
+            self.cancel_drag();
+        }
         if self.interaction_touch_slot().is_some() {
             self.finish_interaction();
         }

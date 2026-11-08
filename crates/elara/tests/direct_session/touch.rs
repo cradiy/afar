@@ -12,7 +12,7 @@ enum Event {
 #[derive(Default)]
 pub(super) struct Touch {
     available: bool,
-    active: HashMap<i32, u32>,
+    pub active: HashMap<i32, u32>,
     events: Vec<Event>,
     configuring: Option<u32>,
     configuration: Option<(i32, i32, bool)>,
@@ -82,9 +82,13 @@ pub(super) fn run(
     state: &mut Probe,
     qh: &QueueHandle<Probe>,
     pid: u32,
-    window: (&wl_surface::WlSurface, &xdg_toplevel::XdgToplevel),
+    window: (
+        &wl_surface::WlSurface,
+        &xdg_toplevel::XdgToplevel,
+        &wl_surface::WlSurface,
+    ),
 ) {
-    let (surface, toplevel) = window;
+    let (surface, toplevel, drop_target) = window;
     let target = surface.id().protocol_id();
     use gestures::{VirtualDevice, open_by};
     queue.roundtrip(state).unwrap();
@@ -228,6 +232,19 @@ pub(super) fn run(
     state.touch.configuring = None;
     println!(
         "native session: physical touch resize completes configure/ack/commit; touch move updates stationary pointer hit testing and restores fresh client delivery on release"
+    );
+    second.send(b'D');
+    until(connection, queue, state, |state| {
+        state.touch.active.len() == 1
+    });
+    dnd::run(
+        connection,
+        queue,
+        state,
+        qh,
+        &mut second,
+        (surface, drop_target),
+        touch_serial(state),
     );
     let last_device = second.device;
     drop(second);

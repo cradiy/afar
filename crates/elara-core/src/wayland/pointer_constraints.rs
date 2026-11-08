@@ -166,7 +166,7 @@ impl State {
             && self.pointer_present
             && self.x11_keys.is_none()
             && !self.pointer_interacting()
-            && self.data_device.drag.is_none()
+            && !self.pointer_drag_active()
             && self
                 .output
                 .as_ref()
