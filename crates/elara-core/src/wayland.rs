@@ -45,6 +45,7 @@ use smithay::{
 mod activation;
 mod data_device;
 mod dmabuf;
+mod foreign_toplevel;
 mod frame;
 mod idle;
 mod input_activity;
@@ -196,6 +197,8 @@ impl WaylandServer {
                 &display.handle(),
                 [WmCapabilities::Maximize, WmCapabilities::Fullscreen],
             ),
+            foreign_toplevels: foreign_toplevel::Toplevels::new(&display.handle())
+                .map_err(InitError::Io)?,
             _output_manager: smithay::wayland::output::OutputManagerState::new_with_xdg_output::<
                 State,
             >(&display.handle()),
@@ -443,6 +446,7 @@ struct State {
     compositor: CompositorState,
     shm: ShmState,
     xdg_shell: XdgShellState,
+    foreign_toplevels: foreign_toplevel::Toplevels,
     xwayland_shell: Option<smithay::wayland::xwayland_shell::XWaylandShellState>,
     xwm: Option<smithay::xwayland::X11Wm>,
     x11_keys: Option<keyboard::PendingKeys>,
@@ -507,6 +511,14 @@ struct ClientState {
     role: ClientRole,
     compositor: CompositorClientState,
     disconnected_clients: Arc<Mutex<Vec<ClientId>>>,
+}
+
+impl ClientState {
+    fn is_shell(client: &Client) -> bool {
+        client
+            .get_data::<Self>()
+            .is_some_and(|data| data.role == ClientRole::Shell)
+    }
 }
 
 impl ClientData for ClientState {

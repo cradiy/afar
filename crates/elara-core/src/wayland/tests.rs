@@ -34,6 +34,8 @@ use wayland_protocols::{
 
 use super::*;
 
+mod foreign_toplevel;
+
 struct TestClient {
     connection: Connection,
     queue: EventQueue<Probe>,

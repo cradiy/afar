@@ -52,6 +52,7 @@ pub struct Window {
     pub(super) resize: Option<super::interaction::Resize>,
     pub(super) owner_resize: Option<super::owner_resize::OwnerResize>,
     pub(super) mode: super::window_mode::ModeState,
+    pub(super) foreign: Option<smithay::wayland::foreign_toplevel_list::ForeignToplevelHandle>,
 }
 
 impl Window {
@@ -235,6 +236,7 @@ impl WaylandServer {
 
 impl State {
     pub(super) fn remove_window(&mut self, surface: &ObjectId) {
+        self.retire_foreign_toplevel(surface);
         if let Some(window) = self.windows.get(surface) {
             let owner = window.id.clone();
             self.activation.forget_target(&owner);
@@ -337,6 +339,9 @@ impl State {
         {
             self.refresh_x11_parents();
         }
+        if self.windows[&surface.id()].mapped != was_mapped {
+            self.refresh_foreign_toplevel(&surface.id());
+        }
     }
 }
 
@@ -362,6 +367,7 @@ impl XdgShellHandler for State {
                 resize: None,
                 owner_resize: None,
                 mode: Default::default(),
+                foreign: None,
             },
         );
     }
@@ -407,6 +413,14 @@ impl XdgShellHandler for State {
             .parent = parent;
         self.raise_window_branch(&native.wl_surface().id());
         self.refresh_pointer(smithay::backend::input::InputTime::now());
+    }
+
+    fn title_changed(&mut self, native: ToplevelSurface) {
+        self.refresh_foreign_toplevel(&native.wl_surface().id());
+    }
+
+    fn app_id_changed(&mut self, native: ToplevelSurface) {
+        self.refresh_foreign_toplevel(&native.wl_surface().id());
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {

@@ -396,6 +396,7 @@ impl XWaylandShellHandler for State {
                 resize: None,
                 owner_resize: None,
                 mode: Default::default(),
+                foreign: None,
             },
         );
         // Either channel may arrive first. If this is the X11 notification after
@@ -502,6 +503,15 @@ impl XwmHandler for State {
     ) {
     }
     fn property_notify(&mut self, _: XwmId, window: X11Surface, property: WmWindowProperty) {
+        if matches!(property, WmWindowProperty::Title | WmWindowProperty::Class)
+            && let Some(surface) = self
+                .windows
+                .values()
+                .find(|record| record.x11() == Some(&window))
+                .map(|record| record.id.surface.clone())
+        {
+            self.refresh_foreign_toplevel(&surface);
+        }
         if matches!(
             property,
             WmWindowProperty::Hints | WmWindowProperty::Protocols

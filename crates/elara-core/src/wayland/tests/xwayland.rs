@@ -554,6 +554,7 @@ fn scene_pixel(
 #[test]
 #[ignore = "requires ELARA_XWAYLAND_EXECUTABLE; run with --test-threads=1"]
 fn installed_x11_windows_share_scene_and_retire_each_surface_association() {
+    use super::foreign_toplevel::{Event as ListEvent, Watcher, events, metadata};
     use smithay::reexports::x11rb::{
         properties::WmSizeHints,
         protocol::{
@@ -574,6 +575,7 @@ fn installed_x11_windows_share_scene_and_retire_each_surface_association() {
         },
     );
     let mut native = TestClient::connect(&mut server);
+    let mut watcher = Watcher::new(&mut server);
     server
         .start_xwayland(options(
             &PathBuf::from(std::env::var_os("ELARA_XWAYLAND_EXECUTABLE").unwrap()),
@@ -582,6 +584,13 @@ fn installed_x11_windows_share_scene_and_retire_each_surface_association() {
         ))
         .unwrap();
     let (mut loop_, source) = attach(server);
+    let sync_list = |watcher: &mut Watcher, loop_: &mut EventLoop<Vec<WaylandEvent>>| {
+        watcher.client.sync_with(|| {
+            loop_
+                .dispatch(Duration::from_millis(5), &mut Vec::new())
+                .unwrap()
+        });
+    };
     let (display, authority) = match next_event(&mut loop_, &source, &mut Vec::new()) {
         XWaylandEvent::Ready {
             display,
@@ -764,6 +773,24 @@ fn installed_x11_windows_share_scene_and_retire_each_surface_association() {
         connection.flush().unwrap();
         stages_tx.send(window).unwrap();
         next.recv().unwrap();
+        connection
+            .change_property8(
+                PropMode::REPLACE,
+                window,
+                atom(b"_NET_WM_NAME"),
+                atom(b"UTF8_STRING"),
+                b"Updated\0X11 title",
+            )
+            .unwrap();
+        connection
+            .change_property8(
+                PropMode::REPLACE,
+                window,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                b"test\0UpdatedX11\0",
+            )
+            .unwrap();
         WmSizeHints {
             min_size: Some((40, 30)),
             max_size: Some((160, 100)),
@@ -938,11 +965,28 @@ fn installed_x11_windows_share_scene_and_retire_each_surface_association() {
     until(&mut loop_, &source, |server| {
         scene_pixel(server, &mut renderer) == 0xff2244aa
     });
+    sync_list(&mut watcher, &mut loop_);
+    assert_eq!(watcher.handles().len(), 2);
+    let main_handle = watcher
+        .handles()
+        .into_iter()
+        .find(|handle| metadata(handle).title == "X11 lifecycle")
+        .unwrap();
+    let initial = metadata(&main_handle);
+    assert_eq!(initial.app_id, "ElaraX11");
+    let child_handle = watcher
+        .handles()
+        .into_iter()
+        .find(|handle| metadata(handle).identifier != initial.identifier)
+        .unwrap();
     proceed.send(()).unwrap();
     receive(&mut loop_);
     until(&mut loop_, &source, |server| {
         scene_pixel(server, &mut renderer) == 0xff11aa33
     });
+    sync_list(&mut watcher, &mut loop_);
+    assert_eq!(metadata(&main_handle), initial);
+    assert_eq!(events(&main_handle).lock().unwrap().events.len(), 4);
     native.sync_with(|| {
         loop_
             .dispatch(Duration::from_millis(5), &mut Vec::new())
@@ -958,10 +1002,21 @@ fn installed_x11_windows_share_scene_and_retire_each_surface_association() {
             && size.h % 5 == 0
             && (40..=160).contains(&size.w)
             && (30..=100).contains(&size.h)
+            && server.window(&id).unwrap().title().as_deref() == Some("Updated\0X11 title")
+            && server.window(&id).unwrap().app_id().as_deref() == Some("UpdatedX11")
     });
+    sync_list(&mut watcher, &mut loop_);
+    assert_eq!(metadata(&main_handle).identifier, initial.identifier);
+    assert_eq!(metadata(&main_handle).title, "Updated\u{fffd}X11 title");
+    assert_eq!(metadata(&main_handle).app_id, "UpdatedX11");
     proceed.send(()).unwrap();
     receive(&mut loop_);
     until(&mut loop_, &source, |server| server.window(&id).is_none());
+    sync_list(&mut watcher, &mut loop_);
+    assert_eq!(
+        events(&main_handle).lock().unwrap().events.last(),
+        Some(&ListEvent::Closed)
+    );
     proceed.send(()).unwrap();
     receive(&mut loop_);
     until(&mut loop_, &source, |server| {
@@ -978,6 +1033,13 @@ fn installed_x11_windows_share_scene_and_retire_each_surface_association() {
         .id()
         .clone();
     assert_ne!(id, replacement);
+    sync_list(&mut watcher, &mut loop_);
+    assert_eq!(watcher.handles().len(), 3);
+    let remapped_handle = watcher.handles()[2].clone();
+    let remapped = metadata(&remapped_handle);
+    assert_ne!(remapped.identifier, initial.identifier);
+    assert_eq!(remapped.title, "Updated\u{fffd}X11 title");
+    assert_eq!(remapped.app_id, "UpdatedX11");
     assert!(
         !source
             .as_source_mut()
@@ -995,6 +1057,11 @@ fn installed_x11_windows_share_scene_and_retire_each_surface_association() {
     until(&mut loop_, &source, |server| {
         server.window(&replacement).is_none()
     });
+    sync_list(&mut watcher, &mut loop_);
+    assert_eq!(
+        events(&remapped_handle).lock().unwrap().events.last(),
+        Some(&ListEvent::Closed)
+    );
     proceed.send(()).unwrap();
     receive(&mut loop_);
     until(&mut loop_, &source, |server| {
@@ -1011,6 +1078,11 @@ fn installed_x11_windows_share_scene_and_retire_each_surface_association() {
         .id()
         .clone();
     assert_ne!(replacement, reused);
+    sync_list(&mut watcher, &mut loop_);
+    assert_eq!(watcher.handles().len(), 4);
+    let reused_handle = watcher.handles()[3].clone();
+    assert_ne!(metadata(&reused_handle).identifier, remapped.identifier);
+    assert_ne!(metadata(&reused_handle).identifier, initial.identifier);
     assert!(
         source
             .as_source_ref()
@@ -1031,6 +1103,13 @@ fn installed_x11_windows_share_scene_and_retire_each_surface_association() {
             .all(|window| window.x11_window_id().is_none())
     });
     worker.join().unwrap();
+    sync_list(&mut watcher, &mut loop_);
+    for handle in [&child_handle, &reused_handle] {
+        assert_eq!(
+            events(handle).lock().unwrap().events.last(),
+            Some(&ListEvent::Closed)
+        );
+    }
     native.sync_with(|| {
         loop_
             .dispatch(Duration::from_millis(5), &mut Vec::new())

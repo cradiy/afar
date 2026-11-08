@@ -47,11 +47,7 @@ pub(super) struct Surface {
 impl Layers {
     pub fn new(display: &DisplayHandle) -> Self {
         Self {
-            shell: WlrLayerShellState::new_with_filter::<State, _>(display, |client: &Client| {
-                client
-                    .get_data::<ClientState>()
-                    .is_some_and(|data| data.role == ClientRole::Shell)
-            }),
+            shell: WlrLayerShellState::new_with_filter::<State, _>(display, ClientState::is_shell),
             surfaces: Vec::new(),
             work_area: None,
             restore: None,
