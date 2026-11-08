@@ -32,6 +32,9 @@ use wayland_protocols::{
     xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
 };
 
+#[path = "direct_session/native_client.rs"]
+mod native_client;
+
 const SERVER: u16 = 1 << 15;
 struct ChildGuard(Child);
 impl Drop for ChildGuard {
@@ -49,9 +52,12 @@ fn send(socket: &mut UnixStream, opcode: u16, body: &[u8]) {
 }
 fn broker(listener: UnixListener, resumed: Arc<AtomicUsize>) {
     let (mut socket, _) = listener.accept().unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(60)))
-        .unwrap();
+    let timeout = if std::env::var("ELARA_NATIVE_REVIEW").as_deref() == Ok("1") {
+        None
+    } else {
+        Some(Duration::from_secs(60))
+    };
+    socket.set_read_timeout(timeout).unwrap();
     let mut leases = HashMap::new();
     let mut next_id = 1i32;
     let mut disabling = false;
@@ -399,23 +405,32 @@ fn main() {
     let broker_resumed = resumed.clone();
     let broker = thread::spawn(move || broker(listener, broker_resumed));
     let executable = std::env::var_os("ELARA_NATIVE_BINARY").unwrap();
-    let mut child = ChildGuard(
-        Command::new(executable)
-            .args([
-                "--drm-device",
-                "/dev/dri/card0",
-                "--connector",
-                "Virtual-1",
-                "--socket",
-            ])
-            .arg(&wayland_socket)
-            .env("LIBSEAT_BACKEND", "seatd")
-            .env("SEATD_SOCK", seat_socket)
-            .stdin(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
+    let error_path = directory.path().join("elara.log");
+    let mut command = Command::new(executable);
+    command
+        .args([
+            "--drm-device",
+            "/dev/dri/card0",
+            "--connector",
+            "Virtual-1",
+            "--socket",
+        ])
+        .arg(&wayland_socket)
+        .env("LIBSEAT_BACKEND", "seatd")
+        .env("SEATD_SOCK", seat_socket)
+        .env("XDG_CONFIG_HOME", directory.path().join("config"))
+        .env("XDG_CACHE_HOME", directory.path().join("cache"))
+        .env("XDG_DATA_HOME", directory.path().join("data"))
+        .env("XDG_STATE_HOME", directory.path().join("state"))
+        .stdin(Stdio::null())
+        .stderr(Stdio::from(File::create(&error_path).unwrap()));
+    if let Some(executable) = std::env::var_os("ELARA_NATIVE_INPUT_METHOD") {
+        command
+            .env("WAYLAND_DEBUG", "client")
+            .arg("--input-method")
+            .arg(executable);
+    }
+    let mut child = ChildGuard(command.spawn().unwrap());
     let deadline = Instant::now() + Duration::from_secs(10);
     while !wayland_socket.exists() {
         assert!(Instant::now() < deadline);
@@ -534,6 +549,7 @@ fn main() {
         });
     }
     shape.destroy();
+    native_client::run(&wayland_socket, directory.path());
     marker("VT");
     until(&connection, &mut queue, &mut state, |_| {
         resumed.load(Ordering::SeqCst) > 0
@@ -574,14 +590,7 @@ fn main() {
         );
         thread::sleep(Duration::from_millis(10));
     }
-    let mut error = String::new();
-    child
-        .0
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut error)
-        .unwrap();
+    let error = std::fs::read_to_string(&error_path).unwrap();
     if removed {
         assert!(
             error.contains("selected DRM device was removed"),
@@ -592,7 +601,7 @@ fn main() {
             "device removal panicked: {error}"
         );
         println!("native session: GPU removal retires graphics, input and seat leases");
-    } else {
+    } else if std::env::var_os("ELARA_NATIVE_INPUT_METHOD").is_none() {
         assert!(error.is_empty(), "native session emitted errors: {error}");
     }
     assert!(
