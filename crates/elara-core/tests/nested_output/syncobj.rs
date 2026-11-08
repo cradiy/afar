@@ -330,8 +330,8 @@ pub(super) fn check(
 
     assert!(dispatcher.as_source_mut().server_mut().disable_dmabuf());
     let withdrawn = Client::connect(dispatcher.as_source_mut().server_mut());
-    assert!(withdrawn.probe.dmabuf.manager.is_none());
-    assert!(withdrawn.probe.syncobj.is_none());
+    assert!(withdrawn.probe.dmabuf.manager.is_some());
+    assert!(withdrawn.probe.syncobj.is_some());
     check_gpu_pixels(runtime.output.renderer(), &second, RGBW);
     assert_eq!(release.value(), 1);
     assert!(
@@ -671,15 +671,80 @@ fn cleanup(
     live.attach(Some(&buf), 0, 0);
     live.commit();
     sync(loop_, runtime, &mut survivor);
+    let live_id = dispatcher
+        .as_source_ref()
+        .server()
+        .surfaces()
+        .find(|surface| surface.client().unwrap().id() == survivor.server_id)
+        .unwrap()
+        .id();
     let configuration = dispatcher
         .as_source_ref()
         .server()
         .output_configuration()
         .unwrap();
     assert!(dispatcher.as_source_mut().server_mut().remove_output());
+    assert!(dispatcher.as_source_mut().server_mut().disable_dmabuf());
+    dispatcher
+        .as_source_mut()
+        .server_mut()
+        .clear_render_cache(runtime.output.renderer())
+        .unwrap();
+    dispatcher
+        .as_source_mut()
+        .server_mut()
+        .release_explicit_sync_device();
+    sync(loop_, runtime, &mut survivor);
+    assert!(
+        dispatcher
+            .as_source_ref()
+            .server()
+            .surface_content(&live_id)
+            .is_none()
+    );
+    assert_eq!(
+        release.value(),
+        0,
+        "closing the timeline device must not signal an acquire"
+    );
+    assert!(
+        dispatcher
+            .as_source_mut()
+            .server_mut()
+            .enable_dmabuf(runtime.output.dmabuf_capabilities().unwrap())
+    );
+    assert!(
+        dispatcher
+            .as_source_mut()
+            .server_mut()
+            .enable_explicit_sync(runtime.output.explicit_sync_capabilities().unwrap())
+    );
+    sync(loop_, runtime, &mut survivor);
+    assert!(
+        dispatcher
+            .as_source_ref()
+            .server()
+            .surface_content(&live_id)
+            .is_none()
+    );
+    assert_eq!(
+        release.value(),
+        0,
+        "reimporting timelines must preserve pending acquire waits"
+    );
     acquire.signal(1);
     sync(loop_, runtime, &mut survivor);
     assert_eq!(release.value(), 0);
+    assert!(
+        dispatcher
+            .as_source_ref()
+            .server()
+            .surface_content(&live_id)
+            .is_some()
+    );
+    let restored = content_scene(runtime, dispatcher, &live_id);
+    check_gpu_pixels(runtime.output.renderer(), &restored, RGBW);
+    drop(restored);
     let pending_release = Timeline::new(&survivor, device);
     points(&extension, &acquire, 2, &pending_release, 1);
     live.attach(Some(&buf), 0, 0);
@@ -702,7 +767,7 @@ fn cleanup(
     parent.destroy();
     sync(loop_, runtime, &mut client);
     println!(
-        "passed: dead child acquire cleanup, bounded acquire admission, output removal and unsignaled disconnect release"
+        "passed: dead child acquire cleanup, bounded acquire admission, output removal, timeline device replacement and unsignaled disconnect release"
     );
 }
 

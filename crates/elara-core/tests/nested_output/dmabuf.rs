@@ -405,7 +405,7 @@ pub(super) fn check(
     assert!(dispatcher.as_source_mut().server_mut().disable_dmabuf());
     check_gpu_pixels(runtime.output.renderer(), &current, [0xff563412; 4]);
     let no_backend = Client::connect(dispatcher.as_source_mut().server_mut());
-    assert!(no_backend.probe.dmabuf.manager.is_none());
+    assert!(no_backend.probe.dmabuf.manager.is_some());
     let after_withdrawal = parameters(&client, &first_dma);
     let failed = client.probe.dmabuf.failed;
     after_withdrawal.create(4, 1, first_dma.format().code as u32, params::Flags::empty());

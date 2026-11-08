@@ -1,4 +1,4 @@
-use std::{io, path::PathBuf, process::Stdio, time::Duration};
+use std::{ffi::OsString, io, path::PathBuf, process::Stdio, time::Duration};
 
 use calloop::{
     Dispatcher, EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction, RegistrationToken,
@@ -32,13 +32,20 @@ mod render;
 mod teardown;
 use bindings::VtBindings;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeviceState {
+    Connected,
+    Removed,
+    Retiring,
+}
+
 struct Device {
     probe: DrmProbe,
     graphics: Dispatcher<'static, DirectDeviceSource, Session>,
     graphics_token: RegistrationToken,
     discovery_token: RegistrationToken,
     output: Option<(KmsOutputId, OutputDescription)>,
-    scanned: bool,
+    state: DeviceState,
 }
 
 enum FailedFrame {
@@ -62,9 +69,10 @@ struct Session {
         RegistrationToken,
     )>,
     device: Option<Device>,
-    target: DrmNode,
-    path: PathBuf,
-    connector: String,
+    identity: OsString,
+    candidate: Option<(rustix::fs::Dev, PathBuf)>,
+    presentation_clock: Option<rustix::time::ClockId>,
+    connector: device::ConnectorSelection,
     redraw_ping: Ping,
     flight: Option<RegistrationToken>,
     render_waiting: bool,
@@ -100,10 +108,16 @@ pub(super) fn run(
     if target.ty() != NodeType::Primary {
         return Err(io::Error::other("--drm-device requires a primary DRM node").into());
     }
+    let identity = device::identity(target.dev_id())?;
     let cursor = NativeCursor::load()?;
     let mut server = WaylandServer::new()?;
     server.set_rendering_active(false);
     server.set_input_active(false);
+    server.enable_relative_pointer();
+    server.enable_pointer_gestures();
+    server.enable_pointer_constraints();
+    server.enable_session_lock();
+    server.enable_output_power();
     let policy = FloatingPolicy::new(&mut server)?;
     let repeat_fd = policy.repeat_fd().try_clone_to_owned()?;
     let mut source = WaylandSource::bind_absolute(server, socket.clone())?;
@@ -167,9 +181,10 @@ pub(super) fn run(
         devices: None,
         input: None,
         device: None,
-        target,
-        path,
-        connector,
+        identity,
+        candidate: Some((target.dev_id(), path)),
+        presentation_clock: None,
+        connector: device::ConnectorSelection::Requested(connector),
         redraw_ping,
         flight: None,
         render_waiting: false,
@@ -234,22 +249,40 @@ pub(super) fn run(
                 })
                 .map_err(|error| error.error)?,
         );
-        let devices = Dispatcher::new(devices, |event, probes, session: &mut Session| {
+        let devices = Dispatcher::new(devices, |event, _, session: &mut Session| {
             if session.closing {
                 return;
             }
             match event {
-                DrmDeviceEvent::Added { device_id, path }
-                    if device_id == session.target.dev_id()
-                        && session.device.is_none()
-                        && session.seat.is_active() =>
-                {
-                    if let Err(error) = session.attach(probes, path) {
-                        session.fail(error);
+                DrmDeviceEvent::Added { device_id, path } => {
+                    if device::identity(device_id)
+                        .is_ok_and(|identity| identity == session.identity)
+                    {
+                        if session
+                            .device
+                            .as_ref()
+                            .is_some_and(|device| device.state == DeviceState::Connected)
+                        {
+                            session.request_detach();
+                        }
+                        session.candidate = Some((device_id, path));
+                        session.redraw_ping.ping();
                     }
                 }
-                DrmDeviceEvent::Removed { device_id } if device_id == session.target.dev_id() => {
-                    session.fail(io::Error::other("selected DRM device was removed").into())
+                DrmDeviceEvent::Removed { device_id } => {
+                    if session
+                        .candidate
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == device_id)
+                    {
+                        session.candidate = None;
+                    }
+                    if session.device.as_ref().is_some_and(|device| {
+                        device.probe.node().dev_id() == device_id
+                            && device.state == DeviceState::Connected
+                    }) {
+                        session.request_detach();
+                    }
                 }
                 _ => (),
             }
@@ -259,9 +292,9 @@ pub(super) fn run(
         handle
             .insert_source(redraw_source, |(), _, session| {
                 if !session.closing
-                    && let Err(error) = session.draw()
+                    && let Err(error) = session.maintain_device().and_then(|()| session.draw())
                 {
-                    session.fail(error);
+                    session.graphics_failed(error);
                 }
             })
             .map_err(|error| error.error)?;
@@ -365,13 +398,22 @@ impl Session {
     }
 
     fn update(&mut self, server: &mut WaylandServer, placement: bool, output: bool) -> Result<()> {
-        if let Some(graphics) = self.device.as_ref().map(|device| device.graphics.clone()) {
+        if let Some(graphics) = self
+            .device
+            .as_ref()
+            .filter(|device| device.state == DeviceState::Connected)
+            .map(|device| device.graphics.clone())
+        {
             let mut graphics = graphics.as_source_mut();
             if self.apply_output_power(graphics.device_mut(), server) {
                 self.queue_render();
             }
         }
-        let imported = if let Some(device) = &self.device {
+        let imported = if let Some(device) = self
+            .device
+            .as_ref()
+            .filter(|device| device.state == DeviceState::Connected)
+        {
             let mut graphics = device.graphics.as_source_mut();
             if graphics.device().kms().is_active() {
                 server.prepare_dmabuf_imports(graphics.device_mut().renderer())?

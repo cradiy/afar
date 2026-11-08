@@ -110,13 +110,13 @@ impl DirectDevice {
     }
 
     pub fn dmabuf_capabilities(&mut self) -> io::Result<crate::wayland::DmabufCapabilities> {
-        super::device::dmabuf_capabilities(self.renderer())
+        self.graphics.dmabuf_capabilities()
     }
 
     pub fn explicit_sync_capabilities(
         &mut self,
     ) -> io::Result<crate::wayland::ExplicitSyncCapabilities> {
-        super::device::explicit_sync_capabilities(self.renderer())
+        self.graphics.explicit_sync_capabilities()
     }
 
     /// Standard output metadata remains available without exposing mutable KMS
@@ -151,6 +151,15 @@ impl DirectDevice {
         };
         self.output = Some((id.clone(), output));
         Ok(id)
+    }
+
+    /// Physical removal ends scanout ownership. Keep this device and any GPU
+    /// completion alive until rendering finishes; do not restore vanished CRTCs.
+    pub fn unplug(&mut self) {
+        if let Some((_, output)) = &mut self.output {
+            output.close();
+        }
+        self.kms.pause();
     }
 
     pub fn remove_output(&mut self) -> Result<(), DirectDeviceError> {

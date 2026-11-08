@@ -83,6 +83,25 @@ impl DeviceRenderer {
         &mut self.renderer
     }
 
+    pub fn dmabuf_capabilities(&mut self) -> io::Result<crate::wayland::DmabufCapabilities> {
+        // The GBM fd owns the device identity. EGL device enumeration may still
+        // describe the previous card after DRM unregister and re-enumeration.
+        let node = self
+            .node
+            .node_with_type(NodeType::Render)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::Unsupported, "GBM device has no render node")
+            })?
+            .map_err(io::Error::other)?;
+        crate::wayland::DmabufCapabilities::from_renderer(self.renderer(), node)
+    }
+
+    pub fn explicit_sync_capabilities(
+        &mut self,
+    ) -> io::Result<crate::wayland::ExplicitSyncCapabilities> {
+        explicit_sync_for_node(self.dmabuf_capabilities()?.device())
+    }
+
     pub fn allocator(&mut self) -> &mut DeviceAllocator {
         &mut self.allocator
     }
@@ -130,8 +149,11 @@ pub(super) fn dmabuf_capabilities(
 pub(super) fn explicit_sync_capabilities(
     renderer: &mut GlesRenderer,
 ) -> io::Result<crate::wayland::ExplicitSyncCapabilities> {
+    explicit_sync_for_node(dmabuf_capabilities(renderer)?.device())
+}
+
+fn explicit_sync_for_node(node: DrmNode) -> io::Result<crate::wayland::ExplicitSyncCapabilities> {
     use smithay::backend::drm::DrmDeviceFd;
-    let node = dmabuf_capabilities(renderer)?.device();
     let path = node.dev_path().ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, "renderer render node has no path")
     })?;

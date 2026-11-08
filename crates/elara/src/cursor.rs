@@ -11,7 +11,7 @@ use smithay::{
         renderer::{
             element::{
                 Kind,
-                memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
+                memory::{MemoryBuffer, MemoryRenderBuffer, MemoryRenderBufferRenderElement},
             },
             gles::GlesRenderer,
         },
@@ -23,6 +23,7 @@ use smithay::{
 use crate::Result;
 
 struct Frame {
+    memory: MemoryBuffer,
     buffer: MemoryRenderBuffer,
     hotspot: (f64, f64),
     delay: Duration,
@@ -118,15 +119,16 @@ impl NativeCursor {
                     ))
                     .into());
                 }
+                let memory =
+                    MemoryBuffer::from_slice(&image.pixels_rgba, Fourcc::Argb8888, (width, height));
                 frames.push(Frame {
-                    buffer: MemoryRenderBuffer::from_slice(
-                        &image.pixels_rgba,
-                        Fourcc::Argb8888,
-                        (width, height),
+                    buffer: MemoryRenderBuffer::from_memory(
+                        memory.clone(),
                         1,
                         Transform::Normal,
                         None,
                     ),
+                    memory,
                     hotspot: (image.xhot as f64, image.yhot as f64),
                     delay: Duration::from_millis(image.delay.into()),
                 });
@@ -137,6 +139,13 @@ impl NativeCursor {
             shapes,
             current: None,
         })
+    }
+
+    pub fn clear_render_cache(&mut self) {
+        for frame in self.shapes.values_mut().flatten() {
+            frame.buffer =
+                MemoryRenderBuffer::from_memory(frame.memory.clone(), 1, Transform::Normal, None);
+        }
     }
 
     pub fn prepare(

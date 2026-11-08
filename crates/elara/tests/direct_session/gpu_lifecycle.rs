@@ -1,0 +1,131 @@
+use super::*;
+
+pub(super) fn run(
+    connection: &Connection,
+    queue: &mut EventQueue<Probe>,
+    state: &mut Probe,
+    qh: &QueueHandle<Probe>,
+    surface: &wl_surface::WlSurface,
+) {
+    let clock = state.presentation_clock;
+    let protocol_globals: HashMap<_, _> = state
+        .globals
+        .iter()
+        .filter(|(_, name)| {
+            matches!(
+                name.as_str(),
+                "zwp_linux_dmabuf_v1" | "wp_linux_drm_syncobj_manager_v1"
+            )
+        })
+        .map(|(id, name)| (*id, name.clone()))
+        .collect();
+    for round in 0..2 {
+        let old_output = state.output_generation;
+        let old_node = primary_node();
+        // Keep the old file open across rescan so recovery cannot depend on
+        // recycling the original card number. Queue rendering before removal.
+        let _old_fd =
+            File::open(std::path::Path::new("/dev/dri").join(old_node.file_name().unwrap()))
+                .unwrap();
+        surface.frame(qh, ());
+        surface.damage_buffer(0, 0, 64, 64);
+        surface.commit();
+        connection.flush().unwrap();
+        marker("REMOVE_GPU");
+        std::fs::write(old_node.join("device/remove"), b"1\n").unwrap();
+        until(connection, queue, state, |state| {
+            state.output_global.is_none()
+        });
+        assert!(
+            protocol_globals
+                .iter()
+                .all(|(id, name)| state.globals.get(id) == Some(name)),
+            "backend outage replaced a server protocol global"
+        );
+        queue
+            .roundtrip(state)
+            .unwrap_or_else(|error| client_failed(state, error));
+        assert!(
+            state.focus.is_none(),
+            "headless device retained keyboard focus"
+        );
+        let frames = state.frames;
+        let feedback = 9000 + round;
+        surface.frame(qh, ());
+        state
+            .presentation
+            .as_ref()
+            .unwrap()
+            .feedback(surface, qh, feedback);
+        surface.damage_buffer(0, 0, 64, 64);
+        surface.commit();
+        queue
+            .roundtrip(state)
+            .unwrap_or_else(|error| client_failed(state, error));
+        assert_eq!(state.frames, frames, "headless output completed a frame");
+        assert!(!state.presented.contains_key(&feedback));
+        std::fs::write("/sys/bus/pci/rescan", b"1\n").unwrap();
+        until(connection, queue, state, |state| {
+            state.output_global.is_some()
+                && state.output_generation > old_output
+                && state.output_mode.is_some()
+                && state.focus.is_some()
+                && state
+                    .globals
+                    .values()
+                    .any(|name| name == "zwp_linux_dmabuf_v1")
+        });
+        until(connection, queue, state, |state| {
+            state.frames > frames && state.presented.contains_key(&feedback)
+        });
+        assert_eq!(state.presentation_clock, clock);
+        assert_eq!(state.presentation_outputs[&feedback].len(), 1);
+        assert!(
+            state.presented[&feedback]
+                .3
+                .contains(wp_presentation_feedback::Kind::HwCompletion)
+        );
+        let before = state.keys.len();
+        let target = state.focus.unwrap();
+        marker(if round == 0 {
+            "GPU_RETURN_KEY_0"
+        } else {
+            "GPU_RETURN_KEY_1"
+        });
+        until(connection, queue, state, |state| {
+            state.keys[before..].contains(&(target, 44))
+        });
+        println!(
+            "native session: GPU removal/return round {round} {} -> {} retained clients, restored input and presented pending content",
+            old_node.display(),
+            primary_node().display()
+        );
+    }
+    surface.frame(qh, ());
+    surface.damage_buffer(0, 0, 64, 64);
+    surface.commit();
+    connection.flush().unwrap();
+    std::fs::write(primary_node().join("device/remove"), b"1\n").unwrap();
+    until(connection, queue, state, |state| {
+        state.output_global.is_none()
+    });
+    queue
+        .roundtrip(state)
+        .unwrap_or_else(|error| client_failed(state, error));
+    println!("native session: final GPU removal leaves a responsive headless session for shutdown");
+}
+
+fn primary_node() -> std::path::PathBuf {
+    std::fs::read_dir("/sys/class/drm")
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .strip_prefix("card")
+                .is_some_and(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .unwrap()
+}

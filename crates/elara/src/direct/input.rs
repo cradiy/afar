@@ -8,7 +8,7 @@ use smithay::backend::{
     session::Event as SeatEvent,
 };
 
-use super::{Session, bindings::KeyAction};
+use super::{DeviceState, Session, bindings::KeyAction};
 use crate::Result;
 
 impl Session {
@@ -29,7 +29,11 @@ impl Session {
                 if let Some((input, _)) = &self.input {
                     input.as_source_mut().seat_event(event)?;
                 }
-                if let Some(device) = &self.device {
+                if let Some(device) = self
+                    .device
+                    .as_ref()
+                    .filter(|device| device.state == DeviceState::Connected)
+                {
                     device
                         .graphics
                         .as_source_mut()
@@ -38,7 +42,11 @@ impl Session {
                 }
             }
             SeatEvent::ActivateSession => {
-                if let Some(device) = &self.device {
+                if let Some(device) = self
+                    .device
+                    .as_ref()
+                    .filter(|device| device.state == DeviceState::Connected)
+                {
                     let wake = device
                         .graphics
                         .as_source_mut()
@@ -48,8 +56,7 @@ impl Session {
                         self.queue_render();
                     }
                 } else {
-                    let devices = self.devices.as_ref().unwrap().0.clone();
-                    self.attach(devices.as_source_mut().probes_mut(), self.path.clone())?;
+                    self.attach_available()?;
                 }
                 if let Some((input, _)) = &self.input {
                     input.as_source_mut().seat_event(event)?;
@@ -86,7 +93,8 @@ impl Session {
     pub(super) fn activate_input(&mut self, server: &mut WaylandServer) {
         self.active = self.seat.is_active()
             && self.device.as_ref().is_some_and(|device| {
-                device.output.is_some()
+                device.state == DeviceState::Connected
+                    && device.output.is_some()
                     && device.graphics.as_source_mut().device().kms().is_active()
             });
         server.set_input_active(self.active);
@@ -145,6 +153,9 @@ impl Session {
                 KeyAction::Consume => return Ok(()),
                 KeyAction::Forward => (),
             }
+        }
+        if !self.active {
+            return Ok(());
         }
         let source = self.wayland.clone();
         let mut source = source.as_source_mut();

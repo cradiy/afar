@@ -280,7 +280,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Probe {
                         .as_chunks::<4>()
                         .0
                         .iter()
-                        .all(|state| matches!(u32::from_ne_bytes(*state), 1..=4))
+                        .all(|state| matches!(u32::from_ne_bytes(*state), 1..=4 | 9))
                 );
                 probe.active = states.as_chunks::<4>().0.iter().any(|state| {
                     u32::from_ne_bytes(*state) == xdg_toplevel::State::Activated as u32

@@ -3,7 +3,7 @@ use std::io;
 use calloop::timer::{TimeoutAction, Timer};
 use smithay::backend::renderer::Color32F;
 
-use super::{FailedFrame, Session};
+use super::{DeviceState, FailedFrame, Session};
 use crate::Result;
 
 impl Session {
@@ -51,6 +51,11 @@ impl Session {
         match self.handle.insert_source(completion, |frame, _, session| {
             assert!(session.flight.take().is_some());
             let graphics = session.device.as_ref().unwrap().graphics.clone();
+            if session.device.as_ref().unwrap().state != DeviceState::Connected {
+                drop(frame);
+                session.redraw_ping.ping();
+                return;
+            }
             let progress = graphics.as_source_mut().device_mut().gpu_ready(frame);
             match progress {
                 Ok(progress) => {
@@ -59,7 +64,7 @@ impl Session {
                         session.queue_render();
                     }
                 }
-                Err(error) => session.fail(error.into()),
+                Err(error) => session.graphics_failed(error.into()),
             }
         }) {
             Ok(token) => self.flight = Some(token),

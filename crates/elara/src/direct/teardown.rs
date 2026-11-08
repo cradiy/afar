@@ -1,4 +1,4 @@
-use super::{FailedFrame, Session};
+use super::{DeviceState, FailedFrame, Session};
 use crate::Result;
 
 impl Session {
@@ -37,8 +37,10 @@ impl Session {
         self.cursor = None;
         if let Some(device) = self.device.take() {
             device.probe.stop();
-            self.handle.remove(device.discovery_token);
-            self.handle.remove(device.graphics_token);
+            if device.state != DeviceState::Retiring {
+                self.handle.remove(device.discovery_token);
+                self.handle.remove(device.graphics_token);
+            }
             drop(device);
         }
         if let Some((input, token)) = self.input.take() {

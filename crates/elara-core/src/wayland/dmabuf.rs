@@ -15,7 +15,7 @@ use smithay::{
         compositor::{Barrier, BufferAssignment, SurfaceAttributes, add_blocker, with_states},
         dmabuf::{
             DmabufFeedback, DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState,
-            ImportNotifier, get_dmabuf,
+            ImportNotifier, SurfaceDmabufFeedbackState, get_dmabuf,
         },
     },
 };
@@ -57,7 +57,6 @@ impl DmabufCapabilities {
 
 struct Backend {
     capabilities: DmabufCapabilities,
-    global: DmabufGlobal,
 }
 struct Pending {
     buffer: Dmabuf,
@@ -69,6 +68,7 @@ struct Pending {
 pub(super) struct DmabufIntegration {
     state: DmabufState,
     backend: Option<Backend>,
+    global: Option<DmabufGlobal>,
     pending: HashMap<WeakDmabuf, Pending>,
 }
 impl DmabufIntegration {
@@ -94,44 +94,55 @@ impl Default for DmabufIntegration {
         Self {
             state: DmabufState::new(),
             backend: None,
+            global: None,
             pending: HashMap::new(),
         }
     }
 }
 
 impl WaylandServer {
-    /// Publishes linux-dmabuf v6 for this renderer. Replacement requires explicit
-    /// withdrawal. The owner must prepare imports after dispatch, before drawing.
+    /// Installs a verified import backend. The linux-dmabuf v6 global stays
+    /// stable across backend outages; replacement updates existing feedback.
+    /// The owner prepares imports after dispatch, before drawing.
     pub fn enable_dmabuf(&mut self, capabilities: DmabufCapabilities) -> bool {
         if !self.accepting_clients || self.state.dmabuf.backend.is_some() {
             return false;
         }
-        let global = self
-            .state
-            .dmabuf
-            .state
-            .create_global_with_default_feedback::<State>(
-                &self.display.handle(),
-                &capabilities.feedback,
+        if let Some(global) = self.state.dmabuf.global {
+            self.state
+                .dmabuf
+                .state
+                .set_default_feedback(&global, &capabilities.feedback);
+            for surface in self.surfaces() {
+                with_states(surface, |states| {
+                    if let Some(feedback) = SurfaceDmabufFeedbackState::from_states(states) {
+                        feedback.set_feedback(&capabilities.feedback);
+                    }
+                });
+            }
+        } else {
+            self.state.dmabuf.global = Some(
+                self.state
+                    .dmabuf
+                    .state
+                    .create_global_with_default_feedback::<State>(
+                        &self.display.handle(),
+                        &capabilities.feedback,
+                    ),
             );
-        self.state.dmabuf.backend = Some(Backend {
-            capabilities,
-            global,
-        });
+        }
+        self.state.dmabuf.backend = Some(Backend { capabilities });
         true
     }
 
-    /// Withdraws future imports. Accepted buffers and in-flight scene snapshots
-    /// keep their own resources; retiring those still needs the renderer's fences.
+    /// Stops imports while retaining the protocol entry point and last verified
+    /// feedback. Accepted buffers and in-flight snapshots retain their resources;
+    /// the owner still retires GPU work before destroying its renderer.
     pub fn disable_dmabuf(&mut self) -> bool {
-        let Some(backend) = self.state.dmabuf.backend.take() else {
+        if self.state.dmabuf.backend.take().is_none() {
             return false;
-        };
-        self.withdraw_explicit_sync();
-        self.state
-            .dmabuf
-            .state
-            .destroy_global::<State>(&self.display.handle(), backend.global);
+        }
+        self.suspend_explicit_sync();
         for (_, pending) in self.state.dmabuf.pending.drain() {
             pending.notifier.failed();
         }
@@ -205,7 +216,7 @@ impl DmabufHandler for State {
             notifier.failed();
             return;
         };
-        if *global != backend.global
+        if Some(*global) != self.dmabuf.global
             || !backend.capabilities.formats.contains(&buffer.format())
             || self.dmabuf.pending.len() == MAX_PENDING_IMPORTS
             || notifier

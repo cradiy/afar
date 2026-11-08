@@ -48,6 +48,8 @@ mod dnd;
 mod fifo;
 #[path = "direct_session/gestures.rs"]
 mod gestures;
+#[path = "direct_session/gpu_lifecycle.rs"]
+mod gpu_lifecycle;
 #[path = "direct_session/idle.rs"]
 mod idle;
 #[path = "direct_session/keyboard_repeat.rs"]
@@ -111,7 +113,7 @@ fn broker(listener: UnixListener, resumed: Arc<AtomicUsize>) {
             }
             3 => {
                 let path = std::str::from_utf8(&body[2..body.len() - 1]).unwrap();
-                assert!(path == "/dev/dri/card0" || path.starts_with("/dev/input/event"));
+                assert!(path.starts_with("/dev/dri/card") || path.starts_with("/dev/input/event"));
                 let file = OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -192,6 +194,9 @@ struct Probe {
     power: output_power::Power,
     lock_test: session_lock::LockState,
     output_mode: Option<(i32, i32)>,
+    output_global: Option<u32>,
+    output_generation: usize,
+    globals: HashMap<u32, String>,
     window_bounds: HashMap<u32, (i32, i32)>,
     compositor: Option<wl_compositor::WlCompositor>,
     subcompositor: Option<wl_subcompositor::WlSubcompositor>,
@@ -235,12 +240,22 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
+        if let wl_registry::Event::GlobalRemove { name } = event {
+            state.globals.remove(&name);
+            if state.output_global == Some(name) {
+                state.output_global = None;
+                state.output_mode = None;
+                state.lock_test.output.take().unwrap().release();
+            }
+            return;
+        }
         if let wl_registry::Event::Global {
             name,
             interface,
             version,
         } = event
         {
+            state.globals.insert(name, interface.clone());
             match interface.as_str() {
                 "ext_output_image_capture_source_manager_v1" => {
                     assert_eq!(version, 1);
@@ -294,6 +309,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                     state.presentation = Some(registry.bind(name, 2, qh, ()));
                 }
                 "wl_output" => {
+                    state.output_generation += 1;
+                    state.output_global = Some(name);
                     state.lock_test.output = Some(registry.bind(name, 4, qh, ()));
                 }
                 "wl_compositor" => {
@@ -599,6 +616,15 @@ delegate_noop!(Probe: wl_subsurface::WlSubsurface);
 delegate_noop!(Probe: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
 delegate_noop!(Probe: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
 
+fn client_failed(state: &Probe, error: impl std::fmt::Debug) -> ! {
+    let diagnostic = state
+        .diagnostic
+        .as_ref()
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .unwrap_or_default();
+    panic!("native client failed: {error:?}\n{diagnostic}");
+}
+
 fn until(
     connection: &Connection,
     queue: &mut EventQueue<Probe>,
@@ -607,7 +633,9 @@ fn until(
 ) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        queue.dispatch_pending(state).unwrap();
+        queue
+            .dispatch_pending(state)
+            .unwrap_or_else(|error| client_failed(state, error));
         if predicate(state) {
             return;
         }
@@ -630,7 +658,9 @@ fn until(
             state.buttons,
             state.released_buttons
         );
-        connection.flush().unwrap();
+        connection
+            .flush()
+            .unwrap_or_else(|error| client_failed(state, error));
         if let Some(guard) = queue.prepare_read() {
             let mut fds = [PollFd::new(connection, PollFlags::IN)];
             poll(
@@ -642,7 +672,9 @@ fn until(
             )
             .unwrap();
             if fds[0].revents().contains(PollFlags::IN) {
-                guard.read().unwrap();
+                guard
+                    .read()
+                    .unwrap_or_else(|error| client_failed(state, error));
             }
         }
     }
@@ -1191,25 +1223,19 @@ fn main() {
     println!("native session: locked seat resume, unlock and physical keyboard indicators passed");
     output_power::lock_while_dark(&connection, &mut queue, &mut state, &qh);
     idle::run(&connection, &mut queue, &mut state, &windows[1].0, &qh);
-    let removed = std::env::var("ELARA_NATIVE_REMOVE_GPU").as_deref() == Ok("1");
-    if removed {
-        marker("REMOVE_GPU");
-        // The guest's virtio GPU is not QMP-hotpluggable. PCI removal still
-        // exercises the kernel's real DRM unregister and udev removal path.
-        std::fs::write("/sys/class/drm/card0/device/remove", b"1\n").unwrap();
-    } else {
-        rustix::process::kill_process(
-            rustix::process::Pid::from_raw(child.0.id() as i32).unwrap(),
-            rustix::process::Signal::TERM,
-        )
-        .unwrap();
+    if std::env::var("ELARA_NATIVE_REMOVE_GPU").as_deref() == Ok("1") {
+        gpu_lifecycle::run(&connection, &mut queue, &mut state, &qh, &windows[1].0);
     }
+    rustix::process::kill_process(
+        rustix::process::Pid::from_raw(child.0.id() as i32).unwrap(),
+        rustix::process::Signal::TERM,
+    )
+    .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(status) = child.0.try_wait().unwrap() {
-            assert_eq!(
+            assert!(
                 status.success(),
-                !removed,
                 "unexpected native session status: {status}"
             );
             break;
@@ -1221,17 +1247,9 @@ fn main() {
         thread::sleep(Duration::from_millis(10));
     }
     let error = std::fs::read_to_string(&error_path).unwrap();
-    if removed {
-        assert!(
-            error.contains("selected DRM device was removed"),
-            "unexpected device removal failure: {error}"
-        );
-        assert!(
-            !error.contains("panicked"),
-            "device removal panicked: {error}"
-        );
-        println!("native session: GPU removal retires graphics, input and seat leases");
-    } else if std::env::var_os("ELARA_NATIVE_INPUT_METHOD").is_none() {
+    if std::env::var_os("ELARA_NATIVE_INPUT_METHOD").is_none()
+        && std::env::var("ELARA_NATIVE_REMOVE_GPU").as_deref() != Ok("1")
+    {
         assert!(error.is_empty(), "native session emitted errors: {error}");
     }
     assert!(

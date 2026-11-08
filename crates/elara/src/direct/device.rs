@@ -1,26 +1,90 @@
-use std::{io, path::PathBuf, time::Duration};
+use std::{ffi::OsString, io, path::PathBuf, time::Duration};
+
+use rustix::fs::Dev;
 
 use calloop::Dispatcher;
 use elara_core::{
-    backend::{DrmDeviceProbes, DrmOutputError, DrmOutputEvent, DrmOutputSnapshot, DrmProbeKind},
+    backend::{
+        DrmConnector, DrmDeviceProbes, DrmOutputError, DrmOutputEvent, DrmOutputSnapshot,
+        DrmProbeKind,
+    },
     composition::OutputGeometry,
     wayland::{OutputConfiguration, OutputDescription},
 };
 use smithay::{
     backend::input::InputTime,
-    reexports::drm::control::{ModeTypeFlags, connector},
+    reexports::{
+        drm::control::{ModeTypeFlags, connector},
+        udev,
+    },
     utils::Transform,
 };
 
-use super::{Device, Session};
+use super::{Device, DeviceState, Session};
 use crate::Result;
 
+pub(super) enum ConnectorSelection {
+    Requested(String),
+    Named(String),
+    Single,
+}
+
+impl ConnectorSelection {
+    fn select<'a>(&mut self, snapshot: &'a DrmOutputSnapshot) -> Result<Option<&'a DrmConnector>> {
+        match self {
+            Self::Requested(name) => {
+                let connector = snapshot
+                    .connectors()
+                    .iter()
+                    .find(|connector| &connector.name == name)
+                    .ok_or_else(|| {
+                        io::Error::other(format!(
+                            "connector {name} not found; available: {}",
+                            snapshot
+                                .connectors()
+                                .iter()
+                                .map(|connector| connector.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ))
+                    })?;
+                // Kernel connector names can change on re-enumeration. Only a
+                // one-port device permits selection without a stable port ID.
+                *self = if snapshot.connectors().len() == 1 {
+                    Self::Single
+                } else {
+                    Self::Named(name.clone())
+                };
+                Ok(Some(connector))
+            }
+            Self::Named(name) => Ok(snapshot
+                .connectors()
+                .iter()
+                .find(|connector| &connector.name == name)),
+            Self::Single => Ok(if snapshot.connectors().len() == 1 {
+                snapshot.connectors().first()
+            } else {
+                None
+            }),
+        }
+    }
+}
+
 impl Session {
-    pub(super) fn attach(&mut self, probes: &mut DrmDeviceProbes, path: PathBuf) -> Result<()> {
-        let (probe, discovery, graphics) =
-            probes.open_device(&mut self.seat, self.target.dev_id(), &path)?;
+    pub(super) fn attach(
+        &mut self,
+        probes: &mut DrmDeviceProbes,
+        device_id: Dev,
+        path: PathBuf,
+    ) -> Result<()> {
+        let (probe, discovery, graphics) = probes.open_device(&mut self.seat, device_id, &path)?;
         let graphics = Dispatcher::new(graphics, |event, device, session: &mut Session| {
-            if session.closing {
+            if session.closing
+                || session
+                    .device
+                    .as_ref()
+                    .is_none_or(|device| device.state != DeviceState::Connected)
+            {
                 return;
             }
             let source = session.wayland.clone();
@@ -43,7 +107,7 @@ impl Session {
                 Ok(())
             })();
             if let Err(error) = result {
-                session.fail(error);
+                session.graphics_failed(error);
             }
         });
         let graphics_token = match self.handle.register_dispatcher(graphics.clone()) {
@@ -57,7 +121,12 @@ impl Session {
             match self
                 .handle
                 .insert_source(discovery, |event, snapshot, session| {
-                    if session.closing {
+                    if session.closing
+                        || session.device.as_ref().is_none_or(|device| {
+                            device.state != DeviceState::Connected
+                                || &device.probe != snapshot.probe()
+                        })
+                    {
                         return;
                     }
                     match event {
@@ -85,18 +154,24 @@ impl Session {
             graphics_token,
             discovery_token,
             output: None,
-            scanned: false,
+            state: DeviceState::Connected,
         });
         let device = self.device.as_ref().unwrap();
         let mut graphics = device.graphics.as_source_mut();
         let mut source = self.wayland.as_source_mut();
         let server = source.server_mut();
-        server.enable_presentation(graphics.device().kms().presentation_clock()?);
-        server.enable_relative_pointer();
-        server.enable_pointer_gestures();
-        server.enable_pointer_constraints();
-        server.enable_session_lock();
-        server.enable_output_power();
+        let clock = graphics.device().kms().presentation_clock()?;
+        if let Some(previous) = self.presentation_clock {
+            if previous != clock {
+                return Err(io::Error::other(
+                    "replacement DRM device changed the presentation clock",
+                )
+                .into());
+            }
+        } else {
+            server.enable_presentation(clock);
+            self.presentation_clock = Some(clock);
+        }
         match graphics.device_mut().enable_output_capture(server) {
             Ok(()) => (),
             Err(error) if error.kind() == io::ErrorKind::Unsupported => {
@@ -127,29 +202,103 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn outputs(&mut self, snapshot: &DrmOutputSnapshot) -> Result<()> {
-        let selected = self.device.as_mut().unwrap();
-        if &selected.probe != snapshot.probe() {
+    pub(super) fn attach_available(&mut self) -> Result<()> {
+        if self.device.is_some() || !self.seat.is_active() {
             return Ok(());
         }
-        let connector = snapshot
-            .connectors()
-            .iter()
-            .find(|connector| connector.name == self.connector);
-        if connector.is_none() && !selected.scanned {
-            return Err(io::Error::other(format!(
-                "connector {} not found; available: {}",
-                self.connector,
-                snapshot
-                    .connectors()
-                    .iter()
-                    .map(|c| c.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ))
-            .into());
+        if let Some((id, path)) = self.candidate.take() {
+            let devices = self.devices.as_ref().unwrap().0.clone();
+            self.attach(devices.as_source_mut().probes_mut(), id, path)?;
         }
-        selected.scanned = true;
+        Ok(())
+    }
+
+    pub(super) fn graphics_failed(&mut self, error: Box<dyn std::error::Error>) {
+        let mut cause: Option<&dyn std::error::Error> = Some(error.as_ref());
+        while let Some(current) = cause {
+            if current.downcast_ref::<io::Error>().is_some_and(|error| {
+                rustix::io::Errno::from_io_error(error) == Some(rustix::io::Errno::NODEV)
+            }) && self.device.is_some()
+            {
+                self.request_detach();
+                return;
+            }
+            cause = current.source();
+        }
+        self.fail(error);
+    }
+
+    pub(super) fn request_detach(&mut self) {
+        self.device.as_mut().unwrap().state = DeviceState::Removed;
+        self.active = false;
+        self.redraw_ping.ping();
+    }
+
+    fn detach(&mut self) -> Result<()> {
+        self.active = false;
+        self.bindings.pause();
+        self.cancel_cursor_timer();
+        self.render_waiting = false;
+        let device = self.device.as_mut().unwrap();
+        device.state = DeviceState::Retiring;
+        self.devices
+            .as_ref()
+            .unwrap()
+            .0
+            .as_source_mut()
+            .probes_mut()
+            .retire(&device.probe);
+        self.handle.remove(device.discovery_token);
+        self.handle.remove(device.graphics_token);
+        device.graphics.as_source_mut().device_mut().unplug();
+        let mut source = self.wayland.as_source_mut();
+        let server = source.server_mut();
+        server.set_input_active(false);
+        server.set_rendering_active(false);
+        server.remove_output();
+        server.disable_output_capture();
+        server.disable_dmabuf();
+        server.flush()?;
+        self.redraw_ping.ping();
+        Ok(())
+    }
+
+    pub(super) fn maintain_device(&mut self) -> Result<()> {
+        if self
+            .device
+            .as_ref()
+            .is_some_and(|device| device.state == DeviceState::Removed)
+        {
+            self.detach()?;
+        }
+        if self
+            .device
+            .as_ref()
+            .is_some_and(|device| device.state == DeviceState::Retiring)
+            && self.flight.is_none()
+        {
+            let device = self.device.take().unwrap();
+            let mut graphics = device.graphics.as_source_mut();
+            let mut source = self.wayland.as_source_mut();
+            source
+                .server_mut()
+                .clear_render_cache(graphics.device_mut().renderer())?;
+            source.server_mut().release_explicit_sync_device();
+            self.cursor.as_mut().unwrap().clear_render_cache();
+            drop(graphics);
+            drop(device);
+        }
+        self.attach_available()
+    }
+
+    pub(super) fn outputs(&mut self, snapshot: &DrmOutputSnapshot) -> Result<()> {
+        let Some(selected) = self.device.as_mut() else {
+            return Ok(());
+        };
+        if selected.state != DeviceState::Connected || &selected.probe != snapshot.probe() {
+            return Ok(());
+        }
+        let connector = self.connector.select(snapshot)?;
         let graphics = selected.graphics.clone();
         let mut graphics = graphics.as_source_mut();
         let device = graphics.device_mut();
@@ -236,4 +385,11 @@ fn same_description(a: &OutputDescription, b: &OutputDescription) -> bool {
         && a.physical.make == b.physical.make
         && a.physical.model == b.physical.model
         && a.physical.serial_number == b.physical.serial_number
+}
+
+pub(super) fn identity(device_id: Dev) -> io::Result<OsString> {
+    udev::Device::from_devnum(udev::DeviceType::Character, device_id)?
+        .property_value("ID_PATH")
+        .map(OsString::from)
+        .ok_or_else(|| io::Error::other("selected DRM device has no udev ID_PATH"))
 }

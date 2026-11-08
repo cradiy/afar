@@ -50,8 +50,8 @@ struct Wait {
 
 struct Backend {
     protocol: DrmSyncobjState,
-    node: DrmNode,
-    advertised: bool,
+    node: Option<DrmNode>,
+    enabled: bool,
 }
 
 pub(super) struct SyncobjIntegration {
@@ -120,8 +120,8 @@ impl SyncobjIntegration {
 }
 
 impl WaylandServer {
-    /// Publishes explicit synchronization only alongside a matching DMA-BUF backend.
-    /// Previously bound objects keep their timelines during capability withdrawal.
+    /// Installs explicit synchronization alongside a matching DMA-BUF backend.
+    /// Its global and timeline identities survive backend suspension.
     pub fn enable_explicit_sync(&mut self, capabilities: ExplicitSyncCapabilities) -> bool {
         if !self.accepting_clients
             || self
@@ -129,40 +129,53 @@ impl WaylandServer {
                 .syncobj
                 .backend
                 .as_ref()
-                .is_some_and(|backend| backend.advertised)
+                .is_some_and(|backend| backend.enabled)
             || self.state.dmabuf.device() != Some(capabilities.node)
         {
             return false;
         }
         let integration = &mut self.state.syncobj;
         if let Some(backend) = &mut integration.backend {
-            assert_eq!(
-                backend.node, capabilities.node,
-                "live explicit-sync timelines belong to one backend device"
-            );
-            backend.protocol.republish::<State>(&self.display.handle());
-            backend.advertised = true;
+            if let Some(node) = backend.node {
+                assert_eq!(
+                    node, capabilities.node,
+                    "live explicit-sync timelines belong to one backend device"
+                );
+            } else {
+                backend.protocol.update_device(capabilities.device);
+                backend.node = Some(capabilities.node);
+            }
+            backend.enabled = true;
         } else {
             integration.backend = Some(Backend {
                 protocol: DrmSyncobjState::new::<State>(
                     &self.display.handle(),
                     capabilities.device,
                 ),
-                node: capabilities.node,
-                advertised: true,
+                node: Some(capabilities.node),
+                enabled: true,
             });
         }
         true
     }
 
-    pub(super) fn withdraw_explicit_sync(&mut self) {
-        if let Some(backend) = &mut self.state.syncobj.backend
-            && backend.advertised
-        {
-            self.display
-                .handle()
-                .remove_global::<State>(backend.protocol.global());
-            backend.advertised = false;
+    /// Release a physically removed renderer's timeline device after its GPU
+    /// work retires. Timeline fds and pending acquire waits remain client-owned.
+    /// Stop DMA-BUF imports first; a later backend reimports the existing timelines.
+    pub fn release_explicit_sync_device(&mut self) {
+        assert!(
+            self.state.dmabuf.device().is_none(),
+            "stop DMA-BUF imports before retiring its device"
+        );
+        if let Some(backend) = &mut self.state.syncobj.backend {
+            let _closed = backend.protocol.close_device();
+            backend.node = None;
+        }
+    }
+
+    pub(super) fn suspend_explicit_sync(&mut self) {
+        if let Some(backend) = &mut self.state.syncobj.backend {
+            backend.enabled = false;
         }
     }
 
