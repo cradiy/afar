@@ -10,7 +10,7 @@ publish = false
 [workspace.dependencies]
 clap = { version = "4.6.7", features = ["derive"] }
 calloop = { version = "0.14.5", features = ["signals"] }
-smithay = { git = "https://github.com/cradiy/smithay.git", rev = "c9fd5fbfc0b4a0eef34a080b5fa91cd57b2597b4", default-features = false, features = ["wayland_frontend", "renderer_pixman", "backend_winit_wayland", "backend_drm", "backend_gbm", "backend_udev", "backend_session_libseat", "desktop", "xwayland"] }
+smithay = { git = "https://github.com/cradiy/smithay.git", rev = "c132fe8e9d781511f01ca8baa2f79310a9fd724f", default-features = false, features = ["wayland_frontend", "renderer_pixman", "backend_winit_wayland", "backend_drm", "backend_gbm", "backend_udev", "backend_session_libseat", "desktop", "xwayland"] }
 rustix = { version = "1.1.6", features = ["event", "fs", "net", "process", "time"] }
 getrandom = "0.4.3"
 wayland-client = "0.31.15"

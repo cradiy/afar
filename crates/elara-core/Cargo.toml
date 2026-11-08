@@ -6,11 +6,16 @@ publish.workspace = true
 
 [features]
 nested-runtime-tests = []
+kms-runtime-tests = []
 
 [[test]]
 name = "nested_output"
 harness = false
 required-features = ["nested-runtime-tests"]
+
+[[test]]
+name = "kms_output"
+required-features = ["kms-runtime-tests"]
 
 [dependencies]
 smithay.workspace = true
