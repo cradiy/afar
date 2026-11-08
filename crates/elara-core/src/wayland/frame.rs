@@ -18,11 +18,11 @@ use smithay::{
 
 use super::{CursorImage, ObjectId, PopupId, WaylandServer, WindowId, WlSurface};
 
-#[derive(Debug, PartialEq, Eq)]
-enum FrameOwner {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum FrameOwner {
     Unmanaged,
     Lock(ObjectId, ObjectId),
-    Window(WindowId),
+    Window(WindowId, u64),
     Cursor(ObjectId),
     Popup(PopupId),
     InputPopup(super::input_method::InputPopupId),
@@ -181,7 +181,7 @@ fn mapped(states: &SurfaceData) -> bool {
         .is_some_and(|state| state.lock().unwrap().buffer().is_some())
 }
 
-fn frame_owner(server: &WaylandServer, surface: &WlSurface) -> Option<FrameOwner> {
+pub(super) fn frame_owner(server: &WaylandServer, surface: &WlSurface) -> Option<FrameOwner> {
     let mut current = surface.clone();
     let mut owner = FrameOwner::Unmanaged;
     loop {
@@ -203,7 +203,7 @@ fn frame_owner(server: &WaylandServer, surface: &WlSurface) -> Option<FrameOwner
                     .windows
                     .get(&current.id())
                     .filter(|window| window.is_mapped())?;
-                owner = FrameOwner::Window(window.id().clone());
+                owner = FrameOwner::Window(window.id().clone(), window.mapping_order().unwrap());
             }
             Some(XDG_POPUP_ROLE) => {
                 let popup = server.state.popups.get(&current.id())?;

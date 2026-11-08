@@ -65,6 +65,7 @@ impl WaylandServer {
         }
         self.state.input_activity = activity;
         if !active {
+            self.state.idle.clear_visibility();
             self.state.cancel_input();
         }
     }
@@ -76,6 +77,7 @@ impl WaylandServer {
             return;
         }
         self.state.input_activity = InputActivity::Closed;
+        self.state.idle.clear_visibility();
         self.state.cancel_input();
     }
 }

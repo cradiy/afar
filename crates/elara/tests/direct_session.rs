@@ -203,6 +203,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
         } = event
         {
             match interface.as_str() {
+                "zwp_idle_inhibit_manager_v1" => {
+                    assert_eq!(version, 1);
+                    state.idle.inhibit = Some(registry.bind(name, 1, qh, ()));
+                }
                 "ext_idle_notifier_v1" => {
                     assert_eq!(version, 2);
                     state.idle.manager = Some(registry.bind(name, 2, qh, ()));
@@ -889,7 +893,7 @@ fn main() {
     wait_keyboard_led("numlock", false);
     locked.finish(&connection, &mut queue, &mut state);
     println!("native session: locked seat resume, unlock and physical keyboard indicators passed");
-    idle::run(&connection, &mut queue, &mut state, &qh);
+    idle::run(&connection, &mut queue, &mut state, &windows[1].0, &qh);
     let removed = std::env::var("ELARA_NATIVE_REMOVE_GPU").as_deref() == Ok("1");
     if removed {
         marker("REMOVE_GPU");

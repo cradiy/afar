@@ -73,6 +73,7 @@ mod xwm;
 
 pub use dmabuf::DmabufCapabilities;
 pub use frame::FrameCallbacks;
+pub use idle::SceneVisibility;
 pub use keyboard::KeyboardAction;
 pub use output::{OutputConfiguration, OutputDescription, OutputModeSet};
 pub use pointer::CursorImage;
@@ -316,6 +317,7 @@ impl WaylandServer {
                 .refresh_pointer(smithay::backend::input::InputTime::now());
         }
         self.state.refresh_cursor_output();
+        self.refresh_idle_inhibition();
         self.state.idle.refresh()?;
         self.transport
             .flush(&mut self.display.handle().backend_handle())?;
@@ -340,6 +342,7 @@ impl WaylandServer {
             backend.kill_client(id, DisconnectReason::ConnectionClosed);
         }
         self.retire_disconnected_clients()?;
+        self.refresh_idle_inhibition();
         self.state.idle.refresh()
     }
 
@@ -530,6 +533,7 @@ impl CompositorHandler for State {
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
+        self.idle.forget_inhibiting_surface(&surface.id());
         self.syncobj.retire_surface(surface);
         self.retire_output_surface(surface);
         self.surfaces.remove(&surface.id());

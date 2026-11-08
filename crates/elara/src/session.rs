@@ -9,7 +9,7 @@ use elara_core::{
     backend::{FrameCompletion, NestedOutput, OutputSchedule, UnexportableFrame},
     wayland::{
         CursorImage, FrameCallbacks, OutputConfiguration, OutputDescription, SceneElement,
-        WaylandServer, WaylandSource, XWaylandEvent, XWaylandOptions,
+        SceneVisibility, WaylandServer, WaylandSource, XWaylandEvent, XWaylandOptions,
     },
 };
 use smithay::{
@@ -26,6 +26,7 @@ use crate::{Result, input_method::InputMethod};
 struct Frame {
     _elements: Vec<SceneElement<GlesRenderer>>,
     callbacks: Vec<FrameCallbacks>,
+    visibility: Option<SceneVisibility>,
     submitted: bool,
 }
 
@@ -335,6 +336,7 @@ impl Session {
                         Frame {
                             _elements: elements,
                             callbacks: Vec::new(),
+                            visibility: None,
                             submitted: false,
                         },
                     )?;
@@ -343,12 +345,14 @@ impl Session {
             }
         };
         let callbacks = server.capture_scene_frame_callbacks(&frame.states);
+        let visibility = server.capture_scene_visibility(&frame.states);
         drop(source);
         self.retain_frame(
             frame.sync,
             Frame {
                 _elements: elements,
                 callbacks,
+                visibility,
                 submitted: frame.submitted,
             },
         )
@@ -381,6 +385,17 @@ impl Session {
             "one admitted frame owns its completion source"
         );
         if !self.closing {
+            if let Some(visibility) = frame.visibility {
+                let result = {
+                    let mut source = self.wayland.as_source_mut();
+                    let server = source.server_mut();
+                    server.present_scene_visibility(visibility);
+                    server.flush()
+                };
+                if let Err(error) = result {
+                    self.fail(error.into());
+                }
+            }
             if frame.submitted {
                 if let Err(error) = self.send_callbacks(frame.callbacks) {
                     self.fail(error);

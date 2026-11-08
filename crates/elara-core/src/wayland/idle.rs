@@ -16,10 +16,13 @@ use smithay::{
         },
         wayland_server::{Client, DataInit, DisplayHandle, New, backend::ClientId},
     },
-    wayland::{Dispatch2, GlobalDispatch2},
+    wayland::{Dispatch2, GlobalDispatch2, idle_inhibit::IdleInhibitManagerState},
 };
 
 use super::{InputActivity, ObjectId, Resource, State, WaylandServer};
+
+mod inhibit;
+pub use inhibit::SceneVisibility;
 
 const MAX_NOTIFICATIONS: usize = 512;
 pub(super) const MAX_CLIENT_NOTIFICATIONS: usize = 128;
@@ -29,11 +32,16 @@ pub(super) struct Idle {
     notifications: HashMap<ObjectId, Notification>,
     activity: bool,
     armed: Option<Instant>,
+    inhibitors: HashMap<ObjectId, usize>,
+    visibility: Option<SceneVisibility>,
+    inhibited: bool,
+    _inhibit: IdleInhibitManagerState,
 }
 
 struct Notification {
     resource: notification::ExtIdleNotificationV1,
     timeout: Duration,
+    input_only: bool,
     deadline: Option<Instant>,
 }
 
@@ -52,11 +60,30 @@ impl Idle {
             notifications: HashMap::new(),
             activity: false,
             armed: None,
+            inhibitors: HashMap::new(),
+            visibility: None,
+            inhibited: false,
+            _inhibit: IdleInhibitManagerState::new::<State>(display),
         })
     }
 
     pub(super) fn activity(&mut self) {
         self.activity |= !self.notifications.is_empty();
+    }
+
+    fn set_inhibited(&mut self, inhibited: bool) {
+        if self.inhibited == inhibited {
+            return;
+        }
+        self.inhibited = inhibited;
+        if !inhibited {
+            let now = Instant::now();
+            for notification in self.notifications.values_mut() {
+                if !notification.input_only && notification.deadline.is_some() {
+                    notification.deadline = Some(now + notification.timeout);
+                }
+            }
+        }
     }
 
     pub(super) fn refresh(&mut self) -> io::Result<()> {
@@ -75,6 +102,9 @@ impl Idle {
         }
         let mut next = None;
         for notification in self.notifications.values_mut() {
+            if self.inhibited && !notification.input_only {
+                continue;
+            }
             if let Some(deadline) = notification.deadline {
                 if deadline <= now {
                     notification.resource.idled();
@@ -144,10 +174,12 @@ impl Dispatch2<notifier::ExtIdleNotifierV1, State> for Manager {
         display: &DisplayHandle,
         data: &mut DataInit<'_, State>,
     ) {
-        let (id, timeout, seat) = match request {
-            notifier::Request::GetIdleNotification { id, timeout, seat }
-            | notifier::Request::GetInputIdleNotification { id, timeout, seat } => {
-                (id, timeout, seat)
+        let (id, timeout, seat, input_only) = match request {
+            notifier::Request::GetIdleNotification { id, timeout, seat } => {
+                (id, timeout, seat, false)
+            }
+            notifier::Request::GetInputIdleNotification { id, timeout, seat } => {
+                (id, timeout, seat, true)
             }
             notifier::Request::Destroy => return,
             _ => unreachable!(),
@@ -178,6 +210,7 @@ impl Dispatch2<notifier::ExtIdleNotifierV1, State> for Manager {
             Notification {
                 resource,
                 timeout,
+                input_only,
                 deadline: Some(Instant::now() + timeout),
             },
         );

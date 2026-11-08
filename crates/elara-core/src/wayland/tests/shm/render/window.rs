@@ -5,6 +5,7 @@ use super::*;
 
 mod activation;
 mod data_device;
+mod idle_inhibit;
 mod input_activity;
 mod input_method;
 mod interaction;

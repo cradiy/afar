@@ -13,7 +13,9 @@ use super::{
 };
 use crate::{
     composition::OutputGeometry,
-    wayland::{FrameCallbacks, LockFrame, SceneElement, ScenePresentation, WaylandServer},
+    wayland::{
+        FrameCallbacks, LockFrame, SceneElement, ScenePresentation, SceneVisibility, WaylandServer,
+    },
 };
 
 #[derive(Debug)]
@@ -53,6 +55,7 @@ pub struct DirectFrame {
     callbacks: Vec<FrameCallbacks>,
     presentation: Option<ScenePresentation>,
     lock: Option<LockFrame>,
+    visibility: Option<SceneVisibility>,
     rendered: Result<bool, GbmOutputError>,
     sync: Option<SyncPoint>,
     owner: Rc<()>,
@@ -119,6 +122,7 @@ struct ReadyFrame {
     callbacks: Vec<FrameCallbacks>,
     presentation: Option<ScenePresentation>,
     lock: Option<LockFrame>,
+    visibility: Option<SceneVisibility>,
 }
 
 enum Phase {
@@ -129,6 +133,7 @@ enum Phase {
         callbacks: Vec<FrameCallbacks>,
         presentation: Option<ScenePresentation>,
         lock: Option<LockFrame>,
+        visibility: Option<SceneVisibility>,
     },
 }
 
@@ -208,17 +213,18 @@ impl DirectOutput {
         if let Some(cursor) = cursor {
             elements.insert(0, SceneElement::Cursor(cursor));
         }
-        let (rendered, sync, callbacks, presentation) =
+        let (rendered, sync, callbacks, presentation, visibility) =
             match self.output.render(graphics, &mut target, &elements, clear) {
                 Ok(rendered) => (
                     Ok(rendered.damaged),
                     Some(rendered.sync),
                     server.capture_scene_frame_callbacks(&rendered.states),
                     server.capture_scene_presentation(&rendered.states),
+                    server.capture_scene_visibility(&rendered.states),
                 ),
                 Err(error) => {
                     let sync = error.completion_sync().cloned();
-                    (Err(error), sync, Vec::new(), None)
+                    (Err(error), sync, Vec::new(), None, None)
                 }
             };
         self.phase = Phase::Rendering;
@@ -228,6 +234,7 @@ impl DirectOutput {
             callbacks,
             presentation,
             lock: server.capture_lock_frame(),
+            visibility,
             rendered,
             sync,
             owner: self.owner.clone(),
@@ -255,6 +262,7 @@ impl DirectOutput {
             callbacks,
             presentation,
             lock,
+            visibility,
             rendered,
             activation,
             ..
@@ -276,7 +284,12 @@ impl DirectOutput {
             let _ = self.schedule.request_update();
             return Ok(self.finish());
         }
-        if !damaged && callbacks.is_empty() && presentation.is_none() && lock.is_none() {
+        if !damaged
+            && callbacks.is_empty()
+            && presentation.is_none()
+            && lock.is_none()
+            && visibility.is_none()
+        {
             return Ok(self.finish());
         }
         self.phase = Phase::Ready(ReadyFrame {
@@ -284,6 +297,7 @@ impl DirectOutput {
             callbacks,
             presentation,
             lock,
+            visibility,
         });
         self.submit_ready(kms)
     }
@@ -321,6 +335,7 @@ impl DirectOutput {
             callbacks,
             presentation,
             lock,
+            visibility,
         } = std::mem::replace(&mut self.phase, Phase::Idle)
         else {
             unreachable!()
@@ -329,6 +344,9 @@ impl DirectOutput {
         if let Some(metadata) = metadata.filter(|_| self.schedule.is_active()) {
             if let Some(lock) = lock {
                 server.present_lock_frame(lock);
+            }
+            if let Some(visibility) = visibility {
+                server.present_scene_visibility(visibility);
             }
             if let Some(presentation) = presentation {
                 use rustix::time::{ClockId, clock_gettime};
@@ -420,6 +438,7 @@ impl DirectOutput {
                     callbacks: frame.callbacks,
                     presentation: frame.presentation,
                     lock: frame.lock,
+                    visibility: frame.visibility,
                 };
                 Ok(DirectProgress::default())
             }
