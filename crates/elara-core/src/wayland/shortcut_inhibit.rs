@@ -8,7 +8,14 @@ use smithay::wayland::{
     },
 };
 
-use super::{State, WlSurface};
+use super::{State, WaylandServer, WlSurface};
+
+impl WaylandServer {
+    pub fn keyboard_shortcuts_inhibited(&self) -> bool {
+        self.state
+            .shortcuts_inhibited(self.state.keyboard.current_focus().as_ref())
+    }
+}
 
 // The user's decision belongs to the surface, independently of the client's
 // inhibitor object. Recreating that object must not undo the decision.

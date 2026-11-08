@@ -38,6 +38,10 @@ struct Pending {
 }
 
 impl Constraints {
+    pub(super) fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
     pub(super) fn surface_committed(&mut self, surface: &ObjectId) {
         self.dirty |= self.requested.contains(surface);
         if self

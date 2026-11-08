@@ -79,9 +79,97 @@ impl super::WaylandServer {
     pub fn window_interacting(&self) -> bool {
         self.state.interaction.is_some()
     }
+
+    /// Consume an owner-handled physical press and begin moving or resizing its
+    /// hit native window. The initiating press and release stay out of clients.
+    /// Existing grabs, pointer constraints, exclusive shell focus and ineligible
+    /// targets reject the operation without consuming the press.
+    pub fn begin_pointer_window_interaction(
+        &mut self,
+        target: &WindowId,
+        button: u32,
+        time: InputTime,
+        edge: Option<xdg_toplevel::ResizeEdge>,
+    ) -> bool {
+        if !self
+            .state
+            .begin_owner_interaction(target, button, time, edge)
+        {
+            return false;
+        }
+        self.pointer_button(button, ButtonState::Pressed, time);
+        true
+    }
 }
 
 impl State {
+    fn interaction_allowed(&self, edge: Option<xdg_toplevel::ResizeEdge>) -> bool {
+        self.interaction.is_none()
+            && self.data_device.drag.is_none()
+            && self.popup_grab.is_none()
+            && !self.session_lock.active()
+            && self.input_activity == InputActivity::Enabled
+            && edge != Some(xdg_toplevel::ResizeEdge::None)
+    }
+
+    fn begin_owner_interaction(
+        &mut self,
+        target: &WindowId,
+        button: u32,
+        time: InputTime,
+        edge: Option<xdg_toplevel::ResizeEdge>,
+    ) -> bool {
+        if !self.interaction_allowed(edge)
+            || !self.pointer_present
+            || self.pointer_grabbed()
+            || self.touch_grabbed()
+            || self.pointer_constraints.is_active()
+            || self.exclusive_layer().is_some()
+        {
+            return false;
+        }
+        let pointer = self.pointer.clone();
+        let location = pointer.current_location();
+        let Some(hit) = self.surface_under(location).filter(|hit| {
+            hit.window.as_ref() == Some(target)
+                && pointer.current_focus().as_ref() == Some(&hit.surface)
+        }) else {
+            return false;
+        };
+        let mut root = hit.surface;
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        if root.id() != target.surface {
+            return false;
+        }
+        let Some(window) = self
+            .window(target)
+            .filter(|window| window.native().is_some() && window.accepts_floating_operation())
+        else {
+            return false;
+        };
+        let initial = Rectangle::new(window.location.unwrap(), window.geometry().unwrap().size);
+        let interaction = Interaction {
+            input: Input::Pointer,
+            window: target.clone(),
+            start: location,
+            initial,
+            edges: edge.map(Edges),
+        };
+        self.cancel_gesture(time);
+        self.start_interaction(
+            interaction,
+            Some(GrabStartData {
+                focus: None,
+                button,
+                location,
+            }),
+            SERIAL_COUNTER.next_serial(),
+        );
+        true
+    }
+
     pub(super) fn begin_interaction(
         &mut self,
         native: ToplevelSurface,
@@ -89,13 +177,7 @@ impl State {
         serial: Serial,
         edge: Option<xdg_toplevel::ResizeEdge>,
     ) {
-        if self.interaction.is_some()
-            || self.data_device.drag.is_some()
-            || self.popup_grab.is_some()
-            || self.session_lock.active()
-            || self.input_activity != InputActivity::Enabled
-            || edge == Some(xdg_toplevel::ResizeEdge::None)
-        {
+        if !self.interaction_allowed(edge) {
             return;
         }
         if Seat::<Self>::from_resource(&seat).as_ref() != Some(&self.seat) {
@@ -136,6 +218,34 @@ impl State {
         let initial = Rectangle::new(window.location.unwrap(), window.geometry().unwrap().size);
         let id = window.id.clone();
         let edges = edge.map(Edges);
+        self.start_interaction(
+            Interaction {
+                input,
+                window: id,
+                start: location,
+                initial,
+                edges,
+            },
+            pointer_start,
+            serial,
+        );
+    }
+
+    fn start_interaction(
+        &mut self,
+        interaction: Interaction,
+        pointer_start: Option<GrabStartData<Self>>,
+        serial: Serial,
+    ) {
+        let Interaction {
+            input,
+            ref window,
+            initial,
+            edges,
+            ..
+        } = interaction;
+        let id = window.clone();
+        let native = self.windows[&id.surface].native().unwrap().clone();
         // A new operation supersedes anchoring from an earlier unfinished commit.
         let window = self.windows.get_mut(&id.surface).unwrap();
         window.owner_resize = None;
@@ -154,15 +264,10 @@ impl State {
                 final_configure: None,
             }
         });
-        self.interaction = Some(Interaction {
-            input,
-            window: id,
-            start: location,
-            initial,
-            edges,
-        });
+        self.interaction = Some(interaction);
         match input {
             Input::Pointer => {
+                let pointer = self.pointer.clone();
                 pointer.set_grab(
                     self,
                     WindowGrab {

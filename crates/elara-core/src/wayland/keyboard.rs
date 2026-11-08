@@ -75,6 +75,12 @@ impl WaylandServer {
         self.state.physical_leds
     }
 
+    /// Physical modifiers for owner bindings, independent of an input method's
+    /// virtual keymap and modifier replay. Reading this does not switch keymaps.
+    pub fn physical_keyboard_modifiers(&self) -> ModifiersState {
+        self.state.input_method.physical_modifiers
+    }
+
     /// Focused managed window. An explicit popup grab routes keys to its
     /// topmost mapped popup while keeping this window active.
     pub fn keyboard_focus(&self) -> Option<&WindowId> {
@@ -217,13 +223,7 @@ impl State {
                 .and_then(Resource::client)
                 .is_some_and(|client| client.get_data::<super::ClientState>().is_some());
         keyboard.input(self, key, state, serial, time, |data, modifiers, symbol| {
-            let mods = modifiers.serialized;
-            data.input_method.physical_modifiers = [
-                mods.depressed,
-                mods.latched,
-                mods.locked,
-                mods.layout_effective,
-            ];
+            data.input_method.physical_modifiers = *modifiers;
             let intercepted = match state {
                 KeyState::Pressed => {
                     let inhibited = data.shortcuts_inhibited(focus.as_ref());
@@ -421,13 +421,7 @@ impl State {
             );
         }
         keyboard.release_source(self, KeyboardSource::MAIN);
-        let mods = keyboard.modifier_state().serialized;
-        self.input_method.physical_modifiers = [
-            mods.depressed,
-            mods.latched,
-            mods.locked,
-            mods.layout_effective,
-        ];
+        self.input_method.physical_modifiers = keyboard.modifier_state();
         self.change_keyboard_focus(None);
         keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
     }

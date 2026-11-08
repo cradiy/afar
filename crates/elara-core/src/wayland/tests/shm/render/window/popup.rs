@@ -280,6 +280,7 @@ fn popup_handshake_scene_coordinates_and_group_stacking_share_the_pointer_target
         [pointer::Event::Enter(_, 1.5, 1.5, _), pointer::Event::Frame]
     ));
     assert_eq!(server.keyboard_focus(), Some(&owner));
+    assert!(!server.begin_pointer_window_interaction(&owner, 0x110, InputTime::now(), None));
     let mut canvas = scene::Canvas::new((12, 6), (0, 0), 1.0);
     assert_eq!(canvas.draw(&server).0[2 * 12 + 4], 0xffffffff);
     let updated = solid(&client, (4, 2), 0xff00ff00);

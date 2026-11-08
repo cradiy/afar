@@ -1,0 +1,121 @@
+use super::*;
+
+fn press(server: &mut WaylandServer, button: u32) -> bool {
+    let time = InputTime::now();
+    let consumed = pointer_press(server, button, time);
+    if !consumed {
+        server.pointer_button(button, ButtonState::Pressed, time);
+    }
+    consumed
+}
+
+fn alt(server: &mut WaylandServer, state: KeyState) {
+    server.keyboard_key(Keycode::new(56 + 8), state, InputTime::now());
+}
+
+#[test]
+fn modifier_move_focuses_its_hit_window_and_keeps_normal_clicks_and_inhibition_intact() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = FloatingPolicy::new(&mut server);
+    output(&mut server, (1000, 700), 1.5);
+    let mut client = Client::new(&mut server);
+    let native = client.window(&mut server, (100, 80));
+    let other = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    server.place_window(&native.id, (20, 20).into());
+    server.place_window(&other.id, (300, 300).into());
+    let _pointer = client
+        .probe
+        .seat
+        .as_ref()
+        .unwrap()
+        .get_pointer(&client.queue.handle(), ());
+    server.pointer_motion((40., 40.).into(), InputTime::now());
+    alt(&mut server, KeyState::Pressed);
+    assert!(press(&mut server, 0x110));
+    assert_eq!(server.keyboard_focus(), Some(&native.id));
+    alt(&mut server, KeyState::Released);
+    server.pointer_motion((65., 75.).into(), InputTime::now());
+    assert_eq!(
+        server.window(&native.id).unwrap().location(),
+        Some((45, 55).into())
+    );
+    server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+    client.sync(&mut server);
+    assert!(!server.window_interacting());
+    assert!(client.probe.buttons.is_empty());
+    assert!(!press(&mut server, 0x110));
+    server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+    client.sync(&mut server);
+    assert_eq!(
+        client.probe.buttons,
+        [
+            (0x110, wl_pointer::ButtonState::Pressed),
+            (0x110, wl_pointer::ButtonState::Released)
+        ]
+    );
+    let inhibitor = client.probe.shortcuts.as_ref().unwrap().inhibit_shortcuts(
+        &native.surface,
+        client.probe.seat.as_ref().unwrap(),
+        &client.queue.handle(),
+        (),
+    );
+    client.sync(&mut server);
+    alt(&mut server, KeyState::Pressed);
+    let before = server.window(&native.id).unwrap().location();
+    assert!(!press(&mut server, 0x110));
+    server.pointer_motion((70., 80.).into(), InputTime::now());
+    server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+    alt(&mut server, KeyState::Released);
+    client.sync(&mut server);
+    assert_eq!(server.window(&native.id).unwrap().location(), before);
+    assert_eq!(client.probe.buttons.len(), 4);
+    inhibitor.destroy();
+}
+
+#[test]
+fn modifier_resize_selects_each_corner_and_waits_for_the_clients_committed_geometry() {
+    for (point, size, position) in [
+        ((110., 110.), (80, 70), (120, 110)),
+        ((190., 110.), (120, 70), (100, 110)),
+        ((110., 170.), (80, 90), (120, 100)),
+        ((190., 170.), (120, 90), (100, 100)),
+    ] {
+        let mut server = WaylandServer::new().unwrap();
+        let mut policy = FloatingPolicy::new(&mut server);
+        output(&mut server, (1000, 700), 1.);
+        let mut client = Client::new(&mut server);
+        let native = client.window(&mut server, (100, 80));
+        policy.reconcile_windows(&mut server, true);
+        server.place_window(&native.id, (100, 100).into());
+        let _pointer = client
+            .probe
+            .seat
+            .as_ref()
+            .unwrap()
+            .get_pointer(&client.queue.handle(), ());
+        server.pointer_motion(point.into(), InputTime::now());
+        alt(&mut server, KeyState::Pressed);
+        assert!(press(&mut server, 0x111));
+        client.sync(&mut server);
+        server.pointer_motion((point.0 + 20., point.1 + 10.).into(), InputTime::now());
+        client.sync(&mut server);
+        assert_eq!(client.probe.sizes.last(), Some(&size));
+        assert_eq!(
+            server.window(&native.id).unwrap().location(),
+            Some((100, 100).into())
+        );
+        client.commit(&mut server, &native.surface, size);
+        assert_eq!(
+            server.window(&native.id).unwrap().location(),
+            Some(position.into())
+        );
+        server.pointer_button(0x111, ButtonState::Released, InputTime::now());
+        alt(&mut server, KeyState::Released);
+        client.sync(&mut server);
+        assert!(server.window(&native.id).unwrap().is_resizing());
+        client.commit(&mut server, &native.surface, size);
+        assert!(!server.window_interacting() && !server.window(&native.id).unwrap().is_resizing());
+        assert!(client.probe.buttons.is_empty());
+    }
+}

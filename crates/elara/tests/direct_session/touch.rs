@@ -346,14 +346,16 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Probe {
                 .entry(toplevel.id().protocol_id())
                 .or_default()
                 .push(suspended);
-            if state.touch.configuring != Some(toplevel.id().protocol_id()) {
-                return;
-            }
             let resizing =
                 states.as_chunks::<4>().0.iter().any(|bytes| {
                     u32::from_ne_bytes(*bytes) == xdg_toplevel::State::Resizing as u32
                 });
-            state.touch.configuration = Some((width, height, resizing));
+            state
+                .window_configurations
+                .insert(toplevel.id().protocol_id(), (width, height, resizing));
+            if state.touch.configuring == Some(toplevel.id().protocol_id()) {
+                state.touch.configuration = Some((width, height, resizing));
+            }
         }
     }
 }

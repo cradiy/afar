@@ -14,7 +14,7 @@ use elara_core::{
 };
 use smithay::{
     backend::{
-        input::{ButtonState, InputEvent, InputTime, PointerButtonEvent},
+        input::{ButtonState, Event, InputEvent, InputTime, PointerButtonEvent},
         renderer::{Color32F, gles::GlesRenderer, sync::SyncPoint},
         winit::WinitEvent,
     },
@@ -290,14 +290,20 @@ impl Session {
                 WinitEvent::CloseRequested => server.close_input(),
                 _ => (),
             }
-            if matches!(&event, WinitEvent::Input(InputEvent::PointerButton { event }) if event.state() == ButtonState::Pressed)
-            {
-                crate::policy::focus_click(server);
-            }
+            let consumed = match &event {
+                WinitEvent::Input(InputEvent::PointerButton { event })
+                    if event.state() == ButtonState::Pressed =>
+                {
+                    crate::policy::pointer_press(server, event.button_code(), event.time())
+                }
+                _ => false,
+            };
             let geometry = self.output.geometry();
             server.handle_keyboard_event(&event);
             let commands = self.policy.dispatch_shortcuts(server);
-            server.handle_pointer_event(&event, (0, 0).into(), geometry.scale);
+            if !consumed {
+                server.handle_pointer_event(&event, (0, 0).into(), geometry.scale);
+            }
             server.handle_output_event(&event, (0, 0).into());
             if commands
                 || matches!(

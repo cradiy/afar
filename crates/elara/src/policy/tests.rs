@@ -43,6 +43,7 @@ mod layer;
 mod minimize;
 mod modes;
 mod movement;
+mod pointer;
 mod resizing;
 
 #[derive(Default)]
@@ -52,6 +53,7 @@ struct Probe {
     shell: Option<xdg_wm_base::XdgWmBase>,
     seat: Option<wl_seat::WlSeat>,
     button_serial: Option<u32>,
+    buttons: Vec<(u32, wl_pointer::ButtonState)>,
     shortcuts: Option<manager::ZwpKeyboardShortcutsInhibitManagerV1>,
     inhibition: Vec<bool>,
     sizes: Vec<(i32, i32)>,
@@ -124,8 +126,15 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Probe {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_pointer::Event::Button { serial, .. } = event {
+        if let wl_pointer::Event::Button {
+            serial,
+            button,
+            state,
+            ..
+        } = event
+        {
             probe.button_serial = Some(serial);
+            probe.buttons.push((button, state.into_result().unwrap()));
         }
     }
 }

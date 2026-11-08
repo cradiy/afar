@@ -82,7 +82,7 @@ fn input(event: SeatInputEvent, state: &mut Live) {
             let clicks = &mut state.clicks;
             state.server.handle_libinput_event(
                 &event,
-                |server| {
+                |server, _, _| {
                     *clicks += 1;
                     if !server.pointer_grabbed()
                         && let Some(point) = server.cursor_position()
@@ -91,6 +91,7 @@ fn input(event: SeatInputEvent, state: &mut Live) {
                     {
                         server.set_keyboard_focus(Some(&hit.window));
                     }
+                    false
                 },
                 |_, _| {},
             );

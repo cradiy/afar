@@ -1,5 +1,9 @@
 use elara_core::wayland::{WaylandServer, WindowId, WindowMode};
-use smithay::utils::{Logical, Point, Rectangle, Size};
+use smithay::{
+    backend::input::InputTime,
+    reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
+    utils::{Logical, Point, Rectangle, Size},
+};
 
 use crate::commands::{self, Command, Shortcut, Shortcuts};
 
@@ -215,14 +219,59 @@ fn reachable_position(
         .into()
 }
 
-pub(super) fn focus_click(server: &mut WaylandServer) {
-    if !server.pointer_grabbed()
-        && let Some(point) = server.cursor_position()
-        && let Some(hit) = server.window_under(point)
-        && server.pointer_focus() == Some(hit.surface)
-    {
-        commands::execute(server, Command::Focus(hit.window));
+pub(super) fn pointer_press(server: &mut WaylandServer, button: u32, time: InputTime) -> bool {
+    if server.pointer_grabbed() {
+        return false;
     }
+    let Some(point) = server.cursor_position() else {
+        return false;
+    };
+    let Some(hit) = server.window_under(point) else {
+        return false;
+    };
+    if server.pointer_focus() != Some(hit.surface) {
+        return false;
+    }
+    let mods = server.physical_keyboard_modifiers();
+    let bound = mods.alt
+        && !mods.ctrl
+        && !mods.shift
+        && !mods.logo
+        && !server.keyboard_shortcuts_inhibited();
+    let target = hit.window;
+    commands::execute(server, Command::Focus(target.clone()));
+    if !bound {
+        return false;
+    }
+    let edge = match button {
+        0x110 => None,
+        0x111 => {
+            let window = server.window(&target).unwrap();
+            let point = point - window.location().unwrap().to_f64();
+            let size = window.geometry().unwrap().size;
+            Some(
+                match (
+                    point.x < f64::from(size.w) / 2.,
+                    point.y < f64::from(size.h) / 2.,
+                ) {
+                    (true, true) => ResizeEdge::TopLeft,
+                    (false, true) => ResizeEdge::TopRight,
+                    (true, false) => ResizeEdge::BottomLeft,
+                    (false, false) => ResizeEdge::BottomRight,
+                },
+            )
+        }
+        _ => return false,
+    };
+    commands::execute(
+        server,
+        Command::PointerInteraction {
+            target,
+            button,
+            time,
+            edge,
+        },
+    )
 }
 
 pub(super) fn focus_touch(server: &mut WaylandServer, location: Point<f64, Logical>) {

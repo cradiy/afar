@@ -19,7 +19,8 @@ impl WaylandServer {
     /// grab paths as nested input. Seat-wide counts merge duplicate physical
     /// presses, so removing one held device cannot release another's input.
     /// The owner supplies click-focus policy, invoked before the first button
-    /// press. Touch-focus policy runs before the first contact of a sequence.
+    /// press. Return true when the owner consumed that press through its window
+    /// interaction API. Touch-focus policy runs before the first contact of a sequence.
     /// The owner drains queued keyboard commands after this call.
     pub fn handle_libinput_event<F, T>(
         &mut self,
@@ -27,7 +28,7 @@ impl WaylandServer {
         before_press: F,
         before_touch: T,
     ) where
-        F: FnOnce(&mut Self),
+        F: FnOnce(&mut Self, u32, InputTime) -> bool,
         T: FnOnce(&mut Self, Point<f64, Logical>),
     {
         match event {
@@ -127,8 +128,11 @@ impl WaylandServer {
                             event.time(),
                         );
                     }
-                    if event.state() == ButtonState::Pressed && self.state.pointer_present {
-                        before_press(self);
+                    if event.state() == ButtonState::Pressed
+                        && self.state.pointer_present
+                        && before_press(self, event.button_code(), event.time())
+                    {
+                        return;
                     }
                     self.pointer_button(event.button_code(), event.state(), event.time());
                 }

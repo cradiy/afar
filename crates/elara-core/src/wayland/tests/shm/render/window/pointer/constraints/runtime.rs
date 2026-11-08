@@ -131,6 +131,7 @@ fn locked_pointer_requires_active_window_keeps_relative_motion_and_warps_only_a_
     server.set_keyboard_focus(Some(&a.id));
     a.client.sync(&mut server);
     assert_eq!(*log.lock().unwrap(), [Transition::Locked]);
+    assert!(!server.begin_pointer_window_interaction(&a.id, 0x110, InputTime::now(), None));
     take(&a.events);
     motion(&mut server, 25., 5.);
     server.pointer_relative_motion(RelativeMotionEvent {

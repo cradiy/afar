@@ -48,6 +48,8 @@ mod layer;
 mod native_client;
 #[path = "direct_session/output_power.rs"]
 mod output_power;
+#[path = "direct_session/owner_pointer.rs"]
+mod owner_pointer;
 #[path = "direct_session/pointer_capture.rs"]
 mod pointer_capture;
 #[path = "direct_session/session_lock.rs"]
@@ -167,6 +169,7 @@ type RelativeMotion = (u64, (f64, f64), (f64, f64));
 
 #[derive(Default)]
 struct Probe {
+    diagnostic: Option<std::path::PathBuf>,
     layers: layer::Layers,
     capture: pointer_capture::Capture,
     gestures: gestures::Gestures,
@@ -194,13 +197,16 @@ struct Probe {
     button_serial: Option<u32>,
     cursor_shapes: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     pointer_enter: Option<u32>,
+    pointer_enters: usize,
     pointer_surface: Option<u32>,
     focus: Option<u32>,
     focus_changes: usize,
     configured: Vec<u32>,
     suspensions: HashMap<u32, Vec<bool>>,
+    window_configurations: HashMap<u32, (i32, i32, bool)>,
     frames: usize,
     keys: Vec<(u32, u32)>,
+    key_releases: Vec<(u32, u32)>,
     buttons: Vec<(u32, u32)>,
 }
 impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
@@ -303,6 +309,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Probe {
                 state: wayland_client::WEnum::Value(wl_keyboard::KeyState::Pressed),
                 ..
             } => state.keys.push((state.focus.unwrap(), key)),
+            wl_keyboard::Event::Key {
+                key,
+                state: wayland_client::WEnum::Value(wl_keyboard::KeyState::Released),
+                ..
+            } => state.key_releases.push((state.focus.unwrap(), key)),
             _ => (),
         }
     }
@@ -323,6 +334,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Probe {
                 surface_x,
                 surface_y,
             } => {
+                state.pointer_enters += 1;
                 state.pointer_enter = Some(serial);
                 state.pointer_surface = Some(surface.id().protocol_id());
                 state.pointer_position = Some((surface_x, surface_y));
@@ -524,12 +536,24 @@ fn until(
         if predicate(state) {
             return;
         }
+        if Instant::now() >= deadline
+            && let Some(path) = &state.diagnostic
+        {
+            eprintln!(
+                "Owned compositor log:\n{}",
+                std::fs::read_to_string(path).unwrap()
+            );
+        }
         assert!(
             Instant::now() < deadline,
-            "native session did not reach expected client state: focus={:?}, frames={}, keys={:?}",
+            "native session did not reach expected client state: focus={:?}, frames={}, keys={:?}, pointer={:?}, enters={}, buttons={:?}, releases={}",
             state.focus,
             state.frames,
-            state.keys
+            state.keys,
+            state.pointer_surface,
+            state.pointer_enters,
+            state.buttons,
+            state.released_buttons
         );
         connection.flush().unwrap();
         if let Some(guard) = queue.prepare_read() {
@@ -738,7 +762,10 @@ fn main() {
     let mut queue = connection.new_event_queue();
     let qh = queue.handle();
     connection.display().get_registry(&qh, ());
-    let mut state = Probe::default();
+    let mut state = Probe {
+        diagnostic: Some(error_path.clone()),
+        ..Default::default()
+    };
     queue.roundtrip(&mut state).unwrap();
     queue.roundtrip(&mut state).unwrap();
     assert!(
@@ -848,15 +875,25 @@ fn main() {
         state.presented.contains_key(&visible_frame)
     });
     assert!(!state.presented.contains_key(&minimized_frame));
+    let releases = state.key_releases.len();
     marker("MINIMIZE_RESTORE");
     until(&connection, &mut queue, &mut state, |state| {
         state.focus == Some(second)
             && state.presented.contains_key(&minimized_frame)
             && state.suspensions[&second_top].last() == Some(&false)
+            // Finish the binding before a following phase can reuse Alt.
+            && state.key_releases[releases..].contains(&(second, 56))
     });
     assert!(state.presented[&minimized_frame].0 > state.presented[&visible_frame].0);
     println!(
         "native session: minimized window withholds presentation and keyboard restoration presents retained content"
+    );
+    owner_pointer::run(
+        &connection,
+        &mut queue,
+        &mut state,
+        &qh,
+        (&windows[1].0, &windows[1].2, &windows[1].3),
     );
     let previous_resume = resumed.load(Ordering::SeqCst);
     let before = state.suspensions[&second_top].len();

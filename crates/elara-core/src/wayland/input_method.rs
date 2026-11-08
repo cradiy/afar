@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 
 use smithay::{
-    input::{Seat, keyboard::KeymapFile},
+    input::{
+        Seat,
+        keyboard::{KeymapFile, ModifiersState},
+    },
     reexports::wayland_server::DisplayHandle,
     utils::{Logical, Point, Rectangle},
     wayland::{
@@ -29,7 +32,7 @@ pub(super) struct InputMethod {
     generation: u64,
     pub physical_keymap: KeymapFile,
     pub devices: HashMap<VirtualKeyboardDevice, VirtualKeys>,
-    pub physical_modifiers: [u32; 4],
+    pub physical_modifiers: ModifiersState,
     pub virtual_state: bool,
     suspended_grab: Option<smithay::wayland::input_method::InputMethodKeyboardGrab>,
     pub pointer_dirty: bool,
@@ -73,7 +76,7 @@ impl InputMethod {
             generation: 0,
             physical_keymap,
             devices: HashMap::new(),
-            physical_modifiers: [0; 4],
+            physical_modifiers: ModifiersState::default(),
             virtual_state: false,
             suspended_grab: None,
             pointer_dirty: false,

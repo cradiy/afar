@@ -2,7 +2,9 @@ use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
 use elara_core::wayland::{KeyboardAction, WaylandServer, WindowId, WindowModeAction};
 use smithay::{
+    backend::input::InputTime,
     input::keyboard::xkb::keysyms,
+    reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
     utils::{Logical, Point},
 };
 
@@ -14,10 +16,22 @@ pub(super) enum Command {
     Mode(WindowId, WindowModeAction),
     Minimize(WindowId),
     ReleasePointer(WindowId),
+    PointerInteraction {
+        target: WindowId,
+        button: u32,
+        time: InputTime,
+        edge: Option<ResizeEdge>,
+    },
 }
 
 pub(super) fn execute(server: &mut WaylandServer, command: Command) -> bool {
     match command {
+        Command::PointerInteraction {
+            target,
+            button,
+            time,
+            edge,
+        } => server.begin_pointer_window_interaction(&target, button, time, edge),
         Command::ReleasePointer(target) => server.release_pointer_constraint(&target),
         Command::Focus(target) => server.activate_window(&target),
         Command::Close(target) => server.close_window(&target),

@@ -61,9 +61,14 @@ impl State {
                 .set_keymap_from_keymap_file(self, keymap)
                 .expect("physical keymap was already compiled");
         }
-        let mods = self.input_method.physical_modifiers;
+        let mods = self.input_method.physical_modifiers.serialized;
         keyboard.with_xkb_state(self, |mut state| {
-            state.set_modifier_mask(mods[0], mods[1], mods[2], mods[3])
+            state.set_modifier_mask(
+                mods.depressed,
+                mods.latched,
+                mods.locked,
+                mods.layout_effective,
+            )
         });
     }
 
