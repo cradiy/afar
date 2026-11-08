@@ -9,6 +9,9 @@ use smithay::{
     utils::DeviceFd,
 };
 
+mod source;
+pub use source::{DrmOutputEvent, DrmOutputSource, DrmProbe, DrmProbeKind};
+
 #[derive(Debug)]
 pub enum DrmOutputError {
     Node(CreateDrmNodeError),
@@ -16,6 +19,8 @@ pub enum DrmOutputError {
     Resources(io::Error),
     Connector(connector::Handle, io::Error),
     Encoder(encoder::Handle, io::Error),
+    Worker(io::Error),
+    WorkerStopped,
 }
 
 impl fmt::Display for DrmOutputError {
@@ -29,6 +34,8 @@ impl fmt::Display for DrmOutputError {
             Self::Resources(error) => write!(f, "failed to query DRM resources: {error}"),
             Self::Connector(handle, error) => write!(f, "failed to query DRM {handle:?}: {error}"),
             Self::Encoder(handle, error) => write!(f, "failed to query DRM {handle:?}: {error}"),
+            Self::Worker(error) => write!(f, "failed to start DRM output worker: {error}"),
+            Self::WorkerStopped => f.write_str("DRM output worker stopped unexpectedly"),
         }
     }
 }
@@ -37,10 +44,11 @@ impl std::error::Error for DrmOutputError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Node(error) => Some(error),
-            Self::Resources(error) | Self::Connector(_, error) | Self::Encoder(_, error) => {
-                Some(error)
-            }
-            Self::UnsupportedNode(_) => None,
+            Self::Resources(error)
+            | Self::Connector(_, error)
+            | Self::Encoder(_, error)
+            | Self::Worker(error) => Some(error),
+            Self::UnsupportedNode(_) | Self::WorkerStopped => None,
         }
     }
 }
@@ -77,31 +85,15 @@ impl AsFd for QueryDevice {
 impl drm::Device for QueryDevice {}
 impl control::Device for QueryDevice {}
 
-/// Cached kernel output metadata for one open primary device. No forced probe,
-/// CRTC reservation or modeset is performed. A failed refresh keeps the previous
-/// complete snapshot; callers receive the error instead of removal events.
-#[derive(Debug)]
-pub struct DrmOutputDevice {
-    device: QueryDevice,
+/// Last complete scan accepted by the owner event loop. A failed scan leaves
+/// these outputs unchanged; workers never mutate this snapshot.
+#[derive(Debug, Clone)]
+pub struct DrmOutputSnapshot {
     node: DrmNode,
     connectors: Vec<DrmConnector>,
 }
 
-impl DrmOutputDevice {
-    pub fn new(device: DeviceFd) -> Result<Self, DrmOutputError> {
-        let node = DrmNode::from_file(&device).map_err(DrmOutputError::Node)?;
-        if node.ty() != NodeType::Primary {
-            return Err(DrmOutputError::UnsupportedNode(node.ty()));
-        }
-        let device = QueryDevice(device);
-        let connectors = scan(&device)?;
-        Ok(Self {
-            device,
-            node,
-            connectors,
-        })
-    }
-
+impl DrmOutputSnapshot {
     pub fn node(&self) -> DrmNode {
         self.node
     }
@@ -109,21 +101,16 @@ impl DrmOutputDevice {
     pub fn connectors(&self) -> &[DrmConnector] {
         &self.connectors
     }
-
-    pub fn refresh(&mut self) -> Result<Vec<DrmConnectorChange>, DrmOutputError> {
-        let scanned = scan(&self.device)?;
-        Ok(replace(&mut self.connectors, scanned))
-    }
 }
 
-fn scan(device: &QueryDevice) -> Result<Vec<DrmConnector>, DrmOutputError> {
+fn scan(device: &QueryDevice, kind: DrmProbeKind) -> Result<Vec<DrmConnector>, DrmOutputError> {
     let resources = device
         .resource_handles()
         .map_err(DrmOutputError::Resources)?;
     let mut scanned = Vec::with_capacity(resources.connectors().len());
     for handle in resources.connectors() {
         let info = device
-            .get_connector(*handle, false)
+            .get_connector(*handle, kind == DrmProbeKind::Refresh)
             .map_err(|error| DrmOutputError::Connector(*handle, error))?;
         let mut possible_crtcs = Vec::new();
         for encoder in info.encoders() {

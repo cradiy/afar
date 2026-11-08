@@ -1,6 +1,45 @@
-use std::{fs, os::unix::net::UnixStream};
+use std::{
+    fs,
+    os::unix::net::UnixStream,
+    time::{Duration, Instant},
+};
+
+use smithay::reexports::calloop::EventLoop;
 
 use super::*;
+
+mod worker;
+
+#[derive(Default)]
+struct Observed {
+    events: Vec<(DrmOutputEvent, DrmOutputSnapshot)>,
+    input: usize,
+}
+
+fn observe(source: DrmOutputSource) -> (EventLoop<'static, Observed>, Observed) {
+    let event_loop = EventLoop::try_new().unwrap();
+    event_loop
+        .handle()
+        .insert_source(source, |event, snapshot, state: &mut Observed| {
+            state.events.push((event, snapshot.clone()));
+        })
+        .unwrap();
+    (event_loop, Observed::default())
+}
+
+fn until(
+    event_loop: &mut EventLoop<Observed>,
+    state: &mut Observed,
+    ready: impl Fn(&Observed) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready(state) {
+        assert!(Instant::now() < deadline, "output worker did not complete");
+        event_loop
+            .dispatch(Duration::from_millis(20), state)
+            .unwrap();
+    }
+}
 
 fn connector(id: u32) -> DrmConnector {
     DrmConnector {
@@ -42,31 +81,6 @@ fn connector_changes_distinguish_disconnect_from_disappearance() {
 }
 
 #[test]
-fn failed_query_keeps_live_outputs_and_the_device_descriptor() {
-    let first = connector(1);
-    let (device, mut observer) = UnixStream::pair().unwrap();
-    observer.set_nonblocking(true).unwrap();
-    // A failed ioctl exercises the revoked-device path without opening KMS.
-    let mut output = DrmOutputDevice {
-        device: QueryDevice(DeviceFd::from(std::os::fd::OwnedFd::from(device))),
-        node: DrmNode::from_dev_id(rustix::fs::makedev(226, 0)).unwrap(),
-        connectors: vec![first.clone()],
-    };
-    assert!(matches!(
-        output.refresh(),
-        Err(DrmOutputError::Resources(_))
-    ));
-    assert_eq!(output.connectors(), &[first]);
-    use std::io::Read;
-    assert_eq!(
-        observer.read(&mut [0]).unwrap_err().kind(),
-        io::ErrorKind::WouldBlock
-    );
-    drop(output);
-    assert_eq!(observer.read(&mut [0]).unwrap(), 0);
-}
-
-#[test]
 #[ignore = "requires ELARA_DRM_PRIMARY_NODE; reads cached metadata without modesetting"]
 fn kernel_connector_snapshot_matches_sysfs_and_refreshes_without_duplicate_events() {
     let path =
@@ -74,8 +88,12 @@ fn kernel_connector_snapshot_matches_sysfs_and_refreshes_without_duplicate_event
     let node = DrmNode::from_path(&path).unwrap();
     assert_eq!(node.ty(), NodeType::Primary);
     let file = fs::File::open(path).unwrap();
-    let mut outputs =
-        DrmOutputDevice::new(DeviceFd::from(std::os::fd::OwnedFd::from(file))).unwrap();
+    let (probe, source) =
+        DrmOutputSource::new(DeviceFd::from(std::os::fd::OwnedFd::from(file))).unwrap();
+    let (mut event_loop, mut state) = observe(source);
+    until(&mut event_loop, &mut state, |state| state.events.len() == 1);
+    assert!(matches!(state.events[0].0, DrmOutputEvent::Updated(_)));
+    let outputs = state.events[0].1.clone();
     let card = node.dev_path().unwrap();
     let card = card.file_name().unwrap().to_str().unwrap();
     assert!(
@@ -113,7 +131,12 @@ fn kernel_connector_snapshot_matches_sysfs_and_refreshes_without_duplicate_event
             output.current_crtc
         );
     }
-    assert!(outputs.refresh().unwrap().is_empty());
+    assert!(probe.request(DrmProbeKind::Cached));
+    until(&mut event_loop, &mut state, |state| state.events.len() == 2);
+    assert!(matches!(&state.events[1].0, DrmOutputEvent::Updated(changes) if changes.is_empty()));
+    probe.stop();
+    until(&mut event_loop, &mut state, |state| state.events.len() == 3);
+    assert!(matches!(state.events[2].0, DrmOutputEvent::Stopped));
 
     // Use an actual driver mode list to cover the connected/empty-EDID to
     // connected/populated-EDID transition without fabricating mode timings.
