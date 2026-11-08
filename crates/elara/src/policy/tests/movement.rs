@@ -7,7 +7,7 @@ fn position(server: &WaylandServer, window: &Native) -> Point<i32, Logical> {
 #[test]
 fn movement_uses_logical_bounds_preserves_focus_and_stacking_and_honors_inhibition() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server);
+    let mut policy = FloatingPolicy::new(&mut server).unwrap();
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
@@ -89,7 +89,7 @@ fn movement_uses_logical_bounds_preserves_focus_and_stacking_and_honors_inhibiti
 #[test]
 fn movement_leaves_grabs_and_uncommitted_modes_in_control_and_never_retargets_stale_ids() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server);
+    let mut policy = FloatingPolicy::new(&mut server).unwrap();
     output(&mut server, (1000, 700), 1.);
     let mut client = Client::new(&mut server);
     let _pointer = client
@@ -168,7 +168,7 @@ fn movement_leaves_grabs_and_uncommitted_modes_in_control_and_never_retargets_st
     let fresh = client.window(&mut server, (100, 80));
     policy.reconcile_windows(&mut server, true);
     let before = position(&server, &fresh);
-    assert!(!policy.dispatch_shortcuts(&mut server));
+    assert!(!policy.dispatch_shortcuts(&mut server).unwrap());
     for key in [56, 42, 106] {
         server.keyboard_key(Keycode::new(key + 8), KeyState::Released, InputTime::now());
     }

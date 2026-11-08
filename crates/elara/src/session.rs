@@ -65,7 +65,8 @@ pub(super) fn run(
     xwayland: bool,
 ) -> Result<()> {
     let mut server = WaylandServer::new()?;
-    let policy = crate::policy::FloatingPolicy::new(&mut server);
+    let policy = crate::policy::FloatingPolicy::new(&mut server)?;
+    let repeat_fd = policy.repeat_fd().try_clone_to_owned()?;
     let mut source = WaylandSource::bind_absolute(server, socket.clone())?;
     let input_method = input_method
         .map(|executable| {
@@ -182,7 +183,7 @@ pub(super) fn run(
                 .policy
                 .reconcile_windows(server, session.host_focused);
         }
-        let commands = session.policy.dispatch_shortcuts(server);
+        let commands = session.policy.dispatch_shortcuts(server)?;
         if commands {
             session.policy.recover_windows(server);
         }
@@ -193,6 +194,26 @@ pub(super) fn run(
         Ok(PostAction::Continue)
     });
     let registration = handle.register_dispatcher(wayland.clone())?;
+    handle
+        .insert_source(
+            Generic::new(repeat_fd, Interest::READ, Mode::Level),
+            |_, _, session| {
+                if session.closing {
+                    return Ok(PostAction::Continue);
+                }
+                let source = session.wayland.clone();
+                let mut source = source.as_source_mut();
+                let server = source.server_mut();
+                if session.policy.dispatch_shortcuts(server)? {
+                    session.policy.recover_windows(server);
+                    session.apply_cursor(server);
+                    session.redraw();
+                }
+                server.flush()?;
+                Ok(PostAction::Continue)
+            },
+        )
+        .map_err(|error| error.error)?;
     handle
         .insert_source(events, |event, _, session| session.host_event(event))
         .map_err(|error| error.error)?;
@@ -300,7 +321,13 @@ impl Session {
             };
             let geometry = self.output.geometry();
             server.handle_keyboard_event(&event);
-            let commands = self.policy.dispatch_shortcuts(server);
+            let commands = match self.policy.dispatch_shortcuts(server) {
+                Ok(changed) => changed,
+                Err(error) => {
+                    self.fail(error.into());
+                    return;
+                }
+            };
             if !consumed {
                 server.handle_pointer_event(&event, (0, 0).into(), geometry.scale);
             }

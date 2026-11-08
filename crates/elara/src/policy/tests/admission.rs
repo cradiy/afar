@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn batched_admission_follows_mapping_order_and_remapping_appends_a_fresh_membership() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server);
+    let mut policy = FloatingPolicy::new(&mut server).unwrap();
     let mut a = Client::new(&mut server);
     let mut b = Client::new(&mut server);
     let mut windows = Vec::new();

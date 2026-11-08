@@ -50,6 +50,8 @@ mod fifo;
 mod gestures;
 #[path = "direct_session/idle.rs"]
 mod idle;
+#[path = "direct_session/keyboard_repeat.rs"]
+mod keyboard_repeat;
 #[path = "direct_session/layer.rs"]
 mod layer;
 #[path = "direct_session/native_client.rs"]
@@ -980,6 +982,13 @@ fn main() {
         "native session: minimized window withholds presentation and keyboard restoration presents retained content"
     );
     owner_pointer::run(
+        &connection,
+        &mut queue,
+        &mut state,
+        &qh,
+        (&windows[1].0, &windows[1].2, &windows[1].3),
+    );
+    keyboard_repeat::run(
         &connection,
         &mut queue,
         &mut state,

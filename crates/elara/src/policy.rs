@@ -4,6 +4,7 @@ use smithay::{
     reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
     utils::{Logical, Point, Rectangle, Size},
 };
+use std::{io, os::fd::BorrowedFd};
 
 use crate::commands::{self, Command, Shortcut, Shortcuts};
 
@@ -18,13 +19,17 @@ pub(super) struct FloatingPolicy {
 }
 
 impl FloatingPolicy {
-    pub fn new(server: &mut WaylandServer) -> Self {
-        Self {
+    pub fn new(server: &mut WaylandServer) -> io::Result<Self> {
+        Ok(Self {
             order: Vec::new(),
-            shortcuts: Shortcuts::install(server),
+            shortcuts: Shortcuts::install(server)?,
             bounds: None,
             recovery: Vec::new(),
-        }
+        })
+    }
+
+    pub fn repeat_fd(&self) -> BorrowedFd<'_> {
+        self.shortcuts.repeat_fd()
     }
 
     pub fn reconcile_windows(&mut self, server: &mut WaylandServer, active: bool) {
@@ -125,11 +130,13 @@ impl FloatingPolicy {
         });
     }
 
-    pub fn dispatch_shortcuts(&mut self, server: &mut WaylandServer) -> bool {
+    pub fn dispatch_shortcuts(&mut self, server: &mut WaylandServer) -> io::Result<bool> {
         let mut changed = false;
-        while let Some(invocation) = self.shortcuts.next() {
+        while let Some(invocation) = self.shortcuts.next(server)? {
             let (operation, target) = match invocation {
-                commands::Invocation::Window { operation, target } => (operation, target),
+                commands::Invocation::Window {
+                    operation, target, ..
+                } => (operation, target),
                 commands::Invocation::Cycle { origin, previous } => {
                     let index = if let Some(origin) = origin.as_ref() {
                         let Some(index) = self.order.iter().position(|id| id == origin) else {
@@ -207,7 +214,7 @@ impl FloatingPolicy {
                 }
             }
         }
-        changed
+        Ok(changed)
     }
 }
 

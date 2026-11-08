@@ -89,7 +89,7 @@ pub use dmabuf::DmabufCapabilities;
 pub(crate) use fifo::SceneFifo;
 pub use frame::FrameCallbacks;
 pub use idle::SceneVisibility;
-pub use keyboard::KeyboardAction;
+pub use keyboard::{KeyboardAction, KeyboardPress};
 pub use output::{OutputConfiguration, OutputDescription, OutputModeSet};
 pub use pointer::CursorImage;
 pub use popup::{Popup, PopupId};

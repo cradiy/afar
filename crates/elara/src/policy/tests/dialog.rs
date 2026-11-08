@@ -4,7 +4,7 @@ use super::*;
 fn keyboard_cycling_resolves_modal_parents_without_skipping_or_trapping_focus() {
     let mut server = WaylandServer::new().unwrap();
     output(&mut server, (800, 600), 1.);
-    let mut policy = FloatingPolicy::new(&mut server);
+    let mut policy = FloatingPolicy::new(&mut server).unwrap();
     let mut client = Client::new(&mut server);
     let parent = client.window(&mut server, (100, 80));
     let child = client.window(&mut server, (80, 60));

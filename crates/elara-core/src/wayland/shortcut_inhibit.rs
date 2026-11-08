@@ -28,7 +28,7 @@ impl State {
             .is_some_and(|inhibitor| inhibitor.is_active())
     }
 
-    pub(super) fn toggle_shortcut_inhibition(&self, focus: &WlSurface) -> bool {
+    pub(super) fn toggle_shortcut_inhibition(&mut self, focus: &WlSurface) -> bool {
         let Some(inhibitor) = self.seat.keyboard_shortcuts_inhibitor_for_surface(focus) else {
             return false;
         };
@@ -48,6 +48,9 @@ impl State {
             inhibitor.inactivate();
         } else {
             inhibitor.activate();
+            if self.keyboard.current_focus().as_ref() == Some(inhibitor.wl_surface()) {
+                self.key_filter.cancel_press();
+            }
         }
         true
     }
@@ -69,6 +72,9 @@ impl KeyboardShortcutsInhibitHandler for State {
             inhibitor.inactivate();
         } else {
             inhibitor.activate();
+            if self.keyboard.current_focus().as_ref() == Some(inhibitor.wl_surface()) {
+                self.key_filter.cancel_press();
+            }
         }
     }
 }

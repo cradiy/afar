@@ -16,7 +16,7 @@ fn alt(server: &mut WaylandServer, state: KeyState) {
 #[test]
 fn modifier_move_focuses_its_hit_window_and_keeps_normal_clicks_and_inhibition_intact() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server);
+    let mut policy = FloatingPolicy::new(&mut server).unwrap();
     output(&mut server, (1000, 700), 1.5);
     let mut client = Client::new(&mut server);
     let native = client.window(&mut server, (100, 80));
@@ -82,7 +82,7 @@ fn modifier_resize_selects_each_corner_and_waits_for_the_clients_committed_geome
         ((190., 170.), (120, 90), (100, 100)),
     ] {
         let mut server = WaylandServer::new().unwrap();
-        let mut policy = FloatingPolicy::new(&mut server);
+        let mut policy = FloatingPolicy::new(&mut server).unwrap();
         output(&mut server, (1000, 700), 1.);
         let mut client = Client::new(&mut server);
         let native = client.window(&mut server, (100, 80));

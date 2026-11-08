@@ -255,6 +255,7 @@ impl WaylandDndGrabHandler for State {
                 (Input::Touch(slot), location, origin, grab)
             }
         };
+        self.key_filter.cancel_press();
         self.data_device.next_drag += 1;
         self.data_device.drag = Some(Drag {
             input,

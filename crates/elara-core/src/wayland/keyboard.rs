@@ -43,11 +43,27 @@ pub enum KeyboardAction {
 type Filter =
     dyn FnMut(&ModifiersState, KeysymHandle<'_>, Option<&WindowId>, bool) -> KeyboardAction;
 
+/// One consumed physical press in its original input context. Releasing it,
+/// pressing another key or leaving that context permanently retires the token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyboardPress {
+    key: Keycode,
+    generation: u64,
+}
+
 #[derive(Default)]
 pub(super) struct KeyFilter {
     callback: Option<Box<Filter>>,
     intercepted: std::collections::HashSet<Keycode>,
     cancel_escape: bool,
+    press: Option<KeyboardPress>,
+    press_generation: u64,
+}
+
+impl KeyFilter {
+    pub(super) fn cancel_press(&mut self) {
+        self.press = None;
+    }
 }
 
 impl WaylandServer {
@@ -67,7 +83,18 @@ impl WaylandServer {
         F: FnMut(&ModifiersState, KeysymHandle<'_>, Option<&WindowId>, bool) -> KeyboardAction
             + 'static,
     {
+        self.state.key_filter.cancel_press();
         self.state.key_filter.callback = Some(Box::new(filter));
+    }
+
+    /// Capture the latest consumed physical press for an owner-held operation.
+    /// A token cannot become active again after its input context is retired.
+    pub fn keyboard_shortcut_press(&self, key: Keycode) -> Option<KeyboardPress> {
+        self.state.key_filter.press.filter(|press| press.key == key)
+    }
+
+    pub fn keyboard_shortcut_held(&self, press: KeyboardPress) -> bool {
+        self.state.key_filter.press == Some(press)
     }
 
     /// Physical XKB indicators, independent of the input method's replay keymap.
@@ -231,6 +258,7 @@ impl State {
             let cancel = state == KeyState::Pressed && !self.key_filter.cancel_escape;
             self.key_filter.cancel_escape = state == KeyState::Pressed;
             if cancel {
+                self.key_filter.cancel_press();
                 self.cancel_window_interaction(time);
                 self.cancel_drag();
                 self.refresh_pointer(time);
@@ -247,6 +275,12 @@ impl State {
                 .and_then(Resource::client)
                 .is_some_and(|client| client.get_data::<super::ClientState>().is_some());
         keyboard.input(self, key, state, serial, time, |data, modifiers, symbol| {
+            if state == KeyState::Pressed
+                || data.input_method.physical_modifiers != *modifiers
+                || data.key_filter.press.is_some_and(|press| press.key == key)
+            {
+                data.key_filter.cancel_press();
+            }
             data.input_method.physical_modifiers = *modifiers;
             let intercepted = match state {
                 KeyState::Pressed => {
@@ -275,6 +309,15 @@ impl State {
                             .is_some_and(|surface| data.toggle_shortcut_inhibition(surface)),
                     };
                     if consumed {
+                        data.key_filter.press_generation = data
+                            .key_filter
+                            .press_generation
+                            .checked_add(1)
+                            .expect("keyboard press identity exhausted");
+                        data.key_filter.press = Some(KeyboardPress {
+                            key,
+                            generation: data.key_filter.press_generation,
+                        });
                         data.key_filter.intercepted.insert(key);
                         true
                     } else {
@@ -432,6 +475,7 @@ impl State {
     }
 
     pub(super) fn cancel_keyboard(&mut self) {
+        self.key_filter.cancel_press();
         self.key_filter.cancel_escape = false;
         self.keyboard_trigger = None;
         let keyboard = self.keyboard.clone();

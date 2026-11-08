@@ -264,6 +264,7 @@ impl State {
                 final_configure: None,
             }
         });
+        self.key_filter.cancel_press();
         self.interaction = Some(interaction);
         match input {
             Input::Pointer => {

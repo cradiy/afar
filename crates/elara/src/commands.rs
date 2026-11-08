@@ -1,12 +1,20 @@
-use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    io,
+    os::fd::{AsFd, BorrowedFd},
+    rc::Rc,
+};
 
 use elara_core::wayland::{KeyboardAction, WaylandServer, WindowId, WindowModeAction};
 use smithay::{
     backend::input::InputTime,
-    input::keyboard::xkb::keysyms,
+    input::keyboard::{Keycode, xkb::keysyms},
     reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
     utils::{Logical, Point},
 };
+
+mod repeat;
 
 pub(super) enum Command {
     Focus(WindowId),
@@ -52,6 +60,7 @@ pub(super) fn execute(server: &mut WaylandServer, command: Command) -> bool {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Shortcut {
     ReleasePointer,
     Close,
@@ -61,10 +70,12 @@ pub(super) enum Shortcut {
     Minimize,
 }
 
+#[derive(Clone)]
 pub(super) enum Invocation {
     Window {
         operation: Shortcut,
         target: WindowId,
+        key: Keycode,
     },
     Cycle {
         origin: Option<WindowId>,
@@ -72,10 +83,14 @@ pub(super) enum Invocation {
     },
 }
 
-pub(super) struct Shortcuts(Rc<RefCell<VecDeque<Invocation>>>);
+pub(super) struct Shortcuts {
+    pending: Rc<RefCell<VecDeque<Invocation>>>,
+    repeat: repeat::Repeat,
+}
 
 impl Shortcuts {
-    pub fn install(server: &mut WaylandServer) -> Self {
+    pub fn install(server: &mut WaylandServer) -> io::Result<Self> {
+        let repeat = repeat::Repeat::new()?;
         let pending = Rc::new(RefCell::new(VecDeque::new()));
         let captured = pending.clone();
         server.set_keyboard_filter(move |mods, symbol, target, inhibited| {
@@ -132,15 +147,24 @@ impl Shortcuts {
             captured.borrow_mut().push_back(Invocation::Window {
                 operation,
                 target: target.clone(),
+                key: symbol.raw_code(),
             });
             KeyboardAction::Consume
         });
-        Self(pending)
+        Ok(Self { pending, repeat })
     }
 
     // The owner drains after every input event and Wayland callback. Deferred
     // X11 matching inherits the core's bounded handoff queue.
-    pub fn next(&mut self) -> Option<Invocation> {
-        self.0.borrow_mut().pop_front()
+    pub fn next(&mut self, server: &WaylandServer) -> io::Result<Option<Invocation>> {
+        if let Some(invocation) = self.pending.borrow_mut().pop_front() {
+            self.repeat.start(server, &invocation)?;
+            return Ok(Some(invocation));
+        }
+        self.repeat.poll(server)
+    }
+
+    pub fn repeat_fd(&self) -> BorrowedFd<'_> {
+        self.repeat.as_fd()
     }
 }

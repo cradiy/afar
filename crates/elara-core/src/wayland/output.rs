@@ -286,6 +286,7 @@ impl WaylandServer {
         let Some(output) = self.state.output.take() else {
             return false;
         };
+        self.state.key_filter.cancel_press();
         self.state.close_layers();
         self.state.output_power.removed();
         self.state.refresh_output_captures();

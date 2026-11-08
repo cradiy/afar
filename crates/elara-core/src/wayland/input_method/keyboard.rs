@@ -73,6 +73,7 @@ impl State {
     }
 
     pub(in super::super) fn prepare_input_focus_change(&mut self) {
+        self.key_filter.cancel_press();
         let keys: Vec<_> = self
             .input_method
             .devices

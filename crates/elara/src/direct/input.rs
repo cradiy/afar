@@ -154,7 +154,7 @@ impl Session {
             crate::policy::pointer_press,
             crate::policy::focus_touch,
         );
-        let commands = self.policy.dispatch_shortcuts(server);
+        let commands = self.policy.dispatch_shortcuts(server)?;
         if commands
             || matches!(
                 event,

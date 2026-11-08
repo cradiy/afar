@@ -4,7 +4,7 @@ use elara_core::wayland::WindowModeAction;
 #[test]
 fn rapid_mode_restore_keeps_recovery_pending_after_an_older_resize_changes_floating_geometry() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server);
+    let mut policy = FloatingPolicy::new(&mut server).unwrap();
     output(&mut server, (900, 600), 1.5);
     let mut client = Client::new(&mut server);
     let window = client.window(&mut server, (100, 80));
@@ -54,7 +54,7 @@ fn rapid_mode_restore_keeps_recovery_pending_after_an_older_resize_changes_float
 #[test]
 fn keyboard_modes_preserve_maximize_under_fullscreen_and_honor_grabs_and_inhibition() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server);
+    let mut policy = FloatingPolicy::new(&mut server).unwrap();
     output(&mut server, (600, 400), 1.);
     let mut client = Client::new(&mut server);
     let window = client.window(&mut server, (100, 80));
@@ -109,7 +109,7 @@ fn keyboard_modes_preserve_maximize_under_fullscreen_and_honor_grabs_and_inhibit
         server.keyboard_key(Keycode::new(key + 8), KeyState::Pressed, InputTime::now());
     }
     server.set_keyboard_focus(Some(&other.id));
-    assert!(policy.dispatch_shortcuts(&mut server));
+    assert!(policy.dispatch_shortcuts(&mut server).unwrap());
     for key in [87, 56] {
         server.keyboard_key(Keycode::new(key + 8), KeyState::Released, InputTime::now());
     }

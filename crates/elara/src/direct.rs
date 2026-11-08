@@ -104,7 +104,8 @@ pub(super) fn run(
     let mut server = WaylandServer::new()?;
     server.set_rendering_active(false);
     server.set_input_active(false);
-    let policy = FloatingPolicy::new(&mut server);
+    let policy = FloatingPolicy::new(&mut server)?;
+    let repeat_fd = policy.repeat_fd().try_clone_to_owned()?;
     let mut source = WaylandSource::bind_absolute(server, socket.clone())?;
     let input_method = input_method
         .map(|executable| {
@@ -265,6 +266,21 @@ pub(super) fn run(
             })
             .map_err(|error| error.error)?;
         handle
+            .insert_source(
+                Generic::new(repeat_fd, Interest::READ, Mode::Level),
+                |_, _, session| {
+                    if !session.closing {
+                        let source = session.wayland.clone();
+                        let mut source = source.as_source_mut();
+                        if let Err(error) = session.update(source.server_mut(), false, false) {
+                            session.fail(error);
+                        }
+                    }
+                    Ok(PostAction::Continue)
+                },
+            )
+            .map_err(|error| error.error)?;
+        handle
             .insert_source(signals, |_, _, session| session.close())
             .map_err(|error| error.error)?;
         if xwayland {
@@ -368,7 +384,7 @@ impl Session {
         if server.take_placement_update() || placement {
             self.policy.reconcile_windows(server, self.active);
         }
-        let commands = self.policy.dispatch_shortcuts(server);
+        let commands = self.policy.dispatch_shortcuts(server)?;
         if commands {
             self.policy.recover_windows(server);
         }

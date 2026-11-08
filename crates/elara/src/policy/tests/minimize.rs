@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn minimized_windows_are_not_automatically_activated_but_keyboard_cycling_restores_them() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server);
+    let mut policy = FloatingPolicy::new(&mut server).unwrap();
     let mut client = Client::new(&mut server);
     let window = client.window(&mut server, (100, 80));
     window.top.set_minimized();
