@@ -44,6 +44,7 @@ use smithay::{
 };
 
 mod activation;
+mod capture;
 mod data_device;
 mod dmabuf;
 mod foreign_toplevel;
@@ -80,6 +81,7 @@ mod window_mode;
 mod xwayland;
 mod xwm;
 
+pub(crate) use capture::CaptureRequest;
 pub use dmabuf::DmabufCapabilities;
 pub use frame::FrameCallbacks;
 pub use idle::SceneVisibility;
@@ -244,6 +246,7 @@ impl WaylandServer {
             activation: activation::Activation::new(&display.handle()),
             input_serials: input_activity::InputSerials::default(),
             idle,
+            capture: None,
             dmabuf: dmabuf::DmabufIntegration::default(),
             syncobj,
             seat,
@@ -341,6 +344,7 @@ impl WaylandServer {
                 .refresh_pointer(smithay::backend::input::InputTime::now());
         }
         self.state.refresh_cursor_output();
+        self.state.refresh_output_captures();
         self.refresh_idle_inhibition();
         self.state.idle.refresh()?;
         self.transport
@@ -481,6 +485,7 @@ struct State {
     activation: activation::Activation,
     input_serials: input_activity::InputSerials,
     idle: idle::Idle,
+    capture: Option<capture::Capture>,
     dmabuf: dmabuf::DmabufIntegration,
     syncobj: syncobj::SyncobjIntegration,
     seat: smithay::input::Seat<Self>,

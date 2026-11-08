@@ -116,7 +116,7 @@ fn device_orders_output_power_master_handoff_failed_resume_and_late_frame_retire
     let frame = source
         .as_source_mut()
         .device_mut()
-        .render(&server, red, None)
+        .render(&mut server, red, None)
         .unwrap()
         .unwrap();
     source
@@ -129,7 +129,7 @@ fn device_orders_output_power_master_handoff_failed_resume_and_late_frame_retire
         source
             .as_source_mut()
             .device_mut()
-            .render(&server, red, None)
+            .render(&mut server, red, None)
             .unwrap()
             .is_none()
     );
@@ -156,7 +156,7 @@ fn device_orders_output_power_master_handoff_failed_resume_and_late_frame_retire
         source
             .as_source_mut()
             .device_mut()
-            .render(&server, red, None)
+            .render(&mut server, red, None)
             .unwrap()
             .is_none()
     );
@@ -171,7 +171,7 @@ fn device_orders_output_power_master_handoff_failed_resume_and_late_frame_retire
     let frame = source
         .as_source_mut()
         .device_mut()
-        .render(&server, red, None)
+        .render(&mut server, red, None)
         .unwrap()
         .unwrap();
     let frame = scene::gpu_complete(&mut event_loop, &mut observed, frame);
@@ -204,7 +204,7 @@ fn device_orders_output_power_master_handoff_failed_resume_and_late_frame_retire
     let frame = source
         .as_source_mut()
         .device_mut()
-        .render(&server, blue, None)
+        .render(&mut server, blue, None)
         .unwrap()
         .unwrap();
     let frame = scene::gpu_complete(&mut event_loop, &mut observed, frame);
@@ -228,7 +228,7 @@ fn device_orders_output_power_master_handoff_failed_resume_and_late_frame_retire
     let frame = source
         .as_source_mut()
         .device_mut()
-        .render(&server, red, None)
+        .render(&mut server, red, None)
         .unwrap()
         .unwrap();
     let frame = scene::gpu_complete(&mut event_loop, &mut observed, frame);
@@ -261,7 +261,7 @@ fn device_orders_output_power_master_handoff_failed_resume_and_late_frame_retire
     let late = source
         .as_source_mut()
         .device_mut()
-        .render(&server, blue, None)
+        .render(&mut server, blue, None)
         .unwrap()
         .unwrap();
     source.as_source_mut().device_mut().remove_output().unwrap();
@@ -285,7 +285,7 @@ fn device_orders_output_power_master_handoff_failed_resume_and_late_frame_retire
     let frame = source
         .as_source_mut()
         .device_mut()
-        .render(&server, blue, None)
+        .render(&mut server, blue, None)
         .unwrap()
         .unwrap();
     let frame = scene::gpu_complete(&mut event_loop, &mut observed, frame);

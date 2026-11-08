@@ -130,6 +130,7 @@ impl WaylandServer {
         power.enabled = enabled;
         power.pending = false;
         self.state.refresh_window_suspensions();
+        self.state.refresh_output_captures();
     }
 }
 
@@ -206,6 +207,7 @@ impl Dispatch2<control::ZwlrOutputPowerV1, State> for Control {
                 state.output_power.enabled = enabled;
                 state.output_power.pending = true;
                 state.refresh_window_suspensions();
+                state.refresh_output_captures();
                 state.output_update = true;
             }
             control::Request::Destroy => (),

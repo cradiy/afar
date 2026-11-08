@@ -232,6 +232,7 @@ impl SessionLockHandler for State {
             shown: None,
         });
         self.refresh_window_suspensions();
+        self.refresh_output_captures();
         self.sync_input_method_grab();
         self.output_update = true;
     }
@@ -240,6 +241,7 @@ impl SessionLockHandler for State {
         self.cancel_input();
         self.session_lock.session = None;
         self.refresh_window_suspensions();
+        self.refresh_output_captures();
         self.output_update = true;
         self.placement_update = true;
     }

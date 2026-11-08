@@ -36,6 +36,8 @@ use wayland_protocols::{
 
 use wayland_protocols::xdg::activation::v1::client::{xdg_activation_token_v1, xdg_activation_v1};
 
+#[path = "direct_session/capture.rs"]
+mod capture;
 #[path = "direct_session/dnd.rs"]
 mod dnd;
 #[path = "direct_session/gestures.rs"]
@@ -170,6 +172,7 @@ type RelativeMotion = (u64, (f64, f64), (f64, f64));
 #[derive(Default)]
 struct Probe {
     diagnostic: Option<std::path::PathBuf>,
+    image_capture: capture::Capture,
     layers: layer::Layers,
     capture: pointer_capture::Capture,
     gestures: gestures::Gestures,
@@ -225,6 +228,14 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
         } = event
         {
             match interface.as_str() {
+                "ext_output_image_capture_source_manager_v1" => {
+                    assert_eq!(version, 1);
+                    state.image_capture.sources = Some(registry.bind(name, 1, qh, ()));
+                }
+                "ext_image_copy_capture_manager_v1" => {
+                    assert_eq!(version, 1);
+                    state.image_capture.manager = Some(registry.bind(name, 1, qh, ()));
+                }
                 "zwlr_layer_shell_v1" => {
                     assert_eq!(version, 5);
                     state.layers.manager = Some(registry.bind(name, 5, qh, ()));
@@ -755,7 +766,7 @@ fn main() {
         thread::sleep(Duration::from_millis(2));
     }
     println!(
-        "native session: trusted layer shell KMS presentation, remapping and service exit passed"
+        "native session: trusted layer shell and output capture pixels, cursor options, presentation timestamps and remapping passed"
     );
     let connection =
         Connection::from_socket(UnixStream::connect(&wayland_socket).unwrap()).unwrap();
@@ -769,7 +780,9 @@ fn main() {
     queue.roundtrip(&mut state).unwrap();
     queue.roundtrip(&mut state).unwrap();
     assert!(
-        state.layers.manager.is_none(),
+        state.layers.manager.is_none()
+            && state.image_capture.manager.is_none()
+            && state.image_capture.sources.is_none(),
         "the ordinary listener granted shell authority"
     );
     let _relative = state

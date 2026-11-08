@@ -32,6 +32,9 @@ impl Session {
                     server,
                     Duration::from_micros(InputTime::now().micros()),
                 )?;
+                if let Some(error) = &progress.capture_error {
+                    eprintln!("Output capture failed: {error}");
+                }
                 let redraw = session.apply_output_power(device, server);
                 if progress.redraw || redraw {
                     session.queue_render();
@@ -94,6 +97,14 @@ impl Session {
         server.enable_pointer_constraints();
         server.enable_session_lock();
         server.enable_output_power();
+        match graphics.device_mut().enable_output_capture(server) {
+            Ok(()) => (),
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                server.disable_output_capture();
+                eprintln!("Output capture unavailable: {error}");
+            }
+            Err(error) => return Err(error.into()),
+        }
         match graphics.device_mut().dmabuf_capabilities() {
             Ok(capabilities) => {
                 server.enable_dmabuf(capabilities);

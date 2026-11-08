@@ -96,6 +96,19 @@ impl DirectDevice {
         self.graphics.renderer()
     }
 
+    /// Install native capture only when readback and real monotonic presentation are available.
+    pub fn enable_output_capture(&mut self, server: &mut WaylandServer) -> io::Result<()> {
+        if self.kms.presentation_clock()? != rustix::time::ClockId::Monotonic {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "capture requires monotonic DRM presentation timestamps",
+            ));
+        }
+        super::capture::probe(self.renderer())?;
+        server.enable_output_capture();
+        Ok(())
+    }
+
     pub fn dmabuf_capabilities(&mut self) -> io::Result<crate::wayland::DmabufCapabilities> {
         super::device::dmabuf_capabilities(self.renderer())
     }
@@ -199,7 +212,7 @@ impl DirectDevice {
 
     pub fn render(
         &mut self,
-        server: &WaylandServer,
+        server: &mut WaylandServer,
         clear: Color32F,
         cursor: Option<
             smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement<
@@ -239,7 +252,7 @@ impl DirectDevice {
             return Ok(DirectProgress::default());
         };
         output
-            .kms_event(event, &mut self.kms, server, time)
+            .kms_event(event, &mut self.kms, server, &mut self.graphics, time)
             .map_err(DirectDeviceError::Output)
     }
 }

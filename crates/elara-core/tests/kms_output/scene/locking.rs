@@ -126,6 +126,7 @@ pub(super) fn disabled_output(
             event,
             kms.as_source_mut().device_mut(),
             wayland.as_source_mut().server_mut(),
+            graphics,
             Duration::from_millis(31),
         )
         .unwrap();
@@ -146,6 +147,7 @@ pub(super) fn disabled_output(
             event,
             kms.as_source_mut().device_mut(),
             wayland.as_source_mut().server_mut(),
+            graphics,
             Duration::from_millis(32),
         )
         .unwrap();

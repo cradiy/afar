@@ -191,11 +191,11 @@ fn attachment_validates_device_identity_and_retires_graphics_before_returning_th
                 .device_mut()
                 .configure_output(snapshot, &plan, connector.handle, mode, geometry)
                 .unwrap();
-            let server = WaylandServer::new().unwrap();
+            let mut server = WaylandServer::new().unwrap();
             assert!(graphics.device_mut().request_update());
             let frame = graphics
                 .device_mut()
-                .render(&server, Color32F::new(1., 0., 0., 1.), None)
+                .render(&mut server, Color32F::new(1., 0., 0., 1.), None)
                 .unwrap()
                 .unwrap();
             drop(graphics);

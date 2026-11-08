@@ -182,8 +182,22 @@ impl WaylandServer {
         R: Renderer + ImportAll + ImportMem,
         R::TextureId: Clone + 'static,
     {
+        self.scene_render_elements_with_cursor(renderer, output_origin, scale, true)
+    }
+
+    pub(crate) fn scene_render_elements_with_cursor<R>(
+        &self,
+        renderer: &mut R,
+        output_origin: Point<i32, Logical>,
+        scale: Scale<f64>,
+        cursor: bool,
+    ) -> Result<Vec<SceneElement<R>>, R::Error>
+    where
+        R: Renderer + ImportAll + ImportMem,
+        R::TextureId: Clone + 'static,
+    {
         let mut elements = Vec::new();
-        let result = self.state.visit_scene(|node| {
+        let result = self.state.visit_scene_with_cursor(cursor, |node| {
             match node {
                 SceneNode::Tree {
                     surface, origin, ..
@@ -296,9 +310,18 @@ impl State {
 
     pub(super) fn visit_scene<B>(
         &self,
+        visit: impl FnMut(SceneNode<'_>) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
+        self.visit_scene_with_cursor(true, visit)
+    }
+
+    fn visit_scene_with_cursor<B>(
+        &self,
+        cursor: bool,
         mut visit: impl FnMut(SceneNode<'_>) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
-        if self.pointer_present
+        if cursor
+            && self.pointer_present
             && let super::CursorImage::Surface { surface, hotspot } = &self.cursor
         {
             visit(SceneNode::Tree {

@@ -7,6 +7,8 @@ use smithay::backend::renderer::{
     sync::SyncPoint,
 };
 
+use super::capture::CaptureReadback;
+
 use super::{
     DeviceRenderer, FrameCompletion, GbmFrame, GbmOutput, GbmOutputError, KmsDevice, KmsError,
     KmsEvent, KmsOutputId, OutputSchedule, UnexportableFrame,
@@ -56,6 +58,7 @@ pub struct DirectFrame {
     presentation: Option<ScenePresentation>,
     lock: Option<LockFrame>,
     visibility: Option<SceneVisibility>,
+    capture: Option<CaptureReadback>,
     rendered: Result<bool, GbmOutputError>,
     sync: Option<SyncPoint>,
     owner: Rc<()>,
@@ -116,6 +119,7 @@ pub struct DirectProgress {
     /// Schedule one render wake; coalesced updates stay pending while in flight.
     pub redraw: bool,
     pub callbacks_sent: usize,
+    pub capture_error: Option<String>,
 }
 
 struct ReadyFrame {
@@ -124,6 +128,7 @@ struct ReadyFrame {
     presentation: Option<ScenePresentation>,
     lock: Option<LockFrame>,
     visibility: Option<SceneVisibility>,
+    capture: Option<CaptureReadback>,
 }
 
 enum Phase {
@@ -135,6 +140,7 @@ enum Phase {
         presentation: Option<ScenePresentation>,
         lock: Option<LockFrame>,
         visibility: Option<SceneVisibility>,
+        capture: Option<CaptureReadback>,
     },
 }
 
@@ -184,7 +190,7 @@ impl DirectOutput {
         &mut self,
         kms: &KmsDevice<GbmFrame>,
         graphics: &mut DeviceRenderer,
-        server: &WaylandServer,
+        server: &mut WaylandServer,
         clear: Color32F,
         cursor: Option<MemoryRenderBufferRenderElement<GlesRenderer>>,
     ) -> Result<Option<DirectFrame>, DirectOutputError> {
@@ -218,7 +224,10 @@ impl DirectOutput {
         if let Some(cursor) = cursor {
             elements.insert(0, SceneElement::Cursor(cursor));
         }
-        let (rendered, sync, callbacks, presentation, visibility) =
+        if server.output_capture_pending() {
+            self.output.invalidate();
+        }
+        let (rendered, mut sync, callbacks, presentation, visibility) =
             match self.output.render(graphics, &mut target, &elements, clear) {
                 Ok(rendered) => (
                     Ok(rendered.damaged),
@@ -232,6 +241,28 @@ impl DirectOutput {
                     (Err(error), sync, Vec::new(), None, None)
                 }
             };
+        let capture = if rendered.is_ok()
+            && let Some(sync) = &mut sync
+        {
+            CaptureReadback::prepare(
+                server,
+                graphics.renderer(),
+                clear,
+                elements
+                    .first()
+                    .filter(|element| matches!(element, SceneElement::Cursor(_))),
+                sync,
+            )
+        } else {
+            None
+        };
+        if capture.is_some() {
+            target.retain_until(
+                sync.as_ref()
+                    .expect("capture follows a fenced scene")
+                    .clone(),
+            );
+        }
         self.phase = Phase::Rendering;
         Ok(Some(DirectFrame {
             target,
@@ -240,6 +271,7 @@ impl DirectOutput {
             presentation,
             lock: server.capture_lock_frame(),
             visibility,
+            capture,
             rendered,
             sync,
             owner: self.owner.clone(),
@@ -269,12 +301,16 @@ impl DirectOutput {
             presentation,
             lock,
             visibility,
+            mut capture,
             rendered,
             activation,
             power_epoch,
             ..
         } = frame;
         drop(elements);
+        if let Some(capture) = &mut capture {
+            capture.gpu_ready();
+        }
         let damaged = match rendered {
             Ok(damaged) => damaged,
             Err(error) => {
@@ -305,6 +341,7 @@ impl DirectOutput {
             presentation,
             lock,
             visibility,
+            capture,
         });
         self.submit_ready(kms)
     }
@@ -317,6 +354,7 @@ impl DirectOutput {
         event: KmsEvent,
         kms: &mut KmsDevice<GbmFrame>,
         server: &mut WaylandServer,
+        graphics: &mut DeviceRenderer,
         time: Duration,
     ) -> Result<DirectProgress, DirectOutputError> {
         let (id, metadata) = match event {
@@ -343,11 +381,13 @@ impl DirectOutput {
             presentation,
             lock,
             visibility,
+            capture,
         } = std::mem::replace(&mut self.phase, Phase::Idle)
         else {
             unreachable!()
         };
         let mut sent = 0;
+        let mut capture_error = None;
         if let Some(metadata) = metadata.filter(|_| self.schedule.is_active()) {
             server.set_output_powered(true);
             if let Some(lock) = lock {
@@ -380,6 +420,18 @@ impl DirectOutput {
                 }
                 presentation.presented(clock, stamp, sequence.unwrap(), flags);
             }
+            if let Some(capture) = capture {
+                match metadata.time {
+                    smithay::backend::drm::DrmEventTime::Monotonic(stamp) if !stamp.is_zero() => {
+                        capture_error = capture.presented(server, graphics.renderer(), stamp);
+                    }
+                    _ => {
+                        capture.unavailable();
+                        capture_error =
+                            Some("capture presentation lacks a monotonic timestamp".into());
+                    }
+                }
+            }
             for callbacks in callbacks {
                 sent += server.send_frame_callbacks(callbacks, time);
             }
@@ -394,6 +446,7 @@ impl DirectOutput {
         }
         let mut progress = self.finish();
         progress.callbacks_sent = sent;
+        progress.capture_error = capture_error;
         Ok(progress)
     }
 
@@ -463,6 +516,7 @@ impl DirectOutput {
         DirectProgress {
             redraw: self.schedule.complete_frame(),
             callbacks_sent: 0,
+            capture_error: None,
         }
     }
 
@@ -487,6 +541,7 @@ impl DirectOutput {
                     presentation: frame.presentation,
                     lock: frame.lock,
                     visibility: frame.visibility,
+                    capture: frame.capture,
                 };
                 Ok(DirectProgress::default())
             }

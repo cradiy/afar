@@ -1,0 +1,306 @@
+use std::time::Duration;
+
+use smithay::{
+    output::{Output, WeakOutput},
+    reexports::wayland_server::{DisplayHandle, protocol::wl_shm},
+    utils::{IsAlive, Physical, Rectangle, Size, Transform},
+    wayland::{
+        image_capture_source::{
+            ImageCaptureSource, ImageCaptureSourceHandler, OutputCaptureSourceHandler,
+            OutputCaptureSourceState,
+        },
+        image_copy_capture::{
+            BufferConstraints, CaptureFailureReason, Frame, FrameRef, ImageCopyCaptureHandler,
+            ImageCopyCaptureState, Session, SessionRef,
+        },
+        shm::{BufferCopyError, BufferData, copy_buffer_contents},
+    },
+};
+
+use super::{ClientState, OutputConfiguration, State, WaylandServer};
+
+pub(super) struct Capture {
+    source: OutputCaptureSourceState,
+    copy: ImageCopyCaptureState,
+    sessions: Vec<Session>,
+    pending: Vec<CaptureRequest>,
+    epoch: u64,
+    active: bool,
+    supported: bool,
+    size: Option<Size<i32, Physical>>,
+}
+
+pub(crate) struct CaptureRequest {
+    pub configuration: OutputConfiguration,
+    pub paint_cursor: bool,
+    output: Output,
+    epoch: u64,
+    frame: Frame,
+}
+
+impl CaptureRequest {
+    pub fn failed(&self) -> bool {
+        self.frame.has_failed()
+    }
+    pub fn fail(self, reason: CaptureFailureReason) {
+        self.frame.fail(reason);
+    }
+}
+
+fn source_output(source: &ImageCaptureSource) -> Option<Output> {
+    source.user_data().get::<WeakOutput>()?.upgrade()
+}
+
+fn constraints(configuration: OutputConfiguration) -> BufferConstraints {
+    BufferConstraints {
+        size: (configuration.size.w, configuration.size.h).into(),
+        shm: vec![wl_shm::Format::Argb8888],
+        dma: None,
+    }
+}
+
+impl Capture {
+    fn new(display: &DisplayHandle) -> Self {
+        Self {
+            source: OutputCaptureSourceState::new_with_filter::<State, _>(
+                display,
+                ClientState::is_shell,
+            ),
+            copy: ImageCopyCaptureState::new_with_filter::<State, _>(
+                display,
+                ClientState::is_shell,
+            ),
+            sessions: Vec::new(),
+            pending: Vec::new(),
+            epoch: 0,
+            active: false,
+            supported: true,
+            size: None,
+        }
+    }
+}
+
+impl WaylandServer {
+    /// Install standard output image capture v1 for trusted shell connections.
+    /// The owner must provide a GPU readback producer and monotonic output presentation.
+    pub fn enable_output_capture(&mut self) {
+        if !self.accepting_clients {
+            return;
+        }
+        if let Some(capture) = &mut self.state.capture {
+            capture.supported = true;
+        } else {
+            self.state.capture = Some(Capture::new(&self.display.handle()));
+        }
+        self.state.refresh_output_captures();
+    }
+
+    /// Stop current sessions when the readback producer becomes unavailable.
+    pub fn disable_output_capture(&mut self) {
+        if let Some(capture) = &mut self.state.capture {
+            capture.supported = false;
+        }
+        self.state.refresh_output_captures();
+    }
+
+    pub fn output_capture_pending(&self) -> bool {
+        self.state
+            .capture
+            .as_ref()
+            .is_some_and(|capture| !capture.pending.is_empty())
+    }
+
+    pub(crate) fn take_output_captures(&mut self) -> Vec<CaptureRequest> {
+        self.state.refresh_output_captures();
+        self.state
+            .capture
+            .as_mut()
+            .map_or_else(Vec::new, |capture| std::mem::take(&mut capture.pending))
+    }
+
+    pub(crate) fn complete_output_capture(
+        &mut self,
+        request: CaptureRequest,
+        pixels: &[u8],
+        transform: Transform,
+        stamp: Duration,
+    ) -> Result<(), BufferCopyError> {
+        if request.failed() {
+            return Ok(());
+        }
+        let valid = self
+            .state
+            .capture
+            .as_ref()
+            .is_some_and(|capture| capture.epoch == request.epoch && capture.active)
+            && self
+                .state
+                .output
+                .as_ref()
+                .is_some_and(|output| output.output == request.output);
+        if !valid {
+            request.fail(CaptureFailureReason::Stopped);
+            return Ok(());
+        }
+        if self.output_configuration().unwrap().size != request.configuration.size {
+            request.fail(CaptureFailureReason::BufferConstraints);
+            return Ok(());
+        }
+        let size = request.configuration.size;
+        let layout = BufferData {
+            offset: 0,
+            width: size.w,
+            height: size.h,
+            stride: size.w * 4,
+            format: wl_shm::Format::Argb8888,
+        };
+        if let Err(error) = copy_buffer_contents(&request.frame.buffer(), pixels, layout) {
+            let reason = if matches!(error, BufferCopyError::InvalidLayout) {
+                CaptureFailureReason::BufferConstraints
+            } else {
+                CaptureFailureReason::Unknown
+            };
+            request.fail(reason);
+            return Err(error);
+        }
+        request.frame.success(
+            transform,
+            Some(vec![Rectangle::from_size((size.w, size.h).into())]),
+            stamp,
+        );
+        Ok(())
+    }
+}
+
+impl State {
+    fn capture_configuration(&self) -> Option<OutputConfiguration> {
+        if !self
+            .capture
+            .as_ref()
+            .is_some_and(|capture| capture.supported)
+        {
+            return None;
+        }
+        if self.session_lock.active() || !self.rendering_active || !self.output_power.enabled() {
+            return None;
+        }
+        let configuration = self.output.as_ref()?.configuration;
+        // GLES readback and SHM strides use signed 32-bit byte extents.
+        configuration
+            .size
+            .w
+            .checked_mul(configuration.size.h)?
+            .checked_mul(4)?;
+        Some(configuration)
+    }
+
+    pub(super) fn refresh_output_captures(&mut self) {
+        if self.capture.is_none() {
+            return;
+        }
+        let configuration = self.capture_configuration();
+        let output = self.output.as_ref().map(|output| &output.output);
+        let Some(capture) = &mut self.capture else {
+            return;
+        };
+        capture.copy.cleanup();
+        // Keep an owned session while its independent frame survives the parent
+        // resource. A lock or output removal must still be able to revoke it.
+        capture.sessions.retain(|session| {
+            capture
+                .copy
+                .sessions()
+                .iter()
+                .any(|reference| session == reference)
+        });
+        let Some(configuration) = configuration else {
+            if capture.active {
+                capture.epoch = capture
+                    .epoch
+                    .checked_add(1)
+                    .expect("capture epoch exhausted");
+            }
+            capture.active = false;
+            capture.size = None;
+            for request in capture.pending.drain(..) {
+                request.fail(CaptureFailureReason::Stopped);
+            }
+            for session in capture.sessions.drain(..) {
+                session.stop();
+            }
+            return;
+        };
+        capture.active = true;
+        capture.pending.retain(|request| !request.failed());
+        for request in capture.pending.extract_if(.., |request| {
+            request.configuration.size != configuration.size
+        }) {
+            request.fail(CaptureFailureReason::BufferConstraints);
+        }
+        for request in &mut capture.pending {
+            request.configuration = configuration;
+        }
+        if capture.size != Some(configuration.size) {
+            capture.size = Some(configuration.size);
+            for session in &capture.sessions {
+                if session.alive() && source_output(&session.source()).as_ref() == output {
+                    session.update_constraints(constraints(configuration));
+                }
+            }
+        }
+    }
+}
+
+impl ImageCaptureSourceHandler for State {}
+impl OutputCaptureSourceHandler for State {
+    fn output_capture_source_state(&mut self) -> &mut OutputCaptureSourceState {
+        &mut self.capture.as_mut().unwrap().source
+    }
+    fn output_source_created(&mut self, source: ImageCaptureSource, output: &Output) {
+        source.user_data().insert_if_missing(|| output.downgrade());
+    }
+}
+impl ImageCopyCaptureHandler for State {
+    fn image_copy_capture_state(&mut self) -> &mut ImageCopyCaptureState {
+        &mut self.capture.as_mut().unwrap().copy
+    }
+    fn capture_constraints(&mut self, source: &ImageCaptureSource) -> Option<BufferConstraints> {
+        let configuration = self.capture_configuration()?;
+        (source_output(source).as_ref() == self.output.as_ref().map(|output| &output.output))
+            .then(|| constraints(configuration))
+    }
+    fn new_session(&mut self, session: Session) {
+        self.capture.as_mut().unwrap().sessions.push(session);
+    }
+    fn frame(&mut self, session: &SessionRef, frame: Frame) {
+        self.refresh_output_captures();
+        if frame.has_failed() {
+            return;
+        }
+        let Some(configuration) = self.capture_configuration() else {
+            frame.fail(CaptureFailureReason::Stopped);
+            return;
+        };
+        let output = self.output.as_ref().unwrap().output.clone();
+        if source_output(&session.source()) != Some(output.clone()) {
+            frame.fail(CaptureFailureReason::Stopped);
+            return;
+        }
+        let capture = self.capture.as_mut().unwrap();
+        capture.pending.push(CaptureRequest {
+            configuration,
+            paint_cursor: session.draw_cursor(),
+            output,
+            epoch: capture.epoch,
+            frame,
+        });
+        self.output_update = true;
+    }
+    fn frame_aborted(&mut self, frame: FrameRef) {
+        self.capture
+            .as_mut()
+            .unwrap()
+            .pending
+            .retain(|request| request.frame != frame);
+    }
+}

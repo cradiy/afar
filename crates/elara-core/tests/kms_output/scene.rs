@@ -255,7 +255,7 @@ fn draw(
         .render(
             kms.as_source_ref().device(),
             graphics,
-            wayland.as_source_ref().server(),
+            wayland.as_source_mut().server_mut(),
             Color32F::new(0., 0., 0., 1.),
             None,
         )
@@ -414,6 +414,7 @@ fn native_scene_callbacks_follow_kms_and_gpu_resources_survive_unmap_and_session
                 event,
                 kms.as_source_mut().device_mut(),
                 wayland.as_source_mut().server_mut(),
+                &mut graphics,
                 Duration::from_millis(10 + index as u64),
             )
             .unwrap();
@@ -451,6 +452,7 @@ fn native_scene_callbacks_follow_kms_and_gpu_resources_survive_unmap_and_session
                 event,
                 kms.as_source_mut().device_mut(),
                 wayland.as_source_mut().server_mut(),
+                &mut graphics,
                 Duration::from_millis(30)
             )
             .unwrap()
@@ -504,6 +506,7 @@ fn native_scene_callbacks_follow_kms_and_gpu_resources_survive_unmap_and_session
                 event,
                 kms.as_source_mut().device_mut(),
                 wayland.as_source_mut().server_mut(),
+                &mut graphics,
                 Duration::from_millis(40)
             )
             .unwrap()
@@ -547,6 +550,7 @@ fn native_scene_callbacks_follow_kms_and_gpu_resources_survive_unmap_and_session
             event,
             kms.as_source_mut().device_mut(),
             wayland.as_source_mut().server_mut(),
+            &mut graphics,
             Duration::from_millis(50),
         )
         .unwrap();
@@ -565,6 +569,7 @@ fn native_scene_callbacks_follow_kms_and_gpu_resources_survive_unmap_and_session
                 event,
                 kms.as_source_mut().device_mut(),
                 wayland.as_source_mut().server_mut(),
+                &mut graphics,
                 Duration::from_millis(60)
             )
             .unwrap()
@@ -684,6 +689,7 @@ fn native_scene_callbacks_follow_kms_and_gpu_resources_survive_unmap_and_session
                 old,
                 kms.as_source_mut().device_mut(),
                 wayland.as_source_mut().server_mut(),
+                &mut graphics,
                 Duration::from_millis(70)
             )
             .unwrap()
@@ -704,6 +710,7 @@ fn native_scene_callbacks_follow_kms_and_gpu_resources_survive_unmap_and_session
                 event,
                 kms.as_source_mut().device_mut(),
                 wayland.as_source_mut().server_mut(),
+                &mut graphics,
                 Duration::from_millis(80)
             )
             .unwrap()
@@ -751,6 +758,7 @@ fn native_scene_callbacks_follow_kms_and_gpu_resources_survive_unmap_and_session
                 event,
                 kms.as_source_mut().device_mut(),
                 wayland.as_source_mut().server_mut(),
+                &mut graphics,
                 Duration::from_millis(90)
             )
             .unwrap()
@@ -811,6 +819,7 @@ fn native_scene_callbacks_follow_kms_and_gpu_resources_survive_unmap_and_session
             event,
             kms.as_source_mut().device_mut(),
             wayland.as_source_mut().server_mut(),
+            &mut graphics,
             Duration::from_millis(100),
         )
         .unwrap();
@@ -829,6 +838,7 @@ fn native_scene_callbacks_follow_kms_and_gpu_resources_survive_unmap_and_session
                 event,
                 kms.as_source_mut().device_mut(),
                 wayland.as_source_mut().server_mut(),
+                &mut graphics,
                 Duration::from_millis(110)
             )
             .unwrap()

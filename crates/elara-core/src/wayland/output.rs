@@ -275,6 +275,7 @@ impl WaylandServer {
         self.state.placement_update = true;
         self.state.refresh_managed_outputs();
         self.state.refresh_window_suspensions();
+        self.state.refresh_output_captures();
     }
 
     /// Retires output membership and the global. Constrained windows return to
@@ -288,6 +289,7 @@ impl WaylandServer {
         self.state.close_layers();
         self.state.output_power.removed();
         self.state.refresh_window_suspensions();
+        self.state.refresh_output_captures();
         self.state.activation.clear();
         self.state.input_serials.clear();
         self.state.remove_window_modes_output();

@@ -98,6 +98,15 @@ pub(super) fn client() {
         }
         previous = Some((time, sequence));
         assert_eq!(state.presentation_outputs[&id].len(), 1);
+        super::capture::run(
+            &connection,
+            &mut queue,
+            &mut state,
+            &qh,
+            &surface,
+            color,
+            round as u32,
+        );
         surface.attach(None, 0, 0);
         surface.commit();
         queue.roundtrip(&mut state).unwrap();

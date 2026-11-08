@@ -163,6 +163,11 @@ impl KmsFramebuffer for GbmFrame {
 }
 
 impl GbmFrame {
+    /// Extend sampled-resource retention to later work on the same GPU queue.
+    pub(super) fn retain_until(&mut self, sync: SyncPoint) {
+        self.sync = sync;
+    }
+
     /// Read-only buffer access for inspection or readback. Rendering and
     /// submission use GbmOutput so damage history follows accepted frames.
     pub fn buffer(&self) -> &GbmBuffer {

@@ -18,6 +18,7 @@ use smithay::{
 
 use crate::composition::{OutputCompositor, OutputGeometry};
 
+mod capture;
 mod completion;
 mod device;
 mod devices;
