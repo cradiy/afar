@@ -12,6 +12,7 @@ use smithay::{
     },
     input::pointer::{
         AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, CursorImageSurfaceData, MotionEvent,
+        RelativeMotionEvent,
     },
     utils::{Logical, Physical, Point, SERIAL_COUNTER, Scale},
     wayland::{
@@ -35,6 +36,28 @@ pub enum CursorImage {
 }
 
 impl WaylandServer {
+    /// Publish zwp_relative_pointer_manager_v1 v1 when the backend supplies
+    /// accelerated and unaccelerated deltas independently of cursor clipping.
+    pub fn enable_relative_pointer(&mut self) {
+        assert!(self.state.relative_pointer.is_none());
+        self.state.relative_pointer = Some(
+            smithay::wayland::relative_pointer::RelativePointerManagerState::new::<State>(
+                &self.display.handle(),
+            ),
+        );
+    }
+
+    /// Relative device motion shares the ordinary pointer's seat focus and grabs.
+    /// It does not move the cursor or derive motion from clipped coordinates.
+    pub fn pointer_relative_motion(&mut self, event: RelativeMotionEvent) {
+        if self.state.input_activity != InputActivity::Enabled || !self.state.pointer_present {
+            return;
+        }
+        let pointer = self.state.pointer.clone();
+        let focus = pointer.current_focus().zip(pointer.current_focus_origin());
+        pointer.relative_motion(&mut self.state, focus, &event);
+    }
+
     pub fn cursor_image(&self) -> &CursorImage {
         &self.state.cursor
     }

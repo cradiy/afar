@@ -6,6 +6,7 @@ use smithay::{
         },
         libinput::LibinputInputBackend,
     },
+    input::pointer::RelativeMotionEvent,
     utils::{Logical, Physical, Point},
 };
 
@@ -37,11 +38,16 @@ impl WaylandServer {
                 }
             }
             InputEvent::PointerMotion { event } => {
-                let delta = Point::<f64, Logical>::from((event.delta_x(), event.delta_y()));
+                let delta = event.delta();
                 self.physical_pointer_motion(
                     self.state.pointer.current_location() + delta,
                     event.time(),
                 );
+                self.pointer_relative_motion(RelativeMotionEvent {
+                    delta,
+                    delta_unaccel: event.delta_unaccel(),
+                    time: event.time(),
+                });
             }
             InputEvent::PointerMotionAbsolute { event } => {
                 if let Some(output) = self.output_configuration() {

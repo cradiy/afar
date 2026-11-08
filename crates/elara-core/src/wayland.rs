@@ -187,6 +187,7 @@ impl WaylandServer {
                 State,
             >(&display.handle()),
             _cursor_shape: CursorShapeManagerState::new::<State>(&display.handle()),
+            relative_pointer: None,
             presentation: None,
             _viewporter: smithay::wayland::viewporter::ViewporterState::new::<State>(
                 &display.handle(),
@@ -441,6 +442,7 @@ struct State {
     seats: SeatState<Self>,
     keyboard: KeyboardHandle<Self>,
     physical_leds: smithay::input::keyboard::LedState,
+    relative_pointer: Option<smithay::wayland::relative_pointer::RelativePointerManagerState>,
     presentation: Option<smithay::wayland::presentation::PresentationState>,
     pointer: PointerHandle<Self>,
     input_activity: InputActivity,

@@ -30,6 +30,7 @@ use wayland_client::{
 use wayland_protocols::{
     wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1},
     wp::presentation_time::client::{wp_presentation, wp_presentation_feedback},
+    wp::relative_pointer::zv1::client::{zwp_relative_pointer_manager_v1, zwp_relative_pointer_v1},
     xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
 };
 
@@ -146,6 +147,8 @@ fn broker(listener: UnixListener, resumed: Arc<AtomicUsize>) {
     }
 }
 
+type RelativeMotion = (u64, (f64, f64), (f64, f64));
+
 #[derive(Default)]
 struct Probe {
     compositor: Option<wl_compositor::WlCompositor>,
@@ -159,6 +162,10 @@ struct Probe {
     presentation_clock: Option<u32>,
     presented: HashMap<u32, (Duration, u32, u64, wp_presentation_feedback::Kind)>,
     presentation_outputs: HashMap<u32, Vec<u32>>,
+    relative_pointer: Option<zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
+    relative_motions: Vec<RelativeMotion>,
+    pointer_position: Option<(f64, f64)>,
+    released_buttons: usize,
     button_serial: Option<u32>,
     cursor_shapes: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     pointer_enter: Option<u32>,
@@ -185,6 +192,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
         } = event
         {
             match interface.as_str() {
+                "zwp_relative_pointer_manager_v1" => {
+                    assert_eq!(version, 1);
+                    state.relative_pointer = Some(registry.bind(name, 1, qh, ()));
+                }
                 "wp_presentation" => {
                     assert_eq!(version, 2);
                     state.presentation = Some(registry.bind(name, 2, qh, ()));
@@ -250,6 +261,19 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Probe {
                 state.pointer_surface = Some(surface.id().protocol_id());
             }
             wl_pointer::Event::Leave { .. } => state.pointer_surface = None,
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                state.pointer_position = Some((surface_x, surface_y));
+            }
+            wl_pointer::Event::Button {
+                state: wayland_client::WEnum::Value(wl_pointer::ButtonState::Released),
+                ..
+            } => {
+                state.released_buttons += 1;
+            }
             wl_pointer::Event::Button {
                 serial,
                 button,
@@ -265,6 +289,34 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Probe {
 }
 delegate_noop!(Probe: xdg_activation_v1::XdgActivationV1);
 delegate_noop!(Probe: ignore wl_output::WlOutput);
+delegate_noop!(Probe: zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1);
+impl Dispatch<zwp_relative_pointer_v1::ZwpRelativePointerV1, ()> for Probe {
+    fn event(
+        state: &mut Self,
+        _: &zwp_relative_pointer_v1::ZwpRelativePointerV1,
+        event: zwp_relative_pointer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let zwp_relative_pointer_v1::Event::RelativeMotion {
+            utime_hi,
+            utime_lo,
+            dx,
+            dy,
+            dx_unaccel,
+            dy_unaccel,
+        } = event
+        else {
+            unreachable!();
+        };
+        state.relative_motions.push((
+            (u64::from(utime_hi) << 32) | u64::from(utime_lo),
+            (dx, dy),
+            (dx_unaccel, dy_unaccel),
+        ));
+    }
+}
 impl Dispatch<wp_presentation::WpPresentation, ()> for Probe {
     fn event(
         state: &mut Self,
@@ -586,6 +638,11 @@ fn main() {
     let mut state = Probe::default();
     queue.roundtrip(&mut state).unwrap();
     queue.roundtrip(&mut state).unwrap();
+    let _relative = state
+        .relative_pointer
+        .as_ref()
+        .unwrap()
+        .get_relative_pointer(state.pointer.as_ref().unwrap(), &qh, ());
     let mut windows = Vec::new();
     for color in [0xffff0000u32, 0xff0000ff] {
         let surface = state.compositor.as_ref().unwrap().create_surface(&qh, ());
@@ -749,6 +806,35 @@ fn main() {
         });
     }
     shape.destroy();
+    let presses = state.buttons.len();
+    marker("RELATIVE_GRAB_DOWN");
+    until(&connection, &mut queue, &mut state, |state| {
+        state.buttons.len() > presses
+    });
+    let before = state.relative_motions.len();
+    marker("RELATIVE_EDGE");
+    until(&connection, &mut queue, &mut state, |state| {
+        state.relative_motions.len() > before
+    });
+    let edge = state.pointer_position.unwrap();
+    let before = state.relative_motions.len();
+    marker("RELATIVE_EDGE_AGAIN");
+    until(&connection, &mut queue, &mut state, |state| {
+        state.relative_motions.len() > before
+    });
+    let (time, accelerated, unaccelerated) = *state.relative_motions.last().unwrap();
+    assert_eq!(state.pointer_position, Some(edge));
+    assert!(time > 0 && accelerated.0 > 0. && accelerated.1 > 0.);
+    assert!(unaccelerated.0 > 0. && unaccelerated.1 > 0.);
+    assert_eq!(state.pointer_surface, Some(second));
+    let releases = state.released_buttons;
+    marker("RELATIVE_GRAB_UP");
+    until(&connection, &mut queue, &mut state, |state| {
+        state.released_buttons > releases
+    });
+    println!(
+        "native session: relative device motion survives output clipping and follows the implicit grab"
+    );
     native_client::run(&wayland_socket, directory.path());
     marker("NUM_ON");
     wait_keyboard_led("numlock", true);
