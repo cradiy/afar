@@ -179,6 +179,7 @@ pub(super) fn check(
     sync(event_loop, runtime, client);
     let geometry = runtime.output.geometry();
     let actual = OutputConfiguration {
+        refresh_millihertz: 0,
         size: geometry.size,
         scale: geometry.scale.x,
         location: (0, 0).into(),

@@ -689,7 +689,7 @@ fn cleanup(
         dispatcher
             .as_source_mut()
             .server_mut()
-            .configure_output(configuration)
+            .publish_output(OutputDescription::nested(), configuration)
     );
     survivor.socket.shutdown(std::net::Shutdown::Both).unwrap();
     sync(loop_, runtime, &mut client);

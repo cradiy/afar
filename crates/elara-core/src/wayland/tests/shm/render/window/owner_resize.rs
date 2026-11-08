@@ -127,11 +127,15 @@ fn relative_size_intents_coalesce_until_commit_and_recheck_committed_constraints
 #[test]
 fn explicit_configuration_modes_pointer_interactions_and_unmap_retire_queued_size_intents() {
     let mut server = WaylandServer::new().unwrap();
-    server.configure_output(OutputConfiguration {
-        size: (32, 24).into(),
-        scale: 1.,
-        location: (0, 0).into(),
-    });
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            refresh_millihertz: 0,
+            size: (32, 24).into(),
+            scale: 1.,
+            location: (0, 0).into(),
+        },
+    );
     let mut client = TestClient::connect(&mut server);
     let (native, id, _buffer) = app(&mut client, &mut server);
     assert!(server.resize_window(&id, (2, 0).into()));

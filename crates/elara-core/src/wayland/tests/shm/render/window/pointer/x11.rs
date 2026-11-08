@@ -29,11 +29,15 @@ enum Command {
 fn installed_x11_pointer_cursor_grabs_and_retirement_share_native_routing() {
     let directory = tempfile::tempdir().unwrap();
     let mut server = WaylandServer::new().unwrap();
-    server.configure_output(OutputConfiguration {
-        size: (300, 150).into(),
-        scale: 1.5,
-        location: (10, 20).into(),
-    });
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            refresh_millihertz: 0,
+            size: (300, 150).into(),
+            scale: 1.5,
+            location: (10, 20).into(),
+        },
+    );
     let mut native = TestClient::connect(&mut server);
     let (_window, _image, native_id) = placed(&mut native, &mut server, 130);
     server.place_window(&native_id, (130, 24).into());

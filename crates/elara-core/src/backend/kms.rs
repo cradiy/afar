@@ -21,6 +21,8 @@ use smithay::{
 
 use super::{CrtcPlan, DrmOutputSnapshot, DrmProbe};
 
+mod description;
+
 #[derive(Debug)]
 pub enum KmsError {
     Node(CreateDrmNodeError),
@@ -40,6 +42,7 @@ pub enum KmsError {
     UnexpectedPageFlip(crtc::Handle),
     StaleFrame,
     NoCurrentFrame,
+    OutputMetadata(&'static str),
 }
 
 impl fmt::Display for KmsError {
@@ -66,6 +69,7 @@ impl fmt::Display for KmsError {
             Self::UnexpectedPageFlip(crtc) => write!(f, "untracked page flip on {crtc:?}"),
             Self::StaleFrame => f.write_str("frame predates the current KMS activation"),
             Self::NoCurrentFrame => f.write_str("output has no current framebuffer to pace"),
+            Self::OutputMetadata(reason) => write!(f, "invalid output metadata: {reason}"),
         }
     }
 }

@@ -47,11 +47,15 @@ impl Owner {
 #[test]
 fn placement_work_excludes_pixel_cursor_and_motion_updates_but_includes_window_lifecycle() {
     let mut server = WaylandServer::new().unwrap();
-    server.configure_output(OutputConfiguration {
-        size: (100, 80).into(),
-        scale: 1.,
-        location: (0, 0).into(),
-    });
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            refresh_millihertz: 0,
+            size: (100, 80).into(),
+            scale: 1.,
+            location: (0, 0).into(),
+        },
+    );
     let mut client = TestClient::connect(&mut server);
     let native = Native::new(&client);
     let buffer = client.buffer(10, 8, wl_shm::Format::Xrgb8888);
@@ -141,11 +145,15 @@ fn placement_work_excludes_pixel_cursor_and_motion_updates_but_includes_window_l
 #[test]
 fn placement_work_survives_render_consumption_and_tracks_completed_client_geometry() {
     let mut server = WaylandServer::new().unwrap();
-    server.configure_output(OutputConfiguration {
-        size: (100, 80).into(),
-        scale: 1.,
-        location: (0, 0).into(),
-    });
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            refresh_millihertz: 0,
+            size: (100, 80).into(),
+            scale: 1.,
+            location: (0, 0).into(),
+        },
+    );
     let mut client = TestClient::connect(&mut server);
     let native = Native::new(&client);
     let buffer = client.buffer(10, 8, wl_shm::Format::Xrgb8888);
@@ -259,6 +267,7 @@ fn placement_work_survives_render_consumption_and_tracks_completed_client_geomet
         .as_source_mut()
         .server_mut()
         .configure_output(OutputConfiguration {
+            refresh_millihertz: 0,
             size: (120, 90).into(),
             scale: 1.,
             location: (0, 0).into(),

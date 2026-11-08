@@ -48,11 +48,17 @@ fn take(log: &Scales) -> Vec<(u32, u32)> {
     std::mem::take(&mut *log.lock().unwrap())
 }
 fn output(server: &mut WaylandServer, scale: f64) {
-    server.configure_output(OutputConfiguration {
+    let configuration = OutputConfiguration {
+        refresh_millihertz: 0,
         size: (12, 8).into(),
         scale,
         location: (0, 0).into(),
-    });
+    };
+    if server.output_configuration().is_some() {
+        server.configure_output(configuration);
+    } else {
+        server.publish_output(OutputDescription::nested(), configuration);
+    }
 }
 fn image(client: &TestClient, size: (i32, i32), color: u32) -> TestBuffer {
     let image = client.buffer(size.0, size.1, wl_shm::Format::Xrgb8888);
@@ -267,11 +273,15 @@ fn viewport_destination_drives_native_geometry_pointer_and_constrained_modes() {
         server.window_under((15.5, 23.5).into()).unwrap().position,
         (5.5, 3.5).into()
     );
-    server.configure_output(OutputConfiguration {
-        size: (4, 3).into(),
-        scale: 1.0,
-        location: (0, 0).into(),
-    });
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            refresh_millihertz: 0,
+            size: (4, 3).into(),
+            scale: 1.0,
+            location: (0, 0).into(),
+        },
+    );
     native.top.set_maximized();
     client.sync(&mut server);
     native

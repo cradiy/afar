@@ -13,11 +13,12 @@ use smithay::{
 
 use super::{CursorImage, ObjectId, Resource, State, WaylandServer, WlSurface};
 
-/// Client-visible geometry of the single nested output. Framebuffer orientation
+/// Client-visible geometry of the single output. Framebuffer orientation
 /// belongs to the renderer and is not a display transform.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OutputConfiguration {
     pub size: Size<i32, Physical>,
+    pub refresh_millihertz: i32,
     pub scale: f64,
     pub location: Point<i32, Logical>,
 }
@@ -26,7 +27,7 @@ impl OutputConfiguration {
     fn mode(self) -> Mode {
         Mode {
             size: self.size,
-            refresh: 0,
+            refresh: self.refresh_millihertz,
         }
     }
     pub(super) fn bounds(self) -> Rectangle<f64, Logical> {
@@ -37,11 +38,49 @@ impl OutputConfiguration {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum OutputModeSet {
+    /// A virtual output whose current mode replaces its previous mode.
+    Dynamic,
+    /// Connector modes remain available when the selected mode changes.
+    Fixed {
+        modes: Vec<Mode>,
+        preferred: Option<Mode>,
+    },
+}
+
+/// Identity and mode policy for one published output instance.
+#[derive(Debug, Clone)]
+pub struct OutputDescription {
+    pub name: String,
+    pub description: String,
+    pub physical: PhysicalProperties,
+    pub modes: OutputModeSet,
+}
+
+impl OutputDescription {
+    pub fn nested() -> Self {
+        Self {
+            name: "elara-nested-0".into(),
+            description: "Elara nested output".into(),
+            physical: PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "Elara".into(),
+                model: "Nested".into(),
+                serial_number: String::new(),
+            },
+            modes: OutputModeSet::Dynamic,
+        }
+    }
+}
+
 pub(super) struct SceneOutput {
     output: Output,
     global: GlobalId,
     pub(super) configuration: OutputConfiguration,
     trees: HashMap<ObjectId, HashMap<ObjectId, bool>>,
+    dynamic_mode: bool,
 }
 
 impl WaylandServer {
@@ -52,12 +91,78 @@ impl WaylandServer {
             .map(|output| output.configuration)
     }
 
-    /// Publishes or updates the single nested output. A no-op emits no events.
+    /// Publish a new instance. Retire the existing global before replacing its
+    /// identity or capabilities. Shutdown is terminal.
+    pub fn publish_output(
+        &mut self,
+        description: OutputDescription,
+        configuration: OutputConfiguration,
+    ) -> bool {
+        validate_configuration(configuration);
+        if !self.accepting_clients {
+            return false;
+        }
+        assert!(
+            self.state.output.is_none(),
+            "retire the previous output before publishing its replacement"
+        );
+        let output = Output::new_with_description(
+            description.name,
+            description.physical,
+            description.description,
+        );
+        let mode = configuration.mode();
+        let dynamic_mode = match description.modes {
+            OutputModeSet::Dynamic => {
+                output.set_preferred(mode);
+                true
+            }
+            OutputModeSet::Fixed { modes, preferred } => {
+                assert!(
+                    modes.contains(&mode),
+                    "current mode must be advertised by the connector"
+                );
+                assert!(
+                    modes
+                        .iter()
+                        .all(|mode| mode.size.w > 0 && mode.size.h > 0 && mode.refresh >= 0)
+                );
+                if let Some(preferred) = preferred {
+                    assert!(
+                        modes.contains(&preferred),
+                        "preferred mode must be advertised"
+                    );
+                    output.set_preferred(preferred);
+                }
+                for mode in modes {
+                    output.add_mode(mode);
+                }
+                false
+            }
+        };
+        output.change_current_state(
+            Some(mode),
+            Some(Transform::Normal),
+            Some(Scale::Fractional(configuration.scale)),
+            Some(configuration.location),
+        );
+        let global = output.create_global::<State>(&self.display.handle());
+        self.state.output = Some(SceneOutput {
+            output,
+            global,
+            configuration,
+            trees: HashMap::new(),
+            dynamic_mode,
+        });
+        self.refresh_output_configuration();
+        true
+    }
+
+    /// Updates an existing output. A missing output or no-op emits no events.
     /// The owner supplies a positive mode and finite positive isotropic scale.
-    /// Shutdown is terminal; publishing then is rejected.
+    /// Shutdown is terminal.
     pub fn configure_output(&mut self, configuration: OutputConfiguration) -> bool {
-        assert!(configuration.size.w > 0 && configuration.size.h > 0);
-        assert!(configuration.scale.is_finite() && configuration.scale > 0.0);
+        validate_configuration(configuration);
         if !self.accepting_clients {
             return false;
         }
@@ -66,11 +171,17 @@ impl WaylandServer {
             if previous == configuration {
                 return false;
             }
-            let mode = (previous.size != configuration.size).then(|| configuration.mode());
+            let mode = (previous.mode() != configuration.mode()).then(|| configuration.mode());
             if let Some(mode) = mode {
-                // A resize replaces the virtual mode, rather than retaining every host size.
-                output.output.delete_mode(previous.mode());
-                output.output.set_preferred(mode);
+                if output.dynamic_mode {
+                    output.output.delete_mode(previous.mode());
+                    output.output.set_preferred(mode);
+                } else {
+                    assert!(
+                        output.output.modes().contains(&mode),
+                        "selected mode must be advertised by the connector"
+                    );
+                }
             }
             output.output.change_current_state(
                 mode,
@@ -81,32 +192,13 @@ impl WaylandServer {
             );
             output.configuration = configuration;
         } else {
-            let output = Output::new_with_description(
-                "elara-nested-0".into(),
-                PhysicalProperties {
-                    size: (0, 0).into(),
-                    subpixel: Subpixel::Unknown,
-                    make: "Elara".into(),
-                    model: "Nested".into(),
-                    serial_number: String::new(),
-                },
-                "Elara nested output".into(),
-            );
-            output.set_preferred(configuration.mode());
-            output.change_current_state(
-                Some(configuration.mode()),
-                Some(Transform::Normal),
-                Some(Scale::Fractional(configuration.scale)),
-                Some(configuration.location),
-            );
-            let global = output.create_global::<State>(&self.display.handle());
-            self.state.output = Some(SceneOutput {
-                output,
-                global,
-                configuration,
-                trees: HashMap::new(),
-            });
+            return false;
         }
+        self.refresh_output_configuration();
+        true
+    }
+
+    fn refresh_output_configuration(&mut self) {
         self.state.refresh_fractional_scales();
         self.state.reconfigure_window_modes();
         self.state.refresh_all_popups();
@@ -128,7 +220,6 @@ impl WaylandServer {
             .refresh_pointer(smithay::backend::input::InputTime::now());
         self.state.output_update = true;
         self.state.placement_update = true;
-        true
     }
 
     /// Retires output membership and the global. Constrained windows return to
@@ -160,6 +251,13 @@ impl WaylandServer {
             {
                 self.configure_output(OutputConfiguration {
                     size: *size,
+                    refresh_millihertz: self
+                        .state
+                        .output
+                        .as_ref()
+                        .unwrap()
+                        .configuration
+                        .refresh_millihertz,
                     scale: *scale_factor,
                     location,
                 });
@@ -170,6 +268,12 @@ impl WaylandServer {
             _ => (),
         }
     }
+}
+
+fn validate_configuration(configuration: OutputConfiguration) {
+    assert!(configuration.size.w > 0 && configuration.size.h > 0);
+    assert!(configuration.scale.is_finite() && configuration.scale > 0.0);
+    assert!(configuration.refresh_millihertz >= 0);
 }
 
 impl State {

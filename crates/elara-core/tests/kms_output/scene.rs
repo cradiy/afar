@@ -21,18 +21,22 @@ use std::{
     sync::atomic::AtomicUsize,
 };
 use wayland_client::{
-    Connection, Dispatch, EventQueue, QueueHandle, delegate_noop,
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop,
     protocol::{
         wl_buffer, wl_callback, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
     },
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
+#[path = "scene/output.rs"]
+mod output;
+
 #[derive(Default)]
 struct NativeState {
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
     xdg: Option<xdg_wm_base::XdgWmBase>,
+    output: output::OutputProbe,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for NativeState {
@@ -52,8 +56,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for NativeState {
                 "wl_compositor" => state.compositor = Some(registry.bind(name, 5, qh, ())),
                 "wl_shm" => state.shm = Some(registry.bind(name, 2, qh, ())),
                 "xdg_wm_base" => state.xdg = Some(registry.bind(name, 7, qh, ())),
-                _ => (),
+                _ => state.output.global(registry, name, &interface, qh),
             }
+        } else if let wl_registry::Event::GlobalRemove { name } = event {
+            state.output.events.push(output::Event::Removed(name));
         }
     }
 }
@@ -112,7 +118,6 @@ impl Dispatch<wl_buffer::WlBuffer, Arc<AtomicUsize>> for NativeState {
 delegate_noop!(NativeState: wl_compositor::WlCompositor);
 delegate_noop!(NativeState: ignore wl_shm::WlShm);
 delegate_noop!(NativeState: wl_shm_pool::WlShmPool);
-delegate_noop!(NativeState: wl_surface::WlSurface);
 delegate_noop!(NativeState: ignore xdg_toplevel::XdgToplevel);
 
 struct NativeClient {
@@ -292,6 +297,30 @@ fn native_scene_callbacks_follow_kms_and_gpu_resources_survive_unmap_and_session
         registration,
     } = super::fixture::GbmHarness::new();
     let mut server = WaylandServer::new().unwrap();
+    let (description, selected) = kms
+        .as_source_ref()
+        .device()
+        .describe_output(observed.snapshots.last().unwrap(), &id)
+        .unwrap();
+    let raw = observed
+        .snapshots
+        .last()
+        .unwrap()
+        .connectors()
+        .iter()
+        .find(|connector| {
+            connector.handle == kms.as_source_ref().device().output(&id).unwrap().connector
+        })
+        .unwrap();
+    assert!(description.name.ends_with(&raw.name));
+    assert_ne!(description.name, "elara-nested-0");
+    let configuration = elara_core::wayland::OutputConfiguration {
+        size: selected.size,
+        refresh_millihertz: selected.refresh,
+        scale: 1.0,
+        location: (0, 0).into(),
+    };
+    assert!(server.publish_output(description.clone(), configuration));
     let mut client = NativeClient::new(&mut server);
     let wayland = Dispatcher::new(
         WaylandSource::new(server).unwrap(),
@@ -312,6 +341,8 @@ fn native_scene_callbacks_follow_kms_and_gpu_resources_survive_unmap_and_session
         .register_dispatcher(wayland.clone())
         .unwrap();
     client.sync(&mut event_loop, &mut observed);
+    client.sync(&mut event_loop, &mut observed);
+    let old_output = client.state.output.check(&description, configuration);
     let surface = client
         .state
         .compositor
@@ -335,6 +366,10 @@ fn native_scene_callbacks_follow_kms_and_gpu_resources_survive_unmap_and_session
     surface.commit();
     client.sync(&mut event_loop, &mut observed);
     assert_eq!(wayland.as_source_ref().server().stacked_windows().len(), 1);
+    assert!(client.state.output.events.contains(&output::Event::Enter(
+        surface.id().protocol_id(),
+        old_output
+    )));
     let info = kms.as_source_ref().device().output(&id).unwrap();
     let (width, height) = info.pending_mode.size();
     let geometry = OutputGeometry {
@@ -561,6 +596,7 @@ fn native_scene_callbacks_follow_kms_and_gpu_resources_survive_unmap_and_session
         .gpu_ready(frame, kms.as_source_mut().device_mut())
         .unwrap();
     output.close();
+    assert!(wayland.as_source_mut().server_mut().remove_output());
     kms.as_source_mut().device_mut().remove_output(&id).unwrap();
     drop(output);
     let snapshot = observed.snapshots.last().unwrap();
@@ -570,6 +606,19 @@ fn native_scene_callbacks_follow_kms_and_gpu_resources_survive_unmap_and_session
         .device_mut()
         .create_output(snapshot, &plan, info.connector, info.pending_mode)
         .unwrap();
+    let (new_description, new_mode) = kms
+        .as_source_ref()
+        .device()
+        .describe_output(snapshot, &new_id)
+        .unwrap();
+    assert_eq!(new_mode.size, configuration.size);
+    assert_eq!(new_mode.refresh, configuration.refresh_millihertz);
+    assert!(
+        wayland
+            .as_source_mut()
+            .server_mut()
+            .publish_output(new_description.clone(), configuration)
+    );
     let mut output = DirectOutput::new(
         kms.as_source_ref().device(),
         &new_id,
@@ -593,6 +642,17 @@ fn native_scene_callbacks_follow_kms_and_gpu_resources_survive_unmap_and_session
         "the ready frame must wait for the old CRTC event"
     );
     client.sync(&mut event_loop, &mut observed);
+    client.sync(&mut event_loop, &mut observed);
+    let new_output = client.state.output.check(&new_description, configuration);
+    assert_ne!(old_output, new_output);
+    assert!(client.state.output.events.contains(&output::Event::Leave(
+        surface.id().protocol_id(),
+        old_output
+    )));
+    assert!(client.state.output.events.contains(&output::Event::Enter(
+        surface.id().protocol_id(),
+        new_output
+    )));
     assert_eq!(waiting.load(Ordering::Relaxed), 0);
     let registration = event_loop
         .handle()

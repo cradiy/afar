@@ -230,11 +230,15 @@ fn installed_xwayland_authentication_exit_and_shutdown_preserve_native_clients()
     let directory = tempfile::tempdir().unwrap();
     let log_path = directory.path().join("server.log");
     let mut server = WaylandServer::new().unwrap();
-    server.configure_output(OutputConfiguration {
-        size: (160, 90).into(),
-        scale: 1.,
-        location: (0, 0).into(),
-    });
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            refresh_millihertz: 0,
+            size: (160, 90).into(),
+            scale: 1.,
+            location: (0, 0).into(),
+        },
+    );
     let mut client = TestClient::connect(&mut server);
     let (mut loop_, source) = attach(server);
     let mut notifications = Vec::new();
@@ -398,11 +402,15 @@ fn dropping_a_running_server_reaps_before_retiring_process_resources() {
     let executable = PathBuf::from(std::env::var_os("ELARA_XWAYLAND_EXECUTABLE").unwrap());
     let directory = tempfile::tempdir().unwrap();
     let mut server = WaylandServer::new().unwrap();
-    server.configure_output(OutputConfiguration {
-        size: (160, 90).into(),
-        scale: 1.,
-        location: (0, 0).into(),
-    });
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            refresh_millihertz: 0,
+            size: (160, 90).into(),
+            scale: 1.,
+            location: (0, 0).into(),
+        },
+    );
     server
         .start_xwayland(options(
             &executable,
@@ -556,11 +564,15 @@ fn installed_x11_windows_share_scene_and_retire_each_surface_association() {
     };
     let directory = tempfile::tempdir().unwrap();
     let mut server = WaylandServer::new().unwrap();
-    server.configure_output(OutputConfiguration {
-        size: (320, 240).into(),
-        scale: 1.,
-        location: (0, 0).into(),
-    });
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            refresh_millihertz: 0,
+            size: (320, 240).into(),
+            scale: 1.,
+            location: (0, 0).into(),
+        },
+    );
     let mut native = TestClient::connect(&mut server);
     server
         .start_xwayland(options(

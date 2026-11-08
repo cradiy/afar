@@ -247,11 +247,15 @@ fn globals(client: &mut TestClient, server: &mut WaylandServer) -> SharedGlobals
 }
 fn server() -> WaylandServer {
     let mut server = WaylandServer::new().unwrap();
-    server.configure_output(OutputConfiguration {
-        size: (80, 40).into(),
-        scale: 1.0,
-        location: (0, 0).into(),
-    });
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            refresh_millihertz: 0,
+            size: (80, 40).into(),
+            scale: 1.0,
+            location: (0, 0).into(),
+        },
+    );
     server
 }
 fn app(
@@ -782,7 +786,7 @@ fn persistent_candidate_surface_tracks_new_parents_and_never_reuses_old_frame_ow
     server.remove_output();
     ime.sync(&mut server);
     assert!(server.state.input_popup_origin(&cid).is_none());
-    server.configure_output(configuration);
+    server.publish_output(OutputDescription::nested(), configuration);
     ime.sync(&mut server);
     assert_eq!(
         server.state.input_popup_origin(&cid),

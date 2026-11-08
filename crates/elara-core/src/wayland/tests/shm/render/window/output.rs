@@ -135,6 +135,7 @@ impl Dispatch<wl_surface::WlSurface, Log> for Probe {
 }
 fn configuration() -> OutputConfiguration {
     OutputConfiguration {
+        refresh_millihertz: 0,
         size: (6, 4).into(),
         scale: 1.0,
         location: (0, 0).into(),
@@ -215,7 +216,7 @@ fn native(
 #[test]
 fn metadata_batches_fractional_logical_geometry_and_mode_history_stay_consistent() {
     let mut server = WaylandServer::new().unwrap();
-    server.configure_output(configuration());
+    server.publish_output(OutputDescription::nested(), configuration());
     let mut client = TestClient::connect(&mut server);
     let (registry, log) = discover(&mut client, &mut server);
     let (output, _manager, xdg) = bind(&mut client, &mut server, &registry, &log);
@@ -247,6 +248,7 @@ fn metadata_batches_fractional_logical_geometry_and_mode_history_stay_consistent
     assert!(received.contains(&Event::Size(xid, 6, 4)));
     assert_eq!(received.last(), Some(&Event::Done(oid)));
     let changed = OutputConfiguration {
+        refresh_millihertz: 0,
         size: (9, 7).into(),
         scale: 1.5,
         location: (-4, 5).into(),
@@ -290,9 +292,139 @@ fn metadata_batches_fractional_logical_geometry_and_mode_history_stay_consistent
 }
 
 #[test]
+fn connector_modes_keep_preference_and_fractional_refresh_across_current_mode_changes() {
+    use smithay::output::{Mode, PhysicalProperties, Subpixel};
+    let preferred = Mode {
+        size: (6, 4).into(),
+        refresh: 60_000,
+    };
+    let fractional = Mode {
+        refresh: 59_940,
+        ..preferred
+    };
+    let larger = Mode {
+        size: (8, 6).into(),
+        refresh: 60_000,
+    };
+    let mut server = WaylandServer::new().unwrap();
+    let configuration = OutputConfiguration {
+        size: fractional.size,
+        refresh_millihertz: fractional.refresh,
+        scale: 1.5,
+        location: (-5, 7).into(),
+    };
+    assert!(server.publish_output(
+        OutputDescription {
+            name: "drm-226-1-DP-1".into(),
+            description: "Fixture monitor".into(),
+            physical: PhysicalProperties {
+                size: (540, 340).into(),
+                subpixel: Subpixel::HorizontalRgb,
+                make: "FixtureVendor".into(),
+                model: "FixturePanel".into(),
+                serial_number: "0001".into()
+            },
+            modes: OutputModeSet::Fixed {
+                modes: vec![preferred, fractional, larger],
+                preferred: Some(preferred)
+            },
+        },
+        configuration
+    ));
+    let mut client = TestClient::connect(&mut server);
+    let (registry, log) = discover(&mut client, &mut server);
+    let (output, _manager, xdg) = bind(&mut client, &mut server, &registry, &log);
+    let oid = output.id().protocol_id();
+    let xid = xdg.id().protocol_id();
+    let received = take(&log);
+    assert!(received.contains(&Event::Geometry(
+        oid,
+        -5,
+        7,
+        540,
+        340,
+        wl_output::Subpixel::HorizontalRgb,
+        "FixtureVendor".into(),
+        "FixturePanel".into(),
+        wl_output::Transform::Normal
+    )));
+    for id in [oid, xid] {
+        assert!(received.contains(&Event::Name(id, "drm-226-1-DP-1".into())));
+        assert!(received.contains(&Event::Description(id, "Fixture monitor".into())));
+    }
+    assert!(received.contains(&Event::Mode(oid, wl_output::Mode::Current, 6, 4, 59_940)));
+    assert!(received.contains(&Event::Mode(oid, wl_output::Mode::Preferred, 6, 4, 60_000)));
+    assert!(received.contains(&Event::Mode(oid, wl_output::Mode::empty(), 8, 6, 60_000)));
+    assert!(received.contains(&Event::Position(xid, -5, 7)));
+    assert!(received.contains(&Event::Size(xid, 4, 3)));
+    assert_eq!(received.last(), Some(&Event::Done(oid)));
+    let (native, _buffer, id) = native(&mut client, &mut server, &log);
+    assert!(server.place_window(&id, (-5, 7).into()));
+    client.sync(&mut server);
+    assert!(take(&log).contains(&Event::Enter(native.surface.id().protocol_id(), oid)));
+    let faster = OutputConfiguration {
+        refresh_millihertz: 60_000,
+        ..configuration
+    };
+    assert!(server.configure_output(faster));
+    client.sync(&mut server);
+    let received = take(&log);
+    assert!(received.contains(&Event::Mode(
+        oid,
+        wl_output::Mode::Current | wl_output::Mode::Preferred,
+        6,
+        4,
+        60_000
+    )));
+    assert!(!received.iter().any(|event| matches!(
+        event,
+        Event::Name(..) | Event::Description(..) | Event::Enter(..) | Event::Leave(..)
+    )));
+    for event in &received {
+        if let Event::Size(..) = event {
+            assert_eq!(event, &Event::Size(xid, 4, 3));
+        }
+    }
+    assert_eq!(
+        received
+            .iter()
+            .filter(|event| **event == Event::Done(oid))
+            .count(),
+        1
+    );
+    let selected = OutputConfiguration {
+        size: larger.size,
+        ..faster
+    };
+    assert!(server.configure_output(selected));
+    client.sync(&mut server);
+    let received = take(&log);
+    assert!(received.contains(&Event::Mode(oid, wl_output::Mode::Current, 8, 6, 60_000)));
+    assert!(received.contains(&Event::Size(xid, 5, 4)));
+    assert!(!server.configure_output(selected));
+    client.sync(&mut server);
+    assert!(take(&log).is_empty());
+    let mut late = TestClient::connect(&mut server);
+    let (registry, log) = discover(&mut late, &mut server);
+    let (output, _manager, _xdg) = bind(&mut late, &mut server, &registry, &log);
+    let oid = output.id().protocol_id();
+    let received = take(&log);
+    assert_eq!(
+        received
+            .iter()
+            .filter(|event| matches!(event, Event::Mode(..)))
+            .count(),
+        3,
+        "selecting a mode must not erase the connector's other modes"
+    );
+    assert!(received.contains(&Event::Mode(oid, wl_output::Mode::Preferred, 6, 4, 60_000)));
+    assert!(received.contains(&Event::Mode(oid, wl_output::Mode::Current, 8, 6, 60_000)));
+}
+
+#[test]
 fn scene_membership_follows_effective_subsurface_commits_and_window_placement() {
     let mut server = WaylandServer::new().unwrap();
-    server.configure_output(configuration());
+    server.publish_output(OutputDescription::nested(), configuration());
     let mut client = TestClient::connect(&mut server);
     let (registry, log) = discover(&mut client, &mut server);
     let (output, _manager, _xdg) = bind(&mut client, &mut server, &registry, &log);
@@ -338,7 +470,7 @@ fn scene_membership_follows_effective_subsurface_commits_and_window_placement() 
 #[test]
 fn late_and_duplicate_bindings_receive_only_their_surface_membership() {
     let mut server = WaylandServer::new().unwrap();
-    server.configure_output(configuration());
+    server.publish_output(OutputDescription::nested(), configuration());
     let mut a = TestClient::connect(&mut server);
     let (registry, log) = discover(&mut a, &mut server);
     let (native, _buffer, id) = native(&mut a, &mut server, &log);
@@ -394,7 +526,7 @@ fn late_and_duplicate_bindings_receive_only_their_surface_membership() {
 #[test]
 fn cursor_membership_uses_hotspot_and_visibility_without_changing_keyboard_focus() {
     let mut server = WaylandServer::new().unwrap();
-    server.configure_output(configuration());
+    server.publish_output(OutputDescription::nested(), configuration());
     let mut client = TestClient::connect(&mut server);
     let (registry, log) = discover(&mut client, &mut server);
     let (output, _m, _x) = bind(&mut client, &mut server, &registry, &log);
@@ -440,7 +572,7 @@ fn cursor_membership_uses_hotspot_and_visibility_without_changing_keyboard_focus
 #[test]
 fn removed_outputs_and_late_xdg_requests_cannot_affect_a_replacement() {
     let mut server = WaylandServer::new().unwrap();
-    server.configure_output(configuration());
+    server.publish_output(OutputDescription::nested(), configuration());
     let mut client = TestClient::connect(&mut server);
     let (registry, log) = discover(&mut client, &mut server);
     let (old, manager, old_xdg) = bind(&mut client, &mut server, &registry, &log);
@@ -462,7 +594,7 @@ fn removed_outputs_and_late_xdg_requests_cannot_affect_a_replacement() {
     let inert = manager.get_xdg_output(&old, &client.queue.handle(), log.clone());
     client.sync(&mut server);
     assert!(take(&log).is_empty());
-    server.configure_output(configuration());
+    server.publish_output(OutputDescription::nested(), configuration());
     client.sync(&mut server);
     let fresh_global = global(&log, "wl_output", 4);
     let fresh: wl_output::WlOutput =
@@ -498,7 +630,7 @@ fn removed_outputs_and_late_xdg_requests_cannot_affect_a_replacement() {
 fn role_surface_and_client_teardown_leave_surviving_descendants_and_clients_consistent() {
     for case in 0..4 {
         let mut server = WaylandServer::new().unwrap();
-        server.configure_output(configuration());
+        server.publish_output(OutputDescription::nested(), configuration());
         let mut client = TestClient::connect(&mut server);
         let (registry, log) = discover(&mut client, &mut server);
         let (output, _m, _x) = bind(&mut client, &mut server, &registry, &log);
@@ -558,7 +690,7 @@ fn role_surface_and_client_teardown_leave_surviving_descendants_and_clients_cons
 #[test]
 fn host_zero_size_suspends_metadata_and_close_requires_explicit_republication() {
     let mut server = WaylandServer::new().unwrap();
-    server.configure_output(configuration());
+    server.publish_output(OutputDescription::nested(), configuration());
     server.handle_output_event(
         &WinitEvent::Resized {
             size: (0, 0).into(),
@@ -577,7 +709,7 @@ fn host_zero_size_suspends_metadata_and_close_requires_explicit_republication() 
         (0, 0).into(),
     );
     assert!(server.output_configuration().is_none());
-    assert!(server.configure_output(configuration()));
+    assert!(server.publish_output(OutputDescription::nested(), configuration()));
     server.shutdown().unwrap();
-    assert!(!server.configure_output(configuration()));
+    assert!(!server.publish_output(OutputDescription::nested(), configuration()));
 }

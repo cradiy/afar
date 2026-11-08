@@ -248,11 +248,15 @@ impl App {
 }
 fn server() -> WaylandServer {
     let mut server = WaylandServer::new().unwrap();
-    server.configure_output(OutputConfiguration {
-        size: (80, 40).into(),
-        scale: 1.0,
-        location: (0, 0).into(),
-    });
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            refresh_millihertz: 0,
+            size: (80, 40).into(),
+            scale: 1.0,
+            location: (0, 0).into(),
+        },
+    );
     server
 }
 fn receive(offer: &wl_data_offer::WlDataOffer, mime: &str) -> UnixStream {

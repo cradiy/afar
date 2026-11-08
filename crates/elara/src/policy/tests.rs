@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use elara_core::wayland::{OutputConfiguration, WindowMode};
+use elara_core::wayland::{OutputConfiguration, OutputDescription, WindowMode};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fs::{MemfdFlags, memfd_create},
@@ -307,11 +307,17 @@ impl Client {
     }
 }
 fn output(server: &mut WaylandServer, size: (i32, i32), scale: f64) {
-    server.configure_output(OutputConfiguration {
+    let configuration = OutputConfiguration {
+        refresh_millihertz: 0,
         size: size.into(),
         scale,
         location: (0, 0).into(),
-    });
+    };
+    if server.output_configuration().is_some() {
+        server.configure_output(configuration);
+    } else {
+        server.publish_output(OutputDescription::nested(), configuration);
+    }
 }
 
 fn chord(server: &mut WaylandServer, policy: &mut FloatingPolicy, keys: &[u32]) {

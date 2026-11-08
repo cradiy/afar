@@ -103,11 +103,15 @@ fn take(log: &Log) -> Vec<Event> {
 }
 fn server() -> WaylandServer {
     let mut server = WaylandServer::new().unwrap();
-    server.configure_output(OutputConfiguration {
-        size: (12, 6).into(),
-        scale: 1.0,
-        location: (0, 0).into(),
-    });
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            refresh_millihertz: 0,
+            size: (12, 6).into(),
+            scale: 1.0,
+            location: (0, 0).into(),
+        },
+    );
     server
 }
 fn surface(client: &TestClient, log: &Log) -> wl_surface::WlSurface {
@@ -772,11 +776,15 @@ fn popup_subsurfaces_share_output_and_pacing_but_old_roles_cannot_reuse_frame_sn
     popup.surface.attach(None, 0, 0);
     popup.surface.commit();
     client.sync(&mut server);
-    server.configure_output(OutputConfiguration {
-        size: (12, 6).into(),
-        scale: 1.0,
-        location: (0, 0).into(),
-    });
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            refresh_millihertz: 0,
+            size: (12, 6).into(),
+            scale: 1.0,
+            location: (0, 0).into(),
+        },
+    );
     client.sync(&mut server);
     let fresh = Pop::on_surface(&client, &parent.xdg, &pos, &log, popup.surface.clone());
     fresh.xdg.set_window_geometry(0, 0, 2, 1);

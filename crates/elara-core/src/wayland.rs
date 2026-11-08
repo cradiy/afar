@@ -67,7 +67,7 @@ mod xwm;
 pub use dmabuf::DmabufCapabilities;
 pub use frame::FrameCallbacks;
 pub use keyboard::KeyboardAction;
-pub use output::OutputConfiguration;
+pub use output::{OutputConfiguration, OutputDescription, OutputModeSet};
 pub use pointer::CursorImage;
 pub use popup::{Popup, PopupId};
 pub use scene::{SceneElement, WindowHit};
@@ -135,7 +135,7 @@ impl WaylandServer {
     /// require an authorized seat input serial and parent chain. Seat v9 (elara-seat0) has
     /// keyboard and pointer, using evdev/pc105/us and repeat rate 25 Hz, delay 600 ms.
     /// xdg-output manager v3 is registered; wl_output v4 is published when the
-    /// owner configures the nested output.
+    /// owner publishes an output.
     /// Text-input v3, input-method v2 and virtual-keyboard v1 managers use
     /// interface version 1. Only explicitly authorized connections can bind
     /// the input-method and virtual-keyboard managers.

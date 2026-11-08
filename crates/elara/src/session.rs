@@ -8,8 +8,8 @@ use calloop::{
 use elara_core::{
     backend::{FrameCompletion, NestedOutput, OutputSchedule, UnexportableFrame},
     wayland::{
-        CursorImage, FrameCallbacks, OutputConfiguration, SceneElement, WaylandServer,
-        WaylandSource, XWaylandEvent, XWaylandOptions,
+        CursorImage, FrameCallbacks, OutputConfiguration, OutputDescription, SceneElement,
+        WaylandServer, WaylandSource, XWaylandEvent, XWaylandOptions,
     },
 };
 use smithay::{
@@ -68,11 +68,15 @@ pub(super) fn run(socket: PathBuf, input_method: Option<PathBuf>, xwayland: bool
             .with_surface_size(PhysicalSize::new(1280, 720)),
     )?;
     let geometry = output.geometry();
-    source.server_mut().configure_output(OutputConfiguration {
-        size: geometry.size,
-        scale: geometry.scale.x,
-        location: (0, 0).into(),
-    });
+    source.server_mut().publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            refresh_millihertz: 0,
+            size: geometry.size,
+            scale: geometry.scale.x,
+            location: (0, 0).into(),
+        },
+    );
     match output.dmabuf_capabilities() {
         Ok(capabilities) => {
             source.server_mut().enable_dmabuf(capabilities);

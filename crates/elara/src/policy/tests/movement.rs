@@ -8,11 +8,15 @@ fn position(server: &WaylandServer, window: &Native) -> Point<i32, Logical> {
 fn movement_uses_logical_bounds_preserves_focus_and_stacking_and_honors_inhibition() {
     let mut server = WaylandServer::new().unwrap();
     let mut policy = FloatingPolicy::new(&mut server);
-    server.configure_output(OutputConfiguration {
-        size: (900, 600).into(),
-        scale: 1.5,
-        location: (40, -20).into(),
-    });
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            refresh_millihertz: 0,
+            size: (900, 600).into(),
+            scale: 1.5,
+            location: (40, -20).into(),
+        },
+    );
     let mut client = Client::new(&mut server);
     let _first = client.window(&mut server, (100, 80));
     let second = client.window(&mut server, (200, 120));

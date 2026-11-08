@@ -21,11 +21,17 @@ pub(super) fn assert_capabilities(bytes: &[u8]) {
 }
 
 fn output(server: &mut WaylandServer, size: (i32, i32), scale: f64, location: (i32, i32)) {
-    server.configure_output(OutputConfiguration {
+    let configuration = OutputConfiguration {
+        refresh_millihertz: 0,
         size: size.into(),
         scale,
         location: location.into(),
-    });
+    };
+    if server.output_configuration().is_some() {
+        server.configure_output(configuration);
+    } else {
+        server.publish_output(OutputDescription::nested(), configuration);
+    }
 }
 
 fn latest(native: &Native) -> (u32, (i32, i32), Vec<u32>) {

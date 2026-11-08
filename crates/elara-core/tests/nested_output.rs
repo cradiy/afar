@@ -14,7 +14,7 @@ use std::{
 use elara_core::{
     backend::{FrameCompletion, NestedFrame, NestedOutput, NestedRenderError, OutputSchedule},
     composition::{OutputCompositor, OutputGeometry},
-    wayland::{OutputConfiguration, SceneElement, WaylandServer, WaylandSource},
+    wayland::{OutputConfiguration, OutputDescription, SceneElement, WaylandServer, WaylandSource},
 };
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
@@ -641,11 +641,15 @@ fn main() {
     event_loop.dispatch(Duration::ZERO, &mut runtime).unwrap();
     let mut server = WaylandServer::new().unwrap();
     let geometry = runtime.output.geometry();
-    server.configure_output(OutputConfiguration {
-        size: geometry.size,
-        scale: geometry.scale.x,
-        location: (0, 0).into(),
-    });
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            refresh_millihertz: 0,
+            size: geometry.size,
+            scale: geometry.scale.x,
+            location: (0, 0).into(),
+        },
+    );
     let capabilities = runtime.output.dmabuf_capabilities().unwrap();
     assert!(server.enable_dmabuf(capabilities));
     assert!(server.enable_explicit_sync(runtime.output.explicit_sync_capabilities().unwrap()));
@@ -1045,6 +1049,7 @@ fn main() {
     // above has already rendered the completed unmap.
     let geometry = runtime.output.geometry();
     server.configure_output(OutputConfiguration {
+        refresh_millihertz: 0,
         size: geometry.size,
         scale: geometry.scale.x,
         location: (0, 0).into(),
