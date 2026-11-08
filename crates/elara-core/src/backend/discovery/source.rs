@@ -44,12 +44,25 @@ struct SharedRequests {
 /// an in-flight kernel ioctl retains its device lease until it finishes.
 #[derive(Debug, Clone)]
 pub struct DrmProbe {
+    node: DrmNode,
     shared: Arc<SharedRequests>,
     // Requests and cancellation are serialized with owner-side dispatch.
     _owner: PhantomData<Rc<()>>,
 }
 
+impl PartialEq for DrmProbe {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+}
+
+impl Eq for DrmProbe {}
+
 impl DrmProbe {
+    pub fn node(&self) -> DrmNode {
+        self.node
+    }
+
     pub fn request(&self, kind: DrmProbeKind) -> bool {
         let mut state = self.shared.state.lock().unwrap();
         if state.stopping {
@@ -123,13 +136,14 @@ impl DrmOutputSource {
         Self::spawn(node, move |kind| scan(&device, kind))
     }
 
-    pub(super) fn spawn(
+    pub(in crate::backend) fn spawn(
         node: DrmNode,
         scan: impl FnMut(DrmProbeKind) -> ScanResult + Send + 'static,
     ) -> Result<(DrmProbe, Self), DrmOutputError> {
         let (ping, wake) = make_ping().map_err(DrmOutputError::Worker)?;
         let (sender, results) = mpsc::sync_channel(1);
         let probe = DrmProbe {
+            node,
             shared: Arc::new(SharedRequests {
                 state: Mutex::new(Requests {
                     pending: Some(DrmProbeKind::Cached),

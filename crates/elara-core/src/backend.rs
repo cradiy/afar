@@ -20,12 +20,14 @@ use crate::composition::{OutputCompositor, OutputGeometry};
 
 mod completion;
 mod device;
+mod devices;
 mod discovery;
 mod scheduling;
 mod seat;
 
 pub use completion::{FrameCompletion, UnexportableFrame};
 pub use device::{DeviceAllocator, DeviceRenderer, DeviceRendererError};
+pub use devices::{DrmDeviceEvent, DrmDeviceProbes, DrmDeviceSource};
 pub use discovery::{
     DrmConnector, DrmConnectorChange, DrmOutputError, DrmOutputEvent, DrmOutputSnapshot,
     DrmOutputSource, DrmProbe, DrmProbeKind,
