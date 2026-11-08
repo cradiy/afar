@@ -93,32 +93,13 @@ impl WaylandServer {
     /// leaves the current focus unchanged. Returns whether focus changed. Held keys remain
     /// on the seat and are included in the new client's enter state.
     pub fn set_keyboard_focus(&mut self, target: Option<&WindowId>) -> bool {
-        if self.session_locked() || self.state.exclusive_layer().is_some() {
-            return false;
-        }
-        if let Some(id) = target
-            && (self.state.input_activity != InputActivity::Enabled
-                || !self.window(id).is_some_and(|window| {
-                    window.is_mapped()
-                        && window.location.is_some()
-                        && window.x11().is_none_or(|window| {
-                            window.input_model() != smithay::xwayland::xwm::WmInputModel::None
-                        })
-                }))
-        {
-            return false;
-        }
-        let previous = self.state.keyboard_focus.clone();
-        self.state.layers.restore = None;
-        if self.state.popup_grab.is_some() && self.state.focused_window() != target {
-            self.state.dismiss_popup_grab();
-            self.state.refresh_pointer(InputTime::now());
-        }
-        self.state.change_keyboard_focus(target.cloned());
-        if self.state.input_method.pointer_dirty {
-            self.state.refresh_pointer(InputTime::now());
-        }
-        self.state.keyboard_focus != previous
+        self.state.set_keyboard_focus(target)
+    }
+
+    /// Focus and raise an eligible managed window through the core's shared
+    /// activation operation. Rejected focus never changes stacking.
+    pub fn activate_window(&mut self, target: &WindowId) -> bool {
+        self.state.activate_window(target)
     }
 
     /// Feeds an XKB keycode (evdev + 8) from the owner input backend. XKB state
@@ -139,6 +120,43 @@ impl WaylandServer {
 }
 
 impl State {
+    pub(super) fn activate_window(&mut self, target: &WindowId) -> bool {
+        let changed = self.set_keyboard_focus(Some(target));
+        if self.focused_window() != Some(target) {
+            return false;
+        }
+        self.raise_window(target) || changed
+    }
+
+    pub(super) fn set_keyboard_focus(&mut self, target: Option<&WindowId>) -> bool {
+        if self.session_lock.active() || self.exclusive_layer().is_some() {
+            return false;
+        }
+        if let Some(id) = target
+            && (self.input_activity != InputActivity::Enabled
+                || !self.window(id).is_some_and(|window| {
+                    window.is_mapped()
+                        && window.location.is_some()
+                        && window.x11().is_none_or(|window| {
+                            window.input_model() != smithay::xwayland::xwm::WmInputModel::None
+                        })
+                }))
+        {
+            return false;
+        }
+        let previous = self.keyboard_focus.clone();
+        self.layers.restore = None;
+        if self.popup_grab.is_some() && self.focused_window() != target {
+            self.dismiss_popup_grab();
+            self.refresh_pointer(InputTime::now());
+        }
+        self.change_keyboard_focus(target.cloned());
+        if self.input_method.pointer_dirty {
+            self.refresh_pointer(InputTime::now());
+        }
+        self.keyboard_focus != previous
+    }
+
     pub(super) fn keyboard_key(&mut self, key: Keycode, state: KeyState, time: InputTime) {
         if self.input_activity != InputActivity::Enabled {
             return;
@@ -282,6 +300,7 @@ impl State {
         if self.keyboard_focus == target {
             return false;
         }
+        let previous = self.focused_window().cloned();
         let keyboard = self.keyboard.clone();
         if self.x11_keys.is_some() {
             keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
@@ -332,6 +351,12 @@ impl State {
         self.refresh_constraints(true);
         if self.keyboard_focus.is_none() {
             self.placement_update = true;
+        }
+        for id in [previous, self.focused_window().cloned()]
+            .into_iter()
+            .flatten()
+        {
+            self.refresh_managed_toplevel(&id.surface);
         }
         true
     }

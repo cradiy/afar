@@ -24,6 +24,7 @@ mod scaling;
 mod scene;
 mod session_lock;
 mod shortcut_inhibit;
+mod toplevel_management;
 mod touch;
 
 #[derive(Default)]

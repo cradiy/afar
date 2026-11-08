@@ -18,14 +18,7 @@ pub(super) enum Command {
 pub(super) fn execute(server: &mut WaylandServer, command: Command) -> bool {
     match command {
         Command::ReleasePointer(target) => server.release_pointer_constraint(&target),
-        Command::Focus(target) => {
-            let changed = server.set_keyboard_focus(Some(&target));
-            if server.keyboard_focus() == Some(&target) {
-                server.raise_window(&target) || changed
-            } else {
-                false
-            }
-        }
+        Command::Focus(target) => server.activate_window(&target),
         Command::Close(target) => server.close_window(&target),
         Command::Resize(target, delta) => server.resize_window(&target, delta),
         Command::Mode(target, action) => server.change_window_mode(&target, action),

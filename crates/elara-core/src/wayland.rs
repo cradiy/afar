@@ -69,6 +69,7 @@ mod session_lock;
 mod shortcut_inhibit;
 mod source;
 mod syncobj;
+mod toplevel_management;
 mod touch;
 mod transport;
 mod window;
@@ -199,6 +200,7 @@ impl WaylandServer {
             ),
             foreign_toplevels: foreign_toplevel::Toplevels::new(&display.handle())
                 .map_err(InitError::Io)?,
+            management: toplevel_management::Management::new(&display.handle()),
             _output_manager: smithay::wayland::output::OutputManagerState::new_with_xdg_output::<
                 State,
             >(&display.handle()),
@@ -447,6 +449,7 @@ struct State {
     shm: ShmState,
     xdg_shell: XdgShellState,
     foreign_toplevels: foreign_toplevel::Toplevels,
+    management: toplevel_management::Management,
     xwayland_shell: Option<smithay::wayland::xwayland_shell::XWaylandShellState>,
     xwm: Option<smithay::xwayland::X11Wm>,
     x11_keys: Option<keyboard::PendingKeys>,
@@ -552,7 +555,7 @@ impl CompositorHandler for State {
         on_commit_buffer_handler::<Self>(surface);
         self.commit_layer(surface);
         self.pointer_constraints.surface_committed(&surface.id());
-        self.commit_window(surface);
+        let mapping_changed = self.commit_window(surface);
         self.commit_resize(surface);
         self.commit_mode(surface);
         self.commit_owner_resize(surface);
@@ -562,6 +565,9 @@ impl CompositorHandler for State {
         self.drag_icon_commit(surface);
         self.refresh_pointer(smithay::backend::input::InputTime::now());
         self.refresh_output_tree(surface);
+        if mapping_changed {
+            self.refresh_foreign_toplevel(&surface.id());
+        }
         if !is_sync_subsurface(surface) {
             self.output_update = true;
         }

@@ -33,13 +33,17 @@ impl WaylandServer {
     /// Whether a client touch sequence or compositor window/data grab owns input.
     /// Consumed contacts remain suppressed after their grab ends.
     pub fn touch_grabbed(&self) -> bool {
-        (self.state.touch.target.is_some() && !self.state.touch.contacts.is_empty())
-            || self.state.interaction_touch_slot().is_some()
-            || self.state.touch_drag_slot().is_some()
+        self.state.touch_grabbed()
     }
 }
 
 impl State {
+    pub(super) fn touch_grabbed(&self) -> bool {
+        (self.touch.target.is_some() && !self.touch.contacts.is_empty())
+            || self.interaction_touch_slot().is_some()
+            || self.touch_drag_slot().is_some()
+    }
+
     pub(super) fn touch_handle(&self) -> Option<TouchHandle<Self>> {
         self.touch.handle.clone()
     }

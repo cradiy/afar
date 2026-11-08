@@ -21,6 +21,10 @@ pub enum WindowModeAction {
     ToggleMaximize,
     /// Toggle fullscreen, retaining the maximized state underneath it.
     ToggleFullscreen,
+    /// Set maximization, leaving fullscreen when enabling it.
+    SetMaximized(bool),
+    /// Set fullscreen intent, retaining the maximized state underneath it.
+    SetFullscreen(bool),
     /// Clear both fullscreen and maximized intent.
     Restore,
 }
@@ -100,10 +104,16 @@ impl WaylandServer {
     /// Pointer grabs, window operations and stale, unplaced or X11 targets are rejected. Returns
     /// whether intent changed; neither focus nor stacking is changed.
     pub fn change_window_mode(&mut self, id: &WindowId, action: WindowModeAction) -> bool {
-        if self.session_locked() {
+        self.state.change_window_mode(id, action)
+    }
+}
+
+impl State {
+    pub(super) fn change_window_mode(&mut self, id: &WindowId, action: WindowModeAction) -> bool {
+        if self.session_lock.active() {
             return false;
         }
-        if self.output_configuration().is_none() || self.pointer_grabbed() || self.touch_grabbed() {
+        if self.output.is_none() || self.pointer_grabbed() || self.touch_grabbed() {
             return false;
         }
         let Some(window) = self.window(id).filter(|window| window.location.is_some()) else {
@@ -116,18 +126,17 @@ impl WaylandServer {
         let desired = match action {
             WindowModeAction::ToggleMaximize => (!old.0 || old.1, false),
             WindowModeAction::ToggleFullscreen => (old.0, !old.1),
+            WindowModeAction::SetMaximized(value) => (value, old.1 && !value),
+            WindowModeAction::SetFullscreen(value) => (old.0, value),
             WindowModeAction::Restore => (false, false),
         };
         if desired == old {
             return false;
         }
-        self.state
-            .request_mode(native, Some(desired.0), Some(desired.1), false);
+        self.request_mode(native, Some(desired.0), Some(desired.1), false);
         true
     }
-}
 
-impl State {
     pub(super) fn request_mode(
         &mut self,
         native: ToplevelSurface,
@@ -328,6 +337,7 @@ impl State {
         window.position_mode(geometry.size);
         if applies {
             self.configure_mode(&root.id(), false);
+            self.refresh_managed_toplevel(&root.id());
         }
     }
 

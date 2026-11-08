@@ -53,6 +53,7 @@ pub struct Window {
     pub(super) owner_resize: Option<super::owner_resize::OwnerResize>,
     pub(super) mode: super::window_mode::ModeState,
     pub(super) foreign: Option<smithay::wayland::foreign_toplevel_list::ForeignToplevelHandle>,
+    pub(super) management: Option<super::toplevel_management::Managed>,
 }
 
 impl Window {
@@ -153,10 +154,7 @@ impl WaylandServer {
     }
 
     pub fn window(&self, id: &WindowId) -> Option<&Window> {
-        self.state
-            .windows
-            .get(&id.surface)
-            .filter(|window| window.id == *id)
+        self.state.window(id)
     }
 
     /// Suggests a floating logical content size. Zero lets a native client choose
@@ -199,17 +197,7 @@ impl WaylandServer {
     /// Sends the standard close request without unmapping or destroying the
     /// client's window. The client decides whether and when to close it.
     pub fn close_window(&mut self, id: &WindowId) -> bool {
-        if self.session_locked() {
-            return false;
-        }
-        let Some(window) = self.window(id) else {
-            return false;
-        };
-        if let Some(x11) = window.x11().cloned() {
-            return self.state.xwm_result(x11.close()).is_some();
-        }
-        window.native().unwrap().send_close();
-        true
+        self.state.close_window(id)
     }
 
     /// Imports only a currently mapped managed window. Raw surfaces and dismissed
@@ -235,6 +223,26 @@ impl WaylandServer {
 }
 
 impl State {
+    pub(super) fn window(&self, id: &WindowId) -> Option<&Window> {
+        self.windows
+            .get(&id.surface)
+            .filter(|window| window.id == *id)
+    }
+
+    pub(super) fn close_window(&mut self, id: &WindowId) -> bool {
+        if self.session_lock.active() {
+            return false;
+        }
+        let Some(window) = self.window(id) else {
+            return false;
+        };
+        if let Some(x11) = window.x11().cloned() {
+            return self.xwm_result(x11.close()).is_some();
+        }
+        window.native().unwrap().send_close();
+        true
+    }
+
     pub(super) fn remove_window(&mut self, surface: &ObjectId) {
         self.retire_foreign_toplevel(surface);
         if let Some(window) = self.windows.get(surface) {
@@ -264,12 +272,14 @@ impl State {
                 .map(|window| window.surface().clone())
         });
         let parent = parent.filter(|_| parent_surface.is_some());
+        let mut changed = Vec::new();
         for child in self
             .windows
             .values_mut()
             .filter(|window| window.parent.as_ref() == Some(removed))
         {
             child.parent = parent.clone();
+            changed.push(child.id.surface.clone());
             if child.native().is_none() {
                 continue;
             }
@@ -283,11 +293,14 @@ impl State {
                     .parent = parent_surface.clone();
             });
         }
+        for surface in changed {
+            self.refresh_managed_toplevel(&surface);
+        }
     }
 
-    pub(super) fn commit_window(&mut self, surface: &WlSurface) {
+    pub(super) fn commit_window(&mut self, surface: &WlSurface) -> bool {
         let Some(window) = self.windows.get_mut(&surface.id()) else {
-            return;
+            return false;
         };
         let was_mapped = window.mapped;
         window.mapped = match &window.protocol {
@@ -339,9 +352,7 @@ impl State {
         {
             self.refresh_x11_parents();
         }
-        if self.windows[&surface.id()].mapped != was_mapped {
-            self.refresh_foreign_toplevel(&surface.id());
-        }
+        self.windows[&surface.id()].mapped != was_mapped
     }
 }
 
@@ -368,6 +379,7 @@ impl XdgShellHandler for State {
                 owner_resize: None,
                 mode: Default::default(),
                 foreign: None,
+                management: None,
             },
         );
     }
@@ -413,6 +425,7 @@ impl XdgShellHandler for State {
             .parent = parent;
         self.raise_window_branch(&native.wl_surface().id());
         self.refresh_pointer(smithay::backend::input::InputTime::now());
+        self.refresh_managed_toplevel(&native.wl_surface().id());
     }
 
     fn title_changed(&mut self, native: ToplevelSurface) {

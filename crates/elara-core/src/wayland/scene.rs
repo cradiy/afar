@@ -165,21 +165,7 @@ impl WaylandServer {
     /// Raises a placed window and all its placed descendants, preserving their
     /// relative order. Returns whether stacking changed; no focus is granted.
     pub fn raise_window(&mut self, id: &WindowId) -> bool {
-        if self.session_locked() {
-            return false;
-        }
-        if !self
-            .window(id)
-            .is_some_and(|window| window.location.is_some())
-        {
-            return false;
-        }
-        let changed = self.state.raise_window_branch(&id.surface);
-        if changed {
-            self.state
-                .refresh_pointer(smithay::backend::input::InputTime::now());
-        }
-        changed
+        self.state.raise_window(id)
     }
 
     /// Imports the scene in front-to-back order. The output origin is desktop
@@ -245,6 +231,21 @@ impl WaylandServer {
 }
 
 impl State {
+    pub(super) fn raise_window(&mut self, id: &WindowId) -> bool {
+        if self.session_lock.active()
+            || !self
+                .window(id)
+                .is_some_and(|window| window.location.is_some())
+        {
+            return false;
+        }
+        let changed = self.raise_window_branch(&id.surface);
+        if changed {
+            self.refresh_pointer(smithay::backend::input::InputTime::now());
+        }
+        changed
+    }
+
     fn stacked_windows(&self) -> impl DoubleEndedIterator<Item = &Window> + ExactSizeIterator {
         self.stacking
             .iter()

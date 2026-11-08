@@ -273,6 +273,7 @@ impl WaylandServer {
             .refresh_pointer(smithay::backend::input::InputTime::now());
         self.state.output_update = true;
         self.state.placement_update = true;
+        self.state.refresh_managed_outputs();
     }
 
     /// Retires output membership and the global. Constrained windows return to
@@ -288,6 +289,7 @@ impl WaylandServer {
         self.state.activation.clear();
         self.state.input_serials.clear();
         self.state.remove_window_modes_output();
+        self.state.refresh_managed_outputs();
         self.state.refresh_input_popup();
         output.output.leave_all();
         self.display.handle().remove_global::<State>(output.global);
@@ -334,6 +336,14 @@ fn validate_configuration(configuration: OutputConfiguration) {
 }
 
 impl State {
+    pub(super) fn toplevel_output(&self, surface: &ObjectId) -> Option<Output> {
+        let output = self.output.as_ref()?;
+        output
+            .trees
+            .contains_key(surface)
+            .then(|| output.output.clone())
+    }
+
     fn prepare_output_input(
         &mut self,
         previous: OutputConfiguration,
@@ -357,6 +367,7 @@ impl State {
                     output.output.leave(surface);
                 }
             }
+            self.refresh_managed_toplevel(root);
         }
     }
 
@@ -428,6 +439,7 @@ impl State {
         // Reuse the membership index. Marks reconcile detached children without
         // allocating a new set or scanning unrelated windows on pointer motion.
         let mut tree = output.trees.remove(&root.id()).unwrap_or_default();
+        let was_visible = !tree.is_empty();
         tree.values_mut().for_each(|seen| *seen = false);
         if let Some(origin) = origin {
             let bounds = output.configuration.bounds();
@@ -472,10 +484,27 @@ impl State {
             }
             *seen
         });
-        if !tree.is_empty() {
+        let visible = !tree.is_empty();
+        if visible {
             output.trees.insert(root.id(), tree);
+        }
+        if visible != was_visible {
+            self.refresh_managed_toplevel(&root.id());
         }
     }
 }
 
-impl OutputHandler for State {}
+impl OutputHandler for State {
+    fn output_bound(
+        &mut self,
+        _: Output,
+        output: smithay::reexports::wayland_server::protocol::wl_output::WlOutput,
+    ) {
+        if output
+            .client()
+            .is_some_and(|client| super::ClientState::is_shell(&client))
+        {
+            self.refresh_managed_outputs();
+        }
+    }
+}

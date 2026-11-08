@@ -351,6 +351,7 @@ impl State {
             if self.windows[&id.surface].parent != parent {
                 self.windows.get_mut(&id.surface).unwrap().parent = parent;
                 self.raise_window_branch(&id.surface);
+                self.refresh_managed_toplevel(&id.surface);
             }
         }
     }
@@ -397,12 +398,16 @@ impl XWaylandShellHandler for State {
                 owner_resize: None,
                 mode: Default::default(),
                 foreign: None,
+                management: None,
             },
         );
         // Either channel may arrive first. If this is the X11 notification after
         // the Wayland commit, the buffer is already effective.
-        self.commit_window(&surface);
+        let mapping_changed = self.commit_window(&surface);
         self.refresh_x11_parents();
+        if mapping_changed {
+            self.refresh_foreign_toplevel(&surface.id());
+        }
         self.output_update = true;
     }
 }
