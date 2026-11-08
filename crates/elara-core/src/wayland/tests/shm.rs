@@ -10,6 +10,7 @@ use smithay::{
 use super::*;
 
 mod content;
+mod copy;
 mod render;
 
 struct TestBuffer {
