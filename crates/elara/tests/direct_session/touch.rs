@@ -3,7 +3,7 @@ use wayland_client::protocol::wl_touch;
 
 #[derive(Debug)]
 enum Event {
-    Down(i32, u32),
+    Down(i32, u32, u32),
     Motion(i32, f64, f64),
     Up(i32),
     Frame,
@@ -14,6 +14,8 @@ pub(super) struct Touch {
     available: bool,
     active: HashMap<i32, u32>,
     events: Vec<Event>,
+    configuring: Option<u32>,
+    configuration: Option<(i32, i32, bool)>,
 }
 impl Dispatch<wl_seat::WlSeat, ()> for Probe {
     fn event(
@@ -42,14 +44,19 @@ impl Dispatch<wl_touch::WlTouch, ()> for Probe {
         _: &QueueHandle<Self>,
     ) {
         state.touch.events.push(match event {
-            wl_touch::Event::Down { id, surface, .. } => {
+            wl_touch::Event::Down {
+                id,
+                surface,
+                serial,
+                ..
+            } => {
                 let surface = surface.id().protocol_id();
                 assert_eq!(
                     state.touch.active.insert(id, surface),
                     None,
                     "touch ID collision across devices"
                 );
-                Event::Down(id, surface)
+                Event::Down(id, surface, serial)
             }
             wl_touch::Event::Up { id, .. } => {
                 assert!(state.touch.active.remove(&id).is_some());
@@ -75,8 +82,10 @@ pub(super) fn run(
     state: &mut Probe,
     qh: &QueueHandle<Probe>,
     pid: u32,
-    target: u32,
+    window: (&wl_surface::WlSurface, &xdg_toplevel::XdgToplevel),
 ) {
+    let (surface, toplevel) = window;
+    let target = surface.id().protocol_id();
     use gestures::{VirtualDevice, open_by};
     queue.roundtrip(state).unwrap();
     assert!(!state.touch.available);
@@ -92,7 +101,7 @@ pub(super) fn run(
     let first_slot = *state.touch.active.keys().next().unwrap();
     assert_eq!(state.touch.active[&first_slot], target);
     assert!(state.touch.events.iter().any(
-        |event| matches!(event, Event::Down(id, surface) if *id == first_slot && *surface == target)
+        |event| matches!(event, Event::Down(id, surface, serial) if *id == first_slot && *surface == target)
     ));
     first.send(b'M');
     until(connection, queue, state, |state| {
@@ -153,6 +162,73 @@ pub(super) fn run(
             .iter()
             .any(|event| matches!(event, Event::Up(id) if *id == resumed_slot))
     );
+    state.touch.configuring = Some(toplevel.id().protocol_id());
+    state.touch.configuration = None;
+    state.touch.events.clear();
+    second.send(b'D');
+    until(connection, queue, state, |state| {
+        state.touch.active.len() == 1
+    });
+    let serial = touch_serial(state);
+    toplevel.resize(
+        state.seat.as_ref().unwrap(),
+        serial,
+        xdg_toplevel::ResizeEdge::BottomRight,
+    );
+    until(connection, queue, state, |state| {
+        state.touch.active.is_empty()
+            && state
+                .touch
+                .configuration
+                .is_some_and(|(_, _, resizing)| resizing)
+    });
+    second.send(b'M');
+    until(connection, queue, state, |state| {
+        state
+            .touch
+            .configuration
+            .is_some_and(|(w, h, resizing)| w > 64 && h > 64 && resizing)
+    });
+    second.send(b'R');
+    until(connection, queue, state, |state| {
+        state.touch.configuration == Some((64, 64, true))
+    });
+    second.send(b'U');
+    until(connection, queue, state, |state| {
+        state.touch.configuration == Some((64, 64, false))
+    });
+    surface.commit();
+    queue.roundtrip(state).unwrap();
+    state.touch.events.clear();
+    second.send(b'D');
+    until(connection, queue, state, |state| {
+        state.touch.active.len() == 1
+    });
+    toplevel._move(state.seat.as_ref().unwrap(), touch_serial(state));
+    until(connection, queue, state, |state| {
+        state.touch.active.is_empty()
+    });
+    second.send(b'M');
+    until(connection, queue, state, |state| {
+        state.pointer_surface != Some(target)
+    });
+    second.send(b'R');
+    until(connection, queue, state, |state| {
+        state.pointer_surface == Some(target)
+    });
+    second.send(b'U');
+    second.send(b'D');
+    until(connection, queue, state, |state| {
+        state.touch.active.len() == 1
+    });
+    second.send(b'U');
+    until(connection, queue, state, |state| {
+        state.touch.active.is_empty() && matches!(state.touch.events.last(), Some(Event::Frame))
+    });
+    state.touch.configuring = None;
+    println!(
+        "native session: physical touch resize completes configure/ack/commit; touch move updates stationary pointer hit testing and restores fresh client delivery on release"
+    );
     let last_device = second.device;
     drop(second);
     until(connection, queue, state, |state| {
@@ -166,4 +242,42 @@ pub(super) fn run(
     println!(
         "native session: two real uinput/libinput touchscreens preserve touch IDs and captured targets; removal cancels the client sequence, the remaining device starts fresh, and the final device withdraws Touch capability"
     );
+}
+
+fn touch_serial(state: &Probe) -> u32 {
+    state
+        .touch
+        .events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            Event::Down(_, _, serial) => Some(*serial),
+            _ => None,
+        })
+        .unwrap()
+}
+
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Probe {
+    fn event(
+        state: &mut Self,
+        toplevel: &xdg_toplevel::XdgToplevel,
+        event: xdg_toplevel::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if state.touch.configuring == Some(toplevel.id().protocol_id())
+            && let xdg_toplevel::Event::Configure {
+                width,
+                height,
+                states,
+            } = event
+        {
+            let resizing =
+                states.as_chunks::<4>().0.iter().any(|bytes| {
+                    u32::from_ne_bytes(*bytes) == xdg_toplevel::State::Resizing as u32
+                });
+            state.touch.configuration = Some((width, height, resizing));
+        }
+    }
 }

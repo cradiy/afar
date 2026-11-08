@@ -493,7 +493,7 @@ delegate_noop!(Probe: ignore wl_shm::WlShm);
 delegate_noop!(Probe: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(Probe: ignore wl_buffer::WlBuffer);
 delegate_noop!(Probe: ignore wl_compositor::WlCompositor);
-delegate_noop!(Probe: ignore xdg_toplevel::XdgToplevel);
+
 delegate_noop!(Probe: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
 delegate_noop!(Probe: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
 
@@ -809,7 +809,7 @@ fn main() {
         &mut state,
         &qh,
         child.0.id(),
-        second,
+        (&windows[1].0, &windows[1].2),
     );
     pointer_capture::run(&connection, &mut queue, &mut state, &windows[1].0, &qh);
     let token = activation.get_activation_token(&qh, ());

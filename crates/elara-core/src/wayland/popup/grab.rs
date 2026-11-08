@@ -88,8 +88,8 @@ impl State {
                         .is_some_and(|(surface, _)| self.input_owner(surface) == Some(&owner))
             });
         let touch_action = self
-            .touch_surface_for_serial(serial)
-            .is_some_and(|surface| self.input_owner(surface) == Some(&owner));
+            .touch_action(serial)
+            .is_some_and(|(_, _, surface)| self.input_owner(&surface) == Some(&owner));
         let keyboard_action = self.keyboard_trigger.as_ref().is_some_and(|trigger| {
             trigger.serial == serial
                 && self.keyboard.current_focus().is_some_and(|surface| {

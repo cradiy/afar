@@ -13,6 +13,7 @@ use super::{InputActivity, Resource, State, WlSurface};
 pub(super) struct Contact {
     pub device: Option<Device>,
     serial: Serial,
+    location: Point<f64, Logical>,
 }
 
 struct Target {
@@ -96,12 +97,14 @@ impl State {
             Contact {
                 device: None,
                 serial,
+                location,
             },
         );
+        let Some((surface, _)) = &focus else {
+            return;
+        };
+        self.input_serials.record(4, serial, surface.id());
         self.touch.pending = true;
-        if let Some((surface, _)) = &focus {
-            self.input_serials.record(4, serial, surface.id());
-        }
         touch.down(
             self,
             focus,
@@ -125,7 +128,16 @@ impl State {
         }
         self.notify_activity();
         self.refresh_touch();
-        if !self.touch.contacts.contains_key(&slot) {
+        let Some(contact) = self.touch.contacts.get_mut(&slot) else {
+            return;
+        };
+        contact.location = location;
+        if self.interaction_touch_slot() == Some(slot) {
+            self.interaction_motion(location);
+            self.refresh_pointer(time);
+            return;
+        }
+        if self.touch.target.is_none() {
             return;
         }
         self.touch.pending = true;
@@ -149,10 +161,14 @@ impl State {
         if self.touch.contacts.remove(&slot).is_none() {
             return;
         }
-        let serial = SERIAL_COUNTER.next_serial();
-        if let Some(target) = &self.touch.target {
-            self.input_serials.record(5, serial, target.surface.id());
+        if self.interaction_touch_slot() == Some(slot) {
+            self.finish_interaction();
         }
+        let Some(target) = &self.touch.target else {
+            return;
+        };
+        let serial = SERIAL_COUNTER.next_serial();
+        self.input_serials.record(5, serial, target.surface.id());
         self.touch.pending = true;
         self.touch
             .handle
@@ -171,16 +187,22 @@ impl State {
         }
     }
 
-    pub(super) fn touch_surface_for_serial(&self, serial: Serial) -> Option<&WlSurface> {
-        self.touch
-            .contacts
-            .values()
-            .any(|contact| contact.serial == serial)
-            .then_some(self.touch.target.as_ref().map(|target| &target.surface))
-            .flatten()
+    pub(super) fn touch_action(
+        &self,
+        serial: Serial,
+    ) -> Option<(TouchSlot, Point<f64, Logical>, WlSurface)> {
+        let target = &self.touch.target.as_ref()?.surface;
+        self.touch.contacts.iter().find_map(|(slot, contact)| {
+            (contact.serial == serial).then(|| (*slot, contact.location, target.clone()))
+        })
     }
 
     pub(super) fn refresh_touch(&mut self) {
+        if self.interaction_touch_slot().is_some()
+            && (!self.interaction_valid() || self.output.is_none())
+        {
+            self.finish_interaction();
+        }
         let Some(target) = &self.touch.target else {
             return;
         };
@@ -204,13 +226,18 @@ impl State {
         }
     }
 
-    pub(super) fn cancel_touch(&mut self) {
-        if self.touch.contacts.is_empty() && !self.touch.pending {
-            return;
+    pub(super) fn cancel_touch_delivery(&mut self) {
+        if self.touch.target.take().is_some() {
+            self.touch.handle.clone().unwrap().cancel(self);
         }
-        self.touch.handle.clone().unwrap().cancel(self);
-        self.touch.contacts.clear();
-        self.touch.target = None;
         self.touch.pending = false;
+    }
+
+    pub(super) fn cancel_touch(&mut self) {
+        if self.interaction_touch_slot().is_some() {
+            self.finish_interaction();
+        }
+        self.cancel_touch_delivery();
+        self.touch.contacts.clear();
     }
 }

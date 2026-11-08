@@ -9,6 +9,8 @@ use super::{
     *,
 };
 
+mod touch;
+
 fn motion(server: &mut WaylandServer, x: f64, y: f64) {
     server.pointer_motion((x, y).into(), InputTime::now());
 }

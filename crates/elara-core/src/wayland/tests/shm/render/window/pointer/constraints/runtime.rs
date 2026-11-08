@@ -408,3 +408,54 @@ fn oneshot_and_persistent_constraints_follow_seat_pause_replacement_and_unmap() 
         assert!(take(&app.events).contains(&Event::Leave(app.native.surface.id().protocol_id())));
     }
 }
+
+#[test]
+fn moving_another_window_by_touch_does_not_release_a_focused_clients_pointer_lock() {
+    use super::super::super::touch as input;
+    let mut server = server();
+    server.state.set_touch_available(true);
+    let mut mouse = App::new(&mut server, 0);
+    let mut touchscreen = App::new(&mut server, 40);
+    server.set_keyboard_focus(Some(&mouse.id));
+    server.pointer_motion((1., 1.).into(), InputTime::now());
+    let (_lock, transitions) = mouse.lock(
+        &mut server,
+        zwp_pointer_constraints_v1::Lifetime::Persistent,
+    );
+    assert_eq!(
+        std::mem::take(&mut *transitions.lock().unwrap()),
+        [Transition::Locked]
+    );
+    let (_touch, events) = input::bind(&mut touchscreen.client, &mut server);
+    input::down(&mut server, 0, 41., 1.);
+    server.state.touch_frame();
+    touchscreen.client.sync(&mut server);
+    let serial = input::take(&events)
+        .into_iter()
+        .find_map(|event| match event {
+            input::Event::Down(_, _, _, _, serial) => Some(serial),
+            _ => None,
+        })
+        .unwrap();
+    touchscreen
+        .native
+        .top
+        ._move(touchscreen.client.probe.seat.as_ref().unwrap(), serial);
+    touchscreen.client.sync(&mut server);
+    server
+        .state
+        .touch_motion(Some(0).into(), (51., 5.).into(), InputTime::now());
+    mouse.client.sync(&mut server);
+    assert_eq!(
+        server.window(&touchscreen.id).unwrap().location(),
+        Some((50, 4).into())
+    );
+    assert!(transitions.lock().unwrap().is_empty());
+    server.pointer_motion((7., 5.).into(), InputTime::now());
+    assert_eq!(server.cursor_position(), Some((1., 1.).into()));
+    input::up(&mut server, 0);
+    server.state.touch_frame();
+    server.set_keyboard_focus(Some(&touchscreen.id));
+    mouse.client.sync(&mut server);
+    assert_eq!(*transitions.lock().unwrap(), [Transition::Unlocked]);
+}

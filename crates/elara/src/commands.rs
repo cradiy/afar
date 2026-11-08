@@ -31,6 +31,7 @@ pub(super) fn execute(server: &mut WaylandServer, command: Command) -> bool {
         Command::Mode(target, action) => server.change_window_mode(&target, action),
         Command::Move(target, position) => {
             if server.pointer_grabbed()
+                || server.window_interacting()
                 || server
                     .window(&target)
                     .is_some_and(|window| window.is_resizing())

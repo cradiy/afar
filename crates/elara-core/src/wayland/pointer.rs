@@ -120,7 +120,7 @@ impl WaylandServer {
             return;
         }
         let pointer = self.state.pointer.clone();
-        let interactive = self.state.interaction.is_some();
+        let interactive = self.state.pointer_interacting();
         let grabbed = pointer.is_grabbed();
         let serial = SERIAL_COUNTER.next_serial();
         if !interactive

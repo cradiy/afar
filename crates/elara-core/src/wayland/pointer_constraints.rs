@@ -165,7 +165,7 @@ impl State {
         let eligible = (self.input_activity == InputActivity::Enabled
             && self.pointer_present
             && self.x11_keys.is_none()
-            && self.interaction.is_none()
+            && !self.pointer_interacting()
             && self.data_device.drag.is_none()
             && self
                 .output

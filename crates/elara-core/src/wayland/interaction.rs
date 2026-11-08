@@ -1,5 +1,5 @@
 use smithay::{
-    backend::input::{ButtonState, InputTime},
+    backend::input::{ButtonState, InputTime, TouchSlot},
     input::{Seat, pointer::*},
     reexports::{
         wayland_protocols::xdg::shell::server::xdg_toplevel,
@@ -14,7 +14,14 @@ use smithay::{
 
 use super::{CursorImage, InputActivity, Resource, State, WindowId, WlSurface};
 
+#[derive(Clone, Copy)]
+enum Input {
+    Pointer,
+    Touch(TouchSlot),
+}
+
 pub(super) struct Interaction {
+    input: Input,
     window: WindowId,
     start: Point<f64, Logical>,
     initial: Rectangle<i32, Logical>,
@@ -22,7 +29,7 @@ pub(super) struct Interaction {
 }
 
 impl super::Window {
-    /// A pointer or owner resize still owns its geometry until its final
+    /// An interactive or owner resize still owns its geometry until its final
     /// configure receives an acknowledged surface commit.
     pub fn is_resizing(&self) -> bool {
         self.resize.is_some() || self.owner_resize.is_some()
@@ -66,6 +73,14 @@ impl Edges {
     }
 }
 
+impl super::WaylandServer {
+    /// Whether a pointer or touch window operation currently owns geometry.
+    /// Owner policies should defer ordinary placement and mode changes until it ends.
+    pub fn window_interacting(&self) -> bool {
+        self.state.interaction.is_some()
+    }
+}
+
 impl State {
     pub(super) fn begin_interaction(
         &mut self,
@@ -77,26 +92,29 @@ impl State {
         if self.interaction.is_some()
             || self.data_device.drag.is_some()
             || self.popup_grab.is_some()
-            || !self.pointer_present
+            || self.session_lock.active()
             || self.input_activity != InputActivity::Enabled
             || edge == Some(xdg_toplevel::ResizeEdge::None)
         {
             return;
         }
+        if Seat::<Self>::from_resource(&seat).as_ref() != Some(&self.seat) {
+            return;
+        }
         let pointer = self.pointer.clone();
-        if Seat::<Self>::from_resource(&seat)
-            .and_then(|seat| seat.get_pointer())
-            .as_ref()
-            != Some(&pointer)
-            || !pointer.has_grab(serial)
-        {
-            return;
-        }
-        let start = pointer.grab_start_data().unwrap();
-        if !pointer.is_button_pressed(start.button) {
-            return;
-        }
-        let Some((surface, _)) = start.focus.as_ref() else {
+        let pointer_start = (self.pointer_present && pointer.has_grab(serial))
+            .then(|| pointer.grab_start_data())
+            .flatten()
+            .filter(|start| pointer.is_button_pressed(start.button) && start.focus.is_some());
+        let (surface, location, input) = if let Some(start) = &pointer_start {
+            (
+                start.focus.as_ref().unwrap().0.clone(),
+                pointer.current_location(),
+                Input::Pointer,
+            )
+        } else if let Some((slot, location, surface)) = self.touch_action(serial) {
+            (surface, location, Input::Touch(slot))
+        } else {
             return;
         };
         let mut root = surface.clone();
@@ -136,16 +154,45 @@ impl State {
             }
         });
         self.interaction = Some(Interaction {
+            input,
             window: id,
-            start: pointer.current_location(),
+            start: location,
             initial,
             edges,
         });
-        pointer.set_grab(self, WindowGrab { start }, serial, Focus::Clear);
-        pointer.frame(self);
-        self.set_cursor_image(CursorImage::Named(
-            edges.map_or(CursorIcon::Grabbing, Edges::cursor),
-        ));
+        match input {
+            Input::Pointer => {
+                pointer.set_grab(
+                    self,
+                    WindowGrab {
+                        start: pointer_start.unwrap(),
+                    },
+                    serial,
+                    Focus::Clear,
+                );
+                pointer.frame(self);
+                self.set_cursor_image(CursorImage::Named(
+                    edges.map_or(CursorIcon::Grabbing, Edges::cursor),
+                ));
+            }
+            Input::Touch(_) => self.cancel_touch_delivery(),
+        }
+    }
+
+    pub(super) fn pointer_interacting(&self) -> bool {
+        matches!(
+            self.interaction
+                .as_ref()
+                .map(|interaction| interaction.input),
+            Some(Input::Pointer)
+        )
+    }
+
+    pub(super) fn interaction_touch_slot(&self) -> Option<TouchSlot> {
+        match self.interaction.as_ref()?.input {
+            Input::Touch(slot) => Some(slot),
+            Input::Pointer => None,
+        }
     }
 
     pub(super) fn interaction_valid(&self) -> bool {
@@ -192,8 +239,8 @@ impl State {
         }
     }
 
-    // Called by the grab while the pointer is locked. Do not query the pointer.
-    fn finish_interaction(&mut self) {
+    // Pointer grabs call this while locked. Do not query the pointer here.
+    pub(super) fn finish_interaction(&mut self) {
         let Some(interaction) = self.interaction.take() else {
             return;
         };
@@ -216,7 +263,9 @@ impl State {
                 window.resize = None;
             }
         }
-        self.set_cursor_image(CursorImage::Named(CursorIcon::Default));
+        if matches!(interaction.input, Input::Pointer) {
+            self.set_cursor_image(CursorImage::Named(CursorIcon::Default));
+        }
     }
 
     pub(super) fn commit_resize(&mut self, surface: &WlSurface) {
@@ -269,11 +318,15 @@ impl State {
             .as_ref()
             .is_some_and(|interaction| interaction.window == *id)
         {
-            self.pointer.clone().release_buttons(
-                self,
-                SERIAL_COUNTER.next_serial(),
-                InputTime::now(),
-            );
+            if self.interaction_touch_slot().is_some() {
+                self.finish_interaction();
+            } else {
+                self.pointer.clone().release_buttons(
+                    self,
+                    SERIAL_COUNTER.next_serial(),
+                    InputTime::now(),
+                );
+            }
         }
         let window = self.windows.get_mut(&id.surface).unwrap();
         let pointer_resize = window.resize.take().is_some();
