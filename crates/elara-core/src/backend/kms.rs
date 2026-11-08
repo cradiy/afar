@@ -398,6 +398,20 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
         Ok(())
     }
 
+    /// Stop scanout while retaining this output's identity, mode and connector.
+    /// Drain a pending page flip before retrying: its event must keep ownership
+    /// of the original submission. The next submitted frame re-enables scanout.
+    pub fn clear_output(&mut self, id: &KmsOutputId) -> Result<(), KmsError> {
+        self.active()?;
+        let output = self.outputs.get_mut(id).ok_or(KmsError::UnknownOutput)?;
+        if self.pending.get(&id.0.crtc).unwrap().is_some() {
+            return Err(KmsError::FramePending);
+        }
+        output.surface.clear().map_err(KmsError::Drm)?;
+        output.current = None;
+        Ok(())
+    }
+
     /// Request a completion event for unchanged content without advancing a
     /// swapchain's buffer age. The current framebuffer stays owned throughout.
     pub fn pace_output(&mut self, id: &KmsOutputId) -> Result<(), KmsError> {

@@ -150,6 +150,16 @@ impl DirectDevice {
         Ok(())
     }
 
+    /// Change rendering admission for the selected output. Disabling completes
+    /// the KMS clear before releasing its displayed buffer. A pending page flip
+    /// must be dispatched before retrying. Enabling requires a fresh repaint.
+    pub fn set_output_enabled(&mut self, enabled: bool) -> Result<bool, DirectDeviceError> {
+        let (_, output) = self.output.as_mut().ok_or(DirectDeviceError::NoOutput)?;
+        output
+            .set_enabled(&mut self.kms, enabled)
+            .map_err(DirectDeviceError::Kms)
+    }
+
     /// Call synchronously from SeatSource, before it acknowledges disable.
     /// Outstanding GPU work still retires through its completion source.
     pub fn seat_event(&mut self, event: SeatEvent) -> Result<bool, DirectDeviceError> {

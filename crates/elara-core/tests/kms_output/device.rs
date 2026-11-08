@@ -9,6 +9,9 @@ use smithay::{
     utils::Transform,
 };
 
+#[path = "device/power.rs"]
+mod power;
+
 fn open() -> DeviceFd {
     let path = std::env::var_os("ELARA_KMS_TEST_DEVICE")
         .expect("ELARA_KMS_TEST_DEVICE must name an isolated or explicitly authorized KMS node");
@@ -23,7 +26,7 @@ fn open() -> DeviceFd {
 
 #[test]
 #[ignore = "requires ELARA_KMS_TEST_DEVICE with GBM/EGL and XKB data; changes only that isolated or authorized device"]
-fn device_session_orders_master_handoff_failed_resume_and_late_frame_retirement() {
+fn device_orders_output_power_master_handoff_failed_resume_and_late_frame_retirement() {
     let _device = KMS_DEVICE.lock().unwrap();
     let control = Control(open());
     let (probe, discovery) = DrmOutputSource::new(control.0.clone()).unwrap();
@@ -185,6 +188,15 @@ fn device_session_orders_master_handoff_failed_resume_and_late_frame_retirement(
         .kms_event(event, &mut server, Duration::ZERO)
         .unwrap();
     assert!(control.get_crtc(crtc).unwrap().framebuffer().is_some());
+
+    power::cycles(
+        &source,
+        &mut event_loop,
+        &mut observed,
+        &mut server,
+        &control,
+        &id,
+    );
 
     // A real flip queued before seat loss must not acknowledge a resumed frame.
     event_loop.handle().remove(registration);

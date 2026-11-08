@@ -60,6 +60,7 @@ pub struct DirectFrame {
     sync: Option<SyncPoint>,
     owner: Rc<()>,
     activation: u64,
+    power_epoch: u64,
 }
 
 impl fmt::Debug for DirectFrame {
@@ -148,6 +149,8 @@ pub struct DirectOutput {
     schedule: OutputSchedule,
     phase: Phase,
     sequence: Option<u64>,
+    enabled: bool,
+    power_epoch: u64,
 }
 
 impl DirectOutput {
@@ -165,6 +168,8 @@ impl DirectOutput {
             schedule: OutputSchedule::new(),
             phase: Phase::Idle,
             sequence: None,
+            enabled: true,
+            power_epoch: 0,
         })
     }
 
@@ -239,6 +244,7 @@ impl DirectOutput {
             sync,
             owner: self.owner.clone(),
             activation: kms.activation(),
+            power_epoch: self.power_epoch,
         }))
     }
 
@@ -265,6 +271,7 @@ impl DirectOutput {
             visibility,
             rendered,
             activation,
+            power_epoch,
             ..
         } = frame;
         drop(elements);
@@ -279,7 +286,7 @@ impl DirectOutput {
         if !self.schedule.is_active() {
             return Ok(self.finish());
         }
-        if activation != kms.activation() {
+        if activation != kms.activation() || power_epoch != self.power_epoch {
             self.output.invalidate();
             let _ = self.schedule.request_update();
             return Ok(self.finish());
@@ -396,7 +403,35 @@ impl DirectOutput {
 
     #[must_use]
     pub fn resume(&mut self) -> bool {
-        self.schedule.resume()
+        self.enabled && self.schedule.resume()
+    }
+
+    /// Disable scanout without removing output identity or client state. A
+    /// pending KMS flip returns FramePending with the current state unchanged.
+    /// Enabling admits a fresh repaint; it does not establish presentation.
+    pub fn set_enabled(
+        &mut self,
+        kms: &mut KmsDevice<GbmFrame>,
+        enabled: bool,
+    ) -> Result<bool, KmsError> {
+        if self.enabled == enabled {
+            return Ok(false);
+        }
+        if enabled {
+            self.enabled = true;
+            self.output.invalidate();
+            Ok(kms.is_active() && self.schedule.resume())
+        } else {
+            kms.clear_output(&self.id)?;
+            self.enabled = false;
+            self.power_epoch = self
+                .power_epoch
+                .checked_add(1)
+                .expect("output power epoch exhausted");
+            self.schedule.suspend();
+            self.cancel_ready();
+            Ok(false)
+        }
     }
 
     pub fn close(&mut self) {
