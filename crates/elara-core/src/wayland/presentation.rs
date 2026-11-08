@@ -1,0 +1,97 @@
+use std::time::Duration;
+
+use rustix::time::ClockId;
+use smithay::{
+    backend::renderer::element::{Id, RenderElementStates},
+    desktop::utils::SurfacePresentationFeedback,
+    output::Output,
+    reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind,
+    wayland::{
+        compositor::{TraversalAction, with_surface_tree_downward},
+        presentation::{PresentationState, Refresh},
+    },
+};
+
+use super::{State, WaylandServer};
+
+/// Committed visible updates owned by one composed frame. Dropping an
+/// unpresented frame discards its feedback through SurfacePresentationFeedback.
+#[derive(Debug)]
+#[must_use]
+pub struct ScenePresentation {
+    output: Output,
+    callbacks: Vec<SurfacePresentationFeedback>,
+    refresh: Duration,
+}
+
+impl ScenePresentation {
+    /// Called only after the backend confirms that this frame was displayed.
+    pub fn presented(mut self, clock: ClockId, time: Duration, sequence: u64, flags: Kind) {
+        for mut feedback in self.callbacks.drain(..) {
+            feedback.presented(
+                &self.output,
+                clock as u32,
+                time,
+                Refresh::fixed(self.refresh),
+                sequence,
+                flags,
+            );
+        }
+    }
+}
+
+impl WaylandServer {
+    /// Publish standard wp_presentation v2 when the backend can report actual
+    /// display completion. The clock remains fixed for this server's lifetime.
+    pub fn enable_presentation(&mut self, clock: ClockId) {
+        assert!(
+            self.state.presentation.is_none(),
+            "presentation clock is fixed"
+        );
+        self.state.presentation = Some(PresentationState::new::<State>(
+            &self.display.handle(),
+            clock as u32,
+        ));
+    }
+
+    /// Take feedback after successful composition, before dispatching another
+    /// client commit. Hidden, occluded, pending and synchronized cached updates
+    /// remain surface-owned until eligible or superseded.
+    pub fn capture_scene_presentation(
+        &self,
+        visibility: &RenderElementStates,
+    ) -> Option<ScenePresentation> {
+        self.state.presentation.as_ref()?;
+        let output = self.state.output.as_ref()?;
+        let mut callbacks = Vec::new();
+        self.for_each_scene_root(|root| {
+            with_surface_tree_downward(
+                root,
+                (),
+                |_, _, _| TraversalAction::DoChildren(()),
+                |surface, states, _| {
+                    if visibility.element_was_presented(Id::from_wayland_resource(surface))
+                        && let Some(feedback) =
+                            SurfacePresentationFeedback::from_states(states, Kind::empty())
+                    {
+                        callbacks.push(feedback);
+                    }
+                },
+                |_, _, _| true,
+            );
+        });
+        if callbacks.is_empty() {
+            return None;
+        }
+        let rate = output.configuration.refresh_millihertz;
+        Some(ScenePresentation {
+            output: output.output.clone(),
+            callbacks,
+            refresh: if rate > 0 {
+                Duration::from_nanos(1_000_000_000_000 / rate as u64)
+            } else {
+                Duration::ZERO
+            },
+        })
+    }
+}

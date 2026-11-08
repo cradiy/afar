@@ -76,7 +76,7 @@ impl OutputDescription {
 }
 
 pub(super) struct SceneOutput {
-    output: Output,
+    pub(super) output: Output,
     global: GlobalId,
     pub(super) configuration: OutputConfiguration,
     trees: HashMap<ObjectId, HashMap<ObjectId, bool>>,

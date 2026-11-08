@@ -55,6 +55,7 @@ mod owner_resize;
 mod physical_input;
 mod pointer;
 mod popup;
+mod presentation;
 mod render;
 mod scaling;
 mod scene;
@@ -73,6 +74,7 @@ pub use keyboard::KeyboardAction;
 pub use output::{OutputConfiguration, OutputDescription, OutputModeSet};
 pub use pointer::CursorImage;
 pub use popup::{Popup, PopupId};
+pub use presentation::ScenePresentation;
 pub use scene::{SceneElement, WindowHit};
 pub use source::{WaylandEvent, WaylandSource};
 pub use syncobj::ExplicitSyncCapabilities;
@@ -185,6 +187,7 @@ impl WaylandServer {
                 State,
             >(&display.handle()),
             _cursor_shape: CursorShapeManagerState::new::<State>(&display.handle()),
+            presentation: None,
             _viewporter: smithay::wayland::viewporter::ViewporterState::new::<State>(
                 &display.handle(),
             ),
@@ -438,6 +441,7 @@ struct State {
     seats: SeatState<Self>,
     keyboard: KeyboardHandle<Self>,
     physical_leds: smithay::input::keyboard::LedState,
+    presentation: Option<smithay::wayland::presentation::PresentationState>,
     pointer: PointerHandle<Self>,
     input_activity: InputActivity,
     pointer_present: bool,

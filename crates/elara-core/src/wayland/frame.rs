@@ -53,6 +53,11 @@ impl WaylandServer {
                 callbacks.push(requests);
             }
         };
+        self.for_each_scene_root(&mut capture);
+        callbacks
+    }
+
+    pub(super) fn for_each_scene_root(&self, mut capture: impl FnMut(&WlSurface)) {
         if self.state.pointer_present
             && let CursorImage::Surface { surface, .. } = &self.state.cursor
         {
@@ -73,7 +78,6 @@ impl WaylandServer {
                 break;
             }
         }
-        callbacks
     }
 
     /// Captures committed callback boundaries immediately after successful

@@ -23,12 +23,13 @@ use std::{
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop,
     protocol::{
-        wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat,
-        wl_shm, wl_shm_pool, wl_surface,
+        wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry,
+        wl_seat, wl_shm, wl_shm_pool, wl_surface,
     },
 };
 use wayland_protocols::{
     wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1},
+    wp::presentation_time::client::{wp_presentation, wp_presentation_feedback},
     xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
 };
 
@@ -154,6 +155,10 @@ struct Probe {
     seat: Option<wl_seat::WlSeat>,
     activation: Option<xdg_activation_v1::XdgActivationV1>,
     activation_token: Option<String>,
+    presentation: Option<wp_presentation::WpPresentation>,
+    presentation_clock: Option<u32>,
+    presented: HashMap<u32, (Duration, u32, u64, wp_presentation_feedback::Kind)>,
+    presentation_outputs: HashMap<u32, Vec<u32>>,
     button_serial: Option<u32>,
     cursor_shapes: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     pointer_enter: Option<u32>,
@@ -174,10 +179,19 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
         qh: &QueueHandle<Self>,
     ) {
         if let wl_registry::Event::Global {
-            name, interface, ..
+            name,
+            interface,
+            version,
         } = event
         {
             match interface.as_str() {
+                "wp_presentation" => {
+                    assert_eq!(version, 2);
+                    state.presentation = Some(registry.bind(name, 2, qh, ()));
+                }
+                "wl_output" => {
+                    let _: wl_output::WlOutput = registry.bind(name, 4, qh, ());
+                }
                 "wl_compositor" => state.compositor = Some(registry.bind(name, 5, qh, ())),
                 "wl_shm" => state.shm = Some(registry.bind(name, 2, qh, ())),
                 "xdg_wm_base" => state.xdg = Some(registry.bind(name, 7, qh, ())),
@@ -250,6 +264,68 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Probe {
     }
 }
 delegate_noop!(Probe: xdg_activation_v1::XdgActivationV1);
+delegate_noop!(Probe: ignore wl_output::WlOutput);
+impl Dispatch<wp_presentation::WpPresentation, ()> for Probe {
+    fn event(
+        state: &mut Self,
+        _: &wp_presentation::WpPresentation,
+        event: wp_presentation::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_presentation::Event::ClockId { clk_id } = event {
+            state.presentation_clock = Some(clk_id);
+        }
+    }
+}
+impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, u32> for Probe {
+    fn event(
+        state: &mut Self,
+        _: &wp_presentation_feedback::WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        tag: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wp_presentation_feedback::Event::SyncOutput { output } => {
+                state
+                    .presentation_outputs
+                    .entry(*tag)
+                    .or_default()
+                    .push(output.id().protocol_id());
+            }
+            wp_presentation_feedback::Event::Presented {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+                refresh,
+                seq_hi,
+                seq_lo,
+                flags,
+            } => {
+                assert!(tv_nsec < 1_000_000_000);
+                let time =
+                    Duration::new((u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo), tv_nsec);
+                let sequence = (u64::from(seq_hi) << 32) | u64::from(seq_lo);
+                assert!(
+                    state
+                        .presented
+                        .insert(
+                            *tag,
+                            (time, refresh, sequence, flags.into_result().unwrap())
+                        )
+                        .is_none()
+                );
+            }
+            wp_presentation_feedback::Event::Discarded => {
+                panic!("visible native update {tag} was discarded")
+            }
+            _ => unreachable!(),
+        }
+    }
+}
 impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, ()> for Probe {
     fn event(
         state: &mut Self,
@@ -540,14 +616,50 @@ fn main() {
         surface.attach(Some(&buffer), 0, 0);
         surface.damage_buffer(0, 0, 64, 64);
         surface.frame(&qh, ());
+        state
+            .presentation
+            .as_ref()
+            .unwrap()
+            .feedback(&surface, &qh, id);
         surface.commit();
         windows.push((surface, xdg, toplevel, buffer, pool, file));
     }
     let first = windows[0].0.id().protocol_id();
     let second = windows[1].0.id().protocol_id();
     until(&connection, &mut queue, &mut state, |state| {
-        state.frames >= 2 && state.focus == Some(second)
+        state.frames >= 2 && state.focus == Some(second) && state.presented.len() == 2
     });
+    assert_eq!(
+        state.presentation_clock,
+        Some(rustix::time::ClockId::Monotonic as u32)
+    );
+    for id in [first, second] {
+        let (time, refresh, sequence, flags) = state.presented[&id];
+        let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+        let now = Duration::new(now.tv_sec as u64, now.tv_nsec as u32);
+        assert!(!time.is_zero() && time <= now && now - time < Duration::from_secs(5));
+        assert!(refresh > 0 && sequence > 0);
+        assert!(flags.contains(
+            wp_presentation_feedback::Kind::Vsync | wp_presentation_feedback::Kind::HwCompletion
+        ));
+        assert!(!flags.contains(wp_presentation_feedback::Kind::ZeroCopy));
+        assert_eq!(state.presentation_outputs[&id].len(), 1);
+    }
+    // Feedback alone must pace an unchanged scanout without a wl_surface.frame.
+    let previous = state.presented[&second];
+    state
+        .presentation
+        .as_ref()
+        .unwrap()
+        .feedback(&windows[1].0, &qh, 0);
+    windows[1].0.commit();
+    until(&connection, &mut queue, &mut state, |state| {
+        state.presented.contains_key(&0)
+    });
+    assert!(state.presented[&0].0 > previous.0 && state.presented[&0].2 > previous.2);
+    println!(
+        "native session: presentation feedback follows completed flips, including unchanged content"
+    );
     marker("CAPS_ON");
     wait_keyboard_led("capslock", true);
     marker("CAPS_OFF");

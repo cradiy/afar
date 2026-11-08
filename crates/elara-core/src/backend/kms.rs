@@ -209,6 +209,23 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
         self.drm.is_active()
     }
 
+    /// Clock domain used by this device's DRM page-flip timestamps.
+    pub fn presentation_clock(&self) -> io::Result<rustix::time::ClockId> {
+        use smithay::reexports::drm::{Device, DriverCapability};
+        Ok(
+            if self
+                .drm
+                .device_fd()
+                .get_driver_capability(DriverCapability::MonotonicTimestamp)?
+                == 1
+            {
+                rustix::time::ClockId::Monotonic
+            } else {
+                rustix::time::ClockId::Realtime
+            },
+        )
+    }
+
     pub fn pause(&mut self) {
         if self.drm.is_active() {
             for submission in self.pending.values_mut().flatten() {

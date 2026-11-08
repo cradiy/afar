@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     composition::OutputGeometry,
-    wayland::{FrameCallbacks, SceneElement, WaylandServer},
+    wayland::{FrameCallbacks, SceneElement, ScenePresentation, WaylandServer},
 };
 
 #[derive(Debug)]
@@ -51,6 +51,7 @@ pub struct DirectFrame {
     target: GbmFrame,
     elements: Vec<SceneElement<GlesRenderer>>,
     callbacks: Vec<FrameCallbacks>,
+    presentation: Option<ScenePresentation>,
     rendered: Result<bool, GbmOutputError>,
     sync: Option<SyncPoint>,
     owner: Rc<()>,
@@ -115,13 +116,17 @@ pub struct DirectProgress {
 struct ReadyFrame {
     target: Option<GbmFrame>,
     callbacks: Vec<FrameCallbacks>,
+    presentation: Option<ScenePresentation>,
 }
 
 enum Phase {
     Idle,
     Rendering,
     Ready(ReadyFrame),
-    Presenting(Vec<FrameCallbacks>),
+    Presenting {
+        callbacks: Vec<FrameCallbacks>,
+        presentation: Option<ScenePresentation>,
+    },
 }
 
 /// Coordinates one output at desktop origin (0, 0). The owner registers GPU
@@ -134,6 +139,7 @@ pub struct DirectOutput {
     owner: Rc<()>,
     schedule: OutputSchedule,
     phase: Phase,
+    sequence: Option<u64>,
 }
 
 impl DirectOutput {
@@ -150,6 +156,7 @@ impl DirectOutput {
             owner: Rc::new(()),
             schedule: OutputSchedule::new(),
             phase: Phase::Idle,
+            sequence: None,
         })
     }
 
@@ -198,16 +205,17 @@ impl DirectOutput {
         if let Some(cursor) = cursor {
             elements.insert(0, SceneElement::Cursor(cursor));
         }
-        let (rendered, sync, callbacks) =
+        let (rendered, sync, callbacks, presentation) =
             match self.output.render(graphics, &mut target, &elements, clear) {
                 Ok(rendered) => (
                     Ok(rendered.damaged),
                     Some(rendered.sync),
                     server.capture_scene_frame_callbacks(&rendered.states),
+                    server.capture_scene_presentation(&rendered.states),
                 ),
                 Err(error) => {
                     let sync = error.completion_sync().cloned();
-                    (Err(error), sync, Vec::new())
+                    (Err(error), sync, Vec::new(), None)
                 }
             };
         self.phase = Phase::Rendering;
@@ -215,6 +223,7 @@ impl DirectOutput {
             target,
             elements,
             callbacks,
+            presentation,
             rendered,
             sync,
             owner: self.owner.clone(),
@@ -240,6 +249,7 @@ impl DirectOutput {
             target,
             elements,
             callbacks,
+            presentation,
             rendered,
             activation,
             ..
@@ -261,12 +271,13 @@ impl DirectOutput {
             let _ = self.schedule.request_update();
             return Ok(self.finish());
         }
-        if !damaged && callbacks.is_empty() {
+        if !damaged && callbacks.is_empty() && presentation.is_none() {
             return Ok(self.finish());
         }
         self.phase = Phase::Ready(ReadyFrame {
             target: damaged.then_some(target),
             callbacks,
+            presentation,
         });
         self.submit_ready(kms)
     }
@@ -281,9 +292,9 @@ impl DirectOutput {
         server: &mut WaylandServer,
         time: Duration,
     ) -> Result<DirectProgress, DirectOutputError> {
-        let (id, presented) = match event {
-            KmsEvent::Presented { output, .. } => (output, true),
-            KmsEvent::Discarded { output } => (output, false),
+        let (id, metadata) = match event {
+            KmsEvent::Presented { output, metadata } => (output, Some(metadata)),
+            KmsEvent::Discarded { output } => (output, None),
             KmsEvent::Error(error) => {
                 self.close();
                 return Err(DirectOutputError::Kms(error));
@@ -292,17 +303,47 @@ impl DirectOutput {
         if id.crtc() != self.id.crtc() {
             return Ok(DirectProgress::default());
         }
+        let sequence =
+            metadata.map(|metadata| extend_sequence(&mut self.sequence, metadata.sequence));
         if matches!(self.phase, Phase::Ready(_)) {
             return self.submit_ready(kms);
         }
-        if id != self.id || !matches!(self.phase, Phase::Presenting(_)) {
+        if id != self.id || !matches!(self.phase, Phase::Presenting { .. }) {
             return Ok(DirectProgress::default());
         }
-        let Phase::Presenting(callbacks) = std::mem::replace(&mut self.phase, Phase::Idle) else {
+        let Phase::Presenting {
+            callbacks,
+            presentation,
+        } = std::mem::replace(&mut self.phase, Phase::Idle)
+        else {
             unreachable!()
         };
         let mut sent = 0;
-        if presented && self.schedule.is_active() {
+        if let Some(metadata) = metadata.filter(|_| self.schedule.is_active()) {
+            if let Some(presentation) = presentation {
+                use rustix::time::{ClockId, clock_gettime};
+                use smithay::{
+                    backend::drm::DrmEventTime,
+                    reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind,
+                };
+                let (clock, mut stamp) = match metadata.time {
+                    DrmEventTime::Monotonic(stamp) => (ClockId::Monotonic, stamp),
+                    DrmEventTime::Realtime(stamp) => (
+                        ClockId::Realtime,
+                        stamp
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .expect("DRM timestamps are nonnegative"),
+                    ),
+                };
+                let mut flags = Kind::Vsync | Kind::HwCompletion;
+                if stamp.is_zero() {
+                    let now = clock_gettime(clock);
+                    stamp = Duration::new(now.tv_sec as u64, now.tv_nsec as u32);
+                } else {
+                    flags |= Kind::HwClock;
+                }
+                presentation.presented(clock, stamp, sequence.unwrap(), flags);
+            }
             for callbacks in callbacks {
                 sent += server.send_frame_callbacks(callbacks, time);
             }
@@ -336,7 +377,7 @@ impl DirectOutput {
     }
 
     fn cancel_ready(&mut self) {
-        if matches!(self.phase, Phase::Ready(_) | Phase::Presenting(_)) {
+        if matches!(self.phase, Phase::Ready(_) | Phase::Presenting { .. }) {
             self.finish();
         }
     }
@@ -365,7 +406,10 @@ impl DirectOutput {
         };
         match result {
             Ok(()) => {
-                self.phase = Phase::Presenting(frame.callbacks);
+                self.phase = Phase::Presenting {
+                    callbacks: frame.callbacks,
+                    presentation: frame.presentation,
+                };
                 Ok(DirectProgress::default())
             }
             Err(KmsError::FramePending) => {
@@ -387,5 +431,27 @@ impl DirectOutput {
                 Err(DirectOutputError::Kms(error))
             }
         }
+    }
+}
+
+fn extend_sequence(previous: &mut Option<u64>, current: u32) -> u64 {
+    let sequence = previous.map_or(u64::from(current), |previous| {
+        previous.wrapping_add(u64::from(current.wrapping_sub(previous as u32)))
+    });
+    *previous = Some(sequence);
+    sequence
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn drm_vblank_counter_keeps_increasing_across_32_bit_rollover_and_skipped_events() {
+        let mut sequence = None;
+        assert_eq!(
+            super::extend_sequence(&mut sequence, 0xffff_fffe),
+            0xffff_fffe
+        );
+        assert_eq!(super::extend_sequence(&mut sequence, 1), 0x1_0000_0001);
+        assert_eq!(super::extend_sequence(&mut sequence, 7), 0x1_0000_0007);
     }
 }
