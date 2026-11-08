@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     composition::OutputGeometry,
-    wayland::{FrameCallbacks, SceneElement, ScenePresentation, WaylandServer},
+    wayland::{FrameCallbacks, LockFrame, SceneElement, ScenePresentation, WaylandServer},
 };
 
 #[derive(Debug)]
@@ -52,6 +52,7 @@ pub struct DirectFrame {
     elements: Vec<SceneElement<GlesRenderer>>,
     callbacks: Vec<FrameCallbacks>,
     presentation: Option<ScenePresentation>,
+    lock: Option<LockFrame>,
     rendered: Result<bool, GbmOutputError>,
     sync: Option<SyncPoint>,
     owner: Rc<()>,
@@ -117,6 +118,7 @@ struct ReadyFrame {
     target: Option<GbmFrame>,
     callbacks: Vec<FrameCallbacks>,
     presentation: Option<ScenePresentation>,
+    lock: Option<LockFrame>,
 }
 
 enum Phase {
@@ -126,6 +128,7 @@ enum Phase {
     Presenting {
         callbacks: Vec<FrameCallbacks>,
         presentation: Option<ScenePresentation>,
+        lock: Option<LockFrame>,
     },
 }
 
@@ -224,6 +227,7 @@ impl DirectOutput {
             elements,
             callbacks,
             presentation,
+            lock: server.capture_lock_frame(),
             rendered,
             sync,
             owner: self.owner.clone(),
@@ -250,6 +254,7 @@ impl DirectOutput {
             elements,
             callbacks,
             presentation,
+            lock,
             rendered,
             activation,
             ..
@@ -271,13 +276,14 @@ impl DirectOutput {
             let _ = self.schedule.request_update();
             return Ok(self.finish());
         }
-        if !damaged && callbacks.is_empty() && presentation.is_none() {
+        if !damaged && callbacks.is_empty() && presentation.is_none() && lock.is_none() {
             return Ok(self.finish());
         }
         self.phase = Phase::Ready(ReadyFrame {
             target: damaged.then_some(target),
             callbacks,
             presentation,
+            lock,
         });
         self.submit_ready(kms)
     }
@@ -314,12 +320,16 @@ impl DirectOutput {
         let Phase::Presenting {
             callbacks,
             presentation,
+            lock,
         } = std::mem::replace(&mut self.phase, Phase::Idle)
         else {
             unreachable!()
         };
         let mut sent = 0;
         if let Some(metadata) = metadata.filter(|_| self.schedule.is_active()) {
+            if let Some(lock) = lock {
+                server.present_lock_frame(lock);
+            }
             if let Some(presentation) = presentation {
                 use rustix::time::{ClockId, clock_gettime};
                 use smithay::{
@@ -409,6 +419,7 @@ impl DirectOutput {
                 self.phase = Phase::Presenting {
                     callbacks: frame.callbacks,
                     presentation: frame.presentation,
+                    lock: frame.lock,
                 };
                 Ok(DirectProgress::default())
             }

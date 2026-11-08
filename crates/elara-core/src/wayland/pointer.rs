@@ -257,6 +257,7 @@ impl State {
                     .filter(|window| window.mapped && window.location.is_some());
                 return window
                     .map(|window| window.surface_origin())
+                    .or_else(|| self.lock_surface_origin(&current))
                     .or_else(|| self.popup_root_origin(&current.id()))
                     .or_else(|| self.input_popup_origin(&current.id()))
                     .map(|origin| origin + offset);
@@ -310,6 +311,24 @@ impl State {
             old.clone().map(|surface| {
                 let origin = self.surface_origin(&surface).unwrap();
                 (surface, origin)
+            })
+        } else if self.session_lock.active() {
+            self.lock_surface().and_then(|surface| {
+                let origin = self
+                    .output
+                    .as_ref()
+                    .unwrap()
+                    .configuration
+                    .location
+                    .to_f64();
+                smithay::desktop::utils::under_from_surface_tree(
+                    surface.wl_surface(),
+                    location - origin,
+                    (0, 0),
+                    smithay::desktop::WindowSurfaceType::TOPLEVEL
+                        | smithay::desktop::WindowSurfaceType::SUBSURFACE,
+                )
+                .map(|(surface, offset)| (surface, origin + offset.to_f64()))
             })
         } else {
             self.window_under(location)

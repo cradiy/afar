@@ -18,6 +18,7 @@ mod popup;
 mod presentation;
 mod scaling;
 mod scene;
+mod session_lock;
 mod shortcut_inhibit;
 
 #[derive(Default)]

@@ -76,6 +76,9 @@ impl WaylandServer {
     /// placement admits constrained windows at their committed mode geometry;
     /// later owner movement is restricted to windows in stable floating mode.
     pub fn place_window(&mut self, id: &WindowId, location: Point<i32, Logical>) -> bool {
+        if self.session_locked() {
+            return false;
+        }
         if !self.window(id).is_some_and(|window| window.mapped) {
             return false;
         }
@@ -113,6 +116,9 @@ impl WaylandServer {
     /// Raises a placed window and all its placed descendants, preserving their
     /// relative order. Returns whether stacking changed; no focus is granted.
     pub fn raise_window(&mut self, id: &WindowId) -> bool {
+        if self.session_locked() {
+            return false;
+        }
         if !self
             .window(id)
             .is_some_and(|window| window.location.is_some())
@@ -143,6 +149,19 @@ impl WaylandServer {
     {
         let mut elements = Vec::new();
         self.append_cursor_elements(renderer, output_origin, scale, &mut elements)?;
+        if self.session_locked() {
+            if let Some(surface) = self.state.lock_surface() {
+                let origin = self.state.output.as_ref().unwrap().configuration.location;
+                self.append_surface_tree_render_elements(
+                    surface.wl_surface(),
+                    renderer,
+                    (origin - output_origin).to_f64().to_physical(scale),
+                    scale,
+                    &mut elements,
+                )?;
+            }
+            return Ok(elements);
+        }
         if let Some((surface, origin, _)) = self.state.drag_icon() {
             self.append_surface_tree_render_elements(
                 surface,
@@ -216,6 +235,9 @@ impl State {
             .map(|id| &self.windows[&id.surface])
     }
     pub(super) fn window_under(&self, point: Point<f64, Logical>) -> Option<WindowHit> {
+        if self.session_lock.active() {
+            return None;
+        }
         for window in self.stacked_windows() {
             if let Some((popup, origin)) = self.input_popup_for_window(&window.id)
                 && let Some((surface, offset)) = under_from_surface_tree(

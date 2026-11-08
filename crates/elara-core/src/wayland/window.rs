@@ -198,6 +198,9 @@ impl WaylandServer {
     /// Sends the standard close request without unmapping or destroying the
     /// client's window. The client decides whether and when to close it.
     pub fn close_window(&mut self, id: &WindowId) -> bool {
+        if self.session_locked() {
+            return false;
+        }
         let Some(window) = self.window(id) else {
             return false;
         };

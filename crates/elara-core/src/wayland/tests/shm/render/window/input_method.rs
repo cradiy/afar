@@ -1283,3 +1283,93 @@ fn surrounding_text_rejects_invalid_utf8_offsets_and_oversized_contexts() {
     ime.sync(&mut server);
     assert!(take(&ime.log).contains(&Event::Surrounding("你".into(), 3, 0)));
 }
+
+#[test]
+fn session_lock_excludes_text_input_existing_and_new_ime_grabs_and_virtual_replay() {
+    let mut server = server();
+    server.enable_session_lock();
+    let mut ime = Ime::new(&mut server);
+    let mut client = TestClient::connect(&mut server);
+    let (_native, _image, id, text, _events) = app(&mut client, &mut server, (0, 0));
+    server.set_keyboard_focus(Some(&id));
+    enable(&text);
+    client.sync(&mut server);
+    let grab = ime.grab(&mut server);
+    assert!(server.state.input_method_grabbed());
+    let mut locker = super::session_lock::Locker::new(&mut server);
+    locker.map(&mut server);
+    locker.confirm(&mut server);
+    grab.release();
+    ime.sync(&mut server);
+    take(&ime.log);
+    super::keyboard::key(&mut server, 42, KeyState::Pressed, 0);
+    let _new_grab = ime.grab(&mut server);
+    assert!(
+        !take(&ime.log)
+            .iter()
+            .any(|event| matches!(event, Event::Mods(..)))
+    );
+    super::keyboard::key(&mut server, 42, KeyState::Released, 0);
+    ime.keymap(&mut server);
+    assert!(!server.state.input_method_grabbed());
+    let (_keyboard, keys) = super::keyboard::bind(&mut locker.client, &mut server);
+    let log = Log::default();
+    let globals = globals(&mut locker.client, &mut server);
+    let lock_text = globals
+        .lock()
+        .unwrap()
+        .text
+        .as_ref()
+        .unwrap()
+        .get_text_input(
+            locker.client.probe.seat.as_ref().unwrap(),
+            &locker.client.queue.handle(),
+            log.clone(),
+        );
+    enable(&lock_text);
+    locker.client.sync(&mut server);
+    assert!(
+        !take(&log)
+            .iter()
+            .any(|event| matches!(event, Event::Enter(_)))
+    );
+    take(&ime.log);
+    super::keyboard::take(&keys);
+    super::keyboard::key(&mut server, 30, KeyState::Pressed, 1);
+    super::keyboard::key(&mut server, 30, KeyState::Released, 2);
+    ime.keyboard.key(3, 48, 1);
+    ime.keyboard.key(4, 48, 0);
+    ime.sync(&mut server);
+    locker.client.sync(&mut server);
+    assert!(
+        !take(&ime.log)
+            .iter()
+            .any(|event| matches!(event, Event::Key(..) | Event::Activate))
+    );
+    let received = super::keyboard::take(&keys);
+    assert!(
+        received
+            .iter()
+            .any(|event| matches!(event, super::keyboard::Event::Key(30, ..)))
+    );
+    assert!(
+        !received
+            .iter()
+            .any(|event| matches!(event, super::keyboard::Event::Key(48, ..)))
+    );
+    locker.unlock(&mut server);
+    server.set_keyboard_focus(Some(&id));
+    enable(&text);
+    client.sync(&mut server);
+    ime.sync(&mut server);
+    assert!(server.state.input_method_grabbed());
+    take(&ime.log);
+    super::keyboard::key(&mut server, 30, KeyState::Pressed, 5);
+    super::keyboard::key(&mut server, 30, KeyState::Released, 6);
+    ime.sync(&mut server);
+    assert!(
+        take(&ime.log)
+            .iter()
+            .any(|event| matches!(event, Event::Key(30, 1, _)))
+    );
+}

@@ -26,6 +26,9 @@ impl WaylandServer {
     /// Pointer grabs/resizes and pending mode transitions reject this operation.
     /// Returns whether a different size intent was accepted, not presented.
     pub fn resize_window(&mut self, id: &WindowId, delta: Point<i32, Logical>) -> bool {
+        if self.session_locked() {
+            return false;
+        }
         if self.pointer_grabbed() {
             return false;
         }

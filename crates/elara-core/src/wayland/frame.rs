@@ -21,6 +21,7 @@ use super::{CursorImage, ObjectId, PopupId, WaylandServer, WindowId, WlSurface};
 #[derive(Debug, PartialEq, Eq)]
 enum FrameOwner {
     Unmanaged,
+    Lock(ObjectId, ObjectId),
     Window(WindowId),
     Cursor(ObjectId),
     Popup(PopupId),
@@ -62,6 +63,12 @@ impl WaylandServer {
             && let CursorImage::Surface { surface, .. } = &self.state.cursor
         {
             capture(self.surface(surface).expect("active cursor is registered"));
+        }
+        if self.session_locked() {
+            if let Some(surface) = self.state.lock_surface() {
+                capture(surface.wl_surface());
+            }
+            return;
         }
         if let Some((surface, _, _)) = self.state.drag_icon() {
             capture(surface);
@@ -180,7 +187,17 @@ fn frame_owner(server: &WaylandServer, surface: &WlSurface) -> Option<FrameOwner
     loop {
         let parent = get_parent(&current);
         match get_role(&current) {
+            Some("ext_session_lock_surface_v1") => {
+                let locked = server.state.lock_surface()?;
+                if locked.wl_surface() != &current {
+                    return None;
+                }
+                owner = FrameOwner::Lock(locked.ext_session_lock().id(), current.id());
+            }
             Some(XDG_TOPLEVEL_ROLE | smithay::wayland::xwayland_shell::XWAYLAND_SHELL_ROLE) => {
+                if server.session_locked() {
+                    return None;
+                }
                 let window = server
                     .state
                     .windows

@@ -83,6 +83,7 @@ impl Session {
         server.enable_presentation(graphics.device().kms().presentation_clock()?);
         server.enable_relative_pointer();
         server.enable_pointer_constraints();
+        server.enable_session_lock();
         match graphics.device_mut().dmabuf_capabilities() {
             Ok(capabilities) => {
                 server.enable_dmabuf(capabilities);

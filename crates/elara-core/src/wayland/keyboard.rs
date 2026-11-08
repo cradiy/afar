@@ -5,7 +5,9 @@ use smithay::{
     },
     input::{
         SeatHandler, SeatState,
-        keyboard::{FilterResult, KeyboardSource, Keycode, KeysymHandle, ModifiersState},
+        keyboard::{
+            FilterResult, KeyboardHandle, KeyboardSource, Keycode, KeysymHandle, ModifiersState,
+        },
     },
     reexports::wayland_protocols::xdg::shell::server::xdg_toplevel,
     utils::{SERIAL_COUNTER, Serial},
@@ -83,6 +85,9 @@ impl WaylandServer {
     /// leaves the current focus unchanged. Returns whether focus changed. Held keys remain
     /// on the seat and are included in the new client's enter state.
     pub fn set_keyboard_focus(&mut self, target: Option<&WindowId>) -> bool {
+        if self.session_locked() {
+            return false;
+        }
         if let Some(id) = target
             && (self.state.input_activity != InputActivity::Enabled
                 || !self.window(id).is_some_and(|window| {
@@ -166,10 +171,11 @@ impl State {
         let grabbed = self.input_method_grabbed();
         let serial = SERIAL_COUNTER.next_serial();
         let focus = keyboard.current_focus();
-        let native = focus
-            .as_ref()
-            .and_then(Resource::client)
-            .is_some_and(|client| client.get_data::<super::ClientState>().is_some());
+        let native = !self.session_lock.active()
+            && focus
+                .as_ref()
+                .and_then(Resource::client)
+                .is_some_and(|client| client.get_data::<super::ClientState>().is_some());
         keyboard.input(self, key, state, serial, time, |data, modifiers, symbol| {
             let mods = modifiers.serialized;
             data.input_method.physical_modifiers = [
@@ -181,7 +187,7 @@ impl State {
             let intercepted = match state {
                 KeyState::Pressed => {
                     let inhibited = data.shortcuts_inhibited(focus.as_ref());
-                    let action = if match_shortcut {
+                    let action = if match_shortcut && !data.session_lock.active() {
                         data.key_filter
                             .callback
                             .as_mut()
@@ -247,6 +253,9 @@ impl State {
     }
 
     pub(super) fn change_keyboard_focus(&mut self, target: Option<WindowId>) -> bool {
+        if target.is_some() && self.session_lock.active() {
+            return false;
+        }
         if self.keyboard_focus == target {
             return false;
         }
@@ -354,6 +363,7 @@ impl State {
             mods.layout_effective,
         ];
         self.change_keyboard_focus(None);
+        keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
     }
 }
 
@@ -384,12 +394,17 @@ impl SeatHandler for State {
         &mut self.seats
     }
 
+    fn allow_input_method(&self, _: &KeyboardHandle<Self>) -> bool {
+        !self.session_lock.active()
+    }
+
     fn focus_changed(&mut self, _: &smithay::input::Seat<Self>, focused: Option<&WlSurface>) {
         self.input_method.focus = focused
             .filter(|surface| {
-                surface
-                    .client()
-                    .is_some_and(|client| client.get_data::<super::ClientState>().is_some())
+                !self.session_lock.active()
+                    && surface
+                        .client()
+                        .is_some_and(|client| client.get_data::<super::ClientState>().is_some())
             })
             .map(Resource::id);
         self.hide_input_popup();

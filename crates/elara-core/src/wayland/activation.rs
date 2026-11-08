@@ -81,7 +81,10 @@ impl XdgActivationHandler for State {
     }
 
     fn token_created(&mut self, _: XdgActivationToken, data: XdgActivationTokenData) -> bool {
-        if self.input_activity != InputActivity::Enabled || self.output.is_none() {
+        if self.session_lock.active()
+            || self.input_activity != InputActivity::Enabled
+            || self.output.is_none()
+        {
             return false;
         }
         let Some((serial, seat)) = &data.serial else {

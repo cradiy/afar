@@ -228,6 +228,7 @@ impl WaylandServer {
     }
 
     fn refresh_output_configuration(&mut self) {
+        self.state.configure_lock_surface();
         self.state.refresh_fractional_scales();
         self.state.reconfigure_window_modes();
         self.state.refresh_all_popups();
@@ -371,6 +372,7 @@ impl State {
             .get(&root.id())
             .filter(|window| window.mapped && window.location.is_some())
             .map(|window| window.surface_origin())
+            .or_else(|| self.lock_surface_origin(&root))
             .or_else(|| self.popup_root_origin(&root.id()))
             .or_else(|| self.input_popup_origin(&root.id()))
             .or_else(|| self.drag_icon_origin(&root.id()))

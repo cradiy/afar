@@ -26,7 +26,7 @@ impl State {
             .keyboard_focus
             .as_ref()
             .is_some_and(|id| self.windows[&id.surface].x11().is_some());
-        if x11 {
+        if x11 || self.session_lock.active() {
             let grab = keyboard
                 .with_grab(|_, grab| grab.downcast_ref::<InputMethodKeyboardGrab>().cloned())
                 .flatten();
@@ -93,6 +93,7 @@ impl State {
         let seat = Seat::<Self>::from_resource(device.wl_seat())
             .expect("virtual device belongs to a live seat");
         seat.get_keyboard().as_ref() == Some(&self.keyboard)
+            && !self.session_lock.active()
             && self.input_activity == super::super::InputActivity::Enabled
             && self.input_method.focus.is_some()
             && self.input_method_grabbed()

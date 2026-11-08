@@ -81,7 +81,7 @@ impl WaylandServer {
 }
 
 impl State {
-    fn cancel_input(&mut self) {
+    pub(super) fn cancel_input(&mut self) {
         self.activation.clear();
         self.input_serials.clear();
         self.cancel_keyboard();

@@ -40,6 +40,8 @@ use wayland_protocols::xdg::activation::v1::client::{xdg_activation_token_v1, xd
 mod native_client;
 #[path = "direct_session/pointer_capture.rs"]
 mod pointer_capture;
+#[path = "direct_session/session_lock.rs"]
+mod session_lock;
 
 const SERVER: u16 = 1 << 15;
 struct ChildGuard(Child);
@@ -154,6 +156,7 @@ type RelativeMotion = (u64, (f64, f64), (f64, f64));
 #[derive(Default)]
 struct Probe {
     capture: pointer_capture::Capture,
+    lock_test: session_lock::LockState,
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
     xdg: Option<xdg_wm_base::XdgWmBase>,
@@ -197,6 +200,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
         } = event
         {
             match interface.as_str() {
+                "ext_session_lock_manager_v1" => {
+                    assert_eq!(version, 1);
+                    state.lock_test.manager = Some(registry.bind(name, 1, qh, ()));
+                }
                 "zwp_pointer_constraints_v1" => {
                     assert_eq!(version, 1);
                     state.capture.constraints = Some(registry.bind(name, 1, qh, ()));
@@ -213,7 +220,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                     state.presentation = Some(registry.bind(name, 2, qh, ()));
                 }
                 "wl_output" => {
-                    let _: wl_output::WlOutput = registry.bind(name, 4, qh, ());
+                    state.lock_test.output = Some(registry.bind(name, 4, qh, ()));
                 }
                 "wl_compositor" => state.compositor = Some(registry.bind(name, 5, qh, ())),
                 "wl_shm" => state.shm = Some(registry.bind(name, 2, qh, ())),
@@ -855,6 +862,7 @@ fn main() {
         "native session: relative device motion survives output clipping and follows the implicit grab"
     );
     native_client::run(&wayland_socket, directory.path());
+    let locked = session_lock::run(&connection, &mut queue, &mut state, &qh);
     marker("NUM_ON");
     wait_keyboard_led("numlock", true);
     marker("VT");
@@ -862,17 +870,18 @@ fn main() {
         resumed.load(Ordering::SeqCst) > 0
     });
     let previous = state.frames;
-    windows[1].0.frame(&qh, ());
-    windows[1].0.commit();
+    locked.surface.frame(&qh, ());
+    locked.surface.commit();
     until(&connection, &mut queue, &mut state, |state| {
-        state.frames > previous && state.focus.is_some()
+        state.frames > previous && state.focus == Some(locked.surface.id().protocol_id())
     });
     marker("RESUMED");
     wait_keyboard_led("numlock", true);
     wait_keyboard_led("capslock", false);
     marker("NUM_OFF");
     wait_keyboard_led("numlock", false);
-    println!("native session: physical keyboard indicators and seat resume passed");
+    locked.finish(&connection, &mut queue, &mut state);
+    println!("native session: locked seat resume, unlock and physical keyboard indicators passed");
     let removed = std::env::var("ELARA_NATIVE_REMOVE_GPU").as_deref() == Ok("1");
     if removed {
         marker("REMOVE_GPU");

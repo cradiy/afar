@@ -56,7 +56,8 @@ impl DataDeviceHandler for State {
     }
 
     fn allow_dnd(&mut self, seat: &Seat<Self>, origin: &WlSurface, _: Serial) -> bool {
-        seat == &self.seat
+        !self.session_lock.active()
+            && seat == &self.seat
             && origin
                 .client()
                 .is_some_and(|client| client.get_data::<super::ClientState>().is_some())
@@ -75,7 +76,10 @@ impl DataDeviceHandler for State {
     }
 
     fn allow_selection(&mut self, seat: &Seat<Self>, serial: Serial) -> bool {
-        if seat != &self.seat || self.input_activity != InputActivity::Enabled {
+        if self.session_lock.active()
+            || seat != &self.seat
+            || self.input_activity != InputActivity::Enabled
+        {
             return false;
         }
         let Some(focus) = self.keyboard.current_focus().filter(|surface| {

@@ -60,6 +60,7 @@ mod presentation;
 mod render;
 mod scaling;
 mod scene;
+mod session_lock;
 mod shortcut_inhibit;
 mod source;
 mod syncobj;
@@ -77,6 +78,7 @@ pub use pointer::CursorImage;
 pub use popup::{Popup, PopupId};
 pub use presentation::ScenePresentation;
 pub use scene::{SceneElement, WindowHit};
+pub(crate) use session_lock::LockFrame;
 pub use source::{WaylandEvent, WaylandSource};
 pub use syncobj::ExplicitSyncCapabilities;
 pub use window::{Window, WindowId};
@@ -191,6 +193,7 @@ impl WaylandServer {
             relative_pointer: None,
             pointer_constraints: pointer_constraints::Constraints::default(),
             presentation: None,
+            session_lock: session_lock::Lock::default(),
             _viewporter: smithay::wayland::viewporter::ViewporterState::new::<State>(
                 &display.handle(),
             ),
@@ -298,6 +301,7 @@ impl WaylandServer {
     pub fn flush(&mut self) -> io::Result<()> {
         self.retire_disconnected_clients()?;
         self.drive_xwayland()?;
+        self.state.refresh_session_lock();
         self.state.refresh_input_method();
         self.state.refresh_drag();
         self.state.apply_constraint_hint();
@@ -448,6 +452,7 @@ struct State {
     relative_pointer: Option<smithay::wayland::relative_pointer::RelativePointerManagerState>,
     pointer_constraints: pointer_constraints::Constraints,
     presentation: Option<smithay::wayland::presentation::PresentationState>,
+    session_lock: session_lock::Lock,
     pointer: PointerHandle<Self>,
     input_activity: InputActivity,
     pointer_present: bool,

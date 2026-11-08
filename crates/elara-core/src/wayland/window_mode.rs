@@ -100,6 +100,9 @@ impl WaylandServer {
     /// Pointer grabs and stale, unplaced or X11 targets are rejected. Returns
     /// whether intent changed; neither focus nor stacking is changed.
     pub fn change_window_mode(&mut self, id: &WindowId, action: WindowModeAction) -> bool {
+        if self.session_locked() {
+            return false;
+        }
         if self.output_configuration().is_none() || self.pointer_grabbed() {
             return false;
         }
