@@ -314,6 +314,61 @@ fn marker(name: &str) {
     std::io::stdout().flush().unwrap();
 }
 
+fn rejected_connector_retires_device_owners() {
+    let directory = tempfile::tempdir().unwrap();
+    let seat_socket = directory.path().join("seat.sock");
+    let wayland_socket = directory.path().join("wayland.sock");
+    let listener = UnixListener::bind(&seat_socket).unwrap();
+    let broker = thread::spawn(move || broker(listener, Arc::new(AtomicUsize::new(0))));
+    let mut child = ChildGuard(
+        Command::new(std::env::var_os("ELARA_NATIVE_BINARY").unwrap())
+            .args([
+                "--drm-device",
+                "/dev/dri/card0",
+                "--connector",
+                "Missing-connector",
+                "--socket",
+            ])
+            .arg(&wayland_socket)
+            .env("LIBSEAT_BACKEND", "seatd")
+            .env("SEATD_SOCK", seat_socket)
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            assert!(!status.success());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "rejected connector did not retire the session"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut error = String::new();
+    child
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut error)
+        .unwrap();
+    assert!(
+        error.contains("connector Missing-connector not found; available: Virtual-1"),
+        "unexpected startup failure: {error}"
+    );
+    assert!(
+        !wayland_socket.exists(),
+        "failed session retained its listening socket"
+    );
+    broker.join().unwrap();
+    println!("native session: rejected connector retires discovery, graphics and seat leases");
+}
+
 fn main() {
     assert_eq!(
         std::env::var("ELARA_NATIVE_GUEST").as_deref(),
@@ -326,6 +381,7 @@ fn main() {
             .trim(),
         "0x1af4"
     );
+    rejected_connector_retires_device_owners();
     let directory = tempfile::tempdir().unwrap();
     let seat_socket = directory.path().join("seat.sock");
     let wayland_socket = directory.path().join("wayland.sock");
@@ -347,6 +403,7 @@ fn main() {
             .env("LIBSEAT_BACKEND", "seatd")
             .env("SEATD_SOCK", seat_socket)
             .stdin(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
     );
@@ -460,15 +517,27 @@ fn main() {
         state.frames > previous && state.focus.is_some()
     });
     marker("RESUMED");
-    rustix::process::kill_process(
-        rustix::process::Pid::from_raw(child.0.id() as i32).unwrap(),
-        rustix::process::Signal::TERM,
-    )
-    .unwrap();
+    let removed = std::env::var("ELARA_NATIVE_REMOVE_GPU").as_deref() == Ok("1");
+    if removed {
+        marker("REMOVE_GPU");
+        // The guest's virtio GPU is not QMP-hotpluggable. PCI removal still
+        // exercises the kernel's real DRM unregister and udev removal path.
+        std::fs::write("/sys/class/drm/card0/device/remove", b"1\n").unwrap();
+    } else {
+        rustix::process::kill_process(
+            rustix::process::Pid::from_raw(child.0.id() as i32).unwrap(),
+            rustix::process::Signal::TERM,
+        )
+        .unwrap();
+    }
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(status) = child.0.try_wait().unwrap() {
-            assert!(status.success(), "native session failed: {status}");
+            assert_eq!(
+                status.success(),
+                !removed,
+                "unexpected native session status: {status}"
+            );
             break;
         }
         assert!(
@@ -477,6 +546,31 @@ fn main() {
         );
         thread::sleep(Duration::from_millis(10));
     }
+    let mut error = String::new();
+    child
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut error)
+        .unwrap();
+    if removed {
+        assert!(
+            error.contains("selected DRM device was removed"),
+            "unexpected device removal failure: {error}"
+        );
+        assert!(
+            !error.contains("panicked"),
+            "device removal panicked: {error}"
+        );
+        println!("native session: GPU removal retires graphics, input and seat leases");
+    } else {
+        assert!(error.is_empty(), "native session emitted errors: {error}");
+    }
+    assert!(
+        !wayland_socket.exists(),
+        "session retained its listening socket"
+    );
     broker.join().unwrap();
     println!(
         "native session: KMS presentation, input, policy, client cursor, VT resume and lease retirement passed"
