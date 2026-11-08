@@ -57,6 +57,7 @@ pub struct SeatSession {
     releases: Sender<OwnedFd>,
     wake: Ping,
     closed: Rc<Cell<bool>>,
+    leases: Rc<Cell<usize>>,
 }
 
 /// Keeps the seat connection alive and returns retired devices on its owner
@@ -95,6 +96,7 @@ impl SeatSession {
             releases,
             wake,
             closed: Rc::new(Cell::new(false)),
+            leases: Rc::new(Cell::new(0)),
         };
         let source = SeatSource {
             notifier,
@@ -113,6 +115,22 @@ impl SeatSession {
         !self.closed.get() && self.session.is_active()
     }
 
+    /// Dispatch SeatSource until all asynchronous device owners have returned
+    /// their leases, or until the provider connection has failed.
+    pub fn needs_device_retirement(&self) -> bool {
+        !self.closed.get() && self.leases.get() > 0
+    }
+
+    pub fn change_vt(&mut self, vt: i32) -> Result<(), SeatError> {
+        if self.closed.get() {
+            return Err(SeatError::Closed);
+        }
+        if !self.is_active() {
+            return Err(SeatError::Inactive);
+        }
+        self.session.change_vt(vt).map_err(SeatError::Session)
+    }
+
     /// The source must remain registered until graphics resources have retired.
     /// Cloning DeviceFd preserves its lease; extracting an OwnedFd is disallowed.
     pub fn open_device(&mut self, path: &Path) -> Result<DeviceFd, SeatError> {
@@ -129,6 +147,7 @@ impl SeatSession {
                 OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
             )
             .map_err(SeatError::Session)?;
+        self.leases.set(self.leases.get() + 1);
         let lease = DeviceLease {
             fd: Some(fd),
             releases: self.releases.clone(),
@@ -148,7 +167,10 @@ fn close_device(session: &mut SeatSession, fd: OwnedFd) -> Result<(), SeatError>
     match session.session.close(fd) {
         // The notifier reports terminal seat loss. Consuming fd still closes
         // the kernel handle when its provider lease has already disappeared.
-        Ok(()) | Err(SessionError::SessionLost) => Ok(()),
+        Ok(()) | Err(SessionError::SessionLost) => {
+            session.leases.set(session.leases.get() - 1);
+            Ok(())
+        }
         Err(error) => Err(SeatError::Session(error)),
     }
 }

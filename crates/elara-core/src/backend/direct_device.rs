@@ -3,7 +3,7 @@ use std::{fmt, io, time::Duration};
 use smithay::{
     backend::{
         drm::{DrmDeviceNotifier, DrmEvent},
-        renderer::Color32F,
+        renderer::{Color32F, gles::GlesRenderer},
         session::Event as SeatEvent,
     },
     reexports::{
@@ -92,6 +92,20 @@ impl DirectDeviceSource {
 }
 
 impl DirectDevice {
+    pub fn renderer(&mut self) -> &mut GlesRenderer {
+        self.graphics.renderer()
+    }
+
+    pub fn dmabuf_capabilities(&mut self) -> io::Result<crate::wayland::DmabufCapabilities> {
+        super::device::dmabuf_capabilities(self.renderer())
+    }
+
+    pub fn explicit_sync_capabilities(
+        &mut self,
+    ) -> io::Result<crate::wayland::ExplicitSyncCapabilities> {
+        super::device::explicit_sync_capabilities(self.renderer())
+    }
+
     /// Standard output metadata remains available without exposing mutable KMS
     /// state that could bypass the device's admission and suspension ordering.
     pub fn kms(&self) -> &KmsDevice<GbmFrame> {
@@ -169,10 +183,15 @@ impl DirectDevice {
         &mut self,
         server: &WaylandServer,
         clear: Color32F,
+        cursor: Option<
+            smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement<
+                GlesRenderer,
+            >,
+        >,
     ) -> Result<Option<DirectFrame>, DirectDeviceError> {
         let (_, output) = self.output.as_mut().ok_or(DirectDeviceError::NoOutput)?;
         output
-            .render(&self.kms, &mut self.graphics, server, clear)
+            .render(&self.kms, &mut self.graphics, server, clear, cursor)
             .map_err(DirectDeviceError::Output)
     }
 

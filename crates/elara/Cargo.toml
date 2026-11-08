@@ -4,12 +4,21 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+direct-runtime-tests = []
+
+[[test]]
+name = "direct_session"
+harness = false
+required-features = ["direct-runtime-tests"]
+
 [dependencies]
 elara-core = { path = "../elara-core" }
 clap.workspace = true
 calloop.workspace = true
 rustix.workspace = true
 smithay.workspace = true
+xcursor.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

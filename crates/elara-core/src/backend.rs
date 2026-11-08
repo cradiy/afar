@@ -125,18 +125,7 @@ impl NestedOutput {
 
     /// Derives sampling feedback from this renderer's EGL device and import formats.
     pub fn dmabuf_capabilities(&mut self) -> std::io::Result<crate::wayland::DmabufCapabilities> {
-        let renderer = self.graphics.renderer();
-        let node =
-            smithay::backend::egl::EGLDevice::device_for_display(renderer.egl_context().display())
-                .and_then(|device| device.try_get_render_node())
-                .map_err(std::io::Error::other)?
-                .ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::Unsupported,
-                        "EGL renderer has no render node",
-                    )
-                })?;
-        crate::wayland::DmabufCapabilities::from_renderer(renderer, node)
+        device::dmabuf_capabilities(self.renderer())
     }
 
     pub fn renderer(&mut self) -> &mut GlesRenderer {
@@ -147,21 +136,7 @@ impl NestedOutput {
     pub fn explicit_sync_capabilities(
         &mut self,
     ) -> std::io::Result<crate::wayland::ExplicitSyncCapabilities> {
-        use smithay::{backend::drm::DrmDeviceFd, utils::DeviceFd};
-        let node = self.dmabuf_capabilities()?.device();
-        let path = node.dev_path().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "renderer render node has no path",
-            )
-        })?;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)?;
-        crate::wayland::ExplicitSyncCapabilities::from_device(DrmDeviceFd::new(DeviceFd::from(
-            std::os::fd::OwnedFd::from(file),
-        )))
+        device::explicit_sync_capabilities(self.renderer())
     }
 
     pub fn window(&self) -> &dyn Window {

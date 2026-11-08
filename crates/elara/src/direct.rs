@@ -1,0 +1,339 @@
+use std::{io, path::PathBuf, process::Stdio, time::Duration};
+
+use calloop::{
+    Dispatcher, EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction, RegistrationToken,
+    generic::Generic,
+    ping::{Ping, make_ping},
+    signals::{Signal, Signals},
+};
+use elara_core::{
+    backend::{
+        DirectDeviceSource, DirectFrame, DirectFrameError, DrmDeviceEvent, DrmDeviceSource,
+        DrmProbe, FrameCompletion, KmsOutputId, SeatInputSource, SeatSession,
+    },
+    wayland::{OutputDescription, WaylandServer, WaylandSource, XWaylandEvent, XWaylandOptions},
+};
+use smithay::backend::{
+    drm::{DrmNode, NodeType},
+    session::Event as SeatEvent,
+};
+
+use crate::{Result, cursor::NativeCursor, input_method::InputMethod, policy::FloatingPolicy};
+mod bindings;
+mod device;
+mod input;
+mod render;
+mod teardown;
+use bindings::VtBindings;
+
+struct Device {
+    probe: DrmProbe,
+    graphics: Dispatcher<'static, DirectDeviceSource, Session>,
+    graphics_token: RegistrationToken,
+    discovery_token: RegistrationToken,
+    output: Option<(KmsOutputId, OutputDescription)>,
+    scanned: bool,
+}
+
+enum FailedFrame {
+    Completion(Box<FrameCompletion<DirectFrame>>),
+    Frame(DirectFrameError),
+}
+
+struct Session {
+    handle: LoopHandle<'static, Self>,
+    signal: LoopSignal,
+    wayland: Dispatcher<'static, WaylandSource, Self>,
+    wayland_token: Option<RegistrationToken>,
+    seat: SeatSession,
+    seat_token: Option<RegistrationToken>,
+    devices: Option<(
+        Dispatcher<'static, DrmDeviceSource, Self>,
+        RegistrationToken,
+    )>,
+    input: Option<(
+        Dispatcher<'static, SeatInputSource, Self>,
+        RegistrationToken,
+    )>,
+    device: Option<Device>,
+    target: DrmNode,
+    path: PathBuf,
+    connector: String,
+    redraw_ping: Ping,
+    flight: Option<RegistrationToken>,
+    render_waiting: bool,
+    failed_frame: Option<FailedFrame>,
+    cursor: Option<NativeCursor>,
+    cursor_timer: Option<RegistrationToken>,
+    input_method: Option<InputMethod>,
+    input_method_token: Option<RegistrationToken>,
+    policy: FloatingPolicy,
+    bindings: VtBindings,
+    pointer_initialized: bool,
+    active: bool,
+    closing: bool,
+    failure: Option<Box<dyn std::error::Error>>,
+}
+
+pub(super) fn run(
+    socket: PathBuf,
+    input_method: Option<PathBuf>,
+    xwayland: bool,
+    path: PathBuf,
+    connector: String,
+) -> Result<()> {
+    if !path.is_absolute() {
+        return Err(
+            io::Error::other("--drm-device must be an absolute primary DRM device path").into(),
+        );
+    }
+    let target = DrmNode::from_path(&path)?;
+    if target.ty() != NodeType::Primary {
+        return Err(io::Error::other("--drm-device requires a primary DRM node").into());
+    }
+    let cursor = NativeCursor::load()?;
+    let mut server = WaylandServer::new()?;
+    server.set_input_active(false);
+    let policy = FloatingPolicy::new(&mut server);
+    let mut source = WaylandSource::bind_absolute(server, socket.clone())?;
+    let input_method = input_method
+        .map(|executable| InputMethod::spawn(source.server_mut(), &executable))
+        .transpose()?;
+    let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM])?;
+    let (seat, seat_source) = SeatSession::new()?;
+    let devices = DrmDeviceSource::new(&seat.seat())?;
+    if !devices.device_list().any(|(id, _)| id == target.dev_id()) {
+        return Err(io::Error::other(format!(
+            "{} is not a DRM device on seat {}",
+            path.display(),
+            seat.seat()
+        ))
+        .into());
+    }
+    let mut event_loop = EventLoop::<Session>::try_new()?;
+    let handle = event_loop.handle();
+    let (redraw_ping, redraw_source) = make_ping()?;
+    let wayland = Dispatcher::new(source, |event, server, session: &mut Session| {
+        if session.closing {
+            return Ok(PostAction::Continue);
+        }
+        if event.xwayland_update {
+            while let Some(event) = server.take_xwayland_event() {
+                match event {
+                    XWaylandEvent::Ready {
+                        display,
+                        xauthority,
+                    } => eprintln!(
+                        "XWayland ready: DISPLAY={display} XAUTHORITY={}",
+                        xauthority.display()
+                    ),
+                    XWaylandEvent::Exited { status, reason } => {
+                        eprintln!("XWayland exited: {status} ({reason:?})")
+                    }
+                }
+            }
+        }
+        let result = session.update(server, event.placement_update, event.output_update);
+        if let Err(error) = result {
+            session.fail(error);
+        }
+        Ok(PostAction::Continue)
+    });
+    let mut session = Session {
+        handle: handle.clone(),
+        signal: event_loop.get_signal(),
+        wayland,
+        wayland_token: None,
+        seat,
+        seat_token: None,
+        devices: None,
+        input: None,
+        device: None,
+        target,
+        path,
+        connector,
+        redraw_ping,
+        flight: None,
+        render_waiting: false,
+        failed_frame: None,
+        cursor: Some(cursor),
+        cursor_timer: None,
+        input_method: None,
+        input_method_token: None,
+        policy,
+        bindings: VtBindings::default(),
+        pointer_initialized: false,
+        active: false,
+        closing: false,
+        failure: None,
+    };
+    let start = (|| -> Result<()> {
+        session.wayland_token = Some(handle.register_dispatcher(session.wayland.clone())?);
+        if let Some((process, fd)) = input_method {
+            session.input_method = Some(process);
+            session.input_method_token = Some(
+                handle
+                    .insert_source(
+                        Generic::new(fd, Interest::READ, Mode::Level),
+                        |_, _, session| {
+                            let status = session.input_method.as_mut().unwrap().stop()?;
+                            session.input_method = None;
+                            session.input_method_token = None;
+                            eprintln!("Input method exited: {}", status.unwrap());
+                            Ok(PostAction::Remove)
+                        },
+                    )
+                    .map_err(|error| error.error)?,
+            );
+        }
+        session.seat_token = Some(
+            handle
+                .insert_source(seat_source, |event, _, session| {
+                    if !session.closing
+                        && let Err(error) = session.seat_event(event)
+                    {
+                        session.fail(error);
+                    }
+                })
+                .map_err(|error| error.error)?,
+        );
+        let devices = Dispatcher::new(devices, |event, probes, session: &mut Session| {
+            if session.closing {
+                return;
+            }
+            match event {
+                DrmDeviceEvent::Added { device_id, path }
+                    if device_id == session.target.dev_id()
+                        && session.device.is_none()
+                        && session.seat.is_active() =>
+                {
+                    if let Err(error) = session.attach(probes, path) {
+                        session.fail(error);
+                    }
+                }
+                DrmDeviceEvent::Removed { device_id } if device_id == session.target.dev_id() => {
+                    session.fail(io::Error::other("selected DRM device was removed").into())
+                }
+                _ => (),
+            }
+        });
+        let token = handle.register_dispatcher(devices.clone())?;
+        session.devices = Some((devices, token));
+        handle
+            .insert_source(redraw_source, |(), _, session| {
+                if !session.closing
+                    && let Err(error) = session.draw()
+                {
+                    session.fail(error);
+                }
+            })
+            .map_err(|error| error.error)?;
+        handle
+            .insert_source(signals, |_, _, session| session.close())
+            .map_err(|error| error.error)?;
+        if xwayland {
+            let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+                .ok_or_else(|| io::Error::other("XDG_RUNTIME_DIR is not set"))?;
+            session
+                .wayland
+                .as_source_mut()
+                .server_mut()
+                .start_xwayland(XWaylandOptions {
+                    executable: "Xwayland".into(),
+                    runtime_directory: runtime.into(),
+                    startup_timeout: Duration::from_secs(5),
+                    stderr: Stdio::inherit(),
+                })?;
+        }
+        if session.seat.is_active() {
+            session.seat_event(SeatEvent::ActivateSession)?;
+        }
+        Ok(())
+    })();
+    let result = match start {
+        Ok(()) => {
+            println!("WAYLAND_DISPLAY={}", socket.display());
+            event_loop
+                .run(None, &mut session, |_| {})
+                .map_err(Into::into)
+        }
+        Err(error) => Err(error),
+    };
+    session.close();
+    let cleanup = session.cleanup();
+    if cleanup.is_ok() {
+        while session.seat.needs_device_retirement() {
+            if let Err(error) = event_loop.dispatch(None, &mut session) {
+                session.failure.get_or_insert(error.into());
+                break;
+            }
+        }
+    }
+    if let Some(token) = session.seat_token.take() {
+        handle.remove(token);
+    }
+    if let Some(error) = session.failure.take() {
+        return Err(error);
+    }
+    result?;
+    cleanup
+}
+
+impl Session {
+    fn close(&mut self) {
+        self.closing = true;
+        self.active = false;
+        self.signal.stop();
+        self.cancel_cursor_timer();
+    }
+
+    fn fail(&mut self, error: Box<dyn std::error::Error>) {
+        self.failure.get_or_insert(error);
+        self.close();
+    }
+
+    fn queue_render(&mut self) {
+        if self.flight.is_some() {
+            self.render_waiting = true;
+        } else {
+            self.redraw_ping.ping();
+        }
+    }
+
+    fn redraw(&mut self) {
+        if self.device.as_ref().is_some_and(|device| {
+            device
+                .graphics
+                .as_source_mut()
+                .device_mut()
+                .request_update()
+        }) {
+            self.queue_render();
+        }
+    }
+
+    fn update(&mut self, server: &mut WaylandServer, placement: bool, output: bool) -> Result<()> {
+        let imported = if let Some(device) = &self.device {
+            let mut graphics = device.graphics.as_source_mut();
+            if graphics.device().kms().is_active() {
+                server.prepare_dmabuf_imports(graphics.device_mut().renderer())?
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if server.take_placement_update() || placement {
+            self.policy.reconcile_windows(server, self.active);
+        }
+        let commands = self.policy.dispatch_shortcuts(server);
+        if commands {
+            self.policy.recover_windows(server);
+        }
+        if output || imported > 0 || commands {
+            self.redraw();
+        }
+        server.flush()?;
+        Ok(())
+    }
+}

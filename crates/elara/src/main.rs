@@ -3,6 +3,8 @@ use std::{io, path::PathBuf, process::ExitCode};
 use clap::Parser;
 
 mod commands;
+mod cursor;
+mod direct;
 mod input_method;
 mod policy;
 mod session;
@@ -12,10 +14,18 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Run an Elara nested Wayland session",
-    after_help = "Window shortcuts:\n  Alt+F6          Focus next window\n  Alt+Shift+F6    Focus previous window\n  Alt+F4          Request window close\n  Alt+F10         Toggle maximization\n  Alt+F11         Toggle fullscreen\n  Alt+Shift+F10   Restore floating mode\n  Alt+Shift+Arrow Move the floating window by 32 logical pixels\n  Alt+Ctrl+Arrow  Resize the floating window by 32 logical pixels\n  Alt+Shift+F12   Toggle the focused surface's shortcut inhibitor"
+    about = "Run an Elara Wayland session",
+    after_help = "Window shortcuts:\n  Alt+F6          Focus next window\n  Alt+Shift+F6    Focus previous window\n  Alt+F4          Request window close\n  Alt+F10         Toggle maximization\n  Alt+F11         Toggle fullscreen\n  Alt+Shift+F10   Restore floating mode\n  Alt+Shift+Arrow Move the floating window by 32 logical pixels\n  Alt+Ctrl+Arrow  Resize the floating window by 32 logical pixels\n  Alt+Shift+F12   Toggle the focused surface's shortcut inhibitor\n\nStandalone session:\n  Ctrl+Alt+F1..F12 Switch virtual terminal"
 )]
 struct Arguments {
+    /// Primary DRM device for a standalone session
+    #[arg(long, requires = "connector")]
+    drm_device: Option<PathBuf>,
+
+    /// DRM connector name for the standalone session
+    #[arg(long, requires = "drm_device")]
+    connector: Option<String>,
+
     /// Absolute path of the Wayland listening socket
     #[arg(long)]
     socket: Option<PathBuf>,
@@ -31,8 +41,19 @@ struct Arguments {
 
 fn main() -> ExitCode {
     let arguments = Arguments::parse();
-    let result = socket_path(arguments.socket)
-        .and_then(|socket| session::run(socket, arguments.input_method, arguments.xwayland));
+    let result = socket_path(arguments.socket).and_then(|socket| {
+        match (arguments.drm_device, arguments.connector) {
+            (Some(device), Some(connector)) => direct::run(
+                socket,
+                arguments.input_method,
+                arguments.xwayland,
+                device,
+                connector,
+            ),
+            (None, None) => session::run(socket, arguments.input_method, arguments.xwayland),
+            _ => unreachable!("clap requires the DRM device and connector together"),
+        }
+    });
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

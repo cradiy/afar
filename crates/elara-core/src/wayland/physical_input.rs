@@ -84,6 +84,11 @@ impl WaylandServer {
         }
     }
 
+    /// Re-enter the current physical pointer position after seat activation.
+    pub fn refresh_physical_pointer(&mut self, time: InputTime) {
+        self.physical_pointer_motion(self.state.pointer.current_location(), time);
+    }
+
     fn physical_pointer_motion(&mut self, location: Point<f64, Logical>, time: InputTime) {
         let Some(output) = self.output_configuration() else {
             return;

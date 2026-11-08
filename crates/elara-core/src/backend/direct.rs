@@ -2,6 +2,7 @@ use std::{fmt, io, rc::Rc, time::Duration};
 
 use smithay::backend::renderer::{
     Color32F,
+    element::memory::MemoryRenderBufferRenderElement,
     gles::{GlesError, GlesRenderer},
     sync::SyncPoint,
 };
@@ -165,6 +166,7 @@ impl DirectOutput {
         graphics: &mut DeviceRenderer,
         server: &WaylandServer,
         clear: Color32F,
+        cursor: Option<MemoryRenderBufferRenderElement<GlesRenderer>>,
     ) -> Result<Option<DirectFrame>, DirectOutputError> {
         if !self.schedule.begin_frame() {
             return Ok(None);
@@ -181,7 +183,7 @@ impl DirectOutput {
                 return Err(DirectOutputError::Output(error));
             }
         };
-        let elements = match server.scene_render_elements(
+        let mut elements = match server.scene_render_elements(
             graphics.renderer(),
             (0, 0).into(),
             self.geometry.scale,
@@ -193,6 +195,9 @@ impl DirectOutput {
                 return Err(DirectOutputError::Scene(error));
             }
         };
+        if let Some(cursor) = cursor {
+            elements.insert(0, SceneElement::Cursor(cursor));
+        }
         let (rendered, sync, callbacks) =
             match self.output.render(graphics, &mut target, &elements, clear) {
                 Ok(rendered) => (

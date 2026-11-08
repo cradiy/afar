@@ -1,0 +1,484 @@
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    fs::{MemfdFlags, memfd_create},
+    net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg},
+};
+use std::{
+    collections::HashMap,
+    fs::{File, OpenOptions},
+    io::{IoSlice, Read, Write},
+    mem::MaybeUninit,
+    os::{
+        fd::AsFd,
+        unix::net::{UnixListener, UnixStream},
+    },
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use wayland_client::{
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop,
+    protocol::{
+        wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat,
+        wl_shm, wl_shm_pool, wl_surface,
+    },
+};
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+const SERVER: u16 = 1 << 15;
+struct ChildGuard(Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn send(socket: &mut UnixStream, opcode: u16, body: &[u8]) {
+    socket.write_all(&opcode.to_ne_bytes()).unwrap();
+    socket
+        .write_all(&(body.len() as u16).to_ne_bytes())
+        .unwrap();
+    socket.write_all(body).unwrap();
+}
+fn broker(listener: UnixListener, resumed: Arc<AtomicUsize>) {
+    let (mut socket, _) = listener.accept().unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    let mut leases = HashMap::new();
+    let mut next_id = 1i32;
+    let mut disabling = false;
+    loop {
+        let mut header = [0; 4];
+        socket.read_exact(&mut header).unwrap();
+        let opcode = u16::from_ne_bytes([header[0], header[1]]);
+        let mut body = vec![0; u16::from_ne_bytes([header[2], header[3]]) as usize];
+        socket.read_exact(&mut body).unwrap();
+        match opcode {
+            1 => {
+                let name = b"seat0\0";
+                let mut body = Vec::from((name.len() as u16).to_ne_bytes());
+                body.extend_from_slice(name);
+                send(&mut socket, SERVER | 1, &body);
+                send(&mut socket, SERVER | 6, &[]);
+            }
+            3 => {
+                let path = std::str::from_utf8(&body[2..body.len() - 1]).unwrap();
+                assert!(path == "/dev/dri/card0" || path.starts_with("/dev/input/event"));
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)
+                    .unwrap();
+                let id = next_id;
+                next_id += 1;
+                let mut packet = Vec::from((SERVER | 3).to_ne_bytes());
+                packet.extend_from_slice(&4u16.to_ne_bytes());
+                packet.extend_from_slice(&id.to_ne_bytes());
+                let fds = [file.as_fd()];
+                let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+                let mut ancillary = SendAncillaryBuffer::new(&mut space);
+                assert!(ancillary.push(SendAncillaryMessage::ScmRights(&fds)));
+                assert_eq!(
+                    sendmsg(
+                        &socket,
+                        &[IoSlice::new(&packet)],
+                        &mut ancillary,
+                        SendFlags::empty()
+                    )
+                    .unwrap(),
+                    packet.len()
+                );
+                leases.insert(id, (path.to_owned(), file));
+            }
+            4 => {
+                let id = i32::from_ne_bytes(body.try_into().unwrap());
+                assert!(leases.remove(&id).is_some());
+                send(&mut socket, SERVER | 4, &[]);
+            }
+            6 => {
+                assert_eq!(i32::from_ne_bytes(body.try_into().unwrap()), 1);
+                send(&mut socket, SERVER | 8, &[]);
+                send(&mut socket, SERVER | 5, &[]);
+                disabling = true;
+            }
+            5 => {
+                assert!(disabling);
+                assert!(
+                    leases
+                        .values()
+                        .all(|(path, _)| !path.starts_with("/dev/input/")),
+                    "disable acknowledged before closing evdev leases"
+                );
+                disabling = false;
+                send(&mut socket, SERVER | 9, &[]);
+                send(&mut socket, SERVER | 6, &[]);
+                resumed.fetch_add(1, Ordering::SeqCst);
+            }
+            7 => send(&mut socket, SERVER | 7, &[]),
+            2 => {
+                assert!(
+                    leases.is_empty(),
+                    "session closed with live device leases: {:?}",
+                    leases.keys()
+                );
+                send(&mut socket, SERVER | 2, &[]);
+                return;
+            }
+            _ => panic!("unexpected seatd opcode {opcode}"),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Probe {
+    compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    xdg: Option<xdg_wm_base::XdgWmBase>,
+    pointer: Option<wl_pointer::WlPointer>,
+    pointer_enter: Option<u32>,
+    pointer_surface: Option<u32>,
+    focus: Option<u32>,
+    configured: Vec<u32>,
+    frames: usize,
+    keys: Vec<(u32, u32)>,
+    buttons: Vec<(u32, u32)>,
+}
+impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name, interface, ..
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => state.compositor = Some(registry.bind(name, 5, qh, ())),
+                "wl_shm" => state.shm = Some(registry.bind(name, 2, qh, ())),
+                "xdg_wm_base" => state.xdg = Some(registry.bind(name, 7, qh, ())),
+                "wl_seat" => {
+                    let seat: wl_seat::WlSeat = registry.bind(name, 9, qh, ());
+                    seat.get_keyboard(qh, ());
+                    state.pointer = Some(seat.get_pointer(qh, ()));
+                }
+                _ => (),
+            }
+        }
+    }
+}
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for Probe {
+    fn event(
+        state: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Enter { surface, .. } => {
+                state.focus = Some(surface.id().protocol_id())
+            }
+            wl_keyboard::Event::Leave { .. } => state.focus = None,
+            wl_keyboard::Event::Key {
+                key,
+                state: wayland_client::WEnum::Value(wl_keyboard::KeyState::Pressed),
+                ..
+            } => state.keys.push((state.focus.unwrap(), key)),
+            _ => (),
+        }
+    }
+}
+impl Dispatch<wl_pointer::WlPointer, ()> for Probe {
+    fn event(
+        state: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                serial, surface, ..
+            } => {
+                state.pointer_enter = Some(serial);
+                state.pointer_surface = Some(surface.id().protocol_id());
+            }
+            wl_pointer::Event::Leave { .. } => state.pointer_surface = None,
+            wl_pointer::Event::Button {
+                button,
+                state: wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            } => state.buttons.push((state.focus.unwrap(), button)),
+            _ => (),
+        }
+    }
+}
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Probe {
+    fn event(
+        _: &mut Self,
+        base: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            base.pong(serial);
+        }
+    }
+}
+impl Dispatch<xdg_surface::XdgSurface, u32> for Probe {
+    fn event(
+        state: &mut Self,
+        surface: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        id: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            surface.ack_configure(serial);
+            state.configured.push(*id);
+        }
+    }
+}
+impl Dispatch<wl_callback::WlCallback, ()> for Probe {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        _: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.frames += 1;
+    }
+}
+delegate_noop!(Probe: ignore wl_seat::WlSeat);
+delegate_noop!(Probe: ignore wl_surface::WlSurface);
+delegate_noop!(Probe: ignore wl_shm::WlShm);
+delegate_noop!(Probe: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(Probe: ignore wl_buffer::WlBuffer);
+delegate_noop!(Probe: ignore wl_compositor::WlCompositor);
+delegate_noop!(Probe: ignore xdg_toplevel::XdgToplevel);
+
+fn until(
+    connection: &Connection,
+    queue: &mut EventQueue<Probe>,
+    state: &mut Probe,
+    predicate: impl Fn(&Probe) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        queue.dispatch_pending(state).unwrap();
+        if predicate(state) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "native session did not reach expected client state: focus={:?}, frames={}, keys={:?}",
+            state.focus,
+            state.frames,
+            state.keys
+        );
+        connection.flush().unwrap();
+        if let Some(guard) = queue.prepare_read() {
+            let mut fds = [PollFd::new(connection, PollFlags::IN)];
+            poll(
+                &mut fds,
+                Some(&Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 100_000_000,
+                }),
+            )
+            .unwrap();
+            if fds[0].revents().contains(PollFlags::IN) {
+                guard.read().unwrap();
+            }
+        }
+    }
+}
+fn marker(name: &str) {
+    println!("NATIVE_PHASE {name}");
+    std::io::stdout().flush().unwrap();
+}
+
+fn main() {
+    assert_eq!(
+        std::env::var("ELARA_NATIVE_GUEST").as_deref(),
+        Ok("1"),
+        "run only in the isolated virtio GPU/input guest"
+    );
+    assert_eq!(
+        std::fs::read_to_string("/sys/class/drm/card0/device/vendor")
+            .unwrap()
+            .trim(),
+        "0x1af4"
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let seat_socket = directory.path().join("seat.sock");
+    let wayland_socket = directory.path().join("wayland.sock");
+    let listener = UnixListener::bind(&seat_socket).unwrap();
+    let resumed = Arc::new(AtomicUsize::new(0));
+    let broker_resumed = resumed.clone();
+    let broker = thread::spawn(move || broker(listener, broker_resumed));
+    let executable = std::env::var_os("ELARA_NATIVE_BINARY").unwrap();
+    let mut child = ChildGuard(
+        Command::new(executable)
+            .args([
+                "--drm-device",
+                "/dev/dri/card0",
+                "--connector",
+                "Virtual-1",
+                "--socket",
+            ])
+            .arg(&wayland_socket)
+            .env("LIBSEAT_BACKEND", "seatd")
+            .env("SEATD_SOCK", seat_socket)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !wayland_socket.exists() {
+        assert!(Instant::now() < deadline);
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "native session exited at startup"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let connection =
+        Connection::from_socket(UnixStream::connect(&wayland_socket).unwrap()).unwrap();
+    let mut queue = connection.new_event_queue();
+    let qh = queue.handle();
+    connection.display().get_registry(&qh, ());
+    let mut state = Probe::default();
+    queue.roundtrip(&mut state).unwrap();
+    queue.roundtrip(&mut state).unwrap();
+    let mut windows = Vec::new();
+    for color in [0xffff0000u32, 0xff0000ff] {
+        let surface = state.compositor.as_ref().unwrap().create_surface(&qh, ());
+        let id = surface.id().protocol_id();
+        let xdg = state
+            .xdg
+            .as_ref()
+            .unwrap()
+            .get_xdg_surface(&surface, &qh, id);
+        let toplevel = xdg.get_toplevel(&qh, ());
+        toplevel.set_title("Elara native session regression".into());
+        surface.commit();
+        until(&connection, &mut queue, &mut state, |state| {
+            state.configured.contains(&id)
+        });
+        let mut file = File::from(memfd_create("native-session", MemfdFlags::CLOEXEC).unwrap());
+        let bytes: Vec<_> = std::iter::repeat_n(color.to_ne_bytes(), 64 * 64)
+            .flatten()
+            .collect();
+        file.write_all(&bytes).unwrap();
+        let pool =
+            state
+                .shm
+                .as_ref()
+                .unwrap()
+                .create_pool(file.as_fd(), bytes.len() as i32, &qh, ());
+        let buffer = pool.create_buffer(0, 64, 64, 256, wl_shm::Format::Argb8888, &qh, ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage_buffer(0, 0, 64, 64);
+        surface.frame(&qh, ());
+        surface.commit();
+        windows.push((surface, xdg, toplevel, buffer, pool, file));
+    }
+    let first = windows[0].0.id().protocol_id();
+    let second = windows[1].0.id().protocol_id();
+    until(&connection, &mut queue, &mut state, |state| {
+        state.frames >= 2 && state.focus == Some(second)
+    });
+    marker("KEY_A");
+    until(&connection, &mut queue, &mut state, |state| {
+        state.keys.contains(&(second, 30))
+    });
+    marker("FOCUS_FIRST");
+    until(&connection, &mut queue, &mut state, |state| {
+        state.focus == Some(first)
+    });
+    marker("KEY_B");
+    until(&connection, &mut queue, &mut state, |state| {
+        state.keys.contains(&(first, 48))
+    });
+    marker("MOVE_FIRST");
+    until(&connection, &mut queue, &mut state, |state| {
+        state.pointer_surface == Some(second)
+    });
+    marker("CLICK_SECOND");
+    until(&connection, &mut queue, &mut state, |state| {
+        state.buttons.contains(&(second, 272))
+    });
+    let cursor = state.compositor.as_ref().unwrap().create_surface(&qh, ());
+    let mut cursor_file = File::from(memfd_create("native-cursor", MemfdFlags::CLOEXEC).unwrap());
+    cursor_file.write_all(&[255u8; 8 * 8 * 4]).unwrap();
+    let cursor_pool =
+        state
+            .shm
+            .as_ref()
+            .unwrap()
+            .create_pool(cursor_file.as_fd(), 8 * 8 * 4, &qh, ());
+    let cursor_buffer = cursor_pool.create_buffer(0, 8, 8, 32, wl_shm::Format::Argb8888, &qh, ());
+    state
+        .pointer
+        .as_ref()
+        .unwrap()
+        .set_cursor(state.pointer_enter.unwrap(), Some(&cursor), 1, 2);
+    cursor.attach(Some(&cursor_buffer), 0, 0);
+    cursor.damage_buffer(0, 0, 8, 8);
+    cursor.commit();
+    let previous = state.frames;
+    windows[1].0.frame(&qh, ());
+    windows[1].0.commit();
+    until(&connection, &mut queue, &mut state, |state| {
+        state.frames > previous
+    });
+    marker("VT");
+    until(&connection, &mut queue, &mut state, |_| {
+        resumed.load(Ordering::SeqCst) > 0
+    });
+    let previous = state.frames;
+    windows[1].0.frame(&qh, ());
+    windows[1].0.commit();
+    until(&connection, &mut queue, &mut state, |state| {
+        state.frames > previous && state.focus.is_some()
+    });
+    marker("RESUMED");
+    rustix::process::kill_process(
+        rustix::process::Pid::from_raw(child.0.id() as i32).unwrap(),
+        rustix::process::Signal::TERM,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            assert!(status.success(), "native session failed: {status}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "native session did not retire its devices"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    broker.join().unwrap();
+    println!(
+        "native session: KMS presentation, input, policy, client cursor, VT resume and lease retirement passed"
+    );
+}

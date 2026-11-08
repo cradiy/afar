@@ -1,0 +1,149 @@
+use calloop::Dispatcher;
+use elara_core::{
+    backend::{SeatInputEvent, SeatInputSource},
+    wayland::WaylandServer,
+};
+use smithay::backend::{
+    input::{InputEvent, InputTime, KeyboardKeyEvent},
+    session::Event as SeatEvent,
+};
+
+use super::{Session, bindings::KeyAction};
+use crate::Result;
+
+impl Session {
+    pub(super) fn seat_event(&mut self, event: SeatEvent) -> Result<()> {
+        self.wayland
+            .as_source_mut()
+            .server_mut()
+            .set_input_active(false);
+        self.active = false;
+        self.cancel_cursor_timer();
+        match event {
+            SeatEvent::PauseSession => {
+                self.bindings.pause();
+                if let Some((input, _)) = &self.input {
+                    input.as_source_mut().seat_event(event)?;
+                }
+                if let Some(device) = &self.device {
+                    device
+                        .graphics
+                        .as_source_mut()
+                        .device_mut()
+                        .seat_event(event)?;
+                }
+            }
+            SeatEvent::ActivateSession => {
+                if let Some(device) = &self.device {
+                    let wake = device
+                        .graphics
+                        .as_source_mut()
+                        .device_mut()
+                        .seat_event(event)?;
+                    if wake {
+                        self.queue_render();
+                    }
+                } else {
+                    let devices = self.devices.as_ref().unwrap().0.clone();
+                    self.attach(devices.as_source_mut().probes_mut(), self.path.clone())?;
+                }
+                if let Some((input, _)) = &self.input {
+                    input.as_source_mut().seat_event(event)?;
+                } else {
+                    let input = SeatInputSource::new(&self.seat)?;
+                    let input = Dispatcher::new(input, |event, _, session: &mut Session| {
+                        if session.closing {
+                            return;
+                        }
+                        if let Err(error) = session.input_event(event) {
+                            session.fail(error);
+                        }
+                    });
+                    let token = self.handle.register_dispatcher(input.clone())?;
+                    self.input = Some((input, token));
+                }
+                let source = self.wayland.clone();
+                let mut source = source.as_source_mut();
+                let server = source.server_mut();
+                self.activate_input(server);
+                self.update(server, true, true)?;
+            }
+        }
+        self.wayland.as_source_mut().server_mut().flush()?;
+        Ok(())
+    }
+
+    pub(super) fn activate_input(&mut self, server: &mut WaylandServer) {
+        self.active = self.seat.is_active()
+            && self.device.as_ref().is_some_and(|device| {
+                device.output.is_some()
+                    && device.graphics.as_source_mut().device().kms().is_active()
+            });
+        server.set_input_active(self.active);
+        if self.active {
+            if !self.pointer_initialized {
+                let output = server.output_configuration().unwrap();
+                let bounds = smithay::utils::Rectangle::new(
+                    output.location.to_f64(),
+                    output.size.to_f64().to_logical(output.scale),
+                );
+                server.pointer_motion(
+                    (
+                        bounds.loc.x + bounds.size.w / 2.,
+                        bounds.loc.y + bounds.size.h / 2.,
+                    )
+                        .into(),
+                    InputTime::now(),
+                );
+                self.pointer_initialized = true;
+            } else {
+                server.refresh_physical_pointer(InputTime::now());
+            }
+            self.policy.reconcile_windows(server, true);
+        }
+    }
+
+    pub(super) fn input_event(&mut self, event: SeatInputEvent) -> Result<()> {
+        let event = match event {
+            SeatInputEvent::Input(event) => event,
+            SeatInputEvent::OpenFailed(error) => {
+                eprintln!("{error}");
+                return Ok(());
+            }
+        };
+        if let InputEvent::Keyboard { event } = &event {
+            match self.bindings.key(
+                u32::from(event.key_code()) - 8,
+                event.state(),
+                event.count(),
+            ) {
+                KeyAction::Switch(vt) => {
+                    if let Err(error) = self.seat.change_vt(vt) {
+                        eprintln!("Cannot switch VT: {error}");
+                    }
+                    return Ok(());
+                }
+                KeyAction::Consume => return Ok(()),
+                KeyAction::Forward => (),
+            }
+        }
+        let source = self.wayland.clone();
+        let mut source = source.as_source_mut();
+        let server = source.server_mut();
+        server.handle_libinput_event(&event, crate::policy::focus_click);
+        let commands = self.policy.dispatch_shortcuts(server);
+        if commands || matches!(event, InputEvent::PointerButton { .. }) {
+            self.policy.recover_windows(server);
+        }
+        if commands
+            || matches!(
+                event,
+                InputEvent::PointerMotion { .. } | InputEvent::PointerMotionAbsolute { .. }
+            )
+        {
+            self.redraw();
+        }
+        server.flush()?;
+        Ok(())
+    }
+}

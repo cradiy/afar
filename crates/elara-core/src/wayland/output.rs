@@ -38,7 +38,7 @@ impl OutputConfiguration {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum OutputModeSet {
     /// A virtual output whose current mode replaces its previous mode.
     Dynamic,

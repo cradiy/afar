@@ -1,9 +1,9 @@
 use smithay::{
     backend::renderer::{
-        ImportAll, Renderer,
+        ImportAll, ImportMem, Renderer,
         element::{
-            Kind, render_elements, solid::SolidColorRenderElement,
-            surface::WaylandSurfaceRenderElement,
+            Kind, memory::MemoryRenderBufferRenderElement, render_elements,
+            solid::SolidColorRenderElement, surface::WaylandSurfaceRenderElement,
         },
     },
     desktop::{
@@ -17,9 +17,10 @@ use smithay::{
 use super::{ObjectId, Resource, State, WaylandServer, Window, WindowId};
 
 render_elements! {
-    pub SceneElement<R> where R: ImportAll;
+    pub SceneElement<R> where R: ImportAll + ImportMem;
     Surface=WaylandSurfaceRenderElement<R>,
     Backdrop=SolidColorRenderElement,
+    Cursor=MemoryRenderBufferRenderElement<R>,
 }
 
 /// An input-region hit in desktop logical coordinates. The position is relative
@@ -137,7 +138,7 @@ impl WaylandServer {
         scale: Scale<f64>,
     ) -> Result<Vec<SceneElement<R>>, R::Error>
     where
-        R: Renderer + ImportAll,
+        R: Renderer + ImportAll + ImportMem,
         R::TextureId: Clone + 'static,
     {
         let mut elements = Vec::new();

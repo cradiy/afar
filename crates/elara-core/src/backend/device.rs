@@ -110,3 +110,36 @@ impl DeviceAllocator {
         &self.device
     }
 }
+
+pub(super) fn dmabuf_capabilities(
+    renderer: &mut GlesRenderer,
+) -> io::Result<crate::wayland::DmabufCapabilities> {
+    let node =
+        smithay::backend::egl::EGLDevice::device_for_display(renderer.egl_context().display())
+            .and_then(|device| device.try_get_render_node())
+            .map_err(io::Error::other)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "EGL renderer has no render node",
+                )
+            })?;
+    crate::wayland::DmabufCapabilities::from_renderer(renderer, node)
+}
+
+pub(super) fn explicit_sync_capabilities(
+    renderer: &mut GlesRenderer,
+) -> io::Result<crate::wayland::ExplicitSyncCapabilities> {
+    use smithay::backend::drm::DrmDeviceFd;
+    let node = dmabuf_capabilities(renderer)?.device();
+    let path = node.dev_path().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "renderer render node has no path")
+    })?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?;
+    crate::wayland::ExplicitSyncCapabilities::from_device(DrmDeviceFd::new(DeviceFd::from(
+        std::os::fd::OwnedFd::from(file),
+    )))
+}

@@ -195,7 +195,7 @@ fn attachment_validates_device_identity_and_retires_graphics_before_returning_th
             assert!(graphics.device_mut().request_update());
             let frame = graphics
                 .device_mut()
-                .render(&server, Color32F::new(1., 0., 0., 1.))
+                .render(&server, Color32F::new(1., 0., 0., 1.), None)
                 .unwrap()
                 .unwrap();
             drop(graphics);
