@@ -17,6 +17,7 @@ use smithay::{
         libinput::LibinputInputBackend,
         session::{AsErrno, Event as SeatEvent},
     },
+    input::keyboard::LedState,
     reexports::{
         calloop::{self, EventSource, Poll, PostAction, Readiness, Token, TokenFactory},
         input::{self, Libinput, LibinputInterface, event::EventTrait},
@@ -127,9 +128,15 @@ enum Activity {
     Closed,
 }
 
+struct Keyboard {
+    device: input::Device,
+    applied: Option<input::Led>,
+}
+
 /// A seat-authorized udev input context. The owner cancels Wayland input first,
 /// then calls seat_event synchronously before SeatSource acknowledges disable.
 /// Suspension closes evdev descriptors even if consumers retain device events.
+/// Event metadata carries desired hardware indicators back from input routing.
 pub struct SeatInputSource {
     backend: LibinputInputBackend,
     seat: SeatSession,
@@ -137,6 +144,8 @@ pub struct SeatInputSource {
     errors: Rc<RefCell<Vec<SeatInputOpenError>>>,
     removed: Vec<input::Device>,
     control: Option<Token>,
+    keyboards: Vec<Keyboard>,
+    leds: LedState,
 }
 
 impl SeatInputSource {
@@ -162,10 +171,34 @@ impl SeatInputSource {
             errors,
             removed: Vec::new(),
             control: None,
+            keyboards: Vec::new(),
+            leds: LedState::default(),
         })
     }
 
+    /// Set the desired physical indicators outside input dispatch. Inactive
+    /// contexts retain them for devices admitted after the seat resumes.
+    /// During dispatch, update the event's LedState metadata instead.
+    pub fn set_led_state(&mut self, leds: LedState) {
+        self.leds = leds;
+        self.sync_leds();
+    }
+
+    fn sync_leds(&mut self) {
+        if self.activity != Activity::Active {
+            return;
+        }
+        let leds = self.leds.into();
+        for keyboard in &mut self.keyboards {
+            if keyboard.applied != Some(leds) {
+                keyboard.device.led_update(leds);
+                keyboard.applied = Some(leds);
+            }
+        }
+    }
+
     fn suspend_context(&mut self) {
+        self.keyboards.clear();
         let mut context = self.backend.context().clone();
         context.suspend();
         // Old input must not leak through an immediate pause/resume. Keep only
@@ -217,7 +250,7 @@ impl Drop for SeatInputSource {
 
 impl EventSource for SeatInputSource {
     type Event = SeatInputEvent;
-    type Metadata = ();
+    type Metadata = LedState;
     type Ret = ();
     type Error = io::Error;
     const NEEDS_EXTRA_LIFECYCLE_EVENTS: bool = true;
@@ -236,27 +269,47 @@ impl EventSource for SeatInputSource {
         mut callback: F,
     ) -> io::Result<PostAction>
     where
-        F: FnMut(SeatInputEvent, &mut ()),
+        F: FnMut(SeatInputEvent, &mut LedState),
     {
         for device in self.removed.drain(..) {
             callback(
                 SeatInputEvent::Input(InputEvent::DeviceRemoved { device }),
-                &mut (),
+                &mut self.leds,
             );
         }
         for error in self.errors.borrow_mut().drain(..) {
-            callback(SeatInputEvent::OpenFailed(error), &mut ());
+            callback(SeatInputEvent::OpenFailed(error), &mut self.leds);
         }
         if Some(token) == self.control {
+            self.sync_leds();
             return Ok(PostAction::Continue);
         }
         let active = self.activity == Activity::Active;
+        let keyboards = &mut self.keyboards;
+        let leds = &mut self.leds;
         match self.backend.process_events(readiness, token, |event, _| {
+            match &event {
+                InputEvent::DeviceAdded { device }
+                    if active && device.has_capability(input::DeviceCapability::Keyboard) =>
+                {
+                    keyboards.push(Keyboard {
+                        device: device.clone(),
+                        applied: None,
+                    });
+                }
+                InputEvent::DeviceRemoved { device } => {
+                    keyboards.retain(|keyboard| &keyboard.device != device)
+                }
+                _ => (),
+            }
             if active || matches!(event, InputEvent::DeviceRemoved { .. }) {
-                callback(SeatInputEvent::Input(event), &mut ());
+                callback(SeatInputEvent::Input(event), leds);
             }
         }) {
-            Ok(action) => Ok(action),
+            Ok(action) => {
+                self.sync_leds();
+                Ok(action)
+            }
             Err(error) => {
                 self.close();
                 Err(error)

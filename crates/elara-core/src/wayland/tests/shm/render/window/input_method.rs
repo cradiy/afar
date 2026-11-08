@@ -366,6 +366,53 @@ impl Ime {
 }
 
 #[test]
+fn physical_indicators_survive_virtual_keymap_replay_and_seat_pause() {
+    let mut server = server();
+    let mut ime = Ime::new(&mut server);
+    let mut client = TestClient::connect(&mut server);
+    let (_native, _image, id, text, _log) = app(&mut client, &mut server, (1, 2));
+    server.set_keyboard_focus(Some(&id));
+    enable(&text);
+    client.sync(&mut server);
+    let _grab = ime.grab(&mut server);
+
+    keyboard::key(&mut server, 58, KeyState::Pressed, 1);
+    keyboard::key(&mut server, 58, KeyState::Released, 2);
+    assert_eq!(server.keyboard_leds().caps, Some(true));
+    let caps_mask = server.state.keyboard.modifier_state().serialized.locked;
+    ime.keymap(&mut server);
+    ime.keyboard.modifiers(0, 0, 0, 0);
+    ime.sync(&mut server);
+    assert_eq!(server.state.keyboard.led_state().caps, Some(false));
+    assert_eq!(server.keyboard_leds().caps, Some(true));
+
+    server.set_input_active(false);
+    assert_eq!(server.state.keyboard.led_state().caps, Some(true));
+    assert_eq!(server.keyboard_leds().caps, Some(true));
+    server.set_input_active(true);
+    server.set_keyboard_focus(Some(&id));
+    keyboard::key(&mut server, 58, KeyState::Pressed, 3);
+    keyboard::key(&mut server, 58, KeyState::Released, 4);
+    assert_eq!(server.keyboard_leds().caps, Some(false));
+
+    ime.keyboard.modifiers(0, 0, caps_mask, 0);
+    ime.sync(&mut server);
+    assert_eq!(server.state.keyboard.led_state().caps, Some(true));
+    assert_eq!(server.keyboard_leds().caps, Some(false));
+    ime.keyboard.destroy();
+    ime.sync(&mut server);
+    assert_eq!(server.state.keyboard.led_state().caps, Some(false));
+    assert_eq!(server.keyboard_leds().caps, Some(false));
+
+    keyboard::key(&mut server, 69, KeyState::Pressed, 5);
+    keyboard::key(&mut server, 69, KeyState::Released, 6);
+    assert_eq!(server.keyboard_leds().num, Some(true));
+    server.set_input_active(false);
+    server.set_input_active(true);
+    assert_eq!(server.keyboard_leds().num, Some(true));
+}
+
+#[test]
 fn shortcut_pairs_and_focus_cancellation_do_not_leak_keys_to_the_input_method() {
     use std::{cell::Cell, rc::Rc};
     let mut server = server();

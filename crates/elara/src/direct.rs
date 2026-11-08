@@ -334,6 +334,9 @@ impl Session {
             self.redraw();
         }
         server.flush()?;
+        if let Some((input, _)) = &self.input {
+            input.as_source_mut().set_led_state(server.keyboard_leds());
+        }
         Ok(())
     }
 }

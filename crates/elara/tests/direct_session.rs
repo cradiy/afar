@@ -357,6 +357,40 @@ fn marker(name: &str) {
     std::io::stdout().flush().unwrap();
 }
 
+fn wait_keyboard_led(indicator: &str, enabled: bool) {
+    let leds: Vec<_> = std::fs::read_dir("/sys/class/leds")
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .ends_with(&format!("::{indicator}"))
+                && std::fs::read_to_string(path.join("device/name"))
+                    .is_ok_and(|name| name.contains("Virtio Keyboard"))
+        })
+        .collect();
+    assert!(
+        !leds.is_empty(),
+        "guest virtio keyboard lacks {indicator} LED"
+    );
+    let expected = if enabled { "1" } else { "0" };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !leds.iter().all(|path| {
+        std::fs::read_to_string(path.join("brightness"))
+            .unwrap()
+            .trim()
+            == expected
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "{indicator} LED did not become {expected}"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
 fn rejected_connector_retires_device_owners() {
     let directory = tempfile::tempdir().unwrap();
     let seat_socket = directory.path().join("seat.sock");
@@ -514,6 +548,10 @@ fn main() {
     until(&connection, &mut queue, &mut state, |state| {
         state.frames >= 2 && state.focus == Some(second)
     });
+    marker("CAPS_ON");
+    wait_keyboard_led("capslock", true);
+    marker("CAPS_OFF");
+    wait_keyboard_led("capslock", false);
     marker("KEY_A");
     until(&connection, &mut queue, &mut state, |state| {
         state.keys.contains(&(second, 30))
@@ -600,6 +638,8 @@ fn main() {
     }
     shape.destroy();
     native_client::run(&wayland_socket, directory.path());
+    marker("NUM_ON");
+    wait_keyboard_led("numlock", true);
     marker("VT");
     until(&connection, &mut queue, &mut state, |_| {
         resumed.load(Ordering::SeqCst) > 0
@@ -611,6 +651,11 @@ fn main() {
         state.frames > previous && state.focus.is_some()
     });
     marker("RESUMED");
+    wait_keyboard_led("numlock", true);
+    wait_keyboard_led("capslock", false);
+    marker("NUM_OFF");
+    wait_keyboard_led("numlock", false);
+    println!("native session: physical keyboard indicators and seat resume passed");
     let removed = std::env::var("ELARA_NATIVE_REMOVE_GPU").as_deref() == Ok("1");
     if removed {
         marker("REMOVE_GPU");

@@ -65,6 +65,12 @@ impl WaylandServer {
         self.state.key_filter.callback = Some(Box::new(filter));
     }
 
+    /// Physical XKB indicators, independent of the input method's replay keymap.
+    /// The authorized device owner applies this snapshot to hardware keyboards.
+    pub fn keyboard_leds(&self) -> smithay::input::keyboard::LedState {
+        self.state.physical_leds
+    }
+
     /// Focused managed window. An explicit popup grab routes keys to its
     /// topmost mapped popup while keeping this window active.
     pub fn keyboard_focus(&self) -> Option<&WindowId> {
@@ -354,6 +360,16 @@ impl SeatHandler for State {
     type KeyboardFocus = WlSurface;
     type PointerFocus = WlSurface;
     type TouchFocus = WlSurface;
+
+    fn led_state_changed(
+        &mut self,
+        _: &smithay::input::Seat<Self>,
+        leds: smithay::input::keyboard::LedState,
+    ) {
+        if !self.input_method.virtual_state {
+            self.physical_leds = leds;
+        }
+    }
 
     fn cursor_image(
         &mut self,

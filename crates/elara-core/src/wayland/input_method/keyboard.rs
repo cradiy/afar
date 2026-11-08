@@ -104,12 +104,12 @@ impl State {
         let keymap = device
             .keymap()
             .unwrap_or_else(|| self.input_method.physical_keymap.clone());
+        self.input_method.virtual_state = true;
         if keyboard.keymap_file().id() != keymap.id() {
             keyboard
                 .set_keymap_from_keymap_file(self, keymap)
                 .expect("virtual keymap was already compiled");
         }
-        self.input_method.virtual_state = true;
         if let Some(mods) = self.input_method.devices[device].modifiers {
             keyboard.with_xkb_state(self, |mut state| {
                 state.set_modifier_mask(mods[0], mods[1], mods[2], mods[3])

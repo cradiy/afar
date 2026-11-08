@@ -50,12 +50,13 @@ impl Session {
                 if let Some((input, _)) = &self.input {
                     input.as_source_mut().seat_event(event)?;
                 } else {
-                    let input = SeatInputSource::new(&self.seat)?;
-                    let input = Dispatcher::new(input, |event, _, session: &mut Session| {
+                    let mut input = SeatInputSource::new(&self.seat)?;
+                    input.set_led_state(self.wayland.as_source_mut().server_mut().keyboard_leds());
+                    let input = Dispatcher::new(input, |event, leds, session: &mut Session| {
                         if session.closing {
                             return;
                         }
-                        if let Err(error) = session.input_event(event) {
+                        if let Err(error) = session.input_event(event, leds) {
                             session.fail(error);
                         }
                     });
@@ -69,7 +70,12 @@ impl Session {
                 self.update(server, true, true)?;
             }
         }
-        self.wayland.as_source_mut().server_mut().flush()?;
+        let mut source = self.wayland.as_source_mut();
+        let server = source.server_mut();
+        server.flush()?;
+        if let Some((input, _)) = &self.input {
+            input.as_source_mut().set_led_state(server.keyboard_leds());
+        }
         Ok(())
     }
 
@@ -103,7 +109,11 @@ impl Session {
         }
     }
 
-    pub(super) fn input_event(&mut self, event: SeatInputEvent) -> Result<()> {
+    pub(super) fn input_event(
+        &mut self,
+        event: SeatInputEvent,
+        leds: &mut smithay::input::keyboard::LedState,
+    ) -> Result<()> {
         let event = match event {
             SeatInputEvent::Input(event) => event,
             SeatInputEvent::OpenFailed(error) => {
@@ -144,6 +154,7 @@ impl Session {
             self.redraw();
         }
         server.flush()?;
+        *leds = server.keyboard_leds();
         Ok(())
     }
 }
