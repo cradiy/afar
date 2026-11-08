@@ -14,7 +14,7 @@ use smithay::{
 };
 
 use super::{
-    InputActivity, Resource, State, WaylandServer, WindowId, WlSurface, scene::SceneOwner,
+    InputActivity, Resource, State, WaylandServer, Window, WindowId, WlSurface, scene::SceneOwner,
 };
 
 pub(super) struct PendingKeys {
@@ -99,6 +99,7 @@ impl WaylandServer {
     /// waits for its asynchronous XWM handshake. A stale or ineligible target
     /// leaves the current focus unchanged. Returns whether focus changed. Held keys remain
     /// on the seat and are included in the new client's enter state.
+    /// A parent resolves to its eligible modal descendant.
     pub fn set_keyboard_focus(&mut self, target: Option<&WindowId>) -> bool {
         self.state.set_keyboard_focus(target)
     }
@@ -127,6 +128,19 @@ impl WaylandServer {
 }
 
 impl State {
+    pub(super) fn keyboard_eligible(&self, window: &Window) -> bool {
+        window.mapped
+            && !window.is_minimized()
+            && window.location.is_some()
+            && window.surface().is_alive()
+            && window
+                .native()
+                .is_none_or(|native| native.xdg_toplevel().is_alive())
+            && window.x11().is_none_or(|window| {
+                window.alive() && window.input_model() != smithay::xwayland::xwm::WmInputModel::None
+            })
+    }
+
     pub(super) fn activate_window(&mut self, target: &WindowId) -> bool {
         if self.session_lock.active()
             || self.exclusive_layer().is_some()
@@ -139,37 +153,42 @@ impl State {
         }) {
             self.set_window_minimized(target, false);
         }
-        let changed = self.set_keyboard_focus(Some(target));
-        if self.focused_window() != Some(target) {
+        let Some(target) = self.keyboard_target(target) else {
+            return false;
+        };
+        let changed = self.focus_keyboard_target(Some(target.clone()));
+        if self.focused_window() != Some(&target) {
             return false;
         }
-        self.raise_window(target) || changed
+        self.raise_window(&target) || changed
     }
 
     pub(super) fn set_keyboard_focus(&mut self, target: Option<&WindowId>) -> bool {
         if self.session_lock.active() || self.exclusive_layer().is_some() {
             return false;
         }
-        if let Some(id) = target
-            && (self.input_activity != InputActivity::Enabled
-                || !self.window(id).is_some_and(|window| {
-                    window.is_mapped()
-                        && !window.is_minimized()
-                        && window.location.is_some()
-                        && window.x11().is_none_or(|window| {
-                            window.input_model() != smithay::xwayland::xwm::WmInputModel::None
-                        })
-                }))
-        {
-            return false;
-        }
+        let target = if let Some(id) = target {
+            if self.input_activity != InputActivity::Enabled {
+                return false;
+            }
+            let Some(target) = self.keyboard_target(id) else {
+                return false;
+            };
+            Some(target)
+        } else {
+            None
+        };
+        self.focus_keyboard_target(target)
+    }
+
+    fn focus_keyboard_target(&mut self, target: Option<WindowId>) -> bool {
         let previous = self.keyboard_focus.clone();
         self.layers.restore = None;
-        if self.popup_grab.is_some() && self.focused_window() != target {
+        if self.popup_grab.is_some() && self.focused_window() != target.as_ref() {
             self.dismiss_popup_grab();
             self.refresh_pointer(InputTime::now());
         }
-        self.change_keyboard_focus(target.cloned());
+        self.apply_scene_focus(target.map(SceneOwner::Window));
         if self.input_method.pointer_dirty {
             self.refresh_pointer(InputTime::now());
         }
@@ -311,6 +330,14 @@ impl State {
     }
 
     pub(super) fn change_scene_focus(&mut self, target: Option<SceneOwner>) -> bool {
+        let target = match target {
+            Some(SceneOwner::Window(id)) => self.keyboard_target(&id).map(SceneOwner::Window),
+            other => other,
+        };
+        self.apply_scene_focus(target)
+    }
+
+    fn apply_scene_focus(&mut self, target: Option<SceneOwner>) -> bool {
         if target.is_some() && self.session_lock.active() {
             return false;
         }

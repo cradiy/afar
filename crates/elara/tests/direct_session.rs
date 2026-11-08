@@ -38,6 +38,8 @@ use wayland_protocols::xdg::activation::v1::client::{xdg_activation_token_v1, xd
 
 #[path = "direct_session/capture.rs"]
 mod capture;
+#[path = "direct_session/dialog.rs"]
+mod dialog;
 #[path = "direct_session/dnd.rs"]
 mod dnd;
 #[path = "direct_session/fifo.rs"]
@@ -186,6 +188,7 @@ struct Probe {
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
     xdg: Option<xdg_wm_base::XdgWmBase>,
+    dialogs: Option<wayland_protocols::xdg::dialog::v1::client::xdg_wm_dialog_v1::XdgWmDialogV1>,
     pointer: Option<wl_pointer::WlPointer>,
     seat: Option<wl_seat::WlSeat>,
     activation: Option<xdg_activation_v1::XdgActivationV1>,
@@ -303,6 +306,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                     state.layers.fifo = Some(registry.bind(name, 1, qh, ()));
                 }
                 "xdg_wm_base" => state.xdg = Some(registry.bind(name, 7, qh, ())),
+                "xdg_wm_dialog_v1" => {
+                    assert_eq!(version, 1);
+                    state.dialogs = Some(registry.bind(name, 1, qh, ()));
+                }
                 "xdg_activation_v1" => state.activation = Some(registry.bind(name, 1, qh, ())),
                 "wp_cursor_shape_manager_v1" => {
                     state.cursor_shapes = Some(registry.bind(name, 2, qh, ()));
@@ -881,6 +888,14 @@ fn main() {
     assert!(state.presented[&0].0 > previous.0 && state.presented[&0].2 > previous.2);
     println!(
         "native session: presentation feedback follows completed flips, including unchanged content"
+    );
+    dialog::run(
+        &connection,
+        &mut queue,
+        &mut state,
+        &qh,
+        (&windows[0].0, &windows[0].2),
+        &windows[1].0,
     );
     windows[1].2.set_minimized();
     let second_top = windows[1].2.id().protocol_id();

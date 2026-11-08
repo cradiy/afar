@@ -144,6 +144,7 @@ impl WaylandServer {
         let inserted = window.location.is_none();
         window.place_mode(location);
         if inserted {
+            self.state.dialog_focus_dirty = true;
             // Insert below descendants that may already have placements.
             self.state.stacking.insert(0, id.clone());
             self.state.raise_window_branch(&id.surface);

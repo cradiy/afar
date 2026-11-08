@@ -46,6 +46,7 @@ mod activation;
 mod capture;
 mod commit_timing;
 mod data_device;
+mod dialog;
 mod dmabuf;
 mod fifo;
 mod foreign_toplevel;
@@ -218,6 +219,10 @@ impl WaylandServer {
             foreign_toplevels: foreign_toplevel::Toplevels::new(&display.handle())
                 .map_err(InitError::Io)?,
             xdg_foreign: XdgForeignState::new::<State>(&display.handle()),
+            _dialogs: smithay::wayland::shell::xdg::dialog::XdgDialogState::new::<State>(
+                &display.handle(),
+            ),
+            dialog_focus_dirty: false,
             management: toplevel_management::Management::new(&display.handle()),
             _output_manager: smithay::wayland::output::OutputManagerState::new_with_xdg_output::<
                 State,
@@ -345,6 +350,9 @@ impl WaylandServer {
         self.drive_xwayland()?;
         self.state.refresh_session_lock();
         self.state.refresh_layer_focus();
+        if std::mem::take(&mut self.state.dialog_focus_dirty) {
+            self.state.refresh_dialog_focus();
+        }
         self.state.refresh_input_method();
         self.state.refresh_drag();
         self.state.apply_constraint_hint();
@@ -477,6 +485,8 @@ struct State {
     xdg_shell: XdgShellState,
     foreign_toplevels: foreign_toplevel::Toplevels,
     xdg_foreign: XdgForeignState,
+    _dialogs: smithay::wayland::shell::xdg::dialog::XdgDialogState,
+    dialog_focus_dirty: bool,
     management: toplevel_management::Management,
     xwayland_shell: Option<smithay::wayland::xwayland_shell::XWaylandShellState>,
     xwm: Option<smithay::xwayland::X11Wm>,

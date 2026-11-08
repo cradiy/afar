@@ -131,8 +131,8 @@ impl FloatingPolicy {
             let (operation, target) = match invocation {
                 commands::Invocation::Window { operation, target } => (operation, target),
                 commands::Invocation::Cycle { origin, previous } => {
-                    let index = if let Some(origin) = origin {
-                        let Some(index) = self.order.iter().position(|id| *id == origin) else {
+                    let index = if let Some(origin) = origin.as_ref() {
+                        let Some(index) = self.order.iter().position(|id| id == origin) else {
                             continue;
                         };
                         Some(index)
@@ -148,8 +148,16 @@ impl FloatingPolicy {
                             (None, false) => step,
                         };
                         let target = self.order[next].clone();
+                        if origin.as_ref().is_some_and(|origin| {
+                            server.keyboard_focus_target(&target).as_ref() == Some(origin)
+                        }) {
+                            continue;
+                        }
                         changed |= commands::execute(server, Command::Focus(target.clone()));
-                        if server.keyboard_focus() == Some(&target) {
+                        if server.keyboard_focus().is_some()
+                            && server.keyboard_focus()
+                                == server.keyboard_focus_target(&target).as_ref()
+                        {
                             break;
                         }
                     }

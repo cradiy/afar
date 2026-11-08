@@ -33,12 +33,16 @@ use wayland_protocols::{
         zwp_keyboard_shortcuts_inhibit_manager_v1 as manager,
         zwp_keyboard_shortcuts_inhibitor_v1 as inhibitor,
     },
-    xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
+    xdg::{
+        dialog::v1::client::{xdg_dialog_v1 as dialog_surface, xdg_wm_dialog_v1 as dialog_manager},
+        shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
+    },
 };
 
 use super::*;
 
 mod admission;
+mod dialog;
 mod layer;
 mod minimize;
 mod modes;
@@ -51,6 +55,7 @@ struct Probe {
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
     shell: Option<xdg_wm_base::XdgWmBase>,
+    dialogs: Option<dialog_manager::XdgWmDialogV1>,
     seat: Option<wl_seat::WlSeat>,
     button_serial: Option<u32>,
     buttons: Vec<(u32, wl_pointer::ButtonState)>,
@@ -80,6 +85,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                 }
                 "wl_shm" => probe.shm = Some(registry.bind(name, 1, queue, ())),
                 "xdg_wm_base" => probe.shell = Some(registry.bind(name, version.min(7), queue, ())),
+                "xdg_wm_dialog_v1" => probe.dialogs = Some(registry.bind(name, 1, queue, ())),
                 "wl_seat" => probe.seat = Some(registry.bind(name, version.min(9), queue, ())),
                 "zwp_keyboard_shortcuts_inhibit_manager_v1" => {
                     probe.shortcuts = Some(registry.bind(name, 1, queue, ()))
@@ -171,6 +177,8 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Probe {
     }
 }
 delegate_noop!(Probe: manager::ZwpKeyboardShortcutsInhibitManagerV1);
+delegate_noop!(Probe: dialog_manager::XdgWmDialogV1);
+delegate_noop!(Probe: dialog_surface::XdgDialogV1);
 impl Dispatch<inhibitor::ZwpKeyboardShortcutsInhibitorV1, ()> for Probe {
     fn event(
         probe: &mut Self,

@@ -248,6 +248,10 @@ impl State {
     }
 
     pub(super) fn remove_window(&mut self, surface: &ObjectId) {
+        let restore = self
+            .windows
+            .get(surface)
+            .and_then(|window| self.focused_parent(window));
         self.retire_foreign_toplevel(surface);
         if let Some(window) = self.windows.get(surface) {
             let owner = window.id.clone();
@@ -262,13 +266,16 @@ impl State {
             self.cancel_keyboard();
         }
         if let Some(window) = self.windows.remove(surface) {
+            self.dialog_focus_dirty = true;
             self.placement_update = true;
             self.stacking.retain(|id| id != &window.id);
             self.reparent_children(&window.id, window.parent);
         }
+        self.restore_parent_focus(restore);
     }
 
     fn reparent_children(&mut self, removed: &WindowId, parent: Option<WindowId>) {
+        self.dialog_focus_dirty = true;
         let parent_surface = parent.as_ref().and_then(|id| {
             self.windows
                 .get(&id.surface)
@@ -304,6 +311,10 @@ impl State {
     }
 
     pub(super) fn commit_window(&mut self, surface: &WlSurface) -> bool {
+        let restore = self
+            .windows
+            .get(&surface.id())
+            .and_then(|window| self.focused_parent(window));
         let Some(window) = self.windows.get_mut(&surface.id()) else {
             return false;
         };
@@ -316,6 +327,7 @@ impl State {
         } && with_renderer_surface_state(surface, |state| state.buffer().is_some())
             .unwrap_or(false);
         if was_mapped != window.mapped {
+            self.dialog_focus_dirty = true;
             self.placement_update = true;
             if window.mapped {
                 self.mapping_sequence = self
@@ -362,6 +374,9 @@ impl State {
         let changed = self.windows[&surface.id()].mapped != was_mapped;
         if changed {
             self.refresh_minimized_branch(&surface.id());
+        }
+        if changed && was_mapped {
+            self.restore_parent_focus(restore);
         }
         changed
     }
@@ -414,6 +429,7 @@ impl XdgShellHandler for State {
         if !native.wl_surface().is_alive() {
             return;
         }
+        self.dialog_focus_dirty = true;
         let parent = native.parent().and_then(|surface| {
             self.windows
                 .get(&surface.id())

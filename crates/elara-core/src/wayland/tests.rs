@@ -33,6 +33,7 @@ use wayland_protocols::{
         viewporter::client::{wp_viewport, wp_viewporter},
     },
     xdg::{
+        dialog::v1::client::{xdg_dialog_v1, xdg_wm_dialog_v1},
         foreign::zv2::client::{zxdg_exporter_v2, zxdg_importer_v2},
         shell::client::xdg_wm_base,
     },
@@ -65,6 +66,7 @@ struct Probe {
     viewporter: Option<wp_viewporter::WpViewporter>,
     fractional_scale: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     xdg: Option<xdg_wm_base::XdgWmBase>,
+    dialogs: Option<xdg_wm_dialog_v1::XdgWmDialogV1>,
     xdg_exporter: Option<zxdg_exporter_v2::ZxdgExporterV2>,
     xdg_importer: Option<zxdg_importer_v2::ZxdgImporterV2>,
     seat: Option<wl_seat::WlSeat>,
@@ -268,6 +270,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                     state.cursor_shapes = Some(registry.bind(name, 2, qh, ()));
                 }
                 "xdg_wm_base" => state.xdg = Some(registry.bind(name, 7, qh, ())),
+                "xdg_wm_dialog_v1" => {
+                    assert_eq!(version, 1);
+                    state.dialogs = Some(registry.bind(name, 1, qh, ()));
+                }
                 "zxdg_exporter_v2" => {
                     assert_eq!(version, 1);
                     state.xdg_exporter = Some(registry.bind(name, 1, qh, ()));
@@ -555,6 +561,8 @@ delegate_noop!(Probe: wp_viewporter::WpViewporter);
 delegate_noop!(Probe: wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1);
 delegate_noop!(Probe: wp_commit_timing_manager_v1::WpCommitTimingManagerV1);
 delegate_noop!(Probe: wp_commit_timer_v1::WpCommitTimerV1);
+delegate_noop!(Probe: xdg_wm_dialog_v1::XdgWmDialogV1);
+delegate_noop!(Probe: xdg_dialog_v1::XdgDialogV1);
 delegate_noop!(Probe: wp_fifo_manager_v1::WpFifoManagerV1);
 delegate_noop!(Probe: wp_fifo_v1::WpFifoV1);
 delegate_noop!(Probe: wp_viewport::WpViewport);

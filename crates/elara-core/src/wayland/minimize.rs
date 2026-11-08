@@ -95,6 +95,7 @@ impl State {
         if changes.is_empty() {
             return;
         }
+        self.dialog_focus_dirty = true;
         // Publish eligibility for the whole branch before any focus or grab
         // cleanup can attempt to restore a descendant.
         for (id, hidden) in &changes {
