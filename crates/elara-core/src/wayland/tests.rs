@@ -29,7 +29,10 @@ use wayland_protocols::{
         keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1 as shortcut_manager,
         viewporter::client::{wp_viewport, wp_viewporter},
     },
-    xdg::shell::client::xdg_wm_base,
+    xdg::{
+        foreign::zv2::client::{zxdg_exporter_v2, zxdg_importer_v2},
+        shell::client::xdg_wm_base,
+    },
 };
 
 use super::*;
@@ -56,6 +59,8 @@ struct Probe {
     viewporter: Option<wp_viewporter::WpViewporter>,
     fractional_scale: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     xdg: Option<xdg_wm_base::XdgWmBase>,
+    xdg_exporter: Option<zxdg_exporter_v2::ZxdgExporterV2>,
+    xdg_importer: Option<zxdg_importer_v2::ZxdgImporterV2>,
     seat: Option<wl_seat::WlSeat>,
     seat_global: Option<u32>,
     cursor_shapes: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
@@ -245,6 +250,14 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                     state.cursor_shapes = Some(registry.bind(name, 2, qh, ()));
                 }
                 "xdg_wm_base" => state.xdg = Some(registry.bind(name, 7, qh, ())),
+                "zxdg_exporter_v2" => {
+                    assert_eq!(version, 1);
+                    state.xdg_exporter = Some(registry.bind(name, 1, qh, ()));
+                }
+                "zxdg_importer_v2" => {
+                    assert_eq!(version, 1);
+                    state.xdg_importer = Some(registry.bind(name, 1, qh, ()));
+                }
                 "wl_seat" => {
                     state.seat_global = Some(name);
                     state.seat = Some(registry.bind(name, 9, qh, ()));

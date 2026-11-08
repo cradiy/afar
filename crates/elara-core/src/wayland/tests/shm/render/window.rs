@@ -27,6 +27,7 @@ mod session_lock;
 mod shortcut_inhibit;
 mod toplevel_management;
 mod touch;
+mod xdg_foreign;
 
 #[derive(Default)]
 struct Events {

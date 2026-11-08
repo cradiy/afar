@@ -95,7 +95,7 @@ impl Canvas {
     }
 }
 
-fn solid(client: &TestClient, size: (i32, i32), color: u32) -> TestBuffer {
+pub(super) fn solid(client: &TestClient, size: (i32, i32), color: u32) -> TestBuffer {
     let buffer = client.buffer(size.0, size.1, wl_shm::Format::Xrgb8888);
     write_pixels(&buffer.file, 0, &vec![color; (size.0 * size.1) as usize]);
     buffer

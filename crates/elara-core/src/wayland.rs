@@ -39,6 +39,7 @@ use smithay::{
         keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState,
         shell::xdg::XdgShellState,
         shm::{ShmHandler, ShmState},
+        xdg_foreign::{XdgForeignHandler, XdgForeignState},
     },
 };
 
@@ -205,6 +206,7 @@ impl WaylandServer {
             ),
             foreign_toplevels: foreign_toplevel::Toplevels::new(&display.handle())
                 .map_err(InitError::Io)?,
+            xdg_foreign: XdgForeignState::new::<State>(&display.handle()),
             management: toplevel_management::Management::new(&display.handle()),
             _output_manager: smithay::wayland::output::OutputManagerState::new_with_xdg_output::<
                 State,
@@ -454,6 +456,7 @@ struct State {
     shm: ShmState,
     xdg_shell: XdgShellState,
     foreign_toplevels: foreign_toplevel::Toplevels,
+    xdg_foreign: XdgForeignState,
     management: toplevel_management::Management,
     xwayland_shell: Option<smithay::wayland::xwayland_shell::XWaylandShellState>,
     xwm: Option<smithay::xwayland::X11Wm>,
@@ -610,6 +613,12 @@ impl ShmHandler for State {
 
 impl BufferHandler for State {
     fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
+}
+
+impl XdgForeignHandler for State {
+    fn xdg_foreign_state(&mut self) -> &mut XdgForeignState {
+        &mut self.xdg_foreign
+    }
 }
 
 fn post_no_memory(
