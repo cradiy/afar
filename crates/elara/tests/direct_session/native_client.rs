@@ -130,14 +130,24 @@ pub(super) fn run(socket: &Path, directory: &Path) {
                     line.contains("zwp_input_method_keyboard_grab_v2") && line.contains(".keymap(")
                 })
     });
-    let resize_start = fs::read_to_string(&log).unwrap().len();
+    let trace = fs::read_to_string(&log).unwrap();
+    let dimensions = trace
+        .lines()
+        .filter_map(|line| {
+            line.contains("zxdg_output_v1#").then_some(())?;
+            let (_, size) = line.split_once(".logical_size(")?;
+            Some(size.split_once(')')?.0.to_owned())
+        })
+        .next_back()
+        .expect("Kitty must receive the logical output size");
+    let configure = format!(".configure({dimensions},");
+    let buffer = format!(", {dimensions},");
+    let resize_start = trace.len();
     marker("KITTY_MAXIMIZE");
     wait(&mut program, &log, || {
         let trace = fs::read_to_string(&log).unwrap();
         let trace = &trace[resize_start..];
-        trace.contains(".configure(800, 600,")
-            && trace.contains(", 800, 600,")
-            && presented_frame(trace)
+        trace.contains(&configure) && trace.contains(&buffer) && presented_frame(trace)
     });
     let selection_start = fs::read_to_string(&log).unwrap().len();
     marker("KITTY_SELECT");
