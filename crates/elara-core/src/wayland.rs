@@ -46,6 +46,7 @@ use smithay::{
 
 mod activation;
 mod capture;
+mod commit_timing;
 mod data_device;
 mod dmabuf;
 mod foreign_toplevel;
@@ -176,6 +177,10 @@ impl WaylandServer {
             .map_err(InitError::Io)?;
         let idle = idle::Idle::new(&display.handle()).map_err(InitError::Io)?;
         transport.watch(idle.timer.as_fd()).map_err(InitError::Io)?;
+        let commit_timing = commit_timing::Timing::new().map_err(InitError::Io)?;
+        transport
+            .watch(commit_timing.timer.as_fd())
+            .map_err(InitError::Io)?;
         let mut seats = SeatState::new();
         let mut seat = seats.new_wl_seat(&display.handle(), "elara-seat0");
         let pointer = seat.add_pointer();
@@ -249,6 +254,7 @@ impl WaylandServer {
             input_serials: input_activity::InputSerials::default(),
             idle,
             capture: None,
+            commit_timing,
             dmabuf: dmabuf::DmabufIntegration::default(),
             syncobj,
             seat,
@@ -407,7 +413,8 @@ impl WaylandServer {
                 Err(error) => return Err(error),
             }
         }
-        self.resolve_acquires()
+        self.resolve_acquires()?;
+        self.resolve_timed_commits()
     }
 
     /// Resolves a backend identity, including its client and object generation.
@@ -489,6 +496,7 @@ struct State {
     input_serials: input_activity::InputSerials,
     idle: idle::Idle,
     capture: Option<capture::Capture>,
+    commit_timing: commit_timing::Timing,
     dmabuf: dmabuf::DmabufIntegration,
     syncobj: syncobj::SyncobjIntegration,
     seat: smithay::input::Seat<Self>,
@@ -568,6 +576,10 @@ impl CompositorHandler for State {
             surface,
             syncobj::block_acquire,
         );
+        smithay::wayland::compositor::add_pre_commit_hook::<Self, _>(
+            surface,
+            commit_timing::block_timestamp,
+        );
     }
 
     fn commit(&mut self, surface: &WlSurface) {
@@ -595,6 +607,7 @@ impl CompositorHandler for State {
     fn destroyed(&mut self, surface: &WlSurface) {
         self.idle.forget_inhibiting_surface(&surface.id());
         self.syncobj.retire_surface(surface);
+        self.commit_timing.retire_surface(surface);
         self.retire_output_surface(surface);
         self.surfaces.remove(&surface.id());
         self.remove_layer(&surface.id());

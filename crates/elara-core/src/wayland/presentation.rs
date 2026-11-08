@@ -52,6 +52,9 @@ impl WaylandServer {
             &self.display.handle(),
             clock as u32,
         ));
+        if clock == ClockId::Monotonic {
+            self.state.commit_timing.enable(&self.display.handle());
+        }
     }
 
     /// Take feedback after successful composition, before dispatching another

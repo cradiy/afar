@@ -18,6 +18,7 @@ use wayland_client::protocol::wl_output::Transform as ClientTransform;
 use super::*;
 
 mod cache;
+mod commit_timing;
 mod completion;
 mod frame;
 mod output;

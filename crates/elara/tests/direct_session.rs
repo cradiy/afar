@@ -292,6 +292,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                     assert_eq!(version, 1);
                     state.layers.viewporter = Some(registry.bind(name, 1, qh, ()));
                 }
+                "wp_commit_timing_manager_v1" => {
+                    assert_eq!(version, 1);
+                    state.layers.timing = Some(registry.bind(name, 1, qh, ()));
+                }
                 "xdg_wm_base" => state.xdg = Some(registry.bind(name, 7, qh, ())),
                 "xdg_activation_v1" => state.activation = Some(registry.bind(name, 1, qh, ())),
                 "wp_cursor_shape_manager_v1" => {
@@ -774,7 +778,7 @@ fn main() {
         thread::sleep(Duration::from_millis(2));
     }
     println!(
-        "native session: trusted layer shell and output capture pixels, cursor options, presentation timestamps and remapping passed"
+        "native session: trusted layer shell, timed single-pixel content and output capture pixels, cursor options, presentation timestamps and remapping passed"
     );
     let connection =
         Connection::from_socket(UnixStream::connect(&wayland_socket).unwrap()).unwrap();

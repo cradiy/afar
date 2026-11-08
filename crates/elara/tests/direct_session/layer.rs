@@ -1,5 +1,6 @@
 use super::*;
 use wayland_protocols::wp::{
+    commit_timing::v1::client::{wp_commit_timer_v1, wp_commit_timing_manager_v1},
     single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1 as pixels,
     viewporter::client::{wp_viewport, wp_viewporter},
 };
@@ -12,12 +13,15 @@ pub(super) struct Layers {
     pub manager: Option<shell::ZwlrLayerShellV1>,
     pub pixels: Option<pixels::WpSinglePixelBufferManagerV1>,
     pub viewporter: Option<wp_viewporter::WpViewporter>,
+    pub timing: Option<wp_commit_timing_manager_v1::WpCommitTimingManagerV1>,
     configures: Vec<(u32, u32, u32)>,
 }
 delegate_noop!(Probe: shell::ZwlrLayerShellV1);
 delegate_noop!(Probe: pixels::WpSinglePixelBufferManagerV1);
 delegate_noop!(Probe: wp_viewporter::WpViewporter);
 delegate_noop!(Probe: wp_viewport::WpViewport);
+delegate_noop!(Probe: wp_commit_timing_manager_v1::WpCommitTimingManagerV1);
+delegate_noop!(Probe: wp_commit_timer_v1::WpCommitTimerV1);
 impl Dispatch<layer::ZwlrLayerSurfaceV1, ()> for Probe {
     fn event(
         state: &mut Self,
@@ -111,11 +115,41 @@ pub(super) fn client() {
             .as_ref()
             .unwrap()
             .feedback(&surface, &qh, id);
+        let deadline = if round == 2 {
+            let timer = state
+                .layers
+                .timing
+                .as_ref()
+                .unwrap()
+                .get_timer(&surface, &qh, ());
+            let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+            let deadline =
+                Duration::new(now.tv_sec as u64, now.tv_nsec as u32) + Duration::from_millis(100);
+            timer.set_timestamp(
+                (deadline.as_secs() >> 32) as u32,
+                deadline.as_secs() as u32,
+                deadline.subsec_nanos(),
+            );
+            // Pending constraints survive destroying the controller before commit.
+            timer.destroy();
+            Some(deadline)
+        } else {
+            None
+        };
         surface.commit();
         until(&connection, &mut queue, &mut state, |state| {
             state.frames > frames && state.presented.contains_key(&id)
         });
         let (time, refresh, sequence, flags) = state.presented[&id];
+        if let Some(deadline) = deadline {
+            assert!(
+                time >= deadline,
+                "KMS presented a timed commit before its deadline"
+            );
+            println!(
+                "native session: timed single-pixel content reached KMS after its deadline without client wakeups"
+            );
+        }
         assert!(refresh > 0 && sequence > 0);
         assert!(flags.contains(
             wp_presentation_feedback::Kind::Vsync | wp_presentation_feedback::Kind::HwCompletion
