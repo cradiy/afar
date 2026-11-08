@@ -1,40 +1,35 @@
 use smithay::wayland::{
-    compositor::with_states,
-    fractional_scale::{
-        FractionalScaleHandler, FractionalScaleStateUserData, with_fractional_scale,
-    },
+    compositor::{send_surface_state, with_states},
+    fractional_scale::{FractionalScaleHandler, FractionalScaleStateUserData},
 };
 
-use super::{State, WlSurface};
+use super::{State, Transform, WlSurface};
 
 impl State {
-    fn output_scale(&self) -> Option<f64> {
-        self.output.as_ref().map(|output| {
-            // Compare the wire value, so sub-unit host changes do not repeat events.
-            (output.configuration.scale * 120.0).round() / 120.0
-        })
-    }
-
-    pub(super) fn refresh_fractional_scales(&self) {
-        let Some(scale) = self.output_scale() else {
+    pub(super) fn refresh_surface_scale(&self, surface: &WlSurface) {
+        let Some(output) = &self.output else {
             return;
         };
+        let scale = output.configuration.scale;
+        with_states(surface, |states| {
+            send_surface_state(surface, states, scale.ceil() as i32, Transform::Normal);
+            if let Some(data) = states.data_map.get::<FractionalScaleStateUserData>() {
+                // Compare the wire value, so sub-unit host changes do not repeat events.
+                data.borrow_mut()
+                    .set_preferred_scale((scale * 120.0).round() / 120.0);
+            }
+        });
+    }
+
+    pub(super) fn refresh_surface_scales(&self) {
         for surface in self.surfaces.values() {
-            with_states(surface, |states| {
-                if let Some(data) = states.data_map.get::<FractionalScaleStateUserData>() {
-                    data.borrow_mut().set_preferred_scale(scale);
-                }
-            });
+            self.refresh_surface_scale(surface);
         }
     }
 }
 
 impl FractionalScaleHandler for State {
     fn new_fractional_scale(&mut self, surface: WlSurface) {
-        if let Some(scale) = self.output_scale() {
-            with_states(&surface, |states| {
-                with_fractional_scale(states, |state| state.set_preferred_scale(scale));
-            });
-        }
+        self.refresh_surface_scale(&surface);
     }
 }

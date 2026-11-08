@@ -252,7 +252,7 @@ impl WaylandServer {
     fn refresh_output_configuration(&mut self) {
         self.state.arrange_layers();
         self.state.configure_lock_surface();
-        self.state.refresh_fractional_scales();
+        self.state.refresh_surface_scales();
         self.state.reconfigure_window_modes();
         self.state.refresh_all_popups();
         self.state.refresh_input_popup();

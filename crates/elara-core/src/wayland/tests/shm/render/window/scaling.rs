@@ -2,6 +2,8 @@ use super::*;
 use crate::wayland::{OutputConfiguration, WindowMode};
 use smithay::backend::input::InputTime;
 
+mod preferred;
+
 const RED: u32 = 0xffff0000;
 const BLUE: u32 = 0xff0000ff;
 const GREEN: u32 = 0xff00ff00;

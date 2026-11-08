@@ -154,7 +154,7 @@ impl std::error::Error for InitError {
 }
 
 impl WaylandServer {
-    /// Registers compositor v5, subcompositor v1, SHM v2 with the two required
+    /// Registers compositor v6, subcompositor v1, SHM v2 with the two required
     /// formats, and stable xdg-shell v7. Toplevels support maximize and fullscreen;
     /// popups require an eligible parent and an output. Explicit popup grabs
     /// require an authorized seat input serial and parent chain. Seat v9 (elara-seat0) has
@@ -199,7 +199,7 @@ impl WaylandServer {
             )
             .map_err(InitError::Keyboard)?;
         let state = State {
-            compositor: CompositorState::new::<State>(&display.handle()),
+            compositor: CompositorState::new_v6::<State>(&display.handle()),
             shm: ShmState::new::<State>(&display.handle(), []),
             _single_pixel: SinglePixelBufferState::new::<State>(&display.handle()),
             _alpha_modifier: AlphaModifierState::new::<State>(&display.handle()),
@@ -585,6 +585,7 @@ impl CompositorHandler for State {
 
     fn new_surface(&mut self, surface: &WlSurface) {
         self.surfaces.insert(surface.id(), surface.clone());
+        self.refresh_surface_scale(surface);
         smithay::wayland::compositor::add_pre_commit_hook::<Self, _>(
             surface,
             dmabuf::block_unverified_buffer,

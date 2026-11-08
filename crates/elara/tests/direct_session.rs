@@ -292,7 +292,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                 "wl_output" => {
                     state.lock_test.output = Some(registry.bind(name, 4, qh, ()));
                 }
-                "wl_compositor" => state.compositor = Some(registry.bind(name, 5, qh, ())),
+                "wl_compositor" => {
+                    assert_eq!(version, 6);
+                    state.compositor = Some(registry.bind(name, 6, qh, ()));
+                }
                 "wl_subcompositor" => state.subcompositor = Some(registry.bind(name, 1, qh, ())),
                 "wp_alpha_modifier_v1" => {
                     assert_eq!(version, 1);
