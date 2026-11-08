@@ -5,6 +5,7 @@ use smithay::{
     wayland::selection::{
         SelectionHandler,
         data_device::{DataDeviceHandler, DataDeviceState, set_data_device_focus},
+        ext_data_control::{DataControlHandler, DataControlState},
         primary_selection::{PrimarySelectionHandler, PrimarySelectionState, set_primary_focus},
     },
 };
@@ -16,6 +17,7 @@ mod drag;
 pub(super) struct DataDevice {
     state: DataDeviceState,
     primary: PrimarySelectionState,
+    control: DataControlState,
     display: DisplayHandle,
     pub drag: Option<drag::Drag>,
     pub cancel_key: bool,
@@ -24,11 +26,18 @@ pub(super) struct DataDevice {
 
 impl DataDevice {
     pub fn new(display: &DisplayHandle) -> Self {
+        let primary = PrimarySelectionState::new_with_filter::<State, _>(display, |client| {
+            client.get_data::<super::ClientState>().is_some()
+        });
+        let control = DataControlState::new::<State, _>(
+            display,
+            Some(&primary),
+            super::ClientState::is_shell,
+        );
         Self {
             state: DataDeviceState::new::<State>(display),
-            primary: PrimarySelectionState::new_with_filter::<State, _>(display, |client| {
-                client.get_data::<super::ClientState>().is_some()
-            }),
+            primary,
+            control,
             display: display.clone(),
             drag: None,
             cancel_key: false,
@@ -48,6 +57,12 @@ impl State {
 
 impl SelectionHandler for State {
     type SelectionUserData = ();
+}
+
+impl DataControlHandler for State {
+    fn data_control_state(&mut self) -> &mut DataControlState {
+        &mut self.data_device.control
+    }
 }
 
 impl DataDeviceHandler for State {

@@ -8,6 +8,7 @@ use wayland_client::{
     protocol::{wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source},
 };
 
+mod control;
 mod primary;
 mod touch;
 

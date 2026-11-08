@@ -82,14 +82,14 @@ impl Dispatch<Source, SourceLog> for Probe {
     }
 }
 
-struct Primary {
+pub(super) struct Primary {
     manager: Manager,
-    device: Device,
-    log: PrimaryLog,
+    pub(super) device: Device,
+    pub(super) log: PrimaryLog,
 }
 
 impl Primary {
-    fn bind(app: &mut App, server: &mut WaylandServer) -> Self {
+    pub(super) fn bind(app: &mut App, server: &mut WaylandServer) -> Self {
         let manager = ManagerSlot::default();
         app.client
             .connection
@@ -111,7 +111,7 @@ impl Primary {
         }
     }
 
-    fn source(&self, app: &App, mimes: &[&str]) -> (Source, SourceLog) {
+    pub(super) fn source(&self, app: &App, mimes: &[&str]) -> (Source, SourceLog) {
         let log = SourceLog::default();
         let source = self
             .manager
@@ -122,12 +122,12 @@ impl Primary {
         (source, log)
     }
 
-    fn offer(&self) -> Offer {
+    pub(super) fn offer(&self) -> Offer {
         self.log.lock().unwrap().clone().unwrap()
     }
 }
 
-fn receive(offer: &Offer, mime: &str) -> UnixStream {
+pub(super) fn receive(offer: &Offer, mime: &str) -> UnixStream {
     let (reader, writer) = UnixStream::pair().unwrap();
     reader
         .set_read_timeout(Some(Duration::from_secs(2)))
