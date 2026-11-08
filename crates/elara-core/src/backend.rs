@@ -22,6 +22,7 @@ mod completion;
 mod device;
 mod devices;
 mod direct;
+mod direct_device;
 mod discovery;
 mod gbm;
 mod kms;
@@ -32,6 +33,7 @@ pub use completion::{FrameCompletion, UnexportableFrame};
 pub use device::{DeviceAllocator, DeviceRenderer, DeviceRendererError};
 pub use devices::{DrmDeviceEvent, DrmDeviceProbes, DrmDeviceSource};
 pub use direct::{DirectFrame, DirectFrameError, DirectOutput, DirectOutputError, DirectProgress};
+pub use direct_device::{DirectDevice, DirectDeviceError, DirectDeviceSource};
 pub use discovery::{
     CrtcAssignment, CrtcPlan, CrtcPlanError, CrtcUnavailable, CrtcUnavailableReason, DrmConnector,
     DrmConnectorChange, DrmOutputError, DrmOutputEvent, DrmOutputSnapshot, DrmOutputSource,

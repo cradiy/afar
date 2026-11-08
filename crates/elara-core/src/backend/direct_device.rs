@@ -1,0 +1,249 @@
+use std::{fmt, io, time::Duration};
+
+use smithay::{
+    backend::{
+        drm::{DrmDeviceNotifier, DrmEvent},
+        renderer::Color32F,
+        session::Event as SeatEvent,
+    },
+    reexports::{
+        calloop::{self, EventSource, Poll, PostAction, Readiness, Token, TokenFactory},
+        drm::control::{Mode, connector},
+    },
+    utils::DeviceFd,
+};
+
+use super::{
+    CrtcPlan, DeviceRenderer, DeviceRendererError, DirectFrame, DirectOutput, DirectOutputError,
+    DirectProgress, DrmOutputSnapshot, DrmProbe, DrmProbeKind, GbmFrame, KmsDevice, KmsError,
+    KmsEvent, KmsOutputId, KmsSource,
+};
+use crate::{composition::OutputGeometry, wayland::WaylandServer};
+
+#[derive(Debug)]
+pub enum DirectDeviceError {
+    Kms(KmsError),
+    Renderer(DeviceRendererError),
+    Output(DirectOutputError),
+    OutputConfigured,
+    NoOutput,
+}
+
+impl fmt::Display for DirectDeviceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Kms(error) => error.fmt(f),
+            Self::Renderer(error) => error.fmt(f),
+            Self::Output(error) => error.fmt(f),
+            Self::OutputConfigured => f.write_str("direct device already has a selected output"),
+            Self::NoOutput => f.write_str("direct device has no selected output"),
+        }
+    }
+}
+
+impl std::error::Error for DirectDeviceError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Kms(error) => Some(error),
+            Self::Renderer(error) => Some(error),
+            Self::Output(error) => Some(error),
+            Self::OutputConfigured | Self::NoOutput => None,
+        }
+    }
+}
+
+/// One selected output at desktop origin. Output retirement precedes KMS
+/// restoration, then renderer destruction. The seat source outlives this owner
+/// and any asynchronous discovery or GPU work retaining its device lease.
+pub struct DirectDevice {
+    output: Option<(KmsOutputId, DirectOutput)>,
+    kms: KmsDevice<GbmFrame>,
+    graphics: DeviceRenderer,
+}
+
+pub struct DirectDeviceSource {
+    device: DirectDevice,
+    notifier: DrmDeviceNotifier,
+}
+
+impl DirectDeviceSource {
+    /// fd comes from the seat; discovery and rendering share this open device.
+    pub fn new(fd: DeviceFd, probe: DrmProbe) -> Result<Self, DirectDeviceError> {
+        let kms = KmsSource::new(fd.clone(), probe).map_err(DirectDeviceError::Kms)?;
+        let graphics = DeviceRenderer::new(fd).map_err(DirectDeviceError::Renderer)?;
+        let (kms, notifier) = kms.into_parts();
+        Ok(Self {
+            device: DirectDevice {
+                output: None,
+                kms,
+                graphics,
+            },
+            notifier,
+        })
+    }
+
+    pub fn device(&self) -> &DirectDevice {
+        &self.device
+    }
+
+    pub fn device_mut(&mut self) -> &mut DirectDevice {
+        &mut self.device
+    }
+}
+
+impl DirectDevice {
+    /// Standard output metadata remains available without exposing mutable KMS
+    /// state that could bypass the device's admission and suspension ordering.
+    pub fn kms(&self) -> &KmsDevice<GbmFrame> {
+        &self.kms
+    }
+
+    pub fn configure_output(
+        &mut self,
+        snapshot: &DrmOutputSnapshot,
+        plan: &CrtcPlan,
+        connector: connector::Handle,
+        mode: Mode,
+        geometry: OutputGeometry,
+    ) -> Result<KmsOutputId, DirectDeviceError> {
+        if self.output.is_some() {
+            return Err(DirectDeviceError::OutputConfigured);
+        }
+        let id = self
+            .kms
+            .create_output(snapshot, plan, connector, mode)
+            .map_err(DirectDeviceError::Kms)?;
+        let output = match DirectOutput::new(&self.kms, &id, &mut self.graphics, geometry) {
+            Ok(output) => output,
+            Err(error) => {
+                self.kms
+                    .remove_output(&id)
+                    .map_err(DirectDeviceError::Kms)?;
+                return Err(DirectDeviceError::Output(DirectOutputError::Output(error)));
+            }
+        };
+        self.output = Some((id.clone(), output));
+        Ok(id)
+    }
+
+    pub fn remove_output(&mut self) -> Result<(), DirectDeviceError> {
+        let Some((id, output)) = &mut self.output else {
+            return Ok(());
+        };
+        output.close();
+        self.kms.remove_output(id).map_err(DirectDeviceError::Kms)?;
+        self.output = None;
+        Ok(())
+    }
+
+    /// Call synchronously from SeatSource, before it acknowledges disable.
+    /// Outstanding GPU work still retires through its completion source.
+    pub fn seat_event(&mut self, event: SeatEvent) -> Result<bool, DirectDeviceError> {
+        match event {
+            SeatEvent::PauseSession => {
+                if let Some((_, output)) = &mut self.output {
+                    output.suspend();
+                }
+                self.kms.pause();
+                Ok(false)
+            }
+            SeatEvent::ActivateSession => {
+                self.kms.activate().map_err(DirectDeviceError::Kms)?;
+                self.kms.probe().request(DrmProbeKind::Refresh);
+                Ok(self
+                    .output
+                    .as_mut()
+                    .is_some_and(|(_, output)| output.resume()))
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn request_update(&mut self) -> bool {
+        self.output
+            .as_mut()
+            .is_some_and(|(_, output)| output.request_update())
+    }
+
+    pub fn render(
+        &mut self,
+        server: &WaylandServer,
+        clear: Color32F,
+    ) -> Result<Option<DirectFrame>, DirectDeviceError> {
+        let (_, output) = self.output.as_mut().ok_or(DirectDeviceError::NoOutput)?;
+        output
+            .render(&self.kms, &mut self.graphics, server, clear)
+            .map_err(DirectDeviceError::Output)
+    }
+
+    pub fn gpu_ready(&mut self, frame: DirectFrame) -> Result<DirectProgress, DirectDeviceError> {
+        let Some((_, output)) = &mut self.output else {
+            // The output can disappear while its GPU completion is registered.
+            return Ok(DirectProgress::default());
+        };
+        output
+            .gpu_ready(frame, &mut self.kms)
+            .map_err(DirectDeviceError::Output)
+    }
+
+    pub fn kms_event(
+        &mut self,
+        event: KmsEvent,
+        server: &mut WaylandServer,
+        time: Duration,
+    ) -> Result<DirectProgress, DirectDeviceError> {
+        if let KmsEvent::Error(error) = event {
+            if let Some((_, output)) = &mut self.output {
+                output.close();
+            }
+            return Err(DirectDeviceError::Kms(error));
+        }
+        let Some((_, output)) = &mut self.output else {
+            return Ok(DirectProgress::default());
+        };
+        output
+            .kms_event(event, &mut self.kms, server, time)
+            .map_err(DirectDeviceError::Output)
+    }
+}
+
+impl EventSource for DirectDeviceSource {
+    type Event = KmsEvent;
+    type Metadata = DirectDevice;
+    type Ret = ();
+    type Error = io::Error;
+
+    fn process_events<F>(
+        &mut self,
+        readiness: Readiness,
+        token: Token,
+        mut callback: F,
+    ) -> Result<PostAction, io::Error>
+    where
+        F: FnMut(KmsEvent, &mut DirectDevice),
+    {
+        self.notifier
+            .process_events(readiness, token, |event, metadata| {
+                let event = match event {
+                    DrmEvent::VBlank(crtc) => self.device.kms.complete(
+                        crtc,
+                        metadata.expect("page flip events carry timing metadata"),
+                    ),
+                    DrmEvent::Error(error) => KmsEvent::Error(KmsError::Drm(error)),
+                };
+                callback(event, &mut self.device);
+            })
+    }
+
+    fn register(&mut self, poll: &mut Poll, factory: &mut TokenFactory) -> calloop::Result<()> {
+        self.notifier.register(poll, factory)
+    }
+
+    fn reregister(&mut self, poll: &mut Poll, factory: &mut TokenFactory) -> calloop::Result<()> {
+        self.notifier.reregister(poll, factory)
+    }
+
+    fn unregister(&mut self, poll: &mut Poll) -> calloop::Result<()> {
+        self.notifier.unregister(poll)
+    }
+}

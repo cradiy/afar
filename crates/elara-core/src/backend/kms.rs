@@ -403,7 +403,7 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
         Ok(())
     }
 
-    fn complete(&mut self, crtc: crtc::Handle, metadata: DrmEventMetadata) -> KmsEvent {
+    pub(super) fn complete(&mut self, crtc: crtc::Handle, metadata: DrmEventMetadata) -> KmsEvent {
         let Some(submission) = self.pending.get_mut(&crtc).and_then(Option::take) else {
             return KmsEvent::Error(KmsError::UnexpectedPageFlip(crtc));
         };
@@ -497,6 +497,10 @@ impl<F: KmsFramebuffer> KmsSource<F> {
     }
     pub fn device_mut(&mut self) -> &mut KmsDevice<F> {
         &mut self.device
+    }
+
+    pub(super) fn into_parts(self) -> (KmsDevice<F>, DrmDeviceNotifier) {
+        (self.device, self.notifier)
     }
 }
 

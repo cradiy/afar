@@ -1,4 +1,8 @@
 use std::io::{Read, Write};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use smithay::reexports::calloop::ping::make_ping;
@@ -90,9 +94,25 @@ fn requests_coalesce_without_losing_refresh_and_errors_keep_the_last_snapshot() 
 fn blocked_probe_allows_input_and_stop_retires_its_fd_before_notification() {
     let (mut parent, mut child) = control();
     let (device, mut observer) = UnixStream::pair().unwrap();
+    // A concurrent fork can inherit this socket until exec and delay EOF.
+    // Observe the worker's own lease retirement directly in its callback.
+    struct Lease {
+        device: Option<UnixStream>,
+        retired: Arc<AtomicBool>,
+    }
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            drop(self.device.take());
+            self.retired.store(true, Ordering::Release);
+        }
+    }
+    let retired = Arc::new(AtomicBool::new(false));
     let device = DeviceFd::with_owner(
         std::os::fd::OwnedFd::from(device.try_clone().unwrap()),
-        device,
+        Lease {
+            device: Some(device),
+            retired: retired.clone(),
+        },
     );
     observer.set_nonblocking(true).unwrap();
     let (probe, source) = DrmOutputSource::spawn(node(), move |_| {
@@ -102,7 +122,20 @@ fn blocked_probe_allows_input_and_stop_retires_its_fd_before_notification() {
         Ok(vec![connector(1)])
     })
     .unwrap();
-    let (mut event_loop, mut state) = observe(source);
+    let mut event_loop = EventLoop::try_new().unwrap();
+    event_loop
+        .handle()
+        .insert_source(source, move |event, snapshot, state: &mut Observed| {
+            if matches!(event, DrmOutputEvent::Stopped) {
+                assert!(
+                    retired.load(Ordering::Acquire),
+                    "worker notified before retiring its lease"
+                );
+            }
+            state.events.push((event, snapshot.clone()));
+        })
+        .unwrap();
+    let mut state = Observed::default();
     marker(&mut parent, b'B');
     let (input, input_source) = make_ping().unwrap();
     event_loop
@@ -128,7 +161,6 @@ fn blocked_probe_allows_input_and_stop_retires_its_fd_before_notification() {
     });
     assert_eq!(state.events.len(), 1);
     assert!(matches!(state.events[0].0, DrmOutputEvent::Stopped));
-    assert_eq!(observer.read(&mut [0]).unwrap(), 0);
 }
 
 #[test]

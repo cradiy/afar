@@ -31,6 +31,8 @@ use smithay::{
     utils::DeviceFd,
 };
 
+#[path = "kms_output/device.rs"]
+mod device;
 #[path = "kms_output/fixture.rs"]
 mod fixture;
 #[path = "kms_output/gbm.rs"]

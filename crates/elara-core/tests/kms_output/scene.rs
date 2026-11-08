@@ -218,7 +218,7 @@ impl NativeClient {
     }
 }
 
-fn gpu_complete(
+pub(super) fn gpu_complete(
     event_loop: &mut EventLoop<Observed>,
     observed: &mut Observed,
     frame: DirectFrame,
