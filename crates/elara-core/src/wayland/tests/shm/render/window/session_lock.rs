@@ -408,3 +408,98 @@ fn cached_power_state_cannot_confirm_a_lock_without_an_active_backend_clear() {
     assert!(!server.session_locked());
     assert_eq!(canvas.draw(&server).0, [0xffff0000; 32]);
 }
+
+#[test]
+fn lock_subsurface_hits_share_pointer_touch_and_render_coordinates_without_window_fallthrough() {
+    use super::touch;
+    let mut server = server();
+    server.state.set_touch_available(true);
+    let mut output = server.output_configuration().unwrap();
+    output.location = (10, 20).into();
+    server.configure_output(output);
+    let (mut normal, native, _image, id) = app(&mut server);
+    server.place_window(&id, (10, 20).into());
+    let (_normal_pointer, normal_pointer) = pointer::bind(&mut normal, &mut server);
+    let (_normal_touch, normal_touch) = touch::bind(&mut normal, &mut server);
+    let mut locker = Locker::new(&mut server);
+    locker.map(&mut server);
+    let child = locker
+        .client
+        .probe
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&locker.client.queue.handle(), Log::default());
+    let sub = locker.client.subsurface(&child, &locker.surface);
+    sub.set_position(1, 1);
+    let child_image = locker.client.buffer(2, 2, wl_shm::Format::Xrgb8888);
+    write_pixels(&child_image.file, 0, &[0xff123456; 4]);
+    child_image.attach(&child);
+    child.commit();
+    let empty = locker
+        .client
+        .probe
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_region(&locker.client.queue.handle(), ());
+    locker.surface.set_input_region(Some(&empty));
+    locker.surface.commit();
+    locker.client.sync(&mut server);
+    locker.confirm(&mut server);
+    normal.sync(&mut server);
+    pointer::take(&normal_pointer);
+    touch::take(&normal_touch);
+    let (_lock_pointer, lock_pointer) = pointer::bind(&mut locker.client, &mut server);
+    let (_lock_touch, lock_touch) = touch::bind(&mut locker.client, &mut server);
+    let point = (11.5, 21.5).into();
+    server.pointer_motion(point, InputTime::now());
+    server
+        .state
+        .touch_down(Some(0).into(), point, InputTime::now());
+    server.state.touch_frame();
+    locker.client.sync(&mut server);
+    normal.sync(&mut server);
+    let child_id = child.id().protocol_id();
+    assert!(pointer::take(&lock_pointer).iter().any(
+        |event| matches!(event, pointer::Event::Enter(surface, 0.5, 0.5, _) if *surface == child_id)
+    ));
+    assert!(
+        matches!(touch::take(&lock_touch).as_slice(), [touch::Event::Down(surface, 0, 0.5, 0.5, _), touch::Event::Frame] if *surface == child_id)
+    );
+    assert!(
+        server.window_under(point).is_none(),
+        "a lock hit must not select an underlying managed window"
+    );
+    let mut canvas = super::scene::Canvas::new((8, 4), (10, 20), 1.);
+    assert_eq!(canvas.draw(&server).0[9], 0xff123456);
+    touch::up(&mut server, 0);
+    server.state.touch_frame();
+    locker.client.sync(&mut server);
+    touch::take(&lock_touch);
+    let hole = (10.5, 20.5).into();
+    server.pointer_motion(hole, InputTime::now());
+    server
+        .state
+        .touch_down(Some(1).into(), hole, InputTime::now());
+    server.state.touch_frame();
+    locker.client.sync(&mut server);
+    normal.sync(&mut server);
+    assert_eq!(server.pointer_focus(), None);
+    assert!(touch::take(&lock_touch).is_empty());
+    assert!(pointer::take(&normal_pointer).is_empty());
+    assert!(touch::take(&normal_touch).is_empty());
+    touch::up(&mut server, 1);
+    server.state.touch_frame();
+    locker.unlock(&mut server);
+    server.pointer_motion(hole, InputTime::now());
+    server
+        .state
+        .touch_down(Some(2).into(), hole, InputTime::now());
+    server.state.touch_frame();
+    normal.sync(&mut server);
+    assert_eq!(server.window_under(hole).unwrap().window, id);
+    assert!(
+        matches!(touch::take(&normal_touch).as_slice(), [touch::Event::Down(surface, 2, 0.5, 0.5, _), touch::Event::Frame] if *surface == native.surface.id().protocol_id())
+    );
+}

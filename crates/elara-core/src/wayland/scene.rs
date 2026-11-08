@@ -14,7 +14,7 @@ use smithay::{
     wayland::{compositor::with_states, shell::xdg::SurfaceCachedState},
 };
 
-use super::{ObjectId, Resource, State, WaylandServer, Window, WindowId};
+use super::{ObjectId, Resource, State, WaylandServer, Window, WindowId, WlSurface};
 
 render_elements! {
     pub SceneElement<R> where R: ImportAll + ImportMem;
@@ -30,6 +30,14 @@ pub struct WindowHit {
     pub window: WindowId,
     pub surface: ObjectId,
     pub position: Point<f64, Logical>,
+}
+
+/// A scene hit owns its exact surface and desktop origin. Some input targets,
+/// such as lock surfaces, do not belong to a managed window.
+pub(super) struct SurfaceHit {
+    pub surface: WlSurface,
+    pub origin: Point<f64, Logical>,
+    pub window: Option<WindowId>,
 }
 
 impl Window {
@@ -220,8 +228,8 @@ impl WaylandServer {
         Ok(elements)
     }
 
-    /// Finds the frontmost placed surface whose committed input region contains
-    /// this desktop logical point. Visual opacity does not imply input coverage.
+    /// Finds the managed window associated with the frontmost input hit.
+    /// Visual opacity does not imply input coverage.
     pub fn window_under(&self, point: Point<f64, Logical>) -> Option<WindowHit> {
         self.state.window_under(point)
     }
@@ -235,51 +243,48 @@ impl State {
             .map(|id| &self.windows[&id.surface])
     }
     pub(super) fn window_under(&self, point: Point<f64, Logical>) -> Option<WindowHit> {
-        if self.session_lock.active() {
-            return None;
-        }
-        for window in self.stacked_windows() {
-            if let Some((popup, origin)) = self.input_popup_for_window(&window.id)
-                && let Some((surface, offset)) = under_from_surface_tree(
-                    popup,
+        let hit = self.surface_under(point)?;
+        Some(WindowHit {
+            window: hit.window?,
+            surface: hit.surface.id(),
+            position: point - hit.origin,
+        })
+    }
+
+    pub(super) fn surface_under(&self, point: Point<f64, Logical>) -> Option<SurfaceHit> {
+        let hit_tree =
+            |root: &WlSurface, origin: Point<f64, Logical>, window: Option<&WindowId>| {
+                under_from_surface_tree(
+                    root,
                     point - origin,
                     (0, 0),
                     WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE,
                 )
+                .map(|(surface, offset)| SurfaceHit {
+                    surface,
+                    origin: origin + offset.to_f64(),
+                    window: window.cloned(),
+                })
+            };
+        if self.session_lock.active() {
+            let surface = self.lock_surface()?;
+            let origin = self.output.as_ref()?.configuration.location.to_f64();
+            return hit_tree(surface.wl_surface(), origin, None);
+        }
+        for window in self.stacked_windows() {
+            if let Some((popup, origin)) = self.input_popup_for_window(&window.id)
+                && let Some(hit) = hit_tree(popup, origin, Some(&window.id))
             {
-                return Some(WindowHit {
-                    window: window.id.clone(),
-                    surface: surface.id(),
-                    position: point - origin - offset.to_f64(),
-                });
+                return Some(hit);
             }
             for (popup, origin) in self.scene_popups(&window.id) {
-                let point = point - origin;
-                if let Some((surface, origin)) = under_from_surface_tree(
-                    popup.native.wl_surface(),
-                    point,
-                    (0, 0),
-                    WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE,
-                ) {
-                    return Some(WindowHit {
-                        window: window.id.clone(),
-                        surface: surface.id(),
-                        position: point - origin.to_f64(),
-                    });
+                if let Some(hit) = hit_tree(popup.native.wl_surface(), origin, Some(&window.id)) {
+                    return Some(hit);
                 }
             }
-            let local_point = point - window.surface_origin();
-            if let Some((surface, origin)) = under_from_surface_tree(
-                window.surface(),
-                local_point,
-                (0, 0),
-                WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE,
-            ) {
-                return Some(WindowHit {
-                    window: window.id.clone(),
-                    surface: surface.id(),
-                    position: local_point - origin.to_f64(),
-                });
+            if let Some(hit) = hit_tree(window.surface(), window.surface_origin(), Some(&window.id))
+            {
+                return Some(hit);
             }
             if window.mode.backdrop.is_some()
                 && self

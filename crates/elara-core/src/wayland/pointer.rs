@@ -333,27 +333,9 @@ impl State {
                 let origin = self.surface_origin(&surface).unwrap();
                 (surface, origin)
             })
-        } else if self.session_lock.active() {
-            self.lock_surface().and_then(|surface| {
-                let origin = self
-                    .output
-                    .as_ref()
-                    .unwrap()
-                    .configuration
-                    .location
-                    .to_f64();
-                smithay::desktop::utils::under_from_surface_tree(
-                    surface.wl_surface(),
-                    location - origin,
-                    (0, 0),
-                    smithay::desktop::WindowSurfaceType::TOPLEVEL
-                        | smithay::desktop::WindowSurfaceType::SUBSURFACE,
-                )
-                .map(|(surface, offset)| (surface, origin + offset.to_f64()))
-            })
         } else {
-            self.window_under(location)
-                .map(|hit| (self.surfaces[&hit.surface].clone(), location - hit.position))
+            self.surface_under(location)
+                .map(|hit| (hit.surface, hit.origin))
         }
         .filter(|(surface, _)| self.popup_pointer_allowed(&surface.id()));
         let same = old.as_ref() == focus.as_ref().map(|(surface, _)| surface);

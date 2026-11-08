@@ -2,7 +2,6 @@ use std::collections::HashMap;
 
 use smithay::{
     backend::input::{InputTime, TouchSlot},
-    desktop::{WindowSurfaceType, utils::under_from_surface_tree},
     input::touch::{DownEvent, MotionEvent, TouchHandle, UpEvent},
     reexports::input::Device,
     utils::{Logical, Point, SERIAL_COUNTER, Serial},
@@ -58,22 +57,13 @@ impl State {
         }
     }
 
-    pub(super) fn touch_focus(&self, location: Point<f64, Logical>) -> Option<WlSurface> {
+    pub(super) fn touch_focus(
+        &self,
+        location: Point<f64, Logical>,
+    ) -> Option<super::scene::SurfaceHit> {
         self.output.as_ref()?;
-        let surface = if self.session_lock.active() {
-            let output = &self.output.as_ref().unwrap().configuration;
-            under_from_surface_tree(
-                self.lock_surface()?.wl_surface(),
-                location - output.location.to_f64(),
-                (0, 0),
-                WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE,
-            )
-            .map(|(surface, _)| surface)
-        } else {
-            self.window_under(location)
-                .map(|hit| self.surfaces[&hit.surface].clone())
-        }?;
-        self.popup_pointer_allowed(&surface.id()).then_some(surface)
+        self.surface_under(location)
+            .filter(|hit| self.popup_pointer_allowed(&hit.surface.id()))
     }
 
     pub(super) fn touch_down(
@@ -91,9 +81,9 @@ impl State {
             return;
         };
         if self.touch.contacts.is_empty() {
-            self.touch.target = self.touch_focus(location).map(|surface| Target {
-                origin: self.surface_origin(&surface).unwrap(),
-                surface,
+            self.touch.target = self.touch_focus(location).map(|hit| Target {
+                origin: hit.origin,
+                surface: hit.surface,
             });
             if self.touch.target.is_none() && self.popup_grab.is_some() {
                 self.dismiss_popup_grab();
