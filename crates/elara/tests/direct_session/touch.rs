@@ -331,12 +331,24 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Probe {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let xdg_toplevel::Event::ConfigureBounds { width, height } = event {
+            state
+                .window_bounds
+                .insert(toplevel.id().protocol_id(), (width, height));
+            return;
+        }
         if let xdg_toplevel::Event::Configure {
             width,
             height,
             states,
         } = event
         {
+            assert!(
+                state
+                    .window_bounds
+                    .contains_key(&toplevel.id().protocol_id()),
+                "toplevel configure arrived before its bounds"
+            );
             let suspended =
                 states.as_chunks::<4>().0.iter().any(|bytes| {
                     u32::from_ne_bytes(*bytes) == xdg_toplevel::State::Suspended as u32

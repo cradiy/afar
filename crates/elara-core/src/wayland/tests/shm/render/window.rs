@@ -5,6 +5,7 @@ use super::*;
 
 mod activation;
 mod alpha_modifier;
+mod bounds;
 mod capture;
 mod data_device;
 mod dialog;
@@ -40,6 +41,7 @@ struct Events {
     sizes: Vec<(i32, i32)>,
     states: Vec<Vec<u8>>,
     capabilities: Vec<Vec<u8>>,
+    bounds: Vec<(usize, i32, i32)>,
     closes: usize,
     dismissed: usize,
 }
@@ -106,7 +108,10 @@ impl Dispatch<xdg_toplevel::XdgToplevel, SharedEvents> for Probe {
                 events.capabilities.push(capabilities)
             }
             xdg_toplevel::Event::Close => events.closes += 1,
-            xdg_toplevel::Event::ConfigureBounds { .. } => (),
+            xdg_toplevel::Event::ConfigureBounds { width, height } => {
+                let count = events.sizes.len();
+                events.bounds.push((count, width, height));
+            }
             _ => panic!("unexpected toplevel event"),
         }
     }

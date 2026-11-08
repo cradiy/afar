@@ -288,11 +288,11 @@ impl WaylandServer {
         };
         self.state.close_layers();
         self.state.output_power.removed();
-        self.state.refresh_window_suspensions();
         self.state.refresh_output_captures();
         self.state.activation.clear();
         self.state.input_serials.clear();
         self.state.remove_window_modes_output();
+        self.state.refresh_window_suspensions();
         self.state.refresh_managed_outputs();
         self.state.refresh_input_popup();
         output.output.leave_all();

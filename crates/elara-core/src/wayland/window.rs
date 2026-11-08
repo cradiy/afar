@@ -227,6 +227,22 @@ impl WaylandServer {
 }
 
 impl State {
+    pub(super) fn prepare_toplevel_bounds(&self, native: &ToplevelSurface) -> bool {
+        if native.xdg_toplevel().version() < 4 {
+            return false;
+        }
+        let bounds = self
+            .layers
+            .work_area
+            .map(|area| area.size)
+            .filter(|size| size.w > 0 && size.h > 0);
+        native.with_pending_state(|state| {
+            let changed = state.bounds != bounds;
+            state.bounds = bounds;
+            changed
+        })
+    }
+
     pub(super) fn window(&self, id: &WindowId) -> Option<&Window> {
         self.windows
             .get(&id.surface)
@@ -343,6 +359,7 @@ impl State {
             && let Some(native) = window.native().cloned()
             && !native.is_initial_configure_sent()
         {
+            self.prepare_toplevel_bounds(&native);
             self.refresh_window_suspension(&self.windows[&surface.id()]);
             let serial = native.send_configure();
             self.initial_mode_configure(surface, serial);

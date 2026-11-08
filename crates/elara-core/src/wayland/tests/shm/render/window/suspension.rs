@@ -236,10 +236,8 @@ fn initial_and_remapped_roles_obey_suspension_without_early_configures_or_new_st
         server.publish_output(OutputDescription::nested(), configuration());
         client.sync(&mut server);
         assert_suspended(&native, false);
-        assert_eq!(
-            native.events.lock().unwrap().serials.len(),
-            if version >= 6 { 2 } else { 1 }
-        );
+        assert_eq!(native.events.lock().unwrap().serials.len(), 2);
+        assert_eq!(native.events.lock().unwrap().bounds, [(0, 0, 0), (1, 8, 4)]);
         native.xdg.ack_configure(old);
         let image = pixels(&client, 4);
         image.attach(&native.surface);

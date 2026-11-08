@@ -187,6 +187,8 @@ struct Probe {
     idle: idle::Idle,
     power: output_power::Power,
     lock_test: session_lock::LockState,
+    output_mode: Option<(i32, i32)>,
+    window_bounds: HashMap<u32, (i32, i32)>,
     compositor: Option<wl_compositor::WlCompositor>,
     subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     shm: Option<wl_shm::WlShm>,
@@ -412,7 +414,27 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Probe {
     }
 }
 delegate_noop!(Probe: xdg_activation_v1::XdgActivationV1);
-delegate_noop!(Probe: ignore wl_output::WlOutput);
+impl Dispatch<wl_output::WlOutput, ()> for Probe {
+    fn event(
+        state: &mut Self,
+        _: &wl_output::WlOutput,
+        event: wl_output::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Mode {
+            flags: wayland_client::WEnum::Value(flags),
+            width,
+            height,
+            ..
+        } = event
+            && flags.contains(wl_output::Mode::Current)
+        {
+            state.output_mode = Some((width, height));
+        }
+    }
+}
 delegate_noop!(Probe: zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1);
 impl Dispatch<zwp_relative_pointer_v1::ZwpRelativePointerV1, ()> for Probe {
     fn event(
@@ -840,6 +862,13 @@ fn main() {
         until(&connection, &mut queue, &mut state, |state| {
             state.configured.contains(&id)
         });
+        assert_eq!(
+            state
+                .window_bounds
+                .get(&toplevel.id().protocol_id())
+                .copied(),
+            state.output_mode
+        );
         let mut file = File::from(memfd_create("native-session", MemfdFlags::CLOEXEC).unwrap());
         let bytes: Vec<_> = std::iter::repeat_n(color.to_ne_bytes(), 64 * 64)
             .flatten()
@@ -868,6 +897,9 @@ fn main() {
     until(&connection, &mut queue, &mut state, |state| {
         state.frames >= 2 && state.focus == Some(second) && state.presented.len() == 2
     });
+    println!(
+        "native session: initial toplevel bounds precede configure and match the native output at unit scale"
+    );
     assert_eq!(
         state.presentation_clock,
         Some(rustix::time::ClockId::Monotonic as u32)

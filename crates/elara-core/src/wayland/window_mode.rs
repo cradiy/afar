@@ -172,7 +172,7 @@ impl State {
                     .to_i32_round(),
             )
         });
-        let window = self.windows.get_mut(id).unwrap();
+        let window = &self.windows[id];
         let area = if window.mode.maximized && !window.mode.fullscreen {
             self.layers.work_area
         } else {
@@ -181,6 +181,9 @@ impl State {
         let Some(native) = window.native().cloned() else {
             return;
         };
+        let suspension_changed = self.prepare_toplevel_suspension(&native, window.is_minimized());
+        let hints_changed = self.prepare_toplevel_bounds(&native) || suspension_changed;
+        let window = self.windows.get_mut(id).unwrap();
         let mode = if window.mode.fullscreen {
             WindowMode::Fullscreen
         } else if window.mode.maximized {
@@ -204,7 +207,7 @@ impl State {
             .as_ref()
             .is_some_and(|transition| transition.first.is_some())
         {
-            if reply && native.is_initial_configure_sent() {
+            if (reply || hints_changed) && native.is_initial_configure_sent() {
                 native.send_configure();
             }
             return;
@@ -244,7 +247,7 @@ impl State {
                 .is_initial_configure_sent()
                 .then(|| native.send_configure());
             window.mode.transition = Some(Transition { target, first });
-        } else if reply && native.is_initial_configure_sent() {
+        } else if (reply || hints_changed) && native.is_initial_configure_sent() {
             native.send_configure();
         }
     }
@@ -359,6 +362,7 @@ impl State {
             let window = self.windows.get_mut(&id).unwrap();
             let mode = &mut window.mode;
             if mode.applied == WindowMode::Floating && mode.transition.is_none() {
+                self.configure_mode(&id, false);
                 continue;
             }
             mode.maximized = false;
