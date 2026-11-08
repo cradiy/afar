@@ -25,14 +25,22 @@ impl Session {
             }
             let source = session.wayland.clone();
             let mut source = source.as_source_mut();
-            match device.kms_event(
-                event,
-                source.server_mut(),
-                Duration::from_micros(InputTime::now().micros()),
-            ) {
-                Ok(progress) if progress.redraw => session.queue_render(),
-                Ok(_) => (),
-                Err(error) => session.fail(error.into()),
+            let server = source.server_mut();
+            let result = (|| -> Result<()> {
+                let progress = device.kms_event(
+                    event,
+                    server,
+                    Duration::from_micros(InputTime::now().micros()),
+                )?;
+                let redraw = session.apply_output_power(device, server);
+                if progress.redraw || redraw {
+                    session.queue_render();
+                }
+                server.flush()?;
+                Ok(())
+            })();
+            if let Err(error) = result {
+                session.fail(error);
             }
         });
         let graphics_token = match self.handle.register_dispatcher(graphics.clone()) {
@@ -84,6 +92,7 @@ impl Session {
         server.enable_relative_pointer();
         server.enable_pointer_constraints();
         server.enable_session_lock();
+        server.enable_output_power();
         match graphics.device_mut().dmabuf_capabilities() {
             Ok(capabilities) => {
                 server.enable_dmabuf(capabilities);
@@ -202,10 +211,7 @@ impl Session {
         }
         drop(graphics);
         self.activate_input(server);
-        self.policy.reconcile_windows(server, self.active);
-        self.redraw();
-        server.flush()?;
-        Ok(())
+        self.update(server, true, true)
     }
 }
 

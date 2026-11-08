@@ -40,6 +40,8 @@ use wayland_protocols::xdg::activation::v1::client::{xdg_activation_token_v1, xd
 mod idle;
 #[path = "direct_session/native_client.rs"]
 mod native_client;
+#[path = "direct_session/output_power.rs"]
+mod output_power;
 #[path = "direct_session/pointer_capture.rs"]
 mod pointer_capture;
 #[path = "direct_session/session_lock.rs"]
@@ -159,6 +161,7 @@ type RelativeMotion = (u64, (f64, f64), (f64, f64));
 struct Probe {
     capture: pointer_capture::Capture,
     idle: idle::Idle,
+    power: output_power::Power,
     lock_test: session_lock::LockState,
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
@@ -203,6 +206,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
         } = event
         {
             match interface.as_str() {
+                "zwlr_output_power_manager_v1" => {
+                    assert_eq!(version, 1);
+                    state.power.manager = Some(registry.bind(name, 1, qh, ()));
+                }
                 "zwp_idle_inhibit_manager_v1" => {
                     assert_eq!(version, 1);
                     state.idle.inhibit = Some(registry.bind(name, 1, qh, ()));
@@ -891,6 +898,14 @@ fn main() {
     wait_keyboard_led("capslock", false);
     marker("NUM_OFF");
     wait_keyboard_led("numlock", false);
+    output_power::run(
+        &connection,
+        &mut queue,
+        &mut state,
+        &locked.surface,
+        &qh,
+        &resumed,
+    );
     locked.finish(&connection, &mut queue, &mut state);
     println!("native session: locked seat resume, unlock and physical keyboard indicators passed");
     idle::run(&connection, &mut queue, &mut state, &windows[1].0, &qh);

@@ -28,6 +28,9 @@ impl Session {
         let source = self.wayland.clone();
         let mut source = source.as_source_mut();
         let server = source.server_mut();
+        if !server.output_power_enabled() {
+            return Ok(());
+        }
         let (cursor, next) = self
             .cursor
             .as_mut()

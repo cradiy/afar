@@ -349,6 +349,7 @@ impl DirectOutput {
         };
         let mut sent = 0;
         if let Some(metadata) = metadata.filter(|_| self.schedule.is_active()) {
+            server.set_output_powered(true);
             if let Some(lock) = lock {
                 server.present_lock_frame(lock);
             }

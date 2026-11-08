@@ -163,6 +163,7 @@ impl WaylandServer {
             trees: HashMap::new(),
             dynamic_mode,
         });
+        self.state.output_power.installed();
         self.refresh_output_configuration();
     }
 
@@ -179,6 +180,7 @@ impl WaylandServer {
             return false;
         }
         let previous = self.state.output.take().unwrap();
+        self.state.output_power.retire_controls();
         previous.output.leave_all();
         self.display
             .handle()
@@ -260,6 +262,7 @@ impl WaylandServer {
         let Some(output) = self.state.output.take() else {
             return false;
         };
+        self.state.output_power.removed();
         self.state.activation.clear();
         self.state.input_serials.clear();
         self.state.remove_window_modes_output();

@@ -275,3 +275,31 @@ fn replaced_outputs_locking_and_client_loss_retire_inhibition() {
     observer.sync(&mut server);
     assert_eq!(observer.take(), [(0, Event::Idle)]);
 }
+
+#[test]
+fn powering_off_discards_visibility_until_a_fresh_scene_is_presented() {
+    let mut server = WaylandServer::new().unwrap();
+    server.enable_output_power();
+    server.publish_output(OutputDescription::nested(), configuration());
+    let (mut client, native, _buffer, _) = app(&mut server, 0xffff0000);
+    let manager = bind_manager(&mut client, &mut server);
+    let _inhibitor = manager.create_inhibitor(&native.surface, &client.queue.handle(), ());
+    client.sync(&mut server);
+    let mut canvas = Canvas::new((8, 4), (0, 0), 1.);
+    server.set_output_powered(true);
+    present(&mut server, &mut canvas);
+    let mut observer = Observer::new(&mut server);
+    let _normal = observer.watch(0, false, 0, 0);
+    observer.sync(&mut server);
+    assert!(observer.take().is_empty());
+    server.set_output_powered(false);
+    observer.sync(&mut server);
+    assert_eq!(observer.take(), [(0, Event::Idle)]);
+    server.set_output_powered(true);
+    assert_eq!(
+        activity(&mut server, &mut observer),
+        [(0, Event::Resumed), (0, Event::Idle)]
+    );
+    present(&mut server, &mut canvas);
+    assert_eq!(activity(&mut server, &mut observer), [(0, Event::Resumed)]);
+}

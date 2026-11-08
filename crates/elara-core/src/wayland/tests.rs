@@ -304,6 +304,7 @@ delegate_noop!(Probe: wl_subsurface::WlSubsurface);
 delegate_noop!(Probe: wl_shm_pool::WlShmPool);
 
 mod idle;
+mod output_power;
 mod shm;
 mod source;
 mod xwayland;

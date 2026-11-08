@@ -52,6 +52,7 @@ mod input_method;
 mod interaction;
 mod keyboard;
 mod output;
+mod output_power;
 mod owner_resize;
 mod physical_input;
 mod pointer;
@@ -207,6 +208,7 @@ impl WaylandServer {
                 State,
             >(&display.handle()),
             output: None,
+            output_power: output_power::Power::default(),
             cursor_output_dirty: false,
             surfaces: HashMap::new(),
             windows: HashMap::new(),
@@ -473,6 +475,7 @@ struct State {
     _output_manager: smithay::wayland::output::OutputManagerState,
     _cursor_shape: CursorShapeManagerState,
     output: Option<output::SceneOutput>,
+    output_power: output_power::Power,
     _viewporter: smithay::wayland::viewporter::ViewporterState,
     _fractional_scale: smithay::wayland::fractional_scale::FractionalScaleManagerState,
     cursor_output_dirty: bool,

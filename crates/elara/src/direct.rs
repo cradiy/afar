@@ -22,6 +22,7 @@ use crate::{Result, cursor::NativeCursor, input_method::InputMethod, policy::Flo
 mod bindings;
 mod device;
 mod input;
+mod power;
 mod render;
 mod teardown;
 use bindings::VtBindings;
@@ -313,6 +314,12 @@ impl Session {
     }
 
     fn update(&mut self, server: &mut WaylandServer, placement: bool, output: bool) -> Result<()> {
+        if let Some(graphics) = self.device.as_ref().map(|device| device.graphics.clone()) {
+            let mut graphics = graphics.as_source_mut();
+            if self.apply_output_power(graphics.device_mut(), server) {
+                self.queue_render();
+            }
+        }
         let imported = if let Some(device) = &self.device {
             let mut graphics = device.graphics.as_source_mut();
             if graphics.device().kms().is_active() {

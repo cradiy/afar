@@ -17,6 +17,7 @@ getrandom = "0.4.3"
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client"] }
 wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 tempfile = "3.27.0"
 
 [workspace.lints.rust]
