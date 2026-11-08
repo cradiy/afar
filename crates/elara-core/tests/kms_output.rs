@@ -1,16 +1,24 @@
 use std::{
+    cell::Cell,
+    collections::VecDeque,
     fs::OpenOptions,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use elara_core::backend::{
-    DrmOutputEvent, DrmOutputSnapshot, DrmOutputSource, DrmProbeKind, KmsError, KmsSource,
+    DrmOutputEvent, DrmOutputSnapshot, DrmOutputSource, DrmProbeKind, KmsError, KmsEvent, KmsSource,
 };
 use smithay::{
     backend::{
         allocator::Fourcc,
         drm::{DrmNode, NodeType},
+        renderer::sync::{Fence, Interrupted, SyncPoint},
     },
     reexports::{
         calloop::{Dispatcher, EventLoop},
@@ -22,6 +30,7 @@ use smithay::{
     utils::DeviceFd,
 };
 
+#[derive(Debug)]
 struct Control(DeviceFd);
 impl AsFd for Control {
     fn as_fd(&self) -> BorrowedFd<'_> {
@@ -31,10 +40,78 @@ impl AsFd for Control {
 impl drm::Device for Control {}
 impl control::Device for Control {}
 
+#[derive(Debug)]
+struct Frame {
+    framebuffer: control::framebuffer::Handle,
+    buffer: control::dumbbuffer::DumbBuffer,
+    control: Control,
+    drops: Rc<Cell<usize>>,
+}
+
+impl Frame {
+    fn new(control: &Control, size: (u16, u16), drops: &Rc<Cell<usize>>) -> Self {
+        let buffer = control
+            .create_dumb_buffer((u32::from(size.0), u32::from(size.1)), Fourcc::Xrgb8888, 32)
+            .unwrap();
+        Self {
+            framebuffer: control.add_framebuffer(&buffer, 24, 32).unwrap(),
+            buffer,
+            control: Control(control.0.clone()),
+            drops: drops.clone(),
+        }
+    }
+}
+
+impl AsRef<control::framebuffer::Handle> for Frame {
+    fn as_ref(&self) -> &control::framebuffer::Handle {
+        &self.framebuffer
+    }
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        self.control.destroy_framebuffer(self.framebuffer).unwrap();
+        self.control.destroy_dumb_buffer(self.buffer).unwrap();
+        self.drops.set(self.drops.get() + 1);
+    }
+}
+
+#[derive(Debug)]
+struct RenderFence(Arc<AtomicBool>);
+
+impl Fence for RenderFence {
+    fn is_signaled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+    fn wait(&self) -> Result<(), Interrupted> {
+        panic!("KMS admission must not wait for rendering")
+    }
+    fn is_exportable(&self) -> bool {
+        false
+    }
+    fn export(&self) -> Option<OwnedFd> {
+        None
+    }
+}
+
 #[derive(Default)]
 struct Observed {
     snapshots: Vec<DrmOutputSnapshot>,
     stopped: bool,
+    events: VecDeque<KmsEvent>,
+}
+
+fn next_event(event_loop: &mut EventLoop<Observed>, observed: &mut Observed) -> KmsEvent {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(event) = observed.events.pop_front() {
+            return event;
+        }
+        assert!(Instant::now() < deadline, "page flip did not complete");
+        event_loop
+            .dispatch(Duration::from_millis(20), observed)
+            .unwrap();
+    }
 }
 
 #[test]
@@ -54,10 +131,10 @@ fn atomic_output_tests_pause_resume_retirement_and_device_instance_isolation() {
     };
     let control = Control(open());
     let (probe, discovery) = DrmOutputSource::new(control.0.clone()).unwrap();
-    let kms = KmsSource::new(control.0.clone(), probe.clone()).unwrap();
+    let kms = KmsSource::<Frame>::new(control.0.clone(), probe.clone()).unwrap();
     let mut event_loop = EventLoop::<Observed>::try_new().unwrap();
-    let kms = Dispatcher::new(kms, |event, _, _| {
-        panic!("TEST_ONLY generated an unexpected KMS event: {event:?}")
+    let kms = Dispatcher::new(kms, |event, _, observed: &mut Observed| {
+        observed.events.push_back(event);
     });
     let registration = event_loop
         .handle()
@@ -139,7 +216,104 @@ fn atomic_output_tests_pause_resume_retirement_and_device_instance_isolation() {
         .device()
         .test_output(&id, framebuffer)
         .unwrap();
+
+    let drops = Rc::new(Cell::new(0));
+    let ready = SyncPoint::signaled();
+    let first = Frame::new(&control, mode.size(), &drops);
+    let first_fb = first.framebuffer;
+    kms.as_source_mut()
+        .device_mut()
+        .submit_output(&id, first, &ready)
+        .unwrap();
+    assert!(observed.events.is_empty(), "submission is not presentation");
+    let second = Frame::new(&control, mode.size(), &drops);
+    let rejected = kms
+        .as_source_mut()
+        .device_mut()
+        .submit_output(&id, second, &ready)
+        .unwrap_err();
+    assert!(matches!(rejected.error, KmsError::FramePending));
+    assert_eq!(
+        drops.get(),
+        0,
+        "in-flight and rejected frames must remain owned"
+    );
+    assert!(
+        matches!(next_event(&mut event_loop, &mut observed), KmsEvent::Presented { output, .. } if output == id)
+    );
+    assert_eq!(
+        control.get_crtc(info.crtc).unwrap().framebuffer(),
+        Some(first_fb)
+    );
+    assert_eq!(drops.get(), 0, "page flip must retain the displayed frame");
+    kms.as_source_mut().device_mut().activate().unwrap();
+    assert_eq!(
+        control.get_crtc(info.crtc).unwrap().framebuffer(),
+        Some(first_fb),
+        "activating an active device must not reset scanout"
+    );
+
+    let signal = Arc::new(AtomicBool::new(false));
+    let rendering = SyncPoint::from(RenderFence(signal.clone()));
+    let rejected = kms
+        .as_source_mut()
+        .device_mut()
+        .submit_output(&id, rejected.frame, &rendering)
+        .unwrap_err();
+    assert!(matches!(rejected.error, KmsError::RenderingPending));
+    assert_eq!(drops.get(), 0);
+    signal.store(true, Ordering::SeqCst);
+    let second_fb = rejected.frame.framebuffer;
+    kms.as_source_mut()
+        .device_mut()
+        .submit_output(&id, rejected.frame, &rendering)
+        .unwrap();
+    assert_eq!(
+        drops.get(),
+        0,
+        "the old frame remains owned until completion"
+    );
+    assert!(
+        matches!(next_event(&mut event_loop, &mut observed), KmsEvent::Presented { output, .. } if output == id)
+    );
+    assert_eq!(
+        control.get_crtc(info.crtc).unwrap().framebuffer(),
+        Some(second_fb)
+    );
+    assert_eq!(drops.get(), 1);
+
+    let small = Frame::new(&control, (width / 2, height / 2), &drops);
+    let rejected = kms
+        .as_source_mut()
+        .device_mut()
+        .submit_output(&id, small, &ready)
+        .unwrap_err();
+    assert!(matches!(rejected.error, KmsError::Drm(_)));
+    assert_eq!(
+        control.get_crtc(info.crtc).unwrap().framebuffer(),
+        Some(second_fb)
+    );
+    assert_eq!(
+        drops.get(),
+        1,
+        "submission failure must return the rejected owner"
+    );
+    drop(rejected.frame);
+    assert_eq!(drops.get(), 2);
+
+    // Remove/recreate before reading the old completion. Its CRTC cannot accept
+    // a new frame until that old event has been consumed for the original ID.
+    let third = Frame::new(&control, mode.size(), &drops);
+    kms.as_source_mut()
+        .device_mut()
+        .submit_output(&id, third, &ready)
+        .unwrap();
     kms.as_source_mut().device_mut().remove_output(&id).unwrap();
+    assert_eq!(
+        drops.get(),
+        4,
+        "clear retires both displayed and pending owners"
+    );
     let replacement = kms
         .as_source_mut()
         .device_mut()
@@ -149,12 +323,35 @@ fn atomic_output_tests_pause_resume_retirement_and_device_instance_isolation() {
         kms.as_source_mut().device_mut().remove_output(&id),
         Err(KmsError::UnknownOutput)
     ));
+    let fourth = Frame::new(&control, mode.size(), &drops);
+    let rejected = kms
+        .as_source_mut()
+        .device_mut()
+        .submit_output(&replacement, fourth, &ready)
+        .unwrap_err();
+    assert!(matches!(rejected.error, KmsError::FramePending));
+    assert!(
+        matches!(next_event(&mut event_loop, &mut observed), KmsEvent::Discarded { output } if output == id)
+    );
+    kms.as_source_mut()
+        .device_mut()
+        .submit_output(&replacement, rejected.frame, &ready)
+        .unwrap();
     kms.as_source_ref()
         .device()
         .test_output(&replacement, framebuffer)
         .unwrap();
     kms.as_source_mut().device_mut().pause();
     kms.as_source_mut().device_mut().pause();
+    assert_eq!(drops.get(), 4, "pause does not prove scanout has stopped");
+    let inactive = Frame::new(&control, mode.size(), &Rc::new(Cell::new(0)));
+    let rejected = kms
+        .as_source_mut()
+        .device_mut()
+        .submit_output(&replacement, inactive, &ready)
+        .unwrap_err();
+    assert!(matches!(rejected.error, KmsError::Inactive));
+    drop(rejected.frame);
     assert!(matches!(
         kms.as_source_ref()
             .device()
@@ -170,20 +367,73 @@ fn atomic_output_tests_pause_resume_retirement_and_device_instance_isolation() {
     let competitor_fd = open();
     let (competitor_probe, competitor_discovery) =
         DrmOutputSource::new(competitor_fd.clone()).unwrap();
-    let competitor = KmsSource::new(competitor_fd, competitor_probe.clone()).unwrap();
+    let competitor = KmsSource::<Frame>::new(competitor_fd, competitor_probe.clone()).unwrap();
     assert!(kms.as_source_mut().device_mut().activate().is_err());
     assert!(!kms.as_source_ref().device().is_active());
+    assert_eq!(
+        drops.get(),
+        4,
+        "failed activation must retain the old frame"
+    );
     drop(competitor);
     competitor_probe.stop();
     drop(competitor_discovery);
     kms.as_source_mut().device_mut().activate().unwrap();
-    kms.as_source_ref()
-        .device()
-        .test_output(&replacement, framebuffer)
+    assert_eq!(
+        drops.get(),
+        5,
+        "successful reset retires the cancelled frame"
+    );
+    let fifth = Frame::new(&control, mode.size(), &drops);
+    let rejected = kms
+        .as_source_mut()
+        .device_mut()
+        .submit_output(&replacement, fifth, &ready)
+        .unwrap_err();
+    assert!(matches!(rejected.error, KmsError::FramePending));
+    assert!(
+        matches!(next_event(&mut event_loop, &mut observed), KmsEvent::Discarded { output } if output == replacement)
+    );
+    kms.as_source_mut()
+        .device_mut()
+        .submit_output(&replacement, rejected.frame, &ready)
         .unwrap();
+    assert!(
+        matches!(next_event(&mut event_loop, &mut observed), KmsEvent::Presented { output, .. } if output == replacement)
+    );
+    let sixth = Frame::new(&control, mode.size(), &drops);
+    kms.as_source_mut()
+        .device_mut()
+        .submit_output(&replacement, sixth, &ready)
+        .unwrap();
+    kms.as_source_mut().device_mut().pause();
     kms.as_source_mut()
         .device_mut()
         .remove_output(&replacement)
+        .unwrap();
+    assert_eq!(
+        drops.get(),
+        5,
+        "inactive removal must keep both scanout owners"
+    );
+    assert!(
+        matches!(next_event(&mut event_loop, &mut observed), KmsEvent::Discarded { output } if output == replacement)
+    );
+    assert_eq!(
+        drops.get(),
+        5,
+        "an event does not release a cancelled current buffer"
+    );
+    kms.as_source_mut().device_mut().activate().unwrap();
+    assert_eq!(drops.get(), 7);
+    let replacement = kms
+        .as_source_mut()
+        .device_mut()
+        .create_output(&snapshot, &plan, connector.handle, mode)
+        .unwrap();
+    kms.as_source_ref()
+        .device()
+        .test_output(&replacement, framebuffer)
         .unwrap();
     probe.stop();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -193,14 +443,36 @@ fn atomic_output_tests_pause_resume_retirement_and_device_instance_isolation() {
             .dispatch(Duration::from_millis(20), &mut observed)
             .unwrap();
     }
+    assert!(
+        observed.events.is_empty(),
+        "TEST_ONLY must not generate completion events"
+    );
+    let seventh = Frame::new(&control, mode.size(), &drops);
+    kms.as_source_mut()
+        .device_mut()
+        .submit_output(&replacement, seventh, &ready)
+        .unwrap();
+    assert!(
+        matches!(next_event(&mut event_loop, &mut observed), KmsEvent::Presented { output, .. } if output == replacement)
+    );
+    let eighth = Frame::new(&control, mode.size(), &drops);
+    kms.as_source_mut()
+        .device_mut()
+        .submit_output(&replacement, eighth, &ready)
+        .unwrap();
     event_loop.handle().remove(registration);
     drop(kms);
+    assert_eq!(
+        drops.get(),
+        9,
+        "source teardown retires displayed and pending frames without dispatching another event"
+    );
 
     // Retain the old framebuffer and its raw device reference while a fresh
     // source owns master. They must not control the new owner's master lifetime.
     let fresh_fd = open();
     let (fresh_probe, fresh_discovery) = DrmOutputSource::new(fresh_fd.clone()).unwrap();
-    let mut fresh = KmsSource::new(fresh_fd, fresh_probe.clone()).unwrap();
+    let mut fresh = KmsSource::<Frame>::new(fresh_fd, fresh_probe.clone()).unwrap();
     assert!(matches!(
         fresh
             .device_mut()
@@ -214,7 +486,7 @@ fn atomic_output_tests_pause_resume_retirement_and_device_instance_isolation() {
     let (contender_probe, contender_discovery) =
         DrmOutputSource::new(contender_fd.clone()).unwrap();
     assert!(matches!(
-        KmsSource::new(contender_fd, contender_probe.clone()),
+        KmsSource::<Frame>::new(contender_fd, contender_probe.clone()),
         Err(KmsError::Master(_))
     ));
     contender_probe.stop();

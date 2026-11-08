@@ -34,7 +34,9 @@ pub use discovery::{
     DrmConnectorChange, DrmOutputError, DrmOutputEvent, DrmOutputSnapshot, DrmOutputSource,
     DrmProbe, DrmProbeKind,
 };
-pub use kms::{KmsDevice, KmsError, KmsEvent, KmsOutputId, KmsOutputInfo, KmsSource};
+pub use kms::{
+    KmsDevice, KmsError, KmsEvent, KmsOutputId, KmsOutputInfo, KmsSource, KmsSubmitError,
+};
 pub use scheduling::OutputSchedule;
 pub use seat::{SeatError, SeatSession, SeatSource};
 

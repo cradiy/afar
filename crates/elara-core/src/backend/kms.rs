@@ -11,6 +11,7 @@ use smithay::{
         CreateDrmNodeError, DrmDevice, DrmDeviceFd, DrmDeviceNotifier, DrmError, DrmEvent,
         DrmEventMetadata, DrmNode, DrmSurface, NodeType, PlaneConfig, PlaneState,
     },
+    backend::renderer::sync::SyncPoint,
     reexports::{
         calloop::{self, EventSource, Poll, PostAction, Readiness, Token, TokenFactory},
         drm::control::{Mode, connector, crtc, framebuffer},
@@ -34,6 +35,9 @@ pub enum KmsError {
         crtc: crtc::Handle,
     },
     UnknownOutput,
+    FramePending,
+    RenderingPending,
+    UnexpectedPageFlip(crtc::Handle),
 }
 
 impl fmt::Display for KmsError {
@@ -55,6 +59,9 @@ impl fmt::Display for KmsError {
                 "connector {connector:?} or CRTC {crtc:?} is already managed"
             ),
             Self::UnknownOutput => f.write_str("output is no longer managed by this KMS device"),
+            Self::FramePending => f.write_str("CRTC still has an unacknowledged page flip"),
+            Self::RenderingPending => f.write_str("frame rendering has not completed"),
+            Self::UnexpectedPageFlip(crtc) => write!(f, "untracked page flip on {crtc:?}"),
         }
     }
 }
@@ -100,23 +107,73 @@ pub struct KmsOutputInfo {
     pub pending_mode: Mode,
 }
 
+/// Failed admission or submission returns the frame to its owner for retry or
+/// GPU retirement. A failure does not replace the currently displayed frame.
+pub struct KmsSubmitError<F> {
+    pub error: KmsError,
+    pub frame: F,
+}
+
+impl<F> fmt::Debug for KmsSubmitError<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KmsSubmitError")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<F> fmt::Display for KmsSubmitError<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl<F> std::error::Error for KmsSubmitError<F> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+#[derive(Debug)]
+struct KmsOutput<F> {
+    // Clear scanout before releasing the displayed buffer.
+    surface: DrmSurface,
+    current: Option<F>,
+}
+
+#[derive(Debug)]
+struct Submission<F> {
+    output: KmsOutputId,
+    frame: Option<F>,
+    presentable: bool,
+}
+
 /// Owns every surface on one atomic device. Surface destruction precedes device
 /// restoration and master release; callers cannot retain a surface past its
 /// event source or bypass its instance/activation checks.
+/// `F` owns the framebuffer and retains its underlying buffer or swapchain slot.
+/// It must not permit that buffer to be reused while this owner holds the frame.
 #[derive(Debug)]
-pub struct KmsDevice {
-    outputs: HashMap<KmsOutputId, DrmSurface>,
+pub struct KmsDevice<F> {
+    outputs: HashMap<KmsOutputId, KmsOutput<F>>,
+    // A cancelled submission keeps its CRTC occupied until its event is read.
+    // Smithay events carry a CRTC, not a submission cookie.
+    pending: HashMap<crtc::Handle, Option<Submission<F>>>,
+    retired: Vec<F>,
     drm: DrmDevice,
     probe: DrmProbe,
 }
 
-impl KmsDevice {
+impl<F: AsRef<framebuffer::Handle>> KmsDevice<F> {
     pub fn is_active(&self) -> bool {
         self.drm.is_active()
     }
 
     pub fn pause(&mut self) {
         if self.drm.is_active() {
+            for submission in self.pending.values_mut().flatten() {
+                submission.presentable = false;
+            }
             self.drm.pause();
         }
     }
@@ -124,12 +181,24 @@ impl KmsDevice {
     /// Reacquire the device and reset its planes before restoring outputs.
     /// A failed activation never leaves this owner active.
     pub fn activate(&mut self) -> Result<(), KmsError> {
+        if self.drm.is_active() {
+            return Ok(());
+        }
         if let Err(error) = self.drm.activate(true) {
             if self.drm.is_active() {
                 self.drm.pause();
             }
             return Err(KmsError::Drm(error));
         }
+        // Successful reset disabled the old scanout. Keep the event records so
+        // late completions cannot acknowledge a later frame on the same CRTC.
+        for output in self.outputs.values_mut() {
+            output.current = None;
+        }
+        for submission in self.pending.values_mut().flatten() {
+            submission.frame = None;
+        }
+        self.retired.clear();
         Ok(())
     }
 
@@ -176,15 +245,22 @@ impl KmsDevice {
             connector,
             crtc: assignment.crtc,
         }));
-        self.outputs.insert(id.clone(), surface);
+        self.pending.entry(assignment.crtc).or_default();
+        self.outputs.insert(
+            id.clone(),
+            KmsOutput {
+                surface,
+                current: None,
+            },
+        );
         Ok(id)
     }
 
     pub fn output(&self, id: &KmsOutputId) -> Option<KmsOutputInfo> {
-        self.outputs.get(id).map(|surface| KmsOutputInfo {
+        self.outputs.get(id).map(|output| KmsOutputInfo {
             connector: id.0.connector,
-            crtc: surface.crtc(),
-            pending_mode: surface.pending_mode(),
+            crtc: output.surface.crtc(),
+            pending_mode: output.surface.pending_mode(),
         })
     }
 
@@ -192,34 +268,90 @@ impl KmsDevice {
     /// This does not submit the frame or update presentation state.
     pub fn test_output(&self, id: &KmsOutputId, fb: framebuffer::Handle) -> Result<(), KmsError> {
         self.active()?;
-        let surface = self.outputs.get(id).ok_or(KmsError::UnknownOutput)?;
-        let (width, height) = surface.pending_mode().size();
-        surface
-            .test_state(
-                [PlaneState {
-                    handle: surface.plane(),
-                    config: Some(PlaneConfig {
-                        src: Rectangle::from_size((f64::from(width), f64::from(height)).into()),
-                        dst: Rectangle::from_size((i32::from(width), i32::from(height)).into()),
-                        transform: Transform::Normal,
-                        alpha: 1.,
-                        damage_clips: None,
-                        fb,
-                        fence: None,
-                    }),
-                }],
-                true,
-            )
+        let output = self.outputs.get(id).ok_or(KmsError::UnknownOutput)?;
+        output
+            .surface
+            .test_state([primary_plane(&output.surface, fb)], true)
             .map_err(KmsError::Drm)
     }
 
-    pub fn remove_output(&mut self, id: &KmsOutputId) -> Result<(), KmsError> {
-        let surface = self.outputs.get(id).ok_or(KmsError::UnknownOutput)?;
-        if self.drm.is_active() {
-            surface.clear().map_err(KmsError::Drm)?;
+    /// Submit one completed frame. This never waits for rendering: an unfinished
+    /// sync point returns RenderingPending with ownership intact. Use
+    /// FrameCompletion to retry after GPU completion. Successful submission retains the frame
+    /// until replacement or output teardown, not merely until its page flip.
+    pub fn submit_output(
+        &mut self,
+        id: &KmsOutputId,
+        frame: F,
+        sync: &SyncPoint,
+    ) -> Result<(), KmsSubmitError<F>> {
+        let result = (|| {
+            self.active()?;
+            let output = self.outputs.get(id).ok_or(KmsError::UnknownOutput)?;
+            let pending = self.pending.get(&id.0.crtc).unwrap();
+            if pending.is_some() {
+                return Err(KmsError::FramePending);
+            }
+            if !sync.is_reached() {
+                return Err(KmsError::RenderingPending);
+            }
+            let plane = primary_plane(&output.surface, *frame.as_ref());
+            if output.surface.commit_pending() {
+                output.surface.commit([plane], true)
+            } else {
+                output.surface.page_flip([plane], true)
+            }
+            .map_err(KmsError::Drm)
+        })();
+        if let Err(error) = result {
+            return Err(KmsSubmitError { error, frame });
         }
-        self.outputs.remove(id);
+        *self.pending.get_mut(&id.0.crtc).unwrap() = Some(Submission {
+            output: id.clone(),
+            frame: Some(frame),
+            presentable: true,
+        });
         Ok(())
+    }
+
+    pub fn remove_output(&mut self, id: &KmsOutputId) -> Result<(), KmsError> {
+        let output = self.outputs.get(id).ok_or(KmsError::UnknownOutput)?;
+        if self.drm.is_active() {
+            output.surface.clear().map_err(KmsError::Drm)?;
+        }
+        let output = self.outputs.remove(id).unwrap();
+        let pending = self.pending.get_mut(&id.0.crtc).unwrap();
+        let frame = pending.as_mut().and_then(|submission| {
+            submission.presentable = false;
+            submission.frame.take()
+        });
+        if !self.drm.is_active() {
+            // Pausing releases master but does not prove scanout has stopped.
+            self.retired.extend(output.current);
+            self.retired.extend(frame);
+        }
+        Ok(())
+    }
+
+    fn complete(&mut self, crtc: crtc::Handle, metadata: DrmEventMetadata) -> KmsEvent {
+        let Some(submission) = self.pending.get_mut(&crtc).and_then(Option::take) else {
+            return KmsEvent::Error(KmsError::UnexpectedPageFlip(crtc));
+        };
+        if let Some(frame) = submission.frame {
+            // Removal already moved or released the frame. A remaining frame
+            // always belongs to a live output, even while the device is paused.
+            self.outputs.get_mut(&submission.output).unwrap().current = Some(frame);
+        }
+        if submission.presentable && self.drm.is_active() {
+            KmsEvent::Presented {
+                output: submission.output,
+                metadata,
+            }
+        } else {
+            KmsEvent::Discarded {
+                output: submission.output,
+            }
+        }
     }
 
     fn active(&self) -> Result<(), KmsError> {
@@ -231,10 +363,32 @@ impl KmsDevice {
     }
 }
 
+fn primary_plane(surface: &DrmSurface, fb: framebuffer::Handle) -> PlaneState<'static> {
+    let (width, height) = surface.pending_mode().size();
+    PlaneState {
+        handle: surface.plane(),
+        config: Some(PlaneConfig {
+            src: Rectangle::from_size((f64::from(width), f64::from(height)).into()),
+            dst: Rectangle::from_size((i32::from(width), i32::from(height)).into()),
+            transform: Transform::Normal,
+            alpha: 1.,
+            damage_clips: None,
+            fb,
+            fence: None,
+        }),
+    }
+}
+
 #[derive(Debug)]
-pub struct KmsEvent {
-    pub event: DrmEvent,
-    pub metadata: Option<DrmEventMetadata>,
+pub enum KmsEvent {
+    Presented {
+        output: KmsOutputId,
+        metadata: DrmEventMetadata,
+    },
+    Discarded {
+        output: KmsOutputId,
+    },
+    Error(KmsError),
 }
 
 /// Opening this source acquires DRM master and resets the owned device. The
@@ -242,12 +396,12 @@ pub struct KmsEvent {
 /// register the source before submitting frames. It must never be opened over
 /// another live desktop.
 #[derive(Debug)]
-pub struct KmsSource {
-    device: KmsDevice,
+pub struct KmsSource<F> {
+    device: KmsDevice<F>,
     notifier: DrmDeviceNotifier,
 }
 
-impl KmsSource {
+impl<F: AsRef<framebuffer::Handle>> KmsSource<F> {
     pub fn new(fd: DeviceFd, probe: DrmProbe) -> Result<Self, KmsError> {
         let node = DrmNode::from_file(&fd).map_err(KmsError::Node)?;
         if node.ty() != NodeType::Primary || node != probe.node() {
@@ -258,6 +412,8 @@ impl KmsSource {
         Ok(Self {
             device: KmsDevice {
                 outputs: HashMap::new(),
+                pending: HashMap::new(),
+                retired: Vec::new(),
                 drm,
                 probe,
             },
@@ -265,38 +421,39 @@ impl KmsSource {
         })
     }
 
-    pub fn device(&self) -> &KmsDevice {
+    pub fn device(&self) -> &KmsDevice<F> {
         &self.device
     }
-    pub fn device_mut(&mut self) -> &mut KmsDevice {
+    pub fn device_mut(&mut self) -> &mut KmsDevice<F> {
         &mut self.device
     }
 }
 
-impl EventSource for KmsSource {
+impl<F: AsRef<framebuffer::Handle>> EventSource for KmsSource<F> {
     type Event = KmsEvent;
-    type Metadata = KmsDevice;
+    type Metadata = KmsDevice<F>;
     type Ret = ();
     type Error = io::Error;
 
-    fn process_events<F>(
+    fn process_events<C>(
         &mut self,
         readiness: Readiness,
         token: Token,
-        mut callback: F,
+        mut callback: C,
     ) -> Result<PostAction, io::Error>
     where
-        F: FnMut(KmsEvent, &mut KmsDevice),
+        C: FnMut(KmsEvent, &mut Self::Metadata),
     {
         self.notifier
             .process_events(readiness, token, |event, metadata| {
-                callback(
-                    KmsEvent {
-                        event,
-                        metadata: *metadata,
-                    },
-                    &mut self.device,
-                );
+                let event = match event {
+                    DrmEvent::VBlank(crtc) => self.device.complete(
+                        crtc,
+                        metadata.expect("page flip events carry timing metadata"),
+                    ),
+                    DrmEvent::Error(error) => KmsEvent::Error(KmsError::Drm(error)),
+                };
+                callback(event, &mut self.device);
             })
     }
 
