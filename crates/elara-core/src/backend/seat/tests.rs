@@ -19,6 +19,7 @@ use smithay::reexports::calloop::{EventLoop, Interest, Mode, generic::Generic};
 use super::*;
 
 mod graphics;
+mod input;
 
 const CHILD: &str = "ELARA_SEAT_TEST_CONTROL";
 const SERVER: u16 = 1 << 15;
@@ -44,14 +45,19 @@ fn send(socket: &mut UnixStream, opcode: u16, body: &[u8]) {
     socket.write_all(&message(opcode, body)).unwrap();
 }
 
+fn receive_message(socket: &mut UnixStream) -> (u16, Vec<u8>) {
+    let mut header = [0; 4];
+    socket.read_exact(&mut header).unwrap();
+    let opcode = u16::from_ne_bytes([header[0], header[1]]);
+    let size = u16::from_ne_bytes([header[2], header[3]]);
+    let mut body = vec![0; size as usize];
+    socket.read_exact(&mut body).unwrap();
+    (opcode, body)
+}
+
 fn receive(socket: &mut UnixStream) -> (u16, Vec<u8>) {
     loop {
-        let mut header = [0; 4];
-        socket.read_exact(&mut header).unwrap();
-        let opcode = u16::from_ne_bytes([header[0], header[1]]);
-        let size = u16::from_ne_bytes([header[2], header[3]]);
-        let mut body = vec![0; size as usize];
-        socket.read_exact(&mut body).unwrap();
+        let (opcode, body) = receive_message(socket);
         if opcode == 7 {
             assert!(body.is_empty());
             send(socket, SERVER | 7, &[]);
@@ -143,8 +149,8 @@ fn device_request(socket: &mut UnixStream, path: &str) {
     assert_eq!(&body[2..], format!("{path}\0").as_bytes());
 }
 
-fn device_reply(socket: &mut UnixStream, device: std::os::fd::BorrowedFd<'_>) {
-    let body = message(SERVER | 3, &17i32.to_ne_bytes());
+fn device_reply(socket: &mut UnixStream, id: i32, device: std::os::fd::BorrowedFd<'_>) {
+    let body = message(SERVER | 3, &id.to_ne_bytes());
     let fds = [device];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut ancillary = SendAncillaryBuffer::new(&mut space);
@@ -166,12 +172,12 @@ fn open_device(socket: &mut UnixStream) -> UnixStream {
     // A socket descriptor exercises ownership without opening a physical device.
     let (device, peer) = UnixStream::pair().unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    device_reply(socket, device.as_fd());
+    device_reply(socket, 17, device.as_fd());
     peer
 }
 
-fn close_device_request(socket: &mut UnixStream) {
-    assert_eq!(receive(socket), (4, 17i32.to_ne_bytes().to_vec()));
+fn close_device_request(socket: &mut UnixStream, id: i32) {
+    assert_eq!(receive(socket), (4, id.to_ne_bytes().to_vec()));
 }
 
 fn close_seat(socket: &mut UnixStream) {
@@ -306,7 +312,7 @@ fn last_graphics_reference_returns_the_original_lease_on_the_owner_loop() {
             // The rendering worker must finish before libseat's close reply exists.
             marker(control, b'D');
             marker(control, b'B');
-            close_device_request(socket);
+            close_device_request(socket, 17);
             send(socket, SERVER | 4, &[]);
             assert_eq!(device.read(&mut [0]).unwrap(), 0);
             control.write_all(b"C").unwrap();
@@ -338,7 +344,7 @@ fn paused_graphics_release_their_lease_before_disable_acknowledgement() {
             let mut device = open_device(socket);
             marker(control, b'B');
             send(socket, SERVER | 5, &[]);
-            close_device_request(socket);
+            close_device_request(socket, 17);
             send(socket, SERVER | 4, &[]);
             assert_eq!(device.read(&mut [0]).unwrap(), 0);
             assert_eq!(receive(socket), (5, Vec::new()));
@@ -410,7 +416,7 @@ fn release_failure_closes_access_and_pauses_once() {
         |socket, control| {
             let mut device = open_device(socket);
             marker(control, b'B');
-            close_device_request(socket);
+            close_device_request(socket, 17);
             send(
                 socket,
                 u16::MAX,

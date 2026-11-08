@@ -32,7 +32,7 @@ fn rejected_graphics_device_returns_its_lease() {
         |socket, control| {
             let mut device = open_device(socket);
             marker(control, b'B');
-            close_device_request(socket);
+            close_device_request(socket, 17);
             send(socket, SERVER | 4, &[]);
             assert_eq!(device.read(&mut [0]).unwrap(), 0);
             control.write_all(b"C").unwrap();
@@ -178,9 +178,9 @@ fn graphics_lifetime(test: &str, retained: Retained) {
                 .open(path)
                 .unwrap();
             device_request(socket, DEVICE);
-            device_reply(socket, device.as_fd());
+            device_reply(socket, 17, device.as_fd());
             marker(control, b'B');
-            close_device_request(socket);
+            close_device_request(socket, 17);
             send(socket, SERVER | 4, &[]);
             control.write_all(b"C").unwrap();
             close_seat(socket);

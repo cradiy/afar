@@ -28,6 +28,7 @@ mod gbm;
 mod kms;
 mod scheduling;
 mod seat;
+mod seat_input;
 
 pub use completion::{FrameCompletion, UnexportableFrame};
 pub use device::{DeviceAllocator, DeviceRenderer, DeviceRendererError};
@@ -46,6 +47,7 @@ pub use kms::{
 };
 pub use scheduling::OutputSchedule;
 pub use seat::{SeatError, SeatSession, SeatSource};
+pub use seat_input::{SeatInputError, SeatInputEvent, SeatInputOpenError, SeatInputSource};
 
 /// One Wayland-hosted output. Host events remain on the compositor's event loop;
 /// this object owns only its graphics target and per-output composition history.

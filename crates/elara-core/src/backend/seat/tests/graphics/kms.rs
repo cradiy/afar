@@ -229,15 +229,15 @@ fn attachment_validates_device_identity_and_retires_graphics_before_returning_th
             // Reject an FD for a different device before any renderer is built.
             device_request(socket, path.to_str().unwrap());
             let rejected = open();
-            device_reply(socket, rejected.as_fd());
-            close_device_request(socket);
+            device_reply(socket, 17, rejected.as_fd());
+            close_device_request(socket, 17);
             drop(rejected);
             send(socket, SERVER | 4, &[]);
             control.write_all(b"W").unwrap();
 
             device_request(socket, path.to_str().unwrap());
             let provider = open();
-            device_reply(socket, provider.as_fd());
+            device_reply(socket, 17, provider.as_fd());
             marker_servicing_seat(socket, control, b'B');
             send(socket, SERVER | 5, &[]);
             assert_eq!(receive(socket), (5, Vec::new()));
@@ -257,7 +257,7 @@ fn attachment_validates_device_identity_and_retires_graphics_before_returning_th
                 "an outstanding GPU frame must retain the original seat lease"
             );
             control.write_all(b"G").unwrap();
-            close_device_request(socket);
+            close_device_request(socket, 17);
             drop(provider);
             send(socket, SERVER | 4, &[]);
             control.write_all(b"C").unwrap();
