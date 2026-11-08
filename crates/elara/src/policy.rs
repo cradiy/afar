@@ -40,7 +40,6 @@ impl FloatingPolicy {
             self.recovery.clear();
             return;
         };
-        let area = bounds.size;
         self.order.retain(|id| {
             server
                 .window(id)
@@ -59,14 +58,23 @@ impl FloatingPolicy {
             .collect();
         pending.sort_unstable_by_key(|(order, _, _)| *order);
         for (_, id, size) in pending {
-            server.place_window(
-                &id,
-                (
-                    bounds.loc.x + ((area.w - size.w) / 2).max(0),
-                    bounds.loc.y + ((area.h - size.h) / 2).max(0),
-                )
-                    .into(),
-            );
+            let reference = server
+                .window(&id)
+                .unwrap()
+                .parent()
+                .and_then(|parent| {
+                    let parent = server.window(parent).unwrap();
+                    Some(Rectangle::new(parent.location()?, parent.geometry()?.size))
+                })
+                .unwrap_or(bounds);
+            let requested = (
+                i64::from(reference.loc.x)
+                    + (i64::from(reference.size.w) - i64::from(size.w)).div_euclid(2),
+                i64::from(reference.loc.y)
+                    + (i64::from(reference.size.h) - i64::from(size.h)).div_euclid(2),
+            )
+                .into();
+            server.place_window(&id, reachable_position(bounds, size, requested));
             self.order.push(id.clone());
             if active && !server.window(&id).unwrap().is_minimized() {
                 commands::execute(server, Command::Focus(id));
@@ -124,7 +132,11 @@ impl FloatingPolicy {
             }
             let current = window.location().unwrap();
             let size = window.geometry().unwrap().size;
-            let position = reachable_position(bounds, size, current);
+            let position = reachable_position(
+                bounds,
+                size,
+                (i64::from(current.x), i64::from(current.y)).into(),
+            );
             if position != current {
                 commands::execute(server, Command::Move(id.clone(), position));
             }
@@ -208,8 +220,8 @@ impl FloatingPolicy {
                         continue;
                     };
                     let requested = (
-                        current.x.saturating_add(delta.x),
-                        current.y.saturating_add(delta.y),
+                        i64::from(current.x) + i64::from(delta.x),
+                        i64::from(current.y) + i64::from(delta.y),
                     )
                         .into();
                     let position = reachable_position(bounds, geometry.size, requested);
@@ -228,15 +240,17 @@ impl FloatingPolicy {
 fn reachable_position(
     bounds: Rectangle<i32, Logical>,
     size: Size<i32, Logical>,
-    requested: Point<i32, Logical>,
+    requested: Point<i64, Logical>,
 ) -> Point<i32, Logical> {
+    let clamp = |minimum: i32, extent: i32, window: i32, wanted: i64| {
+        let minimum = i64::from(minimum);
+        let maximum =
+            (minimum + (i64::from(extent) - i64::from(window)).max(0)).min(i64::from(i32::MAX));
+        wanted.clamp(minimum, maximum) as i32
+    };
     (
-        requested
-            .x
-            .clamp(bounds.loc.x, bounds.loc.x + (bounds.size.w - size.w).max(0)),
-        requested
-            .y
-            .clamp(bounds.loc.y, bounds.loc.y + (bounds.size.h - size.h).max(0)),
+        clamp(bounds.loc.x, bounds.size.w, size.w, requested.x),
+        clamp(bounds.loc.y, bounds.size.h, size.h, requested.y),
     )
         .into()
 }

@@ -14,6 +14,11 @@ pub(super) fn run(
 ) {
     let keys = state.keys.len();
     let releases = state.key_releases.len();
+    marker("TRANSIENT_PLACE_PARENT");
+    until(connection, queue, state, |state| {
+        state.focus == Some(parent.0.id().protocol_id())
+            && state.key_releases[releases..].contains(&(parent.0.id().protocol_id(), 56))
+    });
     let surface = state.compositor.as_ref().unwrap().create_surface(qh, ());
     let id = surface.id().protocol_id();
     let xdg = state
@@ -79,6 +84,11 @@ pub(super) fn run(
     buffer.destroy();
     pool.destroy();
     queue.roundtrip(state).unwrap();
+    let restored = state.key_releases.len();
+    marker("TRANSIENT_RESTORE_PARENT");
+    until(connection, queue, state, |state| {
+        state.key_releases[restored..].contains(&(parent.0.id().protocol_id(), 56))
+    });
     let released = state.key_releases.len();
     marker("MODAL_RETURN");
     until(connection, queue, state, |state| {
@@ -88,6 +98,6 @@ pub(super) fn run(
     state.keys.truncate(keys);
     state.key_releases.truncate(releases);
     println!(
-        "native session: physical keyboard cycling redirects parent activation to its modal dialog and restores parent input after unmap"
+        "native session: a dialog centers on its moved parent, spatial focus reaches its neighbor and cycling restores parent input after unmap"
     );
 }
