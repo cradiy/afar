@@ -1,0 +1,251 @@
+use super::*;
+use std::{
+    io::{BufRead, BufReader},
+    os::unix::fs::MetadataExt,
+};
+use wayland_protocols::wp::pointer_gestures::zv1::client::{
+    zwp_pointer_gesture_hold_v1 as hold, zwp_pointer_gesture_pinch_v1 as pinch,
+    zwp_pointer_gesture_swipe_v1 as swipe, zwp_pointer_gestures_v1 as manager,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Swipe,
+    Pinch,
+    Hold,
+}
+#[derive(Debug)]
+enum Event {
+    Begin(Kind, u32, u32),
+    Update(Kind, f64, f64, f64),
+    End(Kind, i32),
+}
+#[derive(Default)]
+pub(super) struct Gestures {
+    pub manager: Option<manager::ZwpPointerGesturesV1>,
+    active: Option<Kind>,
+    events: Vec<Event>,
+}
+impl Gestures {
+    fn record(&mut self, event: Event) {
+        match event {
+            Event::Begin(kind, _, _) => {
+                assert_eq!(
+                    self.active.replace(kind),
+                    None,
+                    "overlapping native gestures"
+                );
+            }
+            Event::Update(kind, _, _, _) => assert_eq!(self.active, Some(kind)),
+            Event::End(kind, _) => assert_eq!(self.active.take(), Some(kind)),
+        }
+        self.events.push(event);
+    }
+    fn ended(&self, kind: Kind) -> bool {
+        matches!(self.events.last(), Some(Event::End(end, 0)) if *end == kind)
+    }
+}
+delegate_noop!(Probe: manager::ZwpPointerGesturesV1);
+impl Dispatch<swipe::ZwpPointerGestureSwipeV1, ()> for Probe {
+    fn event(
+        state: &mut Self,
+        _: &swipe::ZwpPointerGestureSwipeV1,
+        event: swipe::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.gestures.record(match event {
+            swipe::Event::Begin {
+                surface, fingers, ..
+            } => Event::Begin(Kind::Swipe, fingers, surface.id().protocol_id()),
+            swipe::Event::Update { dx, dy, .. } => Event::Update(Kind::Swipe, dx, dy, 1.),
+            swipe::Event::End { cancelled, .. } => Event::End(Kind::Swipe, cancelled),
+            _ => unreachable!(),
+        });
+    }
+}
+impl Dispatch<pinch::ZwpPointerGesturePinchV1, ()> for Probe {
+    fn event(
+        state: &mut Self,
+        _: &pinch::ZwpPointerGesturePinchV1,
+        event: pinch::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.gestures.record(match event {
+            pinch::Event::Begin {
+                surface, fingers, ..
+            } => Event::Begin(Kind::Pinch, fingers, surface.id().protocol_id()),
+            pinch::Event::Update { dx, dy, scale, .. } => Event::Update(Kind::Pinch, dx, dy, scale),
+            pinch::Event::End { cancelled, .. } => Event::End(Kind::Pinch, cancelled),
+            _ => unreachable!(),
+        });
+    }
+}
+impl Dispatch<hold::ZwpPointerGestureHoldV1, ()> for Probe {
+    fn event(
+        state: &mut Self,
+        _: &hold::ZwpPointerGestureHoldV1,
+        event: hold::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.gestures.record(match event {
+            hold::Event::Begin {
+                surface, fingers, ..
+            } => Event::Begin(Kind::Hold, fingers, surface.id().protocol_id()),
+            hold::Event::End { cancelled, .. } => Event::End(Kind::Hold, cancelled),
+            _ => unreachable!(),
+        });
+    }
+}
+struct Touchpad {
+    child: ChildGuard,
+    device: u64,
+}
+fn open_by(pid: u32, device: u64) -> bool {
+    std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .any(|entry| {
+            entry.is_ok_and(|entry| {
+                entry
+                    .path()
+                    .metadata()
+                    .is_ok_and(|metadata| metadata.rdev() == device)
+            })
+        })
+}
+impl Touchpad {
+    fn new(
+        connection: &Connection,
+        queue: &mut EventQueue<Probe>,
+        state: &mut Probe,
+        pid: u32,
+    ) -> Self {
+        let executable = std::env::var_os("ELARA_NATIVE_TOUCHPAD_HELPER")
+            .expect("isolated guest requires the uinput touchpad helper");
+        let mut child = ChildGuard(
+            Command::new(executable)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let stdout = child.0.stdout.as_mut().unwrap();
+        assert_ne!(
+            poll(
+                &mut [PollFd::new(&*stdout, PollFlags::IN)],
+                Some(&Timespec {
+                    tv_sec: 5,
+                    tv_nsec: 0
+                })
+            )
+            .unwrap(),
+            0
+        );
+        let mut path = String::new();
+        BufReader::new(stdout).read_line(&mut path).unwrap();
+        let device = std::fs::metadata(path.trim()).unwrap().rdev();
+        until(connection, queue, state, |_| open_by(pid, device));
+        Self { child, device }
+    }
+    fn send(&mut self, command: u8) {
+        let input = self.child.0.stdin.as_mut().unwrap();
+        input.write_all(&[command]).unwrap();
+        input.flush().unwrap();
+    }
+}
+
+pub(super) fn run(
+    connection: &Connection,
+    queue: &mut EventQueue<Probe>,
+    state: &mut Probe,
+    qh: &QueueHandle<Probe>,
+    pid: u32,
+    target: u32,
+) {
+    queue.roundtrip(state).unwrap();
+    let manager = state.gestures.manager.as_ref().unwrap();
+    let pointer = state.pointer.as_ref().unwrap();
+    let swipe = manager.get_swipe_gesture(pointer, qh, ());
+    let pinch = manager.get_pinch_gesture(pointer, qh, ());
+    let hold = manager.get_hold_gesture(pointer, qh, ());
+    queue.roundtrip(state).unwrap();
+    let mut touchpad = Touchpad::new(connection, queue, state, pid);
+    for (command, kind, fingers) in [
+        (b'H', Kind::Hold, 3),
+        (b'S', Kind::Swipe, 3),
+        (b'P', Kind::Pinch, 2),
+    ] {
+        state.gestures.events.clear();
+        touchpad.send(command);
+        until(connection, queue, state, |state| state.gestures.ended(kind));
+        assert!(state.gestures.events.iter().any(|event| matches!(event,
+            Event::Begin(start, count, surface) if *start == kind && *count == fingers && *surface == target)),
+            "wrong native gesture target: {:?}", state.gestures.events);
+        if kind == Kind::Swipe {
+            assert!(state.gestures.events.iter().any(|event| matches!(event, Event::Update(Kind::Swipe, dx, dy, _) if dx.abs() + dy.abs() > 0.)));
+        }
+        if kind == Kind::Pinch {
+            assert!(state.gestures.events.iter().any(
+                |event| matches!(event, Event::Update(Kind::Pinch, _, _, scale) if *scale > 1.)
+            ));
+        }
+    }
+    state.gestures.events.clear();
+    touchpad.send(b'B');
+    until(connection, queue, state, |state| {
+        state.gestures.active == Some(Kind::Hold)
+    });
+    let mut second = Touchpad::new(connection, queue, state, pid);
+    second.send(b'B');
+    until(connection, queue, state, |state| {
+        state
+            .gestures
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::Begin(Kind::Hold, _, _)))
+            .count()
+            == 2
+    });
+    let events = state.gestures.events.len();
+    let old_device = touchpad.device;
+    drop(touchpad);
+    until(connection, queue, state, |_| !open_by(pid, old_device));
+    queue.roundtrip(state).unwrap();
+    assert_eq!(
+        state.gestures.events.len(),
+        events,
+        "an old device removal cancelled the new device's gesture"
+    );
+    let current_device = second.device;
+    drop(second);
+    until(connection, queue, state, |state| {
+        state.gestures.active.is_none() && !open_by(pid, current_device)
+    });
+    // uinput removal releases contacts; libinput ends the hold before DeviceRemoved.
+    assert!(
+        matches!(
+            state.gestures.events.as_slice(),
+            [
+                Event::Begin(Kind::Hold, 3, _),
+                Event::End(Kind::Hold, 1),
+                Event::Begin(Kind::Hold, 3, _),
+                Event::End(Kind::Hold, 0)
+            ]
+        ),
+        "device handoff events: {:?}",
+        state.gestures.events
+    );
+    swipe.destroy();
+    pinch.destroy();
+    hold.destroy();
+    queue.roundtrip(state).unwrap();
+    assert_eq!(state.pointer_surface, Some(target));
+    println!(
+        "native session: real uinput/libinput swipe, pinch and hold reach Wayland; device handoff and removal retire only their own stream"
+    );
+}

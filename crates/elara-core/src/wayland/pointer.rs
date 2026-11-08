@@ -302,6 +302,7 @@ impl State {
             .as_ref()
             .is_some_and(|surface| self.surface_origin(surface).is_none())
         {
+            self.cancel_gesture(time);
             pointer.release_buttons(self, SERIAL_COUNTER.next_serial(), time);
             pointer.motion(
                 self,
@@ -345,6 +346,7 @@ impl State {
         .filter(|(surface, _)| self.popup_pointer_allowed(&surface.id()));
         let same = old.as_ref() == focus.as_ref().map(|(surface, _)| surface);
         if !same {
+            self.cancel_gesture(time);
             self.set_cursor_image(CursorImage::Named(CursorIcon::Default));
         }
         if moved
@@ -370,6 +372,7 @@ impl State {
     }
 
     pub(super) fn cancel_pointer(&mut self, time: InputTime) {
+        self.cancel_gesture(time);
         self.cancel_drag();
         let pointer = self.pointer.clone();
         self.pointer_present = false;

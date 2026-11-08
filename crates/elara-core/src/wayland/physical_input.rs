@@ -1,7 +1,8 @@
 use smithay::{
     backend::{
         input::{
-            AbsolutePositionEvent, ButtonState, Event, InputEvent, InputTime, KeyState,
+            AbsolutePositionEvent, ButtonState, Event, GestureBeginEvent, GestureEndEvent,
+            GesturePinchUpdateEvent, GestureSwipeUpdateEvent, InputEvent, InputTime, KeyState,
             KeyboardKeyEvent, PointerButtonEvent, PointerMotionEvent,
         },
         libinput::LibinputInputBackend,
@@ -10,7 +11,7 @@ use smithay::{
     utils::{Logical, Physical, Point},
 };
 
-use super::{InputActivity, WaylandServer, pointer::axis_frame};
+use super::{InputActivity, WaylandServer, pointer::axis_frame, pointer_gestures::Kind};
 
 impl WaylandServer {
     /// Route authorized physical input through the same keyboard, pointer and
@@ -35,10 +36,23 @@ impl WaylandServer {
                 | InputEvent::PointerMotionAbsolute { .. }
                 | InputEvent::PointerButton { .. }
                 | InputEvent::PointerAxis { .. }
+                | InputEvent::GestureSwipeBegin { .. }
+                | InputEvent::GestureSwipeUpdate { .. }
+                | InputEvent::GestureSwipeEnd { .. }
+                | InputEvent::GesturePinchBegin { .. }
+                | InputEvent::GesturePinchUpdate { .. }
+                | InputEvent::GesturePinchEnd { .. }
+                | InputEvent::GestureHoldBegin { .. }
+                | InputEvent::GestureHoldEnd { .. }
         ) {
             self.state.notify_activity();
         }
         match event {
+            InputEvent::DeviceRemoved { device } => {
+                if self.state.pointer_gestures.device.as_ref() == Some(device) {
+                    self.state.cancel_gesture(InputTime::now());
+                }
+            }
             InputEvent::Keyboard { event } => {
                 if matches!(
                     (event.state(), event.count()),
@@ -95,6 +109,63 @@ impl WaylandServer {
                     );
                 }
                 self.pointer_axis(axis_frame::<LibinputInputBackend>(event))
+            }
+            InputEvent::GestureSwipeBegin { event } => {
+                if self
+                    .state
+                    .gesture_begin(Kind::Swipe, event.fingers(), event.time())
+                {
+                    self.state.pointer_gestures.device = Some(event.device());
+                }
+            }
+            InputEvent::GesturePinchBegin { event } => {
+                if self
+                    .state
+                    .gesture_begin(Kind::Pinch, event.fingers(), event.time())
+                {
+                    self.state.pointer_gestures.device = Some(event.device());
+                }
+            }
+            InputEvent::GestureHoldBegin { event } => {
+                if self
+                    .state
+                    .gesture_begin(Kind::Hold, event.fingers(), event.time())
+                {
+                    self.state.pointer_gestures.device = Some(event.device());
+                }
+            }
+            InputEvent::GestureSwipeUpdate { event }
+                if self.state.pointer_gestures.device.as_ref() == Some(&event.device()) =>
+            {
+                self.state.gesture_swipe_update(event.delta(), event.time());
+            }
+            InputEvent::GesturePinchUpdate { event }
+                if self.state.pointer_gestures.device.as_ref() == Some(&event.device()) =>
+            {
+                self.state.gesture_pinch_update(
+                    event.delta(),
+                    event.scale(),
+                    event.rotation(),
+                    event.time(),
+                );
+            }
+            InputEvent::GestureSwipeEnd { event }
+                if self.state.pointer_gestures.device.as_ref() == Some(&event.device()) =>
+            {
+                self.state
+                    .gesture_end(Kind::Swipe, event.cancelled(), event.time());
+            }
+            InputEvent::GesturePinchEnd { event }
+                if self.state.pointer_gestures.device.as_ref() == Some(&event.device()) =>
+            {
+                self.state
+                    .gesture_end(Kind::Pinch, event.cancelled(), event.time());
+            }
+            InputEvent::GestureHoldEnd { event }
+                if self.state.pointer_gestures.device.as_ref() == Some(&event.device()) =>
+            {
+                self.state
+                    .gesture_end(Kind::Hold, event.cancelled(), event.time());
             }
             _ => {}
         }

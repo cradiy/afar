@@ -57,6 +57,7 @@ mod owner_resize;
 mod physical_input;
 mod pointer;
 mod pointer_constraints;
+mod pointer_gestures;
 mod popup;
 mod presentation;
 mod render;
@@ -199,6 +200,7 @@ impl WaylandServer {
             _cursor_shape: CursorShapeManagerState::new::<State>(&display.handle()),
             relative_pointer: None,
             pointer_constraints: pointer_constraints::Constraints::default(),
+            pointer_gestures: pointer_gestures::Gestures::default(),
             presentation: None,
             session_lock: session_lock::Lock::default(),
             _viewporter: smithay::wayland::viewporter::ViewporterState::new::<State>(
@@ -465,6 +467,7 @@ struct State {
     physical_leds: smithay::input::keyboard::LedState,
     relative_pointer: Option<smithay::wayland::relative_pointer::RelativePointerManagerState>,
     pointer_constraints: pointer_constraints::Constraints,
+    pointer_gestures: pointer_gestures::Gestures,
     presentation: Option<smithay::wayland::presentation::PresentationState>,
     session_lock: session_lock::Lock,
     pointer: PointerHandle<Self>,

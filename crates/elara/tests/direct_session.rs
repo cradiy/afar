@@ -36,6 +36,8 @@ use wayland_protocols::{
 
 use wayland_protocols::xdg::activation::v1::client::{xdg_activation_token_v1, xdg_activation_v1};
 
+#[path = "direct_session/gestures.rs"]
+mod gestures;
 #[path = "direct_session/idle.rs"]
 mod idle;
 #[path = "direct_session/native_client.rs"]
@@ -160,6 +162,7 @@ type RelativeMotion = (u64, (f64, f64), (f64, f64));
 #[derive(Default)]
 struct Probe {
     capture: pointer_capture::Capture,
+    gestures: gestures::Gestures,
     idle: idle::Idle,
     power: output_power::Power,
     lock_test: session_lock::LockState,
@@ -206,6 +209,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
         } = event
         {
             match interface.as_str() {
+                "zwp_pointer_gestures_v1" => {
+                    assert_eq!(version, 3);
+                    state.gestures.manager = Some(registry.bind(name, 3, qh, ()));
+                }
                 "zwlr_output_power_manager_v1" => {
                     assert_eq!(version, 1);
                     state.power.manager = Some(registry.bind(name, 1, qh, ()));
@@ -785,6 +792,14 @@ fn main() {
         state.buttons.contains(&(second, 272))
     });
     let activation = state.activation.as_ref().unwrap().clone();
+    gestures::run(
+        &connection,
+        &mut queue,
+        &mut state,
+        &qh,
+        child.0.id(),
+        second,
+    );
     pointer_capture::run(&connection, &mut queue, &mut state, &windows[1].0, &qh);
     let token = activation.get_activation_token(&qh, ());
     token.set_serial(state.button_serial.unwrap(), state.seat.as_ref().unwrap());
