@@ -22,6 +22,7 @@ mod completion;
 mod frame;
 mod output;
 mod shutdown;
+mod single_pixel;
 mod source;
 mod tree;
 mod updates;

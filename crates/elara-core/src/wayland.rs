@@ -39,6 +39,7 @@ use smithay::{
         keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState,
         shell::xdg::XdgShellState,
         shm::{ShmHandler, ShmState},
+        single_pixel_buffer::SinglePixelBufferState,
         xdg_foreign::{XdgForeignHandler, XdgForeignState},
     },
 };
@@ -193,6 +194,7 @@ impl WaylandServer {
         let state = State {
             compositor: CompositorState::new::<State>(&display.handle()),
             shm: ShmState::new::<State>(&display.handle(), []),
+            _single_pixel: SinglePixelBufferState::new::<State>(&display.handle()),
             rendering_active: true,
             xwayland_shell: None,
             xwm: None,
@@ -460,6 +462,7 @@ enum InputActivity {
 struct State {
     compositor: CompositorState,
     shm: ShmState,
+    _single_pixel: SinglePixelBufferState,
     rendering_active: bool,
     xdg_shell: XdgShellState,
     foreign_toplevels: foreign_toplevel::Toplevels,

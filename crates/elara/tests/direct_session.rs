@@ -284,6 +284,14 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                 }
                 "wl_compositor" => state.compositor = Some(registry.bind(name, 5, qh, ())),
                 "wl_shm" => state.shm = Some(registry.bind(name, 2, qh, ())),
+                "wp_single_pixel_buffer_manager_v1" => {
+                    assert_eq!(version, 1);
+                    state.layers.pixels = Some(registry.bind(name, 1, qh, ()));
+                }
+                "wp_viewporter" => {
+                    assert_eq!(version, 1);
+                    state.layers.viewporter = Some(registry.bind(name, 1, qh, ()));
+                }
                 "xdg_wm_base" => state.xdg = Some(registry.bind(name, 7, qh, ())),
                 "xdg_activation_v1" => state.activation = Some(registry.bind(name, 1, qh, ())),
                 "wp_cursor_shape_manager_v1" => {
