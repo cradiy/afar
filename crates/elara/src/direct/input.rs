@@ -122,6 +122,10 @@ impl Session {
             }
         };
         if let InputEvent::Keyboard { event } = &event {
+            self.wayland
+                .as_source_mut()
+                .server_mut()
+                .notify_seat_activity();
             match self.bindings.key(
                 u32::from(event.key_code()) - 8,
                 event.state(),

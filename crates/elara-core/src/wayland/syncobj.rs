@@ -236,20 +236,10 @@ pub(super) fn block_acquire(
     if let Some(point) = point
         && let Err(error) = state.syncobj.wait(surface, point)
     {
-        let backend = dh.backend_handle();
-        let mut display = None;
-        backend
-            .with_all_objects_for(surface.client().unwrap().id(), |object| {
-                if object.protocol_id() == 1 {
-                    display = Some(object);
-                }
-            })
-            .expect("error is reported while dispatching a live client");
-        backend.post_error(
-            display.expect("live client has wl_display"),
-            2, // wl_display.error.no_memory
-            std::ffi::CString::new(format!("cannot wait for explicit-sync acquire: {error}"))
-                .unwrap(),
+        super::post_no_memory(
+            dh,
+            &surface.client().unwrap(),
+            format!("cannot wait for explicit-sync acquire: {error}"),
         );
     }
 }

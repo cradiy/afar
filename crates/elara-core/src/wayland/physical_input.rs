@@ -28,6 +28,16 @@ impl WaylandServer {
         if self.state.input_activity != InputActivity::Enabled {
             return;
         }
+        if matches!(
+            event,
+            InputEvent::Keyboard { .. }
+                | InputEvent::PointerMotion { .. }
+                | InputEvent::PointerMotionAbsolute { .. }
+                | InputEvent::PointerButton { .. }
+                | InputEvent::PointerAxis { .. }
+        ) {
+            self.state.notify_activity();
+        }
         match event {
             InputEvent::Keyboard { event } => {
                 if matches!(

@@ -46,6 +46,7 @@ mod activation;
 mod data_device;
 mod dmabuf;
 mod frame;
+mod idle;
 mod input_activity;
 mod input_method;
 mod interaction;
@@ -151,6 +152,8 @@ impl WaylandServer {
     /// Primary-selection manager v1 provides an independent native client selection.
     /// Viewporter v1 and fractional-scale manager v1 share committed surface geometry.
     /// Cursor-shape manager v2 selects named pointer images.
+    /// Ext-idle-notifier v2 tracks physical seat activity with one shared timer.
+    /// Virtual keyboard replay does not reset input-idle timeouts.
     /// Xdg-activation v1 grants single-use native activation from delivered input,
     /// expiring ten seconds after that input. Seat/output loss revokes these grants.
     pub fn new() -> Result<Self, InitError> {
@@ -158,6 +161,8 @@ impl WaylandServer {
         let syncobj = syncobj::SyncobjIntegration::new().map_err(InitError::Io)?;
         let transport = transport::Transport::new(display.as_fd(), syncobj.poll.as_fd())
             .map_err(InitError::Io)?;
+        let idle = idle::Idle::new(&display.handle()).map_err(InitError::Io)?;
+        transport.watch(idle.timer.as_fd()).map_err(InitError::Io)?;
         let mut seats = SeatState::new();
         let mut seat = seats.new_wl_seat(&display.handle(), "elara-seat0");
         let pointer = seat.add_pointer();
@@ -215,6 +220,7 @@ impl WaylandServer {
             data_device: data_device::DataDevice::new(&display.handle()),
             activation: activation::Activation::new(&display.handle()),
             input_serials: input_activity::InputSerials::default(),
+            idle,
             dmabuf: dmabuf::DmabufIntegration::default(),
             syncobj,
             seat,
@@ -310,6 +316,7 @@ impl WaylandServer {
                 .refresh_pointer(smithay::backend::input::InputTime::now());
         }
         self.state.refresh_cursor_output();
+        self.state.idle.refresh()?;
         self.transport
             .flush(&mut self.display.handle().backend_handle())?;
         self.retire_disconnected_clients()
@@ -332,7 +339,8 @@ impl WaylandServer {
         for id in clients {
             backend.kill_client(id, DisconnectReason::ConnectionClosed);
         }
-        self.retire_disconnected_clients()
+        self.retire_disconnected_clients()?;
+        self.state.idle.refresh()
     }
 
     fn retire_disconnected_clients(&mut self) -> io::Result<()> {
@@ -441,6 +449,7 @@ struct State {
     data_device: data_device::DataDevice,
     activation: activation::Activation,
     input_serials: input_activity::InputSerials,
+    idle: idle::Idle,
     dmabuf: dmabuf::DmabufIntegration,
     syncobj: syncobj::SyncobjIntegration,
     seat: smithay::input::Seat<Self>,
@@ -550,6 +559,27 @@ impl ShmHandler for State {
 
 impl BufferHandler for State {
     fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
+}
+
+fn post_no_memory(
+    display: &smithay::reexports::wayland_server::DisplayHandle,
+    client: &Client,
+    message: String,
+) {
+    let backend = display.backend_handle();
+    let mut display_object = None;
+    backend
+        .with_all_objects_for(client.id(), |object| {
+            if object.protocol_id() == 1 {
+                display_object = Some(object);
+            }
+        })
+        .expect("resource error is reported while dispatching a live client");
+    backend.post_error(
+        display_object.expect("live client has wl_display"),
+        2, // wl_display.error.no_memory; wl_display is owned by the backend.
+        std::ffi::CString::new(message).unwrap(),
+    );
 }
 
 delegate_dispatch2!(State);

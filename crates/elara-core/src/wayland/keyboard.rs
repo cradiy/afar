@@ -134,6 +134,7 @@ impl State {
         if self.input_activity != InputActivity::Enabled {
             return;
         }
+        self.notify_activity();
         if let Some(pending) = &mut self.x11_keys {
             // An unresponsive X11 client must not retain unbounded backend input.
             if pending.events.len() == 256 {

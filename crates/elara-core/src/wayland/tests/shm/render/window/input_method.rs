@@ -355,6 +355,11 @@ impl Ime {
 
     fn keymap(&mut self, server: &mut WaylandServer) {
         let bytes = self.log.keymap.lock().unwrap().clone();
+        assert_eq!(
+            bytes.last(),
+            Some(&0),
+            "wire keymap must include its terminating NUL"
+        );
         let file = File::from(
             rustix::fs::memfd_create(c"elara-ime-keymap", rustix::fs::MemfdFlags::CLOEXEC).unwrap(),
         );
@@ -1371,5 +1376,50 @@ fn session_lock_excludes_text_input_existing_and_new_ime_grabs_and_virtual_repla
         take(&ime.log)
             .iter()
             .any(|event| matches!(event, Event::Key(30, 1, _)))
+    );
+}
+
+#[test]
+fn virtual_replay_and_focus_changes_do_not_resume_physical_idle_notifications() {
+    use crate::wayland::tests::idle::{Event as IdleEvent, Observer};
+    let mut server = server();
+    let mut ime = Ime::new(&mut server);
+    let mut client = TestClient::connect(&mut server);
+    let (_native, _image, id, text, _log) = app(&mut client, &mut server, (0, 0));
+    let (_keyboard, keys) = super::keyboard::bind(&mut client, &mut server);
+    server.set_keyboard_focus(Some(&id));
+    enable(&text);
+    client.sync(&mut server);
+    let _grab = ime.grab(&mut server);
+    ime.keymap(&mut server);
+    let mut observer = Observer::new(&mut server);
+    let _notification = observer.watch(0, true, 1, 0);
+    observer.sync(&mut server);
+    assert_eq!(observer.take(), [(1, IdleEvent::Idle)]);
+    server.set_keyboard_focus(None);
+    server.set_keyboard_focus(Some(&id));
+    enable(&text);
+    client.sync(&mut server);
+    ime.sync(&mut server);
+    observer.sync(&mut server);
+    assert!(observer.take().is_empty());
+    super::keyboard::take(&keys);
+    ime.keyboard.key(1, 30, 1);
+    ime.keyboard.key(2, 30, 0);
+    ime.sync(&mut server);
+    client.sync(&mut server);
+    assert!(
+        super::keyboard::take(&keys)
+            .iter()
+            .any(|event| matches!(event, super::keyboard::Event::Key(30, ..)))
+    );
+    observer.sync(&mut server);
+    assert!(observer.take().is_empty());
+    super::keyboard::key(&mut server, 31, KeyState::Pressed, 3);
+    super::keyboard::key(&mut server, 31, KeyState::Released, 4);
+    observer.sync(&mut server);
+    assert_eq!(
+        observer.take(),
+        [(1, IdleEvent::Resumed), (1, IdleEvent::Idle)]
     );
 }

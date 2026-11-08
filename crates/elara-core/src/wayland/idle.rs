@@ -1,0 +1,209 @@
+use std::{
+    collections::HashMap,
+    io,
+    os::fd::OwnedFd,
+    time::{Duration, Instant},
+};
+
+use rustix::time::{
+    Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, timerfd_create, timerfd_settime,
+};
+use smithay::{
+    input::Seat,
+    reexports::{
+        wayland_protocols::ext::idle_notify::v1::server::{
+            ext_idle_notification_v1 as notification, ext_idle_notifier_v1 as notifier,
+        },
+        wayland_server::{Client, DataInit, DisplayHandle, New, backend::ClientId},
+    },
+    wayland::{Dispatch2, GlobalDispatch2},
+};
+
+use super::{InputActivity, ObjectId, Resource, State, WaylandServer};
+
+const MAX_NOTIFICATIONS: usize = 512;
+pub(super) const MAX_CLIENT_NOTIFICATIONS: usize = 128;
+
+pub(super) struct Idle {
+    pub timer: OwnedFd,
+    notifications: HashMap<ObjectId, Notification>,
+    activity: bool,
+    armed: Option<Instant>,
+}
+
+struct Notification {
+    resource: notification::ExtIdleNotificationV1,
+    timeout: Duration,
+    deadline: Option<Instant>,
+}
+
+pub(super) struct Manager;
+pub(super) struct NotificationData;
+
+impl Idle {
+    pub(super) fn new(display: &DisplayHandle) -> io::Result<Self> {
+        let timer = timerfd_create(
+            TimerfdClockId::Monotonic,
+            TimerfdFlags::CLOEXEC | TimerfdFlags::NONBLOCK,
+        )?;
+        display.create_global::<State, notifier::ExtIdleNotifierV1, _>(2, Manager);
+        Ok(Self {
+            timer,
+            notifications: HashMap::new(),
+            activity: false,
+            armed: None,
+        })
+    }
+
+    pub(super) fn activity(&mut self) {
+        self.activity |= !self.notifications.is_empty();
+    }
+
+    pub(super) fn refresh(&mut self) -> io::Result<()> {
+        if self.notifications.is_empty() && self.armed.is_none() {
+            self.activity = false;
+            return Ok(());
+        }
+        let now = Instant::now();
+        if std::mem::take(&mut self.activity) {
+            for notification in self.notifications.values_mut() {
+                if notification.deadline.is_none() {
+                    notification.resource.resumed();
+                }
+                notification.deadline = Some(now + notification.timeout);
+            }
+        }
+        let mut next = None;
+        for notification in self.notifications.values_mut() {
+            if let Some(deadline) = notification.deadline {
+                if deadline <= now {
+                    notification.resource.idled();
+                    notification.deadline = None;
+                } else {
+                    next = Some(next.map_or(deadline, |previous: Instant| previous.min(deadline)));
+                }
+            }
+        }
+        if self.armed != next {
+            let delay = next.map_or(Duration::ZERO, |deadline| {
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_nanos(1))
+            });
+            // Rearming retires the one-shot expiration as well as its readiness.
+            timerfd_settime(
+                &self.timer,
+                TimerfdTimerFlags::empty(),
+                &Itimerspec {
+                    it_interval: Default::default(),
+                    it_value: delay.try_into().unwrap(),
+                },
+            )
+            .map_err(|error| io::Error::other(format!("cannot arm seat idle timer: {error}")))?;
+            self.armed = next;
+        }
+        Ok(())
+    }
+}
+
+impl WaylandServer {
+    /// Count trusted physical activity consumed outside ordinary input routing,
+    /// such as a backend VT shortcut. Virtual replay must not call this method.
+    pub fn notify_seat_activity(&mut self) {
+        self.state.notify_activity();
+    }
+}
+
+impl State {
+    pub(super) fn notify_activity(&mut self) {
+        if self.input_activity == InputActivity::Enabled {
+            self.idle.activity();
+        }
+    }
+}
+
+impl GlobalDispatch2<notifier::ExtIdleNotifierV1, State> for Manager {
+    fn bind(
+        &self,
+        _: &mut State,
+        _: &DisplayHandle,
+        _: &Client,
+        resource: New<notifier::ExtIdleNotifierV1>,
+        data: &mut DataInit<'_, State>,
+    ) {
+        data.init(resource, Manager);
+    }
+}
+impl Dispatch2<notifier::ExtIdleNotifierV1, State> for Manager {
+    fn request(
+        &self,
+        state: &mut State,
+        client: &Client,
+        _: &notifier::ExtIdleNotifierV1,
+        request: notifier::Request,
+        display: &DisplayHandle,
+        data: &mut DataInit<'_, State>,
+    ) {
+        let (id, timeout, seat) = match request {
+            notifier::Request::GetIdleNotification { id, timeout, seat }
+            | notifier::Request::GetInputIdleNotification { id, timeout, seat } => {
+                (id, timeout, seat)
+            }
+            notifier::Request::Destroy => return,
+            _ => unreachable!(),
+        };
+        let resource = data.init(id, NotificationData);
+        if Seat::<State>::from_resource(&seat).as_ref() != Some(&state.seat) {
+            return;
+        }
+        let idle = &mut state.idle;
+        if idle.notifications.len() >= MAX_NOTIFICATIONS
+            || idle
+                .notifications
+                .keys()
+                .filter(|id| id.same_client_as(&resource.id()))
+                .count()
+                >= MAX_CLIENT_NOTIFICATIONS
+        {
+            super::post_no_memory(
+                display,
+                client,
+                "seat idle notification capacity exceeded".into(),
+            );
+            return;
+        }
+        let timeout = Duration::from_millis(u64::from(timeout));
+        idle.notifications.insert(
+            resource.id(),
+            Notification {
+                resource,
+                timeout,
+                deadline: Some(Instant::now() + timeout),
+            },
+        );
+    }
+}
+impl Dispatch2<notification::ExtIdleNotificationV1, State> for NotificationData {
+    fn request(
+        &self,
+        _: &mut State,
+        _: &Client,
+        _: &notification::ExtIdleNotificationV1,
+        request: notification::Request,
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, State>,
+    ) {
+        match request {
+            notification::Request::Destroy => (),
+            _ => unreachable!(),
+        }
+    }
+    fn destroyed(
+        &self,
+        state: &mut State,
+        _: ClientId,
+        resource: &notification::ExtIdleNotificationV1,
+    ) {
+        state.idle.notifications.remove(&resource.id());
+    }
+}

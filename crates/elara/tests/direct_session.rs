@@ -36,6 +36,8 @@ use wayland_protocols::{
 
 use wayland_protocols::xdg::activation::v1::client::{xdg_activation_token_v1, xdg_activation_v1};
 
+#[path = "direct_session/idle.rs"]
+mod idle;
 #[path = "direct_session/native_client.rs"]
 mod native_client;
 #[path = "direct_session/pointer_capture.rs"]
@@ -156,6 +158,7 @@ type RelativeMotion = (u64, (f64, f64), (f64, f64));
 #[derive(Default)]
 struct Probe {
     capture: pointer_capture::Capture,
+    idle: idle::Idle,
     lock_test: session_lock::LockState,
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
@@ -200,6 +203,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
         } = event
         {
             match interface.as_str() {
+                "ext_idle_notifier_v1" => {
+                    assert_eq!(version, 2);
+                    state.idle.manager = Some(registry.bind(name, 2, qh, ()));
+                }
                 "ext_session_lock_manager_v1" => {
                     assert_eq!(version, 1);
                     state.lock_test.manager = Some(registry.bind(name, 1, qh, ()));
@@ -882,6 +889,7 @@ fn main() {
     wait_keyboard_led("numlock", false);
     locked.finish(&connection, &mut queue, &mut state);
     println!("native session: locked seat resume, unlock and physical keyboard indicators passed");
+    idle::run(&connection, &mut queue, &mut state, &qh);
     let removed = std::env::var("ELARA_NATIVE_REMOVE_GPU").as_deref() == Ok("1");
     if removed {
         marker("REMOVE_GPU");

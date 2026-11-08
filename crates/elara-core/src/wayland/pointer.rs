@@ -53,6 +53,9 @@ impl WaylandServer {
         if self.state.input_activity != InputActivity::Enabled || !self.state.pointer_present {
             return;
         }
+        if event.delta != (0., 0.).into() || event.delta_unaccel != (0., 0.).into() {
+            self.state.notify_activity();
+        }
         let pointer = self.state.pointer.clone();
         let focus = pointer.current_focus().zip(pointer.current_focus_origin());
         pointer.relative_motion(&mut self.state, focus, &event);
@@ -84,6 +87,9 @@ impl WaylandServer {
     /// Desktop logical motion, independent of keyboard focus and stacking.
     pub fn pointer_motion(&mut self, location: Point<f64, Logical>, time: InputTime) {
         if self.state.input_activity == InputActivity::Enabled {
+            if location != self.state.pointer.current_location() {
+                self.state.notify_activity();
+            }
             self.state.pointer_present = true;
             self.state.refresh_constraints(false);
             if let Some(location) = self.state.constrain_pointer(location) {
@@ -100,6 +106,7 @@ impl WaylandServer {
         if state == ButtonState::Released && !self.state.pointer.is_button_pressed(button) {
             return;
         }
+        self.state.notify_activity();
         self.state.refresh_pointer(time);
         if state == ButtonState::Pressed
             && self.state.data_device.drag.is_none()
@@ -152,6 +159,7 @@ impl WaylandServer {
         if self.state.input_activity != InputActivity::Enabled || !self.state.pointer_present {
             return;
         }
+        self.state.notify_activity();
         self.state.refresh_pointer(frame.time);
         let pointer = self.state.pointer.clone();
         pointer.axis(&mut self.state, frame);
