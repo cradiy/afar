@@ -80,16 +80,20 @@ fn input(event: SeatInputEvent, state: &mut Live) {
         }
         SeatInputEvent::Input(event) => {
             let clicks = &mut state.clicks;
-            state.server.handle_libinput_event(&event, |server| {
-                *clicks += 1;
-                if !server.pointer_grabbed()
-                    && let Some(point) = server.cursor_position()
-                    && let Some(hit) = server.window_under(point)
-                    && server.pointer_focus() == Some(hit.surface)
-                {
-                    server.set_keyboard_focus(Some(&hit.window));
-                }
-            });
+            state.server.handle_libinput_event(
+                &event,
+                |server| {
+                    *clicks += 1;
+                    if !server.pointer_grabbed()
+                        && let Some(point) = server.cursor_position()
+                        && let Some(hit) = server.window_under(point)
+                        && server.pointer_focus() == Some(hit.surface)
+                    {
+                        server.set_keyboard_focus(Some(&hit.window));
+                    }
+                },
+                |_, _| {},
+            );
             if let Some(target) = state.pending_close.borrow_mut().take() {
                 assert!(state.server.close_window(&target));
                 state.commands += 1;

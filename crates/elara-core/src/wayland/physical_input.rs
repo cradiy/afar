@@ -8,6 +8,7 @@ use smithay::{
         libinput::LibinputInputBackend,
     },
     input::pointer::RelativeMotionEvent,
+    reexports::input::{DeviceCapability, event::touch::TouchEventSlot},
     utils::{Logical, Physical, Point},
 };
 
@@ -18,14 +19,41 @@ impl WaylandServer {
     /// grab paths as nested input. Seat-wide counts merge duplicate physical
     /// presses, so removing one held device cannot release another's input.
     /// The owner supplies click-focus policy, invoked before the first button
-    /// press, and drains its queued keyboard commands after this call.
-    pub fn handle_libinput_event<F>(
+    /// press. Touch-focus policy runs before the first contact of a sequence.
+    /// The owner drains queued keyboard commands after this call.
+    pub fn handle_libinput_event<F, T>(
         &mut self,
         event: &InputEvent<LibinputInputBackend>,
         before_press: F,
+        before_touch: T,
     ) where
         F: FnOnce(&mut Self),
+        T: FnOnce(&mut Self, Point<f64, Logical>),
     {
+        match event {
+            InputEvent::DeviceAdded { device }
+                if device.has_capability(DeviceCapability::Touch) =>
+            {
+                self.state.touch.devices.push(device.clone());
+                self.state.set_touch_available(true);
+            }
+            InputEvent::DeviceRemoved { device } => {
+                if self
+                    .state
+                    .touch
+                    .contacts
+                    .values()
+                    .any(|source| source.device.as_ref() == Some(device))
+                {
+                    self.state.cancel_touch();
+                }
+                self.state.touch.devices.retain(|source| source != device);
+                if self.state.touch.devices.is_empty() {
+                    self.state.set_touch_available(false);
+                }
+            }
+            _ => (),
+        }
         if self.state.input_activity != InputActivity::Enabled {
             return;
         }
@@ -36,6 +64,9 @@ impl WaylandServer {
                 | InputEvent::PointerMotionAbsolute { .. }
                 | InputEvent::PointerButton { .. }
                 | InputEvent::PointerAxis { .. }
+                | InputEvent::TouchDown { .. }
+                | InputEvent::TouchMotion { .. }
+                | InputEvent::TouchUp { .. }
                 | InputEvent::GestureSwipeBegin { .. }
                 | InputEvent::GestureSwipeUpdate { .. }
                 | InputEvent::GestureSwipeEnd { .. }
@@ -109,6 +140,55 @@ impl WaylandServer {
                     );
                 }
                 self.pointer_axis(axis_frame::<LibinputInputBackend>(event))
+            }
+            InputEvent::TouchDown { event } => {
+                if let Some(output) = self.output_configuration() {
+                    let location = Point::<f64, Physical>::from((
+                        event.x_transformed(output.size.w),
+                        event.y_transformed(output.size.h),
+                    ))
+                    .to_logical(output.scale)
+                        + output.location.to_f64();
+                    self.state.refresh_touch();
+                    if self.state.touch.contacts.is_empty()
+                        && self.state.touch_focus(location).is_some()
+                    {
+                        before_touch(self, location);
+                    }
+                    let slot = Some(event.seat_slot()).into();
+                    self.state.touch_down(slot, location, event.time());
+                    if let Some(device) = self.state.touch.contacts.get_mut(&slot) {
+                        device.device = Some(event.device());
+                    }
+                }
+            }
+            InputEvent::TouchMotion { event } => {
+                if let Some(output) = self.output_configuration() {
+                    let location = Point::<f64, Physical>::from((
+                        event.x_transformed(output.size.w),
+                        event.y_transformed(output.size.h),
+                    ))
+                    .to_logical(output.scale)
+                        + output.location.to_f64();
+                    self.state
+                        .touch_motion(Some(event.seat_slot()).into(), location, event.time());
+                }
+            }
+            InputEvent::TouchUp { event } => {
+                self.state
+                    .touch_up(Some(event.seat_slot()).into(), event.time());
+            }
+            InputEvent::TouchFrame { .. } => self.state.touch_frame(),
+            InputEvent::TouchCancel { event } => {
+                if self
+                    .state
+                    .touch
+                    .contacts
+                    .values()
+                    .any(|device| device.device.as_ref() == Some(&event.device()))
+                {
+                    self.state.cancel_touch();
+                }
             }
             InputEvent::GestureSwipeBegin { event } => {
                 if self

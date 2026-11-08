@@ -21,6 +21,7 @@ mod scaling;
 mod scene;
 mod session_lock;
 mod shortcut_inhibit;
+mod touch;
 
 #[derive(Default)]
 struct Events {

@@ -48,6 +48,8 @@ mod output_power;
 mod pointer_capture;
 #[path = "direct_session/session_lock.rs"]
 mod session_lock;
+#[path = "direct_session/touch.rs"]
+mod touch;
 
 const SERVER: u16 = 1 << 15;
 struct ChildGuard(Child);
@@ -163,6 +165,7 @@ type RelativeMotion = (u64, (f64, f64), (f64, f64));
 struct Probe {
     capture: pointer_capture::Capture,
     gestures: gestures::Gestures,
+    touch: touch::Touch,
     idle: idle::Idle,
     power: output_power::Power,
     lock_test: session_lock::LockState,
@@ -484,7 +487,7 @@ impl Dispatch<wl_callback::WlCallback, ()> for Probe {
         state.frames += 1;
     }
 }
-delegate_noop!(Probe: ignore wl_seat::WlSeat);
+
 delegate_noop!(Probe: ignore wl_surface::WlSurface);
 delegate_noop!(Probe: ignore wl_shm::WlShm);
 delegate_noop!(Probe: ignore wl_shm_pool::WlShmPool);
@@ -793,6 +796,14 @@ fn main() {
     });
     let activation = state.activation.as_ref().unwrap().clone();
     gestures::run(
+        &connection,
+        &mut queue,
+        &mut state,
+        &qh,
+        child.0.id(),
+        second,
+    );
+    touch::run(
         &connection,
         &mut queue,
         &mut state,

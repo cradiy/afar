@@ -224,3 +224,11 @@ pub(super) fn focus_click(server: &mut WaylandServer) {
         commands::execute(server, Command::Focus(hit.window));
     }
 }
+
+pub(super) fn focus_touch(server: &mut WaylandServer, location: Point<f64, Logical>) {
+    if !server.pointer_grabbed()
+        && let Some(hit) = server.window_under(location)
+    {
+        commands::execute(server, Command::Focus(hit.window));
+    }
+}

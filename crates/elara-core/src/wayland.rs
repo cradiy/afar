@@ -67,6 +67,7 @@ mod session_lock;
 mod shortcut_inhibit;
 mod source;
 mod syncobj;
+mod touch;
 mod transport;
 mod window;
 mod window_mode;
@@ -201,6 +202,7 @@ impl WaylandServer {
             relative_pointer: None,
             pointer_constraints: pointer_constraints::Constraints::default(),
             pointer_gestures: pointer_gestures::Gestures::default(),
+            touch: touch::Touch::default(),
             presentation: None,
             session_lock: session_lock::Lock::default(),
             _viewporter: smithay::wayland::viewporter::ViewporterState::new::<State>(
@@ -468,6 +470,7 @@ struct State {
     relative_pointer: Option<smithay::wayland::relative_pointer::RelativePointerManagerState>,
     pointer_constraints: pointer_constraints::Constraints,
     pointer_gestures: pointer_gestures::Gestures,
+    touch: touch::Touch,
     presentation: Option<smithay::wayland::presentation::PresentationState>,
     session_lock: session_lock::Lock,
     pointer: PointerHandle<Self>,

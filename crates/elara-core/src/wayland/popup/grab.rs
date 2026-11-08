@@ -87,6 +87,9 @@ impl State {
                         .as_ref()
                         .is_some_and(|(surface, _)| self.input_owner(surface) == Some(&owner))
             });
+        let touch_action = self
+            .touch_surface_for_serial(serial)
+            .is_some_and(|surface| self.input_owner(surface) == Some(&owner));
         let keyboard_action = self.keyboard_trigger.as_ref().is_some_and(|trigger| {
             trigger.serial == serial
                 && self.keyboard.current_focus().is_some_and(|surface| {
@@ -102,7 +105,7 @@ impl State {
             || self.input_activity != InputActivity::Enabled
             || !self.eligible_grab_window(&owner)
             || self.interaction.is_some()
-            || !(pointer_action || keyboard_action || inherited)
+            || !(pointer_action || touch_action || keyboard_action || inherited)
             || self
                 .popup_grab
                 .as_ref()

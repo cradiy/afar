@@ -274,6 +274,7 @@ impl State {
     }
 
     pub(super) fn refresh_pointer(&mut self, time: InputTime) {
+        self.refresh_touch();
         self.input_method.pointer_dirty = false;
         self.refresh_constraints(false);
         if self.pointer_present {

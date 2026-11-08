@@ -144,15 +144,27 @@ impl Session {
         let source = self.wayland.clone();
         let mut source = source.as_source_mut();
         let server = source.server_mut();
-        server.handle_libinput_event(&event, crate::policy::focus_click);
+        server.handle_libinput_event(
+            &event,
+            crate::policy::focus_click,
+            crate::policy::focus_touch,
+        );
         let commands = self.policy.dispatch_shortcuts(server);
-        if commands || matches!(event, InputEvent::PointerButton { .. }) {
+        if commands
+            || matches!(
+                event,
+                InputEvent::PointerButton { .. } | InputEvent::TouchDown { .. }
+            )
+        {
             self.policy.recover_windows(server);
         }
         if commands
             || matches!(
                 event,
-                InputEvent::PointerMotion { .. } | InputEvent::PointerMotionAbsolute { .. }
+                InputEvent::PointerMotion { .. }
+                    | InputEvent::PointerMotionAbsolute { .. }
+                    | InputEvent::PointerButton { .. }
+                    | InputEvent::TouchDown { .. }
             )
         {
             self.redraw();

@@ -1,4 +1,4 @@
-/* Isolated uinput producer for the native touchpad gesture acceptance test. */
+/* Isolated uinput producer for the native touchpad and touchscreen acceptance tests. */
 #include <linux/uinput.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -73,17 +73,41 @@ static void lift(void) {
     usleep(40000);
 }
 
-int main(void) {
+static int screen_active[3];
+static void screen_event(int slot, int x, int y, int up) {
+    event(EV_ABS, ABS_MT_SLOT, slot);
+    if (up) {
+        event(EV_ABS, ABS_MT_TRACKING_ID, -1);
+        screen_active[slot] = 0;
+    } else {
+        if (!screen_active[slot]) event(EV_ABS, ABS_MT_TRACKING_ID, tracking++);
+        screen_active[slot] = 1;
+        event(EV_ABS, ABS_MT_POSITION_X, x);
+        event(EV_ABS, ABS_MT_POSITION_Y, y);
+        event(EV_ABS, ABS_X, x);
+        event(EV_ABS, ABS_Y, y);
+    }
+    event(EV_KEY, BTN_TOUCH, screen_active[0] || screen_active[1] || screen_active[2]);
+    event(EV_SYN, SYN_REPORT, 0);
+}
+
+int main(int argc, char **argv) {
+    int screen = argc == 2 && strcmp(argv[1], "touchscreen") == 0;
+    if (argc != 1 && !screen) return 2;
     device = open("/dev/uinput", O_WRONLY | O_CLOEXEC);
     check(device);
     check(ioctl(device, UI_SET_EVBIT, EV_KEY));
-    check(ioctl(device, UI_SET_KEYBIT, BTN_LEFT));
     check(ioctl(device, UI_SET_KEYBIT, BTN_TOUCH));
-    check(ioctl(device, UI_SET_KEYBIT, BTN_TOOL_FINGER));
-    check(ioctl(device, UI_SET_KEYBIT, BTN_TOOL_DOUBLETAP));
-    check(ioctl(device, UI_SET_KEYBIT, BTN_TOOL_TRIPLETAP));
-    check(ioctl(device, UI_SET_PROPBIT, INPUT_PROP_POINTER));
-    check(ioctl(device, UI_SET_PROPBIT, INPUT_PROP_BUTTONPAD));
+    if (screen) {
+        check(ioctl(device, UI_SET_PROPBIT, INPUT_PROP_DIRECT));
+    } else {
+        check(ioctl(device, UI_SET_KEYBIT, BTN_LEFT));
+        check(ioctl(device, UI_SET_KEYBIT, BTN_TOOL_FINGER));
+        check(ioctl(device, UI_SET_KEYBIT, BTN_TOOL_DOUBLETAP));
+        check(ioctl(device, UI_SET_KEYBIT, BTN_TOOL_TRIPLETAP));
+        check(ioctl(device, UI_SET_PROPBIT, INPUT_PROP_POINTER));
+        check(ioctl(device, UI_SET_PROPBIT, INPUT_PROP_BUTTONPAD));
+    }
     check(ioctl(device, UI_SET_EVBIT, EV_ABS));
     axis(ABS_X, 0, 10000, 100);
     axis(ABS_Y, 0, 6000, 100);
@@ -95,7 +119,7 @@ int main(void) {
     setup.id.bustype = BUS_USB;
     setup.id.vendor = 0x1234;
     setup.id.product = 2;
-    strcpy(setup.name, "Elara isolated touchpad");
+    strcpy(setup.name, screen ? "Elara isolated touchscreen" : "Elara isolated touchpad");
     check(ioctl(device, UI_DEV_SETUP, &setup));
     check(ioctl(device, UI_DEV_CREATE));
     char name[64] = {0};
@@ -117,6 +141,15 @@ int main(void) {
     if (!found) { fputs("touchpad evdev node missing\n", stderr); return 1; }
     fflush(stdout);
     for (int command; (command = getchar()) != EOF;) {
+        if (screen) {
+            switch (command) {
+                case 'D': screen_event(0, 5000, 3000, 0); break;
+                case 'M': screen_event(0, 7500, 5000, 0); break;
+                case 'U': screen_event(0, 0, 0, 1); break;
+                default: return 2;
+            }
+            continue;
+        }
         switch (command) {
             case 'B': frame(3, 0, 0); break;
             case 'H': frame(3, 0, 0); usleep(500000); lift(); break;

@@ -102,11 +102,11 @@ impl Dispatch<hold::ZwpPointerGestureHoldV1, ()> for Probe {
         });
     }
 }
-struct Touchpad {
-    child: ChildGuard,
-    device: u64,
+pub(super) struct VirtualDevice {
+    pub child: ChildGuard,
+    pub device: u64,
 }
-fn open_by(pid: u32, device: u64) -> bool {
+pub(super) fn open_by(pid: u32, device: u64) -> bool {
     std::fs::read_dir(format!("/proc/{pid}/fd"))
         .unwrap()
         .any(|entry| {
@@ -118,17 +118,22 @@ fn open_by(pid: u32, device: u64) -> bool {
             })
         })
 }
-impl Touchpad {
-    fn new(
+impl VirtualDevice {
+    pub fn new(
         connection: &Connection,
         queue: &mut EventQueue<Probe>,
         state: &mut Probe,
         pid: u32,
+        touchscreen: bool,
     ) -> Self {
-        let executable = std::env::var_os("ELARA_NATIVE_TOUCHPAD_HELPER")
+        let executable = std::env::var_os("ELARA_NATIVE_UINPUT_HELPER")
             .expect("isolated guest requires the uinput touchpad helper");
+        let mut command = Command::new(executable);
+        if touchscreen {
+            command.arg("touchscreen");
+        }
         let mut child = ChildGuard(
-            Command::new(executable)
+            command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()
@@ -152,7 +157,7 @@ impl Touchpad {
         until(connection, queue, state, |_| open_by(pid, device));
         Self { child, device }
     }
-    fn send(&mut self, command: u8) {
+    pub fn send(&mut self, command: u8) {
         let input = self.child.0.stdin.as_mut().unwrap();
         input.write_all(&[command]).unwrap();
         input.flush().unwrap();
@@ -174,7 +179,7 @@ pub(super) fn run(
     let pinch = manager.get_pinch_gesture(pointer, qh, ());
     let hold = manager.get_hold_gesture(pointer, qh, ());
     queue.roundtrip(state).unwrap();
-    let mut touchpad = Touchpad::new(connection, queue, state, pid);
+    let mut touchpad = VirtualDevice::new(connection, queue, state, pid, false);
     for (command, kind, fingers) in [
         (b'H', Kind::Hold, 3),
         (b'S', Kind::Swipe, 3),
@@ -200,7 +205,7 @@ pub(super) fn run(
     until(connection, queue, state, |state| {
         state.gestures.active == Some(Kind::Hold)
     });
-    let mut second = Touchpad::new(connection, queue, state, pid);
+    let mut second = VirtualDevice::new(connection, queue, state, pid, false);
     second.send(b'B');
     until(connection, queue, state, |state| {
         state

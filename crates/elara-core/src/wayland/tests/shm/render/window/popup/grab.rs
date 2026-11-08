@@ -480,3 +480,64 @@ fn explicit_focus_changes_cancel_the_grab_and_foreign_requests_cannot_replace_it
     );
     assert!(server.state.popup_grab.is_none());
 }
+
+#[test]
+fn touch_grabs_accept_a_held_second_contact_and_consume_outside_dismissal_without_clickthrough() {
+    use super::super::touch;
+    let mut server = server();
+    server.state.set_touch_available(true);
+    let mut a = TestClient::connect(&mut server);
+    let mut b = TestClient::connect(&mut server);
+    let log = Log::default();
+    let (parent, _image, _) = make_parent(&mut a, &mut server, &log, (0, 0));
+    let (other, _bi, _) = make_parent(&mut b, &mut server, &Log::default(), (8, 0));
+    let (_at, ae) = touch::bind(&mut a, &mut server);
+    let (_bt, be) = touch::bind(&mut b, &mut server);
+    touch::down(&mut server, 0, 1., 1.);
+    touch::down(&mut server, 1, 1., 1.);
+    touch::up(&mut server, 0);
+    server.state.touch_frame();
+    a.sync(&mut server);
+    let serial = touch::take(&ae)
+        .into_iter()
+        .find_map(|event| match event {
+            touch::Event::Down(_, 1, _, _, serial) => Some(serial),
+            _ => None,
+        })
+        .unwrap();
+    let pos = positioner(&a, (3, 2), (0, 0), false);
+    let popup = Pop::new(&a, &parent.xdg, &pos, &log);
+    grab(&popup, &a, serial);
+    let image = solid(&a, (3, 2), 0xffffffff);
+    popup.map(&mut a, &mut server, &image);
+    assert!(server.state.popup_grab.is_some());
+    touch::up(&mut server, 1);
+    server.state.touch_frame();
+    touch::down(&mut server, 2, 9., 1.);
+    server.state.touch_frame();
+    a.sync(&mut server);
+    b.sync(&mut server);
+    assert!(take(&log).contains(&Event::Done(popup.role.id().protocol_id())));
+    assert!(touch::take(&be).is_empty());
+    touch::up(&mut server, 2);
+    server.state.touch_frame();
+    touch::down(&mut server, 3, 9., 1.);
+    server.state.touch_frame();
+    b.sync(&mut server);
+    let serial = touch::take(&be)
+        .into_iter()
+        .find_map(|event| match event {
+            touch::Event::Down(_, 3, _, _, serial) => Some(serial),
+            _ => None,
+        })
+        .unwrap();
+    touch::up(&mut server, 3);
+    server.state.touch_frame();
+    let denied_log = Log::default();
+    let pos = positioner(&b, (1, 1), (0, 0), false);
+    let denied = Pop::new(&b, &other.xdg, &pos, &denied_log);
+    grab(&denied, &b, serial);
+    denied.surface.commit();
+    b.sync(&mut server);
+    assert!(take(&denied_log).contains(&Event::Done(denied.role.id().protocol_id())));
+}
