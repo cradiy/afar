@@ -1,5 +1,6 @@
 use super::*;
 use crate::backend::{SeatInputEvent, SeatInputSource};
+use crate::wayland::{KeyboardAction, WaylandServer, WindowId};
 use smithay::{
     backend::input::{
         Axis, ButtonState, Device, DeviceCapability, InputEvent, KeyState, KeyboardKeyEvent,
@@ -7,8 +8,14 @@ use smithay::{
     },
     reexports::{calloop::Dispatcher, input::Device as InputDevice},
 };
+use std::cell::RefCell;
+use wayland_client::{
+    Proxy,
+    protocol::{wl_keyboard, wl_pointer},
+};
 
-#[derive(Default)]
+mod wire;
+
 struct Live {
     input: Option<Dispatcher<'static, SeatInputSource, Live>>,
     retained: Option<InputDevice>,
@@ -21,6 +28,11 @@ struct Live {
     motion: usize,
     wheel: usize,
     open_failures: Vec<std::path::PathBuf>,
+    server: WaylandServer,
+    restore_focus: WindowId,
+    pending_close: Rc<RefCell<Option<WindowId>>>,
+    commands: usize,
+    clicks: usize,
 }
 
 #[track_caller]
@@ -66,28 +78,48 @@ fn input(event: SeatInputEvent, state: &mut Live) {
             );
             state.open_failures.push(error.path);
         }
-        SeatInputEvent::Input(event) => match event {
-            InputEvent::DeviceAdded { device } => {
-                state.added += 1;
-                if state.retained.is_none()
-                    && Device::has_capability(&device, DeviceCapability::Keyboard)
+        SeatInputEvent::Input(event) => {
+            let clicks = &mut state.clicks;
+            state.server.handle_libinput_event(&event, |server| {
+                *clicks += 1;
+                if !server.pointer_grabbed()
+                    && let Some(point) = server.cursor_position()
+                    && let Some(hit) = server.window_under(point)
+                    && server.pointer_focus() == Some(hit.surface)
                 {
-                    state.retained = Some(device);
+                    server.set_keyboard_focus(Some(&hit.window));
                 }
+            });
+            if let Some(target) = state.pending_close.borrow_mut().take() {
+                assert!(state.server.close_window(&target));
+                state.commands += 1;
             }
-            InputEvent::DeviceRemoved { .. } => state.removed += 1,
-            InputEvent::Keyboard { event } => {
-                state.keys.push((event.key_code().raw(), event.state()))
+            state.server.flush().unwrap();
+            match event {
+                InputEvent::DeviceAdded { device } => {
+                    state.added += 1;
+                    if state.retained.is_none()
+                        && Device::has_capability(&device, DeviceCapability::Keyboard)
+                    {
+                        state.retained = Some(device);
+                    }
+                }
+                InputEvent::DeviceRemoved { .. } => state.removed += 1,
+                InputEvent::Keyboard { event } => {
+                    state.keys.push((event.key_code().raw(), event.state()))
+                }
+                InputEvent::PointerButton { event } => {
+                    state.buttons.push((event.button_code(), event.state()))
+                }
+                InputEvent::PointerMotion { .. } => state.motion += 1,
+                InputEvent::PointerAxis { event }
+                    if event.amount_v120(Axis::Vertical).is_some() =>
+                {
+                    state.wheel += 1
+                }
+                _ => {}
             }
-            InputEvent::PointerButton { event } => {
-                state.buttons.push((event.button_code(), event.state()))
-            }
-            InputEvent::PointerMotion { .. } => state.motion += 1,
-            InputEvent::PointerAxis { event } if event.amount_v120(Axis::Vertical).is_some() => {
-                state.wheel += 1
-            }
-            _ => {}
-        },
+        }
     }
 }
 
@@ -96,13 +128,29 @@ fn pair(keys: &[(u32, KeyState)], code: u32) -> bool {
 }
 
 #[test]
-#[ignore = "requires isolated virtio input devices assigned to elara-input-test and a console/QMP test driver; never uses the desktop seat"]
+#[ignore = "requires isolated input devices on elara-input-test, ELARA_INPUT_TEST_HELPER and a console/QMP test driver; never uses the desktop seat"]
 fn libinput_seat_pause_resume_hot_remove_and_close_retire_evdev_leases() {
     peer(
         "input::libinput_seat_pause_resume_hot_remove_and_close_retire_evdev_leases",
         "elara-input-test",
         |mut control| {
             let (seat, seat_source) = SeatSession::new().unwrap();
+            let mut server = WaylandServer::new().unwrap();
+            let mut wire = wire::Wire::new(&mut server);
+            let first = wire.windows[0].surface.id().protocol_id();
+            let second = wire.windows[1].surface.id().protocol_id();
+            let pending_close = Rc::new(RefCell::new(None));
+            let captured = pending_close.clone();
+            server.set_keyboard_filter(move |mods, symbol, target, _| {
+                if mods.alt
+                    && symbol.modified_sym().raw() == smithay::input::keyboard::xkb::keysyms::KEY_F4
+                {
+                    *captured.borrow_mut() = target.cloned();
+                    KeyboardAction::Consume
+                } else {
+                    KeyboardAction::Forward
+                }
+            });
             let mut event_loop = EventLoop::<Live>::try_new().unwrap();
             let source = SeatInputSource::new(&seat).unwrap();
             let source = Dispatcher::new(source, |event, _, state: &mut Live| input(event, state));
@@ -112,11 +160,28 @@ fn libinput_seat_pause_resume_hot_remove_and_close_retire_evdev_leases() {
                 .unwrap();
             let mut state = Live {
                 input: Some(source),
-                ..Live::default()
+                retained: None,
+                added: 0,
+                removed: 0,
+                resumed: false,
+                done: false,
+                keys: Vec::new(),
+                buttons: Vec::new(),
+                motion: 0,
+                wheel: 0,
+                open_failures: Vec::new(),
+                server,
+                restore_focus: wire.windows[0].id.clone(),
+                pending_close,
+                commands: 0,
+                clicks: 0,
             };
             event_loop
                 .handle()
                 .insert_source(seat_source, |event, _, state| {
+                    if matches!(event, SeatEvent::PauseSession) {
+                        state.server.set_input_active(false);
+                    }
                     state
                         .input
                         .as_ref()
@@ -125,8 +190,11 @@ fn libinput_seat_pause_resume_hot_remove_and_close_retire_evdev_leases() {
                         .seat_event(event)
                         .unwrap();
                     if matches!(event, SeatEvent::ActivateSession) {
+                        state.server.set_input_active(true);
+                        assert!(state.server.set_keyboard_focus(Some(&state.restore_focus)));
                         state.resumed = true;
                     }
+                    state.server.flush().unwrap();
                 })
                 .unwrap();
             event_loop
@@ -147,12 +215,22 @@ fn libinput_seat_pause_resume_hot_remove_and_close_retire_evdev_leases() {
             });
             ready(1);
             until(&mut event_loop, &mut state, |state| pair(&state.keys, 38));
+            wire.sync(&mut state.server);
+            assert_eq!(
+                wire.probe.keys,
+                [
+                    (first, 30, wl_keyboard::KeyState::Pressed),
+                    (first, 30, wl_keyboard::KeyState::Released),
+                ]
+            );
             assert!(
                 state.buttons.is_empty(),
                 "the rejected mouse must not send input"
             );
             control.write_all(b"B").unwrap();
             until(&mut event_loop, &mut state, |state| state.removed == 1);
+            wire.sync(&mut state.server);
+            assert_eq!(wire.probe.focus, None);
             eprintln!("ELARA_INPUT_PAUSED");
             let mut barrier = String::new();
             std::io::stdin().read_line(&mut barrier).unwrap();
@@ -173,16 +251,136 @@ fn libinput_seat_pause_resume_hot_remove_and_close_retire_evdev_leases() {
                     && state.buttons.len() == 2
                     && state.motion > 0
                     && state.wheel > 0
+                    && state.commands == 1
             });
-            eprintln!("ELARA_INPUT_REMOVE");
-            assert_eq!(
-                state.buttons,
-                [
-                    (0x110, ButtonState::Pressed),
-                    (0x110, ButtonState::Released)
-                ]
+            wire.sync(&mut state.server);
+            assert_eq!(wire.probe.closed, [second]);
+            assert_eq!(wire.probe.v120, [(wl_pointer::Axis::VerticalScroll, -120)]);
+            assert!(
+                !wire.probe.keys.iter().any(|(_, key, _)| *key == 62),
+                "shortcut F4 leaked to the client"
             );
+            assert_eq!(
+                wire.probe.buttons,
+                [
+                    (Some(second), 0x110, wl_pointer::ButtonState::Pressed),
+                    (Some(second), 0x110, wl_pointer::ButtonState::Released),
+                ],
+                "click focus must update before button delivery"
+            );
+            assert!(
+                wire.probe
+                    .enters
+                    .iter()
+                    .any(|(surface, keys)| *surface == second && keys.contains(&32)),
+                "held key D must accompany the click focus transition"
+            );
+            let position = state.server.cursor_position().unwrap();
+            assert!(position.x >= 66.0 && position.x < 10.0 + 85.0 / 1.5);
+            assert!(position.y >= 60.0 && position.y < 20.0 + 61.0 / 1.5);
+            assert_eq!(state.clicks, 1);
+            let mut helper = ChildGuard(
+                Command::new(std::env::var_os("ELARA_INPUT_TEST_HELPER").unwrap())
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+            let mut initialized = [0; 2];
+            helper
+                .0
+                .stdout
+                .as_mut()
+                .unwrap()
+                .read_exact(&mut initialized)
+                .unwrap();
+            assert_eq!(initialized, *b"I\n");
+            until(&mut event_loop, &mut state, |state| state.added == 4);
+            helper.0.stdin.as_mut().unwrap().write_all(b"KM").unwrap();
+            until(&mut event_loop, &mut state, |state| {
+                state
+                    .keys
+                    .iter()
+                    .filter(|event| **event == (40, KeyState::Pressed))
+                    .count()
+                    == 2
+                    && state.buttons.len() == 3
+            });
+            wire.sync(&mut state.server);
+            assert_eq!(
+                wire.probe
+                    .keys
+                    .iter()
+                    .filter(|(_, key, pressed)| *key == 32
+                        && *pressed == wl_keyboard::KeyState::Pressed)
+                    .count(),
+                1,
+                "two keyboards holding D must send one press"
+            );
+            eprintln!("ELARA_INPUT_OVERLAP");
+            until(&mut event_loop, &mut state, |state| {
+                state.buttons.len() == 4
+            });
+            wire.sync(&mut state.server);
+            assert_eq!(
+                wire.probe.buttons.len(),
+                3,
+                "duplicate mouse press reached the client"
+            );
+            assert_eq!(
+                state.clicks, 2,
+                "duplicate mouse press invoked focus policy"
+            );
+            helper.0.stdin.as_mut().unwrap().write_all(b"m").unwrap();
+            until(&mut event_loop, &mut state, |state| {
+                state.buttons.len() == 5
+            });
+            wire.sync(&mut state.server);
+            assert_eq!(
+                wire.probe.buttons.len(),
+                3,
+                "first mouse release ended the second mouse's press"
+            );
+            assert!(state.server.pointer_grabbed());
+            eprintln!("ELARA_INPUT_RELEASE_POINTER");
+            until(&mut event_loop, &mut state, |state| {
+                state.buttons.len() == 6
+            });
+            wire.sync(&mut state.server);
+            assert_eq!(wire.probe.buttons.len(), 4);
+            assert!(!state.server.pointer_grabbed());
+            eprintln!("ELARA_INPUT_REMOVE");
             until(&mut event_loop, &mut state, |state| state.removed == 2);
+            wire.sync(&mut state.server);
+            assert!(
+                !wire
+                    .probe
+                    .keys
+                    .iter()
+                    .any(|(_, key, pressed)| *key == 32
+                        && *pressed == wl_keyboard::KeyState::Released),
+                "unplugging one keyboard released the second keyboard's held key"
+            );
+            helper.0.stdin.as_mut().unwrap().write_all(b"k").unwrap();
+            until(&mut event_loop, &mut state, |state| {
+                state
+                    .keys
+                    .iter()
+                    .filter(|event| **event == (40, KeyState::Released))
+                    .count()
+                    == 2
+            });
+            wire.sync(&mut state.server);
+            assert!(
+                wire.probe
+                    .keys
+                    .contains(&(second, 32, wl_keyboard::KeyState::Released)),
+                "hot removal must release the focused client's held key"
+            );
+            assert!(
+                !wire.probe.keys.iter().any(|(_, key, _)| *key == 46),
+                "paused key C reached the wire"
+            );
             assert!(
                 pair(&state.keys, 40),
                 "hot removal must release the held key"
@@ -191,6 +389,7 @@ fn libinput_seat_pause_resume_hot_remove_and_close_retire_evdev_leases() {
                 !state.keys.iter().any(|(key, _)| *key == 54),
                 "paused key C leaked"
             );
+            state.server.close_input();
             state.input.as_ref().unwrap().as_source_mut().close();
             state
                 .input
@@ -199,10 +398,12 @@ fn libinput_seat_pause_resume_hot_remove_and_close_retire_evdev_leases() {
                 .as_source_mut()
                 .seat_event(SeatEvent::ActivateSession)
                 .unwrap();
-            until(&mut event_loop, &mut state, |state| state.removed == 3);
+            until(&mut event_loop, &mut state, |state| state.removed == 4);
             control.write_all(b"C").unwrap();
             until(&mut event_loop, &mut state, |state| state.done);
-            assert_eq!(state.added, 3, "closed input must not reopen devices");
+            wire.sync(&mut state.server);
+            assert_eq!(wire.probe.focus, None);
+            assert_eq!(state.added, 4, "closed input must not reopen devices");
             assert_eq!(
                 state.open_failures.len(),
                 1,

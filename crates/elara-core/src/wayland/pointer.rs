@@ -1,14 +1,14 @@
 use smithay::{
     backend::{
         input::{
-            AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputEvent, InputTime,
-            PointerAxisEvent, PointerButtonEvent,
+            AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
+            InputTime, PointerAxisEvent, PointerButtonEvent,
         },
         renderer::{
             ImportAll, Renderer, element::surface::WaylandSurfaceRenderElement,
             utils::with_renderer_surface_state,
         },
-        winit::WinitEvent,
+        winit::{WinitEvent, WinitInput},
     },
     input::pointer::{
         AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, CursorImageSurfaceData, MotionEvent,
@@ -151,28 +151,7 @@ impl WaylandServer {
                 self.pointer_button(event.button_code(), event.state(), event.time())
             }
             WinitEvent::Input(InputEvent::PointerAxis { event }) => {
-                let mut frame = AxisFrame::new(event.time()).source(event.source());
-                for axis in [Axis::Horizontal, Axis::Vertical] {
-                    let v120 = event.amount_v120(axis);
-                    // Match Smithay's wheel-to-logical conversion: 15 units per notch.
-                    let amount = event
-                        .amount(axis)
-                        .unwrap_or_else(|| v120.unwrap_or(0.0) * 15.0 / 120.0);
-                    if amount != 0.0 {
-                        frame = frame
-                            .value(axis, amount)
-                            .relative_direction(axis, event.relative_direction(axis));
-                        if let Some(value) = v120 {
-                            // Winit line deltas use f32; recover integral v120
-                            // values without truncating floating-point error.
-                            frame = frame.v120(axis, value.round() as i32);
-                        }
-                    }
-                    if event.source() == AxisSource::Finger && event.amount(axis) == Some(0.0) {
-                        frame = frame.stop(axis);
-                    }
-                }
-                self.pointer_axis(frame);
+                self.pointer_axis(axis_frame::<WinitInput>(event));
             }
             WinitEvent::PointerLeft => self.state.cancel_pointer(InputTime::now()),
             _ => (),
@@ -205,6 +184,30 @@ impl WaylandServer {
         }
         Ok(())
     }
+}
+
+pub(super) fn axis_frame<B: InputBackend>(event: &B::PointerAxisEvent) -> AxisFrame {
+    let mut frame = AxisFrame::new(event.time()).source(event.source());
+    for axis in [Axis::Horizontal, Axis::Vertical] {
+        let v120 = event.amount_v120(axis);
+        // Match Smithay's wheel-to-logical conversion: 15 units per notch.
+        let amount = event
+            .amount(axis)
+            .unwrap_or_else(|| v120.unwrap_or(0.0) * 15.0 / 120.0);
+        if amount != 0.0 {
+            frame = frame
+                .value(axis, amount)
+                .relative_direction(axis, event.relative_direction(axis));
+            if let Some(value) = v120 {
+                // Host line deltas may use f32; recover integral v120 values.
+                frame = frame.v120(axis, value.round() as i32);
+            }
+        }
+        if event.source() == AxisSource::Finger && event.amount(axis) == Some(0.0) {
+            frame = frame.stop(axis);
+        }
+    }
+    frame
 }
 
 impl State {

@@ -50,6 +50,7 @@ mod interaction;
 mod keyboard;
 mod output;
 mod owner_resize;
+mod physical_input;
 mod pointer;
 mod popup;
 mod render;
