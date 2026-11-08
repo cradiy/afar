@@ -31,8 +31,12 @@ use smithay::{
     utils::DeviceFd,
 };
 
+#[path = "kms_output/fixture.rs"]
+mod fixture;
 #[path = "kms_output/gbm.rs"]
 mod gbm;
+#[path = "kms_output/scene.rs"]
+mod scene;
 
 static KMS_DEVICE: Mutex<()> = Mutex::new(());
 
@@ -114,6 +118,7 @@ struct Observed {
     stopped: bool,
     events: VecDeque<KmsEvent>,
     ready: Option<GbmFrame>,
+    direct_ready: Option<elara_core::backend::DirectFrame>,
 }
 
 fn next_event(event_loop: &mut EventLoop<Observed>, observed: &mut Observed) -> KmsEvent {

@@ -80,8 +80,16 @@ fn assert_pixels(
 #[ignore = "requires ELARA_KMS_TEST_DEVICE with GBM/EGL; renders and commits only to that isolated or explicitly authorized device"]
 fn gbm_composition_reuses_buffers_and_retires_cached_framebuffers_without_master_ownership() {
     let _device = KMS_DEVICE.lock().unwrap();
-    let path = std::env::var_os("ELARA_KMS_TEST_DEVICE")
-        .expect("ELARA_KMS_TEST_DEVICE must name an isolated or explicitly authorized KMS node");
+    let super::fixture::GbmHarness {
+        control,
+        kms,
+        mut event_loop,
+        mut observed,
+        probe,
+        id,
+        registration,
+    } = super::fixture::GbmHarness::new();
+    let path = std::env::var_os("ELARA_KMS_TEST_DEVICE").unwrap();
     let open = || {
         DeviceFd::from(OwnedFd::from(
             OpenOptions::new()
@@ -91,65 +99,8 @@ fn gbm_composition_reuses_buffers_and_retires_cached_framebuffers_without_master
                 .unwrap(),
         ))
     };
-    let control = Control(open());
-    assert_eq!(
-        DrmNode::from_file(&control).unwrap().ty(),
-        NodeType::Primary
-    );
-    let (probe, discovery) = DrmOutputSource::new(control.0.clone()).unwrap();
-    let kms = KmsSource::<GbmFrame>::new(control.0.clone(), probe.clone()).unwrap();
-    let kms = Dispatcher::new(kms, |event, _, observed: &mut Observed| {
-        observed.events.push_back(event)
-    });
-    let mut event_loop = EventLoop::<Observed>::try_new().unwrap();
-    let registration = event_loop
-        .handle()
-        .register_dispatcher(kms.clone())
-        .unwrap();
-    event_loop
-        .handle()
-        .insert_source(discovery, |event, snapshot, observed| match event {
-            DrmOutputEvent::Updated(_) => observed.snapshots.push(snapshot.clone()),
-            DrmOutputEvent::Stopped => observed.stopped = true,
-            event => panic!("discovery failed: {event:?}"),
-        })
-        .unwrap();
-    probe.request(DrmProbeKind::Refresh);
-    let mut observed = Observed::default();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !observed.snapshots.last().is_some_and(|snapshot| {
-        snapshot.connectors().iter().any(|connector| {
-            connector.state == connector::State::Connected && !connector.modes.is_empty()
-        })
-    }) {
-        assert!(
-            Instant::now() < deadline,
-            "test device has no connected mode"
-        );
-        event_loop
-            .dispatch(Duration::from_millis(20), &mut observed)
-            .unwrap();
-    }
-    let snapshot = observed.snapshots.last().unwrap().clone();
-    let connector = snapshot
-        .connectors()
-        .iter()
-        .find(|connector| {
-            connector.state == connector::State::Connected && !connector.modes.is_empty()
-        })
-        .unwrap();
-    let mode = *connector
-        .modes
-        .iter()
-        .find(|mode| mode.mode_type().contains(ModeTypeFlags::PREFERRED))
-        .unwrap_or(&connector.modes[0]);
-    let plan = snapshot.plan_crtcs(&[connector.handle], None).unwrap();
-    let id = kms
-        .as_source_mut()
-        .device_mut()
-        .create_output(&snapshot, &plan, connector.handle, mode)
-        .unwrap();
     let info = kms.as_source_ref().device().output(&id).unwrap();
+    let mode = info.pending_mode;
     let mut graphics = DeviceRenderer::new(control.0.clone()).unwrap();
     eprintln!(
         "KMS renderer: {:?}, software={}",

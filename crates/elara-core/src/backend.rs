@@ -21,6 +21,7 @@ use crate::composition::{OutputCompositor, OutputGeometry};
 mod completion;
 mod device;
 mod devices;
+mod direct;
 mod discovery;
 mod gbm;
 mod kms;
@@ -30,6 +31,7 @@ mod seat;
 pub use completion::{FrameCompletion, UnexportableFrame};
 pub use device::{DeviceAllocator, DeviceRenderer, DeviceRendererError};
 pub use devices::{DrmDeviceEvent, DrmDeviceProbes, DrmDeviceSource};
+pub use direct::{DirectFrame, DirectFrameError, DirectOutput, DirectOutputError, DirectProgress};
 pub use discovery::{
     CrtcAssignment, CrtcPlan, CrtcPlanError, CrtcUnavailable, CrtcUnavailableReason, DrmConnector,
     DrmConnectorChange, DrmOutputError, DrmOutputEvent, DrmOutputSnapshot, DrmOutputSource,

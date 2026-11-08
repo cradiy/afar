@@ -30,6 +30,10 @@ impl Default for OutputSchedule {
 }
 
 impl OutputSchedule {
+    pub(super) fn is_active(&self) -> bool {
+        self.availability == Availability::Active
+    }
+
     pub fn new() -> Self {
         Self {
             availability: Availability::Active,

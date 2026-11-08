@@ -39,6 +39,7 @@ pub enum KmsError {
     RenderingPending,
     UnexpectedPageFlip(crtc::Handle),
     StaleFrame,
+    NoCurrentFrame,
 }
 
 impl fmt::Display for KmsError {
@@ -64,6 +65,7 @@ impl fmt::Display for KmsError {
             Self::RenderingPending => f.write_str("frame rendering has not completed"),
             Self::UnexpectedPageFlip(crtc) => write!(f, "untracked page flip on {crtc:?}"),
             Self::StaleFrame => f.write_str("frame predates the current KMS activation"),
+            Self::NoCurrentFrame => f.write_str("output has no current framebuffer to pace"),
         }
     }
 }
@@ -98,6 +100,12 @@ impl Eq for KmsOutputId {}
 impl Hash for KmsOutputId {
     fn hash<H: Hasher>(&self, state: &mut H) {
         Rc::as_ptr(&self.0).hash(state);
+    }
+}
+
+impl KmsOutputId {
+    pub(super) fn crtc(&self) -> crtc::Handle {
+        self.0.crtc
     }
 }
 
@@ -366,6 +374,28 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
             self.retired.extend(output.current);
             self.retired.extend(frame);
         }
+        Ok(())
+    }
+
+    /// Request a completion event for unchanged content without advancing a
+    /// swapchain's buffer age. The current framebuffer stays owned throughout.
+    pub fn pace_output(&mut self, id: &KmsOutputId) -> Result<(), KmsError> {
+        self.active()?;
+        let output = self.outputs.get(id).ok_or(KmsError::UnknownOutput)?;
+        let pending = self.pending.get_mut(&id.0.crtc).unwrap();
+        if pending.is_some() {
+            return Err(KmsError::FramePending);
+        }
+        let frame = output.current.as_ref().ok_or(KmsError::NoCurrentFrame)?;
+        output
+            .surface
+            .page_flip([primary_plane(&output.surface, *frame.as_ref())], true)
+            .map_err(KmsError::Drm)?;
+        *pending = Some(Submission {
+            output: id.clone(),
+            frame: None,
+            presentable: true,
+        });
         Ok(())
     }
 
