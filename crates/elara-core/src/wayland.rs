@@ -54,6 +54,7 @@ mod output;
 mod owner_resize;
 mod physical_input;
 mod pointer;
+mod pointer_constraints;
 mod popup;
 mod presentation;
 mod render;
@@ -188,6 +189,7 @@ impl WaylandServer {
             >(&display.handle()),
             _cursor_shape: CursorShapeManagerState::new::<State>(&display.handle()),
             relative_pointer: None,
+            pointer_constraints: pointer_constraints::Constraints::default(),
             presentation: None,
             _viewporter: smithay::wayland::viewporter::ViewporterState::new::<State>(
                 &display.handle(),
@@ -298,6 +300,7 @@ impl WaylandServer {
         self.drive_xwayland()?;
         self.state.refresh_input_method();
         self.state.refresh_drag();
+        self.state.apply_constraint_hint();
         if self.state.input_method.pointer_dirty {
             self.state
                 .refresh_pointer(smithay::backend::input::InputTime::now());
@@ -443,6 +446,7 @@ struct State {
     keyboard: KeyboardHandle<Self>,
     physical_leds: smithay::input::keyboard::LedState,
     relative_pointer: Option<smithay::wayland::relative_pointer::RelativePointerManagerState>,
+    pointer_constraints: pointer_constraints::Constraints,
     presentation: Option<smithay::wayland::presentation::PresentationState>,
     pointer: PointerHandle<Self>,
     input_activity: InputActivity,
@@ -495,6 +499,7 @@ impl CompositorHandler for State {
 
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
+        self.pointer_constraints.surface_committed(&surface.id());
         self.commit_window(surface);
         self.commit_resize(surface);
         self.commit_mode(surface);

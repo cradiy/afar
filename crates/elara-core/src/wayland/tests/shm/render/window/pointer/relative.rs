@@ -5,14 +5,14 @@ use wayland_protocols::wp::relative_pointer::zv1::client::{
 };
 
 type Manager = zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
-type Managers = Arc<Mutex<Option<Manager>>>;
+pub(super) type Managers = Arc<Mutex<Option<Manager>>>;
 #[derive(Debug, Clone, PartialEq)]
-struct Motion {
+pub(super) struct Motion {
     time: u64,
     delta: (f64, f64),
     unaccelerated: (f64, f64),
 }
-type Log = Arc<Mutex<Vec<Motion>>>;
+pub(super) type Log = Arc<Mutex<Vec<Motion>>>;
 
 impl Dispatch<wl_registry::WlRegistry, Managers> for Probe {
     fn event(

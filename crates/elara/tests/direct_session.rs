@@ -38,6 +38,8 @@ use wayland_protocols::xdg::activation::v1::client::{xdg_activation_token_v1, xd
 
 #[path = "direct_session/native_client.rs"]
 mod native_client;
+#[path = "direct_session/pointer_capture.rs"]
+mod pointer_capture;
 
 const SERVER: u16 = 1 << 15;
 struct ChildGuard(Child);
@@ -151,6 +153,7 @@ type RelativeMotion = (u64, (f64, f64), (f64, f64));
 
 #[derive(Default)]
 struct Probe {
+    capture: pointer_capture::Capture,
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
     xdg: Option<xdg_wm_base::XdgWmBase>,
@@ -165,12 +168,14 @@ struct Probe {
     relative_pointer: Option<zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
     relative_motions: Vec<RelativeMotion>,
     pointer_position: Option<(f64, f64)>,
+    pointer_motions: usize,
     released_buttons: usize,
     button_serial: Option<u32>,
     cursor_shapes: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     pointer_enter: Option<u32>,
     pointer_surface: Option<u32>,
     focus: Option<u32>,
+    focus_changes: usize,
     configured: Vec<u32>,
     frames: usize,
     keys: Vec<(u32, u32)>,
@@ -192,6 +197,13 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
         } = event
         {
             match interface.as_str() {
+                "zwp_pointer_constraints_v1" => {
+                    assert_eq!(version, 1);
+                    state.capture.constraints = Some(registry.bind(name, 1, qh, ()));
+                }
+                "zwp_keyboard_shortcuts_inhibit_manager_v1" => {
+                    state.capture.inhibit = Some(registry.bind(name, 1, qh, ()));
+                }
                 "zwp_relative_pointer_manager_v1" => {
                     assert_eq!(version, 1);
                     state.relative_pointer = Some(registry.bind(name, 1, qh, ()));
@@ -232,7 +244,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Probe {
     ) {
         match event {
             wl_keyboard::Event::Enter { surface, .. } => {
-                state.focus = Some(surface.id().protocol_id())
+                state.focus = Some(surface.id().protocol_id());
+                state.focus_changes += 1;
             }
             wl_keyboard::Event::Leave { .. } => state.focus = None,
             wl_keyboard::Event::Key {
@@ -255,10 +268,14 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Probe {
     ) {
         match event {
             wl_pointer::Event::Enter {
-                serial, surface, ..
+                serial,
+                surface,
+                surface_x,
+                surface_y,
             } => {
                 state.pointer_enter = Some(serial);
                 state.pointer_surface = Some(surface.id().protocol_id());
+                state.pointer_position = Some((surface_x, surface_y));
             }
             wl_pointer::Event::Leave { .. } => state.pointer_surface = None,
             wl_pointer::Event::Motion {
@@ -267,6 +284,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Probe {
                 ..
             } => {
                 state.pointer_position = Some((surface_x, surface_y));
+                state.pointer_motions += 1;
             }
             wl_pointer::Event::Button {
                 state: wayland_client::WEnum::Value(wl_pointer::ButtonState::Released),
@@ -742,6 +760,7 @@ fn main() {
         state.buttons.contains(&(second, 272))
     });
     let activation = state.activation.as_ref().unwrap().clone();
+    pointer_capture::run(&connection, &mut queue, &mut state, &windows[1].0, &qh);
     let token = activation.get_activation_token(&qh, ());
     token.set_serial(state.button_serial.unwrap(), state.seat.as_ref().unwrap());
     token.set_surface(&windows[1].0);

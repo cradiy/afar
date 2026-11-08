@@ -85,7 +85,11 @@ impl WaylandServer {
     pub fn pointer_motion(&mut self, location: Point<f64, Logical>, time: InputTime) {
         if self.state.input_activity == InputActivity::Enabled {
             self.state.pointer_present = true;
-            self.state.sync_pointer(location, time, true);
+            self.state.refresh_constraints(false);
+            if let Some(location) = self.state.constrain_pointer(location) {
+                self.state.sync_pointer(location, time, true);
+            }
+            self.state.refresh_constraints(true);
         }
     }
 
@@ -262,12 +266,19 @@ impl State {
 
     pub(super) fn refresh_pointer(&mut self, time: InputTime) {
         self.input_method.pointer_dirty = false;
+        self.refresh_constraints(false);
         if self.pointer_present {
             self.sync_pointer(self.pointer.current_location(), time, false);
         }
+        self.refresh_constraints(true);
     }
 
-    fn sync_pointer(&mut self, location: Point<f64, Logical>, time: InputTime, moved: bool) {
+    pub(super) fn sync_pointer(
+        &mut self,
+        location: Point<f64, Logical>,
+        time: InputTime,
+        moved: bool,
+    ) {
         self.refresh_drag();
         if self.data_device.drag.is_some() {
             self.drag_motion(location, time, moved);

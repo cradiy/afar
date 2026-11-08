@@ -12,10 +12,12 @@ pub(super) enum Command {
     Move(WindowId, Point<i32, Logical>),
     Resize(WindowId, Point<i32, Logical>),
     Mode(WindowId, WindowModeAction),
+    ReleasePointer(WindowId),
 }
 
 pub(super) fn execute(server: &mut WaylandServer, command: Command) -> bool {
     match command {
+        Command::ReleasePointer(target) => server.release_pointer_constraint(&target),
         Command::Focus(target) => {
             let changed = server.set_keyboard_focus(Some(&target));
             if server.keyboard_focus() == Some(&target) {
@@ -41,6 +43,7 @@ pub(super) fn execute(server: &mut WaylandServer, command: Command) -> bool {
 }
 
 pub(super) enum Shortcut {
+    ReleasePointer,
     Next,
     Previous,
     Close,
@@ -67,10 +70,14 @@ impl Shortcuts {
             if !mods.ctrl && mods.shift && symbol.modified_sym().raw() == keysyms::KEY_F12 {
                 return KeyboardAction::ToggleShortcutInhibition;
             }
-            if inhibited {
+            let release_pointer =
+                mods.ctrl && !mods.shift && symbol.modified_sym().raw() == keysyms::KEY_Escape;
+            if inhibited && !release_pointer {
                 return KeyboardAction::Forward;
             }
-            let operation = if mods.ctrl {
+            let operation = if release_pointer {
+                Shortcut::ReleasePointer
+            } else if mods.ctrl {
                 if mods.shift {
                     return KeyboardAction::Forward;
                 }

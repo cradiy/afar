@@ -716,6 +716,53 @@ fn leaving_a_surface_discards_pending_text_state_and_active_text_object_destruct
 }
 
 #[test]
+fn candidate_surface_cannot_capture_the_active_applications_pointer() {
+    use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1 as constraints;
+    let mut server = server();
+    server.enable_relative_pointer();
+    server.enable_pointer_constraints();
+    let mut ime = Ime::new(&mut server);
+    let candidate = ime.client.create_surface();
+    let _role =
+        ime.method
+            .get_input_popup_surface(&candidate, &ime.client.queue.handle(), ime.log.clone());
+    let image = ime.client.buffer(10, 3, wl_shm::Format::Xrgb8888);
+    image.attach(&candidate);
+    candidate.commit();
+    let mut client = TestClient::connect(&mut server);
+    let (_native, _image, id, text, _log) = app(&mut client, &mut server, (1, 2));
+    server.set_keyboard_focus(Some(&id));
+    enable(&text);
+    client.sync(&mut server);
+    ime.sync(&mut server);
+    let target = ime.client.server_surface(&server, &candidate);
+    let origin = server.state.input_popup_origin(&target.id()).unwrap();
+    let (pointer, events) = pointer::bind(&mut ime.client, &mut server);
+    server.pointer_motion(origin + Point::from((0.5, 0.5)), InputTime::now());
+    let managers = Arc::new(Mutex::new(None::<constraints::ZwpPointerConstraintsV1>));
+    ime.client
+        .connection
+        .display()
+        .get_registry(&ime.client.queue.handle(), managers.clone());
+    ime.sync(&mut server);
+    let manager = managers.lock().unwrap().clone().unwrap();
+    let _locked = manager.lock_pointer(
+        &candidate,
+        &pointer,
+        None,
+        constraints::Lifetime::Persistent,
+        &ime.client.queue.handle(),
+        (),
+    );
+    ime.sync(&mut server);
+    server.pointer_motion((20., 20.).into(), InputTime::now());
+    ime.sync(&mut server);
+    assert!(pointer::take(&events).contains(&pointer::Event::Leave(candidate.id().protocol_id())));
+    assert_eq!(server.cursor_position(), Some((20., 20.).into()));
+    assert_eq!(server.keyboard_focus(), Some(&id));
+}
+
+#[test]
 fn persistent_candidate_surface_tracks_new_parents_and_never_reuses_old_frame_ownership() {
     use crate::composition::{OutputCompositor, OutputGeometry};
     let mut server = server();

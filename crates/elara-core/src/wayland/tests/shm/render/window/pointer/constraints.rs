@@ -6,6 +6,8 @@ use wayland_protocols::wp::pointer_constraints::zv1::client::{
     zwp_confined_pointer_v1, zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
 };
 
+mod runtime;
+
 type Manager = zwp_pointer_constraints_v1::ZwpPointerConstraintsV1;
 type Managers = Arc<Mutex<Option<Manager>>>;
 impl Dispatch<wl_registry::WlRegistry, Managers> for Probe {

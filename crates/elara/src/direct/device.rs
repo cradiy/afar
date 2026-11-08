@@ -82,6 +82,7 @@ impl Session {
         let server = source.server_mut();
         server.enable_presentation(graphics.device().kms().presentation_clock()?);
         server.enable_relative_pointer();
+        server.enable_pointer_constraints();
         match graphics.device_mut().dmabuf_capabilities() {
             Ok(capabilities) => {
                 server.enable_dmabuf(capabilities);

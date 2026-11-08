@@ -291,6 +291,7 @@ impl State {
         }
         self.sync_input_method_grab();
         self.output_update = true;
+        self.refresh_constraints(true);
         if self.keyboard_focus.is_none() {
             self.placement_update = true;
         }
@@ -394,7 +395,3 @@ impl SeatHandler for State {
         self.hide_input_popup();
     }
 }
-
-// Smithay requires this for its wl_surface pointer target. No pointer
-// constraints global is registered.
-impl smithay::wayland::pointer_constraints::PointerConstraintsHandler for State {}

@@ -133,6 +133,10 @@ impl FloatingPolicy {
         let mut changed = false;
         while let Some(invocation) = self.shortcuts.next() {
             match invocation.operation {
+                Shortcut::ReleasePointer => {
+                    changed |=
+                        commands::execute(server, Command::ReleasePointer(invocation.target));
+                }
                 Shortcut::Resize(delta) => {
                     if commands::execute(server, Command::Resize(invocation.target.clone(), delta))
                     {
