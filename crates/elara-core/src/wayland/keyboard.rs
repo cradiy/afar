@@ -47,6 +47,7 @@ type Filter =
 pub(super) struct KeyFilter {
     callback: Option<Box<Filter>>,
     intercepted: std::collections::HashSet<Keycode>,
+    cancel_escape: bool,
 }
 
 impl WaylandServer {
@@ -200,14 +201,18 @@ impl State {
     fn apply_key(&mut self, key: Keycode, state: KeyState, time: InputTime, match_shortcut: bool) {
         self.sync_input_method_grab();
         self.restore_physical_keyboard();
-        // Escape belongs to the active drag. Its paired release must not
-        // reach the client after cancellation restored ordinary routing.
+        // Escape cancels an input operation before shortcuts or IME routing.
+        // Keep its release consumed after cancellation restores client focus.
         if key.raw() == 9
-            && (self.data_device.cancel_key
-                || (state == KeyState::Pressed && self.data_device.drag.is_some()))
+            && (self.key_filter.cancel_escape
+                || (state == KeyState::Pressed
+                    && (self.data_device.drag.is_some() || self.interaction.is_some())
+                    && !self.keyboard.pressed_keys().contains(&key)))
         {
-            self.data_device.cancel_key = state == KeyState::Pressed;
-            if state == KeyState::Pressed {
+            let cancel = state == KeyState::Pressed && !self.key_filter.cancel_escape;
+            self.key_filter.cancel_escape = state == KeyState::Pressed;
+            if cancel {
+                self.cancel_window_interaction(time);
                 self.cancel_drag();
                 self.refresh_pointer(time);
             }
@@ -400,7 +405,7 @@ impl State {
     }
 
     pub(super) fn cancel_keyboard(&mut self) {
-        self.data_device.cancel_key = false;
+        self.key_filter.cancel_escape = false;
         self.keyboard_trigger = None;
         let keyboard = self.keyboard.clone();
         if self.x11_keys.is_some() {

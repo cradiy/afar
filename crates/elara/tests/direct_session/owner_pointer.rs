@@ -138,6 +138,44 @@ pub(super) fn run(
     larger.destroy();
     pool.destroy();
     queue.roundtrip(state).unwrap();
+    let escape_presses = state.keys.iter().filter(|(_, key)| *key == 1).count();
+    let escape_releases = state
+        .key_releases
+        .iter()
+        .filter(|(_, key)| *key == 1)
+        .count();
+    modifier(connection, queue, state, target, "OWNER_CANCEL_ARM", true);
+    let enters = state.pointer_enters;
+    marker("OWNER_CANCEL");
+    until(connection, queue, state, |state| {
+        state.pointer_surface.is_none()
+    });
+    marker("OWNER_CANCEL_ESCAPE");
+    until(connection, queue, state, |state| {
+        state.pointer_enters > enters && state.pointer_surface == Some(target)
+    });
+    modifier(
+        connection,
+        queue,
+        state,
+        target,
+        "OWNER_CANCEL_RELEASE",
+        false,
+    );
+    assert_eq!(
+        state.keys.iter().filter(|(_, key)| *key == 1).count(),
+        escape_presses
+    );
+    assert_eq!(
+        state
+            .key_releases
+            .iter()
+            .filter(|(_, key)| *key == 1)
+            .count(),
+        escape_releases
+    );
+    assert_eq!(state.buttons.len(), presses);
+    assert_eq!(state.released_buttons, releases);
     // Restore normal admission placement for the following independent input cases.
     surface.attach(None, 0, 0);
     surface.commit();
@@ -161,6 +199,6 @@ pub(super) fn run(
         state.focus == Some(target) && state.presented.contains_key(&remapped)
     });
     println!(
-        "native session: Alt mouse move and resize preserve the grabbed point, present committed geometry and consume both button edges"
+        "native session: Alt mouse move and resize preserve the grabbed point, present committed geometry and consume button edges; Escape releases capture without leaking keys"
     );
 }

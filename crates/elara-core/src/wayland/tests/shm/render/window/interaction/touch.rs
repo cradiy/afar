@@ -104,6 +104,56 @@ fn touch_move_uses_current_position_ignores_other_contacts_and_leaves_pointer_in
 }
 
 #[test]
+fn escape_restores_a_touch_move_and_suppresses_the_remaining_contacts() {
+    use smithay::backend::input::KeyState;
+    let mut server = server();
+    let mut client = TestClient::connect(&mut server);
+    let (native, _image, id) = placed(&mut client, &mut server);
+    let (_touch, events) = input::bind(&mut client, &mut server);
+    server.set_keyboard_focus(Some(&id));
+    let (_keyboard, keys) = keyboard::bind(&mut client, &mut server);
+    let serial = press_touch(&mut client, &mut server, &events, 0);
+    native
+        .top
+        ._move(client.probe.seat.as_ref().unwrap(), serial);
+    client.sync(&mut server);
+    assert_eq!(input::take(&events), [input::Event::Cancel]);
+    move_touch(&mut server, 0, 20., 25.);
+    assert_eq!(
+        server.window(&id).unwrap().location(),
+        Some((19, 24).into())
+    );
+    input::down(&mut server, 1, 21., 25.);
+    keyboard::key(&mut server, 1, KeyState::Pressed, 10);
+    keyboard::key(&mut server, 1, KeyState::Released, 11);
+    assert!(!server.window_interacting());
+    assert_eq!(
+        server.window(&id).unwrap().location(),
+        Some((10, 10).into())
+    );
+    move_touch(&mut server, 0, 35., 40.);
+    input::up(&mut server, 0);
+    input::down(&mut server, 2, 11., 11.);
+    input::up(&mut server, 1);
+    input::up(&mut server, 2);
+    server.state.touch_frame();
+    client.sync(&mut server);
+    assert!(input::take(&events).is_empty());
+    assert!(
+        !keyboard::take(&keys)
+            .iter()
+            .any(|event| matches!(event, keyboard::Event::Key(..)))
+    );
+    input::down(&mut server, 3, 11., 11.);
+    server.state.touch_frame();
+    client.sync(&mut server);
+    assert!(matches!(
+        input::take(&events).as_slice(),
+        [input::Event::Down(_, 3, 1., 1., _), input::Event::Frame]
+    ));
+}
+
+#[test]
 fn touch_requests_require_the_original_surface_tree_a_live_contact_and_the_correct_seat() {
     let mut server = server();
     let mut a = TestClient::connect(&mut server);

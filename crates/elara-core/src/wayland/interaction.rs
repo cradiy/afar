@@ -348,6 +348,30 @@ impl State {
         }
     }
 
+    pub(super) fn cancel_window_interaction(&mut self, time: InputTime) {
+        let Some(interaction) = &self.interaction else {
+            return;
+        };
+        let input = interaction.input;
+        if interaction.edges.is_some() {
+            let native = self.windows[&interaction.window.surface].native().unwrap();
+            let size = constrain_size(native, interaction.initial.size);
+            native.with_pending_state(|state| state.size = Some(size));
+        } else {
+            self.interaction_motion(interaction.start);
+        }
+        match input {
+            Input::Pointer => {
+                self.pointer
+                    .clone()
+                    .release_buttons(self, SERIAL_COUNTER.next_serial(), time)
+            }
+            // These contacts already received cancel. Keep suppressing them
+            // until the full physical sequence ends.
+            Input::Touch(_) => self.finish_interaction(),
+        }
+    }
+
     // Pointer grabs call this while locked. Do not query the pointer here.
     pub(super) fn finish_interaction(&mut self) {
         let Some(interaction) = self.interaction.take() else {

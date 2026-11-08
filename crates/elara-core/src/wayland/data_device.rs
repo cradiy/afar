@@ -20,7 +20,6 @@ pub(super) struct DataDevice {
     control: DataControlState,
     display: DisplayHandle,
     pub drag: Option<drag::Drag>,
-    pub cancel_key: bool,
     next_drag: u64,
 }
 
@@ -40,7 +39,6 @@ impl DataDevice {
             control,
             display: display.clone(),
             drag: None,
-            cancel_key: false,
             next_drag: 0,
         }
     }
