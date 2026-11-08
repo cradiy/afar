@@ -106,6 +106,15 @@ impl WaylandServer {
             self.state.output.is_none(),
             "retire the previous output before publishing its replacement"
         );
+        self.install_output(description, configuration);
+        true
+    }
+
+    fn install_output(
+        &mut self,
+        description: OutputDescription,
+        configuration: OutputConfiguration,
+    ) {
         let output = Output::new_with_description(
             description.name,
             description.physical,
@@ -155,6 +164,26 @@ impl WaylandServer {
             dynamic_mode,
         });
         self.refresh_output_configuration();
+    }
+
+    /// Replaces a continuously connected output's advertised instance and
+    /// capabilities without resetting window modes, focus or popup ownership.
+    /// Actual output loss must use `remove_output` instead.
+    pub fn replace_output(
+        &mut self,
+        description: OutputDescription,
+        configuration: OutputConfiguration,
+    ) -> bool {
+        validate_configuration(configuration);
+        if self.state.output.is_none() || !self.accepting_clients {
+            return false;
+        }
+        let previous = self.state.output.take().unwrap();
+        previous.output.leave_all();
+        self.display
+            .handle()
+            .remove_global::<State>(previous.global);
+        self.install_output(description, configuration);
         true
     }
 

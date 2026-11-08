@@ -140,16 +140,19 @@ impl Session {
         let source = self.wayland.clone();
         let mut source = source.as_source_mut();
         let server = source.server_mut();
-        if !valid && selected.output.is_some() {
+        let connected = connector.filter(|connector| {
+            connector.state == connector::State::Connected && !connector.modes.is_empty()
+        });
+        if connected.is_none() && server.output_configuration().is_some() {
             server.set_input_active(false);
             self.active = false;
             server.remove_output();
+        }
+        if !valid && selected.output.is_some() {
             device.remove_output()?;
             selected.output = None;
         }
-        if let Some(connector) = connector.filter(|connector| {
-            connector.state == connector::State::Connected && !connector.modes.is_empty()
-        }) {
+        if let Some(connector) = connected {
             if selected.output.is_none() && self.seat.is_active() && device.kms().is_active() {
                 let mode = *connector
                     .modes
@@ -165,21 +168,22 @@ impl Session {
                 let id =
                     device.configure_output(snapshot, &plan, connector.handle, mode, geometry)?;
                 let (description, mode) = device.kms().describe_output(snapshot, &id)?;
-                server.publish_output(
-                    description.clone(),
-                    OutputConfiguration {
-                        size: mode.size,
-                        refresh_millihertz: mode.refresh,
-                        scale: 1.,
-                        location: (0, 0).into(),
-                    },
-                );
+                let configuration = OutputConfiguration {
+                    size: mode.size,
+                    refresh_millihertz: mode.refresh,
+                    scale: 1.,
+                    location: (0, 0).into(),
+                };
+                if server.output_configuration().is_some() {
+                    server.replace_output(description.clone(), configuration);
+                } else {
+                    server.publish_output(description.clone(), configuration);
+                }
                 selected.output = Some((id, description));
             } else if let Some((id, description)) = &mut selected.output {
                 let (current, mode) = device.kms().describe_output(snapshot, id)?;
                 if !same_description(description, &current) {
-                    server.remove_output();
-                    server.publish_output(
+                    server.replace_output(
                         current.clone(),
                         OutputConfiguration {
                             size: mode.size,

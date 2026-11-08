@@ -69,6 +69,17 @@ fn presented_frame(trace: &str) -> bool {
         })
 }
 
+fn output_dimensions(trace: &str) -> Option<&str> {
+    trace
+        .lines()
+        .filter_map(|line| {
+            line.contains("zxdg_output_v1#").then_some(())?;
+            let (_, size) = line.split_once(".logical_size(")?;
+            Some(size.split_once(')')?.0)
+        })
+        .next_back()
+}
+
 pub(super) fn run(socket: &Path, directory: &Path) {
     let Some(executable) = std::env::var_os("ELARA_NATIVE_KITTY") else {
         return;
@@ -131,15 +142,7 @@ pub(super) fn run(socket: &Path, directory: &Path) {
                 })
     });
     let trace = fs::read_to_string(&log).unwrap();
-    let dimensions = trace
-        .lines()
-        .filter_map(|line| {
-            line.contains("zxdg_output_v1#").then_some(())?;
-            let (_, size) = line.split_once(".logical_size(")?;
-            Some(size.split_once(')')?.0.to_owned())
-        })
-        .next_back()
-        .expect("Kitty must receive the logical output size");
+    let dimensions = output_dimensions(&trace).expect("Kitty must receive the logical output size");
     let configure = format!(".configure({dimensions},");
     let buffer = format!(", {dimensions},");
     let resize_start = trace.len();
@@ -149,6 +152,28 @@ pub(super) fn run(socket: &Path, directory: &Path) {
         let trace = &trace[resize_start..];
         trace.contains(&configure) && trace.contains(&buffer) && presented_frame(trace)
     });
+    if std::env::var("ELARA_NATIVE_OUTPUT_CHANGE").as_deref() == Ok("1") {
+        let start = fs::read_to_string(&log).unwrap().len();
+        marker("KITTY_OUTPUT_CHANGE");
+        wait(&mut program, &log, || {
+            let trace = fs::read_to_string(&log).unwrap();
+            let trace = &trace[start..];
+            let Some(size) = output_dimensions(trace).filter(|size| *size != dimensions) else {
+                return false;
+            };
+            trace.contains(".global_remove(")
+                && trace.contains(&format!(".configure({size}, array[8])"))
+                && trace.contains(&format!(", {size},"))
+                && presented_frame(trace)
+        });
+        let trace = fs::read_to_string(&log).unwrap();
+        assert!(
+            !trace[start..]
+                .lines()
+                .any(|line| { line.contains("wl_keyboard#") && line.contains(".leave(") }),
+            "connected output changes must preserve terminal keyboard focus"
+        );
+    }
     let selection_start = fs::read_to_string(&log).unwrap().len();
     marker("KITTY_SELECT");
     wait(&mut program, &log, || {

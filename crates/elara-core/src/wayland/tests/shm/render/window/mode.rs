@@ -592,3 +592,57 @@ fn mode_requests_cancel_resize_and_restore_obeys_committed_floating_limits() {
         Some((20, 30).into())
     );
 }
+
+#[test]
+fn continuous_output_replacement_preserves_modes_and_pending_configure_ownership() {
+    let mut server = WaylandServer::new().unwrap();
+    output(&mut server, (8, 6), 1., (0, 0));
+    let mut client = TestClient::connect(&mut server);
+    let (native, id, _first) = floating(&mut client, &mut server);
+    server.set_keyboard_focus(Some(&id));
+    native.top.set_maximized();
+    client.sync(&mut server);
+    let _max = commit(&native, &mut client, &mut server, latest(&native).0, (8, 6));
+    let configuration = server.output_configuration().unwrap();
+    assert!(server.replace_output(OutputDescription::nested(), configuration));
+    client.sync(&mut server);
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Maximized);
+    assert!(!server.window(&id).unwrap().is_changing_mode());
+    assert_eq!(server.keyboard_focus(), Some(&id));
+
+    native.top.set_fullscreen(None);
+    client.sync(&mut server);
+    let pending_full = latest(&native).0;
+    assert!(server.replace_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            size: (18, 12).into(),
+            refresh_millihertz: 0,
+            scale: 1.5,
+            location: (2, 4).into(),
+        }
+    ));
+    let _old_full = commit(&native, &mut client, &mut server, pending_full, (4, 2));
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Fullscreen);
+    let (serial, size, states) = latest(&native);
+    assert_eq!(size, (12, 8));
+    assert!(states.contains(&(xdg_toplevel::State::Fullscreen as u32)));
+    let _new_full = commit(&native, &mut client, &mut server, serial, size);
+    assert_eq!(server.window(&id).unwrap().location(), Some((2, 4).into()));
+    native.top.unset_fullscreen();
+    client.sync(&mut server);
+    let (serial, size, states) = latest(&native);
+    assert!(states.contains(&(xdg_toplevel::State::Maximized as u32)));
+    let _new_max = commit(&native, &mut client, &mut server, serial, size);
+    native.top.unset_maximized();
+    client.sync(&mut server);
+    let (serial, size, _) = latest(&native);
+    assert_eq!(size, (4, 3));
+    let _restored = commit(&native, &mut client, &mut server, serial, size);
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Floating);
+    assert_eq!(
+        server.window(&id).unwrap().location(),
+        Some((20, 30).into())
+    );
+    assert_eq!(server.keyboard_focus(), Some(&id));
+}
