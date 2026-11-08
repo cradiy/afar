@@ -3,6 +3,7 @@ name = "elara-core"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [features]
 nested-runtime-tests = []

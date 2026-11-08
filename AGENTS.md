@@ -21,6 +21,21 @@ decisions as unresolved; the documents do not approve a public protocol.
   Space nesting, multi-monitor switching semantics, plugins, and session
   restoration remain design questions until agreed with the user.
 
+## Dependency licensing
+
+- Elara-owned code is licensed under MIT. Dependencies must permit Elara's own
+  code to remain under MIT in the intended linking and distribution model.
+- Before adding or updating a dependency, feature, or Git revision, review the
+  resolved direct, transitive, build, and development dependencies. Run
+  `cargo deny --all-features check licenses` with the repository's `deny.toml`.
+- Keep the license allowlist limited to reviewed permissive licenses. Do not
+  add an exception merely to silence a failed check. Resolve incompatible or
+  unknown terms before introducing the dependency.
+- Also review native libraries, external programs, generated code, and bundled
+  assets; Cargo license checks do not cover them. Keep upstream licenses,
+  attribution, notices, and applicable source or relinking obligations intact.
+  An MIT project declaration does not relicense third-party material.
+
 ## Architectural boundaries
 
 - Keep compositor mechanics, interaction policies, and the desktop shell
