@@ -4,6 +4,7 @@ use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surfa
 use super::*;
 
 mod activation;
+mod alpha_modifier;
 mod capture;
 mod data_device;
 mod dialog;

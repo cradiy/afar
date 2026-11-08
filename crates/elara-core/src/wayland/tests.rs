@@ -24,6 +24,7 @@ use wayland_client::{
 };
 use wayland_protocols::{
     wp::{
+        alpha_modifier::v1::client::{wp_alpha_modifier_surface_v1, wp_alpha_modifier_v1},
         commit_timing::v1::client::{wp_commit_timer_v1, wp_commit_timing_manager_v1},
         cursor_shape::v1::client::wp_cursor_shape_manager_v1,
         fifo::v1::client::{wp_fifo_manager_v1, wp_fifo_v1},
@@ -60,6 +61,7 @@ struct Probe {
     subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     shm: Option<wl_shm::WlShm>,
     single_pixel: Option<wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1>,
+    alpha_modifier: Option<wp_alpha_modifier_v1::WpAlphaModifierV1>,
     commit_timing: Option<wp_commit_timing_manager_v1::WpCommitTimingManagerV1>,
     fifo: Option<wp_fifo_manager_v1::WpFifoManagerV1>,
     formats: Vec<wl_shm::Format>,
@@ -247,6 +249,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                 "wp_single_pixel_buffer_manager_v1" => {
                     assert_eq!(version, 1);
                     state.single_pixel = Some(registry.bind(name, 1, qh, ()));
+                }
+                "wp_alpha_modifier_v1" => {
+                    assert_eq!(version, 1);
+                    state.alpha_modifier = Some(registry.bind(name, 1, qh, ()));
                 }
                 "wp_commit_timing_manager_v1" => {
                     assert_eq!(version, 1);
@@ -559,6 +565,8 @@ fn dropping_server_closes_client_connections_and_invalidates_resources() {
 
 delegate_noop!(Probe: wp_viewporter::WpViewporter);
 delegate_noop!(Probe: wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1);
+delegate_noop!(Probe: wp_alpha_modifier_v1::WpAlphaModifierV1);
+delegate_noop!(Probe: wp_alpha_modifier_surface_v1::WpAlphaModifierSurfaceV1);
 delegate_noop!(Probe: wp_commit_timing_manager_v1::WpCommitTimingManagerV1);
 delegate_noop!(Probe: wp_commit_timer_v1::WpCommitTimerV1);
 delegate_noop!(Probe: xdg_wm_dialog_v1::XdgWmDialogV1);

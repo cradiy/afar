@@ -24,7 +24,7 @@ use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop,
     protocol::{
         wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry,
-        wl_seat, wl_shm, wl_shm_pool, wl_surface,
+        wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
     },
 };
 use wayland_protocols::{
@@ -36,6 +36,8 @@ use wayland_protocols::{
 
 use wayland_protocols::xdg::activation::v1::client::{xdg_activation_token_v1, xdg_activation_v1};
 
+#[path = "direct_session/alpha_modifier.rs"]
+mod alpha_modifier;
 #[path = "direct_session/capture.rs"]
 mod capture;
 #[path = "direct_session/dialog.rs"]
@@ -186,6 +188,7 @@ struct Probe {
     power: output_power::Power,
     lock_test: session_lock::LockState,
     compositor: Option<wl_compositor::WlCompositor>,
+    subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     shm: Option<wl_shm::WlShm>,
     xdg: Option<xdg_wm_base::XdgWmBase>,
     dialogs: Option<wayland_protocols::xdg::dialog::v1::client::xdg_wm_dialog_v1::XdgWmDialogV1>,
@@ -288,6 +291,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                     state.lock_test.output = Some(registry.bind(name, 4, qh, ()));
                 }
                 "wl_compositor" => state.compositor = Some(registry.bind(name, 5, qh, ())),
+                "wl_subcompositor" => state.subcompositor = Some(registry.bind(name, 1, qh, ())),
+                "wp_alpha_modifier_v1" => {
+                    assert_eq!(version, 1);
+                    state.layers.alpha = Some(registry.bind(name, 1, qh, ()));
+                }
                 "wl_shm" => state.shm = Some(registry.bind(name, 2, qh, ())),
                 "wp_single_pixel_buffer_manager_v1" => {
                     assert_eq!(version, 1);
@@ -556,6 +564,8 @@ delegate_noop!(Probe: ignore wl_shm::WlShm);
 delegate_noop!(Probe: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(Probe: ignore wl_buffer::WlBuffer);
 delegate_noop!(Probe: ignore wl_compositor::WlCompositor);
+delegate_noop!(Probe: wl_subcompositor::WlSubcompositor);
+delegate_noop!(Probe: wl_subsurface::WlSubsurface);
 
 delegate_noop!(Probe: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
 delegate_noop!(Probe: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
@@ -791,7 +801,7 @@ fn main() {
         thread::sleep(Duration::from_millis(2));
     }
     println!(
-        "native session: trusted layer shell, FIFO refresh gates, timed single-pixel content and output capture pixels, cursor options, presentation timestamps and remapping passed"
+        "native session: trusted layer shell, FIFO refresh gates, timed single-pixel content, alpha blending and output capture pixels, cursor options, presentation timestamps and remapping passed"
     );
     let connection =
         Connection::from_socket(UnixStream::connect(&wayland_socket).unwrap()).unwrap();

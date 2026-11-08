@@ -1,5 +1,6 @@
 use super::*;
 use wayland_protocols::wp::{
+    alpha_modifier::v1::client::wp_alpha_modifier_v1,
     commit_timing::v1::client::{wp_commit_timer_v1, wp_commit_timing_manager_v1},
     fifo::v1::client::wp_fifo_manager_v1,
     single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1 as pixels,
@@ -16,6 +17,7 @@ pub(super) struct Layers {
     pub viewporter: Option<wp_viewporter::WpViewporter>,
     pub timing: Option<wp_commit_timing_manager_v1::WpCommitTimingManagerV1>,
     pub fifo: Option<wp_fifo_manager_v1::WpFifoManagerV1>,
+    pub alpha: Option<wp_alpha_modifier_v1::WpAlphaModifierV1>,
     configures: Vec<(u32, u32, u32)>,
 }
 delegate_noop!(Probe: shell::ZwlrLayerShellV1);
@@ -172,6 +174,7 @@ pub(super) fn client() {
         );
         if round == 2 {
             super::fifo::run(&connection, &mut queue, &mut state, &qh, &surface);
+            super::alpha_modifier::run(&connection, &mut queue, &mut state, &qh, &surface);
         }
         surface.attach(None, 0, 0);
         surface.commit();

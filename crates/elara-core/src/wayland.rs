@@ -31,6 +31,7 @@ use smithay::{
     },
     utils::{Buffer as BufferCoord, Transform},
     wayland::{
+        alpha_modifier::AlphaModifierState,
         buffer::BufferHandler,
         compositor::{CompositorClientState, CompositorHandler, CompositorState},
         cursor_shape::CursorShapeManagerState,
@@ -201,6 +202,7 @@ impl WaylandServer {
             compositor: CompositorState::new::<State>(&display.handle()),
             shm: ShmState::new::<State>(&display.handle(), []),
             _single_pixel: SinglePixelBufferState::new::<State>(&display.handle()),
+            _alpha_modifier: AlphaModifierState::new::<State>(&display.handle()),
             rendering_active: true,
             xwayland_shell: None,
             xwm: None,
@@ -481,6 +483,7 @@ struct State {
     compositor: CompositorState,
     shm: ShmState,
     _single_pixel: SinglePixelBufferState,
+    _alpha_modifier: AlphaModifierState,
     rendering_active: bool,
     xdg_shell: XdgShellState,
     foreign_toplevels: foreign_toplevel::Toplevels,
