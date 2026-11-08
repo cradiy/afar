@@ -27,7 +27,10 @@ use wayland_client::{
         wl_shm, wl_shm_pool, wl_surface,
     },
 };
-use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::{
+    wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1},
+    xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
+};
 
 const SERVER: u16 = 1 << 15;
 struct ChildGuard(Child);
@@ -140,6 +143,7 @@ struct Probe {
     shm: Option<wl_shm::WlShm>,
     xdg: Option<xdg_wm_base::XdgWmBase>,
     pointer: Option<wl_pointer::WlPointer>,
+    cursor_shapes: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     pointer_enter: Option<u32>,
     pointer_surface: Option<u32>,
     focus: Option<u32>,
@@ -165,6 +169,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                 "wl_compositor" => state.compositor = Some(registry.bind(name, 5, qh, ())),
                 "wl_shm" => state.shm = Some(registry.bind(name, 2, qh, ())),
                 "xdg_wm_base" => state.xdg = Some(registry.bind(name, 7, qh, ())),
+                "wp_cursor_shape_manager_v1" => {
+                    state.cursor_shapes = Some(registry.bind(name, 2, qh, ()));
+                }
                 "wl_seat" => {
                     let seat: wl_seat::WlSeat = registry.bind(name, 9, qh, ());
                     seat.get_keyboard(qh, ());
@@ -272,6 +279,8 @@ delegate_noop!(Probe: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(Probe: ignore wl_buffer::WlBuffer);
 delegate_noop!(Probe: ignore wl_compositor::WlCompositor);
 delegate_noop!(Probe: ignore xdg_toplevel::XdgToplevel);
+delegate_noop!(Probe: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
+delegate_noop!(Probe: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
 
 fn until(
     connection: &Connection,
@@ -506,6 +515,25 @@ fn main() {
     until(&connection, &mut queue, &mut state, |state| {
         state.frames > previous
     });
+    let shape =
+        state
+            .cursor_shapes
+            .as_ref()
+            .unwrap()
+            .get_pointer(state.pointer.as_ref().unwrap(), &qh, ());
+    for named in [
+        wp_cursor_shape_device_v1::Shape::Text,
+        wp_cursor_shape_device_v1::Shape::AllResize,
+    ] {
+        shape.set_shape(state.pointer_enter.unwrap(), named);
+        let previous = state.frames;
+        windows[1].0.frame(&qh, ());
+        windows[1].0.commit();
+        until(&connection, &mut queue, &mut state, |state| {
+            state.frames > previous
+        });
+    }
+    shape.destroy();
     marker("VT");
     until(&connection, &mut queue, &mut state, |_| {
         resumed.load(Ordering::SeqCst) > 0
@@ -573,6 +601,6 @@ fn main() {
     );
     broker.join().unwrap();
     println!(
-        "native session: KMS presentation, input, policy, client cursor, VT resume and lease retirement passed"
+        "native session: KMS presentation, input, policy, surface and named cursors, VT resume and lease retirement passed"
     );
 }

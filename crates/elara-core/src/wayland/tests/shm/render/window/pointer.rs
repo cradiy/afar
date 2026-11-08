@@ -7,6 +7,7 @@ use wayland_client::protocol::wl_pointer;
 
 use super::*;
 
+mod shape;
 mod x11;
 
 #[derive(Debug, PartialEq)]

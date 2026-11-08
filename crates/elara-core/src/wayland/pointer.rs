@@ -394,3 +394,9 @@ impl State {
         }
     }
 }
+
+// Cursor-shape dispatch requires a tablet focus type. No tablet manager or
+// tablet devices are published.
+impl smithay::input::tablet::TabletSeatHandler for State {
+    type ToolFocus = WlSurface;
+}

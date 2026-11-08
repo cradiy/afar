@@ -35,6 +35,7 @@ use smithay::{
         compositor::{
             CompositorClientState, CompositorHandler, CompositorState, is_sync_subsurface,
         },
+        cursor_shape::CursorShapeManagerState,
         keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState,
         shell::xdg::XdgShellState,
         shm::{ShmHandler, ShmState},
@@ -142,6 +143,7 @@ impl WaylandServer {
     /// the input-method and virtual-keyboard managers.
     /// The data-device manager v3 provides client clipboard and pointer drag-and-drop.
     /// Viewporter v1 and fractional-scale manager v1 share committed surface geometry.
+    /// Cursor-shape manager v2 selects named pointer images.
     pub fn new() -> Result<Self, InitError> {
         let display = Display::new().map_err(InitError::Display)?;
         let syncobj = syncobj::SyncobjIntegration::new().map_err(InitError::Io)?;
@@ -178,6 +180,7 @@ impl WaylandServer {
             _output_manager: smithay::wayland::output::OutputManagerState::new_with_xdg_output::<
                 State,
             >(&display.handle()),
+            _cursor_shape: CursorShapeManagerState::new::<State>(&display.handle()),
             _viewporter: smithay::wayland::viewporter::ViewporterState::new::<State>(
                 &display.handle(),
             ),
@@ -431,6 +434,7 @@ struct State {
     cursor: CursorImage,
     interaction: Option<interaction::Interaction>,
     _output_manager: smithay::wayland::output::OutputManagerState,
+    _cursor_shape: CursorShapeManagerState,
     output: Option<output::SceneOutput>,
     _viewporter: smithay::wayland::viewporter::ViewporterState,
     _fractional_scale: smithay::wayland::fractional_scale::FractionalScaleManagerState,
