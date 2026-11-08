@@ -1,16 +1,59 @@
 use std::{
     collections::HashMap,
-    io,
+    fmt, io,
     path::{Path, PathBuf},
 };
 
 use rustix::fs::Dev;
 use smithay::{
-    backend::udev::{UdevBackend, UdevEvent},
+    backend::{
+        drm::DrmNode,
+        udev::{UdevBackend, UdevEvent},
+    },
     reexports::calloop::{self, EventSource, Poll, PostAction, Readiness, Token, TokenFactory},
 };
 
-use super::{DrmProbe, DrmProbeKind};
+use super::{
+    DirectDeviceError, DirectDeviceSource, DrmOutputError, DrmOutputSource, DrmProbe, DrmProbeKind,
+    SeatError, SeatSession,
+};
+
+#[derive(Debug)]
+pub enum DrmDeviceOpenError {
+    AlreadyOpen(Dev),
+    Seat(SeatError),
+    Probe(DrmOutputError),
+    UnexpectedDevice { expected: Dev, actual: DrmNode },
+    Graphics(DirectDeviceError),
+}
+
+impl fmt::Display for DrmDeviceOpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyOpen(device) => {
+                write!(f, "DRM device {device} already has a current instance")
+            }
+            Self::Seat(error) => error.fmt(f),
+            Self::Probe(error) => error.fmt(f),
+            Self::UnexpectedDevice { expected, actual } => write!(
+                f,
+                "seat returned DRM device {actual:?} instead of device {expected}"
+            ),
+            Self::Graphics(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for DrmDeviceOpenError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Seat(error) => Some(error),
+            Self::Probe(error) => Some(error),
+            Self::Graphics(error) => Some(error),
+            Self::AlreadyOpen(_) | Self::UnexpectedDevice { .. } => None,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum DrmDeviceEvent {
@@ -28,6 +71,34 @@ pub struct DrmDeviceProbes {
 }
 
 impl DrmDeviceProbes {
+    /// Open a device from the seat-filtered initial list or Added event. Verify
+    /// its identity before acquiring master; a path can change during hotplug.
+    /// Register both returned sources, and retire this probe if registration
+    /// fails. Keep SeatSource alive until the worker and GPU leases retire.
+    pub fn open_device(
+        &mut self,
+        seat: &mut SeatSession,
+        device_id: Dev,
+        path: &Path,
+    ) -> Result<(DrmProbe, DrmOutputSource, DirectDeviceSource), DrmDeviceOpenError> {
+        if self.probes.contains_key(&device_id) {
+            return Err(DrmDeviceOpenError::AlreadyOpen(device_id));
+        }
+        let fd = seat.open_device(path).map_err(DrmDeviceOpenError::Seat)?;
+        let (probe, discovery) =
+            DrmOutputSource::new(fd.clone()).map_err(DrmDeviceOpenError::Probe)?;
+        if probe.node().dev_id() != device_id {
+            return Err(DrmDeviceOpenError::UnexpectedDevice {
+                expected: device_id,
+                actual: probe.node(),
+            });
+        }
+        let graphics =
+            DirectDeviceSource::new(fd, probe.clone()).map_err(DrmDeviceOpenError::Graphics)?;
+        self.track(probe.clone());
+        Ok((probe, discovery, graphics))
+    }
+
     pub fn track(&mut self, probe: DrmProbe) {
         if self.is_current(&probe) {
             return;

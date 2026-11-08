@@ -69,6 +69,7 @@ fn marker(socket: &mut UnixStream, expected: u8) {
 
 fn peer(
     test: &str,
+    seat: &str,
     client: impl FnOnce(UnixStream),
     server: impl FnOnce(&mut UnixStream, &mut UnixStream),
 ) {
@@ -122,9 +123,9 @@ fn peer(
             .unwrap();
     }
     assert_eq!(receive(&mut socket), (1, Vec::new()));
-    let name = b"elara-test\0";
+    let name = format!("{seat}\0");
     let mut opened = Vec::from((name.len() as u16).to_ne_bytes());
-    opened.extend_from_slice(name);
+    opened.extend_from_slice(name.as_bytes());
     let mut initial = message(SERVER | 1, &opened);
     initial.extend_from_slice(&message(SERVER | 6, &[]));
     socket.write_all(&initial).unwrap();
@@ -132,14 +133,14 @@ fn peer(
     assert!(child.0.wait().unwrap().success());
 }
 
-fn device_request(socket: &mut UnixStream) {
+fn device_request(socket: &mut UnixStream, path: &str) {
     let (opcode, body) = receive(socket);
     assert_eq!(opcode, 3);
     assert_eq!(
         u16::from_ne_bytes([body[0], body[1]]) as usize,
-        DEVICE.len() + 1
+        path.len() + 1
     );
-    assert_eq!(&body[2..], format!("{DEVICE}\0").as_bytes());
+    assert_eq!(&body[2..], format!("{path}\0").as_bytes());
 }
 
 fn device_reply(socket: &mut UnixStream, device: std::os::fd::BorrowedFd<'_>) {
@@ -161,7 +162,7 @@ fn device_reply(socket: &mut UnixStream, device: std::os::fd::BorrowedFd<'_>) {
 }
 
 fn open_device(socket: &mut UnixStream) -> UnixStream {
-    device_request(socket);
+    device_request(socket, DEVICE);
     // A socket descriptor exercises ownership without opening a physical device.
     let (device, peer) = UnixStream::pair().unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -275,6 +276,7 @@ fn run_until_marker(
 fn last_graphics_reference_returns_the_original_lease_on_the_owner_loop() {
     peer(
         "last_graphics_reference_returns_the_original_lease_on_the_owner_loop",
+        "elara-test",
         |mut control| {
             let (mut seat, source) = SeatSession::new().unwrap();
             let device = seat.open_device(Path::new(DEVICE)).unwrap();
@@ -317,6 +319,7 @@ fn last_graphics_reference_returns_the_original_lease_on_the_owner_loop() {
 fn paused_graphics_release_their_lease_before_disable_acknowledgement() {
     peer(
         "paused_graphics_release_their_lease_before_disable_acknowledgement",
+        "elara-test",
         |control| {
             let (mut seat, source) = SeatSession::new().unwrap();
             let mut device = Some(seat.open_device(Path::new(DEVICE)).unwrap());
@@ -350,6 +353,7 @@ fn paused_graphics_release_their_lease_before_disable_acknowledgement() {
 fn late_device_drop_closes_fds_after_the_seat_source_is_gone() {
     peer(
         "late_device_drop_closes_fds_after_the_seat_source_is_gone",
+        "elara-test",
         |mut control| {
             let (mut seat, source) = SeatSession::new().unwrap();
             let device = seat.open_device(Path::new(DEVICE)).unwrap();
@@ -380,6 +384,7 @@ fn late_device_drop_closes_fds_after_the_seat_source_is_gone() {
 fn release_failure_closes_access_and_pauses_once() {
     peer(
         "release_failure_closes_access_and_pauses_once",
+        "elara-test",
         |control| {
             let (mut seat, source) = SeatSession::new().unwrap();
             drop(seat.open_device(Path::new(DEVICE)).unwrap());
@@ -421,6 +426,7 @@ fn release_failure_closes_access_and_pauses_once() {
 fn service_loss_retires_graphics_without_masking_the_original_error() {
     peer(
         "service_loss_retires_graphics_without_masking_the_original_error",
+        "elara-test",
         |control| {
             let (mut seat, source) = SeatSession::new().unwrap();
             let mut device = Some(seat.open_device(Path::new(DEVICE)).unwrap());

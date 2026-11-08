@@ -10,10 +10,13 @@ use smithay::{
     utils::{Rectangle, Transform},
 };
 
+mod kms;
+
 #[test]
 fn rejected_graphics_device_returns_its_lease() {
     peer(
         "graphics::rejected_graphics_device_returns_its_lease",
+        "elara-test",
         |control| {
             let (mut seat, source) = SeatSession::new().unwrap();
             let device = seat.open_device(Path::new(DEVICE)).unwrap();
@@ -130,6 +133,7 @@ enum Retained {
 fn graphics_lifetime(test: &str, retained: Retained) {
     peer(
         test,
+        "elara-test",
         |control| {
             let (mut seat, source) = SeatSession::new().unwrap();
             let device = seat.open_device(Path::new(DEVICE)).unwrap();
@@ -173,7 +177,7 @@ fn graphics_lifetime(test: &str, retained: Retained) {
                 .write(true)
                 .open(path)
                 .unwrap();
-            device_request(socket);
+            device_request(socket, DEVICE);
             device_reply(socket, device.as_fd());
             marker(control, b'B');
             close_device_request(socket);
