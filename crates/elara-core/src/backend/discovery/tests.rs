@@ -131,9 +131,50 @@ fn kernel_connector_snapshot_matches_sysfs_and_refreshes_without_duplicate_event
             output.current_crtc
         );
     }
+    let requested: Vec<_> = outputs
+        .connectors()
+        .iter()
+        .map(|output| output.handle)
+        .collect();
+    let plan = outputs.plan_crtcs(&requested, None).unwrap();
+    let active: Vec<_> = outputs
+        .connectors()
+        .iter()
+        .filter(|output| output.state == connector::State::Connected && !output.modes.is_empty())
+        .collect();
+    assert_eq!(
+        plan.assignments().len(),
+        active.len(),
+        "recorded display configuration must fit available CRTCs"
+    );
+    let mut used = Vec::new();
+    for assignment in plan.assignments() {
+        let output = active
+            .iter()
+            .find(|output| output.handle == assignment.connector)
+            .unwrap();
+        assert!(output.possible_crtcs.contains(&assignment.crtc));
+        assert!(!used.contains(&assignment.crtc));
+        used.push(assignment.crtc);
+    }
+    if active.len() == 1
+        && let Some(current) = active[0].current_crtc
+    {
+        assert_eq!(
+            plan.assignments()[0].crtc,
+            current,
+            "single active output must retain its kernel CRTC"
+        );
+    }
+    assert_eq!(plan.unavailable().len(), requested.len() - active.len());
     assert!(probe.request(DrmProbeKind::Cached));
     until(&mut event_loop, &mut state, |state| state.events.len() == 2);
     assert!(matches!(&state.events[1].0, DrmOutputEvent::Updated(changes) if changes.is_empty()));
+    let refreshed = state.events[1]
+        .1
+        .plan_crtcs(&requested, Some(&plan))
+        .unwrap();
+    assert_eq!(refreshed.assignments(), plan.assignments());
     probe.stop();
     until(&mut event_loop, &mut state, |state| state.events.len() == 3);
     assert!(matches!(state.events[2].0, DrmOutputEvent::Stopped));

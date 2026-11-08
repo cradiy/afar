@@ -164,12 +164,12 @@ impl DrmOutputSource {
         Ok((
             probe.clone(),
             Self {
-                probe,
+                probe: probe.clone(),
                 results,
                 wake,
                 ping,
                 snapshot: DrmOutputSnapshot {
-                    node,
+                    probe,
                     connectors: Vec::new(),
                 },
             },

@@ -29,8 +29,9 @@ pub use completion::{FrameCompletion, UnexportableFrame};
 pub use device::{DeviceAllocator, DeviceRenderer, DeviceRendererError};
 pub use devices::{DrmDeviceEvent, DrmDeviceProbes, DrmDeviceSource};
 pub use discovery::{
-    DrmConnector, DrmConnectorChange, DrmOutputError, DrmOutputEvent, DrmOutputSnapshot,
-    DrmOutputSource, DrmProbe, DrmProbeKind,
+    CrtcAssignment, CrtcPlan, CrtcPlanError, CrtcUnavailable, CrtcUnavailableReason, DrmConnector,
+    DrmConnectorChange, DrmOutputError, DrmOutputEvent, DrmOutputSnapshot, DrmOutputSource,
+    DrmProbe, DrmProbeKind,
 };
 pub use scheduling::OutputSchedule;
 pub use seat::{SeatError, SeatSession, SeatSource};

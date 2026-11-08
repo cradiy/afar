@@ -9,7 +9,11 @@ use smithay::{
     utils::DeviceFd,
 };
 
+mod planning;
 mod source;
+pub use planning::{
+    CrtcAssignment, CrtcPlan, CrtcPlanError, CrtcUnavailable, CrtcUnavailableReason,
+};
 pub use source::{DrmOutputEvent, DrmOutputSource, DrmProbe, DrmProbeKind};
 
 #[derive(Debug)]
@@ -89,13 +93,17 @@ impl control::Device for QueryDevice {}
 /// these outputs unchanged; workers never mutate this snapshot.
 #[derive(Debug, Clone)]
 pub struct DrmOutputSnapshot {
-    node: DrmNode,
+    probe: DrmProbe,
     connectors: Vec<DrmConnector>,
 }
 
 impl DrmOutputSnapshot {
     pub fn node(&self) -> DrmNode {
-        self.node
+        self.probe.node()
+    }
+
+    pub fn probe(&self) -> &DrmProbe {
+        &self.probe
     }
 
     pub fn connectors(&self) -> &[DrmConnector] {
