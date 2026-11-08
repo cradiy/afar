@@ -8,6 +8,8 @@ use std::{io, os::fd::BorrowedFd};
 
 use crate::commands::{self, Command, Shortcut, Shortcuts};
 
+mod navigation;
+
 #[cfg(test)]
 mod tests;
 
@@ -172,6 +174,11 @@ impl FloatingPolicy {
                 }
             };
             match operation {
+                Shortcut::Focus(direction) => {
+                    if let Some(target) = navigation::target(server, &target, direction) {
+                        changed |= commands::execute(server, Command::Focus(target));
+                    }
+                }
                 Shortcut::ReleasePointer => {
                     changed |= commands::execute(server, Command::ReleasePointer(target));
                 }

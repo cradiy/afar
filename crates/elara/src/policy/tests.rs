@@ -47,6 +47,7 @@ mod layer;
 mod minimize;
 mod modes;
 mod movement;
+mod navigation;
 mod pointer;
 mod repeat;
 mod resizing;

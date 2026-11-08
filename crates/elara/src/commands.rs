@@ -61,6 +61,14 @@ pub(super) fn execute(server: &mut WaylandServer, command: Command) -> bool {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum Direction {
+    Left,
+    Down,
+    Up,
+    Right,
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum Shortcut {
     ReleasePointer,
     Close,
@@ -68,6 +76,7 @@ pub(super) enum Shortcut {
     Resize(Point<i32, Logical>),
     Mode(WindowModeAction),
     Minimize,
+    Focus(Direction),
 }
 
 #[derive(Clone)]
@@ -127,6 +136,18 @@ impl Shortcuts {
                 }
             } else {
                 match symbol.modified_sym().raw() {
+                    keysyms::KEY_h | keysyms::KEY_H if !mods.shift => {
+                        Shortcut::Focus(Direction::Left)
+                    }
+                    keysyms::KEY_j | keysyms::KEY_J if !mods.shift => {
+                        Shortcut::Focus(Direction::Down)
+                    }
+                    keysyms::KEY_k | keysyms::KEY_K if !mods.shift => {
+                        Shortcut::Focus(Direction::Up)
+                    }
+                    keysyms::KEY_l | keysyms::KEY_L if !mods.shift => {
+                        Shortcut::Focus(Direction::Right)
+                    }
                     keysyms::KEY_F4 if !mods.shift => Shortcut::Close,
                     keysyms::KEY_F9 if !mods.shift => Shortcut::Minimize,
                     keysyms::KEY_F10 if mods.shift => Shortcut::Mode(WindowModeAction::Restore),

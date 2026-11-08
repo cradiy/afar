@@ -33,9 +33,36 @@ impl WaylandServer {
     pub fn keyboard_focus_target(&self, target: &WindowId) -> Option<WindowId> {
         self.state.keyboard_target(target)
     }
+
+    /// Eligible window targets in front-to-back order, excluding parents whose
+    /// activation redirects to a modal child. This does not grant input authority.
+    pub fn keyboard_focus_candidates(&self) -> impl DoubleEndedIterator<Item = &Window> {
+        let redirects: std::collections::HashSet<_> = self
+            .state
+            .stacking
+            .iter()
+            .filter_map(|id| self.state.modal_parent(&self.state.windows[&id.surface]))
+            .collect();
+        self.state
+            .stacking
+            .iter()
+            .rev()
+            .map(|id| &self.state.windows[&id.surface])
+            .filter(move |window| {
+                self.state.keyboard_eligible(window) && !redirects.contains(&window.id)
+            })
+    }
 }
 
 impl State {
+    fn modal_parent<'w>(&self, window: &'w Window) -> Option<&'w WindowId> {
+        if window.is_modal() && self.keyboard_eligible(window) {
+            window.parent.as_ref()
+        } else {
+            None
+        }
+    }
+
     pub(super) fn keyboard_target(&self, target: &WindowId) -> Option<WindowId> {
         if !self
             .window(target)
@@ -46,10 +73,8 @@ impl State {
         let mut target = target.clone();
         while let Some(dialog) = self.stacking.iter().rev().find_map(|id| {
             let window = &self.windows[&id.surface];
-            (window.parent.as_ref() == Some(&target)
-                && window.is_modal()
-                && self.keyboard_eligible(window))
-            .then(|| id.clone())
+            (window.parent.as_ref() == Some(&target) && self.modal_parent(window).is_some())
+                .then(|| id.clone())
         }) {
             target = dialog;
         }

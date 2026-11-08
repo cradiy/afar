@@ -56,6 +56,8 @@ mod keyboard_repeat;
 mod layer;
 #[path = "direct_session/native_client.rs"]
 mod native_client;
+#[path = "direct_session/navigation.rs"]
+mod navigation;
 #[path = "direct_session/output_power.rs"]
 mod output_power;
 #[path = "direct_session/owner_pointer.rs"]
@@ -942,6 +944,13 @@ fn main() {
         &mut state,
         &qh,
         (&windows[0].0, &windows[0].2),
+        &windows[1].0,
+    );
+    navigation::run(
+        &connection,
+        &mut queue,
+        &mut state,
+        &windows[0].0,
         &windows[1].0,
     );
     windows[1].2.set_minimized();

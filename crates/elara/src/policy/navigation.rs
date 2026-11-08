@@ -1,0 +1,69 @@
+use elara_core::wayland::{WaylandServer, Window, WindowId};
+
+use crate::commands::Direction;
+
+struct Bounds {
+    left: i64,
+    top: i64,
+    right: i64,
+    bottom: i64,
+}
+
+impl Bounds {
+    fn new(window: &Window) -> Self {
+        let position = window.location().unwrap();
+        let size = window.geometry().unwrap().size;
+        let left = i64::from(position.x);
+        let top = i64::from(position.y);
+        Self {
+            left,
+            top,
+            right: left + i64::from(size.w),
+            bottom: top + i64::from(size.h),
+        }
+    }
+
+    fn score(&self, origin: &Self, direction: Direction) -> Option<(bool, i128)> {
+        // Doubled centers preserve half-pixel differences without coordinate overflow.
+        let dx = self.left + self.right - origin.left - origin.right;
+        let dy = self.top + self.bottom - origin.top - origin.bottom;
+        let (forward, aligned) = match direction {
+            Direction::Left => (-dx, self.top < origin.bottom && origin.top < self.bottom),
+            Direction::Right => (dx, self.top < origin.bottom && origin.top < self.bottom),
+            Direction::Up => (-dy, self.left < origin.right && origin.left < self.right),
+            Direction::Down => (dy, self.left < origin.right && origin.left < self.right),
+        };
+        if forward <= 0 {
+            return None;
+        }
+        Some((
+            !aligned,
+            i128::from(dx) * i128::from(dx) + i128::from(dy) * i128::from(dy),
+        ))
+    }
+}
+
+pub(super) fn target(
+    server: &WaylandServer,
+    origin: &WindowId,
+    direction: Direction,
+) -> Option<WindowId> {
+    // A disappeared, minimized or newly blocked origin does not retarget the request.
+    if server.keyboard_focus_target(origin).as_ref() != Some(origin) {
+        return None;
+    }
+    let origin_bounds = Bounds::new(server.window(origin).unwrap());
+    let mut best = None;
+    for window in server.keyboard_focus_candidates() {
+        if window.id() == origin {
+            continue;
+        }
+        let Some(score) = Bounds::new(window).score(&origin_bounds, direction) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(previous, _)| score < *previous) {
+            best = Some((score, window.id().clone()));
+        }
+    }
+    best.map(|(_, id)| id)
+}
