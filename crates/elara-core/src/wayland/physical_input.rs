@@ -9,7 +9,7 @@ use smithay::{
     },
     input::pointer::RelativeMotionEvent,
     reexports::input::{DeviceCapability, event::touch::TouchEventSlot},
-    utils::{Logical, Physical, Point},
+    utils::{Logical, Point},
 };
 
 use super::{InputActivity, WaylandServer, pointer::axis_frame, pointer_gestures::Kind};
@@ -106,13 +106,14 @@ impl WaylandServer {
             }
             InputEvent::PointerMotionAbsolute { event } => {
                 if let Some(output) = self.output_configuration() {
-                    let position = Point::<f64, Physical>::from((
-                        event.x_transformed(output.size.w),
-                        event.y_transformed(output.size.h),
-                    ))
-                    .to_logical(output.scale)
-                        + output.location.to_f64();
-                    self.physical_pointer_motion(position, event.time());
+                    let position = output.absolute_location(
+                        (
+                            event.x_transformed(output.size.w),
+                            event.y_transformed(output.size.h),
+                        )
+                            .into(),
+                    );
+                    self.pointer_motion(position, event.time());
                 }
             }
             InputEvent::PointerButton { event } => {
@@ -143,12 +144,13 @@ impl WaylandServer {
             }
             InputEvent::TouchDown { event } => {
                 if let Some(output) = self.output_configuration() {
-                    let location = Point::<f64, Physical>::from((
-                        event.x_transformed(output.size.w),
-                        event.y_transformed(output.size.h),
-                    ))
-                    .to_logical(output.scale)
-                        + output.location.to_f64();
+                    let location = output.absolute_location(
+                        (
+                            event.x_transformed(output.size.w),
+                            event.y_transformed(output.size.h),
+                        )
+                            .into(),
+                    );
                     self.state.refresh_touch();
                     if self.state.touch.contacts.is_empty()
                         && self.state.touch_focus(location).is_some()
@@ -164,12 +166,13 @@ impl WaylandServer {
             }
             InputEvent::TouchMotion { event } => {
                 if let Some(output) = self.output_configuration() {
-                    let location = Point::<f64, Physical>::from((
-                        event.x_transformed(output.size.w),
-                        event.y_transformed(output.size.h),
-                    ))
-                    .to_logical(output.scale)
-                        + output.location.to_f64();
+                    let location = output.absolute_location(
+                        (
+                            event.x_transformed(output.size.w),
+                            event.y_transformed(output.size.h),
+                        )
+                            .into(),
+                    );
                     self.state
                         .touch_motion(Some(event.seat_slot()).into(), location, event.time());
                 }
@@ -256,21 +259,14 @@ impl WaylandServer {
         self.physical_pointer_motion(self.state.pointer.current_location(), time);
     }
 
-    fn physical_pointer_motion(&mut self, location: Point<f64, Logical>, time: InputTime) {
+    pub(super) fn physical_pointer_motion(
+        &mut self,
+        location: Point<f64, Logical>,
+        time: InputTime,
+    ) {
         let Some(output) = self.output_configuration() else {
             return;
         };
-        let bounds = output.bounds();
-        // Logical output bounds are half-open, including fractional scaling.
-        let right = (bounds.loc.x + bounds.size.w).next_down();
-        let bottom = (bounds.loc.y + bounds.size.h).next_down();
-        self.pointer_motion(
-            (
-                location.x.clamp(bounds.loc.x, right),
-                location.y.clamp(bounds.loc.y, bottom),
-            )
-                .into(),
-            time,
-        );
+        self.pointer_motion(output.clamp_input(location), time);
     }
 }

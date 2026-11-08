@@ -278,7 +278,18 @@ impl State {
         self.input_method.pointer_dirty = false;
         self.refresh_constraints(false);
         if self.pointer_present {
-            self.sync_pointer(self.pointer.current_location(), time, false);
+            let previous = self.pointer.current_location();
+            let location = if self.pointer_bounds_dirty && !self.pointer.is_grabbed() {
+                if let Some(output) = &self.output {
+                    self.pointer_bounds_dirty = false;
+                    output.configuration.clamp_input(previous)
+                } else {
+                    previous
+                }
+            } else {
+                previous
+            };
+            self.sync_pointer(location, time, location != previous);
         }
         self.refresh_constraints(true);
     }

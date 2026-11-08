@@ -30,6 +30,23 @@ impl OutputConfiguration {
             refresh: self.refresh_millihertz,
         }
     }
+    pub(super) fn absolute_location(self, position: Point<f64, Physical>) -> Point<f64, Logical> {
+        self.clamp_input(position.to_logical(self.scale) + self.location.to_f64())
+    }
+
+    pub(super) fn clamp_input(self, point: Point<f64, Logical>) -> Point<f64, Logical> {
+        let bounds = self.bounds();
+        // Keep the half-open edge inside after translation and wl_fixed encoding.
+        let axis = |value: f64, low: f64, length: f64| {
+            value.clamp(low, (low + length - 1. / 256.).max(low))
+        };
+        (
+            axis(point.x, bounds.loc.x, bounds.size.w),
+            axis(point.y, bounds.loc.y, bounds.size.h),
+        )
+            .into()
+    }
+
     pub(super) fn bounds(self) -> Rectangle<f64, Logical> {
         Rectangle::new(
             self.location.to_f64(),
@@ -106,6 +123,7 @@ impl WaylandServer {
             self.state.output.is_none(),
             "retire the previous output before publishing its replacement"
         );
+        self.state.pointer_bounds_dirty = self.state.pointer_present;
         self.install_output(description, configuration);
         true
     }
@@ -179,6 +197,8 @@ impl WaylandServer {
         if self.state.output.is_none() || !self.accepting_clients {
             return false;
         }
+        self.state
+            .prepare_output_input(self.output_configuration().unwrap(), configuration);
         let previous = self.state.output.take().unwrap();
         self.state.output_power.retire_controls();
         previous.output.leave_all();
@@ -197,34 +217,34 @@ impl WaylandServer {
         if !self.accepting_clients {
             return false;
         }
-        if let Some(output) = &mut self.state.output {
-            let previous = output.configuration;
-            if previous == configuration {
-                return false;
-            }
-            let mode = (previous.mode() != configuration.mode()).then(|| configuration.mode());
-            if let Some(mode) = mode {
-                if output.dynamic_mode {
-                    output.output.delete_mode(previous.mode());
-                    output.output.set_preferred(mode);
-                } else {
-                    assert!(
-                        output.output.modes().contains(&mode),
-                        "selected mode must be advertised by the connector"
-                    );
-                }
-            }
-            output.output.change_current_state(
-                mode,
-                None,
-                (previous.scale != configuration.scale)
-                    .then_some(Scale::Fractional(configuration.scale)),
-                (previous.location != configuration.location).then_some(configuration.location),
-            );
-            output.configuration = configuration;
-        } else {
+        let Some(previous) = self.output_configuration() else {
+            return false;
+        };
+        if previous == configuration {
             return false;
         }
+        self.state.prepare_output_input(previous, configuration);
+        let output = self.state.output.as_mut().unwrap();
+        let mode = (previous.mode() != configuration.mode()).then(|| configuration.mode());
+        if let Some(mode) = mode {
+            if output.dynamic_mode {
+                output.output.delete_mode(previous.mode());
+                output.output.set_preferred(mode);
+            } else {
+                assert!(
+                    output.output.modes().contains(&mode),
+                    "selected mode must be advertised by the connector"
+                );
+            }
+        }
+        output.output.change_current_state(
+            mode,
+            None,
+            (previous.scale != configuration.scale)
+                .then_some(Scale::Fractional(configuration.scale)),
+            (previous.location != configuration.location).then_some(configuration.location),
+        );
+        output.configuration = configuration;
         self.refresh_output_configuration();
         true
     }
@@ -312,6 +332,20 @@ fn validate_configuration(configuration: OutputConfiguration) {
 }
 
 impl State {
+    fn prepare_output_input(
+        &mut self,
+        previous: OutputConfiguration,
+        current: OutputConfiguration,
+    ) {
+        if previous.size != current.size
+            || previous.scale != current.scale
+            || previous.location != current.location
+        {
+            self.cancel_touch();
+            self.pointer_bounds_dirty = true;
+        }
+    }
+
     pub(super) fn clear_output_tree(&mut self, root: &ObjectId) {
         if let Some(output) = &mut self.output
             && let Some(tree) = output.trees.remove(root)

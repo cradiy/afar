@@ -250,17 +250,8 @@ impl State {
         if active.locked {
             return None;
         }
-        let bounds = self.output.as_ref().unwrap().configuration.bounds();
-        let clamp = |point: Point<f64, Logical>| {
-            Point::from((
-                point
-                    .x
-                    .clamp(bounds.loc.x, (bounds.loc.x + bounds.size.w).next_down()),
-                point
-                    .y
-                    .clamp(bounds.loc.y, (bounds.loc.y + bounds.size.h).next_down()),
-            ))
-        };
+        let output = self.output.as_ref().unwrap().configuration;
+        let clamp = |point| output.clamp_input(point);
         Some(clamp(
             active.region.confine(
                 self.pointer.current_location() - active.origin,

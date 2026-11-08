@@ -3,7 +3,7 @@ use wayland_client::protocol::wl_touch;
 
 #[derive(Debug)]
 enum Event {
-    Down(i32, u32, u32),
+    Down(i32, u32, u32, f64, f64),
     Motion(i32, f64, f64),
     Up(i32),
     Frame,
@@ -48,6 +48,8 @@ impl Dispatch<wl_touch::WlTouch, ()> for Probe {
                 id,
                 surface,
                 serial,
+                x,
+                y,
                 ..
             } => {
                 let surface = surface.id().protocol_id();
@@ -56,7 +58,7 @@ impl Dispatch<wl_touch::WlTouch, ()> for Probe {
                     None,
                     "touch ID collision across devices"
                 );
-                Event::Down(id, surface, serial)
+                Event::Down(id, surface, serial, x, y)
             }
             wl_touch::Event::Up { id, .. } => {
                 assert!(state.touch.active.remove(&id).is_some());
@@ -105,7 +107,7 @@ pub(super) fn run(
     let first_slot = *state.touch.active.keys().next().unwrap();
     assert_eq!(state.touch.active[&first_slot], target);
     assert!(state.touch.events.iter().any(
-        |event| matches!(event, Event::Down(id, surface, serial) if *id == first_slot && *surface == target)
+        |event| matches!(event, Event::Down(id, surface, serial, x, y) if *id == first_slot && *surface == target)
     ));
     first.send(b'M');
     until(connection, queue, state, |state| {
@@ -233,6 +235,52 @@ pub(super) fn run(
     println!(
         "native session: physical touch resize completes configure/ack/commit; touch move updates stationary pointer hit testing and restores fresh client delivery on release"
     );
+    let key_count = state
+        .keys
+        .iter()
+        .filter(|key| **key == (target, 18))
+        .count();
+    marker("TOUCH_EDGE_PLACE");
+    until(connection, queue, state, |state| {
+        state
+            .keys
+            .iter()
+            .filter(|key| **key == (target, 18))
+            .count()
+            > key_count
+    });
+    assert_ne!(state.pointer_surface, Some(target));
+    state.touch.events.clear();
+    second.send(b'E');
+    until(connection, queue, state, |state| {
+        state.touch.active.len() == 1
+    });
+    let (x, y) = state
+        .touch
+        .events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            Event::Down(_, surface, _, x, y) if *surface == target => Some((*x, *y)),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        x > 63. && x < 64. && y > 63. && y < 64.,
+        "output edge escaped its visible surface: ({x}, {y})"
+    );
+    toplevel._move(state.seat.as_ref().unwrap(), touch_serial(state));
+    until(connection, queue, state, |state| {
+        state.touch.active.is_empty()
+    });
+    second.send(b'C');
+    until(connection, queue, state, |state| {
+        state.pointer_surface == Some(target)
+    });
+    second.send(b'U');
+    println!(
+        "native session: the touchscreen's physical maximum reaches the last visible pixels, remains inside wl_fixed coordinates and can initiate a window move"
+    );
     second.send(b'D');
     until(connection, queue, state, |state| {
         state.touch.active.len() == 1
@@ -268,7 +316,7 @@ fn touch_serial(state: &Probe) -> u32 {
         .iter()
         .rev()
         .find_map(|event| match event {
-            Event::Down(_, _, serial) => Some(*serial),
+            Event::Down(_, _, serial, ..) => Some(*serial),
             _ => None,
         })
         .unwrap()

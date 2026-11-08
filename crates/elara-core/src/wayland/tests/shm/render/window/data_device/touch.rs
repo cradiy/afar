@@ -173,7 +173,7 @@ fn stale_touch_origins_and_released_initiating_contacts_cannot_authorize_drag() 
 
 #[test]
 fn touch_drag_cancellation_retires_offers_without_releasing_an_unrelated_mouse_grab() {
-    for reason in 0..9 {
+    for reason in 0..10 {
         let mut server = server();
         server.state.set_touch_available(true);
         if reason == 8 {
@@ -214,6 +214,11 @@ fn touch_drag_cancellation_retires_offers_without_releasing_an_unrelated_mouse_g
             7 => server.state.set_touch_available(false),
             8 => {
                 let _lock = super::super::session_lock::Locker::new(&mut server);
+            }
+            9 => {
+                let mut config = server.output_configuration().unwrap();
+                config.scale = 2.;
+                server.configure_output(config);
             }
             _ => unreachable!(),
         }

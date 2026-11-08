@@ -7,6 +7,7 @@ mod activation;
 mod data_device;
 mod idle_inhibit;
 mod input_activity;
+mod input_coordinates;
 mod input_method;
 mod interaction;
 mod keyboard;
