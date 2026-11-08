@@ -14,6 +14,8 @@ use rustix::{
 
 use super::marker;
 
+const PRIMARY_TEXT: &str = "ElaraSelectionProbe";
+
 struct Program(Option<Child>);
 impl Drop for Program {
     fn drop(&mut self) {
@@ -103,8 +105,8 @@ pub(super) fn run(socket: &Path, directory: &Path) {
     ] {
         command.args(["--override", option]);
     }
-    command.args(["/bin/bash", "--noprofile", "--norc", "-c", "printf '\\033[2J\\033[HNative Elara input acceptance\\n'; : > \"$1\"; for round in 1 2; do IFS= read -r typed; printf '%s\\n' \"$typed\" >> \"$2\"; done; if [ \"$ELARA_NATIVE_REVIEW\" = 1 ]; then printf '\\nChinese input reached the PTY. Interactive review session.\\n'; exec /bin/bash --noprofile --norc -i; fi", "elara-input"])
-        .arg(&ready).arg(&received)
+    command.args(["/bin/bash", "--noprofile", "--norc", "-c", "printf '\\033[2J\\033[H%s\\n' \"$3\"; : > \"$1\"; for round in 1 2 3; do IFS= read -r typed; printf '%s\\n' \"$typed\" >> \"$2\"; done; if [ \"$ELARA_NATIVE_REVIEW\" = 1 ]; then printf '\\nChinese input reached the PTY. Interactive review session.\\n'; exec /bin/bash --noprofile --norc -i; fi", "elara-input"])
+        .arg(&ready).arg(&received).arg(PRIMARY_TEXT)
         .env("WAYLAND_DISPLAY", socket).env("WAYLAND_DEBUG", "client")
         .env("XDG_CONFIG_HOME", directory.join("kitty-config"))
         .env("XDG_CACHE_HOME", directory.join("kitty-cache"))
@@ -127,6 +129,34 @@ pub(super) fn run(socket: &Path, directory: &Path) {
                 .any(|line| {
                     line.contains("zwp_input_method_keyboard_grab_v2") && line.contains(".keymap(")
                 })
+    });
+    let resize_start = fs::read_to_string(&log).unwrap().len();
+    marker("KITTY_MAXIMIZE");
+    wait(&mut program, &log, || {
+        let trace = fs::read_to_string(&log).unwrap();
+        let trace = &trace[resize_start..];
+        trace.contains(".configure(800, 600,")
+            && trace.contains(", 800, 600,")
+            && presented_frame(trace)
+    });
+    let selection_start = fs::read_to_string(&log).unwrap().len();
+    marker("KITTY_SELECT");
+    wait(&mut program, &log, || {
+        let trace = fs::read_to_string(&log).unwrap();
+        let trace = &trace[selection_start..];
+        trace.contains(".set_selection(zwp_primary_selection_source_v1#")
+            && trace.contains(".selection(zwp_primary_selection_offer_v1#")
+    });
+    marker("KITTY_PASTE");
+    wait(&mut program, &log, || {
+        let trace = fs::read_to_string(&log).unwrap();
+        trace[selection_start..]
+            .lines()
+            .any(|line| line.contains("wl_pointer#") && line.contains(", 274, 0)"))
+    });
+    marker("KITTY_PRIMARY_RETURN");
+    wait(&mut program, &log, || {
+        fs::read_to_string(&received).is_ok_and(|text| text == format!("{PRIMARY_TEXT}\n"))
     });
     for (round, phases, space, enter) in [
         (
@@ -195,12 +225,15 @@ pub(super) fn run(socket: &Path, directory: &Path) {
         });
         marker(enter);
         wait(&mut program, &log, || {
-            fs::read_to_string(&received).is_ok_and(|text| text.lines().count() == round)
+            fs::read_to_string(&received).is_ok_and(|text| text.lines().count() == round + 1)
         });
     }
     if std::env::var("ELARA_NATIVE_REVIEW").as_deref() == Ok("1") {
         wait(&mut program, &log, || received.exists());
-        assert_eq!(fs::read_to_string(&received).unwrap(), "你好\n你好\n");
+        assert_eq!(
+            fs::read_to_string(&received).unwrap(),
+            format!("{PRIMARY_TEXT}\n你好\n你好\n")
+        );
         marker("KITTY_REVIEW");
         let child = program.0.as_ref().unwrap();
         let finished = pidfd_open(
@@ -248,10 +281,8 @@ pub(super) fn run(socket: &Path, directory: &Path) {
     }
     assert_eq!(
         fs::read_to_string(received).unwrap(),
-        "你好\n你好\n",
+        format!("{PRIMARY_TEXT}\n你好\n你好\n"),
         "composed Unicode must reach the real terminal PTY"
     );
-    println!(
-        "native session: Kitty DMA-BUF rendering and physical input through Mirix to the PTY passed"
-    );
+    println!("native session: Kitty DMA-BUF, primary selection and Mirix input to the PTY passed");
 }

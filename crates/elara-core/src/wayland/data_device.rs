@@ -5,6 +5,7 @@ use smithay::{
     wayland::selection::{
         SelectionHandler,
         data_device::{DataDeviceHandler, DataDeviceState, set_data_device_focus},
+        primary_selection::{PrimarySelectionHandler, PrimarySelectionState, set_primary_focus},
     },
 };
 
@@ -14,6 +15,7 @@ mod drag;
 
 pub(super) struct DataDevice {
     state: DataDeviceState,
+    primary: PrimarySelectionState,
     display: DisplayHandle,
     // Latest delivered press/release for keyboard and pointer. Focus changes
     // discard other clients' authority; same-client popup transitions preserve it.
@@ -27,6 +29,9 @@ impl DataDevice {
     pub fn new(display: &DisplayHandle) -> Self {
         Self {
             state: DataDeviceState::new::<State>(display),
+            primary: PrimarySelectionState::new_with_filter::<State, _>(display, |client| {
+                client.get_data::<super::ClientState>().is_some()
+            }),
             display: display.clone(),
             serials: std::array::from_fn(|_| None),
             drag: None,
@@ -41,7 +46,7 @@ impl DataDevice {
 }
 
 impl State {
-    pub(super) fn data_device_focus(&mut self, seat: &Seat<Self>, surface: Option<&WlSurface>) {
+    pub(super) fn selection_focus(&mut self, seat: &Seat<Self>, surface: Option<&WlSurface>) {
         for record in &mut self.data_device.serials {
             if record.as_ref().is_some_and(|(_, old)| {
                 surface.is_none_or(|surface| !surface.id().same_client_as(old))
@@ -49,11 +54,9 @@ impl State {
                 *record = None;
             }
         }
-        set_data_device_focus::<Self>(
-            &self.data_device.display,
-            seat,
-            surface.and_then(Resource::client),
-        );
+        let client = surface.and_then(Resource::client);
+        set_data_device_focus::<Self>(&self.data_device.display, seat, client.clone());
+        set_primary_focus::<Self>(&self.data_device.display, seat, client);
     }
 }
 
@@ -112,5 +115,15 @@ impl DataDeviceHandler for State {
                 .iter()
                 .flatten()
                 .any(|(sent, surface)| *sent == serial && surface.same_client_as(&focus.id()))
+    }
+}
+
+impl PrimarySelectionHandler for State {
+    fn primary_selection_state(&mut self) -> &mut PrimarySelectionState {
+        &mut self.data_device.primary
+    }
+
+    fn allow_selection(&mut self, seat: &Seat<Self>, serial: Serial) -> bool {
+        DataDeviceHandler::allow_selection(self, seat, serial)
     }
 }

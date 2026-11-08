@@ -268,7 +268,7 @@ impl State {
         self.keyboard_focus = target.clone();
         if let Some(x11) = x11 {
             keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
-            self.data_device_focus(&self.seat.clone(), None);
+            self.selection_focus(&self.seat.clone(), None);
             self.x11_keys = Some(PendingKeys {
                 window: target.unwrap(),
                 events: Default::default(),
@@ -280,7 +280,7 @@ impl State {
                 let result = self.xwm.as_mut().unwrap().set_keyboard_focus(None);
                 self.xwm_result(result);
             }
-            self.data_device_focus(&self.seat.clone(), surface.as_ref());
+            self.selection_focus(&self.seat.clone(), surface.as_ref());
             keyboard.set_focus(self, surface, SERIAL_COUNTER.next_serial());
         }
         self.sync_input_method_grab();

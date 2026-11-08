@@ -222,7 +222,7 @@ impl State {
         if keyboard.current_focus() != target {
             self.keyboard_trigger = None;
             self.prepare_input_focus_change();
-            self.data_device_focus(&self.seat.clone(), target.as_ref());
+            self.selection_focus(&self.seat.clone(), target.as_ref());
             keyboard.set_focus(self, target, SERIAL_COUNTER.next_serial());
         }
     }
