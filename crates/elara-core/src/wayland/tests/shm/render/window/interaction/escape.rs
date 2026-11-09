@@ -42,6 +42,7 @@ fn escape_rolls_back_client_moves_without_stealing_focus_or_leaking_input_pairs(
     button(&mut server, 0x111, ButtonState::Pressed);
     escape(&mut server, KeyState::Pressed);
     assert!(!server.window_interacting() && !server.pointer_grabbed());
+    assert!(server.take_window_move_drop().is_none());
     assert_eq!(
         server.window(&id).unwrap().location(),
         Some((10, 10).into())
@@ -52,6 +53,7 @@ fn escape_rolls_back_client_moves_without_stealing_focus_or_leaking_input_pairs(
     button(&mut server, 0x110, ButtonState::Released);
     button(&mut server, 0x111, ButtonState::Released);
     a.sync(&mut server);
+    assert!(server.take_window_move_drop().is_none());
     b.sync(&mut server);
     assert_eq!(server.keyboard_focus(), Some(&other));
     for log in [&keys, &other_keys] {

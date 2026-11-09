@@ -47,7 +47,8 @@ impl OutputConfiguration {
             .into()
     }
 
-    pub(super) fn bounds(self) -> Rectangle<f64, Logical> {
+    /// Desktop logical bounds of the complete output, before shell reservations.
+    pub fn bounds(self) -> Rectangle<f64, Logical> {
         Rectangle::new(
             self.location.to_f64(),
             self.size.to_f64().to_logical(self.scale),
@@ -318,6 +319,7 @@ impl WaylandServer {
     /// Retires output membership and the global. Constrained windows return to
     /// their saved floating placement; their pending restore size still needs a commit.
     pub fn remove_output(&mut self) -> bool {
+        self.state.move_drop = None;
         self.state
             .cancel_keyboard_window_interaction(smithay::backend::input::InputTime::now());
         self.state.cancel_drag();
@@ -395,6 +397,7 @@ impl State {
         previous: OutputConfiguration,
         current: OutputConfiguration,
     ) {
+        self.move_drop = None;
         if previous.size != current.size
             || previous.scale != current.scale
             || previous.location != current.location

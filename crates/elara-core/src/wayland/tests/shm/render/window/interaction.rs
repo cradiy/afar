@@ -11,6 +11,7 @@ use super::{
 
 mod client_keyboard;
 mod cursor;
+mod drop;
 mod escape;
 mod keyboard_operation;
 mod owner;
@@ -217,6 +218,11 @@ fn subsurface_move_uses_current_position_and_ends_on_its_initiating_button() {
     );
     button(&mut server, 0x111, ButtonState::Released);
     assert!(server.state.interaction.is_none());
+    let drop = server.take_window_move_drop().unwrap();
+    assert_eq!(drop.window, id);
+    assert_eq!(drop.start, (11., 11.).into());
+    assert_eq!(drop.location, (22., 11.).into());
+    assert!(server.take_window_move_drop().is_none());
     assert_eq!(server.keyboard_focus(), Some(&other_id));
     assert_eq!(
         server

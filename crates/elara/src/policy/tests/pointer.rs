@@ -1,6 +1,6 @@
 use super::*;
 
-fn press(server: &mut WaylandServer, button: u32) -> bool {
+pub(super) fn press(server: &mut WaylandServer, button: u32) -> bool {
     let time = InputTime::now();
     let consumed = pointer_press(server, button, time);
     if !consumed {

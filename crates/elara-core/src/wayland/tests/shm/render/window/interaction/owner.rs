@@ -12,6 +12,9 @@ fn owner_move_consumes_its_press_all_captured_buttons_and_late_releases() {
     pointer::take(&events);
     assert!(server.begin_pointer_window_interaction(&id, 0x110, InputTime::now(), None));
     motion(&mut server, 14., 16.);
+    button(&mut server, 0x112, ButtonState::Pressed);
+    button(&mut server, 0x112, ButtonState::Released);
+    assert!(server.take_window_move_drop().is_none());
     button(&mut server, 0x111, ButtonState::Pressed);
     client.sync(&mut server);
     assert!(server.window_interacting() && server.pointer_grabbed());
@@ -27,6 +30,11 @@ fn owner_move_consumes_its_press_all_captured_buttons_and_late_releases() {
     button(&mut server, 0x110, ButtonState::Released);
     client.sync(&mut server);
     assert!(!server.window_interacting() && !server.pointer_grabbed());
+    let drop = server.take_window_move_drop().unwrap();
+    assert_eq!(drop.window, id);
+    assert_eq!(drop.start, (11., 11.).into());
+    assert_eq!(drop.location, (14., 16.).into());
+    assert!(server.take_window_move_drop().is_none());
     button(&mut server, 0x111, ButtonState::Released);
     client.sync(&mut server);
     assert!(
@@ -89,6 +97,7 @@ fn owner_resize_keeps_constraints_acknowledgements_and_the_opposite_corner_autho
     button(&mut server, 0x111, ButtonState::Released);
     client.sync(&mut server);
     assert!(!latest(&native).2);
+    assert!(server.take_window_move_drop().is_none());
     assert!(server.window(&id).unwrap().is_resizing());
     let final_serial = latest(&native).0;
     let _final = commit_size(&native, &mut client, &mut server, final_serial, 6, 5);
@@ -129,11 +138,13 @@ fn owner_operations_reject_other_hits_and_cancel_without_delivering_orphan_relea
             _ => unreachable!(),
         }
         assert!(!server.window_interacting() && !server.pointer_grabbed());
+        assert!(server.take_window_move_drop().is_none());
         motion(&mut server, 21., 11.);
         other.sync(&mut server);
         pointer::take(&events);
         button(&mut server, 0x110, ButtonState::Released);
         other.sync(&mut server);
+        assert!(server.take_window_move_drop().is_none());
         assert!(
             !pointer::take(&events)
                 .iter()

@@ -2,6 +2,7 @@ use super::*;
 use smithay::{
     backend::input::{ButtonState, InputTime, KeyState},
     reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as ToplevelState,
+    utils::Point,
 };
 use std::{
     os::fd::OwnedFd,
@@ -56,6 +57,15 @@ impl Application {
 
     fn log(&self) -> String {
         fs::read_to_string(self.directory.path().join("stderr")).unwrap()
+    }
+
+    fn input_turn(&mut self, server: &mut WaylandServer, canvas: &mut scene::Canvas) {
+        // Keep real gesture edges on separate application input turns. GTK may
+        // inspect the device's current state while processing an earlier event.
+        let sent = Instant::now();
+        self.wait(server, canvas, |_, _| {
+            sent.elapsed() >= Duration::from_millis(40)
+        });
     }
 
     #[track_caller]
@@ -276,6 +286,116 @@ fn installed_gtk_menus_release_grabs_and_restore_window_input_after_escape() {
     for state in [ButtonState::Pressed, ButtonState::Released] {
         server.pointer_button(0x110, state, InputTime::now());
     }
+    app.wait(&mut server, &mut canvas, |server, _| {
+        server.window(&id).is_none()
+    });
+}
+
+#[test]
+#[ignore = "requires ELARA_GTK3_DEMO_EXECUTABLE; run with --test-threads=1"]
+fn installed_gtk_titlebar_and_resize_handles_drive_window_geometry_and_modes() {
+    let executable =
+        std::env::var_os("ELARA_GTK3_DEMO_EXECUTABLE").expect("set ELARA_GTK3_DEMO_EXECUTABLE");
+    let mut server = server();
+    let mut canvas = scene::Canvas::new((1024, 768), (0, 0), 1.);
+    let mut app = Application::spawn(&mut server, &executable, &[]);
+    app.wait(&mut server, &mut canvas, |server, _| {
+        server.windows().any(|window| window.is_mapped())
+    });
+    let id = server
+        .windows()
+        .find(|window| window.is_mapped())
+        .unwrap()
+        .id()
+        .clone();
+    assert!(server.activate_window(&id));
+    app.wait(&mut server, &mut canvas, |server, _| {
+        server
+            .window(&id)
+            .unwrap()
+            .native()
+            .unwrap()
+            .with_cached_state(|state| {
+                state.last_acked.as_ref().is_some_and(|configure| {
+                    configure.state.states.contains(ToplevelState::Activated)
+                })
+            })
+    });
+    let initial = server.window(&id).unwrap().location().unwrap();
+    let size = server.window(&id).unwrap().geometry().unwrap().size;
+    let title = (initial + Point::from((size.w / 2, 18))).to_f64();
+    server.pointer_motion(title, InputTime::now());
+    server.pointer_button(0x110, ButtonState::Pressed, InputTime::now());
+    app.input_turn(&mut server, &mut canvas);
+    server.pointer_motion(title + Point::from((20., 0.)), InputTime::now());
+    app.wait(&mut server, &mut canvas, |server, _| {
+        server.window_interacting()
+    });
+    server.pointer_motion(title + Point::from((70., 55.)), InputTime::now());
+    app.wait(&mut server, &mut canvas, |server, _| {
+        server.window(&id).unwrap().location() != Some(initial)
+    });
+    server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+    app.wait(&mut server, &mut canvas, |server, _| {
+        !server.window_interacting() && !server.pointer_grabbed()
+    });
+    let moved = server.window(&id).unwrap().location().unwrap();
+    assert_eq!(moved, initial + Point::from((50, 55)));
+    let corner = (moved + Point::from((size.w + 3, size.h + 3))).to_f64();
+    assert_eq!(server.window_under(corner).unwrap().window, id);
+    server.pointer_motion(corner, InputTime::now());
+    app.wait(&mut server, &mut canvas, |server, _| {
+        server.cursor_image()
+            == &crate::wayland::CursorImage::Named(smithay::input::pointer::CursorIcon::SeResize)
+    });
+    server.pointer_button(0x110, ButtonState::Pressed, InputTime::now());
+    app.wait(&mut server, &mut canvas, |server, _| {
+        server.window(&id).unwrap().is_resizing()
+    });
+    server.pointer_motion(corner + Point::from((40., 25.)), InputTime::now());
+    app.wait(&mut server, &mut canvas, |server, _| {
+        let actual = server.window(&id).unwrap().geometry().unwrap().size;
+        actual.w > size.w && actual.h > size.h
+    });
+    server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+    app.wait(&mut server, &mut canvas, |server, _| {
+        !server.window_interacting() && !server.window(&id).unwrap().is_resizing()
+    });
+    let resized = server.window(&id).unwrap().geometry().unwrap().size;
+    assert_eq!(server.window(&id).unwrap().location(), Some(moved));
+    for target in [
+        crate::wayland::WindowMode::Maximized,
+        crate::wayland::WindowMode::Floating,
+    ] {
+        // Start a fresh gesture after GTK's default 400 ms multi-click timeout;
+        // the preceding resize and each double-click are independent actions.
+        let previous = Instant::now();
+        app.wait(&mut server, &mut canvas, |_, _| {
+            previous.elapsed() >= Duration::from_millis(500)
+        });
+        let window = server.window(&id).unwrap();
+        let position = (window.location().unwrap()
+            + Point::from((window.geometry().unwrap().size.w / 2, 18)))
+        .to_f64();
+        server.pointer_motion(position, InputTime::now());
+        for _ in 0..2 {
+            for state in [ButtonState::Pressed, ButtonState::Released] {
+                server.pointer_button(0x110, state, InputTime::now());
+                app.input_turn(&mut server, &mut canvas);
+            }
+        }
+        app.wait(&mut server, &mut canvas, |server, _| {
+            let window = server.window(&id).unwrap();
+            window.mode() == target && !window.is_changing_mode()
+        });
+    }
+    assert_eq!(server.window(&id).unwrap().location(), Some(moved));
+    assert_eq!(
+        server.window(&id).unwrap().geometry().unwrap().size,
+        resized
+    );
+    assert!(!server.pointer_grabbed());
+    assert!(server.close_window(&id));
     app.wait(&mut server, &mut canvas, |server, _| {
         server.window(&id).is_none()
     });

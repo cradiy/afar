@@ -84,6 +84,8 @@ mod owner_pointer;
 mod pointer_capture;
 #[path = "direct_session/session_lock.rs"]
 mod session_lock;
+#[path = "direct_session/top_edge.rs"]
+mod top_edge;
 #[path = "direct_session/touch.rs"]
 mod touch;
 
@@ -1309,6 +1311,13 @@ fn main() {
         });
     }
     shape.destroy();
+    top_edge::run(
+        &connection,
+        &mut queue,
+        &mut state,
+        &qh,
+        (&windows[1].0, &windows[1].2, &windows[1].3),
+    );
     let presses = state.buttons.len();
     marker("RELATIVE_GRAB_DOWN");
     until(&connection, &mut queue, &mut state, |state| {

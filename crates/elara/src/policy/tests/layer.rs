@@ -108,3 +108,68 @@ fn keyboard_cycle_leaves_on_demand_shell_focus_without_overriding_an_exclusive_l
     shell.sync(&mut server);
     assert_eq!(server.keyboard_focus(), Some(&window.id));
 }
+
+#[test]
+fn pointer_top_edge_uses_the_physical_output_but_maximizes_inside_the_shell_work_area() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = FloatingPolicy::new(&mut server).unwrap();
+    output(&mut server, (600, 400), 1.);
+    let mut client = Client::new(&mut server);
+    let window = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    let (server_socket, socket) = UnixStream::pair().unwrap();
+    let identity = server.insert_shell_client(server_socket).unwrap();
+    let mut shell = Client::connected(&mut server, identity, socket);
+    let log = Log::default();
+    shell
+        .connection
+        .display()
+        .get_registry(&shell.queue.handle(), log.clone());
+    shell.sync(&mut server);
+    let surface = shell
+        .probe
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&shell.queue.handle(), ());
+    let role = log
+        .lock()
+        .unwrap()
+        .shell
+        .as_ref()
+        .unwrap()
+        .get_layer_surface(
+            &surface,
+            None,
+            shell::Layer::Top,
+            "top-panel".into(),
+            &shell.queue.handle(),
+            log.clone(),
+        );
+    role.set_size(0, 32);
+    role.set_anchor(layer::Anchor::Top | layer::Anchor::Left | layer::Anchor::Right);
+    role.set_exclusive_zone(32);
+    surface.commit();
+    shell.sync(&mut server);
+    shell.commit(&mut server, &surface, (600, 32));
+    policy.reconcile_windows(&mut server, true);
+    server.place_window(&window.id, (100, 100).into());
+    server.pointer_motion((120., 120.).into(), InputTime::now());
+    server.keyboard_key(Keycode::new(64), KeyState::Pressed, InputTime::now());
+    assert!(super::pointer::press(&mut server, 0x110));
+    server.pointer_motion((200., 0.).into(), InputTime::now());
+    server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+    policy.recover_windows(&mut server);
+    client.sync(&mut server);
+    assert_eq!(client.probe.sizes.last(), Some(&(600, 368)));
+    client.commit(&mut server, &window.surface, (600, 368));
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(
+        server.window(&window.id).unwrap().mode(),
+        WindowMode::Maximized
+    );
+    assert_eq!(
+        server.window(&window.id).unwrap().location(),
+        Some((0, 32).into())
+    );
+}

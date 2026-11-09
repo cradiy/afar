@@ -127,6 +127,7 @@ impl FloatingPolicy {
     }
 
     pub fn recover_windows(&mut self, server: &mut WaylandServer) {
+        self.maximize_top_drop(server);
         if let Some((target, _)) = server.keyboard_window_interaction()
             && !self.recovery.contains(target)
         {
@@ -168,6 +169,36 @@ impl FloatingPolicy {
             }
             false
         });
+    }
+
+    fn maximize_top_drop(&mut self, server: &mut WaylandServer) {
+        let Some(drop) = server.take_window_move_drop() else {
+            return;
+        };
+        if server.pointer_grabbed() || server.touch_grabbed() || server.window_interacting() {
+            return;
+        }
+        let Some(output) = server.output_configuration() else {
+            return;
+        };
+        let bounds = output.bounds();
+        let delta = drop.location - drop.start;
+        if !bounds.contains(drop.location)
+            || drop.location.y >= bounds.loc.y + 8.
+            || delta.x.abs().max(delta.y.abs()) < 8.
+        {
+            return;
+        }
+        if commands::execute(
+            server,
+            Command::Mode(
+                drop.window.clone(),
+                elara_core::wayland::WindowModeAction::SetMaximized(true),
+            ),
+        ) && !self.recovery.contains(&drop.window)
+        {
+            self.recovery.push(drop.window);
+        }
     }
 
     fn normalize_keyboard_move(&self, server: &mut WaylandServer) {

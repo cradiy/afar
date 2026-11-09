@@ -25,6 +25,20 @@ enum Input {
     Dnd(u64),
 }
 
+/// One pointer move completed by releasing its initiating button. This is a
+/// single-use policy proposal; keyboard operations, data drags, resize and
+/// cancellation do not produce it. New operations or geometry decisions retire
+/// an unconsumed proposal.
+#[derive(Debug)]
+pub struct WindowMoveDrop {
+    pub window: WindowId,
+    /// Desktop logical position of the initiating physical button press.
+    pub start: Point<f64, Logical>,
+    /// Desktop logical position when that button was released.
+    pub location: Point<f64, Logical>,
+    mapping: u64,
+}
+
 pub(super) struct Interaction {
     input: Input,
     window: WindowId,
@@ -86,6 +100,16 @@ impl super::WaylandServer {
         self.state.interaction.is_some()
     }
 
+    /// Take the latest completed pointer move before applying the owner's next
+    /// placement decision. Only the original mapped lifetime can receive it.
+    pub fn take_window_move_drop(&mut self) -> Option<WindowMoveDrop> {
+        self.state.move_drop.take().filter(|drop| {
+            self.state.window(&drop.window).is_some_and(|window| {
+                window.mapped && !window.is_minimized() && window.mapping_order == drop.mapping
+            })
+        })
+    }
+
     /// Consume an owner-handled physical press and begin moving or resizing its
     /// hit native window. The initiating press and release stay out of clients.
     /// Existing grabs, pointer constraints, exclusive shell focus and ineligible
@@ -109,6 +133,24 @@ impl super::WaylandServer {
 }
 
 impl State {
+    pub(super) fn record_window_move_drop(
+        &mut self,
+        start: Point<f64, Logical>,
+        location: Point<f64, Logical>,
+    ) {
+        let interaction = self.interaction.as_ref().unwrap();
+        if interaction.edges.is_some() {
+            return;
+        }
+        let window = self.window(&interaction.window).unwrap();
+        self.move_drop = Some(WindowMoveDrop {
+            window: window.id.clone(),
+            start,
+            location,
+            mapping: window.mapping_order,
+        });
+    }
+
     pub(super) fn interaction_cursor(&self) -> Option<&'static CursorImage> {
         let interaction = self.interaction.as_ref()?;
         matches!(interaction.input, Input::Keyboard).then(|| {
@@ -272,6 +314,7 @@ impl State {
         pointer_start: Option<GrabStartData<Self>>,
         serial: Serial,
     ) {
+        self.move_drop = None;
         let Interaction {
             input,
             ref window,
@@ -621,6 +664,13 @@ impl State {
     }
 
     pub(super) fn supersede_interaction(&mut self, id: &WindowId) {
+        if self
+            .move_drop
+            .as_ref()
+            .is_some_and(|drop| drop.window == *id)
+        {
+            self.move_drop = None;
+        }
         self.retire_restore_move(id);
         if self
             .interaction

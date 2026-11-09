@@ -89,7 +89,7 @@ pub use dmabuf::DmabufCapabilities;
 pub(crate) use fifo::SceneFifo;
 pub use frame::FrameCallbacks;
 pub use idle::SceneVisibility;
-pub use interaction::KeyboardWindowOperation;
+pub use interaction::{KeyboardWindowOperation, WindowMoveDrop};
 pub use keyboard::{KeyboardAction, KeyboardPress};
 pub use output::{OutputConfiguration, OutputDescription, OutputModeSet};
 pub use pointer::CursorImage;
@@ -278,6 +278,7 @@ impl WaylandServer {
             pointer_bounds_dirty: false,
             cursor: CursorImage::Named(smithay::input::pointer::CursorIcon::Default),
             interaction: None,
+            move_drop: None,
             keyboard_focus: None,
             output_update: false,
             placement_update: false,
@@ -542,6 +543,7 @@ struct State {
     pointer_bounds_dirty: bool,
     cursor: CursorImage,
     interaction: Option<interaction::Interaction>,
+    move_drop: Option<WindowMoveDrop>,
     _output_manager: smithay::wayland::output::OutputManagerState,
     _cursor_shape: CursorShapeManagerState,
     output: Option<output::SceneOutput>,

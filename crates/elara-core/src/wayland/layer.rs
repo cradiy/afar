@@ -318,6 +318,7 @@ impl State {
             }
         }
         if self.layers.work_area != Some(available) {
+            self.move_drop = None;
             self.layers.work_area = Some(available);
             self.reconfigure_window_modes();
             self.placement_update = true;

@@ -55,6 +55,7 @@ mod pointer;
 mod repeat;
 mod resizing;
 mod switching;
+mod top_edge;
 
 #[derive(Default)]
 struct Probe {

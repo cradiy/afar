@@ -121,6 +121,7 @@ impl State {
             let pointer = self.pointer.clone();
             pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), InputTime::now());
         }
+        self.move_drop = None;
         self.keyboard_trigger = None;
         self.pointer_trigger = None;
         self.popups.get_mut(&id.surface).unwrap().grab_serial = Some(serial);

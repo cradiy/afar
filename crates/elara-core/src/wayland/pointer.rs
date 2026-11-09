@@ -152,6 +152,14 @@ impl WaylandServer {
                 trigger.release = Some(serial);
             }
         }
+        if interactive
+            && state == ButtonState::Released
+            && let Some(start) = pointer.grab_start_data()
+            && start.button == button
+        {
+            self.state
+                .record_window_move_drop(start.location, pointer.current_location());
+        }
         pointer.button(
             &mut self.state,
             &ButtonEvent {
@@ -366,6 +374,7 @@ impl State {
     }
 
     pub(super) fn cancel_pointer(&mut self, time: InputTime) {
+        self.move_drop = None;
         self.pointer_trigger = None;
         self.cancel_gesture(time);
         if self.pointer_drag_active() {
