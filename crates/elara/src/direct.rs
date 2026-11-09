@@ -114,6 +114,7 @@ pub(super) fn run(
     let identity = device::identity(target.dev_id())?;
     let cursor = NativeCursor::load()?;
     let mut server = WaylandServer::new()?;
+    let bindings = VtBindings::new(server.physical_keyboard_keymap())?;
     server.set_rendering_active(false);
     server.set_input_active(false);
     server.enable_relative_pointer();
@@ -199,7 +200,7 @@ pub(super) fn run(
         shell_token: None,
         input_method_token: None,
         policy,
-        bindings: VtBindings::default(),
+        bindings,
         pointer_initialized: false,
         active: false,
         closing: false,

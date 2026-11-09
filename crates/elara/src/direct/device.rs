@@ -263,7 +263,6 @@ impl Session {
 
     fn detach(&mut self) -> Result<()> {
         self.active = false;
-        self.bindings.pause();
         self.cancel_cursor_timer();
         self.render_waiting = false;
         let device = self.device.as_mut().unwrap();
@@ -281,6 +280,7 @@ impl Session {
         let mut source = self.wayland.as_source_mut();
         let server = source.server_mut();
         server.set_input_active(false);
+        self.bindings.reset(server.physical_keyboard_modifiers());
         server.set_rendering_active(false);
         server.remove_output();
         server.disable_output_capture();

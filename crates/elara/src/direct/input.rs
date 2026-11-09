@@ -25,7 +25,12 @@ impl Session {
         self.cancel_cursor_timer();
         match event {
             SeatEvent::PauseSession => {
-                self.bindings.pause();
+                self.bindings.reset(
+                    self.wayland
+                        .as_source_mut()
+                        .server_mut()
+                        .physical_keyboard_modifiers(),
+                );
                 if let Some((input, _)) = &self.input {
                     input.as_source_mut().seat_event(event)?;
                 }
@@ -91,6 +96,7 @@ impl Session {
     }
 
     pub(super) fn activate_input(&mut self, server: &mut WaylandServer) {
+        let was_active = self.active;
         self.active = self.seat.is_active()
             && self.device.as_ref().is_some_and(|device| {
                 device.state == DeviceState::Connected
@@ -99,6 +105,9 @@ impl Session {
             });
         server.set_input_active(self.active);
         server.set_rendering_active(self.active);
+        if self.active && !was_active {
+            self.bindings.reset(server.physical_keyboard_modifiers());
+        }
         if self.active {
             if !self.pointer_initialized {
                 let output = server.output_configuration().unwrap();

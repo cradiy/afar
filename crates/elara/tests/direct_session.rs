@@ -891,6 +891,7 @@ fn main() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
+    let vt_remapping = std::env::var("ELARA_NATIVE_VT_REMAP").as_deref() == Ok("1");
     let mut command = Command::new(executable);
     command
         .arg("--shell")
@@ -901,7 +902,14 @@ fn main() {
         .env("XKB_DEFAULT_MODEL", "pc105")
         .env("XKB_DEFAULT_LAYOUT", "us,ru")
         .env("XKB_DEFAULT_VARIANT", "")
-        .env("XKB_DEFAULT_OPTIONS", "grp:menu_toggle");
+        .env(
+            "XKB_DEFAULT_OPTIONS",
+            if vt_remapping {
+                "grp:menu_toggle,ctrl:swapcaps"
+            } else {
+                "grp:menu_toggle"
+            },
+        );
     command
         .args([
             "--drm-device",
@@ -1081,6 +1089,11 @@ fn main() {
             &windows[1].0,
             &wayland_socket,
         );
+        shutdown(&mut child, broker, &wayland_socket, &error_path);
+        return;
+    }
+    if vt_remapping {
+        keyboard_layout::vt_remapping(&connection, &mut queue, &mut state, &qh, &resumed, second);
         shutdown(&mut child, broker, &wayland_socket, &error_path);
         return;
     }

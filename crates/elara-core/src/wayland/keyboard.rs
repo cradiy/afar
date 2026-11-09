@@ -108,6 +108,12 @@ impl WaylandServer {
         self.state.key_filter.press == Some(press)
     }
 
+    /// The compiled physical keymap used by seat-owner bindings. Input-method
+    /// replay can replace the active client keymap without changing this map.
+    pub fn physical_keyboard_keymap(&self) -> smithay::input::keyboard::KeymapFile {
+        self.state.input_method.physical_keymap.clone()
+    }
+
     /// Physical XKB indicators, independent of the input method's replay keymap.
     /// The authorized device owner applies this snapshot to hardware keyboards.
     pub fn keyboard_leds(&self) -> smithay::input::keyboard::LedState {
