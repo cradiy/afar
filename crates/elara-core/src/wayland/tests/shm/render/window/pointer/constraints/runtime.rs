@@ -460,3 +460,38 @@ fn moving_another_window_by_touch_does_not_release_a_focused_clients_pointer_loc
     mouse.client.sync(&mut server);
     assert_eq!(*transitions.lock().unwrap(), [Transition::Unlocked]);
 }
+
+#[test]
+fn a_client_cannot_lock_the_pointer_until_an_admitted_keyboard_move_finishes() {
+    use crate::wayland::KeyboardWindowOperation;
+
+    let mut server = server();
+    let mut app = App::new(&mut server, 0);
+    server.set_keyboard_focus(Some(&app.id));
+    server.pointer_motion((3., 3.).into(), InputTime::now());
+    assert!(server.begin_keyboard_window_interaction(&app.id, KeyboardWindowOperation::Move));
+    let (_lock, transitions) = app.lock(&mut server, zwp_pointer_constraints_v1::Lifetime::Oneshot);
+    assert!(
+        transitions.lock().unwrap().is_empty(),
+        "a client acquired pointer ownership during an admitted keyboard operation"
+    );
+    server.pointer_motion((4., 3.).into(), InputTime::now());
+    assert_eq!(server.cursor_position(), Some((4., 3.).into()));
+    assert!(server.step_keyboard_window_interaction(&app.id, (1, 0).into()));
+    app.client.sync(&mut server);
+    assert!(transitions.lock().unwrap().is_empty());
+    assert!(server.finish_keyboard_window_interaction(&app.id));
+    app.client.sync(&mut server);
+    assert_eq!(*transitions.lock().unwrap(), [Transition::Locked]);
+    server.pointer_motion((5., 3.).into(), InputTime::now());
+    assert_eq!(server.cursor_position(), Some((4., 3.).into()));
+    assert!(!server.begin_keyboard_window_interaction(&app.id, KeyboardWindowOperation::Resize));
+    assert!(server.release_pointer_constraint(&app.id));
+    app.client.sync(&mut server);
+    assert_eq!(
+        *transitions.lock().unwrap(),
+        [Transition::Locked, Transition::Unlocked]
+    );
+    assert!(server.begin_keyboard_window_interaction(&app.id, KeyboardWindowOperation::Resize));
+    assert!(server.finish_keyboard_window_interaction(&app.id));
+}

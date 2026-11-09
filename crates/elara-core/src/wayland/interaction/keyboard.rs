@@ -128,6 +128,7 @@ impl super::super::WaylandServer {
             return false;
         }
         self.state.finish_interaction();
+        self.state.refresh_pointer(InputTime::now());
         true
     }
 }
