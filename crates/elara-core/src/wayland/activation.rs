@@ -54,7 +54,7 @@ impl Activation {
 
 impl WaylandServer {
     /// Takes the latest authorized native activation once its captured role is
-    /// mapped and placed. Pointer and popup grabs defer it until their release.
+    /// mapped and placed. Pointer, popup and touch grabs defer it until release.
     /// The owner applies the returned target through its shared focus command.
     pub fn take_activation_request(&mut self) -> Option<WindowId> {
         let pending = self.state.activation.pending.as_ref()?;
@@ -68,7 +68,11 @@ impl WaylandServer {
             return None;
         }
         let window = window.unwrap();
-        if !window.is_mapped() || window.location().is_none() || self.pointer_grabbed() {
+        if !window.is_mapped()
+            || window.location().is_none()
+            || self.pointer_grabbed()
+            || self.touch_grabbed()
+        {
             return None;
         }
         Some(self.state.activation.pending.take().unwrap().target)

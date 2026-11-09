@@ -337,3 +337,126 @@ fn activation_seat_pause_retires_pointer_authority_without_keyboard_focus() {
     b.activate(&mut server, &token);
     assert!(server.take_activation_request().is_none());
 }
+
+#[test]
+fn touch_activation_waits_for_release_or_cancellation_then_wakes_the_idle_owner_once() {
+    use super::touch as input;
+    use smithay::reexports::calloop::{Dispatcher, EventLoop, PostAction};
+
+    for cancel in [false, true] {
+        let mut server = server();
+        server.state.set_touch_available(true);
+        let mut a = App::new(&mut server, Some((0, 0)));
+        let mut b = App::new(&mut server, Some((12, 0)));
+        let (_touch, touches) = input::bind(&mut a.client, &mut server);
+        let serial = a.input(&mut server);
+        let token = a.token(&mut server, Some(serial));
+        input::down(&mut server, 0, 1., 0.5);
+        input::down(&mut server, 1, 2., 0.5);
+        server.state.touch_frame();
+        a.client.sync(&mut server);
+        let surface = a.native.surface.id().protocol_id();
+        assert!(matches!(input::take(&touches).as_slice(), [
+            input::Event::Down(first, 0, 1., 0.5, _),
+            input::Event::Down(second, 1, 2., 0.5, _),
+            input::Event::Frame,
+        ] if *first == surface && *second == surface));
+        b.activate(&mut server, &token);
+        assert!(server.touch_grabbed());
+        assert!(
+            server.take_activation_request().is_none(),
+            "activation escaped while a delivered touch sequence owned input"
+        );
+        assert_eq!(server.keyboard_focus(), Some(&a.id));
+        server.take_placement_update();
+        server.take_output_update();
+
+        let mut event_loop = EventLoop::<Vec<WindowId>>::try_new().unwrap();
+        let source = Dispatcher::new(
+            WaylandSource::new(server).unwrap(),
+            |event, server, activated: &mut Vec<WindowId>| {
+                if event.placement_update
+                    && let Some(target) = server.take_activation_request()
+                {
+                    assert!(server.activate_window(&target));
+                    activated.push(target);
+                }
+                Ok(PostAction::Continue)
+            },
+        );
+        event_loop
+            .handle()
+            .register_dispatcher(source.clone())
+            .unwrap();
+        let mut activated = Vec::new();
+        {
+            let mut source = source.as_source_mut();
+            let server = source.server_mut();
+            input::up(server, 0);
+            server.state.touch_frame();
+        }
+        event_loop.dispatch(Duration::ZERO, &mut activated).unwrap();
+        assert!(
+            activated.is_empty(),
+            "one remaining contact still owns the grab"
+        );
+        assert_eq!(
+            source.as_source_ref().server().keyboard_focus(),
+            Some(&a.id)
+        );
+        {
+            let mut source = source.as_source_mut();
+            let server = source.server_mut();
+            if cancel {
+                server.state.set_touch_available(false);
+            } else {
+                input::up(server, 1);
+                server.state.touch_frame();
+            }
+            assert!(!server.touch_grabbed());
+        }
+        // No client request or render tick follows the final release. The
+        // lifecycle notification alone must wake the owner's policy callback.
+        event_loop.dispatch(Duration::ZERO, &mut activated).unwrap();
+        assert_eq!(
+            activated,
+            [b.id.clone()],
+            "touch retirement did not wake activation"
+        );
+        assert_eq!(
+            source.as_source_ref().server().keyboard_focus(),
+            Some(&b.id)
+        );
+        {
+            let mut source = source.as_source_mut();
+            let server = source.server_mut();
+            input::up(server, 1);
+            server.state.touch_frame();
+            a.client.sync(server);
+            let events = input::take(&touches);
+            if cancel {
+                assert_eq!(
+                    events,
+                    [
+                        input::Event::Up(0),
+                        input::Event::Frame,
+                        input::Event::Cancel
+                    ]
+                );
+            } else {
+                assert_eq!(
+                    events,
+                    [
+                        input::Event::Up(0),
+                        input::Event::Frame,
+                        input::Event::Up(1),
+                        input::Event::Frame
+                    ]
+                );
+            }
+            assert!(server.take_activation_request().is_none());
+        }
+        event_loop.dispatch(Duration::ZERO, &mut activated).unwrap();
+        assert_eq!(activated.len(), 1);
+    }
+}

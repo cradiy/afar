@@ -175,8 +175,12 @@ impl State {
         self.notify_activity();
         self.refresh_drag();
         self.refresh_touch();
+        let grabbed = self.touch_grabbed();
         if self.touch.contacts.remove(&slot).is_none() {
             return;
+        }
+        if self.touch.contacts.is_empty() {
+            self.placement_update |= grabbed;
         }
         if self.touch_drag_slot() == Some(slot) {
             self.touch_handle().unwrap().up(
@@ -262,6 +266,7 @@ impl State {
     }
 
     pub(super) fn cancel_touch(&mut self) {
+        let grabbed = self.touch_grabbed();
         if self.touch_drag_slot().is_some() {
             self.cancel_drag();
         }
@@ -270,5 +275,6 @@ impl State {
         }
         self.cancel_touch_delivery();
         self.touch.contacts.clear();
+        self.placement_update |= grabbed;
     }
 }
