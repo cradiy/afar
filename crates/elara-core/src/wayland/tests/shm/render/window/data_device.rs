@@ -10,6 +10,7 @@ use wayland_client::{
 
 mod control;
 mod primary;
+mod retarget;
 mod touch;
 
 #[derive(Default)]
@@ -594,9 +595,9 @@ fn drag_copy_move_and_ask_transfer_after_drop_and_finish_once_without_changing_k
 }
 
 #[test]
-fn drag_cancellation_retires_sources_targets_origin_host_and_output_without_dropping() {
+fn drag_cancellation_retires_sources_origin_host_and_output_without_dropping() {
     use wl_data_device_manager::DndAction as Action;
-    for reason in 0..7 {
+    for reason in [0, 2, 3, 4, 5, 6] {
         let mut server = server();
         let mut a = App::new(&mut server, (0, 0));
         let mut b = App::new(&mut server, (12, 0));
@@ -614,10 +615,6 @@ fn drag_cancellation_retires_sources_targets_origin_host_and_output_without_drop
             0 => {
                 source.destroy();
                 a.client.sync(&mut server);
-            }
-            1 => {
-                b.native.destroy();
-                b.client.sync(&mut server);
             }
             2 => {
                 a.native.surface.attach(None, 0, 0);

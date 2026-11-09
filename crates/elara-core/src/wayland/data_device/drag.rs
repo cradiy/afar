@@ -103,14 +103,12 @@ impl State {
     }
 
     pub(in super::super) fn refresh_drag(&mut self) {
-        if self.data_device.drag.as_ref().is_some_and(|drag| {
-            !drag.source.alive()
-                || self.surface_origin(&drag.origin).is_none()
-                || drag
-                    .target
-                    .as_ref()
-                    .is_some_and(|(surface, _)| self.surface_origin(surface).is_none())
-        }) {
+        if self
+            .data_device
+            .drag
+            .as_ref()
+            .is_some_and(|drag| !drag.source.alive() || self.surface_origin(&drag.origin).is_none())
+        {
             self.cancel_drag();
         }
         if self

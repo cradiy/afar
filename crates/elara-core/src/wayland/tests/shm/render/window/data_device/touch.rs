@@ -42,6 +42,73 @@ fn start_touch(
 }
 
 #[test]
+fn a_stationary_touch_drag_retargets_after_target_loss_and_drops_with_the_original_contact() {
+    for reason in 0..3 {
+        let mut server = server();
+        server.state.set_touch_available(true);
+        let mut a = App::new(&mut server, (0, 0));
+        let mut c = App::new(&mut server, (12, 0));
+        let mut b = App::new(&mut server, (12, 0));
+        a.focus(&mut server);
+        let (source, log) = a.source(&["text/plain"]);
+        source.set_actions(Action::Copy);
+        let (_touch, _) = start_touch(&mut a, &mut server, Some(&source), None);
+        motion(&mut server, (40., 20.));
+        touch_motion(&mut server, 0, (12.5, 0.5));
+        b.client.sync(&mut server);
+        let (serial, old) = dropped_offer(&b);
+        old.accept(serial, Some("text/plain".into()));
+        old.set_actions(Action::Copy, Action::Copy);
+        b.client.sync(&mut server);
+        match reason {
+            0 => {
+                b.native.surface.attach(None, 0, 0);
+                b.native.surface.commit();
+                b.client.sync(&mut server);
+            }
+            1 => {
+                b.native.destroy();
+                b.client.sync(&mut server);
+            }
+            _ => b.client.disconnect(&mut server),
+        }
+        c.client.sync(&mut server);
+        a.client.sync(&mut server);
+        assert!(server.state.data_device.drag.is_some());
+        assert_eq!(log.lock().unwrap().cancelled, 0);
+        let (serial, offer) = dropped_offer(&c);
+        offer.accept(serial, Some("text/plain".into()));
+        offer.set_actions(Action::Copy, Action::Copy);
+        c.client.sync(&mut server);
+        input::up(&mut server, 0);
+        server.state.touch_frame();
+        c.client.sync(&mut server);
+        a.client.sync(&mut server);
+        assert!(server.state.data_device.drag.is_none());
+        assert_eq!(c.log.lock().unwrap().drops, 1);
+        assert_eq!(b.log.lock().unwrap().drops, 0);
+        let mut reader = receive(&offer, "text/plain");
+        c.client.sync(&mut server);
+        a.client.sync(&mut server);
+        let (_, fd) = log.lock().unwrap().sends.pop().unwrap();
+        File::from(fd).write_all(b"retargeted touch drag").unwrap();
+        let mut payload = Vec::new();
+        reader.read_to_end(&mut payload).unwrap();
+        assert_eq!(payload, b"retargeted touch drag");
+        offer.finish();
+        c.client.sync(&mut server);
+        a.client.sync(&mut server);
+        let source = log.lock().unwrap();
+        assert_eq!(
+            (source.dropped, source.finished, source.cancelled),
+            (1, 1, 0)
+        );
+        assert_eq!(server.cursor_position(), Some((40., 20.).into()));
+        assert_eq!(server.keyboard_focus(), Some(&a.id));
+    }
+}
+
+#[test]
 fn touch_drop_transfers_data_after_its_own_release_without_borrowing_mouse_or_other_fingers() {
     let mut server = server();
     server.state.set_touch_available(true);
@@ -173,7 +240,7 @@ fn stale_touch_origins_and_released_initiating_contacts_cannot_authorize_drag() 
 
 #[test]
 fn touch_drag_cancellation_retires_offers_without_releasing_an_unrelated_mouse_grab() {
-    for reason in 0..10 {
+    for reason in [0, 2, 3, 4, 5, 6, 7, 8, 9] {
         let mut server = server();
         server.state.set_touch_available(true);
         if reason == 8 {
@@ -195,7 +262,6 @@ fn touch_drag_cancellation_retires_offers_without_releasing_an_unrelated_mouse_g
         b.client.sync(&mut server);
         match reason {
             0 => source.destroy(),
-            1 => b.native.destroy(),
             2 => {
                 a.native.surface.attach(None, 0, 0);
                 a.native.surface.commit();
