@@ -212,6 +212,35 @@ impl Client {
             node.display()
         );
     }
+
+    pub(super) fn unmap_headless(&mut self) {
+        self.surface.attach(None, 0, 0);
+        self.surface.commit();
+        self.queue.roundtrip(&mut self.state).unwrap();
+        assert!(self.state.output_global.is_none());
+        assert!(self.state.focus.is_none());
+    }
+
+    pub(super) fn pending_release(
+        &mut self,
+        node: &std::path::Path,
+    ) -> (wl_surface::WlSurface, gpu_sync::Sync) {
+        let qh = self.queue.handle();
+        let surface = self
+            .state
+            .compositor
+            .as_ref()
+            .unwrap()
+            .create_surface(&qh, ());
+        let sync = gpu_sync::Sync::new(&self.state, &qh, &surface, node);
+        sync.arm(1);
+        surface.attach(Some(&self.buffer), 0, 0);
+        surface.commit();
+        self.queue.roundtrip(&mut self.state).unwrap();
+        assert_eq!(sync.released(), 0);
+        sync.destroy_protocol_timelines();
+        (surface, sync)
+    }
 }
 
 fn allocate(node: &std::path::Path) -> Dmabuf {

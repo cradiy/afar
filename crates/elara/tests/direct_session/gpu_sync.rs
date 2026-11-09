@@ -3,7 +3,7 @@ use smithay::{
     reexports::drm::control::{Device as _, syncobj::Handle},
     utils::DeviceFd,
 };
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 pub(super) use wayland_protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_manager_v1 as manager;
 use wayland_protocols::wp::linux_drm_syncobj::v1::client::{
     wp_linux_drm_syncobj_surface_v1 as surface, wp_linux_drm_syncobj_timeline_v1 as timeline,
@@ -97,6 +97,25 @@ impl Sync {
 
     pub(super) fn released(&self) -> u64 {
         self.release.value()
+    }
+
+    pub(super) fn destroy_protocol_timelines(&self) {
+        self.acquire.wire.destroy();
+        self.release.wire.destroy();
+    }
+
+    pub(super) fn server_timeline_fds(&self, pid: u32) -> usize {
+        let kind =
+            std::fs::read_link(format!("/proc/self/fd/{}", self.release.fd.as_raw_fd())).unwrap();
+        std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .unwrap()
+            .filter_map(|entry| match std::fs::read_link(entry.unwrap().path()) {
+                Ok(target) => Some(target),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => panic!("cannot inspect owned compositor fd: {error}"),
+            })
+            .filter(|target| *target == kind)
+            .count()
     }
 }
 

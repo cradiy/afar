@@ -28,6 +28,7 @@ pub(super) fn run(
         })
         .map(|(id, name)| (*id, name.clone()))
         .collect();
+    let mut retained_sync = None;
     for round in 0..2 {
         let old_output = state.output_generation;
         let old_node = primary_node();
@@ -166,11 +167,56 @@ pub(super) fn run(
             old_node.display(),
             primary_node().display()
         );
+        if let Some((sync, _)) = blocked {
+            retained_sync = Some(sync);
+        }
     }
+    let mut sync = retained_sync.unwrap();
+    let (pending, mut unused_sync) = gpu.pending_release(
+        &std::path::Path::new("/dev/dri").join(primary_node().file_name().unwrap()),
+    );
+    assert!(sync.server_timeline_fds(pid) > 0);
+    sync.destroy_protocol_timelines();
     surface.frame(qh, ());
     surface.damage_buffer(0, 0, 64, 64);
     surface.commit();
     connection.flush().unwrap();
+    std::fs::write(primary_node().join("device/remove"), b"1\n").unwrap();
+    until(connection, queue, state, |state| {
+        state.output_global.is_none()
+    });
+    queue
+        .roundtrip(state)
+        .unwrap_or_else(|error| client_failed(state, error));
+    pending.destroy();
+    gpu.unmap_headless();
+    let generation = state.output_generation;
+    state
+        .presentation
+        .as_ref()
+        .unwrap()
+        .feedback(surface, qh, 9900);
+    surface.commit();
+    queue.roundtrip(state).unwrap();
+    assert!(!state.presented.contains_key(&9900));
+    std::fs::write("/sys/bus/pci/rescan", b"1\n").unwrap();
+    until(connection, queue, state, |state| {
+        state.output_generation > generation
+            && state.output_mode.is_some()
+            && state.presented.contains_key(&9900)
+    });
+    sync.rebind(&std::path::Path::new("/dev/dri").join(primary_node().file_name().unwrap()));
+    until(connection, queue, state, |_| sync.released() == 2);
+    unused_sync.rebind(&std::path::Path::new("/dev/dri").join(primary_node().file_name().unwrap()));
+    until(connection, queue, state, |_| unused_sync.released() == 1);
+    assert_eq!(
+        sync.server_timeline_fds(pid),
+        0,
+        "completed deferred releases retained timeline fds"
+    );
+    println!(
+        "native session: headless unmap and unused submission cancellation preserve release after timeline object destruction; GPU return signals both and retires their exported fds"
+    );
     std::fs::write(primary_node().join("device/remove"), b"1\n").unwrap();
     until(connection, queue, state, |state| {
         state.output_global.is_none()
