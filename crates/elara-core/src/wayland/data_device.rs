@@ -21,6 +21,7 @@ pub(super) struct DataDevice {
     display: DisplayHandle,
     pub drag: Option<drag::Drag>,
     next_drag: u64,
+    pub(super) toplevel_drag: Option<smithay::wayland::xdg_toplevel_drag::XdgToplevelDragManager>,
 }
 
 impl DataDevice {
@@ -40,6 +41,7 @@ impl DataDevice {
             display: display.clone(),
             drag: None,
             next_drag: 0,
+            toplevel_drag: None,
         }
     }
 }
@@ -127,5 +129,25 @@ impl PrimarySelectionHandler for State {
 
     fn allow_selection(&mut self, seat: &Seat<Self>, serial: Serial) -> bool {
         DataDeviceHandler::allow_selection(self, seat, serial)
+    }
+}
+
+impl super::WaylandServer {
+    /// Enable standard xdg-toplevel-drag v1 with pointer and touch window moves.
+    pub fn enable_toplevel_drag(&mut self) {
+        assert!(self.state.data_device.toplevel_drag.is_none());
+        self.state.data_device.toplevel_drag = Some(
+            smithay::wayland::xdg_toplevel_drag::XdgToplevelDragManager::new::<State>(
+                &self.display.handle(),
+            ),
+        );
+    }
+}
+
+impl smithay::wayland::xdg_toplevel_drag::XdgToplevelDragHandler for State {
+    fn xdg_toplevel_drag_state(
+        &mut self,
+    ) -> &mut smithay::wayland::xdg_toplevel_drag::XdgToplevelDragManager {
+        self.data_device.toplevel_drag.as_mut().unwrap()
     }
 }

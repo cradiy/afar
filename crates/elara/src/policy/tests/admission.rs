@@ -63,3 +63,45 @@ fn batched_admission_follows_mapping_order_and_remapping_appends_a_fresh_members
     chord(&mut server, &mut policy, &[56, 64]);
     assert_eq!(server.keyboard_focus(), expected.first());
 }
+
+#[test]
+fn preplaced_mappings_join_keyboard_order_without_losing_their_drag_placement() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = FloatingPolicy::new(&mut server).unwrap();
+    output(&mut server, (1000, 700), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (100, 80));
+    let b = client.window(&mut server, (100, 80));
+    assert!(server.place_window(&a.id, (10, 20).into()));
+    assert!(server.place_window(&b.id, (170, 60).into()));
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(policy.order, [a.id.clone(), b.id.clone()]);
+    assert_eq!(
+        server.window(&a.id).unwrap().location(),
+        Some((10, 20).into())
+    );
+    assert_eq!(
+        server.window(&b.id).unwrap().location(),
+        Some((170, 60).into())
+    );
+    chord(&mut server, &mut policy, &[56, 64]);
+    assert_eq!(server.keyboard_focus(), Some(&a.id));
+
+    // A detach/remap may be placed by the core before the policy observes it.
+    a.surface.attach(None, 0, 0);
+    a.surface.commit();
+    client.sync(&mut server);
+    a.surface.commit();
+    client.sync(&mut server);
+    client.commit(&mut server, &a.surface, (100, 80));
+    assert!(server.place_window(&a.id, (30, 40).into()));
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(policy.order, [b.id.clone(), a.id.clone()]);
+    assert_eq!(
+        server.window(&a.id).unwrap().location(),
+        Some((30, 40).into())
+    );
+    assert_eq!(server.keyboard_focus(), Some(&a.id));
+    chord(&mut server, &mut policy, &[56, 64]);
+    assert_eq!(server.keyboard_focus(), Some(&b.id));
+}

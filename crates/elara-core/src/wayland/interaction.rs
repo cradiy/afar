@@ -22,6 +22,7 @@ enum Input {
     Keyboard,
     Pointer,
     Touch(TouchSlot),
+    Dnd(u64),
 }
 
 pub(super) struct Interaction {
@@ -322,6 +323,7 @@ impl State {
                 );
             }
             Input::Touch(_) => self.cancel_touch_delivery(),
+            Input::Dnd(_) => (),
             Input::Keyboard => {
                 self.cursor_output_dirty = true;
                 self.output_update = true;
@@ -348,8 +350,70 @@ impl State {
     pub(super) fn interaction_touch_slot(&self) -> Option<TouchSlot> {
         match self.interaction.as_ref()?.input {
             Input::Touch(slot) => Some(slot),
-            Input::Pointer | Input::Keyboard => None,
+            Input::Pointer | Input::Keyboard | Input::Dnd(_) => None,
         }
+    }
+
+    pub(super) fn dnd_interaction(&self) -> Option<(&WindowId, u64)> {
+        let interaction = self.interaction.as_ref()?;
+        match interaction.input {
+            Input::Dnd(sequence) => Some((&interaction.window, sequence)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn begin_dnd_interaction(
+        &mut self,
+        id: &WindowId,
+        sequence: u64,
+        location: Point<f64, Logical>,
+        offset: Point<i32, Logical>,
+    ) -> bool {
+        if self.interaction.is_some() {
+            return false;
+        }
+        let Some(window) = self.window(id).filter(|window| {
+            window.mapped
+                && !window.is_minimized()
+                && (window.accepts_floating_operation() || window.accepts_maximized_move())
+        }) else {
+            return false;
+        };
+        let size = window.geometry().unwrap().size;
+        let inserted = window.location.is_none();
+        // Only newly mapped windows use the hint. Existing windows retain the
+        // current grab point, just like an ordinary xdg_toplevel.move.
+        let position = window.location.unwrap_or_else(|| {
+            let offset = Point::from((offset.x.clamp(0, size.w), offset.y.clamp(0, size.h)));
+            (location - offset.to_f64()).to_i32_round()
+        });
+        if inserted {
+            self.windows
+                .get_mut(&id.surface)
+                .unwrap()
+                .place_mode(position);
+            self.stacking.insert(0, id.clone());
+            self.dialog_focus_dirty = true;
+            self.placement_update = true;
+        }
+        self.start_interaction(
+            Interaction {
+                input: Input::Dnd(sequence),
+                window: id.clone(),
+                start: location,
+                initial: Rectangle::new(position, size),
+                edges: None,
+                restore: None,
+            },
+            None,
+            SERIAL_COUNTER.next_serial(),
+        );
+        self.raise_window_branch(&id.surface);
+        self.refresh_root_popups(&id.surface);
+        let surface = self.windows[&id.surface].surface().clone();
+        self.refresh_output_tree(&surface);
+        self.output_update = true;
+        true
     }
 
     pub(super) fn interaction_valid(&self) -> bool {
@@ -439,7 +503,7 @@ impl State {
             // These contacts already received cancel. Keep suppressing them
             // until the full physical sequence ends.
             Input::Touch(_) => self.finish_interaction(),
-            Input::Keyboard => self.finish_interaction(),
+            Input::Keyboard | Input::Dnd(_) => self.finish_interaction(),
         }
         if let Some((id, original)) = restore {
             self.cancel_restored_move(&id, original);

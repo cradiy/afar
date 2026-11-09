@@ -11,7 +11,7 @@ license = "MIT"
 [workspace.dependencies]
 clap = { version = "4.6.7", features = ["derive"] }
 calloop = { version = "0.14.5", features = ["signals"] }
-smithay = { git = "https://github.com/cradiy/smithay.git", rev = "ed487c10bf89a37bc5a8f2360b2b8fdcb4cae1bb", default-features = false, features = ["wayland_frontend", "renderer_pixman", "backend_winit_wayland", "backend_drm", "backend_gbm", "backend_udev", "backend_session_libseat", "backend_libinput", "desktop", "xwayland"] }
+smithay = { git = "https://github.com/cradiy/smithay.git", rev = "206cba6beacca245bf6383f0893eea75ae1a2c23", default-features = false, features = ["wayland_frontend", "renderer_pixman", "backend_winit_wayland", "backend_drm", "backend_gbm", "backend_udev", "backend_session_libseat", "backend_libinput", "desktop", "xwayland"] }
 rustix = { version = "1.1.6", features = ["event", "fs", "net", "process", "time"] }
 xcursor = "0.3.11"
 getrandom = "0.4.3"

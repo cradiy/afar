@@ -366,6 +366,11 @@ impl State {
         }
         let window = self.windows.get_mut(&surface.id()).unwrap();
         if was_mapped && !window.mapped {
+            if let Some(native) = window.native()
+                && let Some(manager) = &mut self.data_device.toplevel_drag
+            {
+                manager.toplevel_unmapped(native);
+            }
             window.location = None;
             window.resize = None;
             window.owner_resize = None;

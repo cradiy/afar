@@ -1,4 +1,5 @@
 use super::super::{CursorImage, ObjectId, Resource, State, WlSurface};
+use smithay::wayland::xdg_toplevel_drag::ToplevelDrag;
 use smithay::{
     backend::input::{InputTime, TouchSlot},
     input::{
@@ -13,7 +14,7 @@ use smithay::{
         selection::data_device::{DND_ICON_ROLE, WaylandDndGrabHandler},
     },
 };
-use std::sync::Arc;
+use std::{any::Any, sync::Arc};
 
 #[derive(Clone, Copy)]
 enum Input {
@@ -29,6 +30,8 @@ pub(in super::super) struct Drag {
     icon: Option<(WlSurface, Point<f64, Logical>)>,
     target: Option<(WlSurface, Point<f64, Logical>)>,
     generation: u64,
+    toplevel: Option<ToplevelDrag>,
+    attached: Option<u64>,
 }
 
 impl State {
@@ -50,6 +53,9 @@ impl State {
     }
 
     fn end_drag(&mut self) {
+        if self.dnd_interaction().is_some() {
+            self.finish_interaction();
+        }
         if let Some(drag) = self.data_device.drag.take() {
             self.placement_update = true;
             if let Some((icon, _)) = drag.icon {
@@ -103,14 +109,13 @@ impl State {
     }
 
     pub(in super::super) fn refresh_drag(&mut self) {
-        if self
-            .data_device
-            .drag
-            .as_ref()
-            .is_some_and(|drag| !drag.source.alive() || self.surface_origin(&drag.origin).is_none())
-        {
+        if self.data_device.drag.as_ref().is_some_and(|drag| {
+            !drag.source.alive()
+                || (drag.toplevel.is_none() && self.surface_origin(&drag.origin).is_none())
+        }) {
             self.cancel_drag();
         }
+        self.refresh_toplevel_drag();
         if self
             .data_device
             .drag
@@ -135,8 +140,26 @@ impl State {
         time: InputTime,
         moved: bool,
     ) {
+        self.data_device.drag.as_mut().unwrap().position = location;
+        self.refresh_toplevel_drag();
+        if self.dnd_interaction().is_some() {
+            self.interaction_motion(location);
+        }
+        let attachment = self
+            .data_device
+            .drag
+            .as_ref()
+            .unwrap()
+            .toplevel
+            .as_ref()
+            .and_then(ToplevelDrag::attachment);
+        let excluded = attachment.as_ref().and_then(|attachment| {
+            self.windows
+                .get(&attachment.toplevel.wl_surface().id())
+                .map(|window| &window.id)
+        });
         let focus = self
-            .surface_under(location)
+            .surface_under_excluding(location, excluded)
             .filter(|hit| {
                 self.surface_owner(&hit.surface)
                     .is_some_and(|owner| match owner {
@@ -185,6 +208,44 @@ impl State {
         if moved && self.drag_icon().is_some() {
             self.output_update = true;
         }
+        if moved && self.touch_drag_slot().is_some() && self.dnd_interaction().is_some() {
+            self.refresh_pointer(time);
+        }
+    }
+
+    fn refresh_toplevel_drag(&mut self) {
+        let attachment = self
+            .data_device
+            .drag
+            .as_ref()
+            .and_then(|drag| drag.toplevel.as_ref())
+            .and_then(ToplevelDrag::attachment);
+        if let Some((window, sequence)) = self.dnd_interaction()
+            && (!self.interaction_valid()
+                || attachment.as_ref().is_none_or(|a| {
+                    a.sequence != sequence || a.toplevel.wl_surface().id() != window.surface
+                }))
+        {
+            self.finish_interaction();
+        }
+        let Some(attachment) = attachment else {
+            return;
+        };
+        let Some(window) = self
+            .windows
+            .get(&attachment.toplevel.wl_surface().id())
+            .filter(|window| window.mapped && window.native() == Some(&attachment.toplevel))
+        else {
+            return;
+        };
+        let id = window.id.clone();
+        let drag = self.data_device.drag.as_mut().unwrap();
+        if drag.attached == Some(attachment.sequence) {
+            return;
+        }
+        drag.attached = Some(attachment.sequence);
+        let location = drag.position;
+        self.begin_dnd_interaction(&id, attachment.sequence, location, attachment.offset);
     }
 
     pub(in super::super) fn refresh_drag_icon_output(&mut self) {
@@ -225,13 +286,19 @@ impl WaylandDndGrabHandler for State {
         serial: Serial,
         kind: GrabType,
     ) {
+        let toplevel = (&source as &dyn Any)
+            .downcast_ref::<smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource>()
+            .and_then(ToplevelDrag::from_source);
         let (input, location, origin, grab) = match kind {
             GrabType::Pointer => {
-                let start = self
+                let mut start = self
                     .pointer
                     .grab_start_data()
                     .expect("authorized pointer drag");
                 let origin = start.focus.as_ref().unwrap().0.clone();
+                if toplevel.is_some() {
+                    start.focus = None;
+                }
                 let grab = DnDGrab::new_pointer(&self.data_device.display, start, source, seat);
                 (
                     Input::Pointer,
@@ -244,7 +311,9 @@ impl WaylandDndGrabHandler for State {
                 let (slot, location, origin) =
                     self.touch_action(serial).expect("authorized touch drag");
                 let start = TouchStart {
-                    focus: Some((origin.clone(), self.surface_origin(&origin).unwrap())),
+                    focus: toplevel
+                        .is_none()
+                        .then(|| (origin.clone(), self.surface_origin(&origin).unwrap())),
                     slot,
                     location,
                 };
@@ -263,6 +332,8 @@ impl WaylandDndGrabHandler for State {
             icon: icon.map(|surface| (surface, (0., 0.).into())),
             target: None,
             generation: self.data_device.next_drag,
+            toplevel,
+            attached: None,
         });
         match input {
             Input::Pointer => {
@@ -281,6 +352,10 @@ impl WaylandDndGrabHandler for State {
 }
 
 impl DndGrabHandler for State {
+    fn allow_unaccepted_drop(&mut self, _: &Seat<Self>, _: Point<f64, Logical>) -> bool {
+        self.dnd_interaction().is_some() && self.interaction_valid()
+    }
+
     fn dropped(
         &mut self,
         _: Option<DndTarget<'_, Self>>,
@@ -291,6 +366,9 @@ impl DndGrabHandler for State {
         self.end_drag();
     }
     fn cancelled(&mut self, _: Seat<Self>, _: Point<f64, Logical>) {
+        if self.dnd_interaction().is_some() && self.interaction_valid() {
+            self.cancel_window_interaction(InputTime::now());
+        }
         self.end_drag();
     }
 }

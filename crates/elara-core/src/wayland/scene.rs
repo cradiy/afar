@@ -277,6 +277,14 @@ impl State {
     }
 
     pub(super) fn surface_under(&self, point: Point<f64, Logical>) -> Option<SurfaceHit> {
+        self.surface_under_excluding(point, None)
+    }
+
+    pub(super) fn surface_under_excluding(
+        &self,
+        point: Point<f64, Logical>,
+        excluded: Option<&WindowId>,
+    ) -> Option<SurfaceHit> {
         self.visit_scene(|node| {
             match node {
                 SceneNode::Tree {
@@ -285,6 +293,9 @@ impl State {
                     window,
                     input: true,
                 } => {
+                    if window.is_some() && window == excluded {
+                        return ControlFlow::Continue(());
+                    }
                     if let Some((surface, offset)) = under_from_surface_tree(
                         surface,
                         point - origin,

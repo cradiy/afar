@@ -303,6 +303,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                     assert_eq!(version, 5);
                     state.layers.manager = Some(registry.bind(name, 5, qh, ()));
                 }
+                "xdg_toplevel_drag_manager_v1" => {
+                    assert_eq!(version, 1);
+                    state.dnd.toplevel_drag = Some(registry.bind(name, 1, qh, ()));
+                }
                 "wl_data_device_manager" => {
                     assert_eq!(version, 3);
                     state.dnd.manager = Some(registry.bind(name, 3, qh, ()));

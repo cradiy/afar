@@ -20,13 +20,13 @@ fn touch_press(
         .unwrap();
     (touch, log, serial)
 }
-fn touch_motion(server: &mut WaylandServer, slot: u32, point: (f64, f64)) {
+pub(super) fn touch_motion(server: &mut WaylandServer, slot: u32, point: (f64, f64)) {
     server
         .state
         .touch_motion(Some(slot).into(), point.into(), InputTime::now());
     server.state.touch_frame();
 }
-fn start_touch(
+pub(super) fn start_touch(
     app: &mut App,
     server: &mut WaylandServer,
     source: Option<&wl_data_source::WlDataSource>,

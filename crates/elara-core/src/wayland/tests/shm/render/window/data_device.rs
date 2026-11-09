@@ -11,6 +11,7 @@ use wayland_client::{
 mod control;
 mod primary;
 mod retarget;
+mod toplevel_drag;
 mod touch;
 
 #[derive(Default)]

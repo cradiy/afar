@@ -294,6 +294,18 @@ pub(super) fn run(
         (surface, drop_target),
         touch_serial(state),
     );
+    second.send(b'D');
+    until(connection, queue, state, |s| s.touch.active.len() == 1);
+    let serial = touch_serial(state);
+    dnd::touch_toplevel_drag(
+        connection,
+        queue,
+        state,
+        qh,
+        &mut second,
+        (surface, toplevel),
+        serial,
+    );
     let last_device = second.device;
     drop(second);
     until(connection, queue, state, |state| {

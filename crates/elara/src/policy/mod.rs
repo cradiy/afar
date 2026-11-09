@@ -16,6 +16,7 @@ mod tests;
 
 pub(super) struct FloatingPolicy {
     order: Vec<WindowId>,
+    last_mapping: u64,
     shortcuts: Shortcuts,
     bounds: Option<Rectangle<i32, Logical>>,
     recovery: Vec<WindowId>,
@@ -26,6 +27,7 @@ impl FloatingPolicy {
     pub fn new(server: &mut WaylandServer) -> io::Result<Self> {
         Ok(Self {
             order: Vec::new(),
+            last_mapping: 0,
             shortcuts: Shortcuts::install(server)?,
             bounds: None,
             recovery: Vec::new(),
@@ -46,13 +48,19 @@ impl FloatingPolicy {
             return;
         };
         self.order.retain(|id| {
-            server
-                .window(id)
-                .is_some_and(|window| window.is_mapped() && window.location().is_some())
+            server.window(id).is_some_and(|window| {
+                window.is_mapped()
+                    && window.location().is_some()
+                    && window.mapping_order().unwrap() <= self.last_mapping
+            })
         });
         let mut pending: Vec<_> = server
             .windows()
-            .filter(|window| window.is_mapped() && window.location().is_none())
+            .filter(|window| {
+                window.is_mapped()
+                    && (window.mapping_order().unwrap() > self.last_mapping
+                        || window.location().is_none())
+            })
             .map(|window| {
                 (
                     window.mapping_order().unwrap(),
@@ -62,24 +70,27 @@ impl FloatingPolicy {
             })
             .collect();
         pending.sort_unstable_by_key(|(order, _, _)| *order);
-        for (_, id, size) in pending {
-            let reference = server
-                .window(&id)
-                .unwrap()
-                .parent()
-                .and_then(|parent| {
-                    let parent = server.window(parent).unwrap();
-                    Some(Rectangle::new(parent.location()?, parent.geometry()?.size))
-                })
-                .unwrap_or(bounds);
-            let requested = (
-                i64::from(reference.loc.x)
-                    + (i64::from(reference.size.w) - i64::from(size.w)).div_euclid(2),
-                i64::from(reference.loc.y)
-                    + (i64::from(reference.size.h) - i64::from(size.h)).div_euclid(2),
-            )
-                .into();
-            server.place_window(&id, reachable_position(bounds, size, requested));
+        for (mapping, id, size) in pending {
+            self.last_mapping = self.last_mapping.max(mapping);
+            if server.window(&id).unwrap().location().is_none() {
+                let reference = server
+                    .window(&id)
+                    .unwrap()
+                    .parent()
+                    .and_then(|parent| {
+                        let parent = server.window(parent).unwrap();
+                        Some(Rectangle::new(parent.location()?, parent.geometry()?.size))
+                    })
+                    .unwrap_or(bounds);
+                let requested = (
+                    i64::from(reference.loc.x)
+                        + (i64::from(reference.size.w) - i64::from(size.w)).div_euclid(2),
+                    i64::from(reference.loc.y)
+                        + (i64::from(reference.size.h) - i64::from(size.h)).div_euclid(2),
+                )
+                    .into();
+                server.place_window(&id, reachable_position(bounds, size, requested));
+            }
             self.order.push(id.clone());
             if active && !server.window(&id).unwrap().is_minimized() {
                 commands::execute(server, Command::Focus(id));

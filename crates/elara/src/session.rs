@@ -70,6 +70,7 @@ pub(super) fn run(
     xwayland: bool,
 ) -> Result<()> {
     let mut server = WaylandServer::new()?;
+    server.enable_toplevel_drag();
     let policy = crate::policy::FloatingPolicy::new(&mut server)?;
     let repeat_fd = policy.repeat_fd().try_clone_to_owned()?;
     let mut source = WaylandSource::bind_absolute(server, socket.clone())?;

@@ -114,6 +114,7 @@ pub(super) fn run(
     let identity = device::identity(target.dev_id())?;
     let cursor = NativeCursor::load()?;
     let mut server = WaylandServer::new()?;
+    server.enable_toplevel_drag();
     let bindings = VtBindings::new(server.physical_keyboard_keymap())?;
     server.set_rendering_active(false);
     server.set_input_active(false);
