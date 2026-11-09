@@ -52,6 +52,7 @@ mod placement;
 mod pointer;
 mod repeat;
 mod resizing;
+mod switching;
 
 #[derive(Default)]
 struct Probe {

@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::VecDeque,
     io,
     os::fd::{AsFd, BorrowedFd},
@@ -22,7 +22,8 @@ pub(super) enum Command {
     Move(WindowId, Point<i32, Logical>),
     Resize(WindowId, Point<i32, Logical>),
     Mode(WindowId, WindowModeAction),
-    Minimize(WindowId),
+    SetMinimized(WindowId, bool),
+    ClearFocus,
     ReleasePointer(WindowId),
     PointerInteraction {
         target: WindowId,
@@ -45,7 +46,8 @@ pub(super) fn execute(server: &mut WaylandServer, command: Command) -> bool {
         Command::Close(target) => server.close_window(&target),
         Command::Resize(target, delta) => server.resize_window(&target, delta),
         Command::Mode(target, action) => server.change_window_mode(&target, action),
-        Command::Minimize(target) => server.set_window_minimized(&target, true),
+        Command::SetMinimized(target, minimized) => server.set_window_minimized(&target, minimized),
+        Command::ClearFocus => server.set_keyboard_focus(None),
         Command::Move(target, position) => {
             if server.pointer_grabbed()
                 || server.touch_grabbed()
@@ -90,11 +92,17 @@ pub(super) enum Invocation {
         origin: Option<WindowId>,
         previous: bool,
     },
+    Switch {
+        origin: Option<WindowId>,
+        previous: bool,
+    },
+    CancelSwitch,
 }
 
 pub(super) struct Shortcuts {
     pending: Rc<RefCell<VecDeque<Invocation>>>,
     repeat: repeat::Repeat,
+    switching: Rc<Cell<bool>>,
 }
 
 impl Shortcuts {
@@ -102,6 +110,8 @@ impl Shortcuts {
         let repeat = repeat::Repeat::new()?;
         let pending = Rc::new(RefCell::new(VecDeque::new()));
         let captured = pending.clone();
+        let switching = Rc::new(Cell::new(false));
+        let active_switch = switching.clone();
         server.set_keyboard_filter(move |mods, symbol, target, inhibited| {
             if !mods.alt || mods.logo {
                 return KeyboardAction::Forward;
@@ -111,8 +121,32 @@ impl Shortcuts {
             }
             let release_pointer =
                 mods.ctrl && !mods.shift && symbol.modified_sym().raw() == keysyms::KEY_Escape;
+            let tab = matches!(
+                symbol.modified_sym().raw(),
+                keysyms::KEY_Tab | keysyms::KEY_ISO_Left_Tab
+            );
+            if !mods.ctrl && active_switch.get() {
+                if symbol.modified_sym().raw() == keysyms::KEY_Escape {
+                    captured.borrow_mut().push_back(Invocation::CancelSwitch);
+                    return KeyboardAction::Consume;
+                }
+                if tab {
+                    captured.borrow_mut().push_back(Invocation::Switch {
+                        origin: target.cloned(),
+                        previous: mods.shift,
+                    });
+                    return KeyboardAction::Consume;
+                }
+            }
             if inhibited && !release_pointer {
                 return KeyboardAction::Forward;
+            }
+            if !mods.ctrl && tab {
+                captured.borrow_mut().push_back(Invocation::Switch {
+                    origin: target.cloned(),
+                    previous: mods.shift,
+                });
+                return KeyboardAction::Consume;
             }
             if !mods.ctrl && symbol.modified_sym().raw() == keysyms::KEY_F6 {
                 captured.borrow_mut().push_back(Invocation::Cycle {
@@ -172,7 +206,11 @@ impl Shortcuts {
             });
             KeyboardAction::Consume
         });
-        Ok(Self { pending, repeat })
+        Ok(Self {
+            pending,
+            repeat,
+            switching,
+        })
     }
 
     // The owner drains after every input event and Wayland callback. Deferred
@@ -183,6 +221,14 @@ impl Shortcuts {
             return Ok(Some(invocation));
         }
         self.repeat.poll(server)
+    }
+
+    pub fn set_switching(&self, active: bool) {
+        self.switching.set(active);
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.pending.borrow().is_empty()
     }
 
     pub fn repeat_fd(&self) -> BorrowedFd<'_> {

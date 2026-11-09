@@ -9,6 +9,7 @@ use std::{io, os::fd::BorrowedFd};
 use crate::commands::{self, Command, Shortcut, Shortcuts};
 
 mod navigation;
+mod switching;
 
 #[cfg(test)]
 mod tests;
@@ -18,6 +19,7 @@ pub(super) struct FloatingPolicy {
     shortcuts: Shortcuts,
     bounds: Option<Rectangle<i32, Logical>>,
     recovery: Vec<WindowId>,
+    switching: switching::Switching,
 }
 
 impl FloatingPolicy {
@@ -27,6 +29,7 @@ impl FloatingPolicy {
             shortcuts: Shortcuts::install(server)?,
             bounds: None,
             recovery: Vec::new(),
+            switching: switching::Switching::default(),
         })
     }
 
@@ -35,6 +38,8 @@ impl FloatingPolicy {
     }
 
     pub fn reconcile_windows(&mut self, server: &mut WaylandServer, active: bool) {
+        self.switching.prune(server);
+        self.switching.refresh(server, &self.shortcuts);
         let Some(bounds) = server.output_work_area() else {
             self.bounds = None;
             self.recovery.clear();
@@ -107,6 +112,7 @@ impl FloatingPolicy {
         if active && let Some(target) = server.take_activation_request() {
             commands::execute(server, Command::Focus(target));
         }
+        self.switching.refresh(server, &self.shortcuts);
     }
 
     pub fn recover_windows(&mut self, server: &mut WaylandServer) {
@@ -145,12 +151,22 @@ impl FloatingPolicy {
     }
 
     pub fn dispatch_shortcuts(&mut self, server: &mut WaylandServer) -> io::Result<bool> {
-        let mut changed = false;
+        let mut changed = self.switching.refresh(server, &self.shortcuts);
         while let Some(invocation) = self.shortcuts.next(server)? {
             let (operation, target) = match invocation {
                 commands::Invocation::Window {
                     operation, target, ..
                 } => (operation, target),
+                commands::Invocation::Switch { origin, previous } => {
+                    changed |= self
+                        .switching
+                        .step(server, origin, previous, &self.shortcuts);
+                    continue;
+                }
+                commands::Invocation::CancelSwitch => {
+                    changed |= self.switching.cancel(server, &self.shortcuts);
+                    continue;
+                }
                 commands::Invocation::Cycle { origin, previous } => {
                     let index = if let Some(origin) = origin.as_ref() {
                         let Some(index) = self.order.iter().position(|id| id == origin) else {
@@ -229,10 +245,11 @@ impl FloatingPolicy {
                 }
                 Shortcut::Close => changed |= commands::execute(server, Command::Close(target)),
                 Shortcut::Minimize => {
-                    changed |= commands::execute(server, Command::Minimize(target))
+                    changed |= commands::execute(server, Command::SetMinimized(target, true))
                 }
             }
         }
+        changed |= self.switching.refresh(server, &self.shortcuts);
         Ok(changed)
     }
 }

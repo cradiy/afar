@@ -23,6 +23,35 @@ pub(super) fn run(
             s.focus == Some(target) && s.key_releases[before..].contains(&(target, 56))
         });
     }
+    marker("ALT_TAB_PREVIEW");
+    until(connection, queue, state, |s| s.focus == Some(first));
+    marker("ALT_TAB_CANCEL");
+    until(connection, queue, state, |s| s.focus == Some(second));
+    marker("ALT_TAB_REVERSE");
+    until(connection, queue, state, |s| s.focus == Some(first));
+    let before = state.key_releases.len();
+    marker("ALT_TAB_COMMIT");
+    until(connection, queue, state, |s| {
+        s.focus == Some(first) && s.key_releases[before..].contains(&(first, 56))
+    });
+    let before = state.key_releases.len();
+    marker("ALT_TAB_RETURN");
+    until(connection, queue, state, |s| {
+        s.focus == Some(second) && s.key_releases[before..].contains(&(second, 56))
+    });
+    assert!(
+        !state.keys[presses..]
+            .iter()
+            .any(|&(_, key)| key == 15 || key == 1)
+    );
+    assert!(
+        !state.key_releases[releases..]
+            .iter()
+            .any(|&(_, key)| key == 15 || key == 1)
+    );
+    println!(
+        "native session: physical Alt+Tab previews and cancels, Shift reverses, Alt release commits recent-use order and binding edges stay consumed"
+    );
     assert!(
         !state.keys[presses..]
             .iter()

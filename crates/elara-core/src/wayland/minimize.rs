@@ -16,6 +16,11 @@ impl Window {
         self.visibility.hidden
     }
 
+    /// This window's own minimization, excluding hiding inherited from a parent.
+    pub fn is_minimized_independently(&self) -> bool {
+        self.visibility.requested
+    }
+
     pub(super) fn visibility_generation(&self) -> u64 {
         self.visibility.generation
     }
