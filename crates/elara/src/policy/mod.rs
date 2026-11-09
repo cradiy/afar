@@ -346,14 +346,14 @@ pub(super) fn pointer_press(server: &mut WaylandServer, button: u32, time: Input
     if server.pointer_focus() != Some(hit.surface) {
         return false;
     }
+    let target = hit.window;
+    commands::execute(server, Command::Focus(target.clone()));
     let mods = server.physical_keyboard_modifiers();
     let bound = mods.alt
         && !mods.ctrl
         && !mods.shift
         && !mods.logo
         && !server.keyboard_shortcuts_inhibited();
-    let target = hit.window;
-    commands::execute(server, Command::Focus(target.clone()));
     if !bound {
         return false;
     }

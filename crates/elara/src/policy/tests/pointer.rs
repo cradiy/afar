@@ -119,3 +119,84 @@ fn modifier_resize_selects_each_corner_and_waits_for_the_clients_committed_geome
         assert!(client.probe.buttons.is_empty());
     }
 }
+
+#[test]
+fn modifier_drag_uses_the_clicked_windows_inhibition_after_focus_changes() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = FloatingPolicy::new(&mut server).unwrap();
+    output(&mut server, (800, 600), 1.);
+    let mut origin_client = Client::new(&mut server);
+    let origin = origin_client.window(&mut server, (100, 80));
+    let mut target_client = Client::new(&mut server);
+    let target = target_client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    server.place_window(&origin.id, (20, 20).into());
+    server.place_window(&target.id, (300, 200).into());
+    let _pointer = target_client
+        .probe
+        .seat
+        .as_ref()
+        .unwrap()
+        .get_pointer(&target_client.queue.handle(), ());
+    let inhibitor = target_client
+        .probe
+        .shortcuts
+        .as_ref()
+        .unwrap()
+        .inhibit_shortcuts(
+            &target.surface,
+            target_client.probe.seat.as_ref().unwrap(),
+            &target_client.queue.handle(),
+            (),
+        );
+    target_client.sync(&mut server);
+    server.set_keyboard_focus(Some(&origin.id));
+    server.pointer_motion((310., 210.).into(), InputTime::now());
+    alt(&mut server, KeyState::Pressed);
+    assert!(
+        !press(&mut server, 0x110),
+        "the uninhibited origin allowed a desktop drag in the inhibited target"
+    );
+    assert_eq!(server.keyboard_focus(), Some(&target.id));
+    assert!(!server.window_interacting());
+    server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+    alt(&mut server, KeyState::Released);
+    target_client.sync(&mut server);
+    assert_eq!(target_client.probe.buttons.len(), 2);
+
+    inhibitor.destroy();
+    target_client.sync(&mut server);
+    let _origin_inhibitor = origin_client
+        .probe
+        .shortcuts
+        .as_ref()
+        .unwrap()
+        .inhibit_shortcuts(
+            &origin.surface,
+            origin_client.probe.seat.as_ref().unwrap(),
+            &origin_client.queue.handle(),
+            (),
+        );
+    origin_client.sync(&mut server);
+    server.set_keyboard_focus(Some(&origin.id));
+    assert!(server.keyboard_shortcuts_inhibited());
+    alt(&mut server, KeyState::Pressed);
+    assert!(
+        press(&mut server, 0x110),
+        "the inhibited origin blocked a desktop drag in the uninhibited target"
+    );
+    assert_eq!(server.keyboard_focus(), Some(&target.id));
+    alt(&mut server, KeyState::Released);
+    server.pointer_motion((320., 220.).into(), InputTime::now());
+    server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+    target_client.sync(&mut server);
+    assert_eq!(
+        server.window(&target.id).unwrap().location(),
+        Some((310, 210).into())
+    );
+    assert_eq!(
+        target_client.probe.buttons.len(),
+        2,
+        "a desktop drag leaked a button edge to the target"
+    );
+}
