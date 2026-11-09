@@ -971,6 +971,11 @@ fn main() {
     println!(
         "native session: trusted layer shell, FIFO refresh gates, timed single-pixel content, alpha blending and output capture pixels, cursor options, presentation timestamps and remapping passed"
     );
+    if std::env::var("ELARA_NATIVE_REVIEW").as_deref() == Ok("1") {
+        native_client::run(&wayland_socket, directory.path());
+        shutdown(&mut child, broker, &wayland_socket, &error_path);
+        return;
+    }
     let connection =
         Connection::from_socket(UnixStream::connect(&wayland_socket).unwrap()).unwrap();
     let mut queue = connection.new_event_queue();
