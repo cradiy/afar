@@ -40,8 +40,13 @@ pub enum KeyboardAction {
     ToggleShortcutInhibition,
 }
 
-type Filter =
-    dyn FnMut(&ModifiersState, KeysymHandle<'_>, Option<&WindowId>, bool) -> KeyboardAction;
+type Filter = dyn FnMut(
+    &ModifiersState,
+    KeysymHandle<'_>,
+    Option<&WindowId>,
+    bool,
+    Option<super::KeyboardWindowOperation>,
+) -> KeyboardAction;
 
 /// One consumed physical press in its original input context. Releasing it,
 /// pressing another key or leaving that context permanently retires the token.
@@ -71,7 +76,8 @@ impl WaylandServer {
     /// physical press, after XKB updates and drag cancellation, before input
     /// method or application delivery. Consumed releases stay paired across focus
     /// or matcher changes. Virtual keyboard replay never enters this matcher.
-    /// The last argument reports effective inhibition for the keyboard surface.
+    /// The last arguments report effective shortcut inhibition and the current
+    /// core-owned keyboard window operation. They are sampled for this press.
     /// Policy should forward ordinary bindings then, reserving only its explicit
     /// override bindings. No inactive event is sent merely for focus loss.
     ///
@@ -80,7 +86,13 @@ impl WaylandServer {
     /// callback should record intent; apply operations outside input dispatch.
     pub fn set_keyboard_filter<F>(&mut self, filter: F)
     where
-        F: FnMut(&ModifiersState, KeysymHandle<'_>, Option<&WindowId>, bool) -> KeyboardAction
+        F: FnMut(
+                &ModifiersState,
+                KeysymHandle<'_>,
+                Option<&WindowId>,
+                bool,
+                Option<super::KeyboardWindowOperation>,
+            ) -> KeyboardAction
             + 'static,
     {
         self.state.key_filter.cancel_press();
@@ -216,6 +228,7 @@ impl State {
             self.refresh_pointer(InputTime::now());
         }
         self.apply_scene_focus(target.map(SceneOwner::Window));
+        self.refresh_keyboard_interaction();
         if self.input_method.pointer_dirty {
             self.refresh_pointer(InputTime::now());
         }
@@ -247,6 +260,7 @@ impl State {
     fn apply_key(&mut self, key: Keycode, state: KeyState, time: InputTime, match_shortcut: bool) {
         self.sync_input_method_grab();
         self.restore_physical_keyboard();
+        self.refresh_keyboard_interaction();
         // Escape cancels an input operation before shortcuts or IME routing.
         // Keep its release consumed after cancellation restores client focus.
         if key.raw() == 9
@@ -285,6 +299,9 @@ impl State {
             let intercepted = match state {
                 KeyState::Pressed => {
                     let inhibited = data.shortcuts_inhibited(focus.as_ref());
+                    let operation = data
+                        .keyboard_window_interaction()
+                        .map(|(_, operation)| operation);
                     let action = if match_shortcut && !data.session_lock.active() {
                         data.key_filter
                             .callback
@@ -295,6 +312,7 @@ impl State {
                                     symbol,
                                     data.keyboard_focus.as_ref().and_then(SceneOwner::window),
                                     inhibited,
+                                    operation,
                                 )
                             })
                             .unwrap_or(KeyboardAction::Forward)

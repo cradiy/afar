@@ -14,8 +14,12 @@ use smithay::{
 
 use super::{CursorImage, InputActivity, Resource, State, WindowId, WlSurface};
 
+mod keyboard;
+pub use keyboard::KeyboardWindowOperation;
+
 #[derive(Clone, Copy)]
 enum Input {
+    Keyboard,
     Pointer,
     Touch(TouchSlot),
 }
@@ -74,7 +78,7 @@ impl Edges {
 }
 
 impl super::WaylandServer {
-    /// Whether a pointer or touch window operation currently owns geometry.
+    /// Whether a keyboard, pointer or touch operation currently owns geometry.
     /// Owner policies should defer ordinary placement and mode changes until it ends.
     pub fn window_interacting(&self) -> bool {
         self.state.interaction.is_some()
@@ -283,6 +287,7 @@ impl State {
                 ));
             }
             Input::Touch(_) => self.cancel_touch_delivery(),
+            Input::Keyboard => (),
         }
     }
 
@@ -298,7 +303,7 @@ impl State {
     pub(super) fn interaction_touch_slot(&self) -> Option<TouchSlot> {
         match self.interaction.as_ref()?.input {
             Input::Touch(slot) => Some(slot),
-            Input::Pointer => None,
+            Input::Pointer | Input::Keyboard => None,
         }
     }
 
@@ -370,6 +375,7 @@ impl State {
             // These contacts already received cancel. Keep suppressing them
             // until the full physical sequence ends.
             Input::Touch(_) => self.finish_interaction(),
+            Input::Keyboard => self.finish_interaction(),
         }
     }
 
@@ -452,7 +458,7 @@ impl State {
             .as_ref()
             .is_some_and(|interaction| interaction.window == *id)
         {
-            if self.interaction_touch_slot().is_some() {
+            if !self.pointer_interacting() {
                 self.finish_interaction();
             } else {
                 self.pointer.clone().release_buttons(

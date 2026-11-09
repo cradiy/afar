@@ -219,7 +219,7 @@ fn session_lock_hides_desktop_before_confirmation_and_routes_only_physical_input
     assert_eq!(canvas.draw(&server).0, [0xffff0000; 32]);
     let count = Rc::new(Cell::new(0));
     let matched = count.clone();
-    server.set_keyboard_filter(move |_, _, _, _| {
+    server.set_keyboard_filter(move |_, _, _, _, _| {
         matched.set(matched.get() + 1);
         KeyboardAction::Forward
     });

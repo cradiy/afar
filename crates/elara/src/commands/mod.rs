@@ -6,7 +6,9 @@ use std::{
     rc::Rc,
 };
 
-use elara_core::wayland::{KeyboardAction, WaylandServer, WindowId, WindowModeAction};
+use elara_core::wayland::{
+    KeyboardAction, KeyboardWindowOperation, WaylandServer, WindowId, WindowModeAction,
+};
 use smithay::{
     backend::input::InputTime,
     input::keyboard::{Keycode, xkb::keysyms},
@@ -25,6 +27,15 @@ pub(super) enum Command {
     SetMinimized(WindowId, bool),
     ClearFocus,
     ReleasePointer(WindowId),
+    KeyboardInteraction {
+        target: WindowId,
+        operation: KeyboardWindowOperation,
+    },
+    KeyboardInteractionStep {
+        target: WindowId,
+        delta: Point<i32, Logical>,
+    },
+    FinishKeyboardInteraction(WindowId),
     PointerInteraction {
         target: WindowId,
         button: u32,
@@ -35,6 +46,15 @@ pub(super) enum Command {
 
 pub(super) fn execute(server: &mut WaylandServer, command: Command) -> bool {
     match command {
+        Command::KeyboardInteraction { target, operation } => {
+            server.begin_keyboard_window_interaction(&target, operation)
+        }
+        Command::KeyboardInteractionStep { target, delta } => {
+            server.step_keyboard_window_interaction(&target, delta)
+        }
+        Command::FinishKeyboardInteraction(target) => {
+            server.finish_keyboard_window_interaction(&target)
+        }
         Command::PointerInteraction {
             target,
             button,
@@ -79,6 +99,9 @@ pub(super) enum Shortcut {
     Mode(WindowModeAction),
     Minimize,
     Focus(Direction),
+    KeyboardOperation(KeyboardWindowOperation),
+    KeyboardStep(Point<i32, Logical>),
+    FinishKeyboardOperation,
 }
 
 #[derive(Clone)]
@@ -112,7 +135,42 @@ impl Shortcuts {
         let captured = pending.clone();
         let switching = Rc::new(Cell::new(false));
         let active_switch = switching.clone();
-        server.set_keyboard_filter(move |mods, symbol, target, inhibited| {
+        server.set_keyboard_filter(move |mods, symbol, target, inhibited, owned_operation| {
+            if owned_operation.is_some() {
+                let step = if mods.ctrl {
+                    1
+                } else if mods.shift {
+                    64
+                } else {
+                    16
+                };
+                let operation = match symbol.modified_sym().raw() {
+                    keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
+                        Some(Shortcut::FinishKeyboardOperation)
+                    }
+                    keysyms::KEY_Left | keysyms::KEY_h | keysyms::KEY_H => {
+                        Some(Shortcut::KeyboardStep((-step, 0).into()))
+                    }
+                    keysyms::KEY_Right | keysyms::KEY_l | keysyms::KEY_L => {
+                        Some(Shortcut::KeyboardStep((step, 0).into()))
+                    }
+                    keysyms::KEY_Up | keysyms::KEY_k | keysyms::KEY_K => {
+                        Some(Shortcut::KeyboardStep((0, -step).into()))
+                    }
+                    keysyms::KEY_Down | keysyms::KEY_j | keysyms::KEY_J => {
+                        Some(Shortcut::KeyboardStep((0, step).into()))
+                    }
+                    _ => None,
+                };
+                if let (Some(operation), Some(target)) = (operation, target) {
+                    captured.borrow_mut().push_back(Invocation::Window {
+                        operation,
+                        target: target.clone(),
+                        key: symbol.raw_code(),
+                    });
+                }
+                return KeyboardAction::Consume;
+            }
             if !mods.alt || mods.logo {
                 return KeyboardAction::Forward;
             }
@@ -184,6 +242,12 @@ impl Shortcuts {
                     }
                     keysyms::KEY_F4 if !mods.shift => Shortcut::Close,
                     keysyms::KEY_F9 if !mods.shift => Shortcut::Minimize,
+                    keysyms::KEY_F7 if !mods.shift => {
+                        Shortcut::KeyboardOperation(KeyboardWindowOperation::Move)
+                    }
+                    keysyms::KEY_F8 if !mods.shift => {
+                        Shortcut::KeyboardOperation(KeyboardWindowOperation::Resize)
+                    }
                     keysyms::KEY_F10 if mods.shift => Shortcut::Mode(WindowModeAction::Restore),
                     keysyms::KEY_F10 => Shortcut::Mode(WindowModeAction::ToggleMaximize),
                     keysyms::KEY_F11 if !mods.shift => {

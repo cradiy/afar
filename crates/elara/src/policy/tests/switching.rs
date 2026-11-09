@@ -3,7 +3,7 @@ use wayland_client::protocol::wl_keyboard;
 
 use super::*;
 
-type Keys = Arc<Mutex<Vec<(u32, wl_keyboard::KeyState)>>>;
+pub(super) type Keys = Arc<Mutex<Vec<(u32, wl_keyboard::KeyState)>>>;
 impl Dispatch<wl_keyboard::WlKeyboard, Keys> for Probe {
     fn event(
         _: &mut Self,
@@ -21,11 +21,16 @@ impl Dispatch<wl_keyboard::WlKeyboard, Keys> for Probe {
     }
 }
 
-fn key(server: &mut WaylandServer, policy: &mut FloatingPolicy, code: u32, state: KeyState) {
+pub(super) fn key(
+    server: &mut WaylandServer,
+    policy: &mut FloatingPolicy,
+    code: u32,
+    state: KeyState,
+) {
     server.keyboard_key(Keycode::new(code + 8), state, InputTime::now());
     policy.dispatch_shortcuts(server).unwrap();
 }
-fn tap(server: &mut WaylandServer, policy: &mut FloatingPolicy, code: u32) {
+pub(super) fn tap(server: &mut WaylandServer, policy: &mut FloatingPolicy, code: u32) {
     key(server, policy, code, KeyState::Pressed);
     key(server, policy, code, KeyState::Released);
 }

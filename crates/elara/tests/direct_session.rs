@@ -58,6 +58,8 @@ mod gpu_lifecycle;
 mod gpu_sync;
 #[path = "direct_session/idle.rs"]
 mod idle;
+#[path = "direct_session/keyboard_operation.rs"]
+mod keyboard_operation;
 #[path = "direct_session/keyboard_repeat.rs"]
 mod keyboard_repeat;
 #[path = "direct_session/layer.rs"]

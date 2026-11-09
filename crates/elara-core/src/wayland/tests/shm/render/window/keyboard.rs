@@ -503,7 +503,7 @@ fn consumed_shortcuts_stay_out_of_focus_enters_and_keep_their_release_after_filt
     let (_kb, b_keys) = bind(&mut second, &mut server);
     let actions = Rc::new(RefCell::new(Vec::new()));
     let captured = actions.clone();
-    server.set_keyboard_filter(move |mods, symbol, target, _| {
+    server.set_keyboard_filter(move |mods, symbol, target, _, _| {
         if mods.alt && symbol.modified_sym() == xkb::Keysym::new(xkb::keysyms::KEY_F6) {
             captured.borrow_mut().push(target.cloned());
             KeyboardAction::Consume
@@ -530,7 +530,7 @@ fn consumed_shortcuts_stay_out_of_focus_enters_and_keep_their_release_after_filt
     assert!(
         matches!(&take(&b_keys)[..], [Event::Enter(_,keys,_), Event::Modifiers(_,0,0,0)] if keys==&[56])
     );
-    server.set_keyboard_filter(|_, _, _, _| KeyboardAction::Forward);
+    server.set_keyboard_filter(|_, _, _, _, _| KeyboardAction::Forward);
     key(&mut server, 64, KeyState::Released, 4);
     key(&mut server, 56, KeyState::Released, 5);
     second.sync(&mut server);

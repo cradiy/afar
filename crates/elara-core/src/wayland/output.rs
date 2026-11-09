@@ -318,6 +318,8 @@ impl WaylandServer {
     /// Retires output membership and the global. Constrained windows return to
     /// their saved floating placement; their pending restore size still needs a commit.
     pub fn remove_output(&mut self) -> bool {
+        self.state
+            .cancel_keyboard_window_interaction(smithay::backend::input::InputTime::now());
         self.state.cancel_drag();
         self.state.dismiss_all_popups();
         let Some(output) = self.state.output.take() else {

@@ -38,10 +38,17 @@ impl Active {
         };
         server.keyboard_shortcut_held(self.press)
             && server.keyboard_focus() == Some(target)
-            && !server.keyboard_shortcuts_inhibited()
+            && (matches!(operation, Shortcut::KeyboardStep(_))
+                || !server.keyboard_shortcuts_inhibited())
             && !server.pointer_grabbed()
             && !server.touch_grabbed()
-            && !server.window_interacting()
+            && if matches!(operation, Shortcut::KeyboardStep(_)) {
+                server
+                    .keyboard_window_interaction()
+                    .is_some_and(|(id, _)| id == target)
+            } else {
+                !server.window_interacting()
+            }
             && server.output_work_area().is_some()
             && server.window(target).is_some_and(|window| {
                 window.is_mapped()
@@ -80,7 +87,7 @@ impl Repeat {
     pub fn start(&mut self, server: &WaylandServer, invocation: &Invocation) -> io::Result<()> {
         let next = match invocation {
             Invocation::Window {
-                operation: Shortcut::Move(_) | Shortcut::Resize(_),
+                operation: Shortcut::Move(_) | Shortcut::Resize(_) | Shortcut::KeyboardStep(_),
                 key,
                 ..
             } => server

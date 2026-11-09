@@ -176,6 +176,7 @@ pub(super) fn run(
     );
     assert_eq!(state.buttons.len(), presses);
     assert_eq!(state.released_buttons, releases);
+    keyboard_operation::run(connection, queue, state, qh, (surface, top, original));
     // Restore normal admission placement for the following independent input cases.
     surface.attach(None, 0, 0);
     surface.commit();

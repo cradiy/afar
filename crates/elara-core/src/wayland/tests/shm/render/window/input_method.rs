@@ -522,7 +522,7 @@ fn shortcut_pairs_and_focus_cancellation_do_not_leak_keys_to_the_input_method() 
     ime.keymap(&mut server);
     let count = Rc::new(Cell::new(0));
     let captured = count.clone();
-    server.set_keyboard_filter(move |_, symbol, _, _| {
+    server.set_keyboard_filter(move |_, symbol, _, _, _| {
         if symbol.modified_sym().raw() == smithay::input::keyboard::xkb::keysyms::KEY_F6 {
             captured.set(captured.get() + 1);
             KeyboardAction::Consume
@@ -575,7 +575,7 @@ fn shortcut_pairs_and_focus_cancellation_do_not_leak_keys_to_the_input_method() 
     server.set_input_active(true);
     server.set_keyboard_focus(Some(&id));
     client.sync(&mut server);
-    server.set_keyboard_filter(|_, _, _, _| KeyboardAction::Forward);
+    server.set_keyboard_filter(|_, _, _, _, _| KeyboardAction::Forward);
     keyboard::key(&mut server, 64, KeyState::Pressed, 8);
     keyboard::key(&mut server, 64, KeyState::Released, 9);
     ime.sync(&mut server);

@@ -1,4 +1,4 @@
-use elara_core::wayland::{WaylandServer, WindowId, WindowMode};
+use elara_core::wayland::{KeyboardWindowOperation, WaylandServer, WindowId, WindowMode};
 use smithay::{
     backend::input::InputTime,
     reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
@@ -116,7 +116,11 @@ impl FloatingPolicy {
     }
 
     pub fn recover_windows(&mut self, server: &mut WaylandServer) {
-        if self.recovery.is_empty() || server.pointer_grabbed() || server.touch_grabbed() {
+        if self.recovery.is_empty()
+            || server.pointer_grabbed()
+            || server.touch_grabbed()
+            || server.window_interacting()
+        {
             return;
         }
         let Some(bounds) = server.output_work_area() else {
@@ -202,6 +206,60 @@ impl FloatingPolicy {
                 }
             };
             match operation {
+                Shortcut::KeyboardOperation(operation) => {
+                    if commands::execute(
+                        server,
+                        Command::KeyboardInteraction {
+                            target: target.clone(),
+                            operation,
+                        },
+                    ) {
+                        changed = true;
+                        if !self.recovery.contains(&target) {
+                            self.recovery.push(target);
+                        }
+                    }
+                }
+                Shortcut::FinishKeyboardOperation => {
+                    changed |=
+                        commands::execute(server, Command::FinishKeyboardInteraction(target));
+                }
+                Shortcut::KeyboardStep(mut delta) => {
+                    let Some((id, operation)) = server.keyboard_window_interaction() else {
+                        continue;
+                    };
+                    if *id != target {
+                        continue;
+                    }
+                    if operation == KeyboardWindowOperation::Move {
+                        let window = server.window(&target).unwrap();
+                        let (Some(bounds), Some(current), Some(geometry)) =
+                            (self.bounds, window.location(), window.geometry())
+                        else {
+                            continue;
+                        };
+                        let requested = (
+                            i64::from(current.x) + i64::from(delta.x),
+                            i64::from(current.y) + i64::from(delta.y),
+                        )
+                            .into();
+                        let position = reachable_position(bounds, geometry.size, requested);
+                        let difference = |a: i32, b: i32| {
+                            (i64::from(a) - i64::from(b))
+                                .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                                as i32
+                        };
+                        delta = (
+                            difference(position.x, current.x),
+                            difference(position.y, current.y),
+                        )
+                            .into();
+                    }
+                    changed |= commands::execute(
+                        server,
+                        Command::KeyboardInteractionStep { target, delta },
+                    );
+                }
                 Shortcut::Focus(direction) => {
                     if let Some(target) = navigation::target(server, &target, direction) {
                         changed |= commands::execute(server, Command::Focus(target));
@@ -273,6 +331,9 @@ fn reachable_position(
 }
 
 pub(super) fn pointer_press(server: &mut WaylandServer, button: u32, time: InputTime) -> bool {
+    if let Some((target, _)) = server.keyboard_window_interaction() {
+        return commands::execute(server, Command::FinishKeyboardInteraction(target.clone()));
+    }
     if server.pointer_grabbed() {
         return false;
     }

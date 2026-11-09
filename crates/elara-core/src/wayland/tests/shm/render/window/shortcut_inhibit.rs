@@ -57,16 +57,16 @@ fn app(
 fn matcher(server: &mut WaylandServer) -> Rc<Cell<usize>> {
     let count = Rc::new(Cell::new(0));
     let captured = count.clone();
-    server.set_keyboard_filter(
-        move |_, symbol, _, inhibited| match symbol.modified_sym().raw() {
+    server.set_keyboard_filter(move |_, symbol, _, inhibited, _| {
+        match symbol.modified_sym().raw() {
             keysyms::KEY_F12 => KeyboardAction::ToggleShortcutInhibition,
             keysyms::KEY_F6 if !inhibited => {
                 captured.set(captured.get() + 1);
                 KeyboardAction::Consume
             }
             _ => KeyboardAction::Forward,
-        },
-    );
+        }
+    });
     count
 }
 fn pair(server: &mut WaylandServer, evdev: u32) {

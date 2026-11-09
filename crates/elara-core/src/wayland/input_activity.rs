@@ -86,6 +86,7 @@ impl State {
     pub(super) fn cancel_input(&mut self) {
         self.activation.clear();
         self.input_serials.clear();
+        self.cancel_keyboard_window_interaction(InputTime::now());
         self.cancel_keyboard();
         self.cancel_touch();
         self.suspend_popup_grab();
