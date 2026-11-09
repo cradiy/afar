@@ -365,6 +365,9 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Probe {
             state
                 .window_configurations
                 .insert(toplevel.id().protocol_id(), (width, height, resizing));
+            state
+                .resize_history
+                .push((toplevel.id().protocol_id(), width));
             if state.touch.configuring == Some(toplevel.id().protocol_id()) {
                 state.touch.configuration = Some((width, height, resizing));
             }

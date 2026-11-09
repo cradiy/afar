@@ -35,6 +35,9 @@ pub enum KeyboardAction {
     Forward,
     /// Consume the press and its release. XKB modifier changes remain visible.
     Consume,
+    /// Consume a modifier. An active keyboard window operation retains its held
+    /// direction shortcut instead of replacing it with this modifier press.
+    ConsumeModifier,
     /// Toggle the current surface's inhibitor and consume the pair. Without an
     /// inhibitor, forward the key instead.
     ToggleShortcutInhibition,
@@ -48,8 +51,9 @@ type Filter = dyn FnMut(
     Option<super::KeyboardWindowOperation>,
 ) -> KeyboardAction;
 
-/// One consumed physical press in its original input context. Releasing it,
-/// pressing another key or leaving that context permanently retires the token.
+/// One consumed physical shortcut press in its original input context. Releasing
+/// it or leaving that context permanently retires the token. Keyboard window
+/// operations may adjust modifiers while keeping the same direction press.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyboardPress {
     key: Keycode,
@@ -98,7 +102,8 @@ impl WaylandServer {
         self.state.key_filter.callback = Some(Box::new(filter));
     }
 
-    /// Capture the latest consumed physical press for an owner-held operation.
+    /// Capture the current consumed shortcut press for an owner-held operation.
+    /// Keyboard window mode modifier adjustments leave this capture unchanged.
     /// A token cannot become active again after its input context is retired.
     pub fn keyboard_shortcut_press(&self, key: Keycode) -> Option<KeyboardPress> {
         self.state.key_filter.press.filter(|press| press.key == key)
@@ -277,9 +282,12 @@ impl State {
                 .is_some_and(|client| client.get_data::<super::ClientState>().is_some());
         let filtered = keyboard.input(self, key, state, serial, time, |data, modifiers, symbol| {
             let modifiers_changed = data.input_method.physical_modifiers != *modifiers;
-            if state == KeyState::Pressed
-                || modifiers_changed
-                || data.key_filter.press.is_some_and(|press| press.key == key)
+            let operation = data
+                .keyboard_window_interaction()
+                .map(|(_, operation)| operation);
+            if state == KeyState::Released
+                && ((modifiers_changed && operation.is_none())
+                    || data.key_filter.press.is_some_and(|press| press.key == key))
             {
                 data.key_filter.cancel_press();
             }
@@ -292,6 +300,7 @@ impl State {
                 && (data.data_device.drag.is_some() || data.interaction.is_some())
                 && symbol.modified_sym().raw() == smithay::input::keyboard::xkb::keysyms::KEY_Escape
             {
+                data.key_filter.cancel_press();
                 data.key_filter.intercepted.insert(key);
                 data.keyboard_trigger = None;
                 return FilterResult::Intercept((true, modifiers_changed));
@@ -299,9 +308,6 @@ impl State {
             let intercepted = match state {
                 KeyState::Pressed => {
                     let inhibited = data.shortcuts_inhibited(focus.as_ref());
-                    let operation = data
-                        .keyboard_window_interaction()
-                        .map(|(_, operation)| operation);
                     let action = if match_shortcut && !data.session_lock.active() {
                         data.key_filter
                             .callback
@@ -319,23 +325,29 @@ impl State {
                     } else {
                         KeyboardAction::Forward
                     };
+                    let preserve = action == KeyboardAction::ConsumeModifier && operation.is_some();
+                    if !preserve {
+                        data.key_filter.cancel_press();
+                    }
                     let consumed = match action {
                         KeyboardAction::Forward => false,
-                        KeyboardAction::Consume => true,
+                        KeyboardAction::Consume | KeyboardAction::ConsumeModifier => true,
                         KeyboardAction::ToggleShortcutInhibition => focus
                             .as_ref()
                             .is_some_and(|surface| data.toggle_shortcut_inhibition(surface)),
                     };
                     if consumed {
-                        data.key_filter.press_generation = data
-                            .key_filter
-                            .press_generation
-                            .checked_add(1)
-                            .expect("keyboard press identity exhausted");
-                        data.key_filter.press = Some(KeyboardPress {
-                            key,
-                            generation: data.key_filter.press_generation,
-                        });
+                        if !preserve {
+                            data.key_filter.press_generation = data
+                                .key_filter
+                                .press_generation
+                                .checked_add(1)
+                                .expect("keyboard press identity exhausted");
+                            data.key_filter.press = Some(KeyboardPress {
+                                key,
+                                generation: data.key_filter.press_generation,
+                            });
+                        }
                         data.key_filter.intercepted.insert(key);
                         true
                     } else {

@@ -11,12 +11,22 @@ use elara_core::wayland::{
 };
 use smithay::{
     backend::input::InputTime,
-    input::keyboard::{Keycode, KeysymHandle, xkb::keysyms},
+    input::keyboard::{Keycode, KeysymHandle, ModifiersState, xkb::keysyms},
     reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
     utils::{Logical, Point},
 };
 
 mod repeat;
+
+fn keyboard_step_size(modifiers: &ModifiersState) -> i32 {
+    if modifiers.ctrl {
+        1
+    } else if modifiers.shift {
+        64
+    } else {
+        16
+    }
+}
 
 pub(super) enum Command {
     Focus(WindowId),
@@ -137,14 +147,14 @@ impl Shortcuts {
         let active_switch = switching.clone();
         server.set_keyboard_filter(move |mods, symbol, target, inhibited, owned_operation| {
             if owned_operation.is_some() {
-                let step = if mods.ctrl {
-                    1
-                } else if mods.shift {
-                    64
-                } else {
-                    16
-                };
+                let step = keyboard_step_size(mods);
                 let operation = match binding_sym(&symbol) {
+                    keysyms::KEY_Control_L
+                    | keysyms::KEY_Control_R
+                    | keysyms::KEY_Shift_L
+                    | keysyms::KEY_Shift_R => {
+                        return KeyboardAction::ConsumeModifier;
+                    }
                     keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
                         Some(Shortcut::FinishKeyboardOperation)
                     }

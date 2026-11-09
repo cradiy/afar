@@ -1,5 +1,76 @@
 use super::*;
 
+pub(super) fn live_modifiers(
+    connection: &Connection,
+    queue: &mut EventQueue<Probe>,
+    state: &mut Probe,
+    qh: &QueueHandle<Probe>,
+    window: (
+        &wl_surface::WlSurface,
+        &xdg_toplevel::XdgToplevel,
+        &wl_buffer::WlBuffer,
+    ),
+) {
+    let (surface, top, original) = window;
+    let id = top.id().protocol_id();
+    let target = surface.id().protocol_id();
+    let presses = state.keys.len();
+    let releases = state.key_releases.len();
+    let point = state.pointer_position;
+    marker("KEYBOARD_REPEAT_HOLD");
+    until(connection, queue, state, |s| {
+        let (width, height, resizing) = s.window_configurations[&id];
+        width > 64 && height == 64 && resizing
+    });
+    for (phase, step) in [
+        ("KEYBOARD_REPEAT_FINE", 1),
+        ("KEYBOARD_REPEAT_FAST", 64),
+        ("KEYBOARD_REPEAT_NORMAL", 16),
+    ] {
+        let start = state.resize_history.len();
+        marker(phase);
+        until(connection, queue, state, |s| {
+            let mut previous = None;
+            for (top, width) in &s.resize_history[start..] {
+                if *top == id
+                    && previous
+                        .replace(*width)
+                        .is_some_and(|last| *width - last == step)
+                {
+                    return true;
+                }
+            }
+            false
+        });
+    }
+    let before = state.key_releases.len();
+    marker("KEYBOARD_REPEAT_STOP");
+    until(connection, queue, state, |s| {
+        s.key_releases[before..].contains(&(target, 44))
+    });
+    queue.roundtrip(state).unwrap();
+    maximized_move::present(connection, queue, state, qh, surface, original, 0xfff9_0000);
+    assert_eq!(state.pointer_position, point);
+    assert_eq!(
+        state
+            .keyboard_state
+            .as_ref()
+            .unwrap()
+            .serialize_mods(xkb::STATE_MODS_DEPRESSED),
+        0
+    );
+    for events in [&state.keys[presses..], &state.key_releases[releases..]] {
+        assert!(
+            !events
+                .iter()
+                .any(|(_, code)| [106, 29, 42, 66, 28].contains(code))
+        );
+    }
+    println!(
+        "native session: one held physical direction keeps resizing across Control/Shift changes at fine, fast and normal steps; finishing consumes operation edges and presents the client's final size without pointer warping"
+    );
+}
+
 pub(super) fn run(
     connection: &Connection,
     queue: &mut EventQueue<Probe>,

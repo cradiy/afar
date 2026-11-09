@@ -247,6 +247,7 @@ struct Probe {
     configured: Vec<u32>,
     suspensions: HashMap<u32, Vec<bool>>,
     window_configurations: HashMap<u32, (i32, i32, bool)>,
+    resize_history: Vec<(u32, i32)>,
     frames: usize,
     keys: Vec<(u32, u32)>,
     key_serial: Option<u32>,

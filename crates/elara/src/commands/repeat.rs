@@ -123,7 +123,16 @@ impl Repeat {
             Ok(_) => {
                 // One command per wake: a busy event loop never replays a backlog.
                 self.arm(INTERVAL)?;
-                Ok(Some(active.invocation.clone()))
+                let mut invocation = active.invocation.clone();
+                if let Invocation::Window {
+                    operation: Shortcut::KeyboardStep(delta),
+                    ..
+                } = &mut invocation
+                {
+                    let step = super::keyboard_step_size(&server.physical_keyboard_modifiers());
+                    *delta = (delta.x.signum() * step, delta.y.signum() * step).into();
+                }
+                Ok(Some(invocation))
             }
             Err(rustix::io::Errno::AGAIN) => Ok(None),
             Err(error) => Err(error.into()),

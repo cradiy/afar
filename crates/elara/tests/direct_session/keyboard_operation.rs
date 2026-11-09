@@ -177,6 +177,7 @@ pub(super) fn run(
         );
     }
     modifier_release(connection, queue, state, target);
+    keyboard_repeat::live_modifiers(connection, queue, state, qh, window);
     client_requests(connection, queue, state, qh, window);
     state.keys.truncate(presses);
     state.key_releases.truncate(releases);

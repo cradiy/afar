@@ -1,5 +1,107 @@
 use super::*;
 
+#[test]
+fn keyboard_window_repeats_change_speed_without_repressing_the_direction_or_restarting_its_delay() {
+    for binding in [65, 66] {
+        let mut server = WaylandServer::new().unwrap();
+        let mut policy = FloatingPolicy::new(&mut server).unwrap();
+        output(&mut server, (800, 600), 1.);
+        let mut client = Client::new(&mut server);
+        let window = client.window(&mut server, (100, 80));
+        policy.reconcile_windows(&mut server, true);
+        server.place_window(&window.id, (100, 100).into());
+        chord(&mut server, &mut policy, &[56, binding]);
+        key(&mut server, &mut policy, 106, KeyState::Pressed);
+        let mut distance = 16;
+        for (index, (code, state, step)) in [
+            (29, KeyState::Pressed, 1),
+            (42, KeyState::Pressed, 1),
+            (29, KeyState::Released, 64),
+            (42, KeyState::Released, 16),
+            (97, KeyState::Pressed, 1),
+            (29, KeyState::Pressed, 1),
+            (97, KeyState::Released, 1),
+            (29, KeyState::Released, 16),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            server.keyboard_key(Keycode::new(code + 8), state, InputTime::now());
+            assert!(ready(
+                &policy,
+                Duration::from_millis(if index == 0 { 2000 } else { 200 })
+            ));
+            assert!(
+                policy.dispatch_shortcuts(&mut server).unwrap(),
+                "modifier {code} {state:?} retired the held direction"
+            );
+            distance += step;
+            if binding == 65 {
+                assert_eq!(position(&server, &window), (100 + distance, 100).into());
+            }
+        }
+        key(&mut server, &mut policy, 106, KeyState::Released);
+        for state in [KeyState::Pressed, KeyState::Released] {
+            key(&mut server, &mut policy, 29, state);
+        }
+        assert!(
+            !ready(&policy, Duration::from_millis(100)),
+            "a modifier resurrected a released direction"
+        );
+        key(&mut server, &mut policy, 106, KeyState::Pressed);
+        distance += 16;
+        chord(&mut server, &mut policy, &[30]);
+        chord(&mut server, &mut policy, &[42]);
+        assert!(
+            !ready(&policy, Duration::from_millis(100)),
+            "modifiers revived a direction retired by another key"
+        );
+        key(&mut server, &mut policy, 106, KeyState::Released);
+        chord(&mut server, &mut policy, &[28]);
+        assert!(!server.window_interacting());
+        client.sync(&mut server);
+        if binding == 66 {
+            client.sync(&mut server);
+            assert_eq!(client.probe.sizes.last(), Some(&(100 + distance, 80)));
+            assert_eq!(
+                server.window(&window.id).unwrap().geometry().unwrap().size,
+                (100, 80).into()
+            );
+            client.commit(&mut server, &window.surface, (100 + distance, 80));
+            assert!(!server.window(&window.id).unwrap().is_resizing());
+        }
+    }
+}
+
+#[test]
+fn releasing_a_modifier_held_before_keyboard_admission_keeps_the_direction_repeating() {
+    for code in [29, 42] {
+        let mut server = WaylandServer::new().unwrap();
+        let mut policy = FloatingPolicy::new(&mut server).unwrap();
+        output(&mut server, (800, 600), 1.);
+        let mut client = Client::new(&mut server);
+        let window = client.window(&mut server, (100, 80));
+        policy.reconcile_windows(&mut server, true);
+        server.place_window(&window.id, (100, 100).into());
+        key(&mut server, &mut policy, code, KeyState::Pressed);
+        assert!(commands::execute(
+            &mut server,
+            Command::KeyboardInteraction {
+                target: window.id.clone(),
+                operation: elara_core::wayland::KeyboardWindowOperation::Move,
+            }
+        ));
+        key(&mut server, &mut policy, 106, KeyState::Pressed);
+        let before = position(&server, &window);
+        server.keyboard_key(Keycode::new(code + 8), KeyState::Released, InputTime::now());
+        assert!(ready(&policy, Duration::from_secs(2)));
+        assert!(policy.dispatch_shortcuts(&mut server).unwrap());
+        assert_eq!(position(&server, &window), (before.x + 16, before.y).into());
+        key(&mut server, &mut policy, 106, KeyState::Released);
+        chord(&mut server, &mut policy, &[28]);
+    }
+}
+
 fn key(server: &mut WaylandServer, policy: &mut FloatingPolicy, key: u32, state: KeyState) {
     server.keyboard_key(Keycode::new(key + 8), state, InputTime::now());
     policy.dispatch_shortcuts(server).unwrap();
