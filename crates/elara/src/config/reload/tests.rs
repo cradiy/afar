@@ -15,6 +15,7 @@ struct State {
 
 fn install(
     path: PathBuf,
+    explicit: bool,
 ) -> (
     EventLoop<'static, State>,
     Dispatcher<'static, ReloadSource, State>,
@@ -22,7 +23,7 @@ fn install(
 ) {
     let loop_ = EventLoop::try_new().unwrap();
     let source = Dispatcher::new(
-        ReloadSource::new(FileSelection::resolve(Some(path)).unwrap()).unwrap(),
+        ReloadSource::new(FileSelection { path, explicit }).unwrap(),
         |event, _, state: &mut State| {
             match event {
                 Event::Prepared(Ok(settings)) => {
@@ -68,12 +69,19 @@ fn configuration(fine: i32) -> String {
     format!("keyboard {{ operation {{ fine-step {fine}; }} }}")
 }
 
+fn observe(loop_: &mut EventLoop<'static, State>, state: &mut State) {
+    let deadline = Instant::now() + Duration::from_millis(100);
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        loop_.dispatch(Some(remaining), state).unwrap();
+    }
+}
+
 #[test]
 fn recreating_a_file_does_not_reload_its_valid_prefix_before_the_writer_closes() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.kdl");
     fs::write(&path, configuration(3)).unwrap();
-    let (mut loop_, _source, mut state) = install(path.clone());
+    let (mut loop_, _source, mut state) = install(path.clone(), true);
     until(&mut loop_, &mut state, |state| state.active.steps.fine == 3);
     fs::remove_file(&path).unwrap();
     until(&mut loop_, &mut state, |state| state.errors > 0);
@@ -100,7 +108,7 @@ fn renamed_saves_invalid_replacements_and_deletion_preserve_the_last_valid_confi
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.kdl");
     fs::write(&path, configuration(2)).unwrap();
-    let (mut loop_, source, mut state) = install(path.clone());
+    let (mut loop_, source, mut state) = install(path.clone(), true);
     until(&mut loop_, &mut state, |state| state.active.steps.fine == 2);
     let replacement = directory.path().join("save.tmp");
     fs::write(&replacement, configuration(3)).unwrap();
@@ -128,7 +136,7 @@ fn creating_and_replacing_the_configuration_directory_rearms_the_watch() {
     let directory = tempfile::tempdir().unwrap();
     let parent = directory.path().join("config/elara");
     let path = parent.join("config.kdl");
-    let (mut loop_, _source, mut state) = install(path.clone());
+    let (mut loop_, _source, mut state) = install(path.clone(), true);
     until(&mut loop_, &mut state, |state| state.errors > 0);
     fs::create_dir_all(&parent).unwrap();
     fs::write(&path, configuration(3)).unwrap();
@@ -142,11 +150,36 @@ fn creating_and_replacing_the_configuration_directory_rearms_the_watch() {
 }
 
 #[test]
+fn an_absent_default_file_stays_optional_when_its_ancestors_are_created() {
+    let directory = tempfile::tempdir().unwrap();
+    let parent = directory.path().join("config/elara");
+    let path = parent.join("config.kdl");
+    let (mut loop_, _source, mut state) = install(path.clone(), false);
+    for ancestor in [directory.path().join("config"), parent] {
+        let requests = state.requests;
+        fs::create_dir(ancestor).unwrap();
+        until(&mut loop_, &mut state, |state| state.requests > requests);
+        observe(&mut loop_, &mut state);
+        assert_eq!(state.errors, 0, "the optional file has never existed");
+    }
+    fs::write(&path, configuration(3)).unwrap();
+    until(&mut loop_, &mut state, |state| state.active.steps.fine == 3);
+    let requests = state.requests;
+    fs::remove_file(&path).unwrap();
+    until(&mut loop_, &mut state, |state| state.requests > requests);
+    observe(&mut loop_, &mut state);
+    assert_eq!(state.errors, 0);
+    assert_eq!(state.active.steps.fine, 3);
+    fs::write(&path, configuration(4)).unwrap();
+    until(&mut loop_, &mut state, |state| state.active.steps.fine == 4);
+}
+
+#[test]
 fn queued_worker_results_cannot_overtake_observed_file_changes() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.kdl");
     fs::write(&path, configuration(2)).unwrap();
-    let (mut loop_, _source, mut state) = install(path.clone());
+    let (mut loop_, _source, mut state) = install(path.clone(), true);
     // Several saves precede the first dispatch. Whichever descriptor wakes the
     // source first, file invalidation must precede admitting a prepared result.
     for fine in 3..=18 {

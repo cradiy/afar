@@ -79,9 +79,7 @@ fn run(arguments: Arguments) -> Result<()> {
         return Ok(());
     }
     let selection = config::FileSelection::resolve(arguments.config)?;
-    let settings = selection
-        .load(true)?
-        .unwrap_or_else(config::Settings::defaults);
+    let settings = selection.load()?.unwrap_or_else(config::Settings::defaults);
     if arguments.check_config {
         println!("Configuration is valid: {}", selection.path.display());
         return Ok(());

@@ -479,7 +479,7 @@ impl FileSelection {
             explicit: is_explicit,
         })
     }
-    pub fn load(&self, startup: bool) -> Result<Option<Settings>, Error> {
+    pub fn load(&self) -> Result<Option<Settings>, Error> {
         let read = || -> io::Result<String> {
             let mut contents = String::new();
             File::open(&self.path)?
@@ -492,9 +492,7 @@ impl FileSelection {
         };
         match read() {
             Ok(source) => Settings::parse(&self.path, &source).map(Some),
-            Err(err) if err.kind() == io::ErrorKind::NotFound && startup && !self.explicit => {
-                Ok(None)
-            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound && !self.explicit => Ok(None),
             Err(err) => Err(error(&self.path, "", 0, err.to_string())),
         }
     }

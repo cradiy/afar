@@ -68,10 +68,9 @@ impl ReloadSource {
                         }
                         request.latest.take().unwrap()
                     };
-                    let settings = match file.load(generation == 1) {
+                    let settings = match file.load() {
                         Ok(Some(settings)) => Ok(settings),
-                        // An absent default file leaves the startup settings intact,
-                        // including when it disappeared between load and watch setup.
+                        // An absent optional file leaves the active settings intact.
                         Ok(None) => continue,
                         Err(error) => Err(error),
                     };
