@@ -154,7 +154,12 @@ impl Session {
                 KeyAction::Forward => (),
             }
         }
-        if !self.active {
+        if !self.active
+            && !matches!(
+                &event,
+                InputEvent::DeviceAdded { .. } | InputEvent::DeviceRemoved { .. }
+            )
+        {
             return Ok(());
         }
         let source = self.wayland.clone();

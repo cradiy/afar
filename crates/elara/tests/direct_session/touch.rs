@@ -371,3 +371,29 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Probe {
         }
     }
 }
+
+pub(super) fn headless_devices(
+    connection: &Connection,
+    queue: &mut EventQueue<Probe>,
+    state: &mut Probe,
+    qh: &QueueHandle<Probe>,
+    pid: u32,
+) -> (gestures::VirtualDevice, wl_touch::WlTouch) {
+    assert!(!state.touch.available);
+    let removed = gestures::VirtualDevice::new(connection, queue, state, pid, true);
+    until(connection, queue, state, |state| state.touch.available);
+    let survivor = gestures::VirtualDevice::new(connection, queue, state, pid, true);
+    let device = removed.device;
+    drop(removed);
+    until(connection, queue, state, |_| {
+        !gestures::open_by(pid, device)
+    });
+    assert!(state.touch.available);
+    let touch = state.seat.as_ref().unwrap().get_touch(qh, ());
+    queue.roundtrip(state).unwrap();
+    (survivor, touch)
+}
+
+pub(super) fn available(state: &Probe) -> bool {
+    state.touch.available
+}

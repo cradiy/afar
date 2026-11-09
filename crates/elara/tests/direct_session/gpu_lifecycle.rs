@@ -6,8 +6,9 @@ pub(super) fn run(
     state: &mut Probe,
     qh: &QueueHandle<Probe>,
     surface: &wl_surface::WlSurface,
+    pid: u32,
 ) {
-    connector_lock(connection, queue, state, qh, surface);
+    connector_lock(connection, queue, state, qh, surface, pid);
     let clock = state.presentation_clock;
     let protocol_globals: HashMap<_, _> = state
         .globals
@@ -162,6 +163,7 @@ fn connector_lock(
     state: &mut Probe,
     qh: &QueueHandle<Probe>,
     surface: &wl_surface::WlSurface,
+    pid: u32,
 ) {
     let prefix = format!("{}-", primary_node().file_name().unwrap().to_str().unwrap());
     let status = std::fs::read_dir("/sys/class/drm")
@@ -183,6 +185,7 @@ fn connector_lock(
     until(connection, queue, state, |state| {
         state.output_global.is_none()
     });
+    let (mut touchscreen, touch) = touch::headless_devices(connection, queue, state, qh, pid);
     let lock = session_lock::request(state, qh);
     until(connection, queue, state, session_lock::confirmed);
     output_power::assert_dark();
@@ -212,6 +215,26 @@ fn connector_lock(
     until(connection, queue, state, |state| {
         state.keys[before..].contains(&(target, 44))
     });
+    touchscreen.send(b'D');
+    until(connection, queue, state, |state| {
+        state.touch.active.len() == 1
+            && state
+                .touch
+                .active
+                .values()
+                .all(|surface| *surface == target)
+    });
+    let device = touchscreen.device;
+    drop(touchscreen);
+    until(connection, queue, state, |state| {
+        !touch::available(state) && state.touch.active.is_empty() && !gestures::open_by(pid, device)
+    });
+    assert_eq!(state.focus, Some(target));
+    touch.release();
+    queue.roundtrip(state).unwrap();
+    println!(
+        "native session: headless touch hotplug retains the surviving device, restores lock-surface input and retires final contacts, capabilities and leases"
+    );
     assert!(!state.presented.contains_key(&feedback));
     locked.finish(connection, queue, state);
     until(connection, queue, state, |state| {

@@ -1224,7 +1224,14 @@ fn main() {
     output_power::lock_while_dark(&connection, &mut queue, &mut state, &qh);
     idle::run(&connection, &mut queue, &mut state, &windows[1].0, &qh);
     if std::env::var("ELARA_NATIVE_REMOVE_GPU").as_deref() == Ok("1") {
-        gpu_lifecycle::run(&connection, &mut queue, &mut state, &qh, &windows[1].0);
+        gpu_lifecycle::run(
+            &connection,
+            &mut queue,
+            &mut state,
+            &qh,
+            &windows[1].0,
+            child.0.id(),
+        );
     }
     rustix::process::kill_process(
         rustix::process::Pid::from_raw(child.0.id() as i32).unwrap(),
