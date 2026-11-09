@@ -589,6 +589,55 @@ fn shortcut_pairs_and_focus_cancellation_do_not_leak_keys_to_the_input_method() 
 }
 
 #[test]
+fn consumed_modifier_changes_reach_the_input_method_without_unmatched_key_events() {
+    let mut server = server();
+    let mut ime = Ime::new(&mut server);
+    let mut client = TestClient::connect(&mut server);
+    let (_native, _image, id, text, _log) = app(&mut client, &mut server, (1, 2));
+    let (_keyboard, keys) = keyboard::bind(&mut client, &mut server);
+    server.set_keyboard_focus(Some(&id));
+    enable(&text);
+    client.sync(&mut server);
+    ime.sync(&mut server);
+    let _grab = ime.grab(&mut server);
+    ime.keymap(&mut server);
+    server.set_keyboard_filter(|_, symbol, _, _, _| {
+        if symbol.modified_sym().raw() == smithay::input::keyboard::xkb::keysyms::KEY_Caps_Lock {
+            KeyboardAction::Consume
+        } else {
+            KeyboardAction::Forward
+        }
+    });
+    for locked in [true, false] {
+        take(&ime.log);
+        keyboard::take(&keys);
+        keyboard::key(&mut server, 58, KeyState::Pressed, 1);
+        keyboard::key(&mut server, 58, KeyState::Released, 2);
+        ime.sync(&mut server);
+        client.sync(&mut server);
+        let mask = server.physical_keyboard_modifiers().serialized.locked;
+        assert_eq!(mask != 0, locked);
+        let events = take(&ime.log);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::Mods(0, 0, value, 0) if *value == mask)),
+            "the input method did not receive the consumed lock transition: {events:?}"
+        );
+        assert!(!events.iter().any(|event| matches!(event, Event::Key(..))));
+        let events = keyboard::take(&keys);
+        assert!(events.iter().any(
+            |event| matches!(event, keyboard::Event::Modifiers(0, 0, value, 0) if *value == mask)
+        ));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, keyboard::Event::Key(..)))
+        );
+    }
+}
+
+#[test]
 fn keyboard_window_operations_retire_text_sessions_and_block_virtual_replay_until_focus_returns() {
     let mut server = server();
     let mut ime = Ime::new(&mut server);

@@ -2,6 +2,50 @@ use super::*;
 use crate::wayland::KeyboardWindowOperation;
 
 #[test]
+fn releasing_a_modifier_consumed_during_an_operation_updates_the_returned_keyboard_focus() {
+    for code in [29, 42, 56, 125] {
+        let (mut server, mut client, _native, _image, id, events) = super::client_keyboard::setup();
+        server.set_keyboard_filter(|_, _, _, _, operation| {
+            if operation.is_some() {
+                crate::wayland::KeyboardAction::Consume
+            } else {
+                crate::wayland::KeyboardAction::Forward
+            }
+        });
+        assert!(server.begin_keyboard_window_interaction(&id, KeyboardWindowOperation::Move));
+        keyboard::key(
+            &mut server,
+            code,
+            smithay::backend::input::KeyState::Pressed,
+            1,
+        );
+        assert!(server.finish_keyboard_window_interaction(&id));
+        client.sync(&mut server);
+        assert!(events.lock().unwrap().iter().any(|event| matches!(event, keyboard::Event::Modifiers(depressed, _, _, _) if *depressed != 0)));
+        keyboard::take(&events);
+        keyboard::key(
+            &mut server,
+            code,
+            smithay::backend::input::KeyState::Released,
+            2,
+        );
+        client.sync(&mut server);
+        let events = keyboard::take(&events);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, keyboard::Event::Modifiers(0, 0, 0, 0))),
+            "consumed modifier {code} remained active in the returned client's wire state"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, keyboard::Event::Key(..)))
+        );
+    }
+}
+
+#[test]
 fn slow_keyboard_resize_coalesces_without_ack_and_cancel_survives_older_commits() {
     let mut server = WaylandServer::new().unwrap();
     server.publish_output(

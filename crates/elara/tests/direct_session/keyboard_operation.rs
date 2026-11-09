@@ -176,11 +176,55 @@ pub(super) fn run(
                 .any(|(_, code)| [65, 66, 106, 108, 1].contains(code))
         );
     }
+    modifier_release(connection, queue, state, target);
     client_requests(connection, queue, state, qh, window);
     state.keys.truncate(presses);
     state.key_releases.truncate(releases);
     println!(
         "native session: physical Alt+F7 moves with fine keyboard steps and Escape restores placement; Alt+F8 resizes, click confirms, committed content presents and operation key/button edges stay consumed"
+    );
+}
+
+fn modifier_release(
+    connection: &Connection,
+    queue: &mut EventQueue<Probe>,
+    state: &mut Probe,
+    target: u32,
+) {
+    let focus = state.focus_changes;
+    let presses = state.keys.len();
+    let releases = state.key_releases.len();
+    marker("KEYBOARD_MODIFIER_CONFIRM");
+    until(connection, queue, state, |s| {
+        s.focus_changes > focus
+            && s.focus == Some(target)
+            && s.keyboard_state
+                .as_ref()
+                .unwrap()
+                .mod_name_is_active(xkb::MOD_NAME_CTRL, xkb::STATE_MODS_DEPRESSED)
+    });
+    marker("KEYBOARD_MODIFIER_RELEASE");
+    until(connection, queue, state, |s| {
+        s.keyboard_state
+            .as_ref()
+            .unwrap()
+            .serialize_mods(xkb::STATE_MODS_DEPRESSED)
+            == 0
+    });
+    let before = state.key_releases.len();
+    marker("KEYBOARD_MODIFIER_TEXT");
+    until(connection, queue, state, |s| {
+        s.key_releases[before..].contains(&(target, 30))
+    });
+    assert_eq!(
+        state.decoded_keys.last().unwrap(),
+        &(target, 30, "a".into())
+    );
+    for events in [&state.keys[presses..], &state.key_releases[releases..]] {
+        assert!(!events.iter().any(|(_, code)| [29, 65, 28].contains(code)));
+    }
+    println!(
+        "native session: confirming a keyboard move while Control is held preserves the modifier mask; consuming its later release clears the client's mask before the next key and emits no unmatched key edges"
     );
 }
 

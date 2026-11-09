@@ -33,7 +33,7 @@ pub(super) struct Trigger {
 pub enum KeyboardAction {
     /// Preserve ordinary input-method and application routing.
     Forward,
-    /// Consume the press and its release.
+    /// Consume the press and its release. XKB modifier changes remain visible.
     Consume,
     /// Toggle the current surface's inhibitor and consume the pair. Without an
     /// inhibitor, forward the key instead.
@@ -275,9 +275,10 @@ impl State {
                 .as_ref()
                 .and_then(Resource::client)
                 .is_some_and(|client| client.get_data::<super::ClientState>().is_some());
-        let cancel = keyboard.input(self, key, state, serial, time, |data, modifiers, symbol| {
+        let filtered = keyboard.input(self, key, state, serial, time, |data, modifiers, symbol| {
+            let modifiers_changed = data.input_method.physical_modifiers != *modifiers;
             if state == KeyState::Pressed
-                || data.input_method.physical_modifiers != *modifiers
+                || modifiers_changed
                 || data.key_filter.press.is_some_and(|press| press.key == key)
             {
                 data.key_filter.cancel_press();
@@ -293,7 +294,7 @@ impl State {
             {
                 data.key_filter.intercepted.insert(key);
                 data.keyboard_trigger = None;
-                return FilterResult::Intercept(true);
+                return FilterResult::Intercept((true, modifiers_changed));
             }
             let intercepted = match state {
                 KeyState::Pressed => {
@@ -345,7 +346,7 @@ impl State {
             };
             if intercepted {
                 data.keyboard_trigger = None;
-                return FilterResult::Intercept(false);
+                return FilterResult::Intercept((false, modifiers_changed));
             }
             if state == KeyState::Pressed {
                 data.keyboard_trigger =
@@ -367,12 +368,32 @@ impl State {
                     surface.id(),
                 );
             }
-            FilterResult::<bool>::Forward
+            FilterResult::<(bool, bool)>::Forward
         });
-        if cancel == Some(true) {
-            self.cancel_window_interaction(time);
-            self.cancel_drag();
-            self.refresh_pointer(time);
+        if let Some((cancel, modifiers_changed)) = filtered {
+            if modifiers_changed {
+                // A consumed key still changes seat modifiers. Keep both the
+                // focused client and input-method grab current without key edges.
+                keyboard.advertise_modifier_state(self);
+                let grab = keyboard
+                    .with_grab(|_, grab| {
+                        grab.downcast_ref::<smithay::wayland::input_method::InputMethodKeyboardGrab>()
+                            .cloned()
+                    })
+                    .flatten();
+                if let Some(grab) = grab {
+                    grab.send_modifiers(
+                        &keyboard.keymap_file(),
+                        keyboard.modifier_state().serialized,
+                        serial,
+                    );
+                }
+            }
+            if cancel {
+                self.cancel_window_interaction(time);
+                self.cancel_drag();
+                self.refresh_pointer(time);
+            }
         }
     }
 
