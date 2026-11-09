@@ -36,7 +36,9 @@ pub(super) fn run(
     let top_id = top.id().protocol_id();
     let presses = state.buttons.len();
     let releases = state.released_buttons;
-    for (index, early) in [false, true].into_iter().enumerate() {
+    for (index, kind) in [0, 1, 2].into_iter().enumerate() {
+        let early = kind == 1;
+        let floating_point = state.pointer_position.unwrap();
         top.set_maximized();
         // The state payload precedes xdg_surface.configure. Complete the request
         // roundtrip before committing content against its acknowledgement.
@@ -77,6 +79,41 @@ pub(super) fn run(
             0xfffb_0000 + index as u32 * 2,
         );
         assert_eq!(state.pointer_surface, Some(target));
+        if kind == 2 {
+            let keys = state.keys.len();
+            let released = state.key_releases.len();
+            marker("MAX_KEYBOARD_MOVE");
+            until(connection, queue, state, |s| {
+                s.window_configurations[&top_id] == (64, 64, false)
+            });
+            queue.roundtrip(state).unwrap();
+            marker("MAX_KEYBOARD_CONFIRM");
+            until(connection, queue, state, |s| {
+                s.key_releases[released..].contains(&(target, 44))
+            });
+            present(
+                connection,
+                queue,
+                state,
+                qh,
+                surface,
+                original,
+                0xfffb_0001 + index as u32 * 2,
+            );
+            let actual = state.pointer_position.unwrap();
+            assert!(
+                (actual.0 - (floating_point.0 - 16.)).abs() <= 0.5 + 1. / 256.
+                    && (actual.1 - floating_point.1).abs() <= 0.5 + 1. / 256.,
+                "keyboard restoration changed the pointer or lost its relative move: {floating_point:?} -> {actual:?}"
+            );
+            for events in [&state.keys[keys..], &state.key_releases[released..]] {
+                assert!(!events.iter().any(|(_, code)| [65, 38, 28].contains(code)));
+            }
+            buffer.destroy();
+            pool.destroy();
+            queue.roundtrip(state).unwrap();
+            continue;
+        }
         let point = state.pointer_position.unwrap();
         let before = state.keys.len();
         marker(if early {
@@ -149,6 +186,6 @@ pub(super) fn run(
     assert_eq!(state.buttons.len(), presses);
     assert_eq!(state.released_buttons, releases);
     println!(
-        "native session: Alt-drag restores maximized windows on committed buffers, preserves the relative grab point after normal or early release, presents restored content and consumes button edges"
+        "native session: Alt-drag and Alt+F7 restore maximized windows on committed buffers, retain pointer anchors or keyboard deltas after early confirmation, present restored content and consume binding edges"
     );
 }

@@ -116,11 +116,11 @@ impl FloatingPolicy {
     }
 
     pub fn recover_windows(&mut self, server: &mut WaylandServer) {
-        if self.recovery.is_empty()
-            || server.pointer_grabbed()
-            || server.touch_grabbed()
-            || server.window_interacting()
-        {
+        if server.pointer_grabbed() || server.touch_grabbed() {
+            return;
+        }
+        self.normalize_keyboard_move(server);
+        if self.recovery.is_empty() || server.window_interacting() {
             return;
         }
         let Some(bounds) = server.output_work_area() else {
@@ -152,6 +152,35 @@ impl FloatingPolicy {
             }
             false
         });
+    }
+
+    fn normalize_keyboard_move(&self, server: &mut WaylandServer) {
+        let Some((target, KeyboardWindowOperation::Move)) = server.keyboard_window_interaction()
+        else {
+            return;
+        };
+        let window = server.window(target).unwrap();
+        if window.mode() != WindowMode::Floating || window.is_changing_mode() {
+            return;
+        }
+        let Some(bounds) = server.output_work_area() else {
+            return;
+        };
+        let current = window.location().unwrap();
+        let position = reachable_position(
+            bounds,
+            window.geometry().unwrap().size,
+            (i64::from(current.x), i64::from(current.y)).into(),
+        );
+        if position != current {
+            commands::execute(
+                server,
+                Command::KeyboardInteractionStep {
+                    target: target.clone(),
+                    delta: movement_delta(current, position),
+                },
+            );
+        }
     }
 
     pub fn dispatch_shortcuts(&mut self, server: &mut WaylandServer) -> io::Result<bool> {
@@ -231,7 +260,10 @@ impl FloatingPolicy {
                     if *id != target {
                         continue;
                     }
-                    if operation == KeyboardWindowOperation::Move {
+                    if operation == KeyboardWindowOperation::Move
+                        && server.window(&target).unwrap().mode() == WindowMode::Floating
+                        && !server.window(&target).unwrap().is_changing_mode()
+                    {
                         let window = server.window(&target).unwrap();
                         let (Some(bounds), Some(current), Some(geometry)) =
                             (self.bounds, window.location(), window.geometry())
@@ -244,16 +276,7 @@ impl FloatingPolicy {
                         )
                             .into();
                         let position = reachable_position(bounds, geometry.size, requested);
-                        let difference = |a: i32, b: i32| {
-                            (i64::from(a) - i64::from(b))
-                                .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
-                                as i32
-                        };
-                        delta = (
-                            difference(position.x, current.x),
-                            difference(position.y, current.y),
-                        )
-                            .into();
+                        delta = movement_delta(current, position);
                     }
                     changed |= commands::execute(
                         server,
@@ -310,6 +333,20 @@ impl FloatingPolicy {
         changed |= self.switching.refresh(server, &self.shortcuts);
         Ok(changed)
     }
+}
+
+fn movement_delta(
+    current: Point<i32, Logical>,
+    position: Point<i32, Logical>,
+) -> Point<i32, Logical> {
+    let difference = |a: i32, b: i32| {
+        (i64::from(a) - i64::from(b)).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    };
+    (
+        difference(position.x, current.x),
+        difference(position.y, current.y),
+    )
+        .into()
 }
 
 fn reachable_position(

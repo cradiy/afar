@@ -54,8 +54,8 @@ impl Active {
                 window.is_mapped()
                     && window.location().is_some()
                     && !window.is_minimized()
-                    && window.mode() == WindowMode::Floating
-                    && !window.is_changing_mode()
+                    && (matches!(operation, Shortcut::KeyboardStep(_))
+                        || (window.mode() == WindowMode::Floating && !window.is_changing_mode()))
                     && (!matches!(operation, Shortcut::Move(_)) || !window.is_resizing())
             })
     }

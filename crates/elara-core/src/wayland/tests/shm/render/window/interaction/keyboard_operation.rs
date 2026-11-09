@@ -82,3 +82,116 @@ fn slow_keyboard_resize_coalesces_without_ack_and_cancel_survives_older_commits(
     let _replacement = commit_size(&native, &mut client, &mut server, replacement.into(), 7, 7);
     assert!(!server.step_keyboard_window_interaction(&id, (-1, -1).into()));
 }
+
+#[test]
+fn maximized_keyboard_move_accumulates_intent_until_commit_without_capturing_or_warping_the_pointer()
+ {
+    let (mut server, mut client, native, id, _image, _events) = super::restore::maximized();
+    let pointer = server.cursor_position();
+    let count = native.events.lock().unwrap().serials.len();
+    assert!(server.begin_keyboard_window_interaction(&id, KeyboardWindowOperation::Move));
+    client.sync(&mut server);
+    assert_eq!(native.events.lock().unwrap().serials.len(), count);
+    for delta in [(16, 0), (0, 1), (64, 0)] {
+        assert!(server.step_keyboard_window_interaction(&id, delta.into()));
+    }
+    client.sync(&mut server);
+    assert_eq!(native.events.lock().unwrap().serials.len(), count + 1);
+    assert_eq!(
+        server.window(&id).unwrap().mode(),
+        crate::wayland::WindowMode::Maximized
+    );
+    assert_eq!(server.window(&id).unwrap().location(), Some((5, 7).into()));
+    assert!(!server.pointer_grabbed());
+    let _floating = commit_size(&native, &mut client, &mut server, latest(&native).0, 8, 5);
+    assert_eq!(
+        server.window(&id).unwrap().location(),
+        Some((90, 11).into())
+    );
+    assert!(server.step_keyboard_window_interaction(&id, (16, 0).into()));
+    assert_eq!(
+        server.window(&id).unwrap().location(),
+        Some((106, 11).into())
+    );
+    assert_eq!(server.cursor_position(), pointer);
+    assert!(server.finish_keyboard_window_interaction(&id));
+    assert!(!server.pointer_grabbed());
+}
+
+#[test]
+fn confirming_a_keyboard_move_before_restore_commit_preserves_its_target_across_focus_changes() {
+    let (mut server, mut client, native, id, _image, _events) = super::restore::maximized();
+    assert!(server.begin_keyboard_window_interaction(&id, KeyboardWindowOperation::Move));
+    assert!(server.step_keyboard_window_interaction(&id, (16, 2).into()));
+    client.sync(&mut server);
+    let restoring = latest(&native).0;
+    assert!(server.finish_keyboard_window_interaction(&id));
+    let (_other_native, _other_image, other) = placed(&mut client, &mut server);
+    server.set_keyboard_focus(Some(&other));
+    let _floating = commit_size(&native, &mut client, &mut server, restoring, 8, 5);
+    assert_eq!(
+        server.window(&id).unwrap().location(),
+        Some((26, 12).into())
+    );
+    assert_eq!(server.keyboard_focus(), Some(&other));
+    assert!(!server.window_interacting());
+}
+
+#[test]
+fn keyboard_move_cancellation_restores_maximization_and_the_original_floating_record() {
+    for committed in [false, true] {
+        let (mut server, mut client, native, id, _image, _events) = super::restore::maximized();
+        assert!(server.begin_keyboard_window_interaction(&id, KeyboardWindowOperation::Move));
+        assert!(server.step_keyboard_window_interaction(&id, (16, 2).into()));
+        client.sync(&mut server);
+        let restoring = latest(&native).0;
+        let _floating =
+            committed.then(|| commit_size(&native, &mut client, &mut server, restoring, 8, 5));
+        for state in [
+            smithay::backend::input::KeyState::Pressed,
+            smithay::backend::input::KeyState::Released,
+        ] {
+            keyboard::key(&mut server, 1, state, 1);
+        }
+        let _late =
+            (!committed).then(|| commit_size(&native, &mut client, &mut server, restoring, 8, 5));
+        client.sync(&mut server);
+        assert!(!server.window_interacting() && !server.pointer_grabbed());
+        assert_eq!(latest(&native).1, (40, 30));
+        let _max = commit_size(&native, &mut client, &mut server, latest(&native).0, 40, 30);
+        assert_eq!(
+            server.window(&id).unwrap().mode(),
+            crate::wayland::WindowMode::Maximized
+        );
+        native.top.unset_maximized();
+        client.sync(&mut server);
+        assert_eq!(latest(&native).1, (4, 4));
+        let _original = commit_size(&native, &mut client, &mut server, latest(&native).0, 4, 4);
+        assert_eq!(
+            server.window(&id).unwrap().location(),
+            Some((10, 10).into())
+        );
+    }
+}
+
+#[test]
+fn a_new_client_mode_retires_pending_keyboard_displacement() {
+    let (mut server, mut client, native, id, _image, _events) = super::restore::maximized();
+    assert!(server.begin_keyboard_window_interaction(&id, KeyboardWindowOperation::Move));
+    assert!(server.step_keyboard_window_interaction(&id, (16, 2).into()));
+    client.sync(&mut server);
+    let restoring = latest(&native).0;
+    native.top.set_fullscreen(None);
+    client.sync(&mut server);
+    assert!(!server.window_interacting());
+    let _late = commit_size(&native, &mut client, &mut server, restoring, 8, 5);
+    assert_eq!(
+        server.window(&id).unwrap().location(),
+        Some((10, 10).into())
+    );
+    let _full = commit_size(&native, &mut client, &mut server, latest(&native).0, 40, 30);
+    assert_eq!(
+        server.window(&id).unwrap().mode(),
+        crate::wayland::WindowMode::Fullscreen
+    );
+}

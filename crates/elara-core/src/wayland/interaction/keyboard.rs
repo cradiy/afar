@@ -13,7 +13,8 @@ impl super::super::WaylandServer {
     }
 
     /// Start an owner-authorized keyboard operation on the focused native
-    /// floating window. Pointer/touch grabs, locks and exclusive shell input
+    /// window. Moves restore maximized windows on their first direction input.
+    /// Pointer/touch grabs, locks and exclusive shell input
     /// reject admission. Resize uses the same acknowledged configure state as
     /// pointer resizing, with the top-left corner fixed.
     pub fn begin_keyboard_window_interaction(
@@ -38,7 +39,9 @@ impl super::super::WaylandServer {
                 && window.mapped
                 && !window.is_minimized()
                 && window.location.is_some()
-                && window.accepts_floating_operation()
+                && (window.accepts_floating_operation()
+                    || (operation == KeyboardWindowOperation::Move
+                        && window.accepts_maximized_move()))
         }) else {
             return false;
         };
@@ -75,6 +78,11 @@ impl super::super::WaylandServer {
                 .is_none_or(|(id, _)| id != target)
         {
             return false;
+        }
+        if self.state.interaction.as_ref().unwrap().restore.is_some()
+            && let Some(changed) = self.state.step_keyboard_restore_move(target, delta)
+        {
+            return changed;
         }
         let interaction = self.state.interaction.as_ref().unwrap();
         let window = self.state.window(target).unwrap();
@@ -118,8 +126,8 @@ impl super::super::WaylandServer {
         }
     }
 
-    /// Confirm only the operation captured for this identity. Its final resize
-    /// configure may still await the client's acknowledged buffer commit.
+    /// Confirm only the operation captured for this identity. Size or mode
+    /// changes may still await the client's acknowledged buffer commit.
     pub fn finish_keyboard_window_interaction(&mut self, target: &WindowId) -> bool {
         if self
             .state

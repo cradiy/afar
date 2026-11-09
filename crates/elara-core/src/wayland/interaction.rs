@@ -415,14 +415,14 @@ impl State {
         &mut self,
         id: &WindowId,
         geometry: Rectangle<i32, Logical>,
-        cursor: Point<f64, Logical>,
+        start: Point<f64, Logical>,
     ) {
         if let Some(interaction) = &mut self.interaction
             && interaction.window == *id
             && interaction.restore.is_some()
         {
             interaction.initial = geometry;
-            interaction.start = cursor;
+            interaction.start = start;
         }
     }
 
@@ -432,11 +432,15 @@ impl State {
             .as_ref()
             .is_some_and(|interaction| interaction.restore.is_some())
         {
-            self.pointer.clone().release_buttons(
-                self,
-                SERIAL_COUNTER.next_serial(),
-                InputTime::now(),
-            );
+            if self.pointer_interacting() {
+                self.pointer.clone().release_buttons(
+                    self,
+                    SERIAL_COUNTER.next_serial(),
+                    InputTime::now(),
+                );
+            } else {
+                self.finish_interaction();
+            }
         }
     }
 

@@ -50,9 +50,12 @@ pub(super) struct FloatingRestore {
 
 #[derive(Debug)]
 enum RestoreMove {
-    Dragging {
+    Pointer {
         fraction: Point<f64, Logical>,
         cursor: Point<f64, Logical>,
+    },
+    Keyboard {
+        delta: Point<i32, Logical>,
     },
     Cancelled(FloatingRestore),
 }
@@ -371,16 +374,32 @@ impl State {
             }
         }
         window.position_mode(geometry.size);
-        if let Some(RestoreMove::Dragging { fraction, cursor }) = restore_move {
-            let offset: Point<f64, Logical> = (
-                fraction.x * f64::from(geometry.size.w),
-                fraction.y * f64::from(geometry.size.h),
-            )
-                .into();
-            let location = (cursor - offset).to_i32_round();
+        let placement = match restore_move.as_ref() {
+            Some(RestoreMove::Pointer { fraction, cursor }) => {
+                let offset: Point<f64, Logical> = (
+                    fraction.x * f64::from(geometry.size.w),
+                    fraction.y * f64::from(geometry.size.h),
+                )
+                    .into();
+                Some(((*cursor - offset).to_i32_round(), *cursor))
+            }
+            Some(RestoreMove::Keyboard { delta }) => {
+                let origin = window.location.unwrap();
+                Some((
+                    (
+                        origin.x.saturating_add(delta.x),
+                        origin.y.saturating_add(delta.y),
+                    )
+                        .into(),
+                    (0., 0.).into(),
+                ))
+            }
+            _ => None,
+        };
+        if let Some((location, start)) = placement {
             window.place_mode(location);
             let id = window.id.clone();
-            self.commit_restored_move(&id, Rectangle::new(location, geometry.size), cursor);
+            self.commit_restored_move(&id, Rectangle::new(location, geometry.size), start);
         }
         if applies {
             self.configure_mode(&root.id(), false);
@@ -403,11 +422,15 @@ impl State {
             ((start.y - f64::from(initial.loc.y)) / f64::from(initial.size.h)).clamp(0., 1.),
         )
             .into();
+        self.begin_move_restore(id).restore_move = Some(RestoreMove::Pointer { fraction, cursor });
+    }
+
+    fn begin_move_restore(&mut self, id: &WindowId) -> &mut Transition {
         let window = self.windows.get_mut(&id.surface).unwrap();
         window.mode.maximized = false;
         window.mode.fullscreen = false;
-        // This is a continuation of the admitted grab. Do not supersede it or
-        // query the pointer while its motion callback holds the pointer lock.
+        // Continue the admitted operation without superseding it. Pointer motion
+        // also enters here while its grab holds the pointer lock.
         self.configure_mode(&id.surface, false);
         self.windows
             .get_mut(&id.surface)
@@ -416,7 +439,35 @@ impl State {
             .transition
             .as_mut()
             .unwrap()
-            .restore_move = Some(RestoreMove::Dragging { fraction, cursor });
+    }
+
+    pub(super) fn step_keyboard_restore_move(
+        &mut self,
+        id: &WindowId,
+        step: Point<i32, Logical>,
+    ) -> Option<bool> {
+        if self.window(id).unwrap().accepts_maximized_move() {
+            self.begin_move_restore(id).restore_move = Some(RestoreMove::Keyboard { delta: step });
+            return Some(true);
+        }
+        let transition = self
+            .windows
+            .get_mut(&id.surface)
+            .unwrap()
+            .mode
+            .transition
+            .as_mut()?;
+        let Some(RestoreMove::Keyboard { delta }) = &mut transition.restore_move else {
+            return None;
+        };
+        let next = (
+            delta.x.saturating_add(step.x),
+            delta.y.saturating_add(step.y),
+        )
+            .into();
+        let changed = *delta != next;
+        *delta = next;
+        Some(changed)
     }
 
     pub(super) fn update_restore_move(
@@ -424,7 +475,7 @@ impl State {
         id: &WindowId,
         location: Point<f64, Logical>,
     ) -> bool {
-        if let Some(RestoreMove::Dragging { cursor, .. }) = self
+        if let Some(RestoreMove::Pointer { cursor, .. }) = self
             .windows
             .get_mut(&id.surface)
             .unwrap()
@@ -448,7 +499,10 @@ impl State {
             .mode
             .transition
             .as_mut()
-            && matches!(transition.restore_move, Some(RestoreMove::Dragging { .. }))
+            && matches!(
+                transition.restore_move,
+                Some(RestoreMove::Pointer { .. } | RestoreMove::Keyboard { .. })
+            )
         {
             transition.restore_move = None;
         }

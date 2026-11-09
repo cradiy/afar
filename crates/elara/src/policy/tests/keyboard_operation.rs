@@ -226,3 +226,47 @@ fn lifecycle_changes_retire_held_steps_and_inhibition_applies_only_before_admiss
         assert!(!server.window_interacting());
     }
 }
+
+#[test]
+fn maximized_keyboard_moves_repeat_while_waiting_and_remain_reachable_after_commit_and_output_changes()
+ {
+    let (mut server, mut policy, mut client, window) = setup();
+    server.place_window(&window.id, (900, 100).into());
+    window.top.set_maximized();
+    client.sync(&mut server);
+    client.commit(&mut server, &window.surface, (800, 600));
+    chord(&mut server, &mut policy, &[56, 65]);
+    key(&mut server, &mut policy, 106, KeyState::Pressed);
+    assert_eq!(
+        poll(
+            &mut [PollFd::new(&policy.repeat_fd(), PollFlags::IN)],
+            Some(&Timespec::try_from(Duration::from_secs(2)).unwrap())
+        )
+        .unwrap(),
+        1
+    );
+    assert!(policy.dispatch_shortcuts(&mut server).unwrap());
+    key(&mut server, &mut policy, 106, KeyState::Released);
+    client.sync(&mut server);
+    client.commit(&mut server, &window.surface, (100, 80));
+    assert_eq!(
+        position(&server, &window),
+        (932, 100).into(),
+        "a held direction did not accumulate behind the restore commit"
+    );
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(position(&server, &window), (700, 100).into());
+    assert!(server.keyboard_window_interaction().is_some());
+    output(&mut server, (400, 300), 1.);
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(position(&server, &window), (300, 100).into());
+    assert!(server.keyboard_window_interaction().is_some());
+    chord(&mut server, &mut policy, &[29, 105]);
+    assert_eq!(position(&server, &window), (299, 100).into());
+    tap(&mut server, &mut policy, 28);
+    assert!(!server.window_interacting());
+    assert!(
+        server.cursor_position().is_none(),
+        "keyboard-only movement created a pointer"
+    );
+}

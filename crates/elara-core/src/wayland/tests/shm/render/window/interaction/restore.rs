@@ -1,7 +1,7 @@
 use super::*;
 use crate::wayland::WindowMode;
 
-fn maximized() -> (
+pub(super) fn maximized() -> (
     WaylandServer,
     TestClient,
     Native,
@@ -196,22 +196,32 @@ fn a_standard_client_move_uses_the_same_restore_plan_and_new_modes_retire_its_an
 
 #[test]
 fn output_loss_retires_live_restore_capture_and_late_buffer_commits_cannot_replay_its_placement() {
-    let (mut server, mut client, native, id, _image, _events) = maximized();
-    start(&mut server, &id);
-    motion(&mut server, 25., 23.);
-    client.sync(&mut server);
-    let restoring = latest(&native).0;
-    server.remove_output();
-    client.sync(&mut server);
-    assert!(!server.window_interacting() && !server.pointer_grabbed());
-    let barrier = latest(&native).0;
-    let _late = commit_size(&native, &mut client, &mut server, restoring, 8, 5);
-    let _floating = commit_size(&native, &mut client, &mut server, barrier, 4, 4);
-    assert_eq!(
-        server.window(&id).unwrap().location(),
-        Some((10, 10).into())
-    );
-    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Floating);
+    for keyboard in [false, true] {
+        let (mut server, mut client, native, id, _image, _events) = maximized();
+        if keyboard {
+            assert!(server.begin_keyboard_window_interaction(
+                &id,
+                crate::wayland::KeyboardWindowOperation::Move
+            ));
+            assert!(server.step_keyboard_window_interaction(&id, (16, 2).into()));
+        } else {
+            start(&mut server, &id);
+            motion(&mut server, 25., 23.);
+        }
+        client.sync(&mut server);
+        let restoring = latest(&native).0;
+        server.remove_output();
+        client.sync(&mut server);
+        assert!(!server.window_interacting() && !server.pointer_grabbed());
+        let barrier = latest(&native).0;
+        let _late = commit_size(&native, &mut client, &mut server, restoring, 8, 5);
+        let _floating = commit_size(&native, &mut client, &mut server, barrier, 4, 4);
+        assert_eq!(
+            server.window(&id).unwrap().location(),
+            Some((10, 10).into())
+        );
+        assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Floating);
+    }
 }
 
 #[test]
