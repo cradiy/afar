@@ -100,6 +100,10 @@ impl Drop for Frame {
 struct RenderFence(Arc<AtomicBool>);
 
 impl Fence for RenderFence {
+    fn completion_result(&self, _: Option<BorrowedFd<'_>>) -> std::io::Result<()> {
+        Ok(())
+    }
+
     fn is_signaled(&self) -> bool {
         self.0.load(Ordering::SeqCst)
     }

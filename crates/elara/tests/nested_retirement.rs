@@ -16,18 +16,18 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 mod session {
     include!("../src/session.rs");
 
-    pub(super) fn verify() {
-        use smithay::{
-            backend::renderer::{damage::Error, gles::GlesError},
-            reexports::wayland_server::Resource,
-        };
-
+    fn create() -> (
+        EventLoop<'static, Session>,
+        Session,
+        crate::client::Client,
+        smithay::backend::winit::WinitEventLoop,
+    ) {
         let event_loop = EventLoop::<Session>::try_new().unwrap();
         let handle = event_loop.handle();
         let mut server = WaylandServer::new().unwrap();
         let policy = crate::policy::FloatingPolicy::new(&mut server).unwrap();
-        let mut client = crate::client::Client::new(&mut server);
-        let (output, _events) = NestedOutput::new(
+        let client = crate::client::Client::new(&mut server);
+        let (output, events) = NestedOutput::new(
             WindowAttributes::default()
                 .with_title("Elara nested retirement regression")
                 .with_surface_size(PhysicalSize::new(128, 96)),
@@ -37,7 +37,7 @@ mod session {
             Ok(PostAction::Continue)
         });
         let registration = handle.register_dispatcher(wayland.clone()).unwrap();
-        let mut session = Session {
+        let session = Session {
             handle,
             signal: event_loop.get_signal(),
             in_flight: None,
@@ -55,6 +55,16 @@ mod session {
             schedule: OutputSchedule::new(),
             output,
         };
+        (event_loop, session, client, events)
+    }
+
+    pub(super) fn verify() {
+        use smithay::{
+            backend::renderer::{damage::Error, gles::GlesError},
+            reexports::wayland_server::Resource,
+        };
+
+        let (event_loop, mut session, mut client, _events) = create();
         let elements = {
             let mut source = session.wayland.as_source_mut();
             let server = source.server_mut();
@@ -97,6 +107,119 @@ mod session {
             "nested retirement: a missing completion point retains the destroyed surface's buffer until renderer quiescence and releases it once"
         );
     }
+
+    #[derive(Debug)]
+    struct FailedFence(SyncPoint);
+
+    impl smithay::backend::renderer::sync::Fence for FailedFence {
+        fn is_signaled(&self) -> bool {
+            self.0.is_reached()
+        }
+        fn wait(&self) -> std::result::Result<(), smithay::backend::renderer::sync::Interrupted> {
+            self.0.wait()
+        }
+        fn is_exportable(&self) -> bool {
+            self.0.is_exportable()
+        }
+        fn export(&self) -> Option<std::os::fd::OwnedFd> {
+            self.0.export()
+        }
+        fn completion_result(&self, native: Option<std::os::fd::BorrowedFd<'_>>) -> io::Result<()> {
+            // Retire real GLES work, then inject an execution failure at the
+            // result boundary rather than resetting the guest's graphics device.
+            self.0.completion_result(native)?;
+            Err(io::Error::from_raw_os_error(
+                rustix::io::Errno::IO.raw_os_error(),
+            ))
+        }
+    }
+
+    pub(super) fn failed_completion() {
+        use smithay::reexports::wayland_server::Resource;
+        use std::time::Instant;
+
+        let (mut event_loop, mut session, mut client, _events) = create();
+        client.request_frame(session.wayland.as_source_mut().server_mut());
+        let (id, elements) = {
+            let mut source = session.wayland.as_source_mut();
+            let server = source.server_mut();
+            let id = server.surfaces().next().unwrap().id();
+            let element = server
+                .surface_render_element(&id, session.output.renderer(), (0., 0.).into())
+                .unwrap()
+                .unwrap();
+            (id, vec![SceneElement::Surface(element)])
+        };
+        let queued = session
+            .output
+            .render(&elements, Color32F::new(0., 0., 0., 1.))
+            .unwrap()
+            .unwrap();
+        assert!(queued.submitted);
+        let callbacks = session
+            .wayland
+            .as_source_ref()
+            .server()
+            .capture_frame_callbacks(&id, &queued.states);
+        assert!(session.schedule.begin_frame());
+        session
+            .retain_frame(
+                FailedFence(queued.sync.clone()).into(),
+                Frame {
+                    _elements: elements,
+                    callbacks: vec![callbacks],
+                    visibility: None,
+                    submitted: true,
+                },
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while session.failure.is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "failed execution advanced as a successful frame"
+            );
+            event_loop
+                .dispatch(Duration::from_millis(20), &mut session)
+                .unwrap();
+        }
+        assert_eq!(
+            session
+                .failure
+                .as_ref()
+                .unwrap()
+                .downcast_ref::<io::Error>()
+                .unwrap()
+                .raw_os_error(),
+            Some(rustix::io::Errno::IO.raw_os_error())
+        );
+        assert!(session.closing);
+        assert!(session.in_flight.is_none());
+        client.sync(session.wayland.as_source_mut().server_mut());
+        assert_eq!(
+            client.frames(),
+            0,
+            "failed work sent a success pacing callback"
+        );
+        assert!(queued.sync.is_reached());
+        // Cancelling the failed snapshot leaves the real client's callback
+        // pending; a later successful presentation can still acknowledge it.
+        {
+            let mut source = session.wayland.as_source_mut();
+            let server = source.server_mut();
+            let callbacks = server.capture_frame_callbacks(&id, &queued.states);
+            assert_eq!(server.send_frame_callbacks(callbacks, Duration::ZERO), 1);
+            client.sync(server);
+            assert_eq!(client.frames(), 1);
+            client.destroy_surface(server);
+            assert_eq!(client.releases(), 1);
+        }
+        drop(session);
+        drop(event_loop);
+        println!(
+            "nested retirement: failed GPU execution retires its resources, closes the session and leaves pacing unacknowledged"
+        );
+    }
 }
 
 fn main() -> ExitCode {
@@ -108,6 +231,16 @@ fn main() -> ExitCode {
     // Keep the production entry point in this binary's reachability graph; the
     // regression below exercises its private frame failure and retirement paths.
     let _ = session::run;
-    session::verify();
+    if std::env::var_os("ELARA_NESTED_FAILED_COMPLETION_TEST").is_some() {
+        session::failed_completion();
+    } else {
+        session::verify();
+        // Winit permits only one event loop per process, including after drop.
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("ELARA_NESTED_FAILED_COMPLETION_TEST", "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed-completion regression: {status}");
+    }
     ExitCode::SUCCESS
 }

@@ -26,7 +26,10 @@ fn gpu_complete(
         .handle()
         .insert_source(
             FrameCompletion::new(sync, frame).unwrap(),
-            |frame, _, observed| observed.ready = Some(frame),
+            |(frame, result), _, observed| {
+                result.unwrap();
+                observed.ready = Some(frame);
+            },
         )
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);

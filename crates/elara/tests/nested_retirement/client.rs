@@ -19,6 +19,7 @@ struct Probe {
     shm: Option<wl_shm::WlShm>,
     done: bool,
     releases: usize,
+    frames: usize,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
@@ -42,16 +43,20 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
         }
     }
 }
-impl Dispatch<wl_callback::WlCallback, ()> for Probe {
+impl Dispatch<wl_callback::WlCallback, bool> for Probe {
     fn event(
         state: &mut Self,
         _: &wl_callback::WlCallback,
         _: wl_callback::Event,
-        _: &(),
+        frame: &bool,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        state.done = true;
+        if *frame {
+            state.frames += 1;
+        } else {
+            state.done = true;
+        }
     }
 }
 impl Dispatch<wl_buffer::WlBuffer, ()> for Probe {
@@ -126,7 +131,7 @@ impl Client {
 
     pub(super) fn sync(&mut self, server: &mut WaylandServer) {
         self.probe.done = false;
-        self.connection.display().sync(&self.queue.handle(), ());
+        self.connection.display().sync(&self.queue.handle(), false);
         while !self.probe.done {
             self.connection.flush().unwrap();
             server.dispatch().unwrap();
@@ -138,6 +143,17 @@ impl Client {
     pub(super) fn destroy_surface(&mut self, server: &mut WaylandServer) {
         self.surface.take().unwrap().destroy();
         self.sync(server);
+    }
+
+    pub(super) fn request_frame(&mut self, server: &mut WaylandServer) {
+        let surface = self.surface.as_ref().unwrap();
+        surface.frame(&self.queue.handle(), true);
+        surface.commit();
+        self.sync(server);
+    }
+
+    pub(super) fn frames(&self) -> usize {
+        self.probe.frames
     }
 
     pub(super) fn releases(&self) -> usize {

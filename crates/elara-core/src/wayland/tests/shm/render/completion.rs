@@ -20,6 +20,10 @@ struct TestFence {
 }
 
 impl Fence for TestFence {
+    fn completion_result(&self, _: Option<std::os::fd::BorrowedFd<'_>>) -> std::io::Result<()> {
+        Ok(())
+    }
+
     fn is_signaled(&self) -> bool {
         let mut fds = [PollFd::new(&self.fd, PollFlags::IN)];
         poll(&mut fds, Some(&Timespec::default())).unwrap() != 0
@@ -83,12 +87,27 @@ fn read_release(client: &mut TestClient) {
 struct LostBackendFence {
     fd: Arc<OwnedFd>,
     queries: Arc<AtomicUsize>,
+    failure: Option<i32>,
+    signaled: bool,
 }
 
 impl Fence for LostBackendFence {
+    fn completion_result(
+        &self,
+        native: Option<std::os::fd::BorrowedFd<'_>>,
+    ) -> std::io::Result<()> {
+        assert!(
+            native.is_some(),
+            "completion must retain the exported native fd"
+        );
+        self.failure.map_or(Ok(()), |error| {
+            Err(std::io::Error::from_raw_os_error(error))
+        })
+    }
+
     fn is_signaled(&self) -> bool {
         self.queries.fetch_add(1, Ordering::Relaxed);
-        false
+        self.signaled
     }
 
     fn wait(&self) -> Result<(), Interrupted> {
@@ -105,7 +124,15 @@ impl Fence for LostBackendFence {
 }
 
 #[test]
-fn native_completion_survives_backend_loss_and_flushes_buffer_release_without_new_requests() {
+fn native_completion_preserves_execution_result_after_backend_loss_and_flushes_buffer_release() {
+    for signaled in [false, true] {
+        for failure in [None, Some(rustix::io::Errno::IO.raw_os_error())] {
+            completion_after_backend_loss(failure, signaled);
+        }
+    }
+}
+
+fn completion_after_backend_loss(failure: Option<i32>, signaled: bool) {
     let mut server = WaylandServer::new().unwrap();
     let mut client = TestClient::connect(&mut server);
     let surface = client.create_surface();
@@ -124,8 +151,13 @@ fn native_completion_survives_backend_loss_and_flushes_buffer_release_without_ne
     let sync: SyncPoint = LostBackendFence {
         fd: signal_fd.clone(),
         queries: queries.clone(),
+        failure,
+        signaled,
     }
     .into();
+    if signaled {
+        signal(&signal_fd);
+    }
     let observed = sync.clone();
     let completion = FrameCompletion::new(sync, elements).unwrap();
     let queued_queries = queries.load(Ordering::Relaxed);
@@ -139,7 +171,8 @@ fn native_completion_survives_backend_loss_and_flushes_buffer_release_without_ne
     let owner = std::thread::current().id();
     event_loop
         .handle()
-        .insert_source(completion, move |resources, _, count| {
+        .insert_source(completion, move |(resources, result), _, count| {
+            assert_eq!(result.err().and_then(|error| error.raw_os_error()), failure);
             assert_eq!(std::thread::current().id(), owner);
             assert!(
                 observed.is_reached(),
@@ -152,12 +185,14 @@ fn native_completion_survives_backend_loss_and_flushes_buffer_release_without_ne
         })
         .unwrap();
     let mut completions = 0;
-    event_loop
-        .dispatch(Duration::ZERO, &mut completions)
-        .unwrap();
-    assert_eq!(completions, 0);
-    assert_eq!(buffer.releases(), 0);
-    signal(&signal_fd);
+    if !signaled {
+        event_loop
+            .dispatch(Duration::ZERO, &mut completions)
+            .unwrap();
+        assert_eq!(completions, 0);
+        assert_eq!(buffer.releases(), 0);
+        signal(&signal_fd);
+    }
     event_loop
         .dispatch(Duration::from_secs(2), &mut completions)
         .unwrap();
@@ -183,7 +218,8 @@ fn already_completed_frames_deliver_non_send_resources_once_on_the_owner_thread(
         .handle()
         .insert_source(
             FrameCompletion::new(SyncPoint::signaled(), payload).unwrap(),
-            |resources, _, count| {
+            |(resources, result), _, count| {
+                result.unwrap();
                 resources.set(true);
                 *count += 1;
             },

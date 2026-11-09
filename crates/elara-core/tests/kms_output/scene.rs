@@ -231,9 +231,13 @@ pub(super) fn gpu_complete(
 ) -> DirectFrame {
     event_loop
         .handle()
-        .insert_source(frame.completion().unwrap(), |frame, _, observed| {
-            observed.direct_ready = Some(frame)
-        })
+        .insert_source(
+            frame.completion().unwrap(),
+            |(frame, result), _, observed| {
+                result.unwrap();
+                observed.direct_ready = Some(frame)
+            },
+        )
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while observed.direct_ready.is_none() {

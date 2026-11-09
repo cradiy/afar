@@ -48,25 +48,32 @@ impl Session {
                 return Err(io::Error::other(message).into());
             }
         };
-        match self.handle.insert_source(completion, |frame, _, session| {
-            assert!(session.flight.take().is_some());
-            let graphics = session.device.as_ref().unwrap().graphics.clone();
-            if session.device.as_ref().unwrap().state != DeviceState::Connected {
-                drop(frame);
-                session.redraw_ping.ping();
-                return;
-            }
-            let progress = graphics.as_source_mut().device_mut().gpu_ready(frame);
-            match progress {
-                Ok(progress) => {
-                    let waiting = std::mem::take(&mut session.render_waiting);
-                    if progress.redraw || waiting {
-                        session.queue_render();
-                    }
+        match self
+            .handle
+            .insert_source(completion, |(frame, result), _, session| {
+                assert!(session.flight.take().is_some());
+                let graphics = session.device.as_ref().unwrap().graphics.clone();
+                if session.device.as_ref().unwrap().state != DeviceState::Connected {
+                    drop(frame);
+                    session.redraw_ping.ping();
+                    return;
                 }
-                Err(error) => session.graphics_failed(error.into()),
-            }
-        }) {
+                if let Err(error) = result {
+                    drop(frame);
+                    session.graphics_failed(error.into());
+                    return;
+                }
+                let progress = graphics.as_source_mut().device_mut().gpu_ready(frame);
+                match progress {
+                    Ok(progress) => {
+                        let waiting = std::mem::take(&mut session.render_waiting);
+                        if progress.redraw || waiting {
+                            session.queue_render();
+                        }
+                    }
+                    Err(error) => session.graphics_failed(error.into()),
+                }
+            }) {
             Ok(token) => self.flight = Some(token),
             Err(error) => {
                 self.failed_frame = Some(FailedFrame::Completion(Box::new(error.inserted)));

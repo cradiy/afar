@@ -98,8 +98,9 @@ impl<T> std::error::Error for UnexportableFrame<T> {}
 /// A one-shot completion source owning one frame's resources. Normal completion
 /// never waits: a native fd wakes Calloop, or an already finished frame uses its
 /// lifecycle event. There is no retained queue or polling timer.
-/// The callback returns resources safe to retire; it does not establish that
-/// rendering succeeded or that the host presented the frame.
+/// The callback returns resources safe to retire together with the execution
+/// result. A failed result must not advance presentation or frame pacing.
+/// Successful execution does not establish host presentation.
 ///
 /// Keep the source alive across output removal until completion. Cancelling or
 /// dropping a pending source drains its GPU work before releasing resources;
@@ -117,12 +118,13 @@ impl<T> FrameCompletion<T> {
             native: None,
             resources: Some(resources),
         };
-        if !frame.sync.is_reached() {
-            match frame.sync.export() {
-                Some(fd) => frame.native = Some(Arc::new(fd)),
-                None if frame.sync.is_reached() => {}
-                None => return Err(UnexportableFrame { frame }),
-            }
+        // Even an already signaled native fence may carry an execution error.
+        // Keep its fd so result inspection survives backend/device loss.
+        if frame.sync.is_exportable() {
+            frame.native = frame.sync.export().map(Arc::new);
+        }
+        if frame.native.is_none() && !frame.sync.is_reached() {
+            return Err(UnexportableFrame { frame });
         }
         Ok(Self {
             fence: frame
@@ -136,7 +138,7 @@ impl<T> FrameCompletion<T> {
 }
 
 impl<T> EventSource for FrameCompletion<T> {
-    type Event = T;
+    type Event = (T, io::Result<()>);
     type Metadata = ();
     type Ret = ();
     type Error = io::Error;
@@ -159,20 +161,19 @@ impl<T> EventSource for FrameCompletion<T> {
                 if !events.contains(PollFlags::IN) {
                     return Err(io::Error::other("native fence woke without completion"));
                 }
-                let resources = frame
-                    .take()
-                    .expect("completion is delivered once")
-                    .take_resources();
-                callback(resources, &mut ());
+                let frame = frame.take().expect("completion is delivered once");
+                let result = frame
+                    .sync
+                    .completion_result(frame.native.as_ref().map(|fd| fd.as_fd()));
+                let resources = frame.take_resources();
+                callback((resources, result), &mut ());
                 Ok(PostAction::Remove)
             })
         } else if self.ready_token == Some(token) {
-            let resources = self
-                .frame
-                .take()
-                .expect("completion is delivered once")
-                .take_resources();
-            callback(resources, &mut ());
+            let frame = self.frame.take().expect("completion is delivered once");
+            let result = frame.sync.completion_result(None);
+            let resources = frame.take_resources();
+            callback((resources, result), &mut ());
             Ok(PostAction::Remove)
         } else {
             Ok(PostAction::Continue)

@@ -35,7 +35,8 @@ fn complete<T: 'static>(event_loop: &mut EventLoop<LoopState>, sync: SyncPoint, 
         .handle()
         .insert_source(
             FrameCompletion::new(sync, resources).unwrap(),
-            |resources, _, state| {
+            |(resources, result), _, state| {
+                result.unwrap();
                 drop(resources);
                 state.retired += 1;
                 if state.schedule.complete_frame() {

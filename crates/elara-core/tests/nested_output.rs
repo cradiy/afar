@@ -515,7 +515,8 @@ fn retire_scene(
         .handle()
         .insert_source(
             FrameCompletion::new(sync, elements).unwrap(),
-            |resources, _, runtime| {
+            |(resources, result), _, runtime| {
+                result.unwrap();
                 assert!(runtime.completed_scene.replace(resources).is_none());
                 if runtime.schedule.complete_frame() {
                     runtime.output.window().request_redraw();

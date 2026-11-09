@@ -453,8 +453,9 @@ impl Session {
         };
         match self
             .handle
-            .insert_source(completion, |frame, _, session| session.frame_ready(frame))
-        {
+            .insert_source(completion, |(frame, result), _, session| {
+                session.frame_ready(frame, result)
+            }) {
             Ok(token) => self.in_flight = Some(token),
             Err(error) => {
                 self.failed_frame = Some(FailedFrame::Registered(error.inserted));
@@ -464,11 +465,15 @@ impl Session {
         Ok(())
     }
 
-    fn frame_ready(&mut self, frame: Frame) {
+    fn frame_ready(&mut self, frame: Frame, result: io::Result<()>) {
         assert!(
             self.in_flight.take().is_some(),
             "one admitted frame owns its completion source"
         );
+        if let Err(error) = result {
+            self.fail(error.into());
+            return;
+        }
         if !self.closing {
             if let Some(visibility) = frame.visibility {
                 let result = {
