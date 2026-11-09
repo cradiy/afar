@@ -93,10 +93,12 @@ impl std::error::Error for GbmOutputError {
 
 impl GbmOutputError {
     /// Retain both the target frame and scene until this signals after a failed
-    /// draw. Without a completion point, quiesce the renderer before retirement.
-    pub fn completion_sync(&self) -> Option<&SyncPoint> {
+    /// draw. Export/bind failures precede drawing and are already complete.
+    /// Without a completion point, quiesce the renderer before retirement.
+    pub fn completion_sync(&self) -> Option<SyncPoint> {
         match self {
-            Self::Render(DamageError::RenderingAborted { sync, .. }) => Some(sync),
+            Self::Render(DamageError::RenderingAborted { sync, .. }) => Some(sync.clone()),
+            Self::Export(_) | Self::Bind(_) => Some(SyncPoint::signaled()),
             _ => None,
         }
     }
@@ -218,7 +220,7 @@ impl GbmOutput {
         geometry: OutputGeometry,
     ) -> Result<Self, GbmOutputError> {
         let surface = kms.surface(output).map_err(GbmOutputError::Kms)?;
-        if graphics.allocator().device() != &kms.device_fd() {
+        if graphics.allocator().device() != &kms.device_fd().device_fd() {
             return Err(GbmOutputError::DeviceMismatch);
         }
         let (width, height) = surface.pending_mode().size();
@@ -287,7 +289,7 @@ impl GbmOutput {
             .map_err(GbmOutputError::Allocate)?
             .ok_or(GbmOutputError::BuffersBusy)?;
         if slot.userdata().get::<CachedFramebuffer>().is_none() {
-            let device = FramebufferDevice(kms.device_fd());
+            let device = FramebufferDevice(kms.device_fd().device_fd());
             let flags = if Buffer::format(&*slot).modifier
                 == smithay::backend::allocator::Modifier::Invalid
             {
@@ -369,7 +371,7 @@ impl GbmOutput {
             Ok(rendered) => frame.sync = rendered.sync.clone(),
             Err(error) => {
                 if let Some(sync) = error.completion_sync() {
-                    frame.sync = sync.clone();
+                    frame.sync = sync;
                 }
                 self.invalidate();
             }

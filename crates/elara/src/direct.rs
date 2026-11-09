@@ -14,7 +14,7 @@ use elara_core::{
     wayland::{OutputDescription, WaylandServer, WaylandSource, XWaylandEvent, XWaylandOptions},
 };
 use smithay::backend::{
-    drm::{DrmNode, NodeType},
+    drm::{DrmDeviceFd, DrmNode, NodeType},
     session::Event as SeatEvent,
 };
 
@@ -46,6 +46,7 @@ struct Device {
     discovery_token: RegistrationToken,
     output: Option<(KmsOutputId, OutputDescription)>,
     state: DeviceState,
+    fd: DrmDeviceFd,
 }
 
 enum FailedFrame {

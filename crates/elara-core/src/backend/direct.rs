@@ -242,7 +242,7 @@ impl DirectOutput {
                     server.capture_scene_fifo(),
                 ),
                 Err(error) => {
-                    let sync = error.completion_sync().cloned();
+                    let sync = error.completion_sync();
                     (Err(error), sync, Vec::new(), None, None, None)
                 }
             };

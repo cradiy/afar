@@ -855,7 +855,9 @@ fn main() {
         .env("XDG_STATE_HOME", directory.path().join("state"))
         .stdin(Stdio::null())
         .stderr(Stdio::from(File::create(&error_path).unwrap()));
-    if let Some(executable) = std::env::var_os("ELARA_NATIVE_INPUT_METHOD") {
+    if let Some(executable) = std::env::var_os("ELARA_NATIVE_INPUT_METHOD")
+        && std::env::var("ELARA_NATIVE_GPU_STRESS").as_deref() != Ok("1")
+    {
         command
             .env("WAYLAND_DEBUG", "client")
             .arg("--input-method")
@@ -992,6 +994,18 @@ fn main() {
     println!(
         "native session: presentation feedback follows completed flips, including unchanged content"
     );
+    if std::env::var("ELARA_NATIVE_GPU_STRESS").as_deref() == Ok("1") {
+        gpu_lifecycle::stress(
+            &connection,
+            &mut queue,
+            &mut state,
+            &qh,
+            &windows[1].0,
+            &wayland_socket,
+        );
+        shutdown(&mut child, broker, &wayland_socket, &error_path);
+        return;
+    }
     dialog::run(
         &connection,
         &mut queue,
@@ -1256,6 +1270,15 @@ fn main() {
             &wayland_socket,
         );
     }
+    shutdown(&mut child, broker, &wayland_socket, &error_path);
+}
+
+fn shutdown(
+    child: &mut ChildGuard,
+    broker: thread::JoinHandle<()>,
+    wayland_socket: &std::path::Path,
+    error_path: &std::path::Path,
+) {
     rustix::process::kill_process(
         rustix::process::Pid::from_raw(child.0.id() as i32).unwrap(),
         rustix::process::Signal::TERM,
@@ -1276,7 +1299,10 @@ fn main() {
         );
         thread::sleep(Duration::from_millis(10));
     }
-    let error = std::fs::read_to_string(&error_path).unwrap();
+    let error = std::fs::read_to_string(error_path).unwrap();
+    if std::env::var("ELARA_NATIVE_GPU_STRESS").as_deref() == Ok("1") {
+        eprintln!("native GPU stress compositor diagnostics:\n{error}");
+    }
     if std::env::var_os("ELARA_NATIVE_INPUT_METHOD").is_none()
         && std::env::var("ELARA_NATIVE_REMOVE_GPU").as_deref() != Ok("1")
     {
@@ -1288,6 +1314,6 @@ fn main() {
     );
     broker.join().unwrap();
     println!(
-        "native session: KMS presentation, input, policy, surface and named cursors, VT resume and lease retirement passed"
+        "native session: clean shutdown retires clients, the listening socket and all device leases"
     );
 }

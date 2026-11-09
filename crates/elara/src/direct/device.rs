@@ -78,6 +78,7 @@ impl Session {
         path: PathBuf,
     ) -> Result<()> {
         let (probe, discovery, graphics) = probes.open_device(&mut self.seat, device_id, &path)?;
+        let fd = graphics.device().kms().device_fd().clone();
         let graphics = Dispatcher::new(graphics, |event, device, session: &mut Session| {
             if session.closing
                 || session
@@ -155,6 +156,7 @@ impl Session {
             discovery_token,
             output: None,
             state: DeviceState::Connected,
+            fd,
         });
         let device = self.device.as_ref().unwrap();
         let mut graphics = device.graphics.as_source_mut();
@@ -224,6 +226,31 @@ impl Session {
                 return;
             }
             cause = current.source();
+        }
+        // EGL may lose the device errno. Probe the owned fd without borrowing
+        // the currently dispatched graphics source. Unfenced frames still need
+        // fatal-path quiescence before their resources can be retired.
+        if self.failed_frame.is_none()
+            && let Some(device) = &self.device
+            && device.state == DeviceState::Connected
+        {
+            use smithay::reexports::drm::{Device as _, DriverCapability};
+            match device
+                .fd
+                .get_driver_capability(DriverCapability::MonotonicTimestamp)
+            {
+                Err(probe)
+                    if probe.raw_os_error() == Some(rustix::io::Errno::NODEV.raw_os_error()) =>
+                {
+                    eprintln!(
+                        "Selected DRM device disappeared during a graphics operation: {error}"
+                    );
+                    self.request_detach();
+                    return;
+                }
+                Err(probe) => eprintln!("Cannot probe DRM device after graphics failure: {probe}"),
+                Ok(_) => (),
+            }
         }
         self.fail(error);
     }

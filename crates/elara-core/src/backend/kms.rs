@@ -194,8 +194,10 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
             .ok_or(KmsError::UnknownOutput)
     }
 
-    pub(super) fn device_fd(&self) -> DeviceFd {
-        self.drm.device_fd().device_fd()
+    /// Borrows the opened DRM instance; clones share its master lease. This
+    /// stays tied to the original device even if its card path is reused.
+    pub fn device_fd(&self) -> &DrmDeviceFd {
+        self.drm.device_fd()
     }
 
     pub(super) fn probe(&self) -> &DrmProbe {

@@ -1,5 +1,72 @@
 use super::*;
 
+pub(super) fn stress(
+    connection: &Connection,
+    queue: &mut EventQueue<Probe>,
+    state: &mut Probe,
+    qh: &QueueHandle<Probe>,
+    surface: &wl_surface::WlSurface,
+    socket: &std::path::Path,
+) {
+    let mut gpu = gpu_buffer::Client::new(socket, state.diagnostic.clone());
+    let mut sync = gpu
+        .explicit_sync(&std::path::Path::new("/dev/dri").join(primary_node().file_name().unwrap()));
+    let blocked_frames = gpu.block_acquire(&sync);
+    for round in 0..32 {
+        let node = primary_node();
+        let _old_fd =
+            File::open(std::path::Path::new("/dev/dri").join(node.file_name().unwrap())).unwrap();
+        let generation = state.output_generation;
+        for _ in 0..4 {
+            surface.frame(qh, ());
+            surface.damage_buffer(0, 0, 64, 64);
+            surface.commit();
+        }
+        connection.flush().unwrap();
+        println!("native GPU stress: removing round {round}");
+        std::fs::write(node.join("device/remove"), b"1\n").unwrap();
+        until(connection, queue, state, |state| {
+            state.output_global.is_none()
+        });
+        queue
+            .roundtrip(state)
+            .unwrap_or_else(|error| client_failed(state, error));
+        if round == 1 {
+            sync.destroy_protocol_timelines();
+            gpu.unmap_headless();
+        }
+        let frames = state.frames;
+        let tag = 80_000 + round;
+        surface.frame(qh, ());
+        state
+            .presentation
+            .as_ref()
+            .unwrap()
+            .feedback(surface, qh, tag);
+        surface.commit();
+        queue
+            .roundtrip(state)
+            .unwrap_or_else(|error| client_failed(state, error));
+        assert_eq!(state.frames, frames);
+        assert!(!state.presented.contains_key(&tag));
+        std::fs::write("/sys/bus/pci/rescan", b"1\n").unwrap();
+        until(connection, queue, state, |state| {
+            state.output_generation > generation
+                && state.output_mode.is_some()
+                && state.presented.contains_key(&tag)
+                && state.frames > frames
+        });
+        let node = std::path::Path::new("/dev/dri").join(primary_node().file_name().unwrap());
+        if round == 0 {
+            gpu.resume_acquire(&mut sync, &node, blocked_frames);
+        } else if round == 1 {
+            sync.rebind(&node);
+            until(connection, queue, state, |_| sync.released() == 1);
+        }
+        println!("native GPU stress: round {round} restored output and presented retained content");
+    }
+}
+
 pub(super) fn run(
     connection: &Connection,
     queue: &mut EventQueue<Probe>,
