@@ -1,6 +1,40 @@
 use super::*;
 
 #[test]
+fn a_named_pipe_is_rejected_without_waiting_for_a_writer() {
+    use rustix::fs::{CWD, Mode, OFlags, mkfifoat, open};
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.kdl");
+    mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+    let selection = FileSelection::resolve(Some(path.clone())).unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let worker = thread::spawn(move || sender.send(selection.load()).unwrap());
+    let result = receiver.recv_timeout(Duration::from_secs(1));
+    if result.is_err() {
+        // Release a regressed blocking open before joining the owned worker.
+        drop(open(&path, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty()).unwrap());
+    }
+    worker.join().unwrap();
+    let error = result
+        .expect("configuration loading waited for a FIFO writer")
+        .unwrap_err();
+    assert!(error.message.contains("regular file"), "{error}");
+
+    std::fs::remove_file(&path).unwrap();
+    let target = directory.path().join("settings.kdl");
+    std::fs::write(&target, "keyboard { operation { fine-step 3; } }").unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    let settings = FileSelection::resolve(Some(path))
+        .unwrap()
+        .load()
+        .unwrap()
+        .unwrap();
+    assert_eq!(settings.steps.fine, 3);
+}
+
+#[test]
 fn invalid_kdl_and_semantic_errors_reject_the_complete_candidate_with_locations() {
     for source in [
         "bindings { bind \"Super+Q\" { window.close; }",

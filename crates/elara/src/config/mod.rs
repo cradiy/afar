@@ -481,10 +481,19 @@ impl FileSelection {
     }
     pub fn load(&self) -> Result<Option<Settings>, Error> {
         let read = || -> io::Result<String> {
+            use rustix::fs::{Mode, OFlags, open};
+
+            // A FIFO replacement must not block before its file type can be checked.
+            let file = File::from(open(
+                &self.path,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+            )?);
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::other("configuration must be a regular file"));
+            }
             let mut contents = String::new();
-            File::open(&self.path)?
-                .take(MAX_FILE_SIZE + 1)
-                .read_to_string(&mut contents)?;
+            file.take(MAX_FILE_SIZE + 1).read_to_string(&mut contents)?;
             if contents.len() as u64 > MAX_FILE_SIZE {
                 return Err(io::Error::other("configuration exceeds 1 MiB"));
             }
