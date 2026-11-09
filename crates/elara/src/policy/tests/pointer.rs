@@ -200,3 +200,51 @@ fn modifier_drag_uses_the_clicked_windows_inhibition_after_focus_changes() {
         "a desktop drag leaked a button edge to the target"
     );
 }
+
+#[test]
+fn modifier_move_restores_maximized_windows_but_modifier_resize_preserves_their_mode() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = FloatingPolicy::new(&mut server).unwrap();
+    output(&mut server, (800, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let window = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    window.top.set_maximized();
+    client.sync(&mut server);
+    client.commit(&mut server, &window.surface, (800, 600));
+    let _pointer = client
+        .probe
+        .seat
+        .as_ref()
+        .unwrap()
+        .get_pointer(&client.queue.handle(), ());
+    client.sync(&mut server);
+    server.pointer_motion((400., 300.).into(), InputTime::now());
+    alt(&mut server, KeyState::Pressed);
+    assert!(!press(&mut server, 0x111));
+    server.pointer_button(0x111, ButtonState::Released, InputTime::now());
+    assert_eq!(
+        server.window(&window.id).unwrap().mode(),
+        WindowMode::Maximized
+    );
+    assert!(press(&mut server, 0x110));
+    server.pointer_motion((420., 320.).into(), InputTime::now());
+    client.sync(&mut server);
+    assert_eq!(client.probe.sizes.last(), Some(&(100, 80)));
+    client.commit(&mut server, &window.surface, (100, 80));
+    server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+    alt(&mut server, KeyState::Released);
+    client.sync(&mut server);
+    assert_eq!(
+        server.window(&window.id).unwrap().mode(),
+        WindowMode::Floating
+    );
+    assert!(!server.pointer_grabbed());
+    assert_eq!(
+        client.probe.buttons,
+        [
+            (0x111, wl_pointer::ButtonState::Pressed),
+            (0x111, wl_pointer::ButtonState::Released)
+        ]
+    );
+}

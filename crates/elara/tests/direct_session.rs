@@ -70,6 +70,8 @@ mod keyboard_operation;
 mod keyboard_repeat;
 #[path = "direct_session/layer.rs"]
 mod layer;
+#[path = "direct_session/maximized_move.rs"]
+mod maximized_move;
 #[path = "direct_session/native_client.rs"]
 mod native_client;
 #[path = "direct_session/navigation.rs"]

@@ -39,6 +39,22 @@ struct Target {
 struct Transition {
     target: Target,
     first: Option<Serial>,
+    restore_move: Option<RestoreMove>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct FloatingRestore {
+    location: Option<Point<i32, Logical>>,
+    size: Option<Size<i32, Logical>>,
+}
+
+#[derive(Debug)]
+enum RestoreMove {
+    Dragging {
+        fraction: Point<f64, Logical>,
+        cursor: Point<f64, Logical>,
+    },
+    Cancelled(FloatingRestore),
 }
 
 #[derive(Debug, Default)]
@@ -66,6 +82,17 @@ impl Window {
 
     pub(super) fn accepts_floating_operation(&self) -> bool {
         self.mode.applied == WindowMode::Floating && self.mode.transition.is_none()
+    }
+
+    pub(super) fn accepts_maximized_move(&self) -> bool {
+        self.mode.applied == WindowMode::Maximized && self.mode.transition.is_none()
+    }
+
+    pub(super) fn floating_restore(&self) -> FloatingRestore {
+        FloatingRestore {
+            location: self.mode.floating_location,
+            size: self.mode.floating_size,
+        }
     }
 
     pub(super) fn place_mode(&mut self, location: Point<i32, Logical>) {
@@ -246,7 +273,11 @@ impl State {
             let first = native
                 .is_initial_configure_sent()
                 .then(|| native.send_configure());
-            window.mode.transition = Some(Transition { target, first });
+            window.mode.transition = Some(Transition {
+                target,
+                first,
+                restore_move: None,
+            });
         } else if (reply || hints_changed) && native.is_initial_configure_sent() {
             native.send_configure();
         }
@@ -315,9 +346,11 @@ impl State {
             .transition
             .as_ref()
             .is_some_and(|transition| transition.first.is_some_and(|first| serial >= first));
+        let mut restore_move = None;
         if applies {
             self.placement_update = true;
             let transition = window.mode.transition.take().unwrap();
+            restore_move = transition.restore_move;
             window.mode.applied = transition.target.mode;
             window.mode.area = transition.target.area;
             if window.mode.applied == WindowMode::Fullscreen {
@@ -338,9 +371,112 @@ impl State {
             }
         }
         window.position_mode(geometry.size);
+        if let Some(RestoreMove::Dragging { fraction, cursor }) = restore_move {
+            let offset: Point<f64, Logical> = (
+                fraction.x * f64::from(geometry.size.w),
+                fraction.y * f64::from(geometry.size.h),
+            )
+                .into();
+            let location = (cursor - offset).to_i32_round();
+            window.place_mode(location);
+            let id = window.id.clone();
+            self.commit_restored_move(&id, Rectangle::new(location, geometry.size), cursor);
+        }
         if applies {
             self.configure_mode(&root.id(), false);
+            if let Some(RestoreMove::Cancelled(original)) = restore_move {
+                self.restore_floating_record(&root.id(), original);
+            }
             self.refresh_managed_toplevel(&root.id());
+        }
+    }
+
+    pub(super) fn start_restore_move(
+        &mut self,
+        id: &WindowId,
+        initial: Rectangle<i32, Logical>,
+        start: Point<f64, Logical>,
+        cursor: Point<f64, Logical>,
+    ) {
+        let fraction = (
+            ((start.x - f64::from(initial.loc.x)) / f64::from(initial.size.w)).clamp(0., 1.),
+            ((start.y - f64::from(initial.loc.y)) / f64::from(initial.size.h)).clamp(0., 1.),
+        )
+            .into();
+        let window = self.windows.get_mut(&id.surface).unwrap();
+        window.mode.maximized = false;
+        window.mode.fullscreen = false;
+        // This is a continuation of the admitted grab. Do not supersede it or
+        // query the pointer while its motion callback holds the pointer lock.
+        self.configure_mode(&id.surface, false);
+        self.windows
+            .get_mut(&id.surface)
+            .unwrap()
+            .mode
+            .transition
+            .as_mut()
+            .unwrap()
+            .restore_move = Some(RestoreMove::Dragging { fraction, cursor });
+    }
+
+    pub(super) fn update_restore_move(
+        &mut self,
+        id: &WindowId,
+        location: Point<f64, Logical>,
+    ) -> bool {
+        if let Some(RestoreMove::Dragging { cursor, .. }) = self
+            .windows
+            .get_mut(&id.surface)
+            .unwrap()
+            .mode
+            .transition
+            .as_mut()
+            .and_then(|transition| transition.restore_move.as_mut())
+        {
+            *cursor = location;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn retire_restore_move(&mut self, id: &WindowId) {
+        if let Some(transition) = self
+            .windows
+            .get_mut(&id.surface)
+            .unwrap()
+            .mode
+            .transition
+            .as_mut()
+            && matches!(transition.restore_move, Some(RestoreMove::Dragging { .. }))
+        {
+            transition.restore_move = None;
+        }
+    }
+
+    fn restore_floating_record(&mut self, id: &super::ObjectId, original: FloatingRestore) {
+        let window = self.windows.get_mut(id).unwrap();
+        window.mode.floating_location = original.location;
+        window.mode.floating_size = original.size;
+    }
+
+    pub(super) fn cancel_restored_move(&mut self, id: &WindowId, original: FloatingRestore) {
+        let native = self.window(id).unwrap().native().unwrap().clone();
+        self.request_mode(native, Some(true), Some(false), false);
+        if let Some(transition) = self
+            .windows
+            .get_mut(&id.surface)
+            .unwrap()
+            .mode
+            .transition
+            .as_mut()
+            && transition.target.mode == WindowMode::Floating
+        {
+            // The already-sent restore configure still needs a commit. Preserve
+            // the original floating record after queuing the maximized reply.
+            transition.restore_move = Some(RestoreMove::Cancelled(original));
+        } else {
+            self.restore_floating_record(&id.surface, original);
         }
     }
 
@@ -357,6 +493,7 @@ impl State {
     }
 
     pub(super) fn remove_window_modes_output(&mut self) {
+        self.finish_restored_move();
         let ids: Vec<_> = self.windows.keys().cloned().collect();
         for id in ids {
             let window = self.windows.get_mut(&id).unwrap();
@@ -377,6 +514,7 @@ impl State {
                     area: None,
                 },
                 first: None,
+                restore_move: None,
             });
             if window.location.is_some() {
                 window.location = window.mode.floating_location.or(window.location);

@@ -12,6 +12,7 @@ use super::{
 mod escape;
 mod keyboard_operation;
 mod owner;
+mod restore;
 mod touch;
 
 fn motion(server: &mut WaylandServer, x: f64, y: f64) {

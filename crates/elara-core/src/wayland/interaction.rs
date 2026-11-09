@@ -30,6 +30,7 @@ pub(super) struct Interaction {
     start: Point<f64, Logical>,
     initial: Rectangle<i32, Logical>,
     edges: Option<Edges>,
+    restore: Option<super::window_mode::FloatingRestore>,
 }
 
 impl super::Window {
@@ -147,10 +148,11 @@ impl State {
         if root.id() != target.surface {
             return false;
         }
-        let Some(window) = self
-            .window(target)
-            .filter(|window| window.native().is_some() && window.accepts_floating_operation())
-        else {
+        let Some(window) = self.window(target).filter(|window| {
+            window.native().is_some()
+                && (window.accepts_floating_operation()
+                    || (edge.is_none() && window.accepts_maximized_move()))
+        }) else {
             return false;
         };
         let initial = Rectangle::new(window.location.unwrap(), window.geometry().unwrap().size);
@@ -160,6 +162,7 @@ impl State {
             start: location,
             initial,
             edges: edge.map(Edges),
+            restore: None,
         };
         self.cancel_gesture(time);
         self.start_interaction(
@@ -215,7 +218,10 @@ impl State {
                 && window.mapped
                 && !window.is_minimized()
                 && window.location.is_some()
-                && window.accepts_floating_operation()
+                && (window.accepts_floating_operation()
+                    || (edge.is_none()
+                        && matches!(input, Input::Pointer)
+                        && window.accepts_maximized_move()))
         }) else {
             return;
         };
@@ -229,6 +235,7 @@ impl State {
                 start: location,
                 initial,
                 edges,
+                restore: None,
             },
             pointer_start,
             serial,
@@ -237,7 +244,7 @@ impl State {
 
     fn start_interaction(
         &mut self,
-        interaction: Interaction,
+        mut interaction: Interaction,
         pointer_start: Option<GrabStartData<Self>>,
         serial: Serial,
     ) {
@@ -252,6 +259,9 @@ impl State {
         let native = self.windows[&id.surface].native().unwrap().clone();
         // A new operation supersedes anchoring from an earlier unfinished commit.
         let window = self.windows.get_mut(&id.surface).unwrap();
+        if window.accepts_maximized_move() {
+            interaction.restore = Some(window.floating_restore());
+        }
         window.owner_resize = None;
         window.resize = edges.map(|edges| {
             let size = constrain_size(&native, initial.size);
@@ -324,6 +334,19 @@ impl State {
         let Some(interaction) = &self.interaction else {
             return;
         };
+        if interaction.restore.is_some() {
+            let id = interaction.window.clone();
+            if self.window(&id).unwrap().accepts_maximized_move() {
+                if location == interaction.start {
+                    return;
+                }
+                self.start_restore_move(&id, interaction.initial, interaction.start, location);
+            }
+            if self.update_restore_move(&id, location) {
+                return;
+            }
+        }
+        let interaction = self.interaction.as_ref().unwrap();
         let delta = location - interaction.start;
         let window = self.windows.get_mut(&interaction.window.surface).unwrap();
         let native = window.native().unwrap().clone();
@@ -359,12 +382,18 @@ impl State {
             return;
         };
         let input = interaction.input;
-        if interaction.edges.is_some() {
-            let native = self.windows[&interaction.window.surface].native().unwrap();
-            let size = constrain_size(native, interaction.initial.size);
-            native.with_pending_state(|state| state.size = Some(size));
-        } else {
-            self.interaction_motion(interaction.start);
+        let restore = interaction
+            .restore
+            .map(|original| (interaction.window.clone(), original));
+        // A restored move cancels through its mode transition below.
+        if restore.is_none() {
+            if interaction.edges.is_some() {
+                let native = self.windows[&interaction.window.surface].native().unwrap();
+                let size = constrain_size(native, interaction.initial.size);
+                native.with_pending_state(|state| state.size = Some(size));
+            } else {
+                self.interaction_motion(interaction.start);
+            }
         }
         match input {
             Input::Pointer => {
@@ -376,6 +405,38 @@ impl State {
             // until the full physical sequence ends.
             Input::Touch(_) => self.finish_interaction(),
             Input::Keyboard => self.finish_interaction(),
+        }
+        if let Some((id, original)) = restore {
+            self.cancel_restored_move(&id, original);
+        }
+    }
+
+    pub(super) fn commit_restored_move(
+        &mut self,
+        id: &WindowId,
+        geometry: Rectangle<i32, Logical>,
+        cursor: Point<f64, Logical>,
+    ) {
+        if let Some(interaction) = &mut self.interaction
+            && interaction.window == *id
+            && interaction.restore.is_some()
+        {
+            interaction.initial = geometry;
+            interaction.start = cursor;
+        }
+    }
+
+    pub(super) fn finish_restored_move(&mut self) {
+        if self
+            .interaction
+            .as_ref()
+            .is_some_and(|interaction| interaction.restore.is_some())
+        {
+            self.pointer.clone().release_buttons(
+                self,
+                SERIAL_COUNTER.next_serial(),
+                InputTime::now(),
+            );
         }
     }
 
@@ -453,6 +514,7 @@ impl State {
     }
 
     pub(super) fn supersede_interaction(&mut self, id: &WindowId) {
+        self.retire_restore_move(id);
         if self
             .interaction
             .as_ref()

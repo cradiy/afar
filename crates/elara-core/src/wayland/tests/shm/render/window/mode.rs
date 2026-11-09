@@ -581,7 +581,11 @@ fn mode_requests_cancel_resize_and_restore_obeys_committed_floating_limits() {
     native.top.set_min_size(5, 4);
     native.surface.commit();
     client.sync(&mut server);
+    assert!(server.state.interaction.is_some());
+    // A maximized move is admitted, but a click without motion keeps the mode.
+    server.pointer_button(0x110, ButtonState::Released, InputTime::now());
     assert!(server.state.interaction.is_none());
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Maximized);
     assert_eq!(server.window(&id).unwrap().location(), Some((0, 0).into()));
     native.top.unset_maximized();
     client.sync(&mut server);

@@ -50,6 +50,7 @@ impl super::super::WaylandServer {
                 start: (0., 0.).into(),
                 initial,
                 edges: edge.map(Edges),
+                restore: None,
             },
             None,
             SERIAL_COUNTER.next_serial(),
