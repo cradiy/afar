@@ -110,7 +110,20 @@ impl Repeat {
         Ok(())
     }
 
-    pub fn poll(&mut self, server: &WaylandServer) -> io::Result<Option<Invocation>> {
+    pub fn reset(&mut self) -> io::Result<()> {
+        self.arm(Duration::ZERO)?;
+        self.active = None;
+        match read(&self.timer, &mut [0u8; 8]) {
+            Ok(_) | Err(rustix::io::Errno::AGAIN) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn poll(
+        &mut self,
+        server: &WaylandServer,
+        steps: crate::config::Steps,
+    ) -> io::Result<Option<Invocation>> {
         let Some(active) = &self.active else {
             return Ok(None);
         };
@@ -129,7 +142,7 @@ impl Repeat {
                     ..
                 } = &mut invocation
                 {
-                    let step = super::keyboard_step_size(&server.physical_keyboard_modifiers());
+                    let step = steps.size(&server.physical_keyboard_modifiers());
                     *delta = (delta.x.signum() * step, delta.y.signum() * step).into();
                 }
                 Ok(Some(invocation))

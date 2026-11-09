@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn batched_admission_follows_mapping_order_and_remapping_appends_a_fresh_membership() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server).unwrap();
+    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
     let mut a = Client::new(&mut server);
     let mut b = Client::new(&mut server);
     let mut windows = Vec::new();
@@ -67,7 +67,7 @@ fn batched_admission_follows_mapping_order_and_remapping_appends_a_fresh_members
 #[test]
 fn preplaced_mappings_join_keyboard_order_without_losing_their_drag_placement() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server).unwrap();
+    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (1000, 700), 1.);
     let mut client = Client::new(&mut server);
     let a = client.window(&mut server, (100, 80));

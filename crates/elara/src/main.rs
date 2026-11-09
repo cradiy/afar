@@ -3,6 +3,7 @@ use std::{io, path::PathBuf, process::ExitCode};
 use clap::Parser;
 
 mod commands;
+mod config;
 mod cursor;
 mod direct;
 mod policy;
@@ -15,9 +16,21 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[command(
     version,
     about = "Run an Elara Wayland session",
-    after_help = "Window shortcuts:\n  Alt+Tab         Switch windows in recent-use order; release Alt to confirm\n  Alt+Shift+Tab   Switch backwards; Escape cancels while Alt is held\n  Alt+F7          Move a native window with arrows or H/J/K/L; restores maximization\n  Alt+F8          Resize a native floating window with arrows or H/J/K/L\n  Enter / click   Confirm keyboard move/resize; Escape cancels\n  Ctrl / Shift    Fine / fast keyboard move/resize steps\n  Alt+F6          Focus next window\n  Alt+Shift+F6    Focus previous window\n  Alt+H/J/K/L    Focus the window to the left/down/up/right\n  Alt+F4          Request window close\n  Alt+F9          Minimize the native window\n  Alt+F10         Toggle maximization\n  Alt+F11         Toggle fullscreen\n  Alt+Shift+F10   Restore floating mode\n  Alt+Shift+Arrow Move the floating window by 32 logical pixels\n  Alt+Ctrl+Arrow  Resize the floating window by 32 logical pixels\n  Alt+Shift+F12   Toggle the focused surface's shortcut inhibitor\n  Alt+Left drag  Move a native window; drag maximized windows to restore\n  Alt+Right drag Resize the native floating window from the nearest corner\n  Escape         Cancel a window move, resize or data drag\n\nStandalone session:\n  Ctrl+Alt+F1..F12 Switch virtual terminal"
+    after_help = "Default bindings: Super+Q closes, Super+H/J/K/L or arrows focus, Super+Shift+F toggles fullscreen, Super+M toggles maximization.\nSuper+left drag moves; Super+right drag resizes.\nUse --print-default-config to inspect the built-in KDL configuration.\nStandalone: Ctrl+Alt+F1..F12 switches virtual terminal."
 )]
 struct Arguments {
+    /// KDL configuration file (defaults to $XDG_CONFIG_HOME/elara/config.kdl)
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    /// Validate configuration and exit without starting a display session
+    #[arg(long, conflicts_with = "print_default_config")]
+    check_config: bool,
+
+    /// Print the built-in KDL configuration and exit
+    #[arg(long)]
+    print_default_config: bool,
+
     /// Primary DRM device for a standalone session
     #[arg(long, requires = "connector")]
     drm_device: Option<PathBuf>,
@@ -45,31 +58,52 @@ struct Arguments {
 
 fn main() -> ExitCode {
     let arguments = Arguments::parse();
-    let result = socket_path(arguments.socket).and_then(|socket| {
-        match (arguments.drm_device, arguments.connector) {
-            (Some(device), Some(connector)) => direct::run(
-                socket,
-                arguments.input_method,
-                arguments.shell,
-                arguments.xwayland,
-                device,
-                connector,
-            ),
-            (None, None) => session::run(
-                socket,
-                arguments.input_method,
-                arguments.shell,
-                arguments.xwayland,
-            ),
-            _ => unreachable!("clap requires the DRM device and connector together"),
-        }
-    });
+    let result = run(arguments);
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("elara: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn run(arguments: Arguments) -> Result<()> {
+    if arguments.print_default_config {
+        print!("{}", config::DEFAULT);
+        return Ok(());
+    }
+    let selection = config::FileSelection::resolve(arguments.config)?;
+    let settings = selection
+        .load(true)?
+        .unwrap_or_else(config::Settings::defaults);
+    if arguments.check_config {
+        println!("Configuration is valid: {}", selection.path.display());
+        return Ok(());
+    }
+    let socket = socket_path(arguments.socket)?;
+    let configuration = config::Startup {
+        selection,
+        settings,
+    };
+    match (arguments.drm_device, arguments.connector) {
+        (Some(device), Some(connector)) => direct::run(
+            socket,
+            arguments.input_method,
+            arguments.shell,
+            arguments.xwayland,
+            device,
+            connector,
+            configuration,
+        ),
+        (None, None) => session::run(
+            socket,
+            arguments.input_method,
+            arguments.shell,
+            arguments.xwayland,
+            configuration,
+        ),
+        _ => unreachable!("clap requires the DRM device and connector together"),
     }
 }
 

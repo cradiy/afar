@@ -4,6 +4,9 @@ use std::process::ExitCode;
 mod client;
 #[path = "../src/commands/mod.rs"]
 mod commands;
+#[path = "../src/config/mod.rs"]
+#[allow(dead_code, unused_imports)]
+mod config;
 #[path = "../src/policy/mod.rs"]
 #[allow(dead_code, unused_imports)]
 mod policy;
@@ -25,7 +28,9 @@ mod session {
         let event_loop = EventLoop::<Session>::try_new().unwrap();
         let handle = event_loop.handle();
         let mut server = WaylandServer::new().unwrap();
-        let policy = crate::policy::FloatingPolicy::new(&mut server).unwrap();
+        let policy =
+            crate::policy::FloatingPolicy::new(&mut server, crate::config::Settings::defaults())
+                .unwrap();
         let client = crate::client::Client::new(&mut server);
         let (output, events) = NestedOutput::new(
             WindowAttributes::default()
@@ -37,6 +42,14 @@ mod session {
             Ok(PostAction::Continue)
         });
         let registration = handle.register_dispatcher(wayland.clone()).unwrap();
+        let selection = crate::config::FileSelection::resolve(Some(
+            std::env::temp_dir().join(format!("elara-retirement-{}.kdl", std::process::id())),
+        ))
+        .unwrap();
+        let configuration = Dispatcher::new(
+            crate::config::reload::ReloadSource::new(selection).unwrap(),
+            |_, _, _: &mut Session| Ok(()),
+        );
         let session = Session {
             handle,
             signal: event_loop.get_signal(),
@@ -50,6 +63,7 @@ mod session {
             host_focused: false,
             host_cursor: None,
             policy,
+            configuration,
             registration,
             wayland,
             schedule: OutputSchedule::new(),

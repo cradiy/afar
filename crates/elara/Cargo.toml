@@ -25,6 +25,7 @@ calloop.workspace = true
 rustix.workspace = true
 smithay.workspace = true
 xcursor.workspace = true
+kdl.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

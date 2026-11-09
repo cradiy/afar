@@ -55,6 +55,7 @@ struct Session {
     closing: bool,
     host_focused: bool,
     host_cursor: Option<CursorImage>,
+    configuration: Dispatcher<'static, crate::config::reload::ReloadSource, Self>,
     policy: crate::policy::FloatingPolicy,
     registration: RegistrationToken,
     wayland: Dispatcher<'static, WaylandSource, Self>,
@@ -68,10 +69,15 @@ pub(super) fn run(
     input_method: Option<PathBuf>,
     shell: Option<PathBuf>,
     xwayland: bool,
+    configuration: crate::config::Startup,
 ) -> Result<()> {
+    let crate::config::Startup {
+        settings,
+        selection,
+    } = configuration;
     let mut server = WaylandServer::new()?;
     server.enable_toplevel_drag();
-    let policy = crate::policy::FloatingPolicy::new(&mut server)?;
+    let policy = crate::policy::FloatingPolicy::new(&mut server, settings)?;
     let repeat_fd = policy.repeat_fd().try_clone_to_owned()?;
     let mut source = WaylandSource::bind_absolute(server, socket.clone())?;
     let input_method = input_method
@@ -85,7 +91,7 @@ pub(super) fn run(
         })
         .transpose()?;
     // The service has its original signal mask; graphics workers inherit ours.
-    let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM])?;
+    let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP])?;
     let (mut output, events) = NestedOutput::new(
         WindowAttributes::default()
             .with_title("Elara")
@@ -224,8 +230,43 @@ pub(super) fn run(
         .insert_source(events, |event, _, session| session.host_event(event))
         .map_err(|error| error.error)?;
     handle
-        .insert_source(signals, |_, _, session| session.close())
+        .insert_source(signals, |event, _, session| {
+            if event.signal() == Signal::SIGHUP {
+                session.policy.discard_pending_configuration();
+                session.configuration.as_source_mut().reload();
+            } else {
+                session.close();
+            }
+        })
         .map_err(|error| error.error)?;
+    let configuration = Dispatcher::new(
+        crate::config::reload::ReloadSource::new(selection)?,
+        |event, _, session: &mut Session| {
+            if session.closing {
+                return Ok(());
+            }
+            match event {
+                crate::config::reload::Event::Requested => {
+                    session.policy.discard_pending_configuration()
+                }
+                crate::config::reload::Event::Prepared(Ok(settings)) => {
+                    let source = session.wayland.clone();
+                    let mut source = source.as_source_mut();
+                    session
+                        .policy
+                        .offer_configuration(source.server_mut(), settings)?;
+                }
+                crate::config::reload::Event::Prepared(Err(error)) => {
+                    eprintln!("Configuration reload rejected: {error}")
+                }
+                crate::config::reload::Event::WatchFailed(error) => eprintln!(
+                    "Automatic configuration watching stopped: {error}; SIGHUP still requests reload"
+                ),
+            }
+            Ok(())
+        },
+    );
+    handle.register_dispatcher(configuration.clone())?;
     let mut session = Session {
         handle,
         signal: event_loop.get_signal(),
@@ -239,6 +280,7 @@ pub(super) fn run(
         host_focused: false,
         host_cursor: None,
         policy,
+        configuration,
         registration,
         wayland,
         schedule: OutputSchedule::new(),
@@ -325,7 +367,8 @@ impl Session {
                 WinitEvent::Input(InputEvent::PointerButton { event })
                     if event.state() == ButtonState::Pressed =>
                 {
-                    crate::policy::pointer_press(server, event.button_code(), event.time())
+                    self.policy
+                        .pointer_press(server, event.button_code(), event.time())
                 }
                 _ => false,
             };

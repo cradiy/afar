@@ -4,7 +4,7 @@ use elara_core::wayland::WindowModeAction;
 #[test]
 fn native_titlebar_drop_maximizes_on_the_logical_output_edge_after_release_and_commit() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server).unwrap();
+    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (900, 600), 1.5);
     server.configure_output(OutputConfiguration {
         location: (-40, 70).into(),
@@ -79,7 +79,7 @@ fn top_edge_requires_a_move_with_real_displacement_and_does_not_capture_resize_o
         ((120., 130.), (200., 1.), 0x111),
     ] {
         let mut server = WaylandServer::new().unwrap();
-        let mut policy = FloatingPolicy::new(&mut server).unwrap();
+        let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
         output(&mut server, (800, 600), 1.);
         let mut client = Client::new(&mut server);
         let window = client.window(&mut server, (100, 80));
@@ -93,7 +93,7 @@ fn top_edge_requires_a_move_with_real_displacement_and_does_not_capture_resize_o
             .get_pointer(&client.queue.handle(), ());
         server.pointer_motion(start.into(), InputTime::now());
         server.keyboard_key(Keycode::new(64), KeyState::Pressed, InputTime::now());
-        assert!(super::pointer::press(&mut server, button));
+        assert!(super::pointer::press(&mut server, &policy, button));
         server.pointer_motion(end.into(), InputTime::now());
         server.pointer_button(button, ButtonState::Released, InputTime::now());
         policy.recover_windows(&mut server);
@@ -108,7 +108,7 @@ fn top_edge_requires_a_move_with_real_displacement_and_does_not_capture_resize_o
 #[test]
 fn dropping_at_the_top_supersedes_an_uncommitted_maximized_drag_restore() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server).unwrap();
+    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (800, 600), 1.);
     let mut client = Client::new(&mut server);
     let window = client.window(&mut server, (100, 80));
@@ -124,7 +124,7 @@ fn dropping_at_the_top_supersedes_an_uncommitted_maximized_drag_restore() {
         .get_pointer(&client.queue.handle(), ());
     server.pointer_motion((400., 20.).into(), InputTime::now());
     server.keyboard_key(Keycode::new(64), KeyState::Pressed, InputTime::now());
-    assert!(super::pointer::press(&mut server, 0x110));
+    assert!(super::pointer::press(&mut server, &policy, 0x110));
     server.pointer_motion((410., 30.).into(), InputTime::now());
     client.sync(&mut server);
     assert_eq!(client.probe.sizes.last(), Some(&(100, 80)));

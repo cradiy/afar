@@ -176,7 +176,7 @@ impl Session {
         let server = source.server_mut();
         server.handle_libinput_event(
             &event,
-            crate::policy::pointer_press,
+            |server, button, time| self.policy.pointer_press(server, button, time),
             crate::policy::focus_touch,
         );
         let commands = self.policy.dispatch_shortcuts(server)?;

@@ -1,0 +1,137 @@
+use super::*;
+use calloop::{Dispatcher, EventLoop};
+use std::{
+    fs,
+    time::{Duration, Instant},
+};
+
+struct State {
+    active: Settings,
+    accepted: Vec<i32>,
+    errors: usize,
+}
+
+fn install(
+    path: PathBuf,
+) -> (
+    EventLoop<'static, State>,
+    Dispatcher<'static, ReloadSource, State>,
+    State,
+) {
+    let loop_ = EventLoop::try_new().unwrap();
+    let source = Dispatcher::new(
+        ReloadSource::new(FileSelection::resolve(Some(path)).unwrap()).unwrap(),
+        |event, _, state: &mut State| {
+            match event {
+                Event::Prepared(Ok(settings)) => {
+                    state.accepted.push(settings.steps.fine);
+                    state.active = settings;
+                }
+                Event::Prepared(Err(_)) => state.errors += 1,
+                Event::WatchFailed(error) => panic!("watch stopped: {error}"),
+                Event::Requested => (),
+            }
+            Ok(())
+        },
+    );
+    loop_.handle().register_dispatcher(source.clone()).unwrap();
+    (
+        loop_,
+        source,
+        State {
+            active: Settings::defaults(),
+            accepted: Vec::new(),
+            errors: 0,
+        },
+    )
+}
+
+fn until(loop_: &mut EventLoop<'static, State>, state: &mut State, ready: impl Fn(&State) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready(state) {
+        assert!(
+            Instant::now() < deadline,
+            "configuration condition timed out: accepted={:?}, errors={}",
+            state.accepted,
+            state.errors
+        );
+        loop_
+            .dispatch(Some(Duration::from_millis(100)), state)
+            .unwrap();
+    }
+}
+
+fn configuration(fine: i32) -> String {
+    format!("keyboard {{ operation {{ fine-step {fine}; }} }}")
+}
+
+#[test]
+fn renamed_saves_invalid_replacements_and_deletion_preserve_the_last_valid_configuration() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.kdl");
+    fs::write(&path, configuration(2)).unwrap();
+    let (mut loop_, source, mut state) = install(path.clone());
+    until(&mut loop_, &mut state, |state| state.active.steps.fine == 2);
+    let replacement = directory.path().join("save.tmp");
+    fs::write(&replacement, configuration(3)).unwrap();
+    fs::rename(&replacement, &path).unwrap();
+    until(&mut loop_, &mut state, |state| state.active.steps.fine == 3);
+    fs::write(&path, "pointer { edge-threshold -1; }").unwrap();
+    until(&mut loop_, &mut state, |state| state.errors >= 1);
+    assert_eq!(state.active.steps.fine, 3);
+    let errors = state.errors;
+    fs::remove_file(&path).unwrap();
+    until(&mut loop_, &mut state, |state| state.errors > errors);
+    assert_eq!(state.active.steps.fine, 3);
+    fs::write(&path, configuration(4)).unwrap();
+    until(&mut loop_, &mut state, |state| state.active.steps.fine == 4);
+    let accepted = state.accepted.len();
+    source.as_source_mut().reload();
+    until(&mut loop_, &mut state, |state| {
+        state.accepted.len() > accepted
+    });
+    assert_eq!(state.active.steps.fine, 4);
+}
+
+#[test]
+fn creating_and_replacing_the_configuration_directory_rearms_the_watch() {
+    let directory = tempfile::tempdir().unwrap();
+    let parent = directory.path().join("config/elara");
+    let path = parent.join("config.kdl");
+    let (mut loop_, _source, mut state) = install(path.clone());
+    until(&mut loop_, &mut state, |state| state.errors > 0);
+    fs::create_dir_all(&parent).unwrap();
+    fs::write(&path, configuration(3)).unwrap();
+    until(&mut loop_, &mut state, |state| state.active.steps.fine == 3);
+    fs::rename(&parent, directory.path().join("old")).unwrap();
+    fs::create_dir(&parent).unwrap();
+    fs::write(&path, configuration(4)).unwrap();
+    until(&mut loop_, &mut state, |state| state.active.steps.fine == 4);
+    fs::write(&path, configuration(5)).unwrap();
+    until(&mut loop_, &mut state, |state| state.active.steps.fine == 5);
+}
+
+#[test]
+fn queued_worker_results_cannot_overtake_observed_file_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.kdl");
+    fs::write(&path, configuration(2)).unwrap();
+    let (mut loop_, _source, mut state) = install(path.clone());
+    // Several saves precede the first dispatch. Whichever descriptor wakes the
+    // source first, file invalidation must precede admitting a prepared result.
+    for fine in 3..=18 {
+        fs::write(&path, configuration(fine)).unwrap();
+    }
+    until(&mut loop_, &mut state, |state| {
+        state.active.steps.fine == 18
+    });
+    assert!(
+        state.accepted.iter().all(|fine| *fine == 18),
+        "an older preparation was admitted: {:?}",
+        state.accepted
+    );
+    fs::write(&path, configuration(19)).unwrap();
+    until(&mut loop_, &mut state, |state| {
+        state.active.steps.fine == 19
+    });
+}

@@ -1,8 +1,8 @@
 use super::*;
 
-pub(super) fn press(server: &mut WaylandServer, button: u32) -> bool {
+pub(super) fn press(server: &mut WaylandServer, policy: &FloatingPolicy, button: u32) -> bool {
     let time = InputTime::now();
-    let consumed = pointer_press(server, button, time);
+    let consumed = policy.pointer_press(server, button, time);
     if !consumed {
         server.pointer_button(button, ButtonState::Pressed, time);
     }
@@ -16,7 +16,7 @@ fn alt(server: &mut WaylandServer, state: KeyState) {
 #[test]
 fn modifier_move_focuses_its_hit_window_and_keeps_normal_clicks_and_inhibition_intact() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server).unwrap();
+    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (1000, 700), 1.5);
     let mut client = Client::new(&mut server);
     let native = client.window(&mut server, (100, 80));
@@ -32,7 +32,7 @@ fn modifier_move_focuses_its_hit_window_and_keeps_normal_clicks_and_inhibition_i
         .get_pointer(&client.queue.handle(), ());
     server.pointer_motion((40., 40.).into(), InputTime::now());
     alt(&mut server, KeyState::Pressed);
-    assert!(press(&mut server, 0x110));
+    assert!(press(&mut server, &policy, 0x110));
     assert_eq!(server.keyboard_focus(), Some(&native.id));
     alt(&mut server, KeyState::Released);
     server.pointer_motion((65., 75.).into(), InputTime::now());
@@ -44,7 +44,7 @@ fn modifier_move_focuses_its_hit_window_and_keeps_normal_clicks_and_inhibition_i
     client.sync(&mut server);
     assert!(!server.window_interacting());
     assert!(client.probe.buttons.is_empty());
-    assert!(!press(&mut server, 0x110));
+    assert!(!press(&mut server, &policy, 0x110));
     server.pointer_button(0x110, ButtonState::Released, InputTime::now());
     client.sync(&mut server);
     assert_eq!(
@@ -63,7 +63,7 @@ fn modifier_move_focuses_its_hit_window_and_keeps_normal_clicks_and_inhibition_i
     client.sync(&mut server);
     alt(&mut server, KeyState::Pressed);
     let before = server.window(&native.id).unwrap().location();
-    assert!(!press(&mut server, 0x110));
+    assert!(!press(&mut server, &policy, 0x110));
     server.pointer_motion((70., 80.).into(), InputTime::now());
     server.pointer_button(0x110, ButtonState::Released, InputTime::now());
     alt(&mut server, KeyState::Released);
@@ -82,7 +82,7 @@ fn modifier_resize_selects_each_corner_and_waits_for_the_clients_committed_geome
         ((190., 170.), (120, 90), (100, 100)),
     ] {
         let mut server = WaylandServer::new().unwrap();
-        let mut policy = FloatingPolicy::new(&mut server).unwrap();
+        let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
         output(&mut server, (1000, 700), 1.);
         let mut client = Client::new(&mut server);
         let native = client.window(&mut server, (100, 80));
@@ -96,7 +96,7 @@ fn modifier_resize_selects_each_corner_and_waits_for_the_clients_committed_geome
             .get_pointer(&client.queue.handle(), ());
         server.pointer_motion(point.into(), InputTime::now());
         alt(&mut server, KeyState::Pressed);
-        assert!(press(&mut server, 0x111));
+        assert!(press(&mut server, &policy, 0x111));
         client.sync(&mut server);
         server.pointer_motion((point.0 + 20., point.1 + 10.).into(), InputTime::now());
         client.sync(&mut server);
@@ -123,7 +123,7 @@ fn modifier_resize_selects_each_corner_and_waits_for_the_clients_committed_geome
 #[test]
 fn modifier_drag_uses_the_clicked_windows_inhibition_after_focus_changes() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server).unwrap();
+    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (800, 600), 1.);
     let mut origin_client = Client::new(&mut server);
     let origin = origin_client.window(&mut server, (100, 80));
@@ -154,7 +154,7 @@ fn modifier_drag_uses_the_clicked_windows_inhibition_after_focus_changes() {
     server.pointer_motion((310., 210.).into(), InputTime::now());
     alt(&mut server, KeyState::Pressed);
     assert!(
-        !press(&mut server, 0x110),
+        !press(&mut server, &policy, 0x110),
         "the uninhibited origin allowed a desktop drag in the inhibited target"
     );
     assert_eq!(server.keyboard_focus(), Some(&target.id));
@@ -182,7 +182,7 @@ fn modifier_drag_uses_the_clicked_windows_inhibition_after_focus_changes() {
     assert!(server.keyboard_shortcuts_inhibited());
     alt(&mut server, KeyState::Pressed);
     assert!(
-        press(&mut server, 0x110),
+        press(&mut server, &policy, 0x110),
         "the inhibited origin blocked a desktop drag in the uninhibited target"
     );
     assert_eq!(server.keyboard_focus(), Some(&target.id));
@@ -204,7 +204,7 @@ fn modifier_drag_uses_the_clicked_windows_inhibition_after_focus_changes() {
 #[test]
 fn modifier_move_restores_maximized_windows_but_modifier_resize_preserves_their_mode() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server).unwrap();
+    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (800, 600), 1.);
     let mut client = Client::new(&mut server);
     let window = client.window(&mut server, (100, 80));
@@ -221,13 +221,13 @@ fn modifier_move_restores_maximized_windows_but_modifier_resize_preserves_their_
     client.sync(&mut server);
     server.pointer_motion((400., 300.).into(), InputTime::now());
     alt(&mut server, KeyState::Pressed);
-    assert!(!press(&mut server, 0x111));
+    assert!(!press(&mut server, &policy, 0x111));
     server.pointer_button(0x111, ButtonState::Released, InputTime::now());
     assert_eq!(
         server.window(&window.id).unwrap().mode(),
         WindowMode::Maximized
     );
-    assert!(press(&mut server, 0x110));
+    assert!(press(&mut server, &policy, 0x110));
     server.pointer_motion((420., 320.).into(), InputTime::now());
     client.sync(&mut server);
     assert_eq!(client.probe.sizes.last(), Some(&(100, 80)));

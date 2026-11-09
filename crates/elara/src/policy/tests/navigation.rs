@@ -7,7 +7,7 @@ fn place(server: &mut WaylandServer, window: &Native, point: (i32, i32)) {
 #[test]
 fn directions_prefer_aligned_neighbors_then_distance_and_frontmost_ties_without_wrapping() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server).unwrap();
+    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (1500, 1050), 1.5);
     let mut client = Client::new(&mut server);
     let origin = client.window(&mut server, (100, 80));
@@ -71,7 +71,7 @@ fn directions_prefer_aligned_neighbors_then_distance_and_frontmost_ties_without_
 #[test]
 fn modal_candidates_use_their_own_geometry_and_newly_blocked_or_recreated_origins_are_retired() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server).unwrap();
+    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (1000, 700), 1.);
     let mut client = Client::new(&mut server);
     let origin = client.window(&mut server, (80, 60));
@@ -148,7 +148,7 @@ fn modal_candidates_use_their_own_geometry_and_newly_blocked_or_recreated_origin
 #[test]
 fn directional_bindings_preserve_inhibition_and_caps_lock_at_extreme_coordinates() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server).unwrap();
+    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (1000, 700), 1.);
     let mut client = Client::new(&mut server);
     let left = client.window(&mut server, (32, 16));

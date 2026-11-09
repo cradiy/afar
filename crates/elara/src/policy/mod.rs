@@ -4,7 +4,9 @@ use smithay::{
     reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
     utils::{Logical, Point, Rectangle, Size},
 };
-use std::{io, os::fd::BorrowedFd};
+use std::{cell::RefCell, io, os::fd::BorrowedFd, rc::Rc};
+
+use crate::config::{Pointer, Settings};
 
 use crate::commands::{self, Command, Shortcut, Shortcuts};
 
@@ -21,18 +23,65 @@ pub(super) struct FloatingPolicy {
     bounds: Option<Rectangle<i32, Logical>>,
     recovery: Vec<WindowId>,
     switching: switching::Switching,
+    settings: Rc<RefCell<Settings>>,
+    pending_settings: Option<Settings>,
 }
 
 impl FloatingPolicy {
-    pub fn new(server: &mut WaylandServer) -> io::Result<Self> {
+    pub fn new(server: &mut WaylandServer, settings: Settings) -> io::Result<Self> {
+        let settings = Rc::new(RefCell::new(settings));
         Ok(Self {
             order: Vec::new(),
             last_mapping: 0,
-            shortcuts: Shortcuts::install(server)?,
+            shortcuts: Shortcuts::install(server, settings.clone())?,
             bounds: None,
             recovery: Vec::new(),
             switching: switching::Switching::default(),
+            settings,
+            pending_settings: None,
         })
+    }
+
+    pub fn discard_pending_configuration(&mut self) {
+        self.pending_settings = None;
+    }
+
+    pub fn offer_configuration(
+        &mut self,
+        server: &mut WaylandServer,
+        settings: Settings,
+    ) -> io::Result<bool> {
+        self.pending_settings = Some(settings);
+        self.apply_configuration(server)
+    }
+
+    fn apply_configuration(&mut self, server: &mut WaylandServer) -> io::Result<bool> {
+        if self.pending_settings.is_none()
+            || !server.input_active()
+            || server.session_locked()
+            || server.keyboard_handoff_pending()
+            || server.window_interacting()
+            || server.pointer_grabbed()
+            || server.touch_grabbed()
+            || self.switching.is_active()
+        {
+            return Ok(false);
+        }
+        let settings = self.pending_settings.take().unwrap();
+        if settings == *self.settings.borrow() {
+            return Ok(false);
+        }
+        // A completed pointer grab still has one drop decision belonging to
+        // its original settings before the replacement can affect new gestures.
+        self.maximize_top_drop(server);
+        self.shortcuts.reconfigure(server)?;
+        *self.settings.borrow_mut() = settings;
+        eprintln!("Configuration reloaded");
+        Ok(true)
+    }
+
+    pub fn pointer_press(&self, server: &mut WaylandServer, button: u32, time: InputTime) -> bool {
+        pointer_press(server, button, time, &self.settings.borrow().pointer)
     }
 
     pub fn repeat_fd(&self) -> BorrowedFd<'_> {
@@ -175,7 +224,11 @@ impl FloatingPolicy {
         let Some(drop) = server.take_window_move_drop() else {
             return;
         };
-        if server.pointer_grabbed() || server.touch_grabbed() || server.window_interacting() {
+        if !self.settings.borrow().pointer.top_edge_maximize
+            || server.pointer_grabbed()
+            || server.touch_grabbed()
+            || server.window_interacting()
+        {
             return;
         }
         let Some(output) = server.output_configuration() else {
@@ -184,7 +237,8 @@ impl FloatingPolicy {
         let bounds = output.bounds();
         let delta = drop.location - drop.start;
         if !bounds.contains(drop.location)
-            || drop.location.y >= bounds.loc.y + 8.
+            || drop.location.y
+                >= bounds.loc.y + f64::from(self.settings.borrow().pointer.edge_threshold)
             || delta.x.abs().max(delta.y.abs()) < 8.
         {
             return;
@@ -232,6 +286,7 @@ impl FloatingPolicy {
 
     pub fn dispatch_shortcuts(&mut self, server: &mut WaylandServer) -> io::Result<bool> {
         let mut changed = self.switching.refresh(server, &self.shortcuts);
+        changed |= self.apply_configuration(server)?;
         while let Some(invocation) = self.shortcuts.next(server)? {
             let (operation, target) = match invocation {
                 commands::Invocation::Window {
@@ -378,6 +433,7 @@ impl FloatingPolicy {
             }
         }
         changed |= self.switching.refresh(server, &self.shortcuts);
+        changed |= self.apply_configuration(server)?;
         Ok(changed)
     }
 }
@@ -414,7 +470,12 @@ fn reachable_position(
         .into()
 }
 
-pub(super) fn pointer_press(server: &mut WaylandServer, button: u32, time: InputTime) -> bool {
+fn pointer_press(
+    server: &mut WaylandServer,
+    button: u32,
+    time: InputTime,
+    settings: &Pointer,
+) -> bool {
     if let Some((target, _)) = server.keyboard_window_interaction() {
         return commands::execute(server, Command::FinishKeyboardInteraction(target.clone()));
     }
@@ -433,12 +494,12 @@ pub(super) fn pointer_press(server: &mut WaylandServer, button: u32, time: Input
     let target = hit.window;
     commands::execute(server, Command::Focus(target.clone()));
     let mods = server.physical_keyboard_modifiers();
-    let bound = mods.alt
-        && !mods.ctrl
-        && !mods.shift
-        && !mods.logo
-        && !server.keyboard_shortcuts_inhibited();
-    if !bound {
+    let modifier = match button {
+        0x110 => settings.move_modifier,
+        0x111 => settings.resize_modifier,
+        _ => return false,
+    };
+    if !modifier.matches(&mods) || server.keyboard_shortcuts_inhibited() {
         return false;
     }
     let edge = match button {

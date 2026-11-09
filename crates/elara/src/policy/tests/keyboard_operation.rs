@@ -5,7 +5,7 @@ use super::{
 
 fn setup() -> (WaylandServer, FloatingPolicy, Client, Native) {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server).unwrap();
+    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (800, 600), 1.);
     let mut client = Client::new(&mut server);
     let window = client.window(&mut server, (100, 80));
@@ -95,14 +95,14 @@ fn click_confirms_without_stealing_focus_or_delivering_an_orphan_button_release(
     chord(&mut server, &mut policy, &[56, 65]);
     tap(&mut server, &mut policy, 106);
     server.pointer_motion((410., 110.).into(), InputTime::now());
-    assert!(pointer_press(&mut server, 0x110, InputTime::now()));
+    assert!(policy.pointer_press(&mut server, 0x110, InputTime::now()));
     server.pointer_button(0x110, ButtonState::Released, InputTime::now());
     client.sync(&mut server);
     assert!(!server.window_interacting());
     assert_eq!(position(&server, &window), (116, 100).into());
     assert_eq!(server.keyboard_focus(), Some(&window.id));
     assert!(client.probe.buttons.is_empty());
-    assert!(!pointer_press(&mut server, 0x110, InputTime::now()));
+    assert!(!policy.pointer_press(&mut server, 0x110, InputTime::now()));
     server.pointer_button(0x110, ButtonState::Pressed, InputTime::now());
     server.pointer_button(0x110, ButtonState::Released, InputTime::now());
     client.sync(&mut server);

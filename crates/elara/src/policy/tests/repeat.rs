@@ -4,7 +4,7 @@ use super::*;
 fn keyboard_window_repeats_change_speed_without_repressing_the_direction_or_restarting_its_delay() {
     for binding in [65, 66] {
         let mut server = WaylandServer::new().unwrap();
-        let mut policy = FloatingPolicy::new(&mut server).unwrap();
+        let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
         output(&mut server, (800, 600), 1.);
         let mut client = Client::new(&mut server);
         let window = client.window(&mut server, (100, 80));
@@ -77,7 +77,7 @@ fn keyboard_window_repeats_change_speed_without_repressing_the_direction_or_rest
 fn releasing_a_modifier_held_before_keyboard_admission_keeps_the_direction_repeating() {
     for code in [29, 42] {
         let mut server = WaylandServer::new().unwrap();
-        let mut policy = FloatingPolicy::new(&mut server).unwrap();
+        let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
         output(&mut server, (800, 600), 1.);
         let mut client = Client::new(&mut server);
         let window = client.window(&mut server, (100, 80));
@@ -123,7 +123,7 @@ fn position(server: &WaylandServer, window: &Native) -> Point<i32, Logical> {
 #[test]
 fn held_movement_uses_the_timer_without_catching_up_or_repeating_close() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server).unwrap();
+    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (1000, 700), 1.);
     let mut client = Client::new(&mut server);
     let window = client.window(&mut server, (100, 80));
@@ -166,7 +166,7 @@ fn held_movement_uses_the_timer_without_catching_up_or_repeating_close() {
 #[test]
 fn repeats_do_not_resume_when_the_original_focus_modifiers_seat_or_inhibition_returns() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server).unwrap();
+    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (1000, 700), 1.);
     let mut client = Client::new(&mut server);
     let window = client.window(&mut server, (100, 80));
@@ -227,7 +227,7 @@ fn repeats_do_not_resume_when_the_original_focus_modifiers_seat_or_inhibition_re
 #[test]
 fn held_resize_coalesces_intent_until_acknowledged_buffers_commit() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server).unwrap();
+    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (1000, 700), 1.);
     let mut client = Client::new(&mut server);
     let window = client.window(&mut server, (100, 80));

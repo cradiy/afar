@@ -11,22 +11,14 @@ use elara_core::wayland::{
 };
 use smithay::{
     backend::input::InputTime,
-    input::keyboard::{Keycode, KeysymHandle, ModifiersState, xkb::keysyms},
+    input::keyboard::{Keycode, KeysymHandle, xkb::keysyms},
     reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
     utils::{Logical, Point},
 };
 
-mod repeat;
+use crate::config::{Action, Chord, Modifiers, Settings};
 
-fn keyboard_step_size(modifiers: &ModifiersState) -> i32 {
-    if modifiers.ctrl {
-        1
-    } else if modifiers.shift {
-        64
-    } else {
-        16
-    }
-}
+mod repeat;
 
 pub(super) enum Command {
     Focus(WindowId),
@@ -92,7 +84,7 @@ pub(super) fn execute(server: &mut WaylandServer, command: Command) -> bool {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Direction {
     Left,
     Down,
@@ -100,7 +92,7 @@ pub(super) enum Direction {
     Right,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Shortcut {
     ReleasePointer,
     Close,
@@ -136,25 +128,40 @@ pub(super) struct Shortcuts {
     pending: Rc<RefCell<VecDeque<Invocation>>>,
     repeat: repeat::Repeat,
     switching: Rc<Cell<bool>>,
+    switch_modifiers: Rc<Cell<Option<Modifiers>>>,
+    settings: Rc<RefCell<Settings>>,
 }
 
 impl Shortcuts {
-    pub fn install(server: &mut WaylandServer) -> io::Result<Self> {
-        let repeat = repeat::Repeat::new()?;
-        let pending = Rc::new(RefCell::new(VecDeque::new()));
-        let captured = pending.clone();
-        let switching = Rc::new(Cell::new(false));
-        let active_switch = switching.clone();
+    pub fn install(
+        server: &mut WaylandServer,
+        settings: Rc<RefCell<Settings>>,
+    ) -> io::Result<Self> {
+        let mut shortcuts = Self {
+            pending: Rc::new(RefCell::new(VecDeque::new())),
+            repeat: repeat::Repeat::new()?,
+            switching: Rc::new(Cell::new(false)),
+            switch_modifiers: Rc::new(Cell::new(None)),
+            settings,
+        };
+        shortcuts.install_filter(server);
+        Ok(shortcuts)
+    }
+
+    fn install_filter(&mut self, server: &mut WaylandServer) {
+        let captured = self.pending.clone();
+        let active_switch = self.switching.clone();
+        let switch_modifiers = self.switch_modifiers.clone();
+        let settings = self.settings.clone();
         server.set_keyboard_filter(move |mods, symbol, target, inhibited, owned_operation| {
+            let settings = settings.borrow();
             if owned_operation.is_some() {
-                let step = keyboard_step_size(mods);
+                let step = settings.steps.size(mods);
                 let operation = match binding_sym(&symbol) {
                     keysyms::KEY_Control_L
                     | keysyms::KEY_Control_R
                     | keysyms::KEY_Shift_L
-                    | keysyms::KEY_Shift_R => {
-                        return KeyboardAction::ConsumeModifier;
-                    }
+                    | keysyms::KEY_Shift_R => return KeyboardAction::ConsumeModifier,
                     keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
                         Some(Shortcut::FinishKeyboardOperation)
                     }
@@ -181,107 +188,72 @@ impl Shortcuts {
                 }
                 return KeyboardAction::Consume;
             }
-            if !mods.alt || mods.logo {
+            if active_switch.get() && symbol.modified_sym().raw() == keysyms::KEY_Escape {
+                captured.borrow_mut().push_back(Invocation::CancelSwitch);
+                return KeyboardAction::Consume;
+            }
+            let first = Chord::current(mods, 0);
+            if !settings
+                .bindings
+                .range(first..)
+                .next()
+                .is_some_and(|(chord, _)| chord.modifiers == first.modifiers)
+            {
                 return KeyboardAction::Forward;
             }
-            let binding = binding_sym(&symbol);
-            if !mods.ctrl && mods.shift && binding == keysyms::KEY_F12 {
+            let chord = Chord::current(mods, binding_sym(&symbol));
+            let Some(action) = settings.bindings.get(&chord) else {
+                return KeyboardAction::Forward;
+            };
+            if *action == Action::ToggleInhibition {
                 return KeyboardAction::ToggleShortcutInhibition;
             }
-            let release_pointer = mods.ctrl && !mods.shift && binding == keysyms::KEY_Escape;
-            let tab = matches!(binding, keysyms::KEY_Tab | keysyms::KEY_ISO_Left_Tab);
-            if !mods.ctrl && active_switch.get() {
-                if binding == keysyms::KEY_Escape {
-                    captured.borrow_mut().push_back(Invocation::CancelSwitch);
-                    return KeyboardAction::Consume;
+            if inhibited && *action != Action::Window(Shortcut::ReleasePointer) {
+                return KeyboardAction::Forward;
+            }
+            let invocation = match *action {
+                Action::Window(operation) => {
+                    let Some(target) = target else {
+                        return KeyboardAction::Forward;
+                    };
+                    Invocation::Window {
+                        operation,
+                        target: target.clone(),
+                        key: symbol.raw_code(),
+                    }
                 }
-                if tab {
-                    captured.borrow_mut().push_back(Invocation::Switch {
+                Action::Cycle { previous } => Invocation::Cycle {
+                    origin: target.cloned(),
+                    previous,
+                },
+                Action::Switch { previous } => {
+                    if !active_switch.get() {
+                        switch_modifiers.set(Some(chord.modifiers));
+                    }
+                    Invocation::Switch {
                         origin: target.cloned(),
-                        previous: mods.shift,
-                    });
-                    return KeyboardAction::Consume;
+                        previous,
+                    }
                 }
-            }
-            if inhibited && !release_pointer {
-                return KeyboardAction::Forward;
-            }
-            if !mods.ctrl && tab {
-                captured.borrow_mut().push_back(Invocation::Switch {
-                    origin: target.cloned(),
-                    previous: mods.shift,
-                });
-                return KeyboardAction::Consume;
-            }
-            if !mods.ctrl && binding == keysyms::KEY_F6 {
-                captured.borrow_mut().push_back(Invocation::Cycle {
-                    origin: target.cloned(),
-                    previous: mods.shift,
-                });
-                return KeyboardAction::Consume;
-            }
-            let operation = if release_pointer {
-                Shortcut::ReleasePointer
-            } else if mods.ctrl {
-                if mods.shift {
-                    return KeyboardAction::Forward;
-                }
-                match binding {
-                    keysyms::KEY_Left => Shortcut::Resize((-32, 0).into()),
-                    keysyms::KEY_Right => Shortcut::Resize((32, 0).into()),
-                    keysyms::KEY_Up => Shortcut::Resize((0, -32).into()),
-                    keysyms::KEY_Down => Shortcut::Resize((0, 32).into()),
-                    _ => return KeyboardAction::Forward,
-                }
-            } else {
-                match binding {
-                    keysyms::KEY_h | keysyms::KEY_H if !mods.shift => {
-                        Shortcut::Focus(Direction::Left)
-                    }
-                    keysyms::KEY_j | keysyms::KEY_J if !mods.shift => {
-                        Shortcut::Focus(Direction::Down)
-                    }
-                    keysyms::KEY_k | keysyms::KEY_K if !mods.shift => {
-                        Shortcut::Focus(Direction::Up)
-                    }
-                    keysyms::KEY_l | keysyms::KEY_L if !mods.shift => {
-                        Shortcut::Focus(Direction::Right)
-                    }
-                    keysyms::KEY_F4 if !mods.shift => Shortcut::Close,
-                    keysyms::KEY_F9 if !mods.shift => Shortcut::Minimize,
-                    keysyms::KEY_F7 if !mods.shift => {
-                        Shortcut::KeyboardOperation(KeyboardWindowOperation::Move)
-                    }
-                    keysyms::KEY_F8 if !mods.shift => {
-                        Shortcut::KeyboardOperation(KeyboardWindowOperation::Resize)
-                    }
-                    keysyms::KEY_F10 if mods.shift => Shortcut::Mode(WindowModeAction::Restore),
-                    keysyms::KEY_F10 => Shortcut::Mode(WindowModeAction::ToggleMaximize),
-                    keysyms::KEY_F11 if !mods.shift => {
-                        Shortcut::Mode(WindowModeAction::ToggleFullscreen)
-                    }
-                    keysyms::KEY_Left if mods.shift => Shortcut::Move((-32, 0).into()),
-                    keysyms::KEY_Right if mods.shift => Shortcut::Move((32, 0).into()),
-                    keysyms::KEY_Up if mods.shift => Shortcut::Move((0, -32).into()),
-                    keysyms::KEY_Down if mods.shift => Shortcut::Move((0, 32).into()),
-                    _ => return KeyboardAction::Forward,
-                }
+                Action::ToggleInhibition => unreachable!(),
             };
-            let Some(target) = target else {
-                return KeyboardAction::Forward;
-            };
-            captured.borrow_mut().push_back(Invocation::Window {
-                operation,
-                target: target.clone(),
-                key: symbol.raw_code(),
-            });
+            captured.borrow_mut().push_back(invocation);
             KeyboardAction::Consume
         });
-        Ok(Self {
-            pending,
-            repeat,
-            switching,
-        })
+    }
+
+    pub fn reconfigure(&mut self, server: &mut WaylandServer) -> io::Result<()> {
+        self.pending.borrow_mut().clear();
+        self.repeat.reset()?;
+        self.switch_modifiers.set(None);
+        self.install_filter(server);
+        Ok(())
+    }
+
+    pub fn switch_held(&self, server: &WaylandServer) -> bool {
+        self.switch_modifiers
+            .get()
+            .is_some_and(|mods| mods.switch_held(&server.physical_keyboard_modifiers()))
     }
 
     // The owner drains after every input event and Wayland callback. Deferred
@@ -291,11 +263,14 @@ impl Shortcuts {
             self.repeat.start(server, &invocation)?;
             return Ok(Some(invocation));
         }
-        self.repeat.poll(server)
+        self.repeat.poll(server, self.settings.borrow().steps)
     }
 
     pub fn set_switching(&self, active: bool) {
         self.switching.set(active);
+        if !active {
+            self.switch_modifiers.set(None);
+        }
     }
 
     pub fn has_pending(&self) -> bool {
@@ -309,7 +284,7 @@ impl Shortcuts {
 
 // Resolve letters in non-Latin groups through a configured Latin group.
 // A Latin key's alternate levels keep their own symbols, even when non-ASCII.
-// Ordinary text enters neither path without Alt or an admitted operation.
+// Ordinary text enters neither path without a configured modifier group or an admitted operation.
 fn binding_sym(symbol: &KeysymHandle<'_>) -> u32 {
     let modified = symbol.modified_sym();
     if modified

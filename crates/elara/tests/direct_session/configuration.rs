@@ -1,0 +1,94 @@
+use super::*;
+
+pub(super) fn run(
+    connection: &Connection,
+    queue: &mut EventQueue<Probe>,
+    state: &mut Probe,
+    qh: &QueueHandle<Probe>,
+    window: (
+        &wl_surface::WlSurface,
+        &xdg_toplevel::XdgToplevel,
+        &wl_buffer::WlBuffer,
+    ),
+    configuration: &std::path::Path,
+    log: &std::path::Path,
+) {
+    let (surface, top, original) = window;
+    let top_id = top.id().protocol_id();
+    let target = surface.id().protocol_id();
+    let old = std::fs::read_to_string(configuration).unwrap();
+    let updates = || {
+        std::fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .filter(|line| *line == "Configuration reloaded")
+            .count()
+    };
+    let before = updates();
+    let updated = old.replacen(
+        "bindings {",
+        "bindings {\n    bind \"Super+Z\" { window.toggle_maximized; }",
+        1,
+    );
+    let temporary = configuration.with_extension("new");
+    std::fs::write(&temporary, updated).unwrap();
+    std::fs::rename(&temporary, configuration).unwrap();
+    until(connection, queue, state, |_| updates() > before);
+    let keys = state.keys.len();
+    let releases = state.key_releases.len();
+    marker("CONFIG_MAXIMIZE");
+    until(connection, queue, state, |s| {
+        let (w, h, resizing) = s.window_configurations[&top_id];
+        w > 64 && h > 64 && !resizing
+    });
+    queue.roundtrip(state).unwrap();
+    let (width, height, _) = state.window_configurations[&top_id];
+    let mut file = File::from(memfd_create("native-config-reload", MemfdFlags::CLOEXEC).unwrap());
+    let bytes: Vec<_> = std::iter::repeat_n(0xff0000ffu32.to_ne_bytes(), (width * height) as usize)
+        .flatten()
+        .collect();
+    file.write_all(&bytes).unwrap();
+    let pool = state
+        .shm
+        .as_ref()
+        .unwrap()
+        .create_pool(file.as_fd(), bytes.len() as i32, qh, ());
+    let buffer = pool.create_buffer(
+        0,
+        width,
+        height,
+        width * 4,
+        wl_shm::Format::Argb8888,
+        qh,
+        (),
+    );
+    maximized_move::present(connection, queue, state, qh, surface, &buffer, 0xfff7_0000);
+    marker("CONFIG_RESTORE");
+    until(connection, queue, state, |s| {
+        s.window_configurations[&top_id] == (64, 64, false)
+    });
+    queue.roundtrip(state).unwrap();
+    maximized_move::present(connection, queue, state, qh, surface, original, 0xfff7_0001);
+    assert_eq!(state.focus, Some(target));
+    for events in [&state.keys[keys..], &state.key_releases[releases..]] {
+        assert!(
+            !events.contains(&(target, 44)),
+            "the configured Super+Z leaked into application input"
+        );
+    }
+    let before = updates();
+    std::fs::write(configuration, old).unwrap();
+    until(connection, queue, state, |_| updates() > before);
+    rustix::process::kill_process(
+        rustix::process::Pid::from_raw(state.compositor_pid.unwrap() as i32).unwrap(),
+        rustix::process::Signal::HUP,
+    )
+    .unwrap();
+    queue.roundtrip(state).unwrap();
+    buffer.destroy();
+    pool.destroy();
+    queue.roundtrip(state).unwrap();
+    println!(
+        "native session: atomically replaced KDL installs a Super binding, committed maximize/restore content presents without leaking keys, and SIGHUP preserves the session"
+    );
+}

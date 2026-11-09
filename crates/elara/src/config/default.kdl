@@ -1,0 +1,30 @@
+bindings {
+    bind "Super+Q" { window.close; }
+    bind "Super+H" { focus.direction direction="left"; }
+    bind "Super+J" { focus.direction direction="down"; }
+    bind "Super+K" { focus.direction direction="up"; }
+    bind "Super+L" { focus.direction direction="right"; }
+    bind "Super+Left" { focus.direction direction="left"; }
+    bind "Super+Down" { focus.direction direction="down"; }
+    bind "Super+Up" { focus.direction direction="up"; }
+    bind "Super+Right" { focus.direction direction="right"; }
+    bind "Super+Shift+F" { window.toggle_fullscreen; }
+    bind "Super+M" { window.toggle_maximized; }
+    bind "Super+Escape" { shortcuts.toggle_inhibition; }
+}
+keyboard {
+    operation {
+        step 16
+        fine-step 1
+        fast-step 64
+    }
+}
+pointer {
+    move-modifier "Super"
+    resize-modifier "Super"
+    top-edge-maximize #true
+    edge-threshold 8
+}
+layout {
+    default "floating"
+}

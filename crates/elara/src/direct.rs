@@ -86,6 +86,7 @@ struct Session {
     shell: Option<DesktopService>,
     input_method_token: Option<RegistrationToken>,
     shell_token: Option<RegistrationToken>,
+    configuration: Dispatcher<'static, crate::config::reload::ReloadSource, Self>,
     policy: FloatingPolicy,
     bindings: VtBindings,
     pointer_initialized: bool,
@@ -101,7 +102,12 @@ pub(super) fn run(
     xwayland: bool,
     path: PathBuf,
     connector: String,
+    configuration: crate::config::Startup,
 ) -> Result<()> {
+    let crate::config::Startup {
+        settings,
+        selection,
+    } = configuration;
     if !path.is_absolute() {
         return Err(
             io::Error::other("--drm-device must be an absolute primary DRM device path").into(),
@@ -123,7 +129,7 @@ pub(super) fn run(
     server.enable_pointer_constraints();
     server.enable_session_lock();
     server.enable_output_power();
-    let policy = FloatingPolicy::new(&mut server)?;
+    let policy = FloatingPolicy::new(&mut server, settings)?;
     let repeat_fd = policy.repeat_fd().try_clone_to_owned()?;
     let mut source = WaylandSource::bind_absolute(server, socket.clone())?;
     let input_method = input_method
@@ -136,7 +142,7 @@ pub(super) fn run(
             DesktopService::spawn(source.server_mut(), &executable, ServiceKind::Shell)
         })
         .transpose()?;
-    let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM])?;
+    let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP])?;
     let (seat, seat_source) = SeatSession::new()?;
     let devices = DrmDeviceSource::new(&seat.seat())?;
     if !devices.device_list().any(|(id, _)| id == target.dev_id()) {
@@ -176,6 +182,34 @@ pub(super) fn run(
         }
         Ok(PostAction::Continue)
     });
+    let configuration = Dispatcher::new(
+        crate::config::reload::ReloadSource::new(selection)?,
+        |event, _, session: &mut Session| {
+            if session.closing {
+                return Ok(());
+            }
+            match event {
+                crate::config::reload::Event::Requested => {
+                    session.policy.discard_pending_configuration()
+                }
+                crate::config::reload::Event::Prepared(Ok(settings)) => {
+                    let source = session.wayland.clone();
+                    let mut source = source.as_source_mut();
+                    session
+                        .policy
+                        .offer_configuration(source.server_mut(), settings)?;
+                }
+                crate::config::reload::Event::Prepared(Err(error)) => {
+                    eprintln!("Configuration reload rejected: {error}")
+                }
+                crate::config::reload::Event::WatchFailed(error) => eprintln!(
+                    "Automatic configuration watching stopped: {error}; SIGHUP still requests reload"
+                ),
+            }
+            Ok(())
+        },
+    );
+    handle.register_dispatcher(configuration.clone())?;
     let mut session = Session {
         handle: handle.clone(),
         signal: event_loop.get_signal(),
@@ -201,6 +235,7 @@ pub(super) fn run(
         shell_token: None,
         input_method_token: None,
         policy,
+        configuration,
         bindings,
         pointer_initialized: false,
         active: false,
@@ -319,7 +354,14 @@ pub(super) fn run(
             )
             .map_err(|error| error.error)?;
         handle
-            .insert_source(signals, |_, _, session| session.close())
+            .insert_source(signals, |event, _, session| {
+                if event.signal() == Signal::SIGHUP {
+                    session.policy.discard_pending_configuration();
+                    session.configuration.as_source_mut().reload();
+                } else {
+                    session.close();
+                }
+            })
             .map_err(|error| error.error)?;
         if xwayland {
             let runtime = std::env::var_os("XDG_RUNTIME_DIR")

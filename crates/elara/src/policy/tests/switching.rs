@@ -46,7 +46,7 @@ fn focus(server: &mut WaylandServer, policy: &mut FloatingPolicy, window: &Nativ
 }
 fn server() -> (WaylandServer, FloatingPolicy) {
     let mut server = WaylandServer::new().unwrap();
-    let policy = FloatingPolicy::new(&mut server).unwrap();
+    let policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (800, 600), 1.);
     (server, policy)
 }

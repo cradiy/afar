@@ -62,6 +62,11 @@ impl InputSerials {
 }
 
 impl WaylandServer {
+    /// Whether the owner seat currently accepts physical input.
+    pub fn input_active(&self) -> bool {
+        self.state.input_activity == InputActivity::Enabled
+    }
+
     /// Enables or suspends the owner's complete seat input. Suspension disables
     /// physical and virtual input before releasing held keys/buttons, cancelling
     /// grabs and drag state, and clearing keyboard/pointer focus. Resuming does

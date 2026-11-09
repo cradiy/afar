@@ -1,0 +1,501 @@
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt,
+    fs::File,
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
+
+use elara_core::wayland::{KeyboardWindowOperation, WindowModeAction};
+use kdl::{KdlDocument, KdlNode, KdlValue};
+use smithay::input::keyboard::ModifiersState;
+
+use crate::commands::{Direction, Shortcut};
+
+mod chord;
+pub(crate) mod reload;
+#[cfg(test)]
+mod tests;
+pub(crate) use chord::{Chord, Modifiers};
+
+pub(crate) struct Startup {
+    pub selection: FileSelection,
+    pub settings: Settings,
+}
+
+pub const DEFAULT: &str = include_str!("default.kdl");
+const MAX_FILE_SIZE: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Action {
+    Window(Shortcut),
+    Cycle { previous: bool },
+    Switch { previous: bool },
+    ToggleInhibition,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Steps {
+    pub normal: i32,
+    pub fine: i32,
+    pub fast: i32,
+}
+impl Steps {
+    pub fn size(self, modifiers: &ModifiersState) -> i32 {
+        if modifiers.ctrl {
+            self.fine
+        } else if modifiers.shift {
+            self.fast
+        } else {
+            self.normal
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Pointer {
+    pub move_modifier: Modifiers,
+    pub resize_modifier: Modifiers,
+    pub top_edge_maximize: bool,
+    pub edge_threshold: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Settings {
+    pub bindings: BTreeMap<Chord, Action>,
+    pub steps: Steps,
+    pub pointer: Pointer,
+}
+
+#[derive(Debug)]
+pub(crate) struct Error {
+    pub path: PathBuf,
+    pub line: usize,
+    pub column: usize,
+    pub message: String,
+}
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}:{}:{}: {}",
+            self.path.display(),
+            self.line,
+            self.column,
+            self.message
+        )
+    }
+}
+impl std::error::Error for Error {}
+
+fn error(path: &Path, source: &str, offset: usize, message: impl Into<String>) -> Error {
+    let before = &source[..offset.min(source.len())];
+    Error {
+        path: path.into(),
+        line: before.bytes().filter(|b| *b == b'\n').count() + 1,
+        column: before.rsplit('\n').next().unwrap().chars().count() + 1,
+        message: message.into(),
+    }
+}
+
+impl Settings {
+    pub fn defaults() -> Self {
+        let document = DEFAULT
+            .parse::<KdlDocument>()
+            .expect("built-in KDL must parse");
+        let reader = Reader {
+            path: Path::new("<built-in>"),
+            source: DEFAULT,
+        };
+        let section = |name| {
+            reader
+                .children(document.get(name).expect("built-in section must exist"))
+                .unwrap()
+        };
+        let operation = reader
+            .children(section("keyboard").get("operation").unwrap())
+            .unwrap();
+        let pointer = section("pointer");
+        let mut settings = Self {
+            bindings: BTreeMap::new(),
+            steps: Steps {
+                normal: reader.positive(operation.get("step").unwrap()).unwrap(),
+                fine: reader
+                    .positive(operation.get("fine-step").unwrap())
+                    .unwrap(),
+                fast: reader
+                    .positive(operation.get("fast-step").unwrap())
+                    .unwrap(),
+            },
+            pointer: Pointer {
+                move_modifier: reader
+                    .modifier(pointer.get("move-modifier").unwrap())
+                    .unwrap(),
+                resize_modifier: reader
+                    .modifier(pointer.get("resize-modifier").unwrap())
+                    .unwrap(),
+                top_edge_maximize: reader
+                    .boolean(pointer.get("top-edge-maximize").unwrap())
+                    .unwrap(),
+                edge_threshold: reader
+                    .positive(pointer.get("edge-threshold").unwrap())
+                    .unwrap(),
+            },
+        };
+        settings
+            .bindings(&reader, section("bindings"))
+            .expect("built-in bindings must be valid");
+        settings
+    }
+
+    pub fn parse(path: &Path, source: &str) -> Result<Self, Error> {
+        let mut settings = Self::defaults();
+        settings.apply(path, source)?;
+        Ok(settings)
+    }
+
+    fn apply(&mut self, path: &Path, source: &str) -> Result<(), Error> {
+        let document = source.parse::<KdlDocument>().map_err(|err| {
+            let diagnostic = &err.diagnostics[0];
+            error(
+                path,
+                source,
+                diagnostic.span.offset(),
+                diagnostic.to_string(),
+            )
+        })?;
+        let reader = Reader { path, source };
+        reader.unique(&document)?;
+        for node in document.nodes() {
+            reader.shape(node, 0, &[], true)?;
+            let children = reader.children(node)?;
+            match node.name().value() {
+                "bindings" => self.bindings(&reader, children)?,
+                "keyboard" => {
+                    reader.unique(children)?;
+                    for node in children.nodes() {
+                        if node.name().value() != "operation" {
+                            return reader.fail(node, "unknown keyboard node");
+                        }
+                        reader.shape(node, 0, &[], true)?;
+                        let children = reader.children(node)?;
+                        reader.unique(children)?;
+                        for node in children.nodes() {
+                            let value = reader.positive(node)?;
+                            match node.name().value() {
+                                "step" => self.steps.normal = value,
+                                "fine-step" => self.steps.fine = value,
+                                "fast-step" => self.steps.fast = value,
+                                _ => {
+                                    return reader.fail(node, "unknown keyboard operation setting");
+                                }
+                            }
+                        }
+                    }
+                }
+                "pointer" => {
+                    reader.unique(children)?;
+                    for node in children.nodes() {
+                        match node.name().value() {
+                            "move-modifier" => {
+                                self.pointer.move_modifier = reader.modifier(node)?
+                            }
+                            "resize-modifier" => {
+                                self.pointer.resize_modifier = reader.modifier(node)?
+                            }
+                            "top-edge-maximize" => {
+                                self.pointer.top_edge_maximize = reader.boolean(node)?
+                            }
+                            "edge-threshold" => {
+                                self.pointer.edge_threshold = reader.positive(node)?
+                            }
+                            _ => return reader.fail(node, "unknown pointer setting"),
+                        }
+                    }
+                }
+                "layout" => {
+                    reader.unique(children)?;
+                    for node in children.nodes() {
+                        if node.name().value() != "default" {
+                            return reader.fail(node, "unknown layout setting");
+                        }
+                        if reader.string(node)? != "floating" {
+                            return reader.fail(node, "only the floating layout is implemented");
+                        }
+                    }
+                }
+                _ => return reader.fail(node, "unknown configuration section"),
+            }
+        }
+        Ok(())
+    }
+
+    fn bindings(&mut self, reader: &Reader<'_>, document: &KdlDocument) -> Result<(), Error> {
+        let mut seen = HashSet::new();
+        for node in document.nodes() {
+            let binding = node.name().value();
+            if !matches!(binding, "bind" | "unbind") {
+                return reader.fail(node, "expected bind or unbind");
+            }
+            reader.shape(node, 1, &[], binding == "bind")?;
+            let name = node
+                .get(0)
+                .and_then(KdlValue::as_string)
+                .ok_or_else(|| reader.error(node, "expected a chord string"))?;
+            let chord = Chord::parse(name).map_err(|message| reader.error(node, message))?;
+            if !seen.insert(chord) {
+                return reader.fail(node, "duplicate binding for the same chord");
+            }
+            if binding == "unbind" {
+                self.bindings.remove(&chord);
+                continue;
+            }
+            let children = reader.children(node)?;
+            if children.nodes().len() != 1 {
+                return reader.fail(node, "bind requires exactly one command");
+            }
+            let command = &children.nodes()[0];
+            let action = reader.action(command)?;
+            if matches!(action, Action::Switch { .. }) && !chord.modifiers.can_switch() {
+                return reader.fail(
+                    node,
+                    "focus.switch requires a held Ctrl, Alt, or Super modifier",
+                );
+            }
+            self.bindings.insert(chord, action);
+        }
+        Ok(())
+    }
+}
+
+struct Reader<'a> {
+    path: &'a Path,
+    source: &'a str,
+}
+impl Reader<'_> {
+    fn error(&self, node: &KdlNode, message: impl Into<String>) -> Error {
+        error(self.path, self.source, node.span().offset(), message)
+    }
+    fn fail<T>(&self, node: &KdlNode, message: impl Into<String>) -> Result<T, Error> {
+        Err(self.error(node, message))
+    }
+    fn unique(&self, document: &KdlDocument) -> Result<(), Error> {
+        let mut seen = HashSet::new();
+        for node in document.nodes() {
+            if !seen.insert(node.name().value()) {
+                return self.fail(node, "duplicate setting or section");
+            }
+        }
+        Ok(())
+    }
+    fn children<'a>(&self, node: &'a KdlNode) -> Result<&'a KdlDocument, Error> {
+        node.children()
+            .ok_or_else(|| self.error(node, "expected a child block"))
+    }
+    fn shape(
+        &self,
+        node: &KdlNode,
+        arguments: usize,
+        properties: &[&str],
+        children: bool,
+    ) -> Result<(), Error> {
+        if node.ty().is_some() || node.entries().iter().any(|entry| entry.ty().is_some()) {
+            return self.fail(node, "type annotations are not supported here");
+        }
+        if node
+            .entries()
+            .iter()
+            .filter(|entry| entry.name().is_none())
+            .count()
+            != arguments
+        {
+            return self.fail(node, format!("expected {arguments} positional arguments"));
+        }
+        for entry in node.entries() {
+            if let Some(name) = entry.name()
+                && !properties.contains(&name.value())
+            {
+                return self.fail(node, format!("unknown property {:?}", name.value()));
+            }
+        }
+        if children != node.children().is_some() {
+            return self.fail(
+                node,
+                if children {
+                    "expected a child block"
+                } else {
+                    "unexpected child block"
+                },
+            );
+        }
+        Ok(())
+    }
+    fn string<'a>(&self, node: &'a KdlNode) -> Result<&'a str, Error> {
+        self.shape(node, 1, &[], false)?;
+        node.get(0)
+            .and_then(KdlValue::as_string)
+            .ok_or_else(|| self.error(node, "expected a string"))
+    }
+    fn modifier(&self, node: &KdlNode) -> Result<Modifiers, Error> {
+        Modifiers::parse(self.string(node)?).map_err(|message| self.error(node, message))
+    }
+    fn positive(&self, node: &KdlNode) -> Result<i32, Error> {
+        self.shape(node, 1, &[], false)?;
+        let value = node
+            .get(0)
+            .and_then(KdlValue::as_integer)
+            .and_then(|value| i32::try_from(value).ok())
+            .filter(|value| *value > 0);
+        value.ok_or_else(|| self.error(node, "expected a positive 32-bit logical distance"))
+    }
+    fn boolean(&self, node: &KdlNode) -> Result<bool, Error> {
+        self.shape(node, 1, &[], false)?;
+        node.get(0)
+            .and_then(KdlValue::as_bool)
+            .ok_or_else(|| self.error(node, "expected #true or #false"))
+    }
+    fn property_bool(&self, node: &KdlNode, name: &str) -> Result<bool, Error> {
+        node.get(name)
+            .and_then(KdlValue::as_bool)
+            .ok_or_else(|| self.error(node, format!("expected boolean property {name}")))
+    }
+    fn action(&self, node: &KdlNode) -> Result<Action, Error> {
+        let window = |operation| Ok(Action::Window(operation));
+        match node.name().value() {
+            "window.close"
+            | "window.minimize"
+            | "window.toggle_fullscreen"
+            | "window.toggle_maximized"
+            | "window.begin_move"
+            | "window.begin_resize"
+            | "pointer.release"
+            | "shortcuts.toggle_inhibition" => {
+                self.shape(node, 0, &[], false)?;
+                match node.name().value() {
+                    "window.close" => window(Shortcut::Close),
+                    "window.minimize" => window(Shortcut::Minimize),
+                    "window.toggle_fullscreen" => {
+                        window(Shortcut::Mode(WindowModeAction::ToggleFullscreen))
+                    }
+                    "window.toggle_maximized" => {
+                        window(Shortcut::Mode(WindowModeAction::ToggleMaximize))
+                    }
+                    "window.begin_move" => {
+                        window(Shortcut::KeyboardOperation(KeyboardWindowOperation::Move))
+                    }
+                    "window.begin_resize" => {
+                        window(Shortcut::KeyboardOperation(KeyboardWindowOperation::Resize))
+                    }
+                    "pointer.release" => window(Shortcut::ReleasePointer),
+                    _ => Ok(Action::ToggleInhibition),
+                }
+            }
+            "window.set_mode" => {
+                self.shape(node, 0, &["mode"], false)?;
+                window(Shortcut::Mode(
+                    match node.get("mode").and_then(KdlValue::as_string) {
+                        Some("normal") => WindowModeAction::Restore,
+                        Some("maximized") => WindowModeAction::SetMaximized(true),
+                        Some("fullscreen") => WindowModeAction::SetFullscreen(true),
+                        _ => {
+                            return self
+                                .fail(node, "mode must be normal, maximized, or fullscreen");
+                        }
+                    },
+                ))
+            }
+            "focus.direction" => {
+                self.shape(node, 0, &["direction"], false)?;
+                window(Shortcut::Focus(
+                    match node.get("direction").and_then(KdlValue::as_string) {
+                        Some("left") => Direction::Left,
+                        Some("down") => Direction::Down,
+                        Some("up") => Direction::Up,
+                        Some("right") => Direction::Right,
+                        _ => return self.fail(node, "direction must be left, down, up, or right"),
+                    },
+                ))
+            }
+            "focus.cycle" | "focus.switch" => {
+                self.shape(node, 0, &["previous"], false)?;
+                let previous = match node.get("previous") {
+                    None => false,
+                    Some(_) => self.property_bool(node, "previous")?,
+                };
+                Ok(if node.name().value() == "focus.cycle" {
+                    Action::Cycle { previous }
+                } else {
+                    Action::Switch { previous }
+                })
+            }
+            "window.move" | "window.resize" => {
+                self.shape(node, 0, &["dx", "dy"], false)?;
+                let number = |name| {
+                    node.get(name)
+                        .and_then(KdlValue::as_integer)
+                        .and_then(|n| i32::try_from(n).ok())
+                        .ok_or_else(|| self.error(node, format!("expected 32-bit property {name}")))
+                };
+                let delta = (number("dx")?, number("dy")?).into();
+                window(if node.name().value() == "window.move" {
+                    Shortcut::Move(delta)
+                } else {
+                    Shortcut::Resize(delta)
+                })
+            }
+            _ => self.fail(node, "unknown or unimplemented command"),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct FileSelection {
+    pub path: PathBuf,
+    explicit: bool,
+}
+impl FileSelection {
+    pub fn resolve(explicit: Option<PathBuf>) -> io::Result<Self> {
+        let is_explicit = explicit.is_some();
+        let path = if let Some(path) = explicit {
+            path
+        } else {
+            let root = std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config"))
+                })
+                .ok_or_else(|| {
+                    io::Error::other("XDG_CONFIG_HOME or HOME is required to locate config.kdl")
+                })?;
+            root.join("elara/config.kdl")
+        };
+        let path = if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+        Ok(Self {
+            path,
+            explicit: is_explicit,
+        })
+    }
+    pub fn load(&self, startup: bool) -> Result<Option<Settings>, Error> {
+        let read = || -> io::Result<String> {
+            let mut contents = String::new();
+            File::open(&self.path)?
+                .take(MAX_FILE_SIZE + 1)
+                .read_to_string(&mut contents)?;
+            if contents.len() as u64 > MAX_FILE_SIZE {
+                return Err(io::Error::other("configuration exceeds 1 MiB"));
+            }
+            Ok(contents)
+        };
+        match read() {
+            Ok(source) => Settings::parse(&self.path, &source).map(Some),
+            Err(err) if err.kind() == io::ErrorKind::NotFound && startup && !self.explicit => {
+                Ok(None)
+            }
+            Err(err) => Err(error(&self.path, "", 0, err.to_string())),
+        }
+    }
+}

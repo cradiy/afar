@@ -1,0 +1,32 @@
+// Explicit interaction bindings for the native and policy acceptance suites.
+bindings {
+    bind "Alt+Tab" { focus.switch; }
+    bind "Alt+Shift+Tab" { focus.switch previous=#true; }
+    bind "Alt+F6" { focus.cycle; }
+    bind "Alt+Shift+F6" { focus.cycle previous=#true; }
+    bind "Alt+F4" { window.close; }
+    bind "Alt+F9" { window.minimize; }
+    bind "Alt+F7" { window.begin_move; }
+    bind "Alt+F8" { window.begin_resize; }
+    bind "Alt+F10" { window.toggle_maximized; }
+    bind "Alt+Shift+F10" { window.set_mode mode="normal"; }
+    bind "Alt+F11" { window.toggle_fullscreen; }
+    bind "Alt+Shift+F12" { shortcuts.toggle_inhibition; }
+    bind "Alt+Ctrl+Escape" { pointer.release; }
+    bind "Alt+H" { focus.direction direction="left"; }
+    bind "Alt+J" { focus.direction direction="down"; }
+    bind "Alt+K" { focus.direction direction="up"; }
+    bind "Alt+L" { focus.direction direction="right"; }
+    bind "Alt+Shift+Left" { window.move dx=-32 dy=0; }
+    bind "Alt+Ctrl+Left" { window.resize dx=-32 dy=0; }
+    bind "Alt+Shift+Down" { window.move dx=0 dy=32; }
+    bind "Alt+Ctrl+Down" { window.resize dx=0 dy=32; }
+    bind "Alt+Shift+Up" { window.move dx=0 dy=-32; }
+    bind "Alt+Ctrl+Up" { window.resize dx=0 dy=-32; }
+    bind "Alt+Shift+Right" { window.move dx=32 dy=0; }
+    bind "Alt+Ctrl+Right" { window.resize dx=32 dy=0; }
+}
+pointer {
+    move-modifier "Alt"
+    resize-modifier "Alt"
+}

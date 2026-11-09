@@ -1,0 +1,298 @@
+use std::{
+    ffi::OsString,
+    io,
+    mem::MaybeUninit,
+    os::{fd::OwnedFd, unix::ffi::OsStrExt},
+    path::PathBuf,
+    sync::{Arc, Condvar, Mutex},
+    thread::{self, JoinHandle},
+};
+
+use calloop::{
+    EventSource, Interest, Mode, Poll, PostAction, Readiness, Token, TokenFactory,
+    channel::{self, Channel},
+    generic::Generic,
+};
+use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
+
+use super::{Error, FileSelection, Settings};
+
+pub(crate) enum Event {
+    Requested,
+    Prepared(Result<Settings, Error>),
+    WatchFailed(io::Error),
+}
+
+#[derive(Default)]
+struct Request {
+    latest: Option<u64>,
+    stopping: bool,
+}
+
+/// One directory watch and one bounded preparation worker. Only this source
+/// admits generations; a slow preparation cannot overwrite a later request.
+pub(crate) struct ReloadSource {
+    watcher: Generic<OwnedFd>,
+    results: Option<Channel<(u64, Result<Settings, Error>)>>,
+    request: Arc<(Mutex<Request>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+    selection: FileSelection,
+    watch: i32,
+    directory: PathBuf,
+    name: OsString,
+    watching: bool,
+    generation: u64,
+}
+
+impl ReloadSource {
+    pub fn new(selection: FileSelection) -> io::Result<Self> {
+        let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
+        let (directory, name) = watch_target(&selection)?;
+        let watch = add_watch(&fd, &directory)?;
+        let (sender, receiver) = channel::sync_channel(1);
+        let request = Arc::new((Mutex::new(Request::default()), Condvar::new()));
+        let work = request.clone();
+        let file = selection.clone();
+        let worker = thread::Builder::new()
+            .name("elara-config".into())
+            .spawn(move || {
+                loop {
+                    let generation = {
+                        let (lock, wake) = &*work;
+                        let mut request = lock.lock().unwrap();
+                        while request.latest.is_none() && !request.stopping {
+                            request = wake.wait(request).unwrap();
+                        }
+                        if request.stopping {
+                            return;
+                        }
+                        request.latest.take().unwrap()
+                    };
+                    let settings = match file.load(generation == 1) {
+                        Ok(Some(settings)) => Ok(settings),
+                        // An absent default file leaves the startup settings intact,
+                        // including when it disappeared between load and watch setup.
+                        Ok(None) => continue,
+                        Err(error) => Err(error),
+                    };
+                    if sender.send((generation, settings)).is_err() {
+                        return;
+                    }
+                }
+            })?;
+        let mut source = Self {
+            watcher: Generic::new(fd, Interest::READ, Mode::Level),
+            results: Some(receiver),
+            request,
+            worker: Some(worker),
+            selection,
+            watch,
+            directory,
+            name,
+            watching: true,
+            generation: 0,
+        };
+        // Close the load/watch startup race without holding input dispatch on disk I/O.
+        source.reload();
+        Ok(source)
+    }
+
+    pub fn reload(&mut self) {
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .expect("configuration generation exhausted");
+        let (lock, wake) = &*self.request;
+        lock.lock().unwrap().latest = Some(self.generation);
+        wake.notify_one();
+    }
+
+    fn rearm(&mut self, changed_watch: bool, invalidated: bool) -> io::Result<()> {
+        let (directory, name) = watch_target(&self.selection)?;
+        if directory != self.directory || changed_watch {
+            if !invalidated {
+                inotify::remove_watch(self.watcher.get_ref(), self.watch)?;
+            }
+            self.watch = add_watch(self.watcher.get_ref(), &directory)?;
+            self.directory = directory;
+        }
+        self.name = name;
+        Ok(())
+    }
+}
+
+fn watch_target(selection: &FileSelection) -> io::Result<(PathBuf, OsString)> {
+    let mut target = selection.path.clone();
+    loop {
+        let parent = target
+            .parent()
+            .ok_or_else(|| io::Error::other("configuration has no parent directory"))?;
+        match parent.metadata() {
+            Ok(metadata) if metadata.is_dir() => {
+                return Ok((parent.to_path_buf(), target.file_name().unwrap().into()));
+            }
+            Ok(_) => return Err(io::Error::other("configuration parent is not a directory")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                target = parent.to_path_buf();
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn add_watch(fd: &OwnedFd, path: &PathBuf) -> io::Result<i32> {
+    Ok(inotify::add_watch(
+        fd,
+        path,
+        WatchFlags::ONLYDIR
+            | WatchFlags::CLOSE_WRITE
+            | WatchFlags::MOVED_TO
+            | WatchFlags::MOVED_FROM
+            | WatchFlags::CREATE
+            | WatchFlags::DELETE
+            | WatchFlags::ATTRIB
+            | WatchFlags::DELETE_SELF
+            | WatchFlags::MOVE_SELF,
+    )?)
+}
+
+impl EventSource for ReloadSource {
+    type Event = Event;
+    type Metadata = ();
+    type Ret = io::Result<()>;
+    type Error = io::Error;
+
+    fn process_events<F>(
+        &mut self,
+        readiness: Readiness,
+        token: Token,
+        mut callback: F,
+    ) -> io::Result<PostAction>
+    where
+        F: FnMut(Event, &mut ()) -> io::Result<()>,
+    {
+        let mut changed = false;
+        let mut invalidated = false;
+        let mut changed_watch = false;
+        let mut watch_error = None;
+        if self.watching {
+            let name = &self.name;
+            let watch = self.watch;
+            // Observe queued file changes before admitting a ready worker result,
+            // regardless of which of the source's descriptors woke this turn.
+            {
+                let mut storage = [MaybeUninit::uninit(); 65536];
+                let mut reader = inotify::Reader::new(self.watcher.get_ref(), &mut storage);
+                loop {
+                    let event = match reader.next() {
+                        Ok(event) => event,
+                        Err(rustix::io::Errno::AGAIN) => break,
+                        Err(error) => {
+                            watch_error = Some(io::Error::from(error));
+                            break;
+                        }
+                    };
+                    if event.events().contains(ReadFlags::QUEUE_OVERFLOW) {
+                        changed = true;
+                    }
+                    if event.wd() == watch {
+                        if event.events().intersects(
+                            ReadFlags::DELETE_SELF | ReadFlags::MOVE_SELF | ReadFlags::IGNORED,
+                        ) {
+                            changed = true;
+                            changed_watch = true;
+                            invalidated |= event
+                                .events()
+                                .intersects(ReadFlags::DELETE_SELF | ReadFlags::IGNORED);
+                        }
+                        if event
+                            .file_name()
+                            .is_some_and(|entry| entry.to_bytes() == name.as_bytes())
+                        {
+                            changed = true;
+                        }
+                    }
+                    // Drain this buffer, then yield to other compositor sources.
+                    if reader.is_buffer_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        if changed {
+            callback(Event::Requested, &mut ())?;
+            if let Err(error) = self.rearm(changed_watch, invalidated) {
+                watch_error = Some(error);
+            }
+            self.reload();
+        }
+        let mut action = PostAction::Continue;
+        if let Some(error) = watch_error {
+            self.watching = false;
+            callback(Event::WatchFailed(error), &mut ())?;
+            action = PostAction::Reregister;
+        }
+        let generation = self.generation;
+        let mut result = Ok(());
+        let mut closed = false;
+        self.results
+            .as_mut()
+            .unwrap()
+            .process_events(readiness, token, |event, _| match event {
+                channel::Event::Msg((prepared, settings)) if prepared == generation => {
+                    result = callback(Event::Prepared(settings), &mut ());
+                }
+                channel::Event::Closed => {
+                    closed = true;
+                }
+                _ => (),
+            })
+            .map_err(io::Error::other)?;
+        result?;
+        if closed {
+            callback(
+                Event::WatchFailed(io::Error::other("configuration preparation worker stopped")),
+                &mut (),
+            )?;
+            return Ok(PostAction::Remove);
+        }
+        Ok(action)
+    }
+
+    fn register(&mut self, poll: &mut Poll, tokens: &mut TokenFactory) -> calloop::Result<()> {
+        if self.watching {
+            self.watcher.register(poll, tokens)?;
+        }
+        self.results.as_mut().unwrap().register(poll, tokens)
+    }
+    fn reregister(&mut self, poll: &mut Poll, tokens: &mut TokenFactory) -> calloop::Result<()> {
+        if self.watching {
+            self.watcher.reregister(poll, tokens)?;
+        } else {
+            self.watcher.unregister(poll)?;
+        }
+        self.results.as_mut().unwrap().reregister(poll, tokens)
+    }
+    fn unregister(&mut self, poll: &mut Poll) -> calloop::Result<()> {
+        if self.watching {
+            self.watcher.unregister(poll)?;
+        }
+        self.results.as_mut().unwrap().unregister(poll)
+    }
+}
+
+impl Drop for ReloadSource {
+    fn drop(&mut self) {
+        let (lock, wake) = &*self.request;
+        lock.lock().unwrap().stopping = true;
+        wake.notify_one();
+        // Unblock a producer before joining it, including when a result was never dispatched.
+        self.results.take();
+        if self.worker.take().unwrap().join().is_err() {
+            eprintln!("Configuration preparation worker panicked");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

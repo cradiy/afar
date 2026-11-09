@@ -7,7 +7,7 @@ fn position(server: &WaylandServer, window: &Native) -> Point<i32, Logical> {
 #[test]
 fn movement_uses_logical_bounds_preserves_focus_and_stacking_and_honors_inhibition() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server).unwrap();
+    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
@@ -89,7 +89,7 @@ fn movement_uses_logical_bounds_preserves_focus_and_stacking_and_honors_inhibiti
 #[test]
 fn movement_leaves_grabs_and_uncommitted_modes_in_control_and_never_retargets_stale_ids() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server).unwrap();
+    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (1000, 700), 1.);
     let mut client = Client::new(&mut server);
     let _pointer = client

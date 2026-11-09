@@ -71,6 +71,11 @@ impl KeyFilter {
 }
 
 impl WaylandServer {
+    /// Physical transitions awaiting an X11 focus handshake retain their original matcher.
+    pub fn keyboard_handoff_pending(&self) -> bool {
+        self.state.x11_keys.is_some()
+    }
+
     /// Installs the trusted owner's shortcut matcher. It runs once for each
     /// physical press, after XKB updates and drag cancellation, before input
     /// method or application delivery. Consumed releases stay paired across focus

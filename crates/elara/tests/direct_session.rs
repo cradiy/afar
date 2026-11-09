@@ -44,6 +44,8 @@ use wayland_protocols::xdg::activation::v1::client::{xdg_activation_token_v1, xd
 mod alpha_modifier;
 #[path = "direct_session/capture.rs"]
 mod capture;
+#[path = "direct_session/configuration.rs"]
+mod configuration;
 #[path = "direct_session/diagnostics.rs"]
 mod diagnostics;
 #[path = "direct_session/dialog.rs"]
@@ -903,8 +905,11 @@ fn main() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
+    let config_path = directory.path().join("interaction.kdl");
+    std::fs::write(&config_path, include_str!("direct_session/bindings.kdl")).unwrap();
     let vt_remapping = std::env::var("ELARA_NATIVE_VT_REMAP").as_deref() == Ok("1");
     let mut command = Command::new(executable);
+    command.arg("--config").arg(&config_path);
     command
         .arg("--shell")
         .arg(&shell)
@@ -1180,6 +1185,15 @@ fn main() {
         &qh,
         (&windows[1].0, &windows[1].2, &windows[1].3),
     );
+    configuration::run(
+        &connection,
+        &mut queue,
+        &mut state,
+        &qh,
+        (&windows[1].0, &windows[1].2, &windows[1].3),
+        &config_path,
+        &error_path,
+    );
     keyboard_repeat::run(
         &connection,
         &mut queue,
@@ -1415,10 +1429,14 @@ fn shutdown(
             );
             break;
         }
-        assert!(
-            Instant::now() < deadline,
-            "native session did not retire its devices"
-        );
+        if Instant::now() >= deadline {
+            diagnostics::process(Some(child.0.id()));
+            eprintln!(
+                "native compositor diagnostics:\n{}",
+                std::fs::read_to_string(error_path).unwrap()
+            );
+            panic!("native session did not retire its devices");
+        }
         thread::sleep(Duration::from_millis(10));
     }
     let error = std::fs::read_to_string(error_path).unwrap();
@@ -1428,7 +1446,10 @@ fn shutdown(
     if std::env::var_os("ELARA_NATIVE_INPUT_METHOD").is_none()
         && std::env::var("ELARA_NATIVE_REMOVE_GPU").as_deref() != Ok("1")
     {
-        assert!(error.is_empty(), "native session emitted errors: {error}");
+        assert!(
+            error.lines().all(|line| line == "Configuration reloaded"),
+            "native session emitted errors: {error}"
+        );
     }
     assert!(
         !wayland_socket.exists(),

@@ -47,7 +47,7 @@ impl Dispatch<layer::ZwlrLayerSurfaceV1, Log> for Probe {
 #[test]
 fn keyboard_cycle_leaves_on_demand_shell_focus_without_overriding_an_exclusive_layer() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server).unwrap();
+    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (600, 400), 1.);
     let mut client = Client::new(&mut server);
     let window = client.window(&mut server, (100, 80));
@@ -112,7 +112,7 @@ fn keyboard_cycle_leaves_on_demand_shell_focus_without_overriding_an_exclusive_l
 #[test]
 fn pointer_top_edge_uses_the_physical_output_but_maximizes_inside_the_shell_work_area() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server).unwrap();
+    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (600, 400), 1.);
     let mut client = Client::new(&mut server);
     let window = client.window(&mut server, (100, 80));
@@ -156,7 +156,7 @@ fn pointer_top_edge_uses_the_physical_output_but_maximizes_inside_the_shell_work
     server.place_window(&window.id, (100, 100).into());
     server.pointer_motion((120., 120.).into(), InputTime::now());
     server.keyboard_key(Keycode::new(64), KeyState::Pressed, InputTime::now());
-    assert!(super::pointer::press(&mut server, 0x110));
+    assert!(super::pointer::press(&mut server, &policy, 0x110));
     server.pointer_motion((200., 0.).into(), InputTime::now());
     server.pointer_button(0x110, ButtonState::Released, InputTime::now());
     policy.recover_windows(&mut server);

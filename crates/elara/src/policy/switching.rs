@@ -37,6 +37,10 @@ fn in_branch(server: &WaylandServer, focus: Option<&WindowId>, ancestor: &Window
 }
 
 impl Switching {
+    pub fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
     pub fn prune(&mut self, server: &WaylandServer) {
         self.recent.retain(|id| available(server, id));
     }
@@ -82,9 +86,8 @@ impl Switching {
     }
 
     pub fn refresh(&mut self, server: &mut WaylandServer, shortcuts: &Shortcuts) -> bool {
-        let modifiers = server.physical_keyboard_modifiers();
         if self.active.as_ref().is_some_and(|session| {
-            (!shortcuts.has_pending() && (!modifiers.alt || modifiers.ctrl || modifiers.logo))
+            (!shortcuts.has_pending() && !shortcuts.switch_held(server))
                 || server.session_locked()
                 || server.window_interacting()
                 || server.output_work_area().is_none()
