@@ -7,8 +7,15 @@ pub(super) fn run(
     qh: &QueueHandle<Probe>,
     surface: &wl_surface::WlSurface,
     pid: u32,
+    socket: &std::path::Path,
 ) {
     connector_lock(connection, queue, state, qh, surface, pid);
+    let mut gpu = gpu_buffer::Client::new(socket, state.diagnostic.clone());
+    queue.roundtrip(state).unwrap();
+    marker("GPU_BUFFER_RESTORE_FOCUS");
+    until(connection, queue, state, |state| {
+        state.focus == Some(surface.id().protocol_id())
+    });
     let clock = state.presentation_clock;
     let protocol_globals: HashMap<_, _> = state
         .globals
@@ -122,6 +129,25 @@ pub(super) fn run(
                 .3
                 .contains(wp_presentation_feedback::Kind::HwCompletion)
         );
+        gpu.unavailable(9501 + round);
+        marker(if round == 0 {
+            "GPU_BUFFER_FOCUS_0"
+        } else {
+            "GPU_BUFFER_FOCUS_1"
+        });
+        gpu.recover(
+            &std::path::Path::new("/dev/dri").join(primary_node().file_name().unwrap()),
+            9600 + round,
+        );
+        queue.roundtrip(state).unwrap();
+        marker(if round == 0 {
+            "GPU_BUFFER_RESTORE_FOCUS_0"
+        } else {
+            "GPU_BUFFER_RESTORE_FOCUS_1"
+        });
+        until(connection, queue, state, |state| {
+            state.focus == Some(surface.id().protocol_id())
+        });
         println!(
             "native session: GPU removal/return round {round} {} -> {} retained clients, restored input and presented pending content",
             old_node.display(),

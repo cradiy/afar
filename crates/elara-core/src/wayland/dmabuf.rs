@@ -8,11 +8,13 @@ use smithay::{
             format::FormatSet,
         },
         drm::DrmNode,
-        renderer::{ErasedContextId, ImportDma},
+        renderer::{ErasedContextId, ImportDma, utils::RendererSurfaceStateUserData},
     },
     reexports::wayland_server::{Client, DisplayHandle},
     wayland::{
-        compositor::{Barrier, BufferAssignment, SurfaceAttributes, add_blocker, with_states},
+        compositor::{
+            Barrier, BufferAssignment, SurfaceAttributes, SurfaceData, add_blocker, with_states,
+        },
         dmabuf::{
             DmabufFeedback, DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState,
             ImportNotifier, SurfaceDmabufFeedbackState, get_dmabuf,
@@ -57,6 +59,8 @@ impl DmabufCapabilities {
 
 struct Backend {
     capabilities: DmabufCapabilities,
+    revalidate: bool,
+    has_unavailable: bool,
 }
 struct Pending {
     buffer: Dmabuf,
@@ -70,6 +74,7 @@ pub(super) struct DmabufIntegration {
     backend: Option<Backend>,
     global: Option<DmabufGlobal>,
     pending: HashMap<WeakDmabuf, Pending>,
+    accepted: HashMap<WeakDmabuf, bool>,
 }
 impl DmabufIntegration {
     pub(super) fn device(&self) -> Option<DrmNode> {
@@ -86,6 +91,34 @@ impl DmabufIntegration {
         }) {
             pending.notifier.failed();
         }
+        self.accepted.retain(|buffer, _| !buffer.is_gone());
+    }
+
+    pub(super) fn unavailable(&self, states: &SurfaceData) -> bool {
+        if !self
+            .backend
+            .as_ref()
+            .is_some_and(|backend| backend.has_unavailable)
+        {
+            return false;
+        }
+        states
+            .data_map
+            .get::<RendererSurfaceStateUserData>()
+            .is_some_and(|state| {
+                let state = state.lock().unwrap();
+                state
+                    .buffer()
+                    .and_then(|buffer| get_dmabuf(buffer).ok())
+                    .is_some_and(|buffer| self.accepted.get(&buffer.weak()) == Some(&false))
+            })
+    }
+
+    pub(super) fn unavailable_in(&self, states: &SurfaceData, context: ErasedContextId) -> bool {
+        self.backend
+            .as_ref()
+            .is_some_and(|backend| backend.capabilities.context == context)
+            && self.unavailable(states)
     }
 }
 
@@ -96,6 +129,7 @@ impl Default for DmabufIntegration {
             backend: None,
             global: None,
             pending: HashMap::new(),
+            accepted: HashMap::new(),
         }
     }
 }
@@ -131,7 +165,11 @@ impl WaylandServer {
                     ),
             );
         }
-        self.state.dmabuf.backend = Some(Backend { capabilities });
+        self.state.dmabuf.backend = Some(Backend {
+            capabilities,
+            revalidate: true,
+            has_unavailable: false,
+        });
         true
     }
 
@@ -150,6 +188,9 @@ impl WaylandServer {
     }
 
     /// Validates imports in the owning backend, then releases blocked commits.
+    /// Replacement renderers also revalidate live accepted buffers. An old
+    /// buffer that can no longer be imported stays protocol-valid, but is not
+    /// rendered until it can be imported by a later backend or is replaced.
     /// No unverified create_immed buffer can map, render, or receive callbacks.
     /// A wrong context is an owner error; clients cannot select that context.
     pub fn prepare_dmabuf_imports<R: ImportDma>(
@@ -159,22 +200,48 @@ impl WaylandServer {
     where
         R::TextureId: 'static,
     {
-        if self.state.dmabuf.pending.is_empty() {
+        if self.state.dmabuf.pending.is_empty()
+            && !self
+                .state
+                .dmabuf
+                .backend
+                .as_ref()
+                .is_some_and(|backend| backend.revalidate)
+        {
             return Ok(0);
         }
         let backend = self
             .state
             .dmabuf
             .backend
-            .as_ref()
+            .as_mut()
             .expect("pending imports have a live backend");
         assert_eq!(
             backend.capabilities.context,
             renderer.context_id().erased(),
             "DMA-BUF validation must use its advertised renderer"
         );
-        let pending = std::mem::take(&mut self.state.dmabuf.pending);
         let mut accepted = 0;
+        self.state
+            .dmabuf
+            .accepted
+            .retain(|buffer, _| !buffer.is_gone());
+        if std::mem::take(&mut backend.revalidate) {
+            for (buffer, available) in &mut self.state.dmabuf.accepted {
+                let buffer = buffer.upgrade().expect("live accepted buffer");
+                *available = match renderer.import_dmabuf(&buffer, None) {
+                    Ok(_) => true,
+                    Err(error) => {
+                        eprintln!(
+                            "Previously accepted DMA-BUF unavailable on replacement renderer: {error}"
+                        );
+                        false
+                    }
+                };
+                backend.has_unavailable |= !*available;
+            }
+        }
+        let pending = std::mem::take(&mut self.state.dmabuf.pending);
         for (_, pending) in pending {
             let client = pending.client;
             if self
@@ -192,6 +259,10 @@ impl WaylandServer {
                 continue;
             }
             if pending.notifier.successful::<State>().is_ok() {
+                self.state
+                    .dmabuf
+                    .accepted
+                    .insert(pending.buffer.weak(), true);
                 accepted += 1;
                 pending.barrier.signal();
                 super::xwayland::compositor_state(&client)

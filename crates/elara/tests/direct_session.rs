@@ -48,6 +48,8 @@ mod dnd;
 mod fifo;
 #[path = "direct_session/gestures.rs"]
 mod gestures;
+#[path = "direct_session/gpu_buffer.rs"]
+mod gpu_buffer;
 #[path = "direct_session/gpu_lifecycle.rs"]
 mod gpu_lifecycle;
 #[path = "direct_session/idle.rs"]
@@ -199,6 +201,7 @@ struct Probe {
     globals: HashMap<u32, String>,
     window_bounds: HashMap<u32, (i32, i32)>,
     compositor: Option<wl_compositor::WlCompositor>,
+    dmabuf: Option<gpu_buffer::manager::ZwpLinuxDmabufV1>,
     subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     shm: Option<wl_shm::WlShm>,
     xdg: Option<xdg_wm_base::XdgWmBase>,
@@ -210,6 +213,8 @@ struct Probe {
     presentation: Option<wp_presentation::WpPresentation>,
     presentation_clock: Option<u32>,
     presented: HashMap<u32, (Duration, u32, u64, wp_presentation_feedback::Kind)>,
+    expected_discard: Option<u32>,
+    discarded: Vec<u32>,
     presentation_outputs: HashMap<u32, Vec<u32>>,
     relative_pointer: Option<zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
     relative_motions: Vec<RelativeMotion>,
@@ -257,6 +262,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
         {
             state.globals.insert(name, interface.clone());
             match interface.as_str() {
+                "zwp_linux_dmabuf_v1" => {
+                    assert_eq!(version, 6);
+                    state.dmabuf = Some(registry.bind(name, 6, qh, ()));
+                }
                 "ext_output_image_capture_source_manager_v1" => {
                     assert_eq!(version, 1);
                     state.image_capture.sources = Some(registry.bind(name, 1, qh, ()));
@@ -542,7 +551,13 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, u32> for Probe {
                 );
             }
             wp_presentation_feedback::Event::Discarded => {
-                panic!("visible native update {tag} was discarded")
+                assert_eq!(
+                    state.expected_discard,
+                    Some(*tag),
+                    "visible native update {tag} was discarded"
+                );
+                assert!(!state.presented.contains_key(tag));
+                state.discarded.push(*tag);
             }
             _ => unreachable!(),
         }
@@ -1231,6 +1246,7 @@ fn main() {
             &qh,
             &windows[1].0,
             child.0.id(),
+            &wayland_socket,
         );
     }
     rustix::process::kill_process(

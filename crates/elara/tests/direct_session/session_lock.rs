@@ -69,7 +69,9 @@ impl Locked {
         self.surface.destroy();
         self.buffer.destroy();
         self.pool.destroy();
-        queue.roundtrip(state).unwrap();
+        queue
+            .roundtrip(state)
+            .unwrap_or_else(|error| client_failed(state, error));
     }
 }
 pub(super) fn request(state: &mut Probe, qh: &QueueHandle<Probe>) -> lock::ExtSessionLockV1 {

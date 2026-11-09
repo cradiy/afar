@@ -55,6 +55,9 @@ pub(super) fn client() {
     connection.display().get_registry(&qh, ());
     queue.roundtrip(&mut state).unwrap();
     queue.roundtrip(&mut state).unwrap();
+    until(&connection, &mut queue, &mut state, |state| {
+        state.output_mode.is_some()
+    });
     let surface = state.compositor.as_ref().unwrap().create_surface(&qh, ());
     let viewport = state
         .layers

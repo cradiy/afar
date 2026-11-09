@@ -6,6 +6,8 @@ use smithay::{
         element::{Kind, surface::WaylandSurfaceRenderElement},
         utils::{RendererSurfaceStateUserData, clear_surface_renderer_cache},
     },
+    desktop::utils::SurfacePresentationFeedback,
+    reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind as PresentationKind,
     utils::{Physical, Point, Scale},
     wayland::compositor::{SurfaceData, TraversalAction, with_states, with_surface_tree_downward},
 };
@@ -49,14 +51,7 @@ impl WaylandServer {
             return Ok(None);
         };
         with_states(surface, |states| {
-            WaylandSurfaceRenderElement::from_surface(
-                renderer,
-                surface,
-                states,
-                location,
-                1.0,
-                Kind::Unspecified,
-            )
+            self.render_surface_element(renderer, surface, states, location)
         })
     }
 
@@ -114,14 +109,7 @@ impl WaylandServer {
                 let Some(location) = surface_location(states, *location, scale) else {
                     return;
                 };
-                match WaylandSurfaceRenderElement::from_surface(
-                    renderer,
-                    surface,
-                    states,
-                    location,
-                    1.0,
-                    Kind::Unspecified,
-                ) {
+                match self.render_surface_element(renderer, surface, states, location) {
                     Ok(Some(element)) => elements.push(element.into()),
                     Ok(None) => {}
                     Err(err) => {
@@ -136,6 +124,41 @@ impl WaylandServer {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+
+    fn render_surface_element<R>(
+        &self,
+        renderer: &mut R,
+        surface: &WlSurface,
+        states: &SurfaceData,
+        location: Point<f64, Physical>,
+    ) -> Result<Option<WaylandSurfaceRenderElement<R>>, R::Error>
+    where
+        R: Renderer + ImportAll,
+        R::TextureId: Clone + 'static,
+    {
+        if self
+            .state
+            .dmabuf
+            .unavailable_in(states, renderer.context_id().erased())
+        {
+            // Hardware loss after successful creation is not a client protocol
+            // error. Never report pixels from this buffer as presented.
+            if let Some(mut feedback) =
+                SurfacePresentationFeedback::from_states(states, PresentationKind::empty())
+            {
+                feedback.discarded();
+            }
+            return Ok(None);
+        }
+        WaylandSurfaceRenderElement::from_surface(
+            renderer,
+            surface,
+            states,
+            location,
+            1.0,
+            Kind::Unspecified,
+        )
     }
 }
 

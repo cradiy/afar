@@ -101,10 +101,13 @@ impl WaylandServer {
             },
             |surface, states, _| {
                 if !mapped(states)
-                    || !visibility.element_was_presented(Id::from_wayland_resource(surface))
+                    || (!visibility.element_was_presented(Id::from_wayland_resource(surface))
+                        && !self.state.dmabuf.unavailable(states))
                 {
                     return;
                 }
+                // An unavailable old GPU buffer has no presented pixels, but
+                // still needs pacing so a client can submit a replacement.
                 if let Some(last) = states
                     .cached_state
                     .get::<SurfaceAttributes>()
