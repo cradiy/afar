@@ -1788,3 +1788,71 @@ fn virtual_keymap_replay_cannot_reset_the_selected_physical_layout_group() {
         1
     );
 }
+
+#[test]
+fn an_input_method_replayed_release_can_authorize_a_popup_and_is_consumed_with_its_press() {
+    let mut server = server();
+    let mut ime = Ime::new(&mut server);
+    let mut a = TestClient::connect(&mut server);
+    let (native, _image, id, text, _log) = app(&mut a, &mut server, (1, 2));
+    let (_keyboard, keys) = keyboard::bind(&mut a, &mut server);
+    server.set_keyboard_focus(Some(&id));
+    enable(&text);
+    a.sync(&mut server);
+    ime.sync(&mut server);
+    let _grab = ime.grab(&mut server);
+    ime.keymap(&mut server);
+    keyboard::take(&keys);
+    ime.keyboard.key(1, 68, 1);
+    ime.keyboard.key(2, 68, 0);
+    ime.sync(&mut server);
+    a.sync(&mut server);
+    let release = keyboard::take(&keys)
+        .into_iter()
+        .find_map(|event| match event {
+            keyboard::Event::Key(
+                68,
+                wayland_client::protocol::wl_keyboard::KeyState::Released,
+                serial,
+                _,
+            ) => Some(serial),
+            _ => None,
+        })
+        .unwrap();
+    let pos = a
+        .probe
+        .xdg
+        .as_ref()
+        .unwrap()
+        .create_positioner(&a.queue.handle(), ());
+    pos.set_size(1, 1);
+    pos.set_anchor_rect(0, 0, 1, 1);
+    for replay in [false, true] {
+        let surface = a.create_surface();
+        let events = super::popup::Log::default();
+        let xdg = a.probe.xdg.as_ref().unwrap().get_xdg_surface(
+            &surface,
+            &a.queue.handle(),
+            events.clone(),
+        );
+        let popup = xdg.get_popup(Some(&native.xdg), &pos, &a.queue.handle(), events.clone());
+        popup.grab(a.probe.seat.as_ref().unwrap(), release);
+        surface.commit();
+        a.sync(&mut server);
+        assert_eq!(server.state.popup_grab.is_none(), replay);
+        assert_eq!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| matches!(event, super::popup::Event::Done(_)))
+                .count(),
+            usize::from(replay)
+        );
+        popup.destroy();
+        xdg.destroy();
+        surface.destroy();
+        a.sync(&mut server);
+        assert!(server.state.popup_grab.is_none());
+    }
+}

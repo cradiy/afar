@@ -10,21 +10,17 @@ use smithay::{
         },
     },
     reexports::wayland_protocols::xdg::shell::server::xdg_toplevel,
-    utils::{SERIAL_COUNTER, Serial},
+    utils::SERIAL_COUNTER,
 };
 
 use super::{
-    InputActivity, Resource, State, WaylandServer, Window, WindowId, WlSurface, scene::SceneOwner,
+    InputActivity, Resource, State, WaylandServer, Window, WindowId, WlSurface,
+    input_activity::Trigger, scene::SceneOwner,
 };
 
 pub(super) struct PendingKeys {
     pub window: WindowId,
     pub events: std::collections::VecDeque<(Keycode, KeyState, InputTime)>,
-}
-
-pub(super) struct Trigger {
-    pub serial: Serial,
-    pub surface: super::ObjectId,
 }
 
 /// Owner policy decisions for one physical press. The core owns paired release
@@ -367,8 +363,17 @@ impl State {
                         .filter(|_| !grabbed && native)
                         .map(|surface| Trigger {
                             serial,
+                            release: None,
                             surface: surface.id(),
                         });
+            } else if !grabbed
+                && native
+                && let Some(trigger) = &mut data.keyboard_trigger
+                && focus
+                    .as_ref()
+                    .is_some_and(|surface| surface.id() == trigger.surface)
+            {
+                trigger.release = Some(serial);
             }
             if !grabbed
                 && native

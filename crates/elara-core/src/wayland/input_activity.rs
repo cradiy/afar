@@ -4,6 +4,20 @@ use smithay::{backend::input::InputTime, utils::Serial};
 
 use super::{InputActivity, ObjectId, Resource, State, WaylandServer, WlSurface};
 
+/// A delivered press and the latest release in the same surface focus. Popup
+/// admission consumes both; window move/resize still requires the press serial.
+pub(super) struct Trigger {
+    pub serial: Serial,
+    pub release: Option<Serial>,
+    pub surface: ObjectId,
+}
+
+impl Trigger {
+    pub fn matches(&self, serial: Serial) -> bool {
+        self.serial == serial || self.release == Some(serial)
+    }
+}
+
 struct DeliveredInput {
     serial: Serial,
     surface: ObjectId,

@@ -140,6 +140,17 @@ impl WaylandServer {
                 serial,
                 surface.id(),
             );
+            if state == ButtonState::Pressed {
+                self.state.pointer_trigger = Some(super::input_activity::Trigger {
+                    serial,
+                    release: None,
+                    surface: surface.id(),
+                });
+            } else if let Some(trigger) = &mut self.state.pointer_trigger
+                && trigger.surface == surface.id()
+            {
+                trigger.release = Some(serial);
+            }
         }
         pointer.button(
             &mut self.state,
@@ -301,6 +312,7 @@ impl State {
             .as_ref()
             .is_some_and(|surface| self.surface_origin(surface).is_none())
         {
+            self.pointer_trigger = None;
             self.cancel_gesture(time);
             pointer.release_buttons(self, SERIAL_COUNTER.next_serial(), time);
             pointer.motion(
@@ -327,6 +339,7 @@ impl State {
         .filter(|(surface, _)| self.popup_pointer_allowed(&surface.id()));
         let same = old.as_ref() == focus.as_ref().map(|(surface, _)| surface);
         if !same {
+            self.pointer_trigger = None;
             self.cancel_gesture(time);
             self.set_cursor_image(CursorImage::Named(CursorIcon::Default));
         }
@@ -353,6 +366,7 @@ impl State {
     }
 
     pub(super) fn cancel_pointer(&mut self, time: InputTime) {
+        self.pointer_trigger = None;
         self.cancel_gesture(time);
         if self.pointer_drag_active() {
             self.cancel_drag();

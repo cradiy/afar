@@ -5,7 +5,7 @@ use wayland_client::protocol::wl_output;
 mod grab;
 
 #[derive(Debug, PartialEq)]
-enum Event {
+pub(super) enum Event {
     Configure(u32, i32, i32, i32, i32),
     Surface(u32, u32),
     Token(u32, u32),
@@ -13,7 +13,7 @@ enum Event {
     Enter(u32),
     Leave(u32),
 }
-type Log = Arc<Mutex<Vec<Event>>>;
+pub(super) type Log = Arc<Mutex<Vec<Event>>>;
 impl Dispatch<xdg_popup::XdgPopup, Log> for Probe {
     fn event(
         _: &mut Self,

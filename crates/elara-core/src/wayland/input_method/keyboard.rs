@@ -191,7 +191,8 @@ impl VirtualKeyboardHandler for State {
                 self.activate_virtual_keymap(&device);
                 let keyboard = self.keyboard.clone();
                 let serial = SERIAL_COUNTER.next_serial();
-                if let Some(surface) = keyboard.current_focus() {
+                let focus = keyboard.current_focus();
+                if let Some(surface) = &focus {
                     self.input_serials.record(
                         usize::from(event.state() == KeyState::Released),
                         serial,
@@ -200,12 +201,17 @@ impl VirtualKeyboardHandler for State {
                 }
                 if event.state() == KeyState::Pressed {
                     self.keyboard_trigger =
-                        keyboard
-                            .current_focus()
-                            .map(|surface| super::super::keyboard::Trigger {
-                                serial,
-                                surface: surface.id(),
-                            });
+                        focus.map(|surface| super::super::input_activity::Trigger {
+                            serial,
+                            release: None,
+                            surface: surface.id(),
+                        });
+                } else if let Some(trigger) = &mut self.keyboard_trigger
+                    && focus
+                        .as_ref()
+                        .is_some_and(|surface| surface.id() == trigger.surface)
+                {
+                    trigger.release = Some(serial);
                 }
                 keyboard.input_forward_bypassing_grab(
                     self,

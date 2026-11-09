@@ -15,6 +15,7 @@ mod idle_inhibit;
 mod input_activity;
 mod input_coordinates;
 mod input_method;
+mod installed_client;
 mod interaction;
 mod keyboard;
 mod layer;

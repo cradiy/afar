@@ -61,18 +61,25 @@ impl State {
             seat.get_pointer().as_ref() == Some(&self.pointer)
                 && seat.get_keyboard().as_ref() == Some(&self.keyboard)
         });
-        let pointer_action = self.pointer.has_grab(serial)
+        let pointer_action = (self.pointer.has_grab(serial)
             && self.pointer.grab_start_data().is_some_and(|start| {
                 self.pointer.is_button_pressed(start.button)
                     && start.focus.as_ref().is_some_and(|(surface, _)| {
                         self.surface_owner(surface).as_ref() == Some(&owner)
+                    })
+            }))
+            || self.pointer_trigger.as_ref().is_some_and(|trigger| {
+                trigger.matches(serial)
+                    && self.pointer.current_focus().is_some_and(|surface| {
+                        surface.id() == trigger.surface
+                            && self.surface_owner(&surface).as_ref() == Some(&owner)
                     })
             });
         let touch_action = self
             .touch_action(serial)
             .is_some_and(|(_, _, surface)| self.surface_owner(&surface).as_ref() == Some(&owner));
         let keyboard_action = self.keyboard_trigger.as_ref().is_some_and(|trigger| {
-            trigger.serial == serial
+            trigger.matches(serial)
                 && self.keyboard.current_focus().is_some_and(|surface| {
                     surface.id() == trigger.surface
                         && self.surface_owner(&surface).as_ref() == Some(&owner)
@@ -115,6 +122,7 @@ impl State {
             pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), InputTime::now());
         }
         self.keyboard_trigger = None;
+        self.pointer_trigger = None;
         self.popups.get_mut(&id.surface).unwrap().grab_serial = Some(serial);
         self.sync_popup_grab();
         self.refresh_pointer(InputTime::now());

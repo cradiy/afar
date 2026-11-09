@@ -177,42 +177,60 @@ fn pointer_grabs_route_to_nested_popups_and_restore_the_original_window_without_
 
 #[test]
 fn keyboard_grab_serials_are_client_and_focus_bound_and_consumed_once() {
-    let mut server = server();
-    let mut a = TestClient::connect(&mut server);
-    let mut b = TestClient::connect(&mut server);
-    let log = Log::default();
-    let (parent, _image, aid) = make_parent(&mut a, &mut server, &log, (0, 0));
-    let (other, _bi, _bid) = make_parent(&mut b, &mut server, &Log::default(), (8, 0));
-    let (_ka, ke) = keyboard::bind(&mut a, &mut server);
-    server.set_keyboard_focus(Some(&aid));
-    let serial = key_trigger(&mut a, &mut server, &ke);
-    let bpos = positioner(&b, (1, 1), (0, 0), false);
-    let denied = Pop::new(&b, &other.xdg, &bpos, &log);
-    grab(&denied, &b, serial);
-    denied.surface.commit();
-    b.sync(&mut server);
-    assert!(take(&log).contains(&Event::Done(denied.role.id().protocol_id())));
-    let pos = positioner(&a, (2, 1), (0, 0), false);
-    let popup = Pop::new(&a, &parent.xdg, &pos, &log);
-    grab(&popup, &a, serial);
-    let image = solid(&a, (2, 1), 0xffffffff);
-    popup.map(&mut a, &mut server, &image);
-    assert_eq!(last_enter(&ke), popup.surface.id().protocol_id());
-    popup.role.destroy();
-    a.sync(&mut server);
-    let replay = Pop::new(&a, &parent.xdg, &pos, &log);
-    grab(&replay, &a, serial);
-    replay.surface.commit();
-    a.sync(&mut server);
-    assert!(take(&log).contains(&Event::Done(replay.role.id().protocol_id())));
-    let next = key_trigger(&mut a, &mut server, &ke);
-    server.set_keyboard_focus(None);
-    server.set_keyboard_focus(Some(&aid));
-    let stale = Pop::new(&a, &parent.xdg, &pos, &log);
-    grab(&stale, &a, next);
-    stale.surface.commit();
-    a.sync(&mut server);
-    assert!(take(&log).contains(&Event::Done(stale.role.id().protocol_id())));
+    for use_release in [false, true] {
+        let mut server = server();
+        let mut a = TestClient::connect(&mut server);
+        let mut b = TestClient::connect(&mut server);
+        let log = Log::default();
+        let (parent, _image, aid) = make_parent(&mut a, &mut server, &log, (0, 0));
+        let (other, _bi, _bid) = make_parent(&mut b, &mut server, &Log::default(), (8, 0));
+        let (_ka, ke) = keyboard::bind(&mut a, &mut server);
+        server.set_keyboard_focus(Some(&aid));
+        let press = key_trigger(&mut a, &mut server, &ke);
+        a.sync(&mut server);
+        let release = ke
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                keyboard::Event::Key(_, wl_keyboard::KeyState::Released, serial, _) => {
+                    Some(*serial)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let serial = if use_release { release } else { press };
+        let bpos = positioner(&b, (1, 1), (0, 0), false);
+        let denied = Pop::new(&b, &other.xdg, &bpos, &log);
+        grab(&denied, &b, serial);
+        denied.surface.commit();
+        b.sync(&mut server);
+        assert!(take(&log).contains(&Event::Done(denied.role.id().protocol_id())));
+        let pos = positioner(&a, (2, 1), (0, 0), false);
+        let popup = Pop::new(&a, &parent.xdg, &pos, &log);
+        grab(&popup, &a, serial);
+        let image = solid(&a, (2, 1), 0xffffffff);
+        popup.map(&mut a, &mut server, &image);
+        assert_eq!(last_enter(&ke), popup.surface.id().protocol_id());
+        popup.role.destroy();
+        a.sync(&mut server);
+        for consumed in [press, release] {
+            let replay = Pop::new(&a, &parent.xdg, &pos, &log);
+            grab(&replay, &a, consumed);
+            replay.surface.commit();
+            a.sync(&mut server);
+            assert!(take(&log).contains(&Event::Done(replay.role.id().protocol_id())));
+        }
+        let next = key_trigger(&mut a, &mut server, &ke);
+        server.set_keyboard_focus(None);
+        server.set_keyboard_focus(Some(&aid));
+        let stale = Pop::new(&a, &parent.xdg, &pos, &log);
+        grab(&stale, &a, next);
+        stale.surface.commit();
+        a.sync(&mut server);
+        assert!(take(&log).contains(&Event::Done(stale.role.id().protocol_id())));
+    }
 }
 
 #[test]
@@ -310,8 +328,8 @@ fn keyboard_grabs_do_not_interrupt_foreign_or_unfocused_pointer_captures() {
 }
 
 #[test]
-fn grab_admission_rejects_unrelated_and_released_pointer_serials() {
-    for case in 0..3 {
+fn grab_admission_rejects_unrelated_and_wrong_owner_pointer_serials() {
+    for case in 0..2 {
         let mut server = server();
         let mut a = TestClient::connect(&mut server);
         let log = Log::default();
@@ -319,13 +337,10 @@ fn grab_admission_rejects_unrelated_and_released_pointer_serials() {
         let (other, _bi, _bid) = make_parent(&mut a, &mut server, &log, (8, 0));
         let (_pa, pe) = pointer::bind(&mut a, &mut server);
         let serial = pointer_trigger(&mut a, &mut server, &pe);
-        if case == 1 {
-            button(&mut server, ButtonState::Released);
-        }
         let pos = positioner(&a, (1, 1), (0, 0), false);
         let popup = Pop::new(
             &a,
-            if case == 2 { &other.xdg } else { &parent.xdg },
+            if case == 1 { &other.xdg } else { &parent.xdg },
             &pos,
             &log,
         );
@@ -580,4 +595,61 @@ fn touch_grabs_accept_a_held_second_contact_and_consume_outside_dismissal_withou
     denied.surface.commit();
     b.sync(&mut server);
     assert!(take(&denied_log).contains(&Event::Done(denied.role.id().protocol_id())));
+}
+
+#[test]
+fn completed_clicks_authorize_one_popup_only_until_pointer_focus_or_input_is_lost() {
+    for use_release in [false, true] {
+        for invalidation in 0..3 {
+            let mut server = server();
+            let mut a = TestClient::connect(&mut server);
+            let log = Log::default();
+            let (parent, _image, aid) = make_parent(&mut a, &mut server, &log, (0, 0));
+            let (_pointer, events) = pointer::bind(&mut a, &mut server);
+            server.set_keyboard_focus(Some(&aid));
+            let press = pointer_trigger(&mut a, &mut server, &events);
+            button(&mut server, ButtonState::Released);
+            a.sync(&mut server);
+            let release = pointer::take(&events)
+                .into_iter()
+                .find_map(|event| match event {
+                    pointer::Event::Button(_, wl_pointer::ButtonState::Released, serial) => {
+                        Some(serial)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            if invalidation == 1 {
+                server.pointer_motion((11.5, 5.5).into(), InputTime::now());
+                server.pointer_motion((0.5, 0.5).into(), InputTime::now());
+            } else if invalidation == 2 {
+                server.set_input_active(false);
+                server.set_input_active(true);
+                server.set_keyboard_focus(Some(&aid));
+                server.pointer_motion((0.5, 0.5).into(), InputTime::now());
+            }
+            let pos = positioner(&a, (2, 1), (0, 0), false);
+            let popup = Pop::new(&a, &parent.xdg, &pos, &log);
+            grab(&popup, &a, if use_release { release } else { press });
+            if invalidation == 0 {
+                let image = solid(&a, (2, 1), 0xffffffff);
+                popup.map(&mut a, &mut server, &image);
+                assert!(server.state.popup_grab.is_some());
+                popup.role.destroy();
+                a.sync(&mut server);
+                for consumed in [press, release] {
+                    let stale = Pop::new(&a, &parent.xdg, &pos, &log);
+                    grab(&stale, &a, consumed);
+                    stale.surface.commit();
+                    a.sync(&mut server);
+                    assert!(take(&log).contains(&Event::Done(stale.role.id().protocol_id())));
+                }
+            } else {
+                popup.surface.commit();
+                a.sync(&mut server);
+                assert!(take(&log).contains(&Event::Done(popup.role.id().protocol_id())));
+                assert!(server.state.popup_grab.is_none());
+            }
+        }
+    }
 }
