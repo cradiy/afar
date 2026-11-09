@@ -391,15 +391,18 @@ pub(super) fn run(
         }
         Err(error) => Err(error),
     };
+    log::debug!("Stopping standalone session");
     session.close();
     let cleanup = session.cleanup();
     if cleanup.is_ok() {
+        log::debug!("Retiring outstanding seat device leases");
         while session.seat.needs_device_retirement() {
             if let Err(error) = event_loop.dispatch(None, &mut session) {
                 session.failure.get_or_insert(error.into());
                 break;
             }
         }
+        log::debug!("Seat device retirement loop exited");
     }
     if let Some(token) = session.seat_token.take() {
         handle.remove(token);

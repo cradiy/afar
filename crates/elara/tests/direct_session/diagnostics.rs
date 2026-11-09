@@ -1,9 +1,15 @@
-use std::fs;
+use std::{fs, os::fd::AsFd};
+
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    process::{Pid, PidfdFlags, PidfdGetfdFlags, pidfd_getfd, pidfd_open},
+};
 
 pub(super) fn process(pid: Option<u32>) {
     let Some(pid) = pid else {
         return;
     };
+    let process = pidfd_open(Pid::from_raw(pid as i32).unwrap(), PidfdFlags::empty());
     if let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) {
         for task in tasks {
             let path = task.unwrap().path();
@@ -21,6 +27,21 @@ pub(super) fn process(pid: Option<u32>) {
             let fd = fd.unwrap();
             if let Ok(target) = fs::read_link(fd.path()) {
                 let label = target.to_string_lossy();
+                if label.contains("sync_file")
+                    && let Ok(process) = &process
+                {
+                    let descriptor = fd.file_name().to_string_lossy().parse().unwrap();
+                    let status =
+                        pidfd_getfd(process, descriptor, PidfdGetfdFlags::empty()).map(|fence| {
+                            let mut ready = [PollFd::new(&fence, PollFlags::IN)];
+                            let readiness = poll(&mut ready, Some(&Timespec::default()))
+                                .map(|_| ready[0].revents());
+                            let result =
+                                smithay::backend::renderer::sync::sync_file_result(fence.as_fd());
+                            (readiness, result)
+                        });
+                    eprintln!("owned compositor fence {descriptor}: {status:?}");
+                }
                 if label.contains("sync_file")
                     || label.contains("eventfd")
                     || label.contains("eventpoll")

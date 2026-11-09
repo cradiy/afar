@@ -1,7 +1,7 @@
 use std::{
     cell::Cell,
     fmt, io,
-    os::fd::OwnedFd,
+    os::fd::{AsRawFd, OwnedFd},
     path::Path,
     rc::Rc,
     sync::mpsc::{self, Receiver, Sender},
@@ -148,6 +148,12 @@ impl SeatSession {
             )
             .map_err(SeatError::Session)?;
         self.leases.set(self.leases.get() + 1);
+        log::debug!(
+            "Opened seat device {} as fd {}: {} outstanding device leases",
+            path.display(),
+            fd.as_raw_fd(),
+            self.leases.get()
+        );
         let lease = DeviceLease {
             fd: Some(fd),
             releases: self.releases.clone(),
@@ -164,11 +170,16 @@ impl SeatSession {
 }
 
 fn close_device(session: &mut SeatSession, fd: OwnedFd) -> Result<(), SeatError> {
+    let descriptor = fd.as_raw_fd();
     match session.session.close(fd) {
         // The notifier reports terminal seat loss. Consuming fd still closes
         // the kernel handle when its provider lease has already disappeared.
         Ok(()) | Err(SessionError::SessionLost) => {
             session.leases.set(session.leases.get() - 1);
+            log::debug!(
+                "Retired seat device fd {descriptor}: {} outstanding device leases",
+                session.leases.get()
+            );
             Ok(())
         }
         Err(error) => Err(SeatError::Session(error)),

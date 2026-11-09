@@ -264,6 +264,11 @@ impl Session {
     }
 
     fn detach(&mut self) -> Result<()> {
+        log::debug!(
+            "Retiring DRM device {:?}; frame completion pending: {}",
+            self.device.as_ref().unwrap().probe.node(),
+            self.flight.is_some()
+        );
         self.active = false;
         self.cancel_cursor_timer();
         self.render_waiting = false;
@@ -325,6 +330,7 @@ impl Session {
             && self.flight.is_none()
         {
             let device = self.device.take().unwrap();
+            log::debug!("Releasing completed DRM device {:?}", device.probe.node());
             let mut graphics = device.graphics.as_source_mut();
             let mut source = self.wayland.as_source_mut();
             source

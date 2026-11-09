@@ -54,6 +54,7 @@ impl Session {
                 assert!(session.flight.take().is_some());
                 let graphics = session.device.as_ref().unwrap().graphics.clone();
                 if session.device.as_ref().unwrap().state != DeviceState::Connected {
+                    log::debug!("Retired device frame completed: {result:?}");
                     drop(frame);
                     session.redraw_ping.ping();
                     return;

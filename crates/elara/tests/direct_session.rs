@@ -909,7 +909,11 @@ fn main() {
     std::fs::write(&config_path, include_str!("direct_session/bindings.kdl")).unwrap();
     let vt_remapping = std::env::var("ELARA_NATIVE_VT_REMAP").as_deref() == Ok("1");
     let mut command = Command::new(executable);
-    command.env("RUST_LOG", "warn,elara=info,elara_core=info");
+    command.env(
+        "RUST_LOG",
+        std::env::var("ELARA_NATIVE_LOG")
+            .unwrap_or_else(|_| "warn,elara=info,elara_core=info".into()),
+    );
     command.arg("--config").arg(&config_path);
     command
         .arg("--shell")
@@ -1441,16 +1445,18 @@ fn shutdown(
         thread::sleep(Duration::from_millis(10));
     }
     let error = std::fs::read_to_string(error_path).unwrap();
-    if std::env::var("ELARA_NATIVE_GPU_STRESS").as_deref() == Ok("1") {
-        eprintln!("native GPU stress compositor diagnostics:\n{error}");
+    if std::env::var("ELARA_NATIVE_GPU_STRESS").as_deref() == Ok("1")
+        || std::env::var_os("ELARA_NATIVE_LOG").is_some()
+    {
+        eprintln!("native compositor diagnostics:\n{error}");
     }
     if std::env::var_os("ELARA_NATIVE_INPUT_METHOD").is_none()
         && std::env::var("ELARA_NATIVE_REMOVE_GPU").as_deref() != Ok("1")
     {
         assert!(
-            error
-                .lines()
-                .all(|line| line.ends_with("] Configuration reloaded")),
+            error.lines().all(|line| ["[INFO ", "[DEBUG ", "[TRACE "]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))),
             "native session emitted errors: {error}"
         );
     }
