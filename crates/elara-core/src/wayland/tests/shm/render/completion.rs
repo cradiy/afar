@@ -79,8 +79,33 @@ fn read_release(client: &mut TestClient) {
     client.queue.dispatch_pending(&mut client.probe).unwrap();
 }
 
+#[derive(Debug)]
+struct LostBackendFence {
+    fd: Arc<OwnedFd>,
+    queries: Arc<AtomicUsize>,
+}
+
+impl Fence for LostBackendFence {
+    fn is_signaled(&self) -> bool {
+        self.queries.fetch_add(1, Ordering::Relaxed);
+        false
+    }
+
+    fn wait(&self) -> Result<(), Interrupted> {
+        panic!("native completion must not wait on the lost backend again");
+    }
+
+    fn is_exportable(&self) -> bool {
+        true
+    }
+
+    fn export(&self) -> Option<OwnedFd> {
+        Some(self.fd.try_clone().unwrap())
+    }
+}
+
 #[test]
-fn pending_completion_keeps_client_buffer_alive_and_flushes_release_without_new_requests() {
+fn native_completion_survives_backend_loss_and_flushes_buffer_release_without_new_requests() {
     let mut server = WaylandServer::new().unwrap();
     let mut client = TestClient::connect(&mut server);
     let surface = client.create_surface();
@@ -94,7 +119,16 @@ fn pending_completion_keeps_client_buffer_alive_and_flushes_release_without_new_
     surface.destroy();
     client.sync(&mut server);
     server.take_output_update();
-    let (sync, signal_fd) = fence(true, None);
+    let signal_fd = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).unwrap());
+    let queries = Arc::new(AtomicUsize::new(0));
+    let sync: SyncPoint = LostBackendFence {
+        fd: signal_fd.clone(),
+        queries: queries.clone(),
+    }
+    .into();
+    let observed = sync.clone();
+    let completion = FrameCompletion::new(sync, elements).unwrap();
+    let queued_queries = queries.load(Ordering::Relaxed);
     let mut event_loop = EventLoop::<usize>::try_new().unwrap();
     event_loop
         .handle()
@@ -105,14 +139,17 @@ fn pending_completion_keeps_client_buffer_alive_and_flushes_release_without_new_
     let owner = std::thread::current().id();
     event_loop
         .handle()
-        .insert_source(
-            FrameCompletion::new(sync, elements).unwrap(),
-            move |resources, _, count| {
-                assert_eq!(std::thread::current().id(), owner);
-                drop(resources);
-                *count += 1;
-            },
-        )
+        .insert_source(completion, move |resources, _, count| {
+            assert_eq!(std::thread::current().id(), owner);
+            assert!(
+                observed.is_reached(),
+                "native completion was lost by a second backend query"
+            );
+            observed.wait().unwrap();
+            assert_eq!(queries.load(Ordering::Relaxed), queued_queries);
+            drop(resources);
+            *count += 1;
+        })
         .unwrap();
     let mut completions = 0;
     event_loop

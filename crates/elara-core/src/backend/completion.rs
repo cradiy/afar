@@ -40,6 +40,7 @@ impl<T> FrameHold<T> {
                 events.contains(PollFlags::IN),
                 "native fence closed without completion"
             );
+            self.sync.mark_reached();
         } else {
             // Fence::wait explicitly requires retrying Interrupted.
             while self.sync.wait().is_err() {}
@@ -47,6 +48,11 @@ impl<T> FrameHold<T> {
     }
 
     fn take_resources(mut self) -> T {
+        // Native-fd readiness is authoritative even after the original backend
+        // can no longer query its fence. Resource owners may hold other clones.
+        if self.native.is_some() {
+            self.sync.mark_reached();
+        }
         self.resources
             .take()
             .expect("frame resources are retired once")

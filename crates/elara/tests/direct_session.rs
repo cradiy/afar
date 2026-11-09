@@ -40,6 +40,8 @@ use wayland_protocols::xdg::activation::v1::client::{xdg_activation_token_v1, xd
 mod alpha_modifier;
 #[path = "direct_session/capture.rs"]
 mod capture;
+#[path = "direct_session/diagnostics.rs"]
+mod diagnostics;
 #[path = "direct_session/dialog.rs"]
 mod dialog;
 #[path = "direct_session/dnd.rs"]
@@ -188,6 +190,7 @@ type RelativeMotion = (u64, (f64, f64), (f64, f64));
 #[derive(Default)]
 struct Probe {
     diagnostic: Option<std::path::PathBuf>,
+    compositor_pid: Option<u32>,
     image_capture: capture::Capture,
     layers: layer::Layers,
     capture: pointer_capture::Capture,
@@ -639,6 +642,7 @@ delegate_noop!(Probe: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1)
 delegate_noop!(Probe: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
 
 fn client_failed(state: &Probe, error: impl std::fmt::Debug) -> ! {
+    diagnostics::process(state.compositor_pid);
     let diagnostic = state
         .diagnostic
         .as_ref()
@@ -664,6 +668,7 @@ fn until(
         if Instant::now() >= deadline
             && let Some(path) = &state.diagnostic
         {
+            diagnostics::process(state.compositor_pid);
             eprintln!(
                 "Owned compositor log:\n{}",
                 std::fs::read_to_string(path).unwrap()
@@ -671,7 +676,10 @@ fn until(
         }
         assert!(
             Instant::now() < deadline,
-            "native session did not reach expected client state: focus={:?}, frames={}, keys={:?}, pointer={:?}, enters={}, buttons={:?}, releases={}",
+            "native session did not reach expected client state: output={:?}, generation={}, mode={:?}, focus={:?}, frames={}, keys={:?}, pointer={:?}, enters={}, buttons={:?}, releases={}",
+            state.output_global,
+            state.output_generation,
+            state.output_mode,
             state.focus,
             state.frames,
             state.keys,
@@ -896,6 +904,7 @@ fn main() {
     connection.display().get_registry(&qh, ());
     let mut state = Probe {
         diagnostic: Some(error_path.clone()),
+        compositor_pid: Some(child.0.id()),
         ..Default::default()
     };
     queue.roundtrip(&mut state).unwrap();
