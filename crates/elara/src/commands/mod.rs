@@ -11,7 +11,7 @@ use elara_core::wayland::{
 };
 use smithay::{
     backend::input::InputTime,
-    input::keyboard::{Keycode, xkb::keysyms},
+    input::keyboard::{Keycode, KeysymHandle, xkb::keysyms},
     reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
     utils::{Logical, Point},
 };
@@ -144,7 +144,7 @@ impl Shortcuts {
                 } else {
                     16
                 };
-                let operation = match symbol.modified_sym().raw() {
+                let operation = match binding_sym(&symbol) {
                     keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
                         Some(Shortcut::FinishKeyboardOperation)
                     }
@@ -174,17 +174,14 @@ impl Shortcuts {
             if !mods.alt || mods.logo {
                 return KeyboardAction::Forward;
             }
-            if !mods.ctrl && mods.shift && symbol.modified_sym().raw() == keysyms::KEY_F12 {
+            let binding = binding_sym(&symbol);
+            if !mods.ctrl && mods.shift && binding == keysyms::KEY_F12 {
                 return KeyboardAction::ToggleShortcutInhibition;
             }
-            let release_pointer =
-                mods.ctrl && !mods.shift && symbol.modified_sym().raw() == keysyms::KEY_Escape;
-            let tab = matches!(
-                symbol.modified_sym().raw(),
-                keysyms::KEY_Tab | keysyms::KEY_ISO_Left_Tab
-            );
+            let release_pointer = mods.ctrl && !mods.shift && binding == keysyms::KEY_Escape;
+            let tab = matches!(binding, keysyms::KEY_Tab | keysyms::KEY_ISO_Left_Tab);
             if !mods.ctrl && active_switch.get() {
-                if symbol.modified_sym().raw() == keysyms::KEY_Escape {
+                if binding == keysyms::KEY_Escape {
                     captured.borrow_mut().push_back(Invocation::CancelSwitch);
                     return KeyboardAction::Consume;
                 }
@@ -206,7 +203,7 @@ impl Shortcuts {
                 });
                 return KeyboardAction::Consume;
             }
-            if !mods.ctrl && symbol.modified_sym().raw() == keysyms::KEY_F6 {
+            if !mods.ctrl && binding == keysyms::KEY_F6 {
                 captured.borrow_mut().push_back(Invocation::Cycle {
                     origin: target.cloned(),
                     previous: mods.shift,
@@ -219,7 +216,7 @@ impl Shortcuts {
                 if mods.shift {
                     return KeyboardAction::Forward;
                 }
-                match symbol.modified_sym().raw() {
+                match binding {
                     keysyms::KEY_Left => Shortcut::Resize((-32, 0).into()),
                     keysyms::KEY_Right => Shortcut::Resize((32, 0).into()),
                     keysyms::KEY_Up => Shortcut::Resize((0, -32).into()),
@@ -227,7 +224,7 @@ impl Shortcuts {
                     _ => return KeyboardAction::Forward,
                 }
             } else {
-                match symbol.modified_sym().raw() {
+                match binding {
                     keysyms::KEY_h | keysyms::KEY_H if !mods.shift => {
                         Shortcut::Focus(Direction::Left)
                     }
@@ -298,4 +295,30 @@ impl Shortcuts {
     pub fn repeat_fd(&self) -> BorrowedFd<'_> {
         self.repeat.as_fd()
     }
+}
+
+// Resolve letters in non-Latin groups through a configured Latin group.
+// A Latin key's alternate levels keep their own symbols, even when non-ASCII.
+// Ordinary text enters neither path without Alt or an admitted operation.
+fn binding_sym(symbol: &KeysymHandle<'_>) -> u32 {
+    let modified = symbol.modified_sym();
+    if modified
+        .key_char()
+        .is_some_and(|character| !character.is_ascii())
+    {
+        let non_latin_group = {
+            let xkb = symbol.xkb().lock().unwrap();
+            xkb.raw_syms_for_key_in_layout(symbol.raw_code(), xkb.active_layout())
+                .first()
+                .and_then(|base| base.key_char())
+                .is_some_and(|character| !character.is_ascii())
+        };
+        if non_latin_group {
+            return symbol
+                .raw_latin_sym_or_raw_current_sym()
+                .unwrap_or(modified)
+                .raw();
+        }
+    }
+    modified.raw()
 }

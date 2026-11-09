@@ -156,3 +156,51 @@ fn escape_resize_supersedes_outstanding_sizes_and_waits_for_the_restore_commit()
         );
     }
 }
+
+#[test]
+fn remapped_escape_cancels_window_operations_but_the_remapped_physical_escape_does_not() {
+    use smithay::input::keyboard::XkbConfig;
+    let mut server = WaylandServer::with_keyboard(XkbConfig {
+        rules: "evdev",
+        model: "pc105",
+        layout: "us",
+        variant: "",
+        options: Some("caps:swapescape".into()),
+    })
+    .unwrap();
+    let mut client = TestClient::connect(&mut server);
+    let (_native, _image, id) = placed(&mut client, &mut server);
+    let (_keyboard, events) = keyboard::bind(&mut client, &mut server);
+    server.set_keyboard_focus(Some(&id));
+    motion(&mut server, 11., 11.);
+    assert!(server.begin_pointer_window_interaction(&id, 0x110, InputTime::now(), None));
+    motion(&mut server, 15., 16.);
+    // The physical Esc key is now Caps Lock and must not cancel the move.
+    for state in [KeyState::Pressed, KeyState::Released] {
+        keyboard::key(&mut server, 1, state, 1);
+    }
+    assert!(server.window_interacting());
+    // Caps Lock now resolves to Escape; consume its pair while restoring placement.
+    for state in [KeyState::Pressed, KeyState::Released] {
+        keyboard::key(&mut server, 58, state, 2);
+    }
+    client.sync(&mut server);
+    assert!(!server.window_interacting() && !server.pointer_grabbed());
+    assert_eq!(
+        server.window(&id).unwrap().location(),
+        Some((10, 10).into())
+    );
+    let events = keyboard::take(&events);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, keyboard::Event::Key(1, ..)))
+            .count(),
+        2
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, keyboard::Event::Key(58, ..)))
+    );
+}

@@ -60,7 +60,6 @@ pub struct KeyboardPress {
 pub(super) struct KeyFilter {
     callback: Option<Box<Filter>>,
     intercepted: std::collections::HashSet<Keycode>,
-    cancel_escape: bool,
     press: Option<KeyboardPress>,
     press_generation: u64,
 }
@@ -261,24 +260,6 @@ impl State {
         self.sync_input_method_grab();
         self.restore_physical_keyboard();
         self.refresh_keyboard_interaction();
-        // Escape cancels an input operation before shortcuts or IME routing.
-        // Keep its release consumed after cancellation restores client focus.
-        if key.raw() == 9
-            && (self.key_filter.cancel_escape
-                || (state == KeyState::Pressed
-                    && (self.data_device.drag.is_some() || self.interaction.is_some())
-                    && !self.keyboard.pressed_keys().contains(&key)))
-        {
-            let cancel = state == KeyState::Pressed && !self.key_filter.cancel_escape;
-            self.key_filter.cancel_escape = state == KeyState::Pressed;
-            if cancel {
-                self.key_filter.cancel_press();
-                self.cancel_window_interaction(time);
-                self.cancel_drag();
-                self.refresh_pointer(time);
-            }
-            return;
-        }
         let keyboard = self.keyboard.clone();
         let grabbed = self.input_method_grabbed();
         let serial = SERIAL_COUNTER.next_serial();
@@ -288,7 +269,7 @@ impl State {
                 .as_ref()
                 .and_then(Resource::client)
                 .is_some_and(|client| client.get_data::<super::ClientState>().is_some());
-        keyboard.input(self, key, state, serial, time, |data, modifiers, symbol| {
+        let cancel = keyboard.input(self, key, state, serial, time, |data, modifiers, symbol| {
             if state == KeyState::Pressed
                 || data.input_method.physical_modifiers != *modifiers
                 || data.key_filter.press.is_some_and(|press| press.key == key)
@@ -296,6 +277,18 @@ impl State {
                 data.key_filter.cancel_press();
             }
             data.input_method.physical_modifiers = *modifiers;
+            // Resolve Escape through the physical keymap, including remaps.
+            // Smithay filters only genuine key transitions; an Escape already
+            // delivered before the operation cannot cancel it as a repeat.
+            if match_shortcut
+                && state == KeyState::Pressed
+                && (data.data_device.drag.is_some() || data.interaction.is_some())
+                && symbol.modified_sym().raw() == smithay::input::keyboard::xkb::keysyms::KEY_Escape
+            {
+                data.key_filter.intercepted.insert(key);
+                data.keyboard_trigger = None;
+                return FilterResult::Intercept(true);
+            }
             let intercepted = match state {
                 KeyState::Pressed => {
                     let inhibited = data.shortcuts_inhibited(focus.as_ref());
@@ -346,7 +339,7 @@ impl State {
             };
             if intercepted {
                 data.keyboard_trigger = None;
-                return FilterResult::Intercept(());
+                return FilterResult::Intercept(false);
             }
             if state == KeyState::Pressed {
                 data.keyboard_trigger =
@@ -368,8 +361,13 @@ impl State {
                     surface.id(),
                 );
             }
-            FilterResult::<()>::Forward
+            FilterResult::<bool>::Forward
         });
+        if cancel == Some(true) {
+            self.cancel_window_interaction(time);
+            self.cancel_drag();
+            self.refresh_pointer(time);
+        }
     }
 
     fn discard_pending_keys(&mut self) {
@@ -494,7 +492,6 @@ impl State {
 
     pub(super) fn cancel_keyboard(&mut self) {
         self.key_filter.cancel_press();
-        self.key_filter.cancel_escape = false;
         self.keyboard_trigger = None;
         let keyboard = self.keyboard.clone();
         if self.x11_keys.is_some() {

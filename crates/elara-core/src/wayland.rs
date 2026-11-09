@@ -160,7 +160,8 @@ impl WaylandServer {
     /// formats, and stable xdg-shell v7. Toplevels support maximize and fullscreen;
     /// popups require an eligible parent and an output. Explicit popup grabs
     /// require an authorized seat input serial and parent chain. Seat v9 (elara-seat0) has
-    /// keyboard and pointer, using evdev/pc105/us and repeat rate 25 Hz, delay 600 ms.
+    /// keyboard and pointer, with repeat rate 25 Hz and delay 600 ms. The physical
+    /// keymap uses libxkbcommon defaults and the standard XKB_DEFAULT_* environment.
     /// xdg-output manager v3 is registered; wl_output v4 is published when the
     /// owner publishes an output.
     /// Text-input v3, input-method v2 and virtual-keyboard v1 managers use
@@ -175,6 +176,13 @@ impl WaylandServer {
     /// Xdg-activation v1 grants single-use native activation from delivered input,
     /// expiring ten seconds after that input. Seat/output loss revokes these grants.
     pub fn new() -> Result<Self, InitError> {
+        Self::with_keyboard(XkbConfig::default())
+    }
+
+    /// Construct the same server with an explicitly selected physical keymap.
+    /// Empty fields use libxkbcommon's standard environment defaults. An invalid
+    /// configuration fails initialization without substituting another layout.
+    pub fn with_keyboard(keymap: XkbConfig<'_>) -> Result<Self, InitError> {
         let display = Display::new().map_err(InitError::Display)?;
         let syncobj = syncobj::SyncobjIntegration::new().map_err(InitError::Io)?;
         let transport = transport::Transport::new(display.as_fd(), syncobj.poll.as_fd())
@@ -189,16 +197,7 @@ impl WaylandServer {
         let mut seat = seats.new_wl_seat(&display.handle(), "elara-seat0");
         let pointer = seat.add_pointer();
         let keyboard = seat
-            .add_keyboard(
-                XkbConfig {
-                    rules: "evdev",
-                    model: "pc105",
-                    layout: "us",
-                    ..XkbConfig::default()
-                },
-                600,
-                25,
-            )
+            .add_keyboard(keymap, 600, 25)
             .map_err(InitError::Keyboard)?;
         let state = State {
             compositor: CompositorState::new_v6::<State>(&display.handle()),

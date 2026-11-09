@@ -9,6 +9,8 @@ use wayland_client::{
 
 use super::*;
 
+mod layout;
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Event {
     Keymap(String),
@@ -86,10 +88,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, Events> for Probe {
                 mods_locked,
                 group,
                 ..
-            } => {
-                assert_eq!(group, 0);
-                Event::Modifiers(mods_depressed, mods_latched, mods_locked, group)
-            }
+            } => Event::Modifiers(mods_depressed, mods_latched, mods_locked, group),
             _ => panic!("unexpected keyboard event"),
         };
         events.lock().unwrap().push(event);

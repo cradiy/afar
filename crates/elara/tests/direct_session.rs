@@ -3,6 +3,7 @@ use rustix::{
     fs::{MemfdFlags, memfd_create},
     net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg},
 };
+use smithay::input::keyboard::xkb;
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
@@ -10,7 +11,10 @@ use std::{
     mem::MaybeUninit,
     os::{
         fd::AsFd,
-        unix::net::{UnixListener, UnixStream},
+        unix::{
+            fs::FileExt,
+            net::{UnixListener, UnixStream},
+        },
     },
     process::{Child, Command, Stdio},
     sync::{
@@ -58,6 +62,8 @@ mod gpu_lifecycle;
 mod gpu_sync;
 #[path = "direct_session/idle.rs"]
 mod idle;
+#[path = "direct_session/keyboard_layout.rs"]
+mod keyboard_layout;
 #[path = "direct_session/keyboard_operation.rs"]
 mod keyboard_operation;
 #[path = "direct_session/keyboard_repeat.rs"]
@@ -241,6 +247,9 @@ struct Probe {
     window_configurations: HashMap<u32, (i32, i32, bool)>,
     frames: usize,
     keys: Vec<(u32, u32)>,
+    keyboard_state: Option<xkb::State>,
+    keyboard_group: u32,
+    decoded_keys: Vec<(u32, u32, String)>,
     key_releases: Vec<(u32, u32)>,
     buttons: Vec<(u32, u32)>,
 }
@@ -390,6 +399,37 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Probe {
         _: &QueueHandle<Self>,
     ) {
         match event {
+            wl_keyboard::Event::Keymap { fd, size, .. } => {
+                let mut bytes = vec![0; size as usize];
+                File::from(fd).read_exact_at(&mut bytes, 0).unwrap();
+                assert_eq!(bytes.pop(), Some(0));
+                let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+                let map = xkb::Keymap::new_from_string(
+                    &context,
+                    String::from_utf8(bytes).unwrap(),
+                    xkb::KEYMAP_FORMAT_TEXT_V1,
+                    xkb::KEYMAP_COMPILE_NO_FLAGS,
+                )
+                .unwrap();
+                state.keyboard_state = Some(xkb::State::new(&map));
+            }
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => {
+                state.keyboard_group = group;
+                state.keyboard_state.as_mut().unwrap().update_mask(
+                    mods_depressed,
+                    mods_latched,
+                    mods_locked,
+                    0,
+                    0,
+                    group,
+                );
+            }
             wl_keyboard::Event::Enter { surface, .. } => {
                 state.focus = Some(surface.id().protocol_id());
                 state.focus_changes += 1;
@@ -399,7 +439,16 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Probe {
                 key,
                 state: wayland_client::WEnum::Value(wl_keyboard::KeyState::Pressed),
                 ..
-            } => state.keys.push((state.focus.unwrap(), key)),
+            } => {
+                let target = state.focus.unwrap();
+                state.keys.push((target, key));
+                let text = state
+                    .keyboard_state
+                    .as_ref()
+                    .unwrap()
+                    .key_get_utf8(xkb::Keycode::new(key + 8));
+                state.decoded_keys.push((target, key, text));
+            }
             wl_keyboard::Event::Key {
                 key,
                 state: wayland_client::WEnum::Value(wl_keyboard::KeyState::Released),
@@ -847,7 +896,12 @@ fn main() {
         .arg("--shell")
         .arg(&shell)
         .env("ELARA_NATIVE_TEST_BINARY", std::env::current_exe().unwrap())
-        .env("ELARA_NATIVE_SHELL_READY", &shell_ready);
+        .env("ELARA_NATIVE_SHELL_READY", &shell_ready)
+        .env("XKB_DEFAULT_RULES", "evdev")
+        .env("XKB_DEFAULT_MODEL", "pc105")
+        .env("XKB_DEFAULT_LAYOUT", "us,ru")
+        .env("XKB_DEFAULT_VARIANT", "")
+        .env("XKB_DEFAULT_OPTIONS", "grp:menu_toggle");
     command
         .args([
             "--drm-device",
@@ -1030,6 +1084,13 @@ fn main() {
         shutdown(&mut child, broker, &wayland_socket, &error_path);
         return;
     }
+    keyboard_layout::run(
+        &connection,
+        &mut queue,
+        &mut state,
+        &windows[0].0,
+        &windows[1].0,
+    );
     dialog::run(
         &connection,
         &mut queue,

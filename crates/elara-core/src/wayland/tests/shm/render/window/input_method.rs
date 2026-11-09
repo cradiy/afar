@@ -1574,3 +1574,82 @@ fn virtual_replay_and_focus_changes_do_not_resume_physical_idle_notifications() 
         [(1, IdleEvent::Resumed), (1, IdleEvent::Idle)]
     );
 }
+
+#[test]
+fn virtual_keymap_replay_cannot_reset_the_selected_physical_layout_group() {
+    use smithay::input::keyboard::XkbConfig;
+    use std::{cell::RefCell, rc::Rc};
+    let mut server = WaylandServer::with_keyboard(XkbConfig {
+        rules: "evdev",
+        model: "pc105",
+        layout: "us,ru",
+        variant: "",
+        options: Some("grp:alt_shift_toggle".into()),
+    })
+    .unwrap();
+    let mut ime = Ime::new(&mut server);
+    let mut client = TestClient::connect(&mut server);
+    let (_native, _image, id, text, _log) = app(&mut client, &mut server, (1, 2));
+    server.set_keyboard_focus(Some(&id));
+    enable(&text);
+    client.sync(&mut server);
+    for (code, state) in [
+        (56, KeyState::Pressed),
+        (42, KeyState::Pressed),
+        (42, KeyState::Released),
+        (56, KeyState::Released),
+    ] {
+        keyboard::key(&mut server, code, state, 1);
+    }
+    let _grab = ime.grab(&mut server);
+    ime.keymap(&mut server);
+    ime.keyboard.modifiers(0, 0, 0, 0);
+    ime.sync(&mut server);
+    assert_eq!(
+        server
+            .state
+            .keyboard
+            .modifier_state()
+            .serialized
+            .layout_effective,
+        0
+    );
+    assert_eq!(
+        server
+            .physical_keyboard_modifiers()
+            .serialized
+            .layout_effective,
+        1
+    );
+    let observed = Rc::new(RefCell::new(Vec::new()));
+    let captured = observed.clone();
+    server.set_keyboard_filter(move |mods, symbol, _, _, _| {
+        captured.borrow_mut().push((
+            mods.serialized.layout_effective,
+            symbol.modified_sym().key_char(),
+        ));
+        KeyboardAction::Forward
+    });
+    for state in [KeyState::Pressed, KeyState::Released] {
+        keyboard::key(&mut server, 35, state, 2);
+    }
+    ime.sync(&mut server);
+    assert_eq!(*observed.borrow(), [(1, Some('р'))]);
+    assert!(
+        take(&ime.log)
+            .iter()
+            .any(|event| matches!(event, Event::Mods(_, _, _, 1)))
+    );
+    ime.keyboard.modifiers(0, 0, 0, 0);
+    ime.sync(&mut server);
+    server.set_keyboard_focus(None);
+    assert_eq!(
+        server
+            .state
+            .keyboard
+            .modifier_state()
+            .serialized
+            .layout_effective,
+        1
+    );
+}
