@@ -5,6 +5,54 @@ fn place(server: &mut WaylandServer, window: &Native, point: (i32, i32)) {
 }
 
 #[test]
+fn coincident_centers_remain_reachable_with_default_directional_bindings_after_focus_raises() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = FloatingPolicy::new(&mut server, crate::config::Settings::defaults()).unwrap();
+    output(&mut server, (800, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let first = client.window(&mut server, (100, 80));
+    let middle = client.window(&mut server, (200, 120));
+    let last = client.window(&mut server, (100, 80));
+    let right = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    place(&mut server, &right, (600, 260));
+
+    // The default centering policy gives the other three windows identical centers.
+    // Activating each one changes stacking, so traversal needs a stable tie break.
+    for (key, expected) in [
+        (35, &last),
+        (35, &middle),
+        (37, &first),
+        (37, &first),
+        (36, &middle),
+        (38, &last),
+        (38, &right),
+        (38, &right),
+    ] {
+        chord(&mut server, &mut policy, &[125, key]);
+        assert_eq!(server.keyboard_focus(), Some(&expected.id));
+    }
+    server.set_window_minimized(&middle.id, true);
+    server.activate_window(&last.id);
+    chord(&mut server, &mut policy, &[125, 35]);
+    assert_eq!(server.keyboard_focus(), Some(&first.id));
+    chord(&mut server, &mut policy, &[125, 38]);
+    assert_eq!(server.keyboard_focus(), Some(&last.id));
+    assert!(server.window(&middle.id).unwrap().is_minimized());
+
+    first.surface.attach(None, 0, 0);
+    first.surface.commit();
+    client.sync(&mut server);
+    first.surface.commit();
+    client.sync(&mut server);
+    client.commit(&mut server, &first.surface, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(server.keyboard_focus(), Some(&first.id));
+    chord(&mut server, &mut policy, &[125, 35]);
+    assert_eq!(server.keyboard_focus(), Some(&last.id));
+}
+
+#[test]
 fn directions_prefer_aligned_neighbors_then_distance_and_frontmost_ties_without_wrapping() {
     let mut server = WaylandServer::new().unwrap();
     let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();

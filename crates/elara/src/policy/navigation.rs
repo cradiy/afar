@@ -7,6 +7,7 @@ struct Bounds {
     top: i64,
     right: i64,
     bottom: i64,
+    mapping_order: u64,
 }
 
 impl Bounds {
@@ -20,13 +21,26 @@ impl Bounds {
             top,
             right: left + i64::from(size.w),
             bottom: top + i64::from(size.h),
+            mapping_order: window.mapping_order().unwrap(),
         }
     }
 
-    fn score(&self, origin: &Self, direction: Direction) -> Option<(bool, i128)> {
+    fn score(&self, origin: &Self, direction: Direction) -> Option<(bool, i128, u64)> {
         // Doubled centers preserve half-pixel differences without coordinate overflow.
         let dx = self.left + self.right - origin.left - origin.right;
         let dy = self.top + self.bottom - origin.top - origin.bottom;
+        if dx == 0 && dy == 0 {
+            // Centered floating windows need an order independent of focus raises.
+            let forward = match direction {
+                Direction::Left | Direction::Up => self.mapping_order < origin.mapping_order,
+                Direction::Right | Direction::Down => self.mapping_order > origin.mapping_order,
+            };
+            return forward.then_some((
+                false,
+                0,
+                self.mapping_order.abs_diff(origin.mapping_order),
+            ));
+        }
         let (forward, aligned) = match direction {
             Direction::Left => (-dx, self.top < origin.bottom && origin.top < self.bottom),
             Direction::Right => (dx, self.top < origin.bottom && origin.top < self.bottom),
@@ -39,6 +53,7 @@ impl Bounds {
         Some((
             !aligned,
             i128::from(dx) * i128::from(dx) + i128::from(dy) * i128::from(dy),
+            0,
         ))
     }
 }
