@@ -1,4 +1,4 @@
-use std::{io, path::PathBuf, process::Stdio, time::Duration};
+use std::{io, mem::ManuallyDrop, path::PathBuf, process::Stdio, time::Duration};
 
 use calloop::{
     Dispatcher, EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction, RegistrationToken,
@@ -6,7 +6,9 @@ use calloop::{
     signals::{Signal, Signals},
 };
 use elara_core::{
-    backend::{FrameCompletion, NestedOutput, OutputSchedule, UnexportableFrame},
+    backend::{
+        FrameCompletion, NestedOutput, NestedRenderError, OutputSchedule, UnexportableFrame,
+    },
     wayland::{
         CursorImage, FrameCallbacks, OutputConfiguration, OutputDescription, SceneElement,
         SceneVisibility, WaylandServer, WaylandSource, XWaylandEvent, XWaylandOptions,
@@ -36,6 +38,9 @@ struct Frame {
 enum FailedFrame {
     Registered(FrameCompletion<Frame>),
     Unexportable(UnexportableFrame<Frame>),
+    // A fatal quiescence failure must not release buffers still read by the
+    // GPU. In that case retain this scene until process exit.
+    Unfenced(ManuallyDrop<Frame>),
 }
 
 struct Session {
@@ -242,7 +247,10 @@ pub(super) fn run(
     println!("WAYLAND_DISPLAY={}", socket.display());
     let result = event_loop.run(None, &mut session, |_| {});
     session.close();
-    session.retire_frame();
+    let retirement = session.retire_frame();
+    if let Err(error) = &retirement {
+        eprintln!("Nested frame cleanup: {error}");
+    }
     let service = session
         .input_method
         .as_mut()
@@ -259,6 +267,7 @@ pub(super) fn run(
         return Err(error);
     }
     result?;
+    retirement?;
     service?;
     shell?;
     shutdown?;
@@ -398,18 +407,7 @@ impl Session {
                 return Ok(());
             }
             Err(error) => {
-                if let Some(sync) = error.completion_sync() {
-                    self.retain_frame(
-                        sync.clone(),
-                        Frame {
-                            _elements: elements,
-                            callbacks: Vec::new(),
-                            visibility: None,
-                            submitted: false,
-                        },
-                    )?;
-                }
-                return Err(error.into());
+                return self.render_failed(error, elements);
             }
         };
         let callbacks = server.capture_scene_frame_callbacks(&frame.states);
@@ -424,6 +422,25 @@ impl Session {
                 submitted: frame.submitted,
             },
         )
+    }
+
+    fn render_failed(
+        &mut self,
+        error: NestedRenderError,
+        elements: Vec<SceneElement<GlesRenderer>>,
+    ) -> Result<()> {
+        let frame = Frame {
+            _elements: elements,
+            callbacks: Vec::new(),
+            visibility: None,
+            submitted: false,
+        };
+        if let Some(sync) = error.completion_sync() {
+            self.retain_frame(sync.clone(), frame)?;
+        } else {
+            self.failed_frame = Some(FailedFrame::Unfenced(ManuallyDrop::new(frame)));
+        }
+        Err(error.into())
     }
 
     fn retain_frame(&mut self, sync: SyncPoint, frame: Frame) -> Result<()> {
@@ -479,21 +496,28 @@ impl Session {
         }
     }
 
-    fn retire_frame(&mut self) {
+    fn retire_frame(&mut self) -> Result<()> {
         if let Some(token) = self.in_flight.take() {
             self.handle.remove(token);
         }
         match self.failed_frame.take() {
             Some(FailedFrame::Registered(frame)) => drop(frame),
             Some(FailedFrame::Unexportable(frame)) => drop(frame),
+            Some(FailedFrame::Unfenced(frame)) => {
+                self.output.renderer().quiesce()?;
+                drop(ManuallyDrop::into_inner(frame));
+            }
             None => (),
         }
+        Ok(())
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.retire_frame();
+        if let Err(error) = self.retire_frame() {
+            eprintln!("Nested frame cleanup: {error}");
+        }
         self.handle.remove(self.registration);
     }
 }

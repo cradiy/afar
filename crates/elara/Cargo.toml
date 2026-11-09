@@ -13,6 +13,11 @@ name = "direct_session"
 harness = false
 required-features = ["direct-runtime-tests"]
 
+[[test]]
+name = "nested_retirement"
+harness = false
+required-features = ["direct-runtime-tests"]
+
 [dependencies]
 elara-core = { path = "../elara-core" }
 clap.workspace = true

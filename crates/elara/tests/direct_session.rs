@@ -857,6 +857,7 @@ fn main() {
         .stderr(Stdio::from(File::create(&error_path).unwrap()));
     if let Some(executable) = std::env::var_os("ELARA_NATIVE_INPUT_METHOD")
         && std::env::var("ELARA_NATIVE_GPU_STRESS").as_deref() != Ok("1")
+        && std::env::var_os("ELARA_NATIVE_NESTED_RETIREMENT_TEST").is_none()
     {
         command
             .env("WAYLAND_DEBUG", "client")
@@ -994,6 +995,18 @@ fn main() {
     println!(
         "native session: presentation feedback follows completed flips, including unchanged content"
     );
+    if let Some(test) = std::env::var_os("ELARA_NATIVE_NESTED_RETIREMENT_TEST") {
+        let status = Command::new(test)
+            .env("WAYLAND_DISPLAY", &wayland_socket)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "nested retirement regression failed: {status}"
+        );
+        shutdown(&mut child, broker, &wayland_socket, &error_path);
+        return;
+    }
     if std::env::var("ELARA_NATIVE_GPU_STRESS").as_deref() == Ok("1") {
         gpu_lifecycle::stress(
             &connection,
