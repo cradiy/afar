@@ -289,7 +289,7 @@ impl Drop for ReloadSource {
         // Unblock a producer before joining it, including when a result was never dispatched.
         self.results.take();
         if self.worker.take().unwrap().join().is_err() {
-            eprintln!("Configuration preparation worker panicked");
+            log::error!("Configuration preparation worker panicked");
         }
     }
 }

@@ -139,7 +139,7 @@ impl Session {
         let event = match event {
             SeatInputEvent::Input(event) => event,
             SeatInputEvent::OpenFailed(error) => {
-                eprintln!("{error}");
+                log::error!("{error}");
                 return Ok(());
             }
         };
@@ -155,7 +155,7 @@ impl Session {
             ) {
                 KeyAction::Switch(vt) => {
                     if let Err(error) = self.seat.change_vt(vt) {
-                        eprintln!("Cannot switch VT: {error}");
+                        log::warn!("Cannot switch VT: {error}");
                     }
                     return Ok(());
                 }

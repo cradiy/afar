@@ -232,7 +232,7 @@ impl WaylandServer {
                 *available = match renderer.import_dmabuf(&buffer, None) {
                     Ok(_) => true,
                     Err(error) => {
-                        eprintln!(
+                        log::warn!(
                             "Previously accepted DMA-BUF unavailable on replacement renderer: {error}"
                         );
                         false

@@ -23,6 +23,7 @@ smithay.workspace = true
 rustix.workspace = true
 getrandom.workspace = true
 tempfile.workspace = true
+log.workspace = true
 
 [dev-dependencies]
 wayland-client.workspace = true

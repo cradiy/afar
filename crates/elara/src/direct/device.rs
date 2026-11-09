@@ -98,7 +98,7 @@ impl Session {
                     Duration::from_micros(InputTime::now().micros()),
                 )?;
                 if let Some(error) = &progress.capture_error {
-                    eprintln!("Output capture failed: {error}");
+                    log::warn!("Output capture failed: {error}");
                 }
                 let redraw = session.apply_output_power(device, server);
                 if progress.redraw || redraw {
@@ -139,7 +139,9 @@ impl Session {
                         DrmOutputEvent::Failed(DrmOutputError::WorkerStopped)
                         | DrmOutputEvent::Stopped => session
                             .fail(io::Error::other("selected DRM output worker stopped").into()),
-                        DrmOutputEvent::Failed(error) => eprintln!("DRM output discovery: {error}"),
+                        DrmOutputEvent::Failed(error) => {
+                            log::warn!("DRM output discovery: {error}")
+                        }
                     }
                 }) {
                 Ok(token) => token,
@@ -178,7 +180,7 @@ impl Session {
             Ok(()) => (),
             Err(error) if error.kind() == io::ErrorKind::Unsupported => {
                 server.disable_output_capture();
-                eprintln!("Output capture unavailable: {error}");
+                log::warn!("Output capture unavailable: {error}");
             }
             Err(error) => return Err(error.into()),
         }
@@ -187,7 +189,7 @@ impl Session {
                 server.enable_dmabuf(capabilities);
             }
             Err(error) if error.kind() == io::ErrorKind::Unsupported => {
-                eprintln!("DMA-BUF unavailable: {error}")
+                log::warn!("DMA-BUF unavailable: {error}")
             }
             Err(error) => return Err(error.into()),
         }
@@ -196,7 +198,7 @@ impl Session {
                 server.enable_explicit_sync(capabilities);
             }
             Err(error) if error.kind() == io::ErrorKind::Unsupported => {
-                eprintln!("Explicit synchronization unavailable: {error}")
+                log::warn!("Explicit synchronization unavailable: {error}")
             }
             Err(error) => return Err(error.into()),
         }
@@ -242,13 +244,13 @@ impl Session {
                 Err(probe)
                     if probe.raw_os_error() == Some(rustix::io::Errno::NODEV.raw_os_error()) =>
                 {
-                    eprintln!(
+                    log::info!(
                         "Selected DRM device disappeared during a graphics operation: {error}"
                     );
                     self.request_detach();
                     return;
                 }
-                Err(probe) => eprintln!("Cannot probe DRM device after graphics failure: {probe}"),
+                Err(probe) => log::warn!("Cannot probe DRM device after graphics failure: {probe}"),
                 Ok(_) => (),
             }
         }

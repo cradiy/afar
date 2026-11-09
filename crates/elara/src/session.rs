@@ -112,7 +112,7 @@ pub(super) fn run(
             source.server_mut().enable_dmabuf(capabilities);
         }
         Err(error) if error.kind() == io::ErrorKind::Unsupported => {
-            eprintln!("DMA-BUF unavailable: {error}");
+            log::warn!("DMA-BUF unavailable: {error}");
         }
         Err(error) => return Err(error.into()),
     }
@@ -121,7 +121,7 @@ pub(super) fn run(
             source.server_mut().enable_explicit_sync(capabilities);
         }
         Err(error) if error.kind() == io::ErrorKind::Unsupported => {
-            eprintln!("Explicit synchronization unavailable: {error}");
+            log::warn!("Explicit synchronization unavailable: {error}");
         }
         Err(error) => return Err(error.into()),
     }
@@ -144,7 +144,7 @@ pub(super) fn run(
                 |_, _, session| {
                     let status = session.input_method.as_mut().unwrap().stop()?;
                     session.input_method = None;
-                    eprintln!("Input method exited: {}", status.unwrap());
+                    log::info!("Input method exited: {}", status.unwrap());
                     Ok(PostAction::Remove)
                 },
             )
@@ -160,7 +160,7 @@ pub(super) fn run(
                 |_, _, session| {
                     let status = session.shell.as_mut().unwrap().stop()?;
                     session.shell = None;
-                    eprintln!("Shell exited: {}", status.unwrap());
+                    log::info!("Shell exited: {}", status.unwrap());
                     Ok(PostAction::Remove)
                 },
             )
@@ -176,12 +176,12 @@ pub(super) fn run(
                     XWaylandEvent::Ready {
                         display,
                         xauthority,
-                    } => eprintln!(
+                    } => log::info!(
                         "XWayland ready: DISPLAY={display} XAUTHORITY={}",
                         xauthority.display()
                     ),
                     XWaylandEvent::Exited { status, reason } => {
-                        eprintln!("XWayland exited: {status} ({reason:?})")
+                        log::info!("XWayland exited: {status} ({reason:?})")
                     }
                 }
             }
@@ -257,9 +257,9 @@ pub(super) fn run(
                         .offer_configuration(source.server_mut(), settings)?;
                 }
                 crate::config::reload::Event::Prepared(Err(error)) => {
-                    eprintln!("Configuration reload rejected: {error}")
+                    log::warn!("Configuration reload rejected: {error}")
                 }
-                crate::config::reload::Event::WatchFailed(error) => eprintln!(
+                crate::config::reload::Event::WatchFailed(error) => log::warn!(
                     "Automatic configuration watching stopped: {error}; SIGHUP still requests reload"
                 ),
             }
@@ -292,7 +292,7 @@ pub(super) fn run(
     session.close();
     let retirement = session.retire_frame();
     if let Err(error) = &retirement {
-        eprintln!("Nested frame cleanup: {error}");
+        log::error!("Nested frame cleanup: {error}");
     }
     let service = session
         .input_method
@@ -565,7 +565,7 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         if let Err(error) = self.retire_frame() {
-            eprintln!("Nested frame cleanup: {error}");
+            log::error!("Nested frame cleanup: {error}");
         }
         self.handle.remove(self.registration);
     }

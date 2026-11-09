@@ -27,7 +27,7 @@ impl Session {
                 }
                 Err(DirectDeviceError::Kms(KmsError::FramePending)) => false,
                 Err(error) => {
-                    eprintln!(
+                    log::warn!(
                         "Cannot set output power {}: {error}",
                         if enabled { "on" } else { "off" }
                     );

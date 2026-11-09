@@ -76,7 +76,7 @@ impl FloatingPolicy {
         self.maximize_top_drop(server);
         self.shortcuts.reconfigure(server)?;
         *self.settings.borrow_mut() = settings;
-        eprintln!("Configuration reloaded");
+        log::info!("Configuration reloaded");
         Ok(true)
     }
 

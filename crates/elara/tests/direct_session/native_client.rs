@@ -270,6 +270,11 @@ pub(super) fn run(socket: &Path, directory: &Path) {
             fs::read_to_string(&received).unwrap(),
             format!("{PRIMARY_TEXT}\n你好\n你好\n")
         );
+        fs::write(
+            directory.join("interaction.kdl"),
+            include_str!("../../src/config/default.kdl"),
+        )
+        .unwrap();
         marker("KITTY_REVIEW");
         let child = program.0.as_ref().unwrap();
         let finished = pidfd_open(

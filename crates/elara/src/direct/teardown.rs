@@ -87,7 +87,7 @@ impl Session {
         let mut errors = errors.into_iter();
         let first = errors.next();
         for error in errors {
-            eprintln!("Session cleanup: {error}");
+            log::error!("Session cleanup: {error}");
         }
         first.map_or(Ok(()), Err)
     }

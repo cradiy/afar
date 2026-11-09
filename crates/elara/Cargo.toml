@@ -26,6 +26,8 @@ rustix.workspace = true
 smithay.workspace = true
 xcursor.workspace = true
 kdl.workspace = true
+log.workspace = true
+env_logger.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

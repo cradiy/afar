@@ -21,7 +21,7 @@ pub(super) fn run(
         std::fs::read_to_string(log)
             .unwrap()
             .lines()
-            .filter(|line| *line == "Configuration reloaded")
+            .filter(|line| line.ends_with("] Configuration reloaded"))
             .count()
     };
     let before = updates();

@@ -124,7 +124,7 @@ struct CachedFramebuffer {
 impl Drop for CachedFramebuffer {
     fn drop(&mut self) {
         if let Err(error) = self.device.destroy_framebuffer(self.handle) {
-            eprintln!(
+            log::warn!(
                 "failed to destroy KMS framebuffer {:?}: {error}",
                 self.handle
             );

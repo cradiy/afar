@@ -15,6 +15,8 @@ smithay = { git = "https://github.com/cradiy/smithay.git", rev = "206cba6beacca2
 rustix = { version = "1.1.6", features = ["event", "fs", "net", "process", "time"] }
 xcursor = "0.3.11"
 kdl = { version = "6.7.1", default-features = false, features = ["span"] }
+log = "0.4.35"
+env_logger = { version = "0.11.11", default-features = false }
 getrandom = "0.4.3"
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client"] }

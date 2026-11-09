@@ -166,12 +166,12 @@ pub(super) fn run(
                     XWaylandEvent::Ready {
                         display,
                         xauthority,
-                    } => eprintln!(
+                    } => log::info!(
                         "XWayland ready: DISPLAY={display} XAUTHORITY={}",
                         xauthority.display()
                     ),
                     XWaylandEvent::Exited { status, reason } => {
-                        eprintln!("XWayland exited: {status} ({reason:?})")
+                        log::info!("XWayland exited: {status} ({reason:?})")
                     }
                 }
             }
@@ -200,9 +200,9 @@ pub(super) fn run(
                         .offer_configuration(source.server_mut(), settings)?;
                 }
                 crate::config::reload::Event::Prepared(Err(error)) => {
-                    eprintln!("Configuration reload rejected: {error}")
+                    log::warn!("Configuration reload rejected: {error}")
                 }
-                crate::config::reload::Event::WatchFailed(error) => eprintln!(
+                crate::config::reload::Event::WatchFailed(error) => log::warn!(
                     "Automatic configuration watching stopped: {error}; SIGHUP still requests reload"
                 ),
             }
@@ -254,7 +254,7 @@ pub(super) fn run(
                             let status = session.input_method.as_mut().unwrap().stop()?;
                             session.input_method = None;
                             session.input_method_token = None;
-                            eprintln!("Input method exited: {}", status.unwrap());
+                            log::info!("Input method exited: {}", status.unwrap());
                             Ok(PostAction::Remove)
                         },
                     )
@@ -271,7 +271,7 @@ pub(super) fn run(
                             let status = session.shell.as_mut().unwrap().stop()?;
                             session.shell = None;
                             session.shell_token = None;
-                            eprintln!("Shell exited: {}", status.unwrap());
+                            log::info!("Shell exited: {}", status.unwrap());
                             Ok(PostAction::Remove)
                         },
                     )

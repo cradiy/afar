@@ -909,6 +909,7 @@ fn main() {
     std::fs::write(&config_path, include_str!("direct_session/bindings.kdl")).unwrap();
     let vt_remapping = std::env::var("ELARA_NATIVE_VT_REMAP").as_deref() == Ok("1");
     let mut command = Command::new(executable);
+    command.env("RUST_LOG", "warn,elara=info,elara_core=info");
     command.arg("--config").arg(&config_path);
     command
         .arg("--shell")
@@ -1447,7 +1448,9 @@ fn shutdown(
         && std::env::var("ELARA_NATIVE_REMOVE_GPU").as_deref() != Ok("1")
     {
         assert!(
-            error.lines().all(|line| line == "Configuration reloaded"),
+            error
+                .lines()
+                .all(|line| line.ends_with("] Configuration reloaded")),
             "native session emitted errors: {error}"
         );
     }

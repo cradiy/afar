@@ -86,7 +86,7 @@ impl DesktopService {
 impl Drop for DesktopService {
     fn drop(&mut self) {
         if let Err(error) = self.stop() {
-            eprintln!("stop {}: {error}", self.kind.name());
+            log::error!("stop {}: {error}", self.kind.name());
         }
     }
 }

@@ -58,11 +58,16 @@ struct Arguments {
 
 fn main() -> ExitCode {
     let arguments = Arguments::parse();
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("warn,elara=info,elara_core=info"),
+    )
+    .format_timestamp(None)
+    .init();
     let result = run(arguments);
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("elara: {error}");
+            log::error!("{error}");
             ExitCode::FAILURE
         }
     }
