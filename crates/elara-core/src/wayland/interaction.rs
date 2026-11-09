@@ -66,13 +66,13 @@ impl Edges {
     fn vertical(self) -> bool {
         self.0 as u32 & 3 != 0
     }
-    fn cursor(self) -> CursorIcon {
+    fn cursor(self) -> &'static CursorImage {
         use xdg_toplevel::ResizeEdge::*;
         match self.0 {
-            Top | Bottom => CursorIcon::NsResize,
-            Left | Right => CursorIcon::EwResize,
-            TopLeft | BottomRight => CursorIcon::NwseResize,
-            TopRight | BottomLeft => CursorIcon::NeswResize,
+            Top | Bottom => &CursorImage::Named(CursorIcon::NsResize),
+            Left | Right => &CursorImage::Named(CursorIcon::EwResize),
+            TopLeft | BottomRight => &CursorImage::Named(CursorIcon::NwseResize),
+            TopRight | BottomLeft => &CursorImage::Named(CursorIcon::NeswResize),
             _ => unreachable!("resize requires a nonempty protocol edge"),
         }
     }
@@ -108,6 +108,15 @@ impl super::WaylandServer {
 }
 
 impl State {
+    pub(super) fn interaction_cursor(&self) -> Option<&'static CursorImage> {
+        let interaction = self.interaction.as_ref()?;
+        matches!(interaction.input, Input::Keyboard).then(|| {
+            interaction
+                .edges
+                .map_or(&CursorImage::Named(CursorIcon::Move), Edges::cursor)
+        })
+    }
+
     fn interaction_allowed(&self, edge: Option<xdg_toplevel::ResizeEdge>) -> bool {
         self.interaction.is_none()
             && self.data_device.drag.is_none()
@@ -306,12 +315,17 @@ impl State {
                     Focus::Clear,
                 );
                 pointer.frame(self);
-                self.set_cursor_image(CursorImage::Named(
-                    edges.map_or(CursorIcon::Grabbing, Edges::cursor),
-                ));
+                self.set_cursor_image(
+                    edges.map_or(CursorImage::Named(CursorIcon::Grabbing), |edges| {
+                        edges.cursor().clone()
+                    }),
+                );
             }
             Input::Touch(_) => self.cancel_touch_delivery(),
             Input::Keyboard => {
+                self.cursor_output_dirty = true;
+                self.output_update = true;
+                self.refresh_cursor_output();
                 self.keyboard_trigger = None;
                 self.prepare_input_focus_change();
                 self.selection_focus(&self.seat.clone(), None);
@@ -492,6 +506,8 @@ impl State {
         if matches!(interaction.input, Input::Pointer) {
             self.set_cursor_image(CursorImage::Named(CursorIcon::Default));
         } else if matches!(interaction.input, Input::Keyboard) {
+            self.cursor_output_dirty = true;
+            self.output_update = true;
             self.restore_interaction_keyboard(&interaction.window);
         }
     }

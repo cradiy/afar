@@ -213,7 +213,7 @@ pub(super) fn frame_owner(server: &WaylandServer, surface: &WlSurface) -> Option
             }
             Some(CURSOR_IMAGE_ROLE) => {
                 if !server.state.pointer_present
-                    || !matches!(&server.state.cursor, CursorImage::Surface { surface, .. } if *surface == current.id())
+                    || !matches!(server.cursor_image(), CursorImage::Surface { surface, .. } if *surface == current.id())
                 {
                     return None;
                 }

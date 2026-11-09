@@ -323,7 +323,7 @@ impl State {
     ) -> ControlFlow<B> {
         if cursor
             && self.pointer_present
-            && let super::CursorImage::Surface { surface, hotspot } = &self.cursor
+            && let super::CursorImage::Surface { surface, hotspot } = self.cursor_image()
         {
             visit(SceneNode::Tree {
                 surface: &self.surfaces[surface],

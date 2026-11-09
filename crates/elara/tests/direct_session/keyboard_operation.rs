@@ -1,5 +1,108 @@
 use super::*;
 
+pub(super) fn cursor_feedback(
+    connection: &Connection,
+    queue: &mut EventQueue<Probe>,
+    state: &mut Probe,
+    qh: &QueueHandle<Probe>,
+) {
+    let mut console = OpenOptions::new().write(true).open("/dev/console").unwrap();
+    let mut phase = |name| writeln!(console, "NATIVE_PHASE {name}").unwrap();
+    let surface = state.compositor.as_ref().unwrap().create_surface(qh, ());
+    let target = surface.id().protocol_id();
+    let xdg = state
+        .xdg
+        .as_ref()
+        .unwrap()
+        .get_xdg_surface(&surface, qh, target);
+    let top = xdg.get_toplevel(qh, ());
+    let top_id = top.id().protocol_id();
+    surface.commit();
+    until(connection, queue, state, |s| s.configured.contains(&target));
+    queue.roundtrip(state).unwrap();
+    let mut file = File::from(memfd_create("native-cursor-feedback", MemfdFlags::CLOEXEC).unwrap());
+    let bytes: Vec<_> = std::iter::repeat_n(0xff127856u32.to_ne_bytes(), 64 * 64)
+        .flatten()
+        .collect();
+    file.write_all(&bytes).unwrap();
+    let pool = state
+        .shm
+        .as_ref()
+        .unwrap()
+        .create_pool(file.as_fd(), bytes.len() as i32, qh, ());
+    let buffer = pool.create_buffer(0, 64, 64, 256, wl_shm::Format::Argb8888, qh, ());
+    maximized_move::present(connection, queue, state, qh, &surface, &buffer, 0xfffa_0010);
+    until(connection, queue, state, |s| {
+        s.focus == Some(target) && s.pointer_surface == Some(target)
+    });
+    let point = state.pointer_position.unwrap();
+    state
+        .pointer
+        .as_ref()
+        .unwrap()
+        .set_cursor(state.pointer_enter.unwrap(), None, 0, 0);
+    queue.roundtrip(state).unwrap();
+    let hidden = capture::snapshot(connection, queue, state, qh, 0xfffa_0000);
+    let colors: std::collections::HashSet<_> = hidden.iter().copied().collect();
+    let signature = |pixels: &[u32]| -> Vec<_> {
+        pixels
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, pixel)| !colors.contains(pixel))
+            .collect()
+    };
+    phase("CURSOR_FEEDBACK_MOVE");
+    until(connection, queue, state, |s| {
+        s.focus.is_none()
+            && s.pointer_position
+                .is_some_and(|p| (p.0 - (point.0 - 16.)).abs() < 1. / 256. && p.1 == point.1)
+    });
+    let moved = capture::snapshot(connection, queue, state, qh, 0xfffa_0001);
+    let move_cursor = signature(&moved);
+    assert!(
+        !move_cursor.is_empty(),
+        "keyboard move did not render a cursor over a hidden client cursor"
+    );
+    let before = state.key_releases.len();
+    phase("CURSOR_FEEDBACK_CANCEL");
+    until(connection, queue, state, |s| {
+        s.key_releases[before..].contains(&(target, 44))
+    });
+    assert_eq!(state.pointer_position, Some(point));
+    let restored = capture::snapshot(connection, queue, state, qh, 0xfffa_0002);
+    assert!(
+        restored == hidden,
+        "keyboard cancellation did not restore the hidden cursor and original scene"
+    );
+    phase("CURSOR_FEEDBACK_RESIZE");
+    until(connection, queue, state, |s| {
+        s.focus.is_none() && s.window_configurations[&top_id] == (64, 64, true)
+    });
+    let resized = capture::snapshot(connection, queue, state, qh, 0xfffa_0003);
+    let resize_cursor = signature(&resized);
+    assert!(
+        !resize_cursor.is_empty() && resize_cursor != move_cursor,
+        "keyboard resize did not render its distinct directional cursor"
+    );
+    let before = state.key_releases.len();
+    phase("CURSOR_FEEDBACK_FINISH");
+    until(connection, queue, state, |s| {
+        s.key_releases[before..].contains(&(target, 44))
+    });
+    queue.roundtrip(state).unwrap();
+    maximized_move::present(connection, queue, state, qh, &surface, &buffer, 0xfffa_0011);
+    top.destroy();
+    xdg.destroy();
+    surface.destroy();
+    buffer.destroy();
+    pool.destroy();
+    queue.roundtrip(state).unwrap();
+    writeln!(console,
+        "native session: GPU readback shows distinct keyboard move/resize cursors over a hidden client cursor; cancellation restores the original pixels"
+    ).unwrap();
+}
+
 pub(super) fn run(
     connection: &Connection,
     queue: &mut EventQueue<Probe>,

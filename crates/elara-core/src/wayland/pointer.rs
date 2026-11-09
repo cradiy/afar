@@ -58,8 +58,10 @@ impl WaylandServer {
         pointer.relative_motion(&mut self.state, focus, &event);
     }
 
+    /// The visible cursor choice. A keyboard window operation temporarily
+    /// overrides client requests without discarding their latest state.
     pub fn cursor_image(&self) -> &CursorImage {
-        &self.state.cursor
+        self.state.cursor_image()
     }
 
     pub fn cursor_position(&self) -> Option<Point<f64, Logical>> {
@@ -222,6 +224,10 @@ pub(super) fn axis_frame<B: InputBackend>(event: &B::PointerAxisEvent) -> AxisFr
 }
 
 impl State {
+    pub(super) fn cursor_image(&self) -> &CursorImage {
+        self.interaction_cursor().unwrap_or(&self.cursor)
+    }
+
     pub(super) fn pointer_grabbed(&self) -> bool {
         self.pointer.is_grabbed() || self.popup_grab.is_some()
     }
@@ -339,7 +345,7 @@ impl State {
             );
             pointer.frame(self);
         }
-        if moved && matches!(self.cursor, CursorImage::Surface { .. }) {
+        if moved && matches!(self.cursor_image(), CursorImage::Surface { .. }) {
             self.output_update = true;
             self.cursor_output_dirty = true;
         }
@@ -377,7 +383,7 @@ impl State {
             }
             self.cursor = image;
             self.cursor_output_dirty = true;
-            self.output_update = true;
+            self.output_update |= self.interaction_cursor().is_none();
         }
     }
 

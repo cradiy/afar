@@ -191,6 +191,7 @@ pub(super) fn client() {
     viewport.destroy();
     surface.destroy();
     queue.roundtrip(&mut state).unwrap();
+    super::keyboard_operation::cursor_feedback(&connection, &mut queue, &mut state, &qh);
     std::fs::write(
         std::env::var_os("ELARA_NATIVE_SHELL_READY").unwrap(),
         b"presented and remapped\n",

@@ -10,6 +10,7 @@ use super::{
 };
 
 mod client_keyboard;
+mod cursor;
 mod escape;
 mod keyboard_operation;
 mod owner;

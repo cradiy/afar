@@ -530,7 +530,7 @@ fn cursor_membership_uses_hotspot_and_visibility_without_changing_keyboard_focus
     let mut client = TestClient::connect(&mut server);
     let (registry, log) = discover(&mut client, &mut server);
     let (output, _m, _x) = bind(&mut client, &mut server, &registry, &log);
-    let (_native, _buffer, id) = native(&mut client, &mut server, &log);
+    let (native, _buffer, id) = native(&mut client, &mut server, &log);
     server.place_window(&id, (0, 0).into());
     server.set_keyboard_focus(Some(&id));
     let (pointer, events) = pointer::bind(&mut client, &mut server);
@@ -557,6 +557,23 @@ fn cursor_membership_uses_hotspot_and_visibility_without_changing_keyboard_focus
     let cid = cursor.id().protocol_id();
     let oid = output.id().protocol_id();
     assert!(take(&log).contains(&Event::Enter(cid, oid)));
+    assert!(
+        server
+            .begin_keyboard_window_interaction(&id, crate::wayland::KeyboardWindowOperation::Move)
+    );
+    client.sync(&mut server);
+    assert!(take(&log).contains(&Event::Leave(cid, oid)));
+    pointer.set_cursor(serial, Some(&cursor), 0, 0);
+    cursor.commit();
+    client.sync(&mut server);
+    assert!(
+        !take(&log)
+            .iter()
+            .any(|event| matches!(event, Event::Enter(surface, _) if *surface == cid))
+    );
+    assert!(server.finish_keyboard_window_interaction(&id));
+    client.sync(&mut server);
+    assert!(take(&log).contains(&Event::Enter(cid, oid)));
     pointer.set_cursor(serial, Some(&cursor), 10, 0);
     client.sync(&mut server);
     assert_eq!(take(&log), [Event::Leave(cid, oid)]);
@@ -567,6 +584,23 @@ fn cursor_membership_uses_hotspot_and_visibility_without_changing_keyboard_focus
     client.sync(&mut server);
     assert_eq!(take(&log), [Event::Leave(cid, oid)]);
     assert_eq!(server.keyboard_focus(), Some(&id));
+    pointer.set_cursor(serial, Some(&cursor), 0, 0);
+    client.sync(&mut server);
+    assert!(
+        server
+            .begin_keyboard_window_interaction(&id, crate::wayland::KeyboardWindowOperation::Move)
+    );
+    client.sync(&mut server);
+    take(&log);
+    native.surface.attach(None, 0, 0);
+    native.surface.commit();
+    client.sync(&mut server);
+    assert!(
+        !take(&log)
+            .iter()
+            .any(|event| matches!(event, Event::Enter(surface, _) if *surface == cid)),
+        "losing the operation target briefly restored its old cursor surface"
+    );
 }
 
 #[test]

@@ -83,6 +83,79 @@ impl Dispatch<frame::ExtImageCopyCaptureFrameV1, u32> for Probe {
     }
 }
 
+pub(super) fn snapshot(
+    connection: &Connection,
+    queue: &mut EventQueue<Probe>,
+    state: &mut Probe,
+    qh: &QueueHandle<Probe>,
+    id: u32,
+) -> Vec<u32> {
+    let source = state.image_capture.sources.as_ref().unwrap().create_source(
+        state.lock_test.output.as_ref().unwrap(),
+        qh,
+        (),
+    );
+    let session = state
+        .image_capture
+        .manager
+        .as_ref()
+        .unwrap()
+        .create_session(&source, manager::Options::PaintCursors, qh, id);
+    until(connection, queue, state, |s| {
+        s.image_capture.done.contains(&id)
+    });
+    let (width, height) = state.image_capture.sizes[&id];
+    let length = width * height * 4;
+    let file = File::from(memfd_create("native-cursor-capture", MemfdFlags::CLOEXEC).unwrap());
+    file.set_len(u64::from(length)).unwrap();
+    let pool = state
+        .shm
+        .as_ref()
+        .unwrap()
+        .create_pool(file.as_fd(), length as i32, qh, ());
+    let buffer = pool.create_buffer(
+        0,
+        width as i32,
+        height as i32,
+        (width * 4) as i32,
+        wl_shm::Format::Argb8888,
+        qh,
+        (),
+    );
+    let frame = session.create_frame(qh, id);
+    frame.attach_buffer(&buffer);
+    frame.damage_buffer(0, 0, width as i32, height as i32);
+    frame.capture();
+    until(connection, queue, state, |s| {
+        s.image_capture.ready.contains(&id)
+    });
+    let mut bytes = vec![0; length as usize];
+    file.read_exact_at(&mut bytes, 0).unwrap();
+    let pixels: Vec<u32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|pixel| u32::from_ne_bytes(*pixel))
+        .collect();
+    let pixels = match state.image_capture.transforms[&id] {
+        wl_output::Transform::Normal => pixels,
+        wl_output::Transform::Flipped180 => pixels
+            .chunks_exact(width as usize)
+            .rev()
+            .flatten()
+            .copied()
+            .collect(),
+        transform => panic!("unexpected cursor capture transform {transform:?}"),
+    };
+    frame.destroy();
+    buffer.destroy();
+    pool.destroy();
+    session.destroy();
+    source.destroy();
+    queue.roundtrip(state).unwrap();
+    pixels
+}
+
 pub(super) fn run(
     connection: &Connection,
     queue: &mut EventQueue<Probe>,

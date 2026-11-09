@@ -3,7 +3,7 @@ use smithay::backend::input::KeyState;
 use super::*;
 use crate::wayland::KeyboardWindowOperation;
 
-fn setup() -> (
+pub(super) fn setup() -> (
     WaylandServer,
     TestClient,
     Native,

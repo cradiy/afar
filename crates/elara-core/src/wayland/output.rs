@@ -448,6 +448,7 @@ impl State {
         if !std::mem::take(&mut self.cursor_output_dirty) {
             return;
         }
+        // Reconcile the stored surface even when an operation now hides it.
         if let CursorImage::Surface { surface, .. } = &self.cursor
             && let Some(surface) = self.surfaces.get(surface).cloned()
         {
@@ -473,7 +474,7 @@ impl State {
             .or_else(|| self.popup_root_origin(&root.id()))
             .or_else(|| self.input_popup_origin(&root.id()))
             .or_else(|| self.drag_icon_origin(&root.id()))
-            .or_else(|| match &self.cursor {
+            .or_else(|| match self.cursor_image() {
                 CursorImage::Surface { surface, hotspot }
                     if *surface == root.id() && self.pointer_present =>
                 {
