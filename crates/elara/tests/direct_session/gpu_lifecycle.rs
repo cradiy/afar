@@ -6,25 +6,52 @@ pub(super) fn stress(
     state: &mut Probe,
     qh: &QueueHandle<Probe>,
     surface: &wl_surface::WlSurface,
+    buffer: &wl_buffer::WlBuffer,
     socket: &std::path::Path,
 ) {
     let mut gpu = gpu_buffer::Client::new(socket, state.diagnostic.clone());
     let mut sync = gpu
         .explicit_sync(&std::path::Path::new("/dev/dri").join(primary_node().file_name().unwrap()));
     let blocked_frames = gpu.block_acquire(&sync);
+    queue.roundtrip(state).unwrap();
+    marker("GPU_STRESS_FOCUS");
+    until(connection, queue, state, |state| {
+        state.focus == Some(surface.id().protocol_id())
+    });
     for round in 0..32 {
         let node = primary_node();
         let _old_fd =
             File::open(std::path::Path::new("/dev/dri").join(node.file_name().unwrap())).unwrap();
         let generation = state.output_generation;
-        for _ in 0..4 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (descriptor, fence) = loop {
+            if Instant::now() >= deadline {
+                client_failed(
+                    state,
+                    "GPU removal stress did not observe an unfinished registered frame",
+                );
+            }
+            surface.attach(Some(buffer), 0, 0);
             surface.frame(qh, ());
             surface.damage_buffer(0, 0, 64, 64);
             surface.commit();
-        }
-        connection.flush().unwrap();
-        println!("native GPU stress: removing round {round}");
+            connection.flush().unwrap();
+            if let Some(pending) =
+                diagnostics::pending_frame_fence(state.compositor_pid.unwrap()).unwrap()
+            {
+                break pending;
+            }
+            queue.roundtrip(state).unwrap();
+        };
+        println!("native GPU stress: removing round {round} with unfinished frame fd {descriptor}");
         std::fs::write(node.join("device/remove"), b"1\n").unwrap();
+        let mut ready = [PollFd::new(&fence, PollFlags::IN)];
+        poll(&mut ready, Some(&Timespec::default())).unwrap();
+        println!(
+            "native GPU stress: removed frame fd {descriptor}: readiness={:?}, result={:?}",
+            ready[0].revents(),
+            smithay::backend::renderer::sync::sync_file_result(fence.as_fd())
+        );
         until(connection, queue, state, |state| {
             state.output_global.is_none()
         });

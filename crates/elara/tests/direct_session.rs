@@ -1114,6 +1114,7 @@ fn main() {
             &mut state,
             &qh,
             &windows[1].0,
+            &windows[1].3,
             &wayland_socket,
         );
         shutdown(&mut child, broker, &wayland_socket, &error_path);
