@@ -52,6 +52,8 @@ mod gestures;
 mod gpu_buffer;
 #[path = "direct_session/gpu_lifecycle.rs"]
 mod gpu_lifecycle;
+#[path = "direct_session/gpu_sync.rs"]
+mod gpu_sync;
 #[path = "direct_session/idle.rs"]
 mod idle;
 #[path = "direct_session/keyboard_repeat.rs"]
@@ -202,6 +204,7 @@ struct Probe {
     window_bounds: HashMap<u32, (i32, i32)>,
     compositor: Option<wl_compositor::WlCompositor>,
     dmabuf: Option<gpu_buffer::manager::ZwpLinuxDmabufV1>,
+    syncobj: Option<gpu_sync::manager::WpLinuxDrmSyncobjManagerV1>,
     subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     shm: Option<wl_shm::WlShm>,
     xdg: Option<xdg_wm_base::XdgWmBase>,
@@ -262,6 +265,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
         {
             state.globals.insert(name, interface.clone());
             match interface.as_str() {
+                "wp_linux_drm_syncobj_manager_v1" => {
+                    assert_eq!(version, 1);
+                    state.syncobj = Some(registry.bind(name, 1, qh, ()));
+                }
                 "zwp_linux_dmabuf_v1" => {
                     assert_eq!(version, 6);
                     state.dmabuf = Some(registry.bind(name, 6, qh, ()));

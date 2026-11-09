@@ -122,7 +122,67 @@ impl Client {
         );
     }
 
-    pub(super) fn recover(&mut self, node: &std::path::Path, tag: u32) {
+    pub(super) fn explicit_sync(&self, node: &std::path::Path) -> gpu_sync::Sync {
+        gpu_sync::Sync::new(&self.state, &self.queue.handle(), &self.surface, node)
+    }
+
+    pub(super) fn block_acquire(&mut self, sync: &gpu_sync::Sync) -> usize {
+        let frames = self.state.frames;
+        self.state.expected_discard = Some(9700);
+        sync.arm(1);
+        self.surface.attach(Some(&self.buffer), 0, 0);
+        self.surface.frame(&self.queue.handle(), ());
+        self.state.presentation.as_ref().unwrap().feedback(
+            &self.surface,
+            &self.queue.handle(),
+            9700,
+        );
+        self.surface.damage_buffer(0, 0, 64, 64);
+        self.surface.commit();
+        self.queue.roundtrip(&mut self.state).unwrap();
+        assert_eq!(self.state.frames, frames);
+        assert_eq!(sync.released(), 0);
+        assert!(!self.state.discarded.contains(&9700));
+        frames
+    }
+
+    pub(super) fn resume_acquire(
+        &mut self,
+        sync: &mut gpu_sync::Sync,
+        node: &std::path::Path,
+        frames: usize,
+    ) {
+        sync.rebind(node);
+        assert_eq!(sync.released(), 0, "device replacement fabricated release");
+        self.queue.roundtrip(&mut self.state).unwrap();
+        assert!(!self.state.discarded.contains(&9700));
+        assert!(!self.state.presented.contains_key(&9700));
+        assert_eq!(self.state.frames, frames);
+        sync.signal(1);
+        until(
+            &self.connection,
+            &mut self.queue,
+            &mut self.state,
+            |state| state.discarded.contains(&9700) && state.frames > frames,
+        );
+        assert!(!self.state.presented.contains_key(&9700));
+        assert_eq!(
+            sync.released(),
+            0,
+            "current submission was released before replacement"
+        );
+        self.state.expected_discard = None;
+        println!(
+            "native session: real GPU removal preserves a pending acquire; its original timeline wakes the returned device without false presentation or early release"
+        );
+    }
+
+    pub(super) fn recover(
+        &mut self,
+        node: &std::path::Path,
+        tag: u32,
+        sync: Option<&gpu_sync::Sync>,
+    ) {
         until(
             &self.connection,
             &mut self.queue,
@@ -131,8 +191,19 @@ impl Client {
         );
         let dma = allocate(node);
         let buffer = export(&self.state, &self.queue.handle(), &dma);
+        if let Some(sync) = sync {
+            sync.signal(2);
+            sync.arm(2);
+        }
         self.surface.attach(Some(&buffer), 0, 0);
         self.present(tag);
+        if let Some(sync) = sync {
+            assert_eq!(
+                sync.released(),
+                1,
+                "replacement must release the old explicit submission while retaining its own"
+            );
+        }
         self.buffer.destroy();
         self.buffer = buffer;
         self.dma = dma;

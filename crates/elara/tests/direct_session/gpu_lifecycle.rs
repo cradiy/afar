@@ -31,6 +31,13 @@ pub(super) fn run(
     for round in 0..2 {
         let old_output = state.output_generation;
         let old_node = primary_node();
+        let mut blocked = (round == 1).then(|| {
+            let sync = gpu.explicit_sync(
+                &std::path::Path::new("/dev/dri").join(old_node.file_name().unwrap()),
+            );
+            let frames = gpu.block_acquire(&sync);
+            (sync, frames)
+        });
         // Keep the old file open across rescan so recovery cannot depend on
         // recycling the original card number. Queue rendering before removal.
         let _old_fd =
@@ -129,15 +136,21 @@ pub(super) fn run(
                 .3
                 .contains(wp_presentation_feedback::Kind::HwCompletion)
         );
-        gpu.unavailable(9501 + round);
+        let new_node = std::path::Path::new("/dev/dri").join(primary_node().file_name().unwrap());
+        if let Some((sync, frames)) = &mut blocked {
+            gpu.resume_acquire(sync, &new_node, *frames);
+        } else {
+            gpu.unavailable(9501 + round);
+        }
         marker(if round == 0 {
             "GPU_BUFFER_FOCUS_0"
         } else {
             "GPU_BUFFER_FOCUS_1"
         });
         gpu.recover(
-            &std::path::Path::new("/dev/dri").join(primary_node().file_name().unwrap()),
+            &new_node,
             9600 + round,
+            blocked.as_ref().map(|(sync, _)| sync),
         );
         queue.roundtrip(state).unwrap();
         marker(if round == 0 {
