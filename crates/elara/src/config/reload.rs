@@ -209,7 +209,10 @@ impl EventSource for ReloadSource {
                             .file_name()
                             .is_some_and(|entry| entry.to_bytes() == name.as_bytes())
                         {
-                            changed = true;
+                            // A new file is not a completed save until CLOSE_WRITE.
+                            // A new ancestor directory must rearm the watch now.
+                            changed |= !event.events().contains(ReadFlags::CREATE)
+                                || event.events().contains(ReadFlags::ISDIR);
                         }
                     }
                     // Drain this buffer, then yield to other compositor sources.

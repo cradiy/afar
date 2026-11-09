@@ -2,6 +2,7 @@ use super::*;
 use calloop::{Dispatcher, EventLoop};
 use std::{
     fs,
+    io::Write,
     time::{Duration, Instant},
 };
 
@@ -9,6 +10,7 @@ struct State {
     active: Settings,
     accepted: Vec<i32>,
     errors: usize,
+    requests: usize,
 }
 
 fn install(
@@ -29,7 +31,7 @@ fn install(
                 }
                 Event::Prepared(Err(_)) => state.errors += 1,
                 Event::WatchFailed(error) => panic!("watch stopped: {error}"),
-                Event::Requested => (),
+                Event::Requested => state.requests += 1,
             }
             Ok(())
         },
@@ -42,6 +44,7 @@ fn install(
             active: Settings::defaults(),
             accepted: Vec::new(),
             errors: 0,
+            requests: 0,
         },
     )
 }
@@ -63,6 +66,33 @@ fn until(loop_: &mut EventLoop<'static, State>, state: &mut State, ready: impl F
 
 fn configuration(fine: i32) -> String {
     format!("keyboard {{ operation {{ fine-step {fine}; }} }}")
+}
+
+#[test]
+fn recreating_a_file_does_not_reload_its_valid_prefix_before_the_writer_closes() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.kdl");
+    fs::write(&path, configuration(3)).unwrap();
+    let (mut loop_, _source, mut state) = install(path.clone());
+    until(&mut loop_, &mut state, |state| state.active.steps.fine == 3);
+    fs::remove_file(&path).unwrap();
+    until(&mut loop_, &mut state, |state| state.errors > 0);
+    let requests = state.requests;
+    let mut writer = fs::File::create(&path).unwrap();
+    writer.write_all(configuration(4).as_bytes()).unwrap();
+    // CREATE is already queued, but the writer still owns an incomplete save.
+    loop_.dispatch(Some(Duration::ZERO), &mut state).unwrap();
+    assert_eq!(
+        state.requests, requests,
+        "opening a replacement file requested a reload before CLOSE_WRITE"
+    );
+    assert_eq!(state.active.steps.fine, 3);
+    writer
+        .write_all(b"\npointer { edge-threshold 12; }\n")
+        .unwrap();
+    drop(writer);
+    until(&mut loop_, &mut state, |state| state.active.steps.fine == 4);
+    assert_eq!(state.active.pointer.edge_threshold, 12);
 }
 
 #[test]
