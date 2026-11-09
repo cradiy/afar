@@ -713,3 +713,46 @@ fn host_zero_size_suspends_metadata_and_close_requires_explicit_republication() 
     server.shutdown().unwrap();
     assert!(!server.publish_output(OutputDescription::nested(), configuration()));
 }
+
+#[test]
+fn removed_output_accepts_in_flight_bindings_until_its_original_clients_disconnect() {
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(OutputDescription::nested(), configuration());
+    let retired = server.state.output.as_ref().unwrap().output.downgrade();
+    let mut first = TestClient::connect(&mut server);
+    let (first_registry, first_log) = discover(&mut first, &mut server);
+    let mut second = TestClient::connect(&mut server);
+    let (second_registry, second_log) = discover(&mut second, &mut server);
+    server.remove_output();
+    assert!(
+        retired.upgrade().is_none(),
+        "protocol retirement must not retain the output or its resources"
+    );
+    // These clients received the advertisement before removal, but have not
+    // consumed the removal event when they send their output/xdg-output binds.
+    let _first = bind(&mut first, &mut server, &first_registry, &first_log);
+    assert!(
+        take(&first_log)
+            .iter()
+            .all(|event| matches!(event, Event::Global(..) | Event::Removed(..))),
+        "late bindings must be inert"
+    );
+    let mut newer = TestClient::connect(&mut server);
+    let (_, newer_log) = discover(&mut newer, &mut server);
+    assert!(!newer_log.lock().unwrap().iter().any(|event| {
+        matches!(event, Event::Global(_, interface, _) if interface == "wl_output")
+    }));
+    first.socket.shutdown(std::net::Shutdown::Both).unwrap();
+    newer.sync(&mut server);
+    assert!(
+        server.retired_output_globals.len() == 1,
+        "the remaining original client may still bind its cached advertisement"
+    );
+    let _second = bind(&mut second, &mut server, &second_registry, &second_log);
+    second.socket.shutdown(std::net::Shutdown::Both).unwrap();
+    newer.sync(&mut server);
+    assert!(
+        server.retired_output_globals.is_empty(),
+        "later clients must not retain retired protocol registrations"
+    );
+}

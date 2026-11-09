@@ -122,6 +122,7 @@ pub struct WaylandServer {
     display: Display<State>,
     state: State,
     disconnected_clients: Arc<Mutex<Vec<ClientId>>>,
+    retired_output_globals: Vec<output::RetiredOutputGlobal>,
     accepting_clients: bool,
     xwayland: xwayland::Integration,
 }
@@ -286,6 +287,7 @@ impl WaylandServer {
             display,
             state,
             disconnected_clients: Arc::new(Mutex::new(Vec::new())),
+            retired_output_globals: Vec::new(),
             accepting_clients: true,
             xwayland: xwayland::Integration::new(),
         })
@@ -406,7 +408,7 @@ impl WaylandServer {
         for id in &disconnected {
             self.transport.retire(id)?;
         }
-        if let Some(id) = disconnected.into_iter().next() {
+        if let Some(id) = disconnected.first().cloned() {
             // Single-client dispatch drains all backend destructors even when no
             // socket is readable. A killed client returns BrokenPipe; an already
             // retired identity returns InvalidInput. Both complete that cleanup.
@@ -423,6 +425,9 @@ impl WaylandServer {
                     ) => {}
                 Err(error) => return Err(error),
             }
+        }
+        if !disconnected.is_empty() {
+            self.retire_output_clients(&disconnected);
         }
         self.resolve_acquires()?;
         self.resolve_timed_commits()?;

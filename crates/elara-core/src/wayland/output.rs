@@ -1,13 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use smithay::{
     backend::{renderer::utils::RendererSurfaceStateUserData, winit::WinitEvent},
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
-    reexports::wayland_server::backend::GlobalId,
+    reexports::wayland_server::backend::{ClientId, GlobalId},
     utils::{IsAlive, Logical, Physical, Point, Rectangle, Size, Transform},
     wayland::{
         compositor::{TraversalAction, get_parent, with_surface_tree_downward},
-        output::OutputHandler,
+        output::{OutputGlobal, OutputHandler},
     },
 };
 
@@ -92,15 +92,54 @@ impl OutputDescription {
     }
 }
 
+pub(super) struct RetiredOutputGlobal {
+    global: GlobalId,
+    clients: HashSet<ClientId>,
+}
+
 pub(super) struct SceneOutput {
     pub(super) output: Output,
-    global: GlobalId,
+    global: OutputGlobal,
     pub(super) configuration: OutputConfiguration,
     trees: HashMap<ObjectId, HashMap<ObjectId, bool>>,
     dynamic_mode: bool,
 }
 
 impl WaylandServer {
+    fn retire_output_global(&mut self, registration: OutputGlobal) {
+        let handle = self.display.handle();
+        registration.disable::<State>(&handle);
+        let global = registration.global();
+        let mut clients = HashSet::new();
+        handle.backend_handle().with_all_clients(|id| {
+            clients.insert(id);
+        });
+        if clients.is_empty() {
+            handle.remove_global::<State>(global);
+        } else {
+            // Registry removal has no acknowledgement. Retain the inert global
+            // until every connection that could still bind its advertisement
+            // has gone. The actual output has already been detached.
+            self.retired_output_globals
+                .push(RetiredOutputGlobal { global, clients });
+        }
+    }
+
+    pub(super) fn retire_output_clients(&mut self, disconnected: &[ClientId]) {
+        let handle = self.display.handle();
+        self.retired_output_globals.retain_mut(|output| {
+            for client in disconnected {
+                output.clients.remove(client);
+            }
+            if output.clients.is_empty() {
+                handle.remove_global::<State>(output.global.clone());
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     pub fn output_configuration(&self) -> Option<OutputConfiguration> {
         self.state
             .output
@@ -173,7 +212,7 @@ impl WaylandServer {
             Some(Scale::Fractional(configuration.scale)),
             Some(configuration.location),
         );
-        let global = output.create_global::<State>(&self.display.handle());
+        let global = output.create_global_with_handle::<State>(&self.display.handle());
         self.state.output = Some(SceneOutput {
             output,
             global,
@@ -202,9 +241,7 @@ impl WaylandServer {
         let previous = self.state.output.take().unwrap();
         self.state.output_power.retire_controls();
         previous.output.leave_all();
-        self.display
-            .handle()
-            .remove_global::<State>(previous.global);
+        self.retire_output_global(previous.global);
         self.install_output(description, configuration);
         true
     }
@@ -297,7 +334,7 @@ impl WaylandServer {
         self.state.refresh_managed_outputs();
         self.state.refresh_input_popup();
         output.output.leave_all();
-        self.display.handle().remove_global::<State>(output.global);
+        self.retire_output_global(output.global);
         self.state
             .refresh_pointer(smithay::backend::input::InputTime::now());
         self.state.output_update = true;
