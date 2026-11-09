@@ -1,4 +1,4 @@
-use std::{ffi::OsString, io, path::PathBuf, process::Stdio, time::Duration};
+use std::{ffi::OsString, io, mem::ManuallyDrop, path::PathBuf, process::Stdio, time::Duration};
 
 use calloop::{
     Dispatcher, EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction, RegistrationToken,
@@ -51,7 +51,9 @@ struct Device {
 
 enum FailedFrame {
     Completion(Box<FrameCompletion<DirectFrame>>),
-    Frame(DirectFrameError),
+    // An unfenced scene must survive a fatal quiescence failure without
+    // releasing buffers the GPU may still be reading.
+    Frame(ManuallyDrop<DirectFrameError>),
 }
 
 struct Session {

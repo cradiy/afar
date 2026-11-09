@@ -44,7 +44,7 @@ impl Session {
             Ok(completion) => completion,
             Err(error) => {
                 let message = error.to_string();
-                self.failed_frame = Some(FailedFrame::Frame(error));
+                self.failed_frame = Some(FailedFrame::Frame(std::mem::ManuallyDrop::new(error)));
                 return Err(io::Error::other(message).into());
             }
         };

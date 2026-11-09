@@ -1,4 +1,6 @@
-use super::{DeviceState, FailedFrame, Session};
+use std::mem::ManuallyDrop;
+
+use super::{DeviceState, DirectFrameError, FailedFrame, Session};
 use crate::Result;
 
 impl Session {
@@ -9,10 +11,12 @@ impl Session {
             .server_mut()
             .set_input_active(false);
         let mut errors: Vec<Box<dyn std::error::Error>> = Vec::new();
+        let mut quiesced = false;
         if let Some(device) = &self.device {
             let mut graphics = device.graphics.as_source_mut();
-            if let Err(error) = graphics.device_mut().renderer().quiesce() {
-                errors.push(error.into());
+            match graphics.device_mut().renderer().quiesce() {
+                Ok(()) => quiesced = true,
+                Err(error) => errors.push(error.into()),
             }
         }
         if let Some(token) = self.flight.take() {
@@ -20,7 +24,12 @@ impl Session {
         }
         match self.failed_frame.take() {
             Some(FailedFrame::Completion(frame)) => drop(frame),
-            Some(FailedFrame::Frame(frame)) => drop(frame),
+            Some(FailedFrame::Frame(frame))
+                if quiesced || matches!(&*frame, DirectFrameError::Unexportable(_)) =>
+            {
+                drop(ManuallyDrop::into_inner(frame));
+            }
+            Some(FailedFrame::Frame(_)) => (),
             None => (),
         }
         if let Some(device) = &self.device {
