@@ -190,6 +190,20 @@ impl State {
         if Seat::<Self>::from_resource(&seat).as_ref() != Some(&self.seat) {
             return;
         }
+        if self.keyboard_trigger.as_ref().is_some_and(|trigger| {
+            trigger.serial == serial
+                && self.keyboard.current_focus().is_some_and(|surface| {
+                    surface.id() == trigger.surface && surface == *native.wl_surface()
+                })
+        }) {
+            if let Some(window) = self.windows.get(&native.wl_surface().id())
+                && window.native() == Some(&native)
+            {
+                let id = window.id.clone();
+                self.begin_keyboard_interaction(&id, edge, serial);
+            }
+            return;
+        }
         let pointer = self.pointer.clone();
         let pointer_start = (self.pointer_present && pointer.has_grab(serial))
             .then(|| pointer.grab_start_data())
@@ -297,7 +311,14 @@ impl State {
                 ));
             }
             Input::Touch(_) => self.cancel_touch_delivery(),
-            Input::Keyboard => (),
+            Input::Keyboard => {
+                self.keyboard_trigger = None;
+                self.prepare_input_focus_change();
+                self.selection_focus(&self.seat.clone(), None);
+                self.keyboard
+                    .clone()
+                    .set_focus(self, None, SERIAL_COUNTER.next_serial());
+            }
         }
     }
 
@@ -470,6 +491,8 @@ impl State {
         }
         if matches!(interaction.input, Input::Pointer) {
             self.set_cursor_image(CursorImage::Named(CursorIcon::Default));
+        } else if matches!(interaction.input, Input::Keyboard) {
+            self.restore_interaction_keyboard(&interaction.window);
         }
     }
 

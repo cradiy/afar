@@ -116,6 +116,11 @@ impl FloatingPolicy {
     }
 
     pub fn recover_windows(&mut self, server: &mut WaylandServer) {
+        if let Some((target, _)) = server.keyboard_window_interaction()
+            && !self.recovery.contains(target)
+        {
+            self.recovery.push(target.clone());
+        }
         if server.pointer_grabbed() || server.touch_grabbed() {
             return;
         }

@@ -1,6 +1,6 @@
 use super::*;
 
-fn present(
+pub(super) fn present(
     connection: &Connection,
     queue: &mut EventQueue<Probe>,
     state: &mut Probe,

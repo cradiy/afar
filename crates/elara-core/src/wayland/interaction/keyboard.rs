@@ -7,7 +7,7 @@ pub enum KeyboardWindowOperation {
 }
 
 impl super::super::WaylandServer {
-    /// The native floating window owned by the current keyboard operation.
+    /// The native window owned by the current keyboard operation.
     pub fn keyboard_window_interaction(&self) -> Option<(&WindowId, KeyboardWindowOperation)> {
         self.state.keyboard_window_interaction()
     }
@@ -16,7 +16,9 @@ impl super::super::WaylandServer {
     /// window. Moves restore maximized windows on their first direction input.
     /// Pointer/touch grabs, locks and exclusive shell input
     /// reject admission. Resize uses the same acknowledged configure state as
-    /// pointer resizing, with the top-left corner fixed.
+    /// pointer resizing, with the top-left corner fixed. The logical window
+    /// target stays active while client keyboard/text focus is withdrawn until
+    /// the operation ends.
     pub fn begin_keyboard_window_interaction(
         &mut self,
         target: &WindowId,
@@ -24,41 +26,8 @@ impl super::super::WaylandServer {
     ) -> bool {
         let edge = (operation == KeyboardWindowOperation::Resize)
             .then_some(xdg_toplevel::ResizeEdge::BottomRight);
-        if !self.state.interaction_allowed(edge)
-            || self.state.focused_window() != Some(target)
-            || self.state.output.is_none()
-            || self.state.pointer_grabbed()
-            || self.state.touch_grabbed()
-            || self.state.pointer_constraints.is_active()
-            || self.state.exclusive_layer().is_some()
-        {
-            return false;
-        }
-        let Some(window) = self.state.window(target).filter(|window| {
-            window.native().is_some()
-                && window.mapped
-                && !window.is_minimized()
-                && window.location.is_some()
-                && (window.accepts_floating_operation()
-                    || (operation == KeyboardWindowOperation::Move
-                        && window.accepts_maximized_move()))
-        }) else {
-            return false;
-        };
-        let initial = Rectangle::new(window.location.unwrap(), window.geometry().unwrap().size);
-        self.state.start_interaction(
-            Interaction {
-                input: Input::Keyboard,
-                window: target.clone(),
-                start: (0., 0.).into(),
-                initial,
-                edges: edge.map(Edges),
-                restore: None,
-            },
-            None,
-            SERIAL_COUNTER.next_serial(),
-        );
-        true
+        self.state
+            .begin_keyboard_interaction(target, edge, SERIAL_COUNTER.next_serial())
     }
 
     /// Change the captured operation's intent. A resize accumulates from the
@@ -88,22 +57,40 @@ impl super::super::WaylandServer {
         let window = self.state.window(target).unwrap();
         let native = window.native().unwrap().clone();
         let position = window.location.unwrap();
-        let pending = interaction.edges.map(|_| {
-            native.with_pending_state(|state| {
+        let pending = interaction.edges.map(|edges| {
+            let size = native.with_pending_state(|state| {
                 state
                     .size
                     .expect("keyboard resize starts with a size configure")
-            })
+            });
+            (size, edges)
         });
-        let location = if let Some(size) = pending {
+        let location = if let Some((size, edges)) = pending {
             let desired: Size<i32, Logical> = (
-                size.w.saturating_add(delta.x).max(1),
-                size.h.saturating_add(delta.y).max(1),
+                if !edges.horizontal() {
+                    size.w
+                } else if edges.left() {
+                    size.w.saturating_sub(delta.x).max(1)
+                } else {
+                    size.w.saturating_add(delta.x).max(1)
+                },
+                if !edges.vertical() {
+                    size.h
+                } else if edges.top() {
+                    size.h.saturating_sub(delta.y).max(1)
+                } else {
+                    size.h.saturating_add(delta.y).max(1)
+                },
+            )
+                .into();
+            let motion: Point<f64, Logical> = (
+                f64::from(desired.w) - f64::from(interaction.initial.size.w),
+                f64::from(desired.h) - f64::from(interaction.initial.size.h),
             )
                 .into();
             (
-                f64::from(desired.w) - f64::from(interaction.initial.size.w),
-                f64::from(desired.h) - f64::from(interaction.initial.size.h),
+                if edges.left() { -motion.x } else { motion.x },
+                if edges.top() { -motion.y } else { motion.y },
             )
                 .into()
         } else {
@@ -119,7 +106,7 @@ impl super::super::WaylandServer {
         };
         self.state.interaction_motion(location);
         self.state.refresh_pointer(InputTime::now());
-        if let Some(size) = pending {
+        if let Some((size, _)) = pending {
             native.with_pending_state(|state| state.size.unwrap() != size)
         } else {
             self.state.window(target).unwrap().location != Some(position)
@@ -143,6 +130,66 @@ impl super::super::WaylandServer {
 }
 
 impl State {
+    pub(super) fn begin_keyboard_interaction(
+        &mut self,
+        target: &WindowId,
+        edge: Option<xdg_toplevel::ResizeEdge>,
+        serial: Serial,
+    ) -> bool {
+        if !self.interaction_allowed(edge)
+            || self.focused_window() != Some(target)
+            || self.output.is_none()
+            || self.pointer_grabbed()
+            || self.touch_grabbed()
+            || self.pointer_constraints.is_active()
+            || self.exclusive_layer().is_some()
+        {
+            return false;
+        }
+        let Some(window) = self.window(target).filter(|window| {
+            window.native().is_some()
+                && window.mapped
+                && !window.is_minimized()
+                && window.location.is_some()
+                && (window.accepts_floating_operation()
+                    || (edge.is_none() && window.accepts_maximized_move()))
+        }) else {
+            return false;
+        };
+        let initial = Rectangle::new(window.location.unwrap(), window.geometry().unwrap().size);
+        self.start_interaction(
+            Interaction {
+                input: Input::Keyboard,
+                window: target.clone(),
+                start: (0., 0.).into(),
+                initial,
+                edges: edge.map(Edges),
+                restore: None,
+            },
+            None,
+            serial,
+        );
+        true
+    }
+
+    pub(super) fn restore_interaction_keyboard(&mut self, target: &WindowId) {
+        if self.focused_window() != Some(target)
+            || self.input_activity != InputActivity::Enabled
+            || self.session_lock.active()
+            || self.output.is_none()
+            || !self
+                .window(target)
+                .is_some_and(|window| self.keyboard_eligible(window))
+        {
+            return;
+        }
+        let surface = self.window(target).unwrap().surface().clone();
+        self.selection_focus(&self.seat.clone(), Some(&surface));
+        self.keyboard
+            .clone()
+            .set_focus(self, Some(surface), SERIAL_COUNTER.next_serial());
+    }
+
     pub(in super::super) fn keyboard_window_interaction(
         &self,
     ) -> Option<(&WindowId, KeyboardWindowOperation)> {

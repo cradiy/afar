@@ -589,6 +589,92 @@ fn shortcut_pairs_and_focus_cancellation_do_not_leak_keys_to_the_input_method() 
 }
 
 #[test]
+fn keyboard_window_operations_retire_text_sessions_and_block_virtual_replay_until_focus_returns() {
+    let mut server = server();
+    let mut ime = Ime::new(&mut server);
+    let mut client = TestClient::connect(&mut server);
+    let (native, _image, id, text, log) = app(&mut client, &mut server, (1, 2));
+    let (_keyboard, keys) = keyboard::bind(&mut client, &mut server);
+    server.set_keyboard_focus(Some(&id));
+    enable(&text);
+    client.sync(&mut server);
+    ime.sync(&mut server);
+    let _grab = ime.grab(&mut server);
+    ime.keymap(&mut server);
+    server.set_keyboard_filter(|_, _, _, _, operation| {
+        if operation.is_some() {
+            KeyboardAction::Consume
+        } else {
+            KeyboardAction::Forward
+        }
+    });
+    ime.keyboard.key(1, 30, 1);
+    ime.keyboard.key(2, 30, 0);
+    ime.sync(&mut server);
+    client.sync(&mut server);
+    let serial = keyboard::take(&keys)
+        .into_iter()
+        .find_map(|event| match event {
+            keyboard::Event::Key(
+                30,
+                wayland_client::protocol::wl_keyboard::KeyState::Pressed,
+                serial,
+                _,
+            ) => Some(serial),
+            _ => None,
+        })
+        .unwrap();
+    let old = ime.serial();
+    take(&log);
+    take(&ime.log);
+    native
+        .top
+        ._move(client.probe.seat.as_ref().unwrap(), serial);
+    client.sync(&mut server);
+    ime.sync(&mut server);
+    assert!(server.keyboard_window_interaction().is_some());
+    assert!(take(&log).contains(&Event::Leave(native.surface.id().protocol_id())));
+    assert!(take(&ime.log).contains(&Event::Deactivate));
+    keyboard::take(&keys);
+    for state in [KeyState::Pressed, KeyState::Released] {
+        keyboard::key(&mut server, 106, state, 3);
+    }
+    ime.keyboard.key(4, 48, 1);
+    ime.keyboard.key(5, 48, 0);
+    ime.method.commit_string("old session".into());
+    ime.method.commit(old);
+    ime.sync(&mut server);
+    client.sync(&mut server);
+    assert!(
+        !take(&ime.log)
+            .iter()
+            .any(|event| matches!(event, Event::Key(..)))
+    );
+    assert!(
+        !take(&log)
+            .iter()
+            .any(|event| matches!(event, Event::Commit(_)))
+    );
+    assert!(
+        !keyboard::take(&keys)
+            .iter()
+            .any(|event| matches!(event, keyboard::Event::Key(..)))
+    );
+    assert!(server.finish_keyboard_window_interaction(&id));
+    client.sync(&mut server);
+    assert!(take(&log).contains(&Event::Enter(native.surface.id().protocol_id())));
+    enable(&text);
+    client.sync(&mut server);
+    ime.sync(&mut server);
+    assert!(take(&ime.log).contains(&Event::Activate));
+    ime.method.commit_string("after move".into());
+    ime.method.commit(ime.serial());
+    ime.sync(&mut server);
+    client.sync(&mut server);
+    assert!(take(&log).contains(&Event::Commit("after move".into())));
+}
+
+#[test]
 fn unconsumed_keys_replay_once_and_replay_teardown_releases_held_keys_and_modifiers() {
     for teardown in 0..3 {
         let mut server = server();

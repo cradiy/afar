@@ -270,3 +270,38 @@ fn maximized_keyboard_moves_repeat_while_waiting_and_remain_reachable_after_comm
         "keyboard-only movement created a pointer"
     );
 }
+
+#[test]
+fn client_requested_keyboard_moves_share_bindings_and_recover_after_confirmation_before_commit() {
+    let (mut server, mut policy, mut client, window) = setup();
+    let _keyboard = client
+        .probe
+        .seat
+        .as_ref()
+        .unwrap()
+        .get_keyboard(&client.queue.handle(), Keys::default());
+    client.sync(&mut server);
+    server.place_window(&window.id, (900, 100).into());
+    window.top.set_maximized();
+    client.sync(&mut server);
+    client.commit(&mut server, &window.surface, (800, 600));
+    tap(&mut server, &mut policy, 30);
+    client.sync(&mut server);
+    window.top._move(
+        client.probe.seat.as_ref().unwrap(),
+        client.probe.key_serial.unwrap(),
+    );
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    assert!(server.keyboard_window_interaction().is_some());
+    tap(&mut server, &mut policy, 106);
+    tap(&mut server, &mut policy, 28);
+    assert!(!server.window_interacting());
+    client.sync(&mut server);
+    client.commit(&mut server, &window.surface, (100, 80));
+    assert_eq!(position(&server, &window), (916, 100).into());
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(position(&server, &window), (700, 100).into());
+    assert_eq!(server.keyboard_focus(), Some(&window.id));
+    assert!(server.cursor_position().is_none());
+}

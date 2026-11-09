@@ -249,6 +249,7 @@ struct Probe {
     window_configurations: HashMap<u32, (i32, i32, bool)>,
     frames: usize,
     keys: Vec<(u32, u32)>,
+    key_serial: Option<u32>,
     keyboard_state: Option<xkb::State>,
     keyboard_group: u32,
     decoded_keys: Vec<(u32, u32, String)>,
@@ -439,10 +440,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Probe {
             wl_keyboard::Event::Leave { .. } => state.focus = None,
             wl_keyboard::Event::Key {
                 key,
+                serial,
                 state: wayland_client::WEnum::Value(wl_keyboard::KeyState::Pressed),
                 ..
             } => {
                 let target = state.focus.unwrap();
+                state.key_serial = Some(serial);
                 state.keys.push((target, key));
                 let text = state
                     .keyboard_state

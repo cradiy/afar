@@ -73,9 +73,100 @@ pub(super) fn run(
                 .any(|(_, code)| [65, 66, 106, 108, 1].contains(code))
         );
     }
+    client_requests(connection, queue, state, qh, window);
     state.keys.truncate(presses);
     state.key_releases.truncate(releases);
     println!(
         "native session: physical Alt+F7 moves with fine keyboard steps and Escape restores placement; Alt+F8 resizes, click confirms, committed content presents and operation key/button edges stay consumed"
+    );
+}
+
+fn client_requests(
+    connection: &Connection,
+    queue: &mut EventQueue<Probe>,
+    state: &mut Probe,
+    qh: &QueueHandle<Probe>,
+    window: (
+        &wl_surface::WlSurface,
+        &xdg_toplevel::XdgToplevel,
+        &wl_buffer::WlBuffer,
+    ),
+) {
+    let (surface, top, original) = window;
+    let target = surface.id().protocol_id();
+    let top_id = top.id().protocol_id();
+    let point = state.pointer_position.unwrap();
+    let presses = state.keys.len();
+    let releases = state.key_releases.len();
+    marker("CLIENT_KEYBOARD_REQUEST_KEY");
+    until(connection, queue, state, |s| {
+        s.key_releases[releases..].contains(&(target, 30))
+    });
+    top._move(state.seat.as_ref().unwrap(), state.key_serial.unwrap());
+    queue.roundtrip(state).unwrap();
+    assert!(state.focus.is_none());
+    marker("CLIENT_KEYBOARD_MOVE_STEP");
+    until(connection, queue, state, |s| {
+        s.pointer_position
+            .is_some_and(|p| (p.0 - (point.0 - 16.)).abs() < 1. / 256. && p.1 == point.1)
+    });
+    let before = state.key_releases.len();
+    marker("CLIENT_KEYBOARD_MOVE_CANCEL");
+    until(connection, queue, state, |s| {
+        s.key_releases[before..].contains(&(target, 44))
+    });
+    assert_eq!(state.pointer_position, Some(point));
+    top.resize(
+        state.seat.as_ref().unwrap(),
+        state.key_serial.unwrap(),
+        xdg_toplevel::ResizeEdge::TopLeft,
+    );
+    queue.roundtrip(state).unwrap();
+    assert_eq!(state.window_configurations[&top_id], (64, 64, true));
+    assert!(state.focus.is_none());
+    marker("CLIENT_KEYBOARD_RESIZE_STEP");
+    until(connection, queue, state, |s| {
+        s.window_configurations[&top_id] == (80, 80, true)
+    });
+    queue.roundtrip(state).unwrap();
+    let mut file = File::from(memfd_create("native-keyboard-resize", MemfdFlags::CLOEXEC).unwrap());
+    let bytes: Vec<_> = std::iter::repeat_n(0xff00ffffu32.to_ne_bytes(), 80 * 80)
+        .flatten()
+        .collect();
+    file.write_all(&bytes).unwrap();
+    let pool = state
+        .shm
+        .as_ref()
+        .unwrap()
+        .create_pool(file.as_fd(), bytes.len() as i32, qh, ());
+    let buffer = pool.create_buffer(0, 80, 80, 320, wl_shm::Format::Argb8888, qh, ());
+    maximized_move::present(connection, queue, state, qh, surface, &buffer, 0xfffc_0001);
+    let actual = state.pointer_position.unwrap();
+    assert!(
+        (actual.0 - (point.0 + 16.)).abs() < 1. / 256.
+            && (actual.1 - (point.1 + 16.)).abs() < 1. / 256.
+    );
+    let before = state.key_releases.len();
+    marker("CLIENT_KEYBOARD_RESIZE_CANCEL");
+    until(connection, queue, state, |s| {
+        s.window_configurations[&top_id] == (64, 64, false)
+            && s.key_releases[before..].contains(&(target, 44))
+    });
+    queue.roundtrip(state).unwrap();
+    maximized_move::present(connection, queue, state, qh, surface, original, 0xfffc_0002);
+    assert_eq!(state.pointer_position, Some(point));
+    assert_eq!(state.focus, Some(target));
+    for events in [&state.keys[presses..], &state.key_releases[releases..]] {
+        assert!(
+            !events
+                .iter()
+                .any(|(_, code)| [106, 105, 103, 1].contains(code))
+        );
+    }
+    buffer.destroy();
+    pool.destroy();
+    queue.roundtrip(state).unwrap();
+    println!(
+        "native session: delivered keyboard serials start client move/resize, operation focus is withdrawn, physical arrows move the selected edges, cancellation restores presented geometry and returns keyboard focus"
     );
 }

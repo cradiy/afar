@@ -9,6 +9,7 @@ use super::{
     *,
 };
 
+mod client_keyboard;
 mod escape;
 mod keyboard_operation;
 mod owner;

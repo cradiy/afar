@@ -65,6 +65,7 @@ struct Probe {
     dialogs: Option<dialog_manager::XdgWmDialogV1>,
     seat: Option<wl_seat::WlSeat>,
     button_serial: Option<u32>,
+    key_serial: Option<u32>,
     buttons: Vec<(u32, wl_pointer::ButtonState)>,
     shortcuts: Option<manager::ZwpKeyboardShortcutsInhibitManagerV1>,
     inhibition: Vec<bool>,

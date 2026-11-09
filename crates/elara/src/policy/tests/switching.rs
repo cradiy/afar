@@ -6,14 +6,20 @@ use super::*;
 pub(super) type Keys = Arc<Mutex<Vec<(u32, wl_keyboard::KeyState)>>>;
 impl Dispatch<wl_keyboard::WlKeyboard, Keys> for Probe {
     fn event(
-        _: &mut Self,
+        probe: &mut Self,
         _: &wl_keyboard::WlKeyboard,
         event: wl_keyboard::Event,
         keys: &Keys,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_keyboard::Event::Key { key, state, .. } = event {
+        if let wl_keyboard::Event::Key {
+            key, state, serial, ..
+        } = event
+        {
+            if state == wayland_client::WEnum::Value(wl_keyboard::KeyState::Pressed) {
+                probe.key_serial = Some(serial);
+            }
             keys.lock()
                 .unwrap()
                 .push((key, state.into_result().unwrap()));
