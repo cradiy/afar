@@ -17,7 +17,9 @@ use super::{
 };
 
 mod keyboard;
+mod layout_resize;
 pub use keyboard::KeyboardWindowOperation;
+pub use layout_resize::WindowLayoutResize;
 
 #[derive(Clone, Copy)]
 enum Input {
@@ -48,6 +50,7 @@ pub(super) struct Interaction {
     initial: Rectangle<i32, Logical>,
     edges: Option<Edges>,
     restore: Option<super::window_mode::NormalRestore>,
+    layout_resize: Option<WindowLayoutResize>,
 }
 
 impl super::Window {
@@ -204,7 +207,8 @@ impl State {
         }
         let Some(window) = self.window(target).filter(|window| {
             window.native().is_some()
-                && (window.accepts_floating_operation()
+                && ((window.accepts_normal_operation() && edge.is_some())
+                    || window.accepts_floating_operation()
                     || (edge.is_none()
                         && (window.accepts_maximized_move() || window.accepts_normal_operation())))
         }) else {
@@ -218,6 +222,7 @@ impl State {
             initial,
             edges: edge.map(Edges),
             restore: None,
+            layout_resize: None,
         };
         self.cancel_gesture(time);
         self.start_interaction(
@@ -287,7 +292,8 @@ impl State {
                 && window.mapped
                 && !window.is_minimized()
                 && window.location.is_some()
-                && (window.accepts_floating_operation()
+                && ((window.accepts_normal_operation() && edge.is_some())
+                    || window.accepts_floating_operation()
                     || (edge.is_none()
                         && matches!(input, Input::Pointer)
                         && (window.accepts_maximized_move() || window.accepts_normal_operation())))
@@ -305,6 +311,7 @@ impl State {
                 initial,
                 edges,
                 restore: None,
+                layout_resize: None,
             },
             pointer_start,
             serial,
@@ -336,7 +343,14 @@ impl State {
         if window.tiled.is_none() {
             window.owner_resize = None;
         }
-        window.resize = edges.map(|edges| {
+        interaction.layout_resize = window.tiled.zip(edges).map(|(tiled, edges)| {
+            native.with_pending_state(|state| {
+                state.states.set(xdg_toplevel::State::Resizing);
+            });
+            native.send_configure();
+            WindowLayoutResize::new(window.mapping().unwrap(), serial, tiled.geometry, edges.0)
+        });
+        window.resize = edges.filter(|_| window.tiled.is_none()).map(|edges| {
             let size = WindowSizeConstraints::native(&native).constrain(initial.size);
             native.with_pending_state(|state| {
                 state.states.set(xdg_toplevel::State::Resizing);
@@ -454,6 +468,7 @@ impl State {
                 initial: Rectangle::new(position, size),
                 edges: None,
                 restore: None,
+                layout_resize: None,
             },
             None,
             SERIAL_COUNTER.next_serial(),
@@ -480,6 +495,12 @@ impl State {
     }
 
     pub(super) fn interaction_motion(&mut self, location: Point<f64, Logical>) {
+        if let Some(interaction) = &mut self.interaction
+            && let Some(resize) = &mut interaction.layout_resize
+        {
+            resize.delta = location - interaction.start;
+            return;
+        }
         let Some(interaction) = &self.interaction else {
             return;
         };
@@ -530,6 +551,11 @@ impl State {
     }
 
     pub(super) fn cancel_window_interaction(&mut self, time: InputTime) {
+        if let Some(interaction) = &mut self.interaction
+            && let Some(resize) = &mut interaction.layout_resize
+        {
+            resize.cancelled = true;
+        }
         let Some(interaction) = &self.interaction else {
             return;
         };
@@ -538,7 +564,7 @@ impl State {
             .restore
             .map(|original| (interaction.window.clone(), original));
         // A restored move cancels through its mode transition below.
-        if restore.is_none() {
+        if restore.is_none() && interaction.layout_resize.is_none() {
             if interaction.edges.is_some() {
                 let native = self.windows[&interaction.window.surface].native().unwrap();
                 let size =
@@ -602,6 +628,22 @@ impl State {
         let Some(interaction) = self.interaction.take() else {
             return;
         };
+        if let Some(mut resize) = interaction.layout_resize {
+            resize.finished = true;
+            self.layout_resize_finished = Some(resize);
+            if let Some(window) = self.window(&interaction.window)
+                && window.mapped
+                && window.surface().is_alive()
+                && let Some(native) = window
+                    .native()
+                    .filter(|native| native.xdg_toplevel().is_alive())
+            {
+                native.with_pending_state(|state| {
+                    state.states.unset(xdg_toplevel::State::Resizing);
+                });
+                native.send_configure();
+            }
+        }
         self.observe_window(&interaction.window, super::WindowChange::Geometry);
         self.placement_update = true;
         if let Some(window) = self.windows.get_mut(&interaction.window.surface)
@@ -685,6 +727,12 @@ impl State {
             self.move_drop = None;
         }
         self.retire_restore_move(id);
+        if let Some(interaction) = &mut self.interaction
+            && interaction.window == *id
+            && let Some(resize) = &mut interaction.layout_resize
+        {
+            resize.cancelled = true;
+        }
         if self
             .interaction
             .as_ref()

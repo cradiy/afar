@@ -8,6 +8,8 @@ use smithay::utils::{Logical, Rectangle};
 
 use crate::config::{Layout, LayoutKind};
 
+mod resize;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Progress {
     Applied,
@@ -18,10 +20,13 @@ pub(super) enum Progress {
 #[derive(Default)]
 pub(super) struct Arrangement {
     order: Vec<WindowMapping>,
+    adjustments: resize::Adjustments,
+    resize: Option<resize::Session>,
 }
 
 impl Arrangement {
     fn refresh(&mut self, server: &WaylandServer) {
+        self.adjustments.retain(server);
         self.order.retain(|mapping| {
             server
                 .window(mapping.id())
@@ -39,7 +44,16 @@ impl Arrangement {
 
     pub(super) fn apply(&mut self, server: &mut WaylandServer, layout: Layout) -> Progress {
         self.refresh(server);
-        apply(server, layout, &self.order)
+        let progress = apply(
+            server,
+            self.adjustments.effective(layout),
+            &self.order,
+            &self.adjustments.weights,
+        );
+        if progress == Progress::Applied {
+            self.adjustments.configuration_applied(layout);
+        }
+        progress
     }
 
     pub(super) fn set_floating(
@@ -50,7 +64,14 @@ impl Arrangement {
         enabled: bool,
     ) -> Result<OperationOutcome, LayoutError> {
         self.refresh(server);
-        set_floating(server, layout, &self.order, target, enabled)
+        set_floating(
+            server,
+            self.adjustments.effective(layout),
+            &self.order,
+            &self.adjustments.weights,
+            target,
+            enabled,
+        )
     }
 
     pub(super) fn swap(
@@ -90,12 +111,18 @@ impl Arrangement {
             .iter()
             .position(|mapping| mapping.id() == target)
             .unwrap();
+        let layout = self.adjustments.effective(layout);
         let mut order = self.order.clone();
+        let mut weights = self.adjustments.weights.clone();
+        let source_weight = weights.get(&order[a]).copied().unwrap_or(1.);
+        let target_weight = weights.get(&order[b]).copied().unwrap_or(1.);
+        weights.insert(order[a].clone(), target_weight);
+        weights.insert(order[b].clone(), source_weight);
         order.swap(a, b);
         let mut conflicts = Vec::new();
         let mut waiting = false;
         let result = server.arrange_windows(|view| {
-            let placements = plan(view, layout, &order, None, &mut conflicts).unwrap();
+            let placements = plan(view, layout, &order, &weights, None, &mut conflicts).unwrap();
             waiting = view
                 .windows()
                 .any(|window| window.tiled_geometry().is_some() && window.is_changing_mode());
@@ -107,6 +134,7 @@ impl Arrangement {
         });
         if super::accepted_layout(result) && conflicts.is_empty() && !waiting {
             self.order = order;
+            self.adjustments.weights = weights;
             true
         } else {
             false
@@ -114,7 +142,12 @@ impl Arrangement {
     }
 }
 
-fn apply(server: &mut WaylandServer, layout: Layout, order: &[WindowMapping]) -> Progress {
+fn apply(
+    server: &mut WaylandServer,
+    layout: Layout,
+    order: &[WindowMapping],
+    weights: &HashMap<WindowMapping, f64>,
+) -> Progress {
     if server.session_locked()
         || server.window_interacting()
         || server.pointer_grabbed()
@@ -125,7 +158,7 @@ fn apply(server: &mut WaylandServer, layout: Layout, order: &[WindowMapping]) ->
     let mut waiting = false;
     let mut conflicts = Vec::new();
     let result = server.arrange_windows(|view| {
-        let placements = plan(view, layout, order, None, &mut conflicts)
+        let placements = plan(view, layout, order, weights, None, &mut conflicts)
             .expect("automatic planning has no forced insertion");
         waiting = placements.iter().any(|placement| match placement {
             WindowPlacement::Tiled { target, .. }
@@ -164,6 +197,7 @@ fn set_floating(
     server: &mut WaylandServer,
     layout: Layout,
     order: &[WindowMapping],
+    weights: &HashMap<WindowMapping, f64>,
     target: &WindowId,
     enabled: bool,
 ) -> Result<OperationOutcome, LayoutError> {
@@ -189,7 +223,14 @@ fn set_floating(
     let mut rejected = None;
     let mut conflicts = Vec::new();
     let outcome = server.arrange_windows(|view| {
-        match plan(view, layout, order, Some((target, enabled)), &mut conflicts) {
+        match plan(
+            view,
+            layout,
+            order,
+            weights,
+            Some((target, enabled)),
+            &mut conflicts,
+        ) {
             Ok(placements) => placements,
             Err(error) => {
                 rejected = Some(error);
@@ -212,6 +253,7 @@ fn plan(
     view: &LayoutView<'_>,
     layout: Layout,
     order: &[WindowMapping],
+    weights: &HashMap<WindowMapping, f64>,
     request: Option<(&WindowId, bool)>,
     conflicts: &mut Vec<u64>,
 ) -> Result<Vec<WindowPlacement>, LayoutError> {
@@ -278,7 +320,7 @@ fn plan(
         .filter(|window| window.tiled_geometry().is_some())
         .collect();
     let mut geometry = loop {
-        match fit(area, layout, &windows) {
+        match fit(area, layout, &windows, weights) {
             Ok(slots) => break slots,
             Err(index) => {
                 // Output or committed constraints can invalidate an old slot.
@@ -300,7 +342,7 @@ fn plan(
     {
         let index = windows.partition_point(|window| rank(window) < rank(candidate));
         windows.insert(index, candidate);
-        match fit(area, layout, &windows) {
+        match fit(area, layout, &windows, weights) {
             Ok(slots) => geometry = slots,
             Err(_) => {
                 if request.is_some_and(|(target, enabled)| target == candidate.id() && !enabled) {
@@ -349,11 +391,12 @@ fn fit(
     area: Rectangle<i32, Logical>,
     layout: Layout,
     windows: &[&Window],
+    weights: &HashMap<WindowMapping, f64>,
 ) -> Result<Vec<Rectangle<i32, Logical>>, Option<usize>> {
     if windows.is_empty() {
         return Ok(Vec::new());
     }
-    let slots = slots(area, layout, windows.len()).ok_or(None)?;
+    let slots = slots(area, layout, windows, weights).ok_or(None)?;
     if let Some(index) = windows
         .iter()
         .zip(&slots)
@@ -367,8 +410,10 @@ fn fit(
 fn slots(
     area: Rectangle<i32, Logical>,
     layout: Layout,
-    count: usize,
+    windows: &[&Window],
+    weights: &HashMap<WindowMapping, f64>,
 ) -> Option<Vec<Rectangle<i32, Logical>>> {
+    let count = windows.len();
     if count == 1 {
         return Some(vec![area]);
     }
@@ -387,8 +432,28 @@ fn slots(
         (master as i32, area.size.h).into(),
     ));
     let mut y = i64::from(area.loc.y);
+    let row_weights: Vec<_> = windows[1..]
+        .iter()
+        .map(|window| {
+            weights
+                .get(&window.mapping().unwrap())
+                .copied()
+                .unwrap_or(1.)
+        })
+        .collect();
+    let sum: f64 = row_weights.iter().sum();
+    let equal = row_weights.iter().all(|weight| *weight == row_weights[0]);
+    let mut remaining = height;
     for row in 0..rows {
-        let size = height / rows + i64::from(row < height % rows);
+        let size = if equal {
+            height / rows + i64::from(row < height % rows)
+        } else if row == rows - 1 {
+            remaining
+        } else {
+            ((height as f64 * row_weights[row as usize] / sum).round() as i64)
+                .clamp(1, remaining - (rows - row - 1))
+        };
+        remaining -= size;
         result.push(Rectangle::new(
             (stack_x, i32::try_from(y).ok()?).into(),
             ((width - master) as i32, size as i32).into(),

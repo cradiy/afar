@@ -217,7 +217,9 @@ impl WaylandServer {
         size: Size<i32, Logical>,
     ) -> Option<Serial> {
         self.state.observe_window(id, super::WindowChange::Geometry);
-        self.state.supersede_interaction(id);
+        if !self.state.layout_resizing(id) {
+            self.state.supersede_interaction(id);
+        }
         let window = self.window(id).unwrap();
         if let Some(x11) = window.x11().cloned() {
             let mut rect = x11.last_configure();

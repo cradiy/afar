@@ -563,3 +563,168 @@ fn tile_drag_into_empty_space_snaps_back_and_invalid_reorder_never_floats_a_neig
         assert!(!server.window(&b.id).unwrap().is_constraint_floating());
     }
 }
+
+#[test]
+fn divider_resize_clamps_all_windows_coalesces_slow_clients_and_escape_restores_the_split() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, master(0.6, 0)).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (100, 80));
+    let b = client.window(&mut server, (100, 80));
+    a.top.set_min_size(500, 1);
+    b.top.set_min_size(250, 1);
+    a.surface.commit();
+    b.surface.commit();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    client.sync(&mut server);
+    client.commit(&mut server, &a.surface, (600, 600));
+    client.commit(&mut server, &b.surface, (400, 600));
+    let floating = server.window(&a.id).unwrap().floating_geometry();
+    let _pointer = client
+        .probe
+        .seat
+        .as_ref()
+        .unwrap()
+        .get_pointer(&client.queue.handle(), ());
+    client.sync(&mut server);
+    server.pointer_motion((590., 400.).into(), InputTime::now());
+    server.keyboard_key(Keycode::new(125 + 8), KeyState::Pressed, InputTime::now());
+    assert!(pointer::press(&mut server, &policy, 0x111));
+    server.keyboard_key(Keycode::new(125 + 8), KeyState::Released, InputTime::now());
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    let gesture = server.take_window_layout_resize().unwrap();
+    let target = server.window(&a.id).unwrap().mapping().unwrap();
+    assert_eq!(
+        server.arrange_layout_resize(&gesture, |_| vec![WindowPlacement::FloatingOverride {
+            target,
+            enabled: true
+        }]),
+        Err(LayoutError::Operation(OperationError::Unsupported))
+    );
+    server.pointer_motion((990., 400.).into(), InputTime::now());
+    assert!(policy.dispatch_shortcuts(&mut server).unwrap());
+    assert!(
+        server.window_interacting(),
+        "configuring a tile must not cancel its resize grab"
+    );
+    assert_eq!(slot(&server, &a).size.w, 750);
+    assert_eq!(slot(&server, &b).size.w, 250);
+    client.sync(&mut server);
+    let count = client.probe.sizes.len();
+    server.pointer_motion((390., 400.).into(), InputTime::now());
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    client.sync(&mut server);
+    assert_eq!(
+        client.probe.sizes.len(),
+        count,
+        "motion must coalesce behind the uncommitted size"
+    );
+    assert_eq!(slot(&server, &a).size.w, 500);
+    client.commit(&mut server, &a.surface, (750, 600));
+    client.commit(&mut server, &b.surface, (250, 600));
+    client.sync(&mut server);
+    client.commit(&mut server, &a.surface, (500, 600));
+    client.commit(&mut server, &b.surface, (500, 600));
+    server.pointer_button(0x111, ButtonState::Released, InputTime::now());
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    policy.reconcile_windows(&mut server, true);
+    assert!(!server.window_interacting());
+    assert_eq!(
+        server.arrange_layout_resize(&gesture, |_| Vec::new()),
+        Err(LayoutError::Operation(OperationError::Busy))
+    );
+    assert_eq!(slot(&server, &a).size.w, 500);
+    assert_eq!(server.window(&a.id).unwrap().floating_geometry(), floating);
+    server.pointer_motion((490., 400.).into(), InputTime::now());
+    server.keyboard_key(Keycode::new(125 + 8), KeyState::Pressed, InputTime::now());
+    assert!(pointer::press(&mut server, &policy, 0x111));
+    server.keyboard_key(Keycode::new(125 + 8), KeyState::Released, InputTime::now());
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    server.pointer_motion((590., 400.).into(), InputTime::now());
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    assert_eq!(slot(&server, &a).size.w, 600);
+    chord(&mut server, &mut policy, &[1]); // Escape cancels the whole layout resize.
+    policy.recover_windows(&mut server);
+    assert!(!server.window_interacting());
+    assert_eq!(slot(&server, &a).size.w, 500);
+    assert_eq!(slot(&server, &b).size.w, 500);
+    assert_eq!(server.window(&a.id).unwrap().floating_geometry(), floating);
+}
+
+#[test]
+fn client_stack_resize_preserves_neighbors_constraints_and_survives_reload_and_output_resize() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, master(0.6, 0)).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (100, 80));
+    let b = client.window(&mut server, (100, 80));
+    let c = client.window(&mut server, (100, 80));
+    c.top.set_min_size(1, 120);
+    c.surface.commit();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    client.sync(&mut server);
+    client.commit(&mut server, &a.surface, (600, 600));
+    client.commit(&mut server, &b.surface, (400, 300));
+    client.commit(&mut server, &c.surface, (400, 300));
+    let _pointer = client
+        .probe
+        .seat
+        .as_ref()
+        .unwrap()
+        .get_pointer(&client.queue.handle(), ());
+    client.sync(&mut server);
+    server.pointer_motion((800., 290.).into(), InputTime::now());
+    server.pointer_button(0x110, ButtonState::Pressed, InputTime::now());
+    client.sync(&mut server);
+    b.top.resize(
+        client.probe.seat.as_ref().unwrap(),
+        client.probe.button_serial.unwrap(),
+        xdg_toplevel::ResizeEdge::Bottom,
+    );
+    client.sync(&mut server);
+    assert!(server.window_interacting());
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    server.pointer_motion((800., 550.).into(), InputTime::now());
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    assert_eq!(slot(&server, &b).size.h, 480);
+    assert_eq!(
+        slot(&server, &c),
+        Rectangle::new((600, 480).into(), (400, 120).into())
+    );
+    assert!(
+        !policy
+            .offer_configuration(&mut server, master(0.7, 0))
+            .unwrap()
+    );
+    server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    policy.reconcile_windows(&mut server, true);
+    assert!(!policy.configuration_deferred());
+    assert_eq!(slot(&server, &a).size.w, 700);
+    assert_eq!(slot(&server, &b).size, (300, 480).into());
+    assert_eq!(slot(&server, &c).size, (300, 120).into());
+    output(&mut server, (1200, 900), 1.);
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(slot(&server, &a).size, (840, 900).into());
+    assert_eq!(slot(&server, &b).size, (360, 720).into());
+    assert_eq!(
+        slot(&server, &c),
+        Rectangle::new((840, 720).into(), (360, 180).into())
+    );
+    assert!(server.activate_window(&a.id));
+    chord(&mut server, &mut policy, &[125, 42, 38]);
+    assert_eq!(slot(&server, &b), Rectangle::from_size((840, 900).into()));
+    assert_eq!(slot(&server, &a).size, (360, 720).into());
+    assert_eq!(slot(&server, &c).size, (360, 180).into());
+    let d = client.window(&mut server, (100, 100));
+    d.top.set_min_size(1, 100);
+    d.surface.commit();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(slot(&server, &d).size, (360, 300).into());
+    assert_eq!(slot(&server, &c).size, (360, 120).into());
+}

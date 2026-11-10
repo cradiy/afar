@@ -162,6 +162,27 @@ impl WaylandServer {
         &mut self,
         propose: impl FnOnce(&LayoutView<'_>) -> Vec<WindowPlacement>,
     ) -> Result<OperationOutcome, LayoutError> {
+        self.arrange(propose, None)
+    }
+
+    /// Apply a tiled resize proposal only while its original validated grab owns
+    /// the source. Other operations retain the ordinary geometry-busy boundary.
+    pub fn arrange_layout_resize(
+        &mut self,
+        resize: &super::WindowLayoutResize,
+        propose: impl FnOnce(&LayoutView<'_>) -> Vec<WindowPlacement>,
+    ) -> Result<OperationOutcome, LayoutError> {
+        if !self.state.owns_layout_resize(resize) {
+            return Err(OperationError::Busy.into());
+        }
+        self.arrange(propose, Some(resize.target.id()))
+    }
+
+    fn arrange(
+        &mut self,
+        propose: impl FnOnce(&LayoutView<'_>) -> Vec<WindowPlacement>,
+        resizing: Option<&WindowId>,
+    ) -> Result<OperationOutcome, LayoutError> {
         let placements = propose(&LayoutView { server: self });
         if placements.is_empty() {
             return Ok(OperationOutcome::Unchanged);
@@ -187,7 +208,15 @@ impl WaylandServer {
                         && window.x11().is_none_or(|window| window.alive())
                 })
                 .ok_or(OperationError::StaleTarget)?;
-            if self.state.window_geometry_busy(window.id()) {
+            if resizing.is_some()
+                && (!matches!(placement, WindowPlacement::Tiled { .. })
+                    || window.tiled.is_none()
+                    || !window.accepts_normal_operation()
+                    || window.is_minimized())
+            {
+                return Err(OperationError::Unsupported.into());
+            }
+            if self.state.window_geometry_busy(window.id()) && resizing != Some(window.id()) {
                 return Err(OperationError::Busy.into());
             }
             let constraint_floating = match placement {

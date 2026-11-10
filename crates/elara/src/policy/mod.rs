@@ -406,6 +406,13 @@ impl DesktopPolicy {
 
     pub fn dispatch_shortcuts(&mut self, server: &mut WaylandServer) -> io::Result<bool> {
         let mut changed = self.switching.refresh(server, &self.shortcuts);
+        if self
+            .layout
+            .update_resize(server, self.settings.borrow().layout)
+        {
+            self.layout_pending = true;
+            changed = true;
+        }
         changed |= self.apply_configuration(server)?;
         while let Some(invocation) = self.shortcuts.next(server)? {
             let (operation, target) = match invocation {
@@ -610,6 +617,31 @@ fn pointer_press(
             let window = server.window(&target).unwrap();
             let point = point - window.location().unwrap().to_f64();
             let size = window.geometry().unwrap().size;
+            if let Some(slot) = window.tiled_geometry() {
+                let area = server.output_work_area().unwrap();
+                let horizontal = if slot.loc.x == area.loc.x { 8 } else { 4 };
+                let vertical = if slot.size.h == area.size.h {
+                    0
+                } else if slot.loc.y == area.loc.y {
+                    2
+                } else if i64::from(slot.loc.y) + i64::from(slot.size.h)
+                    == i64::from(area.loc.y) + i64::from(area.size.h)
+                    || point.y < f64::from(slot.size.h) / 2.
+                {
+                    1
+                } else {
+                    2
+                };
+                return commands::execute(
+                    server,
+                    Command::PointerInteraction {
+                        target,
+                        button,
+                        time,
+                        edge: Some(ResizeEdge::try_from(horizontal | vertical).unwrap()),
+                    },
+                );
+            }
             Some(
                 match (
                     point.x < f64::from(size.w) / 2.,

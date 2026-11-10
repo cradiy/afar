@@ -167,6 +167,7 @@ impl State {
                 initial,
                 edges: edge.map(Edges),
                 restore: None,
+                layout_resize: None,
             },
             None,
             serial,
