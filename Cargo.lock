@@ -1465,7 +1465,7 @@ checksum = "d0d5d4b1981b8bbbb7aed204cae5726d683d5d6ac7e74ec54122ea28f315e7c8"
 [[package]]
 name = "smithay"
 version = "0.7.0"
-source = "git+https://github.com/cradiy/smithay.git?rev=d2daeaa167a775758f421e246025f0b1903981f9#d2daeaa167a775758f421e246025f0b1903981f9"
+source = "git+https://github.com/cradiy/smithay.git?rev=920534d67e02880ff52b0c042bef49891ed84be6#920534d67e02880ff52b0c042bef49891ed84be6"
 dependencies = [
  "appendlist",
  "bitflags",
