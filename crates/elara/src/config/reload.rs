@@ -1,4 +1,5 @@
 use std::{
+    collections::{HashMap, VecDeque},
     ffi::OsString,
     io,
     mem::MaybeUninit,
@@ -16,8 +17,19 @@ use calloop::{
 use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
 
 use super::{Error, FileSelection, Settings};
+use elara_control::{Failure, Responder, json};
 
 type Preparation = Result<Option<Settings>, Error>;
+const CONTROL_WORK_LIMIT: usize = 8;
+
+enum Work {
+    Reload(u64),
+    Check(u64),
+}
+enum Prepared {
+    Reload(u64, Preparation),
+    Checked(u64, Result<(), Error>),
+}
 
 pub(crate) enum Event {
     Requested(u64),
@@ -29,6 +41,7 @@ pub(crate) enum Event {
 #[derive(Default)]
 struct Request {
     latest: Option<u64>,
+    checks: VecDeque<u64>,
     stopping: bool,
 }
 
@@ -36,7 +49,9 @@ struct Request {
 /// admits generations; a slow preparation cannot overwrite a later request.
 pub(crate) struct ReloadSource {
     watcher: Generic<OwnedFd>,
-    results: Option<Channel<(u64, Preparation)>>,
+    results: Option<Channel<Prepared>>,
+    checks: HashMap<u64, Responder>,
+    next_check: u64,
     request: Arc<(Mutex<Request>, Condvar)>,
     worker: Option<JoinHandle<()>>,
     selection: FileSelection,
@@ -60,20 +75,35 @@ impl ReloadSource {
         let worker = thread::Builder::new()
             .name("elara-config".into())
             .spawn(move || {
+                let mut prefer_check = true;
                 loop {
-                    let generation = {
+                    let job = {
                         let (lock, wake) = &*work;
                         let mut request = lock.lock().unwrap();
-                        while request.latest.is_none() && !request.stopping {
+                        while request.latest.is_none()
+                            && request.checks.is_empty()
+                            && !request.stopping
+                        {
                             request = wake.wait(request).unwrap();
                         }
                         if request.stopping {
                             return;
                         }
-                        request.latest.take().unwrap()
+                        let job = if !request.checks.is_empty()
+                            && (prefer_check || request.latest.is_none())
+                        {
+                            Work::Check(request.checks.pop_front().unwrap())
+                        } else {
+                            Work::Reload(request.latest.take().unwrap())
+                        };
+                        prefer_check = matches!(job, Work::Reload(_));
+                        job
                     };
-                    let settings = file.load();
-                    if sender.send((generation, settings)).is_err() {
+                    let result = match job {
+                        Work::Reload(generation) => Prepared::Reload(generation, file.load()),
+                        Work::Check(id) => Prepared::Checked(id, file.check()),
+                    };
+                    if sender.send(result).is_err() {
                         return;
                     }
                 }
@@ -81,6 +111,8 @@ impl ReloadSource {
         let mut source = Self {
             watcher: Generic::new(fd, Interest::READ, Mode::Level),
             results: Some(receiver),
+            checks: HashMap::new(),
+            next_check: 0,
             request,
             worker: Some(worker),
             selection,
@@ -106,6 +138,25 @@ impl ReloadSource {
         lock.lock().unwrap().latest = Some(self.generation);
         wake.notify_one();
         self.generation
+    }
+
+    pub fn check(&mut self, responder: Responder) -> io::Result<()> {
+        if self.checks.len() == CONTROL_WORK_LIMIT {
+            return responder.respond(Err(Failure::new(
+                "resource_limit",
+                "Configuration preparation limit reached",
+            )));
+        }
+        self.next_check = self
+            .next_check
+            .checked_add(1)
+            .expect("configuration check counter exhausted");
+        let id = self.next_check;
+        self.checks.insert(id, responder);
+        let (lock, wake) = &*self.request;
+        lock.lock().unwrap().checks.push_back(id);
+        wake.notify_one();
+        Ok(())
     }
 
     pub fn path(&self) -> &std::path::Path {
@@ -252,13 +303,27 @@ impl EventSource for ReloadSource {
         let mut result = Ok(());
         let mut closed = false;
         let preparing = &mut self.preparing;
+        let checks = &mut self.checks;
         self.results
             .as_mut()
             .unwrap()
             .process_events(readiness, token, |event, _| match event {
-                channel::Event::Msg((prepared, settings)) if prepared == generation => {
+                channel::Event::Msg(Prepared::Reload(prepared, settings))
+                    if prepared == generation =>
+                {
                     *preparing = false;
-                    result = callback(Event::Prepared(prepared, settings), &mut ());
+                    if let Err(error) = callback(Event::Prepared(prepared, settings), &mut ()) {
+                        result = Err(error);
+                    }
+                }
+                channel::Event::Msg(Prepared::Checked(id, checked)) => {
+                    if let Err(error) = checks.remove(&id).unwrap().respond(
+                        checked
+                            .map(|()| json!({"valid":true}))
+                            .map_err(crate::control::invalid_configuration),
+                    ) {
+                        result = Err(error);
+                    }
                 }
                 channel::Event::Closed => {
                     closed = true;

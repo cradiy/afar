@@ -479,7 +479,13 @@ impl FileSelection {
             explicit: is_explicit,
         })
     }
+    pub fn check(&self) -> Result<(), Error> {
+        self.load_file(true).map(|_| ())
+    }
     pub fn load(&self) -> Result<Option<Settings>, Error> {
+        self.load_file(self.explicit)
+    }
+    fn load_file(&self, required: bool) -> Result<Option<Settings>, Error> {
         let read = || -> io::Result<String> {
             use rustix::fs::{Mode, OFlags, open};
 
@@ -501,7 +507,7 @@ impl FileSelection {
         };
         match read() {
             Ok(source) => Settings::parse(&self.path, &source).map(Some),
-            Err(err) if err.kind() == io::ErrorKind::NotFound && !self.explicit => Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound && !required => Ok(None),
             Err(err) => Err(error(&self.path, "", 0, err.to_string())),
         }
     }

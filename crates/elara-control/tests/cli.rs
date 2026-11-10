@@ -21,13 +21,13 @@ fn cli_discovers_a_running_session_and_explicit_selection_overrides_the_environm
             .unwrap();
         loop_
             .handle()
-            .insert_source(Source::new(endpoint).unwrap(), move |_, _, _| {
-                Ok(json!(Hello {
+            .insert_source(Source::new(endpoint).unwrap(), move |incoming, _, _| {
+                incoming.responder.respond(Ok(json!(Hello {
                     protocol: 1,
                     session: identity.clone(),
                     backend: Backend::Direct,
                     actions: Vec::new()
-                }))
+                })))
             })
             .unwrap();
         ready.send(stop).unwrap();

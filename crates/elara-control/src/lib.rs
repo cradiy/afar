@@ -9,6 +9,6 @@ pub use client::{Client, ClientError, DesktopEvent, select_endpoint};
 pub use command::{ACTIONS, Action, Direction, Invocation, Mode};
 pub use endpoint::Endpoint;
 pub use protocol::{Backend, Failure, Hello, Reply, Request};
-pub use publisher::{Publisher, Subscription};
+pub use publisher::{Incoming, Publisher, Responder};
 pub use serde_json::{Value, json};
 pub use source::Source;

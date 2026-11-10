@@ -10,8 +10,8 @@ use std::{
 };
 
 use crate::{
-    Failure,
-    protocol::{RESPONSE_LIMIT, encode},
+    Failure, Reply, Request,
+    protocol::{RESPONSE_LIMIT, encode, response},
 };
 
 pub(crate) const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
@@ -23,9 +23,33 @@ pub(crate) struct Outbox {
     pub queued: usize,
     pub closed: bool,
     pub subscribed: bool,
+    pub rejecting: bool,
+    pub pending: HashSet<String>,
 }
 
 impl Outbox {
+    pub fn reply(&mut self, id: Option<&str>, reply: Reply) -> Option<bool> {
+        let success = reply.is_ok();
+        let (frame, fits) = match encode(&response(id, reply), RESPONSE_LIMIT) {
+            Ok(frame) => (frame, true),
+            Err(_) => (
+                encode(
+                    &response(
+                        id,
+                        Err(Failure::new(
+                            "resource_limit",
+                            "Response exceeds frame limit",
+                        )),
+                    ),
+                    RESPONSE_LIMIT,
+                )
+                .unwrap(),
+                false,
+            ),
+        };
+        self.queue(frame.into()).then_some(success && fits)
+    }
+
     pub fn queue(&mut self, frame: Arc<[u8]>) -> bool {
         if self.closed || frame.len() > OUTPUT_LIMIT - self.queued {
             return false;
@@ -92,6 +116,10 @@ impl Publisher {
             dirty.insert(*id);
         }
         drop(hub);
+        self.wake()
+    }
+
+    fn wake(&self) -> io::Result<()> {
         loop {
             match rustix::io::write(self.wake.as_ref(), &1_u64.to_ne_bytes()) {
                 Ok(_) => return Ok(()),
@@ -108,10 +136,46 @@ impl Publisher {
     pub(crate) fn attach(&self, id: u64, output: Rc<RefCell<Outbox>>) {
         self.hub.borrow_mut().peers.insert(id, output);
     }
-    pub(crate) fn subscribe(&self, output: &Rc<RefCell<Outbox>>) {
-        output.borrow_mut().subscribed = true;
-        self.hub.borrow_mut().subscribers += 1;
+    fn respond(&self, connection: u64, id: &str, subscribe: bool, reply: Reply) -> io::Result<()> {
+        let mut hub = self.hub.borrow_mut();
+        let Some(output) = hub.peers.get(&connection).cloned() else {
+            return Ok(());
+        };
+        let mut output = output.borrow_mut();
+        if output.closed || output.rejecting {
+            return Ok(());
+        }
+        assert!(
+            output.pending.remove(id),
+            "reply must complete an outstanding request"
+        );
+        match output.reply(Some(id), reply) {
+            Some(true) if subscribe => {
+                output.subscribed = true;
+                hub.subscribers += 1;
+            }
+            Some(_) => (),
+            None => output.closed = true,
+        }
+        hub.dirty.insert(connection);
+        drop(output);
+        drop(hub);
+        self.wake()
     }
+
+    pub(crate) fn incoming(&self, connection: u64, request: Request) -> Incoming {
+        let id = request.id.clone();
+        Incoming {
+            request,
+            responder: Responder {
+                connection,
+                id,
+                publisher: self.clone(),
+                subscribe: false,
+            },
+        }
+    }
+
     pub(crate) fn unsubscribe(&self, output: &Rc<RefCell<Outbox>>) {
         if std::mem::take(&mut output.borrow_mut().subscribed) {
             self.hub.borrow_mut().subscribers -= 1;
@@ -119,10 +183,15 @@ impl Publisher {
     }
     pub(crate) fn remove(&self, id: u64) {
         let mut hub = self.hub.borrow_mut();
-        if let Some(output) = hub.peers.remove(&id)
-            && output.borrow().subscribed
-        {
-            hub.subscribers -= 1;
+        if let Some(output) = hub.peers.remove(&id) {
+            let mut output = output.borrow_mut();
+            if output.subscribed {
+                hub.subscribers -= 1;
+            }
+            output.closed = true;
+            output.subscribed = false;
+            output.frames.clear();
+            output.pending.clear();
         }
         hub.dirty.remove(&id);
     }
@@ -144,6 +213,7 @@ impl Publisher {
             output.closed = true;
             output.subscribed = false;
             output.frames.clear();
+            output.pending.clear();
             output.offset = 0;
             output.queued = 0;
         }
@@ -153,19 +223,38 @@ impl Publisher {
     }
 }
 
-pub struct Subscription {
-    pub(crate) subscribed: bool,
-    pub(crate) requested: bool,
+pub struct Incoming {
+    pub request: Request,
+    pub responder: Responder,
 }
-impl Subscription {
-    pub fn request(&mut self) -> Result<(), Failure> {
-        if self.subscribed {
+
+#[must_use = "An admitted request must be answered or retained for asynchronous completion"]
+pub struct Responder {
+    publisher: Publisher,
+    connection: u64,
+    id: String,
+    subscribe: bool,
+}
+
+impl Responder {
+    pub fn subscribe(&mut self) -> Result<(), Failure> {
+        let hub = self.publisher.hub.borrow();
+        if hub
+            .peers
+            .get(&self.connection)
+            .is_some_and(|output| output.borrow().subscribed)
+        {
             return Err(Failure::new(
                 "invalid_params",
                 "Connection already has a subscription",
             ));
         }
-        self.requested = true;
+        self.subscribe = true;
         Ok(())
+    }
+
+    pub fn respond(self, reply: Reply) -> io::Result<()> {
+        self.publisher
+            .respond(self.connection, &self.id, self.subscribe, reply)
     }
 }

@@ -52,7 +52,9 @@ impl Harness {
                 .handle()
                 .insert_source(
                     source,
-                    move |request, subscription, _| match request.method.as_str() {
+                    move |incoming, _, _| {
+                        let crate::Incoming { request, mut responder } = incoming;
+                        let reply = (|| match request.method.as_str() {
                         "hello" if request.params.is_empty() => Ok(json!(Hello {
                             protocol: 1,
                             session: identity.clone(),
@@ -61,7 +63,7 @@ impl Harness {
                         })),
                         "hello" => Err(Failure::new("invalid_params", "hello takes empty params")),
                         "events.subscribe" | "oversized-subscribe" => {
-                            subscription.request()?;
+                            responder.subscribe()?;
                             Ok(if request.method == "oversized-subscribe" { json!({"revision":revision.to_string(),"large":"x".repeat(RESPONSE_LIMIT)}) }
                                 else { json!({"revision":revision.to_string(),"windows":[]}) })
                         }
@@ -74,6 +76,8 @@ impl Harness {
                         "large" => Ok(json!("x".repeat(900_000))),
                         "oversized" => Ok(json!("x".repeat(RESPONSE_LIMIT))),
                         _ => Err(Failure::new("unknown_method", "Unknown control method")),
+                        })();
+                        responder.respond(reply)
                     },
                 )
                 .unwrap();
@@ -336,9 +340,9 @@ fn requests_cannot_starve_other_owner_sources_and_unterminated_eof_is_discarded(
     let mut loop_ = EventLoop::<usize>::try_new().unwrap();
     loop_
         .handle()
-        .insert_source(Source::new(endpoint).unwrap(), |_, _, count| {
+        .insert_source(Source::new(endpoint).unwrap(), |incoming, _, count| {
             *count += 1;
-            Ok(json!(null))
+            incoming.responder.respond(Ok(json!(null)))
         })
         .unwrap();
     let mut stream = UnixStream::connect(path).unwrap();
@@ -500,4 +504,91 @@ fn subscribed_clients_reject_revision_gaps_repeats_and_ambiguous_event_envelopes
         assert!(client.next_event().is_err());
         worker.join().unwrap();
     }
+}
+
+#[test]
+fn deferred_replies_preserve_correlation_limits_half_close_and_connection_retirement() {
+    let directory = tempfile::tempdir().unwrap();
+    let endpoint = Endpoint::bind(Some(directory.path()), None).unwrap();
+    let path = endpoint.path().to_owned();
+    let mut loop_ = EventLoop::<Vec<crate::Responder>>::try_new().unwrap();
+    loop_
+        .handle()
+        .insert_source(Source::new(endpoint).unwrap(), |incoming, _, pending| {
+            match incoming.request.method.as_str() {
+                "hold" => pending.push(incoming.responder),
+                "finish" => {
+                    for (index, responder) in pending.drain(..).enumerate().rev() {
+                        responder.respond(Ok(json!(index)))?;
+                    }
+                    incoming.responder.respond(Ok(json!(true)))?;
+                }
+                _ => unreachable!(),
+            }
+            Ok(())
+        })
+        .unwrap();
+    let stream = UnixStream::connect(&path).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut peer = BufReader::new(stream);
+    let pipeline: String = (0..65)
+        .map(|id| {
+            format!(
+                "{}\n",
+                json!({"v":1,"id":id.to_string(),"method":"hold","params":{}})
+            )
+        })
+        .collect();
+    peer.get_mut().write_all(pipeline.as_bytes()).unwrap();
+    let mut pending = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while pending.len() < 64 {
+        assert!(Instant::now() < deadline);
+        loop_
+            .dispatch(Duration::from_millis(10), &mut pending)
+            .unwrap();
+    }
+    // Process the 65th request without completing any admitted work.
+    for _ in 0..4 {
+        loop_.dispatch(Duration::ZERO, &mut pending).unwrap();
+    }
+    let error = read(&mut peer);
+    assert_eq!(error["id"], "64");
+    assert_eq!(error["error"]["code"], "resource_limit");
+    peer.get_mut().shutdown(Shutdown::Write).unwrap();
+    let mut finish = UnixStream::connect(&path).unwrap();
+    finish
+        .write_all(b"{\"v\":1,\"id\":\"finish\",\"method\":\"finish\",\"params\":{}}\n")
+        .unwrap();
+    while !pending.is_empty() {
+        assert!(Instant::now() < deadline);
+        loop_
+            .dispatch(Duration::from_millis(10), &mut pending)
+            .unwrap();
+    }
+    for _ in 0..8 {
+        loop_.dispatch(Duration::ZERO, &mut pending).unwrap();
+    }
+    for id in (0..64).rev() {
+        let reply = read(&mut peer);
+        assert_eq!(reply["id"], id.to_string());
+        assert_eq!(reply["result"], id);
+    }
+    assert!(peer.fill_buf().unwrap().is_empty());
+    let mut reused = BufReader::new(UnixStream::connect(&path).unwrap());
+    reused
+        .get_mut()
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    reused.get_mut().write_all(b"{\"v\":1,\"id\":\"duplicate\",\"method\":\"hold\",\"params\":{}}\n{\"v\":1,\"id\":\"duplicate\",\"method\":\"hold\",\"params\":{}}\n").unwrap();
+    for _ in 0..8 {
+        loop_.dispatch(Duration::ZERO, &mut pending).unwrap();
+    }
+    assert_eq!(read(&mut reused)["error"]["code"], "invalid_request");
+    assert!(reused.fill_buf().unwrap().is_empty());
+    assert_eq!(pending.len(), 1);
+    // Completion after rejection/disconnect must not resurrect a retired socket.
+    pending.pop().unwrap().respond(Ok(json!(true))).unwrap();
 }

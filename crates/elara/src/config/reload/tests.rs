@@ -205,3 +205,120 @@ fn queued_worker_results_cannot_overtake_observed_file_changes() {
         state.active.steps.fine == 19
     });
 }
+
+#[test]
+fn control_checks_are_required_read_only_bounded_and_release_capacity_after_completion() {
+    use elara_control::{Client, ClientError, Endpoint, Responder, Source, Value};
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::net::UnixStream,
+        thread,
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.kdl");
+    let (mut loop_, reload, mut state) = install(path.clone(), false);
+    observe(&mut loop_, &mut state);
+    let endpoint = Endpoint::bind(Some(directory.path()), None).unwrap();
+    let socket = endpoint.path().to_owned();
+    let worker = reload.clone();
+    let mut batch: Vec<Responder> = Vec::new();
+    loop_
+        .handle()
+        .insert_source(Source::new(endpoint).unwrap(), move |incoming, _, _| {
+            if incoming.request.method == "batch" {
+                batch.push(incoming.responder);
+                if batch.len() == 9 {
+                    for responder in batch.drain(..) {
+                        worker.as_source_mut().check(responder)?;
+                    }
+                }
+                Ok(())
+            } else {
+                worker.as_source_mut().check(incoming.responder)
+            }
+        })
+        .unwrap();
+    fn check(
+        loop_: &mut EventLoop<'static, State>,
+        state: &mut State,
+        socket: &std::path::Path,
+    ) -> Result<Value, ClientError> {
+        let socket = socket.to_owned();
+        let worker = thread::spawn(move || {
+            Client::connect(&socket)
+                .unwrap()
+                .call("config.check", json!({}))
+        });
+        until(loop_, state, |_| worker.is_finished());
+        worker.join().unwrap()
+    }
+    let generation = reload.as_source_ref().generation();
+    let accepted = state.accepted.len();
+    let missing = check(&mut loop_, &mut state, &socket).unwrap_err();
+    assert!(
+        matches!(missing, ClientError::Server(error) if error.code == "invalid_config" && *error.data.as_ref().unwrap() == json!({"path":path,"line":1,"column":1}))
+    );
+    assert_eq!(reload.as_source_ref().generation(), generation);
+    assert_eq!(state.accepted.len(), accepted);
+    fs::write(&path, configuration(7)).unwrap();
+    until(&mut loop_, &mut state, |state| state.active.steps.fine == 7);
+    let generation = reload.as_source_ref().generation();
+    let accepted = state.accepted.len();
+    assert_eq!(
+        check(&mut loop_, &mut state, &socket).unwrap(),
+        json!({"valid":true})
+    );
+    assert_eq!(reload.as_source_ref().generation(), generation);
+    assert_eq!(state.accepted.len(), accepted);
+    for _ in 0..2 {
+        let socket = socket.clone();
+        let reader = thread::spawn(move || {
+            let mut peer = BufReader::new(UnixStream::connect(socket).unwrap());
+            peer.get_mut()
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            for id in 0..9 {
+                writeln!(
+                    peer.get_mut(),
+                    "{}",
+                    json!({"v":1,"id":id.to_string(),"method":"batch","params":{}})
+                )
+                .unwrap();
+            }
+            let mut replies = Vec::new();
+            for _ in 0..9 {
+                let mut line = String::new();
+                peer.read_line(&mut line).unwrap();
+                replies.push(line.parse::<Value>().unwrap());
+            }
+            replies
+        });
+        until(&mut loop_, &mut state, |_| reader.is_finished());
+        let replies = reader.join().unwrap();
+        assert_eq!(
+            replies
+                .iter()
+                .filter(|reply| reply["result"] == json!({"valid":true}))
+                .count(),
+            8
+        );
+        assert_eq!(
+            replies
+                .iter()
+                .filter(|reply| reply["error"]["code"] == "resource_limit")
+                .count(),
+            1
+        );
+        assert_eq!(reload.as_source_ref().generation(), generation);
+    }
+    let errors = state.errors;
+    fs::write(&path, "pointer { edge-threshold -1; }").unwrap();
+    until(&mut loop_, &mut state, |state| state.errors > errors);
+    let generation = reload.as_source_ref().generation();
+    let invalid = check(&mut loop_, &mut state, &socket).unwrap_err();
+    assert!(
+        matches!(invalid, ClientError::Server(error) if error.code == "invalid_config" && error.data.as_ref().unwrap()["path"] == path.to_string_lossy().as_ref())
+    );
+    assert_eq!(reload.as_source_ref().generation(), generation);
+    assert_eq!(state.active.steps.fine, 7);
+}

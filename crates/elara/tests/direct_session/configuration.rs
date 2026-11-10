@@ -21,6 +21,36 @@ pub(super) fn run(
     )
     .unwrap();
     let mut control = elara_control::Client::connect(&socket).unwrap();
+    let configuration_before =
+        control.call("state.get", elara_control::json!({})).unwrap()["configuration"].clone();
+    assert_eq!(
+        control
+            .call("config.check", elara_control::json!({}))
+            .unwrap(),
+        elara_control::json!({"valid":true})
+    );
+    assert_eq!(
+        control.call("state.get", elara_control::json!({})).unwrap()["configuration"],
+        configuration_before
+    );
+    if let Some(binary) = std::env::var_os("ELARA_NATIVE_CONTROL_BINARY") {
+        let checked = Command::new(binary)
+            .args(["--socket", socket.to_str().unwrap(), "config", "check"])
+            .output()
+            .unwrap();
+        assert!(
+            checked.status.success(),
+            "{}",
+            String::from_utf8_lossy(&checked.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(checked.stdout)
+                .unwrap()
+                .parse::<elara_control::Value>()
+                .unwrap(),
+            elara_control::json!({"valid":true})
+        );
+    }
     let mut finished = Vec::new();
     let (surface, top, original) = window;
     let top_id = top.id().protocol_id();
@@ -99,6 +129,9 @@ pub(super) fn run(
             .count()
             > rejected_before
     });
+    assert!(
+        matches!(control.call("config.check", elara_control::json!({})), Err(elara_control::ClientError::Server(error)) if error.code == "invalid_config" && error.data.as_ref().unwrap()["path"] == configuration.to_string_lossy().as_ref())
+    );
     let rejected = control.call("state.get", elara_control::json!({})).unwrap();
     assert_eq!(
         rejected["configuration"]["revision"],
@@ -162,6 +195,9 @@ pub(super) fn run(
     assert!(finished.iter().any(|event| event["outcome"] == "unchanged"));
     println!(
         "native session: configuration subscriptions retain applied, rejected and unchanged completions and reproduce the active configuration state"
+    );
+    println!(
+        "native session: config.check and CLI validate the selected file asynchronously without changing active or pending configuration; invalid KDL reports invalid_config"
     );
     buffer.destroy();
     pool.destroy();

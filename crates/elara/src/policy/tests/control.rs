@@ -607,21 +607,28 @@ fn deferred_configuration_completions_survive_supersession_and_activation_before
     loop_.handle().register_dispatcher(reload).unwrap();
     loop_
         .handle()
-        .insert_source(source, |request, subscription, owner| {
-            if request.method == "events.subscribe" {
-                subscription.request()?;
-            }
-            let reload = owner.reload.clone();
-            let reload = reload.as_source_ref();
-            match owner.observations.begin(
+        .insert_source(source, |incoming, _, owner| {
+            let elara_control::Incoming {
                 request,
-                &mut owner.server,
-                &mut owner.policy,
-                &reload,
-            )? {
-                crate::control::Processed::Snapshot(snapshot) => Ok(snapshot),
-                _ => panic!("unexpected mutation"),
-            }
+                mut responder,
+            } = incoming;
+            let reply = (|| {
+                if request.method == "events.subscribe" {
+                    responder.subscribe()?;
+                }
+                let reload = owner.reload.clone();
+                let reload = reload.as_source_ref();
+                match owner.observations.begin(
+                    request,
+                    &mut owner.server,
+                    &mut owner.policy,
+                    &reload,
+                )? {
+                    crate::control::Processed::Snapshot(snapshot) => Ok(snapshot),
+                    _ => panic!("unexpected mutation"),
+                }
+            })();
+            responder.respond(reply)
         })
         .unwrap();
     until(&mut loop_, &mut owner, |owner| {

@@ -156,7 +156,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
     let control_token = control.register(
         &handle,
         elara_control::Backend::Nested,
-        |request, session: &mut Session| session.control_request(request),
+        |request, reply, session: &mut Session| session.dispatch_control(request, reply),
     )?;
     let input_method = if let Some((process, fd)) = input_method {
         handle
@@ -353,6 +353,23 @@ impl Session {
         let configuration = configuration.as_source_ref();
         self.observations
             .sync(source.server_mut(), &self.policy, &configuration)
+    }
+
+    fn dispatch_control(
+        &mut self,
+        request: elara_control::Request,
+        responder: elara_control::Responder,
+    ) -> io::Result<()> {
+        if request.method == "config.check" {
+            if !request.params.is_empty() {
+                return responder.respond(Err(elara_control::Failure::new(
+                    "invalid_params",
+                    "Method takes empty params",
+                )));
+            }
+            return self.configuration.as_source_mut().check(responder);
+        }
+        responder.respond(self.control_request(request))
     }
 
     fn control_request(&mut self, request: elara_control::Request) -> elara_control::Reply {

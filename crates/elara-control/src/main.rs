@@ -21,6 +21,10 @@ enum Command {
     Hello,
     State,
     Watch,
+    Config {
+        #[command(subcommand)]
+        operation: ConfigCommand,
+    },
     #[command(name = "command")]
     Execute {
         #[arg(long, global = true)]
@@ -28,6 +32,11 @@ enum Command {
         #[command(subcommand)]
         action: Action,
     },
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    Check,
 }
 
 fn main() -> ExitCode {
@@ -54,6 +63,9 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     match arguments.command {
         Command::Hello => println!("{}", serde_json::to_string(&client.hello()?)?),
         Command::State => println!("{}", client.call("state.get", serde_json::json!({}))?),
+        Command::Config {
+            operation: ConfigCommand::Check,
+        } => println!("{}", client.call("config.check", serde_json::json!({}))?),
         Command::Watch => {
             let snapshot = client.subscribe()?;
             let mut output = io::stdout().lock();

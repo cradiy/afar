@@ -5,8 +5,8 @@ use std::{
 
 use calloop::{LoopHandle, RegistrationToken};
 use elara_control::{
-    ACTIONS, Backend, Endpoint, Failure, Hello, Invocation, Publisher, Reply, Request, Source,
-    Value, json,
+    ACTIONS, Backend, Endpoint, Failure, Hello, Invocation, Publisher, Reply, Request, Responder,
+    Source, Value, json,
 };
 use elara_core::wayland::{OperationOutcome, WaylandServer, Window, WindowMode};
 
@@ -43,27 +43,35 @@ impl Startup {
         self,
         handle: &LoopHandle<'static, S>,
         backend: Backend,
-        mut request_handler: impl FnMut(Request, &mut S) -> Reply + 'static,
+        mut request_handler: impl FnMut(Request, Responder, &mut S) -> io::Result<()> + 'static,
     ) -> io::Result<RegistrationToken> {
         let session = self.session;
         let source = self.source;
         handle
-            .insert_source(source, move |request, subscription, state| {
-                if request.method == "events.subscribe" {
-                    subscription.request()?;
+            .insert_source(source, move |incoming, _, state| {
+                let elara_control::Incoming {
+                    request,
+                    mut responder,
+                } = incoming;
+                if request.method == "events.subscribe"
+                    && let Err(error) = responder.subscribe()
+                {
+                    return responder.respond(Err(error));
                 }
-                match request.method.as_str() {
-                    "hello" if !request.params.is_empty() => {
-                        Err(Failure::new("invalid_params", "Method takes empty params"))
-                    }
-                    "hello" => Ok(json!(Hello {
+                if request.method != "hello" {
+                    return request_handler(request, responder, state);
+                }
+                let reply = if !request.params.is_empty() {
+                    Err(Failure::new("invalid_params", "Method takes empty params"))
+                } else {
+                    Ok(json!(Hello {
                         protocol: 1,
                         session: session.clone(),
                         backend,
                         actions: ACTIONS.iter().map(|action| (*action).into()).collect()
-                    })),
-                    _ => request_handler(request, state),
-                }
+                    }))
+                };
+                responder.respond(reply)
             })
             .map_err(|error| error.error.into())
     }
@@ -251,7 +259,11 @@ impl Observations {
             }
             Event::Prepared(candidate, Err(error)) => {
                 log::warn!("Configuration reload rejected: {error}");
-                self.configuration_finished(candidate, "rejected", json!({"code":"invalid_config","message":error.to_string(),"data":{"path":error.path.to_string_lossy(),"line":error.line,"column":error.column}}));
+                self.configuration_finished(
+                    candidate,
+                    "rejected",
+                    json!(invalid_configuration(error)),
+                );
             }
             Event::WatchFailed(error) => log::warn!(
                 "Automatic configuration watching stopped: {error}; SIGHUP still requests reload"
@@ -360,4 +372,14 @@ fn window_record(server: &WaylandServer, window: &Window) -> Value {
         record.as_object_mut().unwrap().insert(key.into(), value);
     }
     record
+}
+
+pub(crate) fn invalid_configuration(error: crate::config::Error) -> Failure {
+    Failure {
+        code: "invalid_config".into(),
+        message: error.to_string(),
+        data: Some(
+            json!({"path":error.path.to_string_lossy(),"line":error.line,"column":error.column}),
+        ),
+    }
 }

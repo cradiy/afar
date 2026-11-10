@@ -15,7 +15,7 @@ use rustix::{
 };
 
 use crate::{
-    Endpoint, Failure, Publisher, Reply, Request, Subscription,
+    Endpoint, Failure, Incoming, Publisher, Reply, Request,
     protocol::{REQUEST_LIMIT, RESPONSE_LIMIT, encode, response},
     publisher::Outbox,
 };
@@ -29,38 +29,17 @@ struct Peer {
     input: Vec<u8>,
     output: Rc<RefCell<Outbox>>,
     publisher: Publisher,
+    connection: u64,
     eof: bool,
     closing: bool,
 }
 
 impl Peer {
     fn queue(&mut self, id: Option<&str>, reply: Reply) -> Option<bool> {
-        let success = reply.is_ok();
-        let mut fits = true;
-        let frame = match encode(&response(id, reply), RESPONSE_LIMIT) {
-            Ok(frame) => frame,
-            Err(_) => {
-                fits = false;
-                encode(
-                    &response(
-                        id,
-                        Err(Failure::new(
-                            "resource_limit",
-                            "Response exceeds frame limit",
-                        )),
-                    ),
-                    RESPONSE_LIMIT,
-                )
-                .unwrap()
-            }
-        };
-        self.output
-            .borrow_mut()
-            .queue(frame.into())
-            .then_some(success && fits)
+        self.output.borrow_mut().reply(id, reply)
     }
 
-    fn process<F: FnMut(Request, &mut Subscription) -> Reply>(
+    fn process<F: FnMut(Incoming, &mut ()) -> io::Result<()>>(
         &mut self,
         callback: &mut F,
     ) -> io::Result<bool> {
@@ -99,22 +78,46 @@ impl Peer {
             match Request::parse(&frame) {
                 Ok(request) => {
                     let id = request.id.clone();
-                    let mut subscription = Subscription {
-                        subscribed: self.output.borrow().subscribed,
-                        requested: false,
-                    };
-                    let reply = callback(request, &mut subscription);
-                    match self.queue(Some(&id), reply) {
-                        Some(true) if subscription.requested => {
-                            self.publisher.subscribe(&self.output)
+                    let duplicate = self.output.borrow().pending.contains(&id);
+                    if duplicate {
+                        self.closing = true;
+                        self.publisher.unsubscribe(&self.output);
+                        self.output.borrow_mut().rejecting = true;
+                        self.input.clear();
+                        if self
+                            .queue(
+                                Some(&id),
+                                Err(Failure::new("invalid_request", "Request ID is outstanding")),
+                            )
+                            .is_none()
+                        {
+                            return Ok(false);
                         }
-                        Some(_) => (),
-                        None => return Ok(false),
+                    } else if self.output.borrow().pending.len() == 64 {
+                        if self
+                            .queue(
+                                Some(&id),
+                                Err(Failure::new(
+                                    "resource_limit",
+                                    "Outstanding request limit reached",
+                                )),
+                            )
+                            .is_none()
+                        {
+                            return Ok(false);
+                        }
+                    } else {
+                        self.output.borrow_mut().pending.insert(id);
+                        callback(self.publisher.incoming(self.connection, request), &mut ())?;
+                        if self.output.borrow().closed {
+                            return Ok(false);
+                        }
                     }
                 }
                 Err(rejection) => {
                     self.closing = true;
                     self.publisher.unsubscribe(&self.output);
+                    self.output.borrow_mut().rejecting = true;
                     self.input.clear();
                     if self
                         .queue(rejection.id.as_deref(), Err(rejection.failure))
@@ -128,6 +131,7 @@ impl Peer {
         if !self.closing && self.input.len() == REQUEST_LIMIT && !self.input.contains(&b'\n') {
             self.closing = true;
             self.publisher.unsubscribe(&self.output);
+            self.output.borrow_mut().rejecting = true;
             self.input.clear();
             if self
                 .queue(
@@ -171,9 +175,11 @@ impl Peer {
                 Err(error) => return Err(error),
             }
         }
-        Ok(!((self.closing || (self.eof && !output.subscribed))
-            && !self.input.contains(&b'\n')
-            && output.frames.is_empty()))
+        Ok(
+            !((self.closing || (self.eof && !output.subscribed && output.pending.is_empty()))
+                && !self.input.contains(&b'\n')
+                && output.frames.is_empty()),
+        )
     }
 }
 
@@ -217,7 +223,7 @@ impl Source {
         self.publisher.clone()
     }
 
-    fn dispatch<F: FnMut(Request, &mut Subscription) -> Reply>(
+    fn dispatch<F: FnMut(Incoming, &mut ()) -> io::Result<()>>(
         &mut self,
         callback: &mut F,
     ) -> io::Result<()> {
@@ -273,6 +279,7 @@ impl Source {
                     input: Vec::new(),
                     output,
                     publisher: self.publisher.clone(),
+                    connection: id,
                     eof: false,
                     closing: false,
                 },
@@ -343,9 +350,9 @@ impl Drop for Source {
 mod tests;
 
 impl EventSource for Source {
-    type Event = Request;
-    type Metadata = Subscription;
-    type Ret = Reply;
+    type Event = Incoming;
+    type Metadata = ();
+    type Ret = io::Result<()>;
     type Error = io::Error;
 
     fn process_events<F>(
@@ -355,7 +362,7 @@ impl EventSource for Source {
         mut callback: F,
     ) -> io::Result<PostAction>
     where
-        F: FnMut(Request, &mut Subscription) -> Reply,
+        F: FnMut(Incoming, &mut ()) -> io::Result<()>,
     {
         let mut ready = false;
         self.readiness.process_events(readiness, token, |_, _| {
