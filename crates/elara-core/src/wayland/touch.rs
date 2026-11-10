@@ -38,6 +38,16 @@ impl WaylandServer {
 }
 
 impl State {
+    pub(super) fn touch_window_grabbed(&self, id: &super::WindowId) -> bool {
+        !self.touch.contacts.is_empty()
+            && self
+                .touch
+                .target
+                .as_ref()
+                .and_then(|target| self.surface_owner(&target.surface))
+                .is_some_and(|owner| owner.window() == Some(id))
+    }
+
     pub(super) fn touch_grabbed(&self) -> bool {
         (self.touch.target.is_some() && !self.touch.contacts.is_empty())
             || self.interaction_touch_slot().is_some()

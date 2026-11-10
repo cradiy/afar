@@ -3,6 +3,7 @@ use super::{
     keyboard::{Event as KeyEvent, bind as bind_keys, key, take as take_keys},
     scene::Canvas,
 };
+use crate::wayland::{OperationError, WindowOperation};
 use smithay::backend::input::{InputTime, KeyState};
 use wayland_client::protocol::wl_output;
 use wayland_protocols::ext::session_lock::v1::client::{
@@ -232,6 +233,19 @@ fn session_lock_hides_desktop_before_confirmation_and_routes_only_physical_input
     assert!(!server.set_keyboard_focus(Some(&id)));
     assert!(!server.place_window(&id, (2, 0).into()));
     assert!(!server.close_window(&id));
+    for operation in [
+        WindowOperation::Focus,
+        WindowOperation::Close,
+        WindowOperation::Move((2, 0).into()),
+        WindowOperation::Resize((1, 1).into()),
+        WindowOperation::SetMode(WindowModeAction::ToggleFullscreen),
+        WindowOperation::SetMinimized(true),
+    ] {
+        assert_eq!(
+            server.execute_window_operation(&id, operation),
+            Err(OperationError::Locked)
+        );
+    }
     assert_eq!(canvas.draw(&server).0, [0xff000000; 32]);
     assert_eq!(locker.log.lock().unwrap().locked, 0);
     locker.confirm(&mut server);

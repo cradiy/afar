@@ -41,7 +41,7 @@ pub struct WindowMoveDrop {
 
 pub(super) struct Interaction {
     input: Input,
-    window: WindowId,
+    pub(super) window: WindowId,
     start: Point<f64, Logical>,
     initial: Rectangle<i32, Logical>,
     edges: Option<Edges>,

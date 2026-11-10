@@ -52,6 +52,7 @@ mod minimize;
 mod modes;
 mod movement;
 mod navigation;
+mod operations;
 mod placement;
 mod pointer;
 mod repeat;

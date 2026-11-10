@@ -7,7 +7,8 @@ use std::{
 };
 
 use elara_core::wayland::{
-    KeyboardAction, KeyboardWindowOperation, WaylandServer, WindowId, WindowModeAction,
+    KeyboardAction, KeyboardWindowOperation, OperationOutcome, WaylandServer, WindowId,
+    WindowModeAction, WindowOperation,
 };
 use smithay::{
     backend::input::InputTime,
@@ -64,24 +65,32 @@ pub(super) fn execute(server: &mut WaylandServer, command: Command) -> bool {
             edge,
         } => server.begin_pointer_window_interaction(&target, button, time, edge),
         Command::ReleasePointer(target) => server.release_pointer_constraint(&target),
-        Command::Focus(target) => server.activate_window(&target),
-        Command::Close(target) => server.close_window(&target),
-        Command::Resize(target, delta) => server.resize_window(&target, delta),
-        Command::Mode(target, action) => server.change_window_mode(&target, action),
-        Command::SetMinimized(target, minimized) => server.set_window_minimized(&target, minimized),
+        Command::Focus(target) => execute_window(server, &target, WindowOperation::Focus),
+        Command::Close(target) => execute_window(server, &target, WindowOperation::Close),
+        Command::Resize(target, delta) => {
+            execute_window(server, &target, WindowOperation::Resize(delta))
+        }
+        Command::Mode(target, action) => {
+            execute_window(server, &target, WindowOperation::SetMode(action))
+        }
+        Command::SetMinimized(target, minimized) => {
+            execute_window(server, &target, WindowOperation::SetMinimized(minimized))
+        }
         Command::ClearFocus => server.set_keyboard_focus(None),
         Command::Move(target, position) => {
-            if server.pointer_grabbed()
-                || server.touch_grabbed()
-                || server
-                    .window(&target)
-                    .is_some_and(|window| window.is_resizing() || window.is_minimized())
-            {
-                return false;
-            }
-            server.place_window(&target, position)
+            execute_window(server, &target, WindowOperation::Move(position))
         }
     }
+}
+
+fn execute_window(
+    server: &mut WaylandServer,
+    target: &WindowId,
+    operation: WindowOperation,
+) -> bool {
+    server
+        .execute_window_operation(target, operation)
+        .is_ok_and(|outcome| outcome != OperationOutcome::Unchanged)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

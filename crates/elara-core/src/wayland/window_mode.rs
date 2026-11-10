@@ -190,7 +190,7 @@ impl WaylandServer {
     /// Changes mode intent for a placed native window on the current output.
     /// Toggles use desired state, including uncommitted changes, and coalesce
     /// behind the active mode configure. Scene geometry changes only on commit.
-    /// Pointer grabs, window operations and stale, unplaced or X11 targets are rejected. Returns
+    /// Grabs owning this window and stale, unplaced or X11 targets are rejected. Returns
     /// whether intent changed; neither focus nor stacking is changed.
     pub fn change_window_mode(&mut self, id: &WindowId, action: WindowModeAction) -> bool {
         self.state.change_window_mode(id, action)
@@ -202,7 +202,7 @@ impl State {
         if self.session_lock.active() {
             return false;
         }
-        if self.output.is_none() || self.pointer_grabbed() || self.touch_grabbed() {
+        if self.output.is_none() || self.window_geometry_busy(id) {
             return false;
         }
         let Some(window) = self.window(id).filter(|window| window.location.is_some()) else {

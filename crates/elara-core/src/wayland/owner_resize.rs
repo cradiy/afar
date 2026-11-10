@@ -23,13 +23,13 @@ impl WaylandServer {
     /// client constraints. Native requests accumulate until
     /// the previous configure commits; one latest intent is retained per window.
     /// A client's chosen commit size becomes the next idle operation's base.
-    /// Pointer grabs, window operations and pending mode transitions reject this operation.
+    /// Grabs owning this window and pending mode transitions reject this operation.
     /// Returns whether a different size intent was accepted, not presented.
     pub fn resize_window(&mut self, id: &WindowId, delta: Point<i32, Logical>) -> bool {
         if self.session_locked() {
             return false;
         }
-        if self.pointer_grabbed() || self.touch_grabbed() {
+        if self.state.window_geometry_busy(id) {
             return false;
         }
         let Some(window) = self.window(id).filter(|window| {

@@ -35,6 +35,14 @@ pub(in super::super) struct Drag {
 }
 
 impl State {
+    pub(in super::super) fn drag_window_grabbed(&self, id: &super::super::WindowId) -> bool {
+        self.data_device
+            .drag
+            .as_ref()
+            .and_then(|drag| self.surface_owner(&drag.origin))
+            .is_some_and(|owner| owner.window() == Some(id))
+    }
+
     pub(in super::super) fn drag_icon(&self) -> Option<(&WlSurface, Point<f64, Logical>, u64)> {
         let drag = self.data_device.drag.as_ref()?;
         let (surface, offset) = drag.icon.as_ref()?;

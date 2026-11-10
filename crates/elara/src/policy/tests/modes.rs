@@ -61,6 +61,7 @@ fn keyboard_modes_preserve_maximize_under_fullscreen_and_honor_grabs_and_inhibit
     let other = client.window(&mut server, (100, 80));
     policy.reconcile_windows(&mut server, true);
     server.set_keyboard_focus(Some(&window.id));
+    server.raise_window(&window.id);
     let initial = server.window(&window.id).unwrap().location();
     let _pointer = client
         .probe
