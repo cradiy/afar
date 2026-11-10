@@ -252,6 +252,7 @@ impl XWaylandShellHandler for State {
                 mode: Default::default(),
                 tiled: None,
                 constraint_floating: false,
+                floating_override: false,
                 layout_limits: None,
                 foreign: None,
                 management: None,

@@ -101,6 +101,8 @@ pub(super) enum Shortcut {
     Resize(Point<i32, Logical>),
     Mode(WindowModeAction),
     Minimize,
+    ToggleFloating,
+    SetFloating(bool),
     Focus(Direction),
     KeyboardOperation(KeyboardWindowOperation),
     KeyboardStep(Point<i32, Logical>),

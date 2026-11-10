@@ -275,3 +275,179 @@ fn a_refused_member_does_not_reject_later_compatible_windows_in_the_same_dispatc
     );
     assert_eq!(server.keyboard_focus(), Some(&c.id));
 }
+
+fn floating_control(
+    policy: &mut DesktopPolicy,
+    server: &mut WaylandServer,
+    handle: &str,
+    floating: bool,
+) -> Result<OperationOutcome, elara_control::Failure> {
+    policy.execute_control(
+        server,
+        elara_control::Invocation {
+            action: elara_control::Action::SetFloating { floating },
+            target: Some(handle.to_owned()),
+        },
+    )
+}
+
+#[test]
+fn super_v_and_explicit_controls_share_floating_override_and_preserve_it_across_layout_switches() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, master(0.5, 0)).unwrap();
+    output(&mut server, (600, 400), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (100, 80));
+    let b = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    client.sync(&mut server);
+    client.commit(&mut server, &a.surface, (300, 400));
+    client.commit(&mut server, &b.surface, (300, 400));
+    let handle = format!(
+        "w{}",
+        server.window(&b.id).unwrap().mapping_order().unwrap()
+    );
+    chord(&mut server, &mut policy, &[125, 47]);
+    client.sync(&mut server);
+    client.commit(&mut server, &a.surface, (600, 400));
+    client.commit(&mut server, &b.surface, (100, 80));
+    assert!(server.window(&b.id).unwrap().has_floating_override());
+    assert_eq!(
+        server.window(&b.id).unwrap().location(),
+        Some((250, 160).into())
+    );
+    assert_eq!(slot(&server, &a), Rectangle::from_size((600, 400).into()));
+    assert!(server.begin_keyboard_window_interaction(&b.id, KeyboardWindowOperation::Move));
+    assert_eq!(
+        policy
+            .execute_control(
+                &mut server,
+                elara_control::Invocation {
+                    action: elara_control::Action::ToggleFloating {},
+                    target: Some(handle.clone()),
+                }
+            )
+            .unwrap_err()
+            .code,
+        "busy"
+    );
+    assert!(server.window(&b.id).unwrap().has_floating_override());
+    assert!(server.finish_keyboard_window_interaction(&b.id));
+    assert_eq!(
+        floating_control(&mut policy, &mut server, &handle, false).unwrap(),
+        OperationOutcome::Accepted
+    );
+    client.sync(&mut server);
+    client.commit(&mut server, &a.surface, (300, 400));
+    client.commit(&mut server, &b.surface, (300, 400));
+    assert!(!server.window(&b.id).unwrap().has_floating_override());
+    assert_eq!(slot(&server, &b).loc, (300, 0).into());
+    assert_eq!(
+        floating_control(&mut policy, &mut server, &handle, false).unwrap(),
+        OperationOutcome::Unchanged
+    );
+    chord(&mut server, &mut policy, &[125, 47]);
+    client.sync(&mut server);
+    client.commit(&mut server, &a.surface, (600, 400));
+    client.commit(&mut server, &b.surface, (100, 80));
+    assert!(server.place_window(&b.id, (10, 20).into()));
+    assert!(
+        policy
+            .offer_configuration(&mut server, Settings::defaults())
+            .unwrap()
+    );
+    assert!(
+        policy
+            .offer_configuration(&mut server, master(0.5, 0))
+            .unwrap()
+    );
+    b.surface.commit();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    assert!(server.window(&b.id).unwrap().has_floating_override());
+    assert!(server.window(&b.id).unwrap().tiled_geometry().is_none());
+    assert_eq!(
+        server.window(&b.id).unwrap().location(),
+        Some((10, 20).into())
+    );
+}
+
+#[test]
+fn rejected_rejoins_preserve_the_override_and_remapping_retires_its_previous_lifetime() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, master(0.5, 0)).unwrap();
+    output(&mut server, (600, 400), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    client.sync(&mut server);
+    client.commit(&mut server, &a.surface, (600, 400));
+    let b = client.window(&mut server, (400, 80));
+    b.top.set_min_size(400, 1);
+    b.surface.commit();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    client.sync(&mut server);
+    let old = server.window(&b.id).unwrap().mapping().unwrap();
+    let handle = format!(
+        "w{}",
+        server.window(&b.id).unwrap().mapping_order().unwrap()
+    );
+    assert_eq!(
+        policy
+            .execute_control(
+                &mut server,
+                elara_control::Invocation {
+                    action: elara_control::Action::ToggleFloating {},
+                    target: Some(handle.clone()),
+                }
+            )
+            .unwrap_err()
+            .code,
+        "constraint_conflict"
+    );
+    assert!(server.window(&b.id).unwrap().is_constraint_floating());
+    assert_eq!(
+        floating_control(&mut policy, &mut server, &handle, true).unwrap(),
+        OperationOutcome::Applied
+    );
+    assert_eq!(
+        floating_control(&mut policy, &mut server, &handle, false)
+            .unwrap_err()
+            .code,
+        "constraint_conflict"
+    );
+    assert!(server.window(&b.id).unwrap().has_floating_override());
+    assert!(!server.window(&b.id).unwrap().is_constraint_floating());
+    assert_eq!(slot(&server, &a), Rectangle::from_size((600, 400).into()));
+    assert!(server.window_pending(&a.id).is_none());
+    b.top.set_min_size(0, 0);
+    b.surface.commit();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    assert!(server.window(&b.id).unwrap().has_floating_override());
+    assert_eq!(
+        floating_control(&mut policy, &mut server, &handle, false).unwrap(),
+        OperationOutcome::Accepted
+    );
+    client.sync(&mut server);
+    client.commit(&mut server, &a.surface, (300, 400));
+    client.commit(&mut server, &b.surface, (300, 400));
+    floating_control(&mut policy, &mut server, &handle, true).unwrap();
+    b.surface.attach(None, 0, 0);
+    b.surface.commit();
+    client.sync(&mut server);
+    b.surface.commit();
+    client.sync(&mut server);
+    client.commit(&mut server, &b.surface, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    assert_ne!(server.window(&b.id).unwrap().mapping(), Some(old));
+    assert!(!server.window(&b.id).unwrap().has_floating_override());
+    assert!(server.window(&b.id).unwrap().tiled_geometry().is_some());
+    assert_eq!(
+        floating_control(&mut policy, &mut server, &handle, true)
+            .unwrap_err()
+            .code,
+        "stale_target"
+    );
+}

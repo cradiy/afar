@@ -1,5 +1,6 @@
 use elara_core::wayland::{
-    LayoutError, LayoutView, OperationError, WaylandServer, Window, WindowMode, WindowPlacement,
+    LayoutError, LayoutView, OperationError, OperationOutcome, WaylandServer, Window, WindowId,
+    WindowMode, WindowPlacement,
 };
 use smithay::utils::{Logical, Rectangle};
 
@@ -23,9 +24,12 @@ pub(super) fn apply(server: &mut WaylandServer, layout: Layout) -> Progress {
     let mut waiting = false;
     let mut conflicts = Vec::new();
     let result = server.arrange_windows(|view| {
-        let placements = plan(view, layout, &mut conflicts);
+        let placements = plan(view, layout, None, &mut conflicts)
+            .expect("automatic planning has no forced insertion");
         waiting = placements.iter().any(|placement| match placement {
             WindowPlacement::Tiled { target, .. }
+            | WindowPlacement::JoinTiled { target, .. }
+            | WindowPlacement::FloatingOverride { target, .. }
             | WindowPlacement::RestoreFloating { target }
             | WindowPlacement::ConstraintFloating { target } => {
                 view.window(target.id()).is_some_and(|window| {
@@ -55,26 +59,95 @@ pub(super) fn apply(server: &mut WaylandServer, layout: Layout) -> Progress {
     }
 }
 
-fn plan(view: &LayoutView<'_>, layout: Layout, conflicts: &mut Vec<u64>) -> Vec<WindowPlacement> {
+pub(super) fn set_floating(
+    server: &mut WaylandServer,
+    layout: Layout,
+    target: &WindowId,
+    enabled: bool,
+) -> Result<OperationOutcome, LayoutError> {
+    if server.session_locked() {
+        return Err(OperationError::Locked.into());
+    }
+    let window = server
+        .window(target)
+        .filter(|window| window.is_mapped())
+        .ok_or(OperationError::StaleTarget)?;
+    if window.parent().is_some() {
+        return Err(OperationError::Unsupported.into());
+    }
+    if window.location().is_none() {
+        return Err(OperationError::BlockedTarget.into());
+    }
+    if window.has_floating_override() == enabled && (enabled || !window.is_constraint_floating()) {
+        return Ok(OperationOutcome::Unchanged);
+    }
+    if server.window_interacting() || server.pointer_grabbed() || server.touch_grabbed() {
+        return Err(OperationError::Busy.into());
+    }
+    let mut rejected = None;
+    let mut conflicts = Vec::new();
+    let outcome = server.arrange_windows(|view| {
+        match plan(view, layout, Some((target, enabled)), &mut conflicts) {
+            Ok(placements) => placements,
+            Err(error) => {
+                rejected = Some(error);
+                Vec::new()
+            }
+        }
+    })?;
+    if let Some(error) = rejected {
+        return Err(error);
+    }
+    for mapping in conflicts {
+        log::warn!(
+            "Window w{mapping} cannot fit the master-stack arrangement; retained as floating"
+        );
+    }
+    Ok(outcome)
+}
+
+fn plan(
+    view: &LayoutView<'_>,
+    layout: Layout,
+    request: Option<(&WindowId, bool)>,
+    conflicts: &mut Vec<u64>,
+) -> Result<Vec<WindowPlacement>, LayoutError> {
     let mut placements: Vec<_> = view
         .windows()
         .filter(|window| {
-            (layout.selected == LayoutKind::Floating
-                && (window.tiled_geometry().is_some() || window.is_constraint_floating()))
-                || (window.tiled_geometry().is_some() && window.parent().is_some())
+            request.is_none_or(|(target, _)| window.id() != target)
+                && ((layout.selected == LayoutKind::Floating
+                    && (window.tiled_geometry().is_some() || window.is_constraint_floating()))
+                    || (window.tiled_geometry().is_some() && window.parent().is_some()))
         })
         .map(|window| WindowPlacement::RestoreFloating {
             target: window.mapping().unwrap(),
         })
         .collect();
+    if let Some((target, true)) = request {
+        placements.push(WindowPlacement::FloatingOverride {
+            target: view.window(target).unwrap().mapping().unwrap(),
+            enabled: true,
+        });
+    }
     if layout.selected == LayoutKind::Floating {
-        return placements;
+        if let Some((target, false)) = request {
+            placements.push(WindowPlacement::FloatingOverride {
+                target: view.window(target).unwrap().mapping().unwrap(),
+                enabled: false,
+            });
+        }
+        return Ok(placements);
     }
     let Some(area) = view
         .work_area()
         .filter(|area| area.size.w > 0 && area.size.h > 0)
     else {
-        return placements;
+        return if request.is_some_and(|(_, enabled)| !enabled) {
+            Err(OperationError::NoOutput.into())
+        } else {
+            Ok(placements)
+        };
     };
     let eligible: Vec<_> = view
         .windows()
@@ -82,7 +155,11 @@ fn plan(view: &LayoutView<'_>, layout: Layout, conflicts: &mut Vec<u64>) -> Vec<
             window.location().is_some()
                 && window.parent().is_none()
                 && !window.is_minimized()
-                && !window.is_constraint_floating()
+                && !request
+                    .filter(|(target, _)| window.id() == *target)
+                    .map_or(window.has_floating_override(), |(_, enabled)| enabled)
+                && (request.is_some_and(|(target, enabled)| window.id() == target && !enabled)
+                    || !window.is_constraint_floating())
         })
         .collect();
     let mut windows: Vec<_> = eligible
@@ -97,6 +174,9 @@ fn plan(view: &LayoutView<'_>, layout: Layout, conflicts: &mut Vec<u64>) -> Vec<
                 // Output or committed constraints can invalidate an old slot.
                 // Release the affected member rather than retain an unreachable tile.
                 let window = windows.remove(index.unwrap_or(windows.len() - 1));
+                if request.is_some_and(|(target, enabled)| target == window.id() && !enabled) {
+                    return Err(LayoutError::ConstraintConflict);
+                }
                 conflicts.push(window.mapping_order().unwrap());
                 placements.push(WindowPlacement::ConstraintFloating {
                     target: window.mapping().unwrap(),
@@ -114,6 +194,9 @@ fn plan(view: &LayoutView<'_>, layout: Layout, conflicts: &mut Vec<u64>) -> Vec<
         match fit(area, layout, &windows) {
             Ok(slots) => geometry = slots,
             Err(_) => {
+                if request.is_some_and(|(target, enabled)| target == candidate.id() && !enabled) {
+                    return Err(LayoutError::ConstraintConflict);
+                }
                 windows.remove(index);
                 conflicts.push(candidate.mapping_order().unwrap());
                 placements.push(WindowPlacement::ConstraintFloating {
@@ -125,17 +208,30 @@ fn plan(view: &LayoutView<'_>, layout: Layout, conflicts: &mut Vec<u64>) -> Vec<
     for (window, geometry) in windows.iter().zip(geometry) {
         // A newly mapped maximized/fullscreen client has no established
         // floating size yet. Reserve its order and join after restoration.
-        if window.tiled_geometry() != Some(geometry)
+        let joining = request.is_some_and(|(target, enabled)| target == window.id() && !enabled);
+        if (joining || window.tiled_geometry() != Some(geometry))
             && (window.tiled_geometry().is_some()
                 || (window.mode() == WindowMode::Normal && !window.is_changing_mode()))
         {
-            placements.push(WindowPlacement::Tiled {
-                target: window.mapping().unwrap(),
-                geometry,
+            placements.push(if joining {
+                WindowPlacement::JoinTiled {
+                    target: window.mapping().unwrap(),
+                    geometry,
+                }
+            } else {
+                WindowPlacement::Tiled {
+                    target: window.mapping().unwrap(),
+                    geometry,
+                }
             });
         }
     }
-    placements
+    if let Some((target, false)) = request
+        && !placements.iter().any(|placement| matches!(placement, WindowPlacement::JoinTiled { target: mapping, .. } if mapping.id() == target))
+    {
+        placements.push(WindowPlacement::FloatingOverride { target: view.window(target).unwrap().mapping().unwrap(), enabled: false });
+    }
+    Ok(placements)
 }
 
 fn fit(

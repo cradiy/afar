@@ -90,6 +90,69 @@ pub(super) fn run(
             json!({"action":"window.focus", "target":focused, "args":{}}),
         )
         .unwrap();
+    for (phase, enabled) in [true, false].into_iter().enumerate() {
+        let invocation = if enabled {
+            json!({"action":"window.toggle_floating", "target":focused, "args":{}})
+        } else {
+            json!({"action":"window.set_floating", "target":focused, "args":{"floating":false}})
+        };
+        control.call("command.execute", invocation).unwrap();
+        queue.roundtrip(state).unwrap();
+        for (index, (surface, top, original)) in windows.iter().enumerate() {
+            let (width, height, resizing) = state.window_configurations[&top.id().protocol_id()];
+            assert!(width > 0 && height > 0 && !resizing);
+            let buffer = if (width, height) == (64, 64) {
+                (*original).clone()
+            } else {
+                let mut file = File::from(
+                    memfd_create("native-floating-override", MemfdFlags::CLOEXEC).unwrap(),
+                );
+                let bytes = vec![0xff; (width * height * 4) as usize];
+                file.write_all(&bytes).unwrap();
+                let pool = state.shm.as_ref().unwrap().create_pool(
+                    file.as_fd(),
+                    bytes.len() as i32,
+                    qh,
+                    (),
+                );
+                let buffer = pool.create_buffer(
+                    0,
+                    width,
+                    height,
+                    width * 4,
+                    wl_shm::Format::Argb8888,
+                    qh,
+                    (),
+                );
+                buffers.push((file, pool, buffer.clone()));
+                buffer
+            };
+            maximized_move::present(
+                connection,
+                queue,
+                state,
+                qh,
+                surface,
+                &buffer,
+                0xfff7_1100 + (phase * 16 + index) as u32,
+            );
+        }
+        if enabled {
+            assert_eq!(
+                control
+                    .call(
+                        "command.execute",
+                        json!({"action":"window.move", "target":focused, "args":{"dx":0,"dy":0}})
+                    )
+                    .unwrap()["outcome"],
+                "unchanged"
+            );
+        } else {
+            assert!(
+                matches!(control.call("command.execute", json!({"action":"window.move", "target":focused, "args":{"dx":0,"dy":0}})), Err(ClientError::Server(error)) if error.code == "unsupported_operation")
+            );
+        }
+    }
     replace(&old);
     let restored = control.call("config.reload", json!({})).unwrap();
     assert!(restored["outcome"] == "applied" || restored["outcome"] == "unchanged");
@@ -124,6 +187,6 @@ pub(super) fn run(
     }
     queue.roundtrip(state).unwrap();
     println!(
-        "native session: KDL master-stack presents real tile buffers, preserves focus and window identities, supports directional navigation, rejects floating movement and restores original floating geometry"
+        "native session: KDL master-stack presents real tile buffers, preserves focus and window identities, supports directional navigation and per-window floating overrides, rejects floating movement on tiles and restores original floating geometry"
     );
 }

@@ -1,6 +1,7 @@
 use elara_control::{Action, Direction, Failure, Invocation, Mode};
 use elara_core::wayland::{
-    OperationError, OperationOutcome, WaylandServer, WindowId, WindowModeAction, WindowOperation,
+    LayoutError, OperationError, OperationOutcome, WaylandServer, WindowId, WindowModeAction,
+    WindowOperation,
 };
 use smithay::utils::{Logical, Point};
 
@@ -18,6 +19,16 @@ fn failure(error: OperationError) -> Failure {
         OperationError::Failed => "internal_error",
     };
     Failure::new(code, error.to_string())
+}
+
+fn layout_failure(error: LayoutError) -> Failure {
+    match error {
+        LayoutError::Operation(error) => failure(error),
+        LayoutError::ConstraintConflict => Failure::new("constraint_conflict", error.to_string()),
+        LayoutError::DuplicateWindow | LayoutError::InvalidSize => {
+            panic!("Invalid built-in floating override: {error}")
+        }
+    }
 }
 
 impl DesktopPolicy {
@@ -68,6 +79,16 @@ impl DesktopPolicy {
                 WindowOperation::Focus
             }
             Action::Close {} => WindowOperation::Close,
+            Action::SetFloating { floating } => {
+                return self
+                    .request_floating(server, &target, Some(floating))
+                    .map_err(layout_failure);
+            }
+            Action::ToggleFloating {} => {
+                return self
+                    .request_floating(server, &target, None)
+                    .map_err(layout_failure);
+            }
             Action::Move { dx, dy } => {
                 return self
                     .move_relative(server, &target, (dx, dy).into())
@@ -131,6 +152,29 @@ impl DesktopPolicy {
             return Err(failure(OperationError::Inactive));
         }
         Ok(())
+    }
+
+    pub(super) fn request_floating(
+        &mut self,
+        server: &mut WaylandServer,
+        target: &WindowId,
+        enabled: Option<bool>,
+    ) -> Result<OperationOutcome, LayoutError> {
+        if self.switching.is_active() {
+            return Err(OperationError::Busy.into());
+        }
+        let window = server
+            .window(target)
+            .filter(|window| window.is_mapped())
+            .ok_or(OperationError::StaleTarget)?;
+        let enabled =
+            enabled.unwrap_or(!(window.has_floating_override() || window.is_constraint_floating()));
+        let outcome =
+            super::layout::set_floating(server, self.settings.borrow().layout, target, enabled)?;
+        if outcome != OperationOutcome::Unchanged && !self.recovery.contains(target) {
+            self.recovery.push(target.clone());
+        }
+        Ok(outcome)
     }
 
     pub(super) fn request_window(

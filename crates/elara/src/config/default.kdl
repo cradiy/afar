@@ -10,6 +10,7 @@ bindings {
     bind "Super+Right" { focus.direction direction="right"; }
     bind "Super+Shift+F" { window.toggle_fullscreen; }
     bind "Super+M" { window.toggle_maximized; }
+    bind "Super+V" { window.toggle_floating; }
     bind "Super+Escape" { shortcuts.toggle_inhibition; }
 }
 keyboard {

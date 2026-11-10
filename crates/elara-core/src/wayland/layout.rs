@@ -40,6 +40,14 @@ pub enum WindowPlacement {
         target: WindowMapping,
         geometry: Rectangle<i32, Logical>,
     },
+    JoinTiled {
+        target: WindowMapping,
+        geometry: Rectangle<i32, Logical>,
+    },
+    FloatingOverride {
+        target: WindowMapping,
+        enabled: bool,
+    },
     RestoreFloating {
         target: WindowMapping,
     },
@@ -53,6 +61,8 @@ impl WindowPlacement {
         match self {
             Self::Floating { target, .. }
             | Self::Tiled { target, .. }
+            | Self::JoinTiled { target, .. }
+            | Self::FloatingOverride { target, .. }
             | Self::RestoreFloating { target }
             | Self::ConstraintFloating { target } => target,
         }
@@ -82,6 +92,10 @@ impl Window {
 
     pub fn is_constraint_floating(&self) -> bool {
         self.constraint_floating
+    }
+
+    pub fn has_floating_override(&self) -> bool {
+        self.floating_override
     }
 }
 
@@ -132,6 +146,7 @@ struct CheckedPlacement {
     tiled: Option<TiledPlacement>,
     layout_changed: bool,
     constraint_floating: bool,
+    floating_override: bool,
     normal: Option<Rectangle<i32, Logical>>,
     moved: bool,
     inserted: bool,
@@ -180,6 +195,11 @@ impl WaylandServer {
                 WindowPlacement::Floating { .. } => window.constraint_floating,
                 _ => false,
             };
+            let floating_override = match placement {
+                WindowPlacement::FloatingOverride { enabled, .. } => *enabled,
+                WindowPlacement::JoinTiled { .. } => false,
+                _ => window.floating_override,
+            };
             let mut normal = None;
             let (location, size, tiled) = match placement {
                 WindowPlacement::Floating { location, size, .. } => {
@@ -193,7 +213,13 @@ impl WaylandServer {
                     }
                     (*location, *size, None)
                 }
-                WindowPlacement::Tiled { geometry, .. } => {
+                WindowPlacement::Tiled { geometry, .. }
+                | WindowPlacement::JoinTiled { geometry, .. } => {
+                    if matches!(placement, WindowPlacement::Tiled { .. })
+                        && window.floating_override
+                    {
+                        return Err(OperationError::Unsupported.into());
+                    }
                     if window.is_changing_mode() {
                         return Err(OperationError::Busy.into());
                     }
@@ -213,7 +239,13 @@ impl WaylandServer {
                         }),
                     )
                 }
-                WindowPlacement::RestoreFloating { .. }
+                WindowPlacement::FloatingOverride { enabled: false, .. } => (
+                    window.location().ok_or(OperationError::BlockedTarget)?,
+                    None,
+                    window.tiled,
+                ),
+                WindowPlacement::FloatingOverride { enabled: true, .. }
+                | WindowPlacement::RestoreFloating { .. }
                 | WindowPlacement::ConstraintFloating { .. } => {
                     if window.is_changing_mode() && window.tiled.is_some() {
                         return Err(OperationError::Busy.into());
@@ -280,8 +312,10 @@ impl WaylandServer {
                 size,
                 tiled,
                 layout_changed: tiled != window.tiled
-                    || constraint_floating != window.constraint_floating,
+                    || constraint_floating != window.constraint_floating
+                    || floating_override != window.floating_override,
                 constraint_floating,
+                floating_override,
                 normal,
                 moved: window.location() != Some(location),
                 inserted: window.location().is_none(),
@@ -298,6 +332,7 @@ impl WaylandServer {
                 let window = self.state.windows.get_mut(&id.surface).unwrap();
                 window.tiled = checked.tiled;
                 window.constraint_floating = checked.constraint_floating;
+                window.floating_override = checked.floating_override;
                 if let Some(normal) = checked.normal {
                     window.set_normal_geometry(normal);
                 }

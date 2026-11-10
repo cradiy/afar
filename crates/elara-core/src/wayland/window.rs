@@ -67,6 +67,7 @@ pub struct Window {
     pub(super) mode: super::window_mode::ModeState,
     pub(super) tiled: Option<super::layout::TiledPlacement>,
     pub(super) constraint_floating: bool,
+    pub(super) floating_override: bool,
     pub(super) layout_limits: Option<(Size<i32, Logical>, Size<i32, Logical>)>,
     pub(super) foreign: Option<smithay::wayland::foreign_toplevel_list::ForeignToplevelHandle>,
     pub(super) management: Option<super::toplevel_management::Managed>,
@@ -446,6 +447,7 @@ impl State {
             window.mode = Default::default();
             window.tiled = None;
             window.constraint_floating = false;
+            window.floating_override = false;
             window.layout_limits = None;
             window.visibility = Default::default();
             let id = window.id.clone();
@@ -500,6 +502,7 @@ impl XdgShellHandler for State {
                 mode: Default::default(),
                 tiled: None,
                 constraint_floating: false,
+                floating_override: false,
                 layout_limits: None,
                 foreign: None,
                 management: None,

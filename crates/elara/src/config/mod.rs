@@ -433,6 +433,7 @@ impl Reader<'_> {
             | "window.minimize"
             | "window.toggle_fullscreen"
             | "window.toggle_maximized"
+            | "window.toggle_floating"
             | "window.begin_move"
             | "window.begin_resize"
             | "pointer.release"
@@ -441,6 +442,7 @@ impl Reader<'_> {
                 match node.name().value() {
                     "window.close" => window(Shortcut::Close),
                     "window.minimize" => window(Shortcut::Minimize),
+                    "window.toggle_floating" => window(Shortcut::ToggleFloating),
                     "window.toggle_fullscreen" => {
                         window(Shortcut::Mode(WindowModeAction::ToggleFullscreen))
                     }
@@ -456,6 +458,10 @@ impl Reader<'_> {
                     "pointer.release" => window(Shortcut::ReleasePointer),
                     _ => Ok(Action::ToggleInhibition),
                 }
+            }
+            "window.set_floating" => {
+                self.shape(node, 0, &["floating"], false)?;
+                window(Shortcut::SetFloating(self.property_bool(node, "floating")?))
             }
             "window.set_mode" => {
                 self.shape(node, 0, &["mode"], false)?;

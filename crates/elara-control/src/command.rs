@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 
 use crate::Failure;
 
-pub const ACTIONS: [&str; 10] = [
+pub const ACTIONS: [&str; 12] = [
     "window.focus",
     "window.close",
     "window.move",
@@ -13,6 +13,8 @@ pub const ACTIONS: [&str; 10] = [
     "window.set_mode",
     "window.toggle_fullscreen",
     "window.toggle_maximized",
+    "window.set_floating",
+    "window.toggle_floating",
     "focus.direction",
     "focus.cycle",
 ];
@@ -77,6 +79,15 @@ pub enum Action {
     #[serde(rename = "window.toggle_maximized")]
     #[command(name = "window.toggle_maximized")]
     ToggleMaximized {},
+    #[serde(rename = "window.set_floating")]
+    #[command(name = "window.set_floating")]
+    SetFloating {
+        #[arg(long, action = clap::ArgAction::Set, required = true)]
+        floating: bool,
+    },
+    #[serde(rename = "window.toggle_floating")]
+    #[command(name = "window.toggle_floating")]
+    ToggleFloating {},
     #[serde(rename = "focus.direction")]
     #[command(name = "focus.direction")]
     FocusDirection {

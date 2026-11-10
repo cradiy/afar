@@ -397,6 +397,15 @@ impl DesktopPolicy {
                 }
             };
             match operation {
+                Shortcut::ToggleFloating | Shortcut::SetFloating(_) => {
+                    let enabled = match operation {
+                        Shortcut::SetFloating(enabled) => Some(enabled),
+                        _ => None,
+                    };
+                    changed |= self
+                        .request_floating(server, &target, enabled)
+                        .is_ok_and(|outcome| outcome != OperationOutcome::Unchanged);
+                }
                 Shortcut::KeyboardOperation(operation) => {
                     if commands::execute(
                         server,

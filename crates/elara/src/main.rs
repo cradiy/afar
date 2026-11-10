@@ -18,7 +18,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[command(
     version,
     about = "Run an Elara Wayland session",
-    after_help = "Default bindings: Super+Q closes, Super+H/J/K/L or arrows focus, Super+Shift+F toggles fullscreen, Super+M toggles maximization.\nSuper+left drag moves; Super+right drag resizes.\nUse --print-default-config to inspect the built-in KDL configuration.\nStandalone: Ctrl+Alt+F1..F12 switches virtual terminal."
+    after_help = "Default bindings: Super+Q closes, Super+H/J/K/L or arrows focus, Super+Shift+F toggles fullscreen, Super+M toggles maximization, Super+V toggles floating override.\nSuper+left drag moves; Super+right drag resizes.\nUse --print-default-config to inspect the built-in KDL configuration.\nStandalone: Ctrl+Alt+F1..F12 switches virtual terminal."
 )]
 struct Arguments {
     /// KDL configuration file (defaults to $XDG_CONFIG_HOME/elara/config.kdl)
