@@ -172,7 +172,9 @@ impl State {
                 && window.location.is_some()
                 && ((edge.is_some() && window.accepts_normal_operation())
                     || window.accepts_floating_operation()
-                    || (edge.is_none() && window.accepts_maximized_move()))
+                    || (edge.is_none()
+                        && window.tiled.is_none()
+                        && window.accepts_maximized_move()))
         }) else {
             return false;
         };

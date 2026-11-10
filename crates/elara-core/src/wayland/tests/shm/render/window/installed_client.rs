@@ -410,7 +410,7 @@ fn installed_gtk_titlebar_and_resize_handles_drive_window_geometry_and_modes() {
 
 #[test]
 #[ignore = "requires ELARA_GTK3_DEMO_EXECUTABLE; run with --test-threads=1"]
-fn installed_gtk_titlebar_buttons_maximize_restore_and_minimize_a_tiled_window() {
+fn installed_gtk_titlebar_buttons_and_maximized_tile_drag_share_window_state() {
     let executable =
         std::env::var_os("ELARA_GTK3_DEMO_EXECUTABLE").expect("set ELARA_GTK3_DEMO_EXECUTABLE");
     let mut server = server();
@@ -460,6 +460,39 @@ fn installed_gtk_titlebar_buttons_maximize_restore_and_minimize_a_tiled_window()
     }
     assert_eq!(server.window(&id).unwrap().location(), Some(slot.loc));
     assert_eq!(server.window(&id).unwrap().floating_geometry(), floating);
+    assert!(server.change_window_mode(&id, crate::wayland::WindowModeAction::SetMaximized(true)));
+    app.wait(&mut server, &mut canvas, |server, _| {
+        !server.window(&id).unwrap().is_changing_mode()
+    });
+    let title = Point::from((512., 18.));
+    server.pointer_motion(title, InputTime::now());
+    server.pointer_button(0x110, ButtonState::Pressed, InputTime::now());
+    app.input_turn(&mut server, &mut canvas);
+    server.pointer_motion(title + Point::from((20., 0.)), InputTime::now());
+    app.wait(&mut server, &mut canvas, |server, _| {
+        server.window_interacting()
+    });
+    server.pointer_motion(title + Point::from((70., 55.)), InputTime::now());
+    app.wait(&mut server, &mut canvas, |server, _| {
+        let window = server.window(&id).unwrap();
+        window.mode() == crate::wayland::WindowMode::Normal && !window.is_changing_mode()
+    });
+    server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+    app.wait(&mut server, &mut canvas, |server, _| {
+        !server.window_interacting()
+    });
+    assert_eq!(server.window(&id).unwrap().tiled_geometry(), Some(slot));
+    assert_eq!(server.window(&id).unwrap().floating_geometry(), floating);
+    assert_ne!(server.window(&id).unwrap().location(), Some(slot.loc));
+    let target = server.window(&id).unwrap().mapping().unwrap();
+    server
+        .arrange_windows(|_| {
+            vec![crate::wayland::WindowPlacement::Tiled {
+                target,
+                geometry: slot,
+            }]
+        })
+        .unwrap();
     let button = (slot.loc + Point::from((slot.size.w - 104, 24))).to_f64();
     server.pointer_motion(button, InputTime::now());
     app.input_turn(&mut server, &mut canvas);

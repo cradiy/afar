@@ -102,9 +102,7 @@ impl Window {
     }
 
     pub(super) fn accepts_maximized_move(&self) -> bool {
-        self.tiled.is_none()
-            && self.mode.applied == WindowMode::Maximized
-            && self.mode.transition.is_none()
+        self.mode.applied == WindowMode::Maximized && self.mode.transition.is_none()
     }
 
     pub(super) fn normal_restore(&self) -> NormalRestore {

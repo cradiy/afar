@@ -1,6 +1,6 @@
 use elara_core::wayland::{
     KeyboardWindowOperation, LayoutError, OperationError, OperationOutcome, WaylandServer,
-    WindowId, WindowMode, WindowOperation, WindowPlacement,
+    WindowId, WindowMapping, WindowMode, WindowMoveDrop, WindowOperation, WindowPlacement,
 };
 use smithay::{
     backend::input::InputTime,
@@ -38,6 +38,7 @@ pub(super) struct DesktopPolicy {
     configuration_revision: u64,
     layout_pending: bool,
     layout: layout::Arrangement,
+    tile_drop: Option<(WindowMapping, WindowMoveDrop)>,
 }
 
 impl DesktopPolicy {
@@ -54,6 +55,7 @@ impl DesktopPolicy {
             configuration_revision: 1,
             layout_pending: false,
             layout: layout::Arrangement::default(),
+            tile_drop: None,
         })
     }
 
@@ -311,39 +313,59 @@ impl DesktopPolicy {
     }
 
     fn finish_pointer_move(&mut self, server: &mut WaylandServer) {
-        let Some(drop) = server.take_window_move_drop() else {
+        if let Some(drop) = server.take_window_move_drop() {
+            let window = server.window(&drop.window).unwrap();
+            if window.tiled_geometry().is_some() {
+                self.tile_drop = Some((window.mapping().unwrap(), drop));
+            } else {
+                self.maximize_floating_drop(server, drop);
+            }
+        }
+        let Some((mapping, drop)) = self.tile_drop.take() else {
             return;
         };
-        if server
-            .window(&drop.window)
-            .is_some_and(|window| window.tiled_geometry().is_some())
-        {
-            if (drop.location - drop.start)
-                .x
-                .abs()
-                .max((drop.location - drop.start).y.abs())
-                >= 8.
-            {
-                let target = server
-                    .mapped_windows()
-                    .find(|window| {
-                        window.id() != &drop.window
-                            && !window.is_minimized()
-                            && window.mode() == WindowMode::Normal
-                            && !window.is_changing_mode()
-                            && window
-                                .tiled_geometry()
-                                .is_some_and(|slot| slot.to_f64().contains(drop.location))
-                    })
-                    .map(|window| window.id().clone());
-                if let Some(target) = target {
-                    self.layout
-                        .swap(server, self.settings.borrow().layout, &drop.window, &target);
-                }
-            }
-            self.layout_pending = true;
+        let Some(window) = server.window(mapping.id()).filter(|window| {
+            window.mapping().as_ref() == Some(&mapping)
+                && window.tiled_geometry().is_some()
+                && !window.is_minimized()
+        }) else {
+            return;
+        };
+        // A release can precede the client's acknowledged restore buffer.
+        if window.is_changing_mode() {
+            self.tile_drop = Some((mapping, drop));
             return;
         }
+        if window.mode() != WindowMode::Normal
+            || server.window_interacting()
+            || server.pointer_grabbed()
+            || server.touch_grabbed()
+        {
+            return;
+        }
+        let delta = drop.location - drop.start;
+        if delta.x.abs().max(delta.y.abs()) >= 8. {
+            let target = server
+                .mapped_windows()
+                .find(|window| {
+                    window.id() != &drop.window
+                        && !window.is_minimized()
+                        && window.mode() == WindowMode::Normal
+                        && !window.is_changing_mode()
+                        && window
+                            .tiled_geometry()
+                            .is_some_and(|slot| slot.to_f64().contains(drop.location))
+                })
+                .map(|window| window.id().clone());
+            if let Some(target) = target {
+                self.layout
+                    .swap(server, self.settings.borrow().layout, &drop.window, &target);
+            }
+        }
+        self.layout_pending = true;
+    }
+
+    fn maximize_floating_drop(&mut self, server: &mut WaylandServer, drop: WindowMoveDrop) {
         if !self.settings.borrow().pointer.top_edge_maximize
             || server.pointer_grabbed()
             || server.touch_grabbed()

@@ -807,3 +807,124 @@ fn tiled_keyboard_resize_and_automation_share_geometry_and_cancel_without_leakin
     assert_eq!(slot(&server, &b).size.w, 400);
     inhibitor.destroy();
 }
+
+#[test]
+fn maximized_tile_titlebar_drag_restores_under_pointer_and_defers_early_drop_until_commit() {
+    for early in [false, true] {
+        let mut server = WaylandServer::new().unwrap();
+        let mut policy = DesktopPolicy::new(&mut server, master(0.6, 0)).unwrap();
+        output(&mut server, (1000, 600), 1.);
+        let mut client = Client::new(&mut server);
+        let a = client.window(&mut server, (100, 80));
+        let b = client.window(&mut server, (100, 80));
+        policy.reconcile_windows(&mut server, true);
+        client.sync(&mut server);
+        client.commit(&mut server, &a.surface, (600, 600));
+        client.commit(&mut server, &b.surface, (400, 600));
+        let floating = server.window(&a.id).unwrap().floating_geometry();
+        a.top.set_maximized();
+        client.sync(&mut server);
+        client.commit(&mut server, &a.surface, (1000, 600));
+        let _pointer = client
+            .probe
+            .seat
+            .as_ref()
+            .unwrap()
+            .get_pointer(&client.queue.handle(), ());
+        client.sync(&mut server);
+        server.pointer_motion((200., 20.).into(), InputTime::now());
+        server.pointer_button(0x110, ButtonState::Pressed, InputTime::now());
+        client.sync(&mut server);
+        a.top._move(
+            client.probe.seat.as_ref().unwrap(),
+            client.probe.button_serial.unwrap(),
+        );
+        client.sync(&mut server);
+        assert!(server.window_interacting());
+        server.pointer_motion((800., 100.).into(), InputTime::now());
+        client.sync(&mut server);
+        assert_eq!(client.probe.sizes.last(), Some(&(600, 600)));
+        if early {
+            server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+            policy.recover_windows(&mut server);
+            assert!(policy.tile_drop.is_some());
+            assert_eq!(slot(&server, &a).loc, (0, 0).into());
+        }
+        client.commit(&mut server, &a.surface, (600, 600));
+        assert_eq!(
+            server.window(&a.id).unwrap().location(),
+            Some((680, 80).into())
+        );
+        if !early {
+            server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+        }
+        policy.reconcile_windows(&mut server, true);
+        assert!(policy.tile_drop.is_none());
+        assert_eq!(server.window(&a.id).unwrap().mode(), WindowMode::Normal);
+        assert_eq!(slot(&server, &b), Rectangle::from_size((600, 600).into()));
+        assert_eq!(
+            slot(&server, &a),
+            Rectangle::new((600, 0).into(), (400, 600).into())
+        );
+        assert_eq!(server.window(&a.id).unwrap().floating_geometry(), floating);
+        client.sync(&mut server);
+        client.commit(&mut server, &a.surface, (400, 600));
+        client.commit(&mut server, &b.surface, (600, 600));
+        assert_eq!(
+            server.window(&a.id).unwrap().location(),
+            Some((600, 0).into())
+        );
+    }
+}
+
+#[test]
+fn cancelling_a_maximized_tile_restore_keeps_its_slot_and_discards_late_drop_after_unmap() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, master(0.6, 0)).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (100, 80));
+    let b = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    client.sync(&mut server);
+    client.commit(&mut server, &a.surface, (600, 600));
+    client.commit(&mut server, &b.surface, (400, 600));
+    a.top.set_maximized();
+    client.sync(&mut server);
+    client.commit(&mut server, &a.surface, (1000, 600));
+    let _pointer = client
+        .probe
+        .seat
+        .as_ref()
+        .unwrap()
+        .get_pointer(&client.queue.handle(), ());
+    client.sync(&mut server);
+    for cancel in [true, false] {
+        server.pointer_motion((200., 20.).into(), InputTime::now());
+        server.keyboard_key(Keycode::new(125 + 8), KeyState::Pressed, InputTime::now());
+        assert!(pointer::press(&mut server, &policy, 0x110));
+        server.keyboard_key(Keycode::new(125 + 8), KeyState::Released, InputTime::now());
+        server.pointer_motion((800., 100.).into(), InputTime::now());
+        client.sync(&mut server);
+        if cancel {
+            chord(&mut server, &mut policy, &[1]);
+            client.commit(&mut server, &a.surface, (600, 600));
+            client.sync(&mut server);
+            client.commit(&mut server, &a.surface, (1000, 600));
+            policy.reconcile_windows(&mut server, true);
+            assert_eq!(server.window(&a.id).unwrap().mode(), WindowMode::Maximized);
+            assert_eq!(slot(&server, &a), Rectangle::from_size((600, 600).into()));
+            assert!(policy.tile_drop.is_none());
+        } else {
+            server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+            policy.recover_windows(&mut server);
+            assert!(policy.tile_drop.is_some());
+            a.surface.attach(None, 0, 0);
+            a.surface.commit();
+            client.sync(&mut server);
+            policy.reconcile_windows(&mut server, true);
+            assert!(policy.tile_drop.is_none());
+            assert_eq!(slot(&server, &b), Rectangle::from_size((1000, 600).into()));
+        }
+    }
+}
