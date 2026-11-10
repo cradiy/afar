@@ -601,9 +601,11 @@ fn deferred_configuration_completions_survive_supersession_and_activation_before
         observations,
         reload: reload.clone(),
     };
-    owner
-        .observations
-        .configuration_requested(reload.as_source_ref().generation(), &owner.policy);
+    owner.observations.configuration_requested(
+        reload.as_source_ref().generation(),
+        &owner.policy,
+        None,
+    );
     loop_.handle().register_dispatcher(reload).unwrap();
     loop_
         .handle()
@@ -681,7 +683,7 @@ fn deferred_configuration_completions_survive_supersession_and_activation_before
     let third = owner.reload.as_source_mut().reload();
     owner
         .observations
-        .configuration_requested(third, &owner.policy);
+        .configuration_requested(third, &owner.policy, None);
     owner.policy.discard_pending_configuration();
     sync(&mut owner);
     until(&mut loop_, &mut owner, |_| worker.is_finished());

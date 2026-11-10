@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::OsString,
     io,
     mem::MaybeUninit,
@@ -23,11 +23,14 @@ type Preparation = Result<Option<Settings>, Error>;
 const CONTROL_WORK_LIMIT: usize = 8;
 
 enum Work {
+    Watch(u64),
     Reload(u64),
     Check(u64),
 }
 enum Prepared {
     Reload(u64, Preparation),
+    ControlReload(u64, Result<Settings, Error>),
+    Retired(u64),
     Checked(u64, Result<(), Error>),
 }
 
@@ -41,7 +44,8 @@ pub(crate) enum Event {
 #[derive(Default)]
 struct Request {
     latest: Option<u64>,
-    checks: VecDeque<u64>,
+    controls: VecDeque<Work>,
+    generation: u64,
     stopping: bool,
 }
 
@@ -52,6 +56,7 @@ pub(crate) struct ReloadSource {
     results: Option<Channel<Prepared>>,
     checks: HashMap<u64, Responder>,
     next_check: u64,
+    reloading: HashSet<u64>,
     request: Arc<(Mutex<Request>, Condvar)>,
     worker: Option<JoinHandle<()>>,
     selection: FileSelection,
@@ -75,13 +80,13 @@ impl ReloadSource {
         let worker = thread::Builder::new()
             .name("elara-config".into())
             .spawn(move || {
-                let mut prefer_check = true;
+                let mut prefer_control = true;
                 loop {
                     let job = {
                         let (lock, wake) = &*work;
                         let mut request = lock.lock().unwrap();
                         while request.latest.is_none()
-                            && request.checks.is_empty()
+                            && request.controls.is_empty()
                             && !request.stopping
                         {
                             request = wake.wait(request).unwrap();
@@ -89,18 +94,26 @@ impl ReloadSource {
                         if request.stopping {
                             return;
                         }
-                        let job = if !request.checks.is_empty()
-                            && (prefer_check || request.latest.is_none())
+                        let job = if !request.controls.is_empty()
+                            && (prefer_control || request.latest.is_none())
                         {
-                            Work::Check(request.checks.pop_front().unwrap())
+                            request.controls.pop_front().unwrap()
                         } else {
-                            Work::Reload(request.latest.take().unwrap())
+                            Work::Watch(request.latest.take().unwrap())
                         };
-                        prefer_check = matches!(job, Work::Reload(_));
+                        prefer_control = matches!(job, Work::Watch(_));
                         job
                     };
                     let result = match job {
-                        Work::Reload(generation) => Prepared::Reload(generation, file.load()),
+                        Work::Watch(generation) => Prepared::Reload(generation, file.load()),
+                        Work::Reload(generation) => {
+                            let current = work.0.lock().unwrap().generation;
+                            if current != generation {
+                                Prepared::Retired(generation)
+                            } else {
+                                Prepared::ControlReload(generation, file.load_required())
+                            }
+                        }
                         Work::Check(id) => Prepared::Checked(id, file.check()),
                     };
                     if sender.send(result).is_err() {
@@ -113,6 +126,7 @@ impl ReloadSource {
             results: Some(receiver),
             checks: HashMap::new(),
             next_check: 0,
+            reloading: HashSet::new(),
             request,
             worker: Some(worker),
             selection,
@@ -128,24 +142,51 @@ impl ReloadSource {
         Ok(source)
     }
 
-    pub fn reload(&mut self) -> u64 {
+    fn advance(&mut self) -> u64 {
         self.generation = self
             .generation
             .checked_add(1)
             .expect("configuration generation exhausted");
         self.preparing = true;
-        let (lock, wake) = &*self.request;
-        lock.lock().unwrap().latest = Some(self.generation);
-        wake.notify_one();
         self.generation
     }
 
-    pub fn check(&mut self, responder: Responder) -> io::Result<()> {
-        if self.checks.len() == CONTROL_WORK_LIMIT {
-            return responder.respond(Err(Failure::new(
+    pub fn reload(&mut self) -> u64 {
+        let candidate = self.advance();
+        let (lock, wake) = &*self.request;
+        let mut request = lock.lock().unwrap();
+        request.generation = candidate;
+        request.latest = Some(candidate);
+        wake.notify_one();
+        candidate
+    }
+
+    pub fn control_reload(&mut self) -> Result<u64, Failure> {
+        self.control_capacity()?;
+        let candidate = self.advance();
+        self.reloading.insert(candidate);
+        let (lock, wake) = &*self.request;
+        let mut request = lock.lock().unwrap();
+        request.generation = candidate;
+        request.latest = None;
+        request.controls.push_back(Work::Reload(candidate));
+        wake.notify_one();
+        Ok(candidate)
+    }
+
+    fn control_capacity(&self) -> Result<(), Failure> {
+        if self.checks.len() + self.reloading.len() == CONTROL_WORK_LIMIT {
+            return Err(Failure::new(
                 "resource_limit",
                 "Configuration preparation limit reached",
-            )));
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn check(&mut self, responder: Responder) -> io::Result<()> {
+        if let Err(error) = self.control_capacity() {
+            return responder.respond(Err(error));
         }
         self.next_check = self
             .next_check
@@ -154,7 +195,7 @@ impl ReloadSource {
         let id = self.next_check;
         self.checks.insert(id, responder);
         let (lock, wake) = &*self.request;
-        lock.lock().unwrap().checks.push_back(id);
+        lock.lock().unwrap().controls.push_back(Work::Check(id));
         wake.notify_one();
         Ok(())
     }
@@ -304,6 +345,7 @@ impl EventSource for ReloadSource {
         let mut closed = false;
         let preparing = &mut self.preparing;
         let checks = &mut self.checks;
+        let reloading = &mut self.reloading;
         self.results
             .as_mut()
             .unwrap()
@@ -315,6 +357,20 @@ impl EventSource for ReloadSource {
                     if let Err(error) = callback(Event::Prepared(prepared, settings), &mut ()) {
                         result = Err(error);
                     }
+                }
+                channel::Event::Msg(Prepared::ControlReload(prepared, settings)) => {
+                    assert!(reloading.remove(&prepared));
+                    if prepared == generation {
+                        *preparing = false;
+                        if let Err(error) =
+                            callback(Event::Prepared(prepared, settings.map(Some)), &mut ())
+                        {
+                            result = Err(error);
+                        }
+                    }
+                }
+                channel::Event::Msg(Prepared::Retired(prepared)) => {
+                    assert!(reloading.remove(&prepared));
                 }
                 channel::Event::Msg(Prepared::Checked(id, checked)) => {
                     if let Err(error) = checks.remove(&id).unwrap().respond(

@@ -480,7 +480,11 @@ impl FileSelection {
         })
     }
     pub fn check(&self) -> Result<(), Error> {
-        self.load_file(true).map(|_| ())
+        self.load_required().map(|_| ())
+    }
+    pub fn load_required(&self) -> Result<Settings, Error> {
+        self.load_file(true)
+            .map(|settings| settings.expect("successful required load has settings"))
     }
     pub fn load(&self) -> Result<Option<Settings>, Error> {
         self.load_file(self.explicit)

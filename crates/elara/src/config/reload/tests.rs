@@ -228,8 +228,16 @@ fn control_checks_are_required_read_only_bounded_and_release_capacity_after_comp
             if incoming.request.method == "batch" {
                 batch.push(incoming.responder);
                 if batch.len() == 9 {
-                    for responder in batch.drain(..) {
-                        worker.as_source_mut().check(responder)?;
+                    for (index, responder) in batch.drain(..).enumerate() {
+                        if index == 8 {
+                            let mut source = worker.as_source_mut();
+                            let before = source.generation();
+                            let error = source.control_reload().unwrap_err();
+                            assert_eq!(source.generation(), before);
+                            responder.respond(Err(error))?;
+                        } else {
+                            worker.as_source_mut().check(responder)?;
+                        }
                     }
                 }
                 Ok(())
@@ -321,4 +329,43 @@ fn control_checks_are_required_read_only_bounded_and_release_capacity_after_comp
     );
     assert_eq!(reload.as_source_ref().generation(), generation);
     assert_eq!(state.active.steps.fine, 7);
+}
+
+#[test]
+fn superseded_control_work_releases_capacity_and_cannot_overwrite_a_newer_watcher_candidate() {
+    use std::io::{Seek, SeekFrom};
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.kdl");
+    fs::write(&path, configuration(2)).unwrap();
+    let (mut loop_, source, mut state) = install(path.clone(), true);
+    until(&mut loop_, &mut state, |state| state.active.steps.fine == 2);
+    let mut writer = fs::File::options()
+        .write(true)
+        .truncate(true)
+        .open(&path)
+        .unwrap();
+    writer.write_all(configuration(3).as_bytes()).unwrap();
+    let mut candidates = Vec::new();
+    for _ in 0..8 {
+        candidates.push(source.as_source_mut().control_reload().unwrap());
+    }
+    let last = *candidates.last().unwrap();
+    assert_eq!(
+        source.as_source_mut().control_reload().unwrap_err().code,
+        "resource_limit"
+    );
+    assert_eq!(source.as_source_ref().generation(), last);
+    writer.set_len(0).unwrap();
+    writer.seek(SeekFrom::Start(0)).unwrap();
+    writer.write_all(configuration(4).as_bytes()).unwrap();
+    let watcher = source.as_source_mut().reload();
+    assert!(watcher > last);
+    until(&mut loop_, &mut state, |_| {
+        !source.as_source_ref().preparing() && source.as_source_ref().reloading.is_empty()
+    });
+    assert_eq!(state.accepted, [2, 4]);
+    source.as_source_mut().control_reload().unwrap();
+    until(&mut loop_, &mut state, |state| state.accepted.len() == 3);
+    assert_eq!(state.accepted, [2, 4, 4]);
+    drop(writer);
 }

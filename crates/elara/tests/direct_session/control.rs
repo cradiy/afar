@@ -242,6 +242,22 @@ pub(super) fn locked() {
             matches!(client.call("command.execute", params), Err(ClientError::Server(error)) if error.code == "locked")
         );
     }
+    let prepared = client.call("config.reload", json!({})).unwrap();
+    assert_eq!(prepared["outcome"], "deferred");
+    assert_eq!(
+        prepared["configuration_revision"],
+        snapshot["configuration"]["revision"]
+    );
+    let deferred = client.call("state.get", json!({})).unwrap();
+    assert_eq!(deferred["locked"], true);
+    assert_eq!(deferred["configuration"]["pending"]["phase"], "deferred");
+    assert_eq!(
+        deferred["configuration"]["pending"]["candidate"],
+        prepared["candidate"]
+    );
+    println!(
+        "native session: config.reload prepares while locked and reports deferred without activating settings or unlocking the session"
+    );
     assert_eq!(client.call("state.get", json!({})).unwrap()["locked"], true);
     println!(
         "native session: locked IPC rejects window mutations and navigation while retaining read-only state access"

@@ -37,6 +37,7 @@ enum Command {
 #[derive(Subcommand)]
 enum ConfigCommand {
     Check,
+    Reload,
 }
 
 fn main() -> ExitCode {
@@ -66,6 +67,9 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Command::Config {
             operation: ConfigCommand::Check,
         } => println!("{}", client.call("config.check", serde_json::json!({}))?),
+        Command::Config {
+            operation: ConfigCommand::Reload,
+        } => println!("{}", client.call("config.reload", serde_json::json!({}))?),
         Command::Watch => {
             let snapshot = client.subscribe()?;
             let mut output = io::stdout().lock();

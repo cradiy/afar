@@ -82,6 +82,19 @@ pub(crate) enum Processed {
     Mutation(Result<OperationOutcome, Failure>),
 }
 
+struct ConfigurationCandidate {
+    id: u64,
+    deferred_from: Option<u64>,
+    responder: Option<Responder>,
+}
+
+enum ConfigurationCompletion {
+    Applied,
+    Unchanged,
+    Rejected(Failure),
+    Superseded,
+}
+
 pub(crate) struct Observations {
     revision: u64,
     initialized: bool,
@@ -94,7 +107,8 @@ pub(crate) struct Observations {
     configuration: Value,
     configuration_key: Option<(u64, Option<(u64, bool)>)>,
     publisher: Publisher,
-    candidate: Option<(u64, Option<u64>)>,
+    candidate: Option<ConfigurationCandidate>,
+    replies: Vec<(Responder, Reply)>,
     finished: Vec<Value>,
 }
 
@@ -114,6 +128,7 @@ impl Observations {
             configuration_key: None,
             publisher,
             candidate: None,
+            replies: Vec::new(),
             finished: Vec::new(),
         }
     }
@@ -124,7 +139,7 @@ impl Observations {
         policy: &FloatingPolicy,
         reload: &ReloadSource,
     ) -> io::Result<()> {
-        server.observe_desktop(|server, changes| {
+        server.observe_desktop(|server, changes| -> io::Result<()> {
             let emit = self.publisher.has_subscribers();
             let mut events = Vec::new();
             let mut changed = false;
@@ -219,15 +234,70 @@ impl Observations {
             }
             self.initialized = true;
             Ok(())
-        })
+        })?;
+        if let Some(candidate) = &mut self.candidate
+            && candidate.deferred_from.is_some()
+            && let Some(responder) = candidate.responder.take()
+        {
+            self.replies.push((
+                responder,
+                Ok(configuration_result(
+                    candidate.id,
+                    "deferred",
+                    policy.configuration_revision(),
+                )),
+            ));
+        }
+        for (responder, reply) in self.replies.drain(..) {
+            responder.respond(reply)?;
+        }
+        Ok(())
     }
 
-    pub fn configuration_requested(&mut self, candidate: u64, policy: &FloatingPolicy) {
-        self.finish_deferred_configuration(policy);
-        if let Some((old, _)) = self.candidate {
-            self.configuration_finished(old, "superseded", Value::Null);
+    pub fn configuration_request(
+        &mut self,
+        request: Request,
+        responder: Responder,
+        server: &mut WaylandServer,
+        policy: &mut FloatingPolicy,
+        reload: &mut ReloadSource,
+    ) -> io::Result<()> {
+        if !request.params.is_empty() {
+            return responder.respond(Err(Failure::new(
+                "invalid_params",
+                "Method takes empty params",
+            )));
         }
-        self.candidate = Some((candidate, None));
+        if request.method == "config.check" {
+            return reload.check(responder);
+        }
+        let candidate = match reload.control_reload() {
+            Ok(candidate) => candidate,
+            Err(error) => return responder.respond(Err(error)),
+        };
+        self.configuration_requested(candidate, policy, Some(responder));
+        policy.discard_pending_configuration();
+        self.sync(server, policy, reload)
+    }
+
+    pub fn configuration_requested(
+        &mut self,
+        candidate: u64,
+        policy: &FloatingPolicy,
+        responder: Option<Responder>,
+    ) {
+        self.finish_deferred_configuration(policy);
+        if self.candidate.is_some() {
+            self.configuration_finished(
+                ConfigurationCompletion::Superseded,
+                policy.configuration_revision(),
+            );
+        }
+        self.candidate = Some(ConfigurationCandidate {
+            id: candidate,
+            deferred_from: None,
+            responder,
+        });
     }
 
     pub fn configuration_event(
@@ -239,31 +309,40 @@ impl Observations {
         use crate::config::reload::Event;
         match event {
             Event::Requested(candidate) => {
-                self.configuration_requested(candidate, policy);
+                self.configuration_requested(candidate, policy, None);
                 policy.discard_pending_configuration();
             }
-            Event::Prepared(candidate, Ok(Some(settings))) => {
-                let applied = policy.offer_configuration(server, settings)?;
-                if policy.configuration_deferred() {
-                    self.candidate = Some((candidate, Some(policy.configuration_revision())));
-                } else {
-                    self.configuration_finished(
-                        candidate,
-                        if applied { "applied" } else { "unchanged" },
-                        Value::Null,
-                    );
-                }
-            }
-            Event::Prepared(candidate, Ok(None)) => {
-                self.configuration_finished(candidate, "unchanged", Value::Null)
-            }
-            Event::Prepared(candidate, Err(error)) => {
-                log::warn!("Configuration reload rejected: {error}");
-                self.configuration_finished(
-                    candidate,
-                    "rejected",
-                    json!(invalid_configuration(error)),
+            Event::Prepared(candidate, prepared) => {
+                assert_eq!(
+                    self.candidate.as_ref().map(|candidate| candidate.id),
+                    Some(candidate)
                 );
+                let completion = match prepared {
+                    Ok(Some(settings)) => {
+                        let applied = policy.offer_configuration(server, settings)?;
+                        if policy.configuration_deferred() {
+                            self.candidate.as_mut().unwrap().deferred_from =
+                                Some(policy.configuration_revision());
+                            None
+                        } else {
+                            Some(if applied {
+                                ConfigurationCompletion::Applied
+                            } else {
+                                ConfigurationCompletion::Unchanged
+                            })
+                        }
+                    }
+                    Ok(None) => Some(ConfigurationCompletion::Unchanged),
+                    Err(error) => {
+                        log::warn!("Configuration reload rejected: {error}");
+                        Some(ConfigurationCompletion::Rejected(invalid_configuration(
+                            error,
+                        )))
+                    }
+                };
+                if let Some(completion) = completion {
+                    self.configuration_finished(completion, policy.configuration_revision());
+                }
             }
             Event::WatchFailed(error) => log::warn!(
                 "Automatic configuration watching stopped: {error}; SIGHUP still requests reload"
@@ -274,24 +353,48 @@ impl Observations {
     }
 
     fn finish_deferred_configuration(&mut self, policy: &FloatingPolicy) {
-        if let Some((candidate, Some(before))) = self.candidate
+        if let Some(before) = self
+            .candidate
+            .as_ref()
+            .and_then(|candidate| candidate.deferred_from)
             && !policy.configuration_deferred()
         {
             self.configuration_finished(
-                candidate,
                 if policy.configuration_revision() != before {
-                    "applied"
+                    ConfigurationCompletion::Applied
                 } else {
-                    "unchanged"
+                    ConfigurationCompletion::Unchanged
                 },
-                Value::Null,
+                policy.configuration_revision(),
             );
         }
     }
 
-    pub fn configuration_finished(&mut self, candidate: u64, outcome: &str, error: Value) {
-        self.finished.push(json!({"type":"configuration.finished","candidate":candidate.to_string(),"outcome":outcome,"error":error}));
-        self.candidate = None;
+    fn configuration_finished(&mut self, completion: ConfigurationCompletion, revision: u64) {
+        let candidate = self
+            .candidate
+            .take()
+            .expect("completion has an admitted candidate");
+        let (outcome, error) = match &completion {
+            ConfigurationCompletion::Applied => ("applied", Value::Null),
+            ConfigurationCompletion::Unchanged => ("unchanged", Value::Null),
+            ConfigurationCompletion::Rejected(error) => ("rejected", json!(error)),
+            ConfigurationCompletion::Superseded => ("superseded", Value::Null),
+        };
+        self.finished.push(json!({"type":"configuration.finished","candidate":candidate.id.to_string(),"outcome":outcome,"error":error}));
+        if let Some(responder) = candidate.responder {
+            let reply = match completion {
+                ConfigurationCompletion::Applied | ConfigurationCompletion::Unchanged => {
+                    Ok(configuration_result(candidate.id, outcome, revision))
+                }
+                ConfigurationCompletion::Rejected(error) => Err(error),
+                ConfigurationCompletion::Superseded => Err(Failure::new(
+                    "superseded",
+                    "Configuration candidate was replaced by a newer request",
+                )),
+            };
+            self.replies.push((responder, reply));
+        }
     }
 
     pub fn begin(
@@ -382,4 +485,8 @@ pub(crate) fn invalid_configuration(error: crate::config::Error) -> Failure {
             json!({"path":error.path.to_string_lossy(),"line":error.line,"column":error.column}),
         ),
     }
+}
+
+fn configuration_result(candidate: u64, outcome: &str, revision: u64) -> Value {
+    json!({"candidate":candidate.to_string(),"outcome":outcome,"configuration_revision":revision.to_string()})
 }

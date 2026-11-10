@@ -259,7 +259,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
                 let candidate = session.configuration.as_source_mut().reload();
                 session
                     .observations
-                    .configuration_requested(candidate, &session.policy);
+                    .configuration_requested(candidate, &session.policy, None);
                 session.policy.discard_pending_configuration();
                 if let Err(error) = session.publish_control() {
                     session.fail(error.into());
@@ -285,7 +285,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
             Ok(())
         },
     );
-    observations.configuration_requested(configuration.as_source_ref().generation(), &policy);
+    observations.configuration_requested(configuration.as_source_ref().generation(), &policy, None);
     handle.register_dispatcher(configuration.clone())?;
     let mut session = Session {
         handle,
@@ -360,14 +360,21 @@ impl Session {
         request: elara_control::Request,
         responder: elara_control::Responder,
     ) -> io::Result<()> {
-        if request.method == "config.check" {
-            if !request.params.is_empty() {
-                return responder.respond(Err(elara_control::Failure::new(
-                    "invalid_params",
-                    "Method takes empty params",
-                )));
+        if matches!(request.method.as_str(), "config.check" | "config.reload") {
+            let wayland = self.wayland.clone();
+            let mut wayland = wayland.as_source_mut();
+            let configuration = self.configuration.clone();
+            let mut configuration = configuration.as_source_mut();
+            if let Err(error) = self.observations.configuration_request(
+                request,
+                responder,
+                wayland.server_mut(),
+                &mut self.policy,
+                &mut configuration,
+            ) {
+                self.fail(error.into());
             }
-            return self.configuration.as_source_mut().check(responder);
+            return Ok(());
         }
         responder.respond(self.control_request(request))
     }

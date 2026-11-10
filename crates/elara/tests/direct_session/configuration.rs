@@ -21,6 +21,7 @@ pub(super) fn run(
     )
     .unwrap();
     let mut control = elara_control::Client::connect(&socket).unwrap();
+    let mut finished = Vec::new();
     let configuration_before =
         control.call("state.get", elara_control::json!({})).unwrap()["configuration"].clone();
     assert_eq!(
@@ -32,6 +33,21 @@ pub(super) fn run(
     assert_eq!(
         control.call("state.get", elara_control::json!({})).unwrap()["configuration"],
         configuration_before
+    );
+    for method in ["config.check", "config.reload"] {
+        assert!(
+            matches!(control.call(method, elara_control::json!({"path":"unapproved.kdl"})), Err(elara_control::ClientError::Server(error)) if error.code == "invalid_params")
+        );
+    }
+    assert_eq!(
+        control.call("state.get", elara_control::json!({})).unwrap()["configuration"],
+        configuration_before
+    );
+    let unchanged = request_reload(&mut watcher, &mut observed, &mut finished).unwrap();
+    assert_eq!(unchanged["outcome"], "unchanged");
+    assert_eq!(
+        unchanged["configuration_revision"],
+        configuration_before["revision"]
     );
     if let Some(binary) = std::env::var_os("ELARA_NATIVE_CONTROL_BINARY") {
         let checked = Command::new(binary)
@@ -50,8 +66,23 @@ pub(super) fn run(
                 .unwrap(),
             elara_control::json!({"valid":true})
         );
+        let reloaded = Command::new(std::env::var_os("ELARA_NATIVE_CONTROL_BINARY").unwrap())
+            .args(["--socket", socket.to_str().unwrap(), "config", "reload"])
+            .output()
+            .unwrap();
+        assert!(
+            reloaded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&reloaded.stderr)
+        );
+        let result: elara_control::Value =
+            String::from_utf8(reloaded.stdout).unwrap().parse().unwrap();
+        assert_eq!(result["outcome"], "unchanged");
+        assert_eq!(
+            result["configuration_revision"],
+            configuration_before["revision"]
+        );
     }
-    let mut finished = Vec::new();
     let (surface, top, original) = window;
     let top_id = top.id().protocol_id();
     let target = surface.id().protocol_id();
@@ -132,6 +163,9 @@ pub(super) fn run(
     assert!(
         matches!(control.call("config.check", elara_control::json!({})), Err(elara_control::ClientError::Server(error)) if error.code == "invalid_config" && error.data.as_ref().unwrap()["path"] == configuration.to_string_lossy().as_ref())
     );
+    assert!(
+        matches!(request_reload(&mut watcher, &mut observed, &mut finished), Err(elara_control::ClientError::Server(error)) if error.code == "invalid_config")
+    );
     let rejected = control.call("state.get", elara_control::json!({})).unwrap();
     assert_eq!(
         rejected["configuration"]["revision"],
@@ -149,7 +183,7 @@ pub(super) fn run(
                 && event["error"]["code"] == "invalid_config")
     );
     let before = updates();
-    std::fs::write(configuration, old).unwrap();
+    std::fs::write(configuration, &old).unwrap();
     until(connection, queue, state, |_| updates() > before);
     let restored = control.call("state.get", elara_control::json!({})).unwrap();
     finished.extend(subscriptions::follow(
@@ -184,6 +218,39 @@ pub(super) fn run(
         &mut observed,
         &snapshot,
     ));
+    {
+        use std::io::{Seek, SeekFrom};
+        let mut writer = File::options()
+            .write(true)
+            .truncate(true)
+            .open(configuration)
+            .unwrap();
+        writer
+            .write_all(format!("{old}\nkeyboard {{ operation {{ fine-step 7; }} }}\n").as_bytes())
+            .unwrap();
+        let applied = request_reload(&mut watcher, &mut observed, &mut finished).unwrap();
+        assert_eq!(applied["outcome"], "applied");
+        assert_eq!(
+            observed["configuration"]["revision"],
+            applied["configuration_revision"]
+        );
+        assert!(observed["configuration"]["pending"].is_null());
+        writer.set_len(0).unwrap();
+        writer.seek(SeekFrom::Start(0)).unwrap();
+        writer.write_all(old.as_bytes()).unwrap();
+        let restored = request_reload(&mut watcher, &mut observed, &mut finished).unwrap();
+        assert_eq!(restored["outcome"], "applied");
+        assert_eq!(
+            observed["configuration"]["revision"],
+            restored["configuration_revision"]
+        );
+    }
+    let snapshot = control.call("state.get", elara_control::json!({})).unwrap();
+    finished.extend(subscriptions::follow(
+        &mut watcher,
+        &mut observed,
+        &snapshot,
+    ));
     let mut candidates = std::collections::HashSet::new();
     assert!(
         finished
@@ -199,10 +266,24 @@ pub(super) fn run(
     println!(
         "native session: config.check and CLI validate the selected file asynchronously without changing active or pending configuration; invalid KDL reports invalid_config"
     );
+    println!(
+        "native session: config.reload and CLI report applied or unchanged results after ordered publication; invalid parameters and KDL preserve active configuration"
+    );
     buffer.destroy();
     pool.destroy();
     queue.roundtrip(state).unwrap();
     println!(
         "native session: atomically replaced KDL installs a Super binding, committed maximize/restore content presents without leaking keys, and SIGHUP preserves the session"
     );
+}
+
+fn request_reload(
+    client: &mut elara_control::Client,
+    observed: &mut elara_control::Value,
+    finished: &mut Vec<elara_control::Value>,
+) -> Result<elara_control::Value, elara_control::ClientError> {
+    client.call_with_events("config.reload", elara_control::json!({}), |event| {
+        finished.extend(subscriptions::apply(observed, event));
+        Ok(())
+    })
 }
