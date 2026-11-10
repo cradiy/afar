@@ -171,7 +171,16 @@ pub(super) fn run(
     }
     let mut event_loop = EventLoop::<Session>::try_new()?;
     let handle = event_loop.handle();
-    let control_token = control.register(&handle, elara_control::Backend::Direct)?;
+    let control_token = control.register(
+        &handle,
+        elara_control::Backend::Direct,
+        |session: &mut Session| {
+            let source = session.wayland.clone();
+            let source = source.as_source_ref();
+            let configuration = session.configuration.as_source_ref();
+            crate::control::snapshot(source.server(), &session.policy, &configuration)
+        },
+    )?;
     let (redraw_ping, redraw_source) = make_ping()?;
     let wayland = Dispatcher::new(source, |event, server, session: &mut Session| {
         if session.closing {
@@ -209,13 +218,14 @@ pub(super) fn run(
                 crate::config::reload::Event::Requested => {
                     session.policy.discard_pending_configuration()
                 }
-                crate::config::reload::Event::Prepared(Ok(settings)) => {
+                crate::config::reload::Event::Prepared(Ok(Some(settings))) => {
                     let source = session.wayland.clone();
                     let mut source = source.as_source_mut();
                     session
                         .policy
                         .offer_configuration(source.server_mut(), settings)?;
                 }
+                crate::config::reload::Event::Prepared(Ok(None)) => (),
                 crate::config::reload::Event::Prepared(Err(error)) => {
                     log::warn!("Configuration reload rejected: {error}")
                 }

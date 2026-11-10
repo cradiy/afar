@@ -100,7 +100,7 @@ pub(crate) use session_lock::LockFrame;
 pub use source::{WaylandEvent, WaylandSource};
 pub use syncobj::ExplicitSyncCapabilities;
 pub use window::{Window, WindowId};
-pub use window_mode::{WindowMode, WindowModeAction};
+pub use window_mode::{WindowMode, WindowModeAction, WindowPending};
 pub use xwayland::{XWaylandEvent, XWaylandExit, XWaylandOptions, XWaylandStatus};
 
 /// A coherent metadata snapshot that holds its committed buffer for a consumer.

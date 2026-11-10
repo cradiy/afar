@@ -17,9 +17,11 @@ use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
 
 use super::{Error, FileSelection, Settings};
 
+type Preparation = Result<Option<Settings>, Error>;
+
 pub(crate) enum Event {
     Requested,
-    Prepared(Result<Settings, Error>),
+    Prepared(Preparation),
     WatchFailed(io::Error),
 }
 
@@ -33,7 +35,7 @@ struct Request {
 /// admits generations; a slow preparation cannot overwrite a later request.
 pub(crate) struct ReloadSource {
     watcher: Generic<OwnedFd>,
-    results: Option<Channel<(u64, Result<Settings, Error>)>>,
+    results: Option<Channel<(u64, Preparation)>>,
     request: Arc<(Mutex<Request>, Condvar)>,
     worker: Option<JoinHandle<()>>,
     selection: FileSelection,
@@ -42,6 +44,7 @@ pub(crate) struct ReloadSource {
     name: OsString,
     watching: bool,
     generation: u64,
+    preparing: bool,
 }
 
 impl ReloadSource {
@@ -68,12 +71,7 @@ impl ReloadSource {
                         }
                         request.latest.take().unwrap()
                     };
-                    let settings = match file.load() {
-                        Ok(Some(settings)) => Ok(settings),
-                        // An absent optional file leaves the active settings intact.
-                        Ok(None) => continue,
-                        Err(error) => Err(error),
-                    };
+                    let settings = file.load();
                     if sender.send((generation, settings)).is_err() {
                         return;
                     }
@@ -90,6 +88,7 @@ impl ReloadSource {
             name,
             watching: true,
             generation: 0,
+            preparing: false,
         };
         // Close the load/watch startup race without holding input dispatch on disk I/O.
         source.reload();
@@ -101,9 +100,22 @@ impl ReloadSource {
             .generation
             .checked_add(1)
             .expect("configuration generation exhausted");
+        self.preparing = true;
         let (lock, wake) = &*self.request;
         lock.lock().unwrap().latest = Some(self.generation);
         wake.notify_one();
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.selection.path
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn preparing(&self) -> bool {
+        self.preparing
     }
 
     fn rearm(&mut self, changed_watch: bool, invalidated: bool) -> io::Result<()> {
@@ -237,11 +249,13 @@ impl EventSource for ReloadSource {
         let generation = self.generation;
         let mut result = Ok(());
         let mut closed = false;
+        let preparing = &mut self.preparing;
         self.results
             .as_mut()
             .unwrap()
             .process_events(readiness, token, |event, _| match event {
                 channel::Event::Msg((prepared, settings)) if prepared == generation => {
+                    *preparing = false;
                     result = callback(Event::Prepared(settings), &mut ());
                 }
                 channel::Event::Closed => {
@@ -252,6 +266,7 @@ impl EventSource for ReloadSource {
             .map_err(io::Error::other)?;
         result?;
         if closed {
+            self.preparing = false;
             callback(
                 Event::WatchFailed(io::Error::other("configuration preparation worker stopped")),
                 &mut (),

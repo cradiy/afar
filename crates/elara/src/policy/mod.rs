@@ -25,6 +25,7 @@ pub(super) struct FloatingPolicy {
     switching: switching::Switching,
     settings: Rc<RefCell<Settings>>,
     pending_settings: Option<Settings>,
+    configuration_revision: u64,
 }
 
 impl FloatingPolicy {
@@ -39,7 +40,16 @@ impl FloatingPolicy {
             switching: switching::Switching::default(),
             settings,
             pending_settings: None,
+            configuration_revision: 1,
         })
+    }
+
+    pub fn configuration_revision(&self) -> u64 {
+        self.configuration_revision
+    }
+
+    pub fn configuration_deferred(&self) -> bool {
+        self.pending_settings.is_some()
     }
 
     pub fn discard_pending_configuration(&mut self) {
@@ -76,6 +86,10 @@ impl FloatingPolicy {
         self.maximize_top_drop(server);
         self.shortcuts.reconfigure(server)?;
         *self.settings.borrow_mut() = settings;
+        self.configuration_revision = self
+            .configuration_revision
+            .checked_add(1)
+            .expect("configuration revision exhausted");
         log::info!("Configuration reloaded");
         Ok(true)
     }

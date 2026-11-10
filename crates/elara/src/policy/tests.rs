@@ -43,6 +43,7 @@ use super::*;
 
 mod admission;
 mod configuration;
+mod control;
 mod dialog;
 mod keyboard_layout;
 mod keyboard_operation;

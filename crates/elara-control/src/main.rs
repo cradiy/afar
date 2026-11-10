@@ -15,6 +15,7 @@ struct Arguments {
 #[derive(Subcommand)]
 enum Command {
     Hello,
+    State,
 }
 
 fn main() -> ExitCode {
@@ -40,6 +41,7 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     let mut client = Client::connect(&path)?;
     match arguments.command {
         Command::Hello => println!("{}", serde_json::to_string(&client.hello()?)?),
+        Command::State => println!("{}", client.call("state.get", serde_json::json!({}))?),
     }
     Ok(())
 }

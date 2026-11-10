@@ -6,7 +6,7 @@ use super::{Resource, State, WaylandServer, WindowId, WlSurface, interaction::co
 pub(super) struct OwnerResize {
     serial: Serial,
     sent: Size<i32, Logical>,
-    desired: Size<i32, Logical>,
+    pub(super) desired: Size<i32, Logical>,
 }
 
 fn adjusted(size: Size<i32, Logical>, delta: Point<i32, Logical>) -> Size<i32, Logical> {

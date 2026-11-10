@@ -26,10 +26,11 @@ fn install(
         ReloadSource::new(FileSelection { path, explicit }).unwrap(),
         |event, _, state: &mut State| {
             match event {
-                Event::Prepared(Ok(settings)) => {
+                Event::Prepared(Ok(Some(settings))) => {
                     state.accepted.push(settings.steps.fine);
                     state.active = settings;
                 }
+                Event::Prepared(Ok(None)) => (),
                 Event::Prepared(Err(_)) => state.errors += 1,
                 Event::WatchFailed(error) => panic!("watch stopped: {error}"),
                 Event::Requested => state.requests += 1,
@@ -154,13 +155,17 @@ fn an_absent_default_file_stays_optional_when_its_ancestors_are_created() {
     let directory = tempfile::tempdir().unwrap();
     let parent = directory.path().join("config/elara");
     let path = parent.join("config.kdl");
-    let (mut loop_, _source, mut state) = install(path.clone(), false);
+    let (mut loop_, source, mut state) = install(path.clone(), false);
     for ancestor in [directory.path().join("config"), parent] {
         let requests = state.requests;
         fs::create_dir(ancestor).unwrap();
         until(&mut loop_, &mut state, |state| state.requests > requests);
         observe(&mut loop_, &mut state);
         assert_eq!(state.errors, 0, "the optional file has never existed");
+        assert!(
+            !source.as_source_ref().preparing(),
+            "absent optional file retained a pending candidate"
+        );
     }
     fs::write(&path, configuration(3)).unwrap();
     until(&mut loop_, &mut state, |state| state.active.steps.fine == 3);

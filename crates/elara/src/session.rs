@@ -151,7 +151,16 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
     }
     let mut event_loop = EventLoop::<Session>::try_new()?;
     let handle = event_loop.handle();
-    let control_token = control.register(&handle, elara_control::Backend::Nested)?;
+    let control_token = control.register(
+        &handle,
+        elara_control::Backend::Nested,
+        |session: &mut Session| {
+            let source = session.wayland.clone();
+            let source = source.as_source_ref();
+            let configuration = session.configuration.as_source_ref();
+            crate::control::snapshot(source.server(), &session.policy, &configuration)
+        },
+    )?;
     let input_method = if let Some((process, fd)) = input_method {
         handle
             .insert_source(
@@ -264,13 +273,14 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
                 crate::config::reload::Event::Requested => {
                     session.policy.discard_pending_configuration()
                 }
-                crate::config::reload::Event::Prepared(Ok(settings)) => {
+                crate::config::reload::Event::Prepared(Ok(Some(settings))) => {
                     let source = session.wayland.clone();
                     let mut source = source.as_source_mut();
                     session
                         .policy
                         .offer_configuration(source.server_mut(), settings)?;
                 }
+                crate::config::reload::Event::Prepared(Ok(None)) => (),
                 crate::config::reload::Event::Prepared(Err(error)) => {
                     log::warn!("Configuration reload rejected: {error}")
                 }

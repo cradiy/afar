@@ -183,6 +183,7 @@ fn reload_defers_active_moves_and_switches_then_uses_the_new_steps_and_modifier(
     policy.reconcile_windows(&mut server, true);
     server.place_window(&b.id, (100, 100).into());
     chord(&mut server, &mut policy, &[125, 34]);
+    let revision = policy.configuration_revision();
     let next = settings(
         r#"bindings { bind "Super+G" { window.begin_move; }; bind "Super+Tab" { focus.switch; } }; keyboard { operation { step 7; fine-step 2; } }; pointer { move-modifier "Ctrl"; }"#,
     );
@@ -191,12 +192,16 @@ fn reload_defers_active_moves_and_switches_then_uses_the_new_steps_and_modifier(
             .offer_configuration(&mut server, next.clone())
             .unwrap()
     );
+    assert_eq!(policy.configuration_revision(), revision);
+    assert!(policy.configuration_deferred());
     tap(&mut server, &mut policy, 106);
     assert_eq!(
         server.window(&b.id).unwrap().location(),
         Some((116, 100).into())
     );
     tap(&mut server, &mut policy, 28);
+    assert_eq!(policy.configuration_revision(), revision + 1);
+    assert!(!policy.configuration_deferred());
     chord(&mut server, &mut policy, &[125, 34]);
     tap(&mut server, &mut policy, 106);
     tap(&mut server, &mut policy, 28);
@@ -216,6 +221,13 @@ fn reload_defers_active_moves_and_switches_then_uses_the_new_steps_and_modifier(
     key(&mut server, &mut policy, 125, KeyState::Released);
     assert_eq!(server.keyboard_focus(), Some(&b.id));
     assert!(policy.pending_settings.is_none());
+    assert_eq!(policy.configuration_revision(), revision + 2);
+    assert!(
+        !policy
+            .offer_configuration(&mut server, Settings::defaults())
+            .unwrap()
+    );
+    assert_eq!(policy.configuration_revision(), revision + 2);
     chord(&mut server, &mut policy, &[125, 34]);
     assert!(
         !server.window_interacting(),

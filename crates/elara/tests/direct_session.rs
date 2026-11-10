@@ -1077,6 +1077,61 @@ fn main() {
     println!(
         "native session: initial toplevel bounds precede configure and match the native output at unit scale"
     );
+    let mut control = elara_control::Client::connect(&control_socket).unwrap();
+    let desktop = control.call("state.get", elara_control::json!({})).unwrap();
+    assert_eq!(desktop["revision"], "1");
+    assert_eq!(desktop["windows"].as_array().unwrap().len(), 2);
+    let first_handle = desktop["windows"][0]["id"].clone();
+    let second_handle = desktop["windows"][1]["id"].clone();
+    assert_ne!(first_handle, second_handle);
+    assert_eq!(desktop["focused_window"], second_handle);
+    for window in desktop["windows"].as_array().unwrap() {
+        assert_eq!(window["title"], "Elara native session regression");
+        assert_eq!(window["backend"], "wayland");
+        assert_eq!(window["geometry"]["width"], 64);
+        assert_eq!(window["geometry"]["height"], 64);
+        assert!(window["pending"].is_null());
+    }
+    assert_eq!(desktop["active"], true);
+    assert_eq!(desktop["locked"], false);
+    assert!(desktop["output"]["name"].as_str().is_some());
+    assert!(desktop["output"]["pixel_width"].as_i64().unwrap() > 0);
+    assert_eq!(
+        control.call("state.get", elara_control::json!({})).unwrap(),
+        desktop
+    );
+    assert!(matches!(
+        control.call("state.get", elara_control::json!({"extra":true})),
+        Err(elara_control::ClientError::Server(error)) if error.code == "invalid_params"
+    ));
+    assert_eq!(
+        control.hello().unwrap().backend,
+        elara_control::Backend::Direct
+    );
+    println!(
+        "native session: coherent control snapshots, stable idle revision, strict query params and continued connection passed"
+    );
+
+    if let Some(binary) = std::env::var_os("ELARA_NATIVE_CONTROL_BINARY") {
+        let result = Command::new(binary)
+            .arg("state")
+            .env("ELARA_CONTROL_SOCKET", &control_socket)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let state: elara_control::Value = std::str::from_utf8(&result.stdout)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(state, desktop);
+        println!(
+            "native session: elara-ctl state queries the running compositor through its inherited endpoint"
+        );
+    }
     assert_eq!(
         state.presentation_clock,
         Some(rustix::time::ClockId::Monotonic as u32)
@@ -1165,6 +1220,21 @@ fn main() {
     until(&connection, &mut queue, &mut state, |state| {
         state.focus == Some(first) && state.suspensions[&second_top].last() == Some(&true)
     });
+    let hidden = control.call("state.get", elara_control::json!({})).unwrap();
+    assert!(hidden["revision"].as_str().unwrap().parse::<u64>().unwrap() > 1);
+    assert_eq!(hidden["focused_window"], first_handle);
+    assert_eq!(hidden["windows"].as_array().unwrap().len(), 2);
+    let second_window = hidden["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|window| window["id"] == second_handle)
+        .unwrap();
+    assert_eq!(second_window["minimized"], true);
+    assert_eq!(second_window["minimized_requested"], true);
+    println!(
+        "native session: control snapshots retain minimized lifetimes and track native focus changes"
+    );
     let minimized_frame = 0xffff_1000;
     let visible_frame = 0xffff_1001;
     windows[1].0.frame(&qh, ());

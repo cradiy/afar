@@ -2,7 +2,10 @@ use smithay::{
     backend::renderer::element::solid::SolidColorBuffer,
     reexports::wayland_protocols::xdg::shell::server::{xdg_toplevel, xdg_wm_base},
     utils::{Logical, Point, Rectangle, Serial, Size},
-    wayland::{compositor::get_parent, shell::xdg::ToplevelSurface},
+    wayland::{
+        compositor::{get_parent, with_states},
+        shell::xdg::{ToplevelSurface, XdgToplevelSurfaceData},
+    },
 };
 
 use super::{Resource, State, WaylandServer, Window, WindowId, WlSurface};
@@ -13,6 +16,13 @@ pub enum WindowMode {
     Floating,
     Maximized,
     Fullscreen,
+}
+
+/// Latest accepted size/mode intent, distinct from committed window geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowPending {
+    pub mode: WindowMode,
+    pub size: Option<Size<i32, Logical>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +138,55 @@ impl Window {
 }
 
 impl WaylandServer {
+    pub fn window_pending(&self, id: &WindowId) -> Option<WindowPending> {
+        let window = self.window(id).filter(|window| window.mapped)?;
+        let positive = |size: Size<i32, Logical>| size.w > 0 && size.h > 0;
+        if let Some(x11) = window.x11() {
+            let size = x11.last_configure().size;
+            return (size != window.geometry()?.size).then_some(WindowPending {
+                mode: window.mode(),
+                size: Some(size),
+            });
+        }
+        let native = window.native().unwrap();
+        if window.mode.transition.is_some() {
+            let target = self.state.mode_target(window);
+            let size = target.area.map(|area| area.size).or_else(|| {
+                window
+                    .mode
+                    .floating_size
+                    .map(|size| super::interaction::constrain_size(native, size))
+            });
+            return Some(WindowPending {
+                mode: target.mode,
+                size: size.filter(|size| positive(*size)),
+            });
+        }
+        if let Some(resize) = &window.owner_resize {
+            return Some(WindowPending {
+                mode: window.mode(),
+                size: Some(resize.desired),
+            });
+        }
+        let desired = with_states(window.surface(), |states| {
+            let data = states
+                .data_map
+                .get::<XdgToplevelSurfaceData>()
+                .unwrap()
+                .lock()
+                .unwrap();
+            data.server_pending
+                .clone()
+                .unwrap_or_else(|| data.current_server_state())
+                .size
+        });
+        let committed = native.with_committed_state(|state| state.and_then(|state| state.size));
+        (window.resize.is_some() || desired != committed).then_some(WindowPending {
+            mode: window.mode(),
+            size: desired.filter(|size| positive(*size)),
+        })
+    }
+
     /// Changes mode intent for a placed native window on the current output.
     /// Toggles use desired state, including uncommitted changes, and coalesce
     /// behind the active mode configure. Scene geometry changes only on commit.
@@ -190,7 +249,7 @@ impl State {
         self.configure_mode(&id, reply);
     }
 
-    fn configure_mode(&mut self, id: &super::ObjectId, reply: bool) {
+    fn mode_target(&self, window: &Window) -> Target {
         let area = self.output.as_ref().map(|output| {
             let configuration = output.configuration;
             Rectangle::new(
@@ -202,18 +261,11 @@ impl State {
                     .to_i32_round(),
             )
         });
-        let window = &self.windows[id];
         let area = if window.mode.maximized && !window.mode.fullscreen {
             self.layers.work_area
         } else {
             area
         };
-        let Some(native) = window.native().cloned() else {
-            return;
-        };
-        let suspension_changed = self.prepare_toplevel_suspension(&native, window.is_minimized());
-        let hints_changed = self.prepare_toplevel_bounds(&native) || suspension_changed;
-        let window = self.windows.get_mut(id).unwrap();
         let mode = if window.mode.fullscreen {
             WindowMode::Fullscreen
         } else if window.mode.maximized {
@@ -221,14 +273,26 @@ impl State {
         } else {
             WindowMode::Floating
         };
-        let target = Target {
+        Target {
             mode,
             area: if mode == WindowMode::Floating {
                 None
             } else {
                 area
             },
+        }
+    }
+
+    fn configure_mode(&mut self, id: &super::ObjectId, reply: bool) {
+        let window = &self.windows[id];
+        let target = self.mode_target(window);
+        let mode = target.mode;
+        let Some(native) = window.native().cloned() else {
+            return;
         };
+        let suspension_changed = self.prepare_toplevel_suspension(&native, window.is_minimized());
+        let hints_changed = self.prepare_toplevel_bounds(&native) || suspension_changed;
+        let window = self.windows.get_mut(id).unwrap();
         // One geometry transition is in flight. Later intent coalesces until a
         // commit applies it; activation and repeated replies carry the same plan.
         if window

@@ -148,6 +148,13 @@ impl WaylandServer {
             .map(|output| output.configuration)
     }
 
+    pub fn output_name(&self) -> Option<String> {
+        self.state
+            .output
+            .as_ref()
+            .map(|output| output.output.name())
+    }
+
     /// Publish a new instance. Retire the existing global before replacing its
     /// identity or capabilities. Shutdown is terminal.
     pub fn publish_output(
