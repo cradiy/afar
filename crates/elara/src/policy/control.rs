@@ -184,6 +184,15 @@ impl DesktopPolicy {
         target: &WindowId,
         operation: WindowOperation,
     ) -> Result<OperationOutcome, OperationError> {
+        if let WindowOperation::Resize(delta) = operation
+            && server
+                .window(target)
+                .is_some_and(|window| window.tiled_geometry().is_some())
+        {
+            return self
+                .layout
+                .resize_by(server, self.settings.borrow().layout, target, delta);
+        }
         let outcome = server.execute_window_operation(target, operation)?;
         if outcome != OperationOutcome::Unchanged
             && matches!(

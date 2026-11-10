@@ -153,6 +153,94 @@ pub(super) fn run(
             );
         }
     }
+    let baseline = control.call("state.get", json!({})).unwrap();
+    let index = baseline["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|window| window["id"] == focused)
+        .unwrap();
+    assert_eq!(baseline["windows"].as_array().unwrap().len(), windows.len());
+    let original_width = baseline["windows"][index]["geometry"]["width"]
+        .as_i64()
+        .unwrap();
+    let keyboard_delta = if baseline["windows"][index]["geometry"]["x"] == 0 {
+        16
+    } else {
+        -16
+    };
+    for (phase, delta) in [16, -16, keyboard_delta, -keyboard_delta]
+        .into_iter()
+        .enumerate()
+    {
+        if phase == 2 {
+            marker("TILE_KEYBOARD_RESIZE");
+        } else {
+            control
+                .call(
+                    "command.execute",
+                    json!({"action":"window.resize", "target":focused, "args":{"dx":delta,"dy":0}}),
+                )
+                .unwrap();
+        }
+        let expected = original_width
+            + if phase == 0 {
+                16
+            } else if phase == 2 {
+                keyboard_delta
+            } else {
+                0
+            };
+        until(connection, queue, state, |state| {
+            let (width, _, resizing) =
+                state.window_configurations[&windows[index].1.id().protocol_id()];
+            i64::from(width) == expected && !resizing
+        });
+        queue.roundtrip(state).unwrap();
+        for (number, (surface, top, _)) in windows.iter().enumerate() {
+            let (width, height, resizing) = state.window_configurations[&top.id().protocol_id()];
+            assert!(!resizing);
+            let mut file =
+                File::from(memfd_create("native-tiled-resize", MemfdFlags::CLOEXEC).unwrap());
+            let bytes = vec![0xff; (width * height * 4) as usize];
+            file.write_all(&bytes).unwrap();
+            let pool =
+                state
+                    .shm
+                    .as_ref()
+                    .unwrap()
+                    .create_pool(file.as_fd(), bytes.len() as i32, qh, ());
+            let buffer = pool.create_buffer(
+                0,
+                width,
+                height,
+                width * 4,
+                wl_shm::Format::Argb8888,
+                qh,
+                (),
+            );
+            maximized_move::present(
+                connection,
+                queue,
+                state,
+                qh,
+                surface,
+                &buffer,
+                0xfff7_1200 + (phase * windows.len() + number) as u32,
+            );
+            buffers.push((file, pool, buffer));
+        }
+        let resized = control.call("state.get", json!({})).unwrap();
+        assert_eq!(resized["focused_window"], focused);
+        assert_eq!(resized["windows"][index]["geometry"]["width"], expected);
+        assert!(
+            resized["windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|window| window["pending"].is_null())
+        );
+    }
     replace(&old);
     let restored = control.call("config.reload", json!({})).unwrap();
     assert!(restored["outcome"] == "applied" || restored["outcome"] == "unchanged");
@@ -187,6 +275,6 @@ pub(super) fn run(
     }
     queue.roundtrip(state).unwrap();
     println!(
-        "native session: KDL master-stack presents real tile buffers, preserves focus and window identities, supports directional navigation and per-window floating overrides, rejects floating movement on tiles and restores original floating geometry"
+        "native session: KDL master-stack presents real tile buffers, preserves focus and window identities, supports directional navigation, per-window floating overrides and presented keyboard/automation divider resizing, rejects floating movement on tiles and restores original floating geometry"
     );
 }

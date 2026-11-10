@@ -36,6 +36,10 @@ pub(super) enum Command {
         target: WindowId,
         delta: Point<i32, Logical>,
     },
+    KeyboardResize {
+        target: WindowId,
+        edge: ResizeEdge,
+    },
     FinishKeyboardInteraction(WindowId),
     PointerInteraction {
         target: WindowId,
@@ -52,6 +56,9 @@ pub(super) fn execute(server: &mut WaylandServer, command: Command) -> bool {
         }
         Command::KeyboardInteractionStep { target, delta } => {
             server.step_keyboard_window_interaction(&target, delta)
+        }
+        Command::KeyboardResize { target, edge } => {
+            server.begin_keyboard_window_resize(&target, edge)
         }
         Command::FinishKeyboardInteraction(target) => {
             server.finish_keyboard_window_interaction(&target)

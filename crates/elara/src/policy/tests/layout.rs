@@ -728,3 +728,82 @@ fn client_stack_resize_preserves_neighbors_constraints_and_survives_reload_and_o
     assert_eq!(slot(&server, &d).size, (360, 300).into());
     assert_eq!(slot(&server, &c).size, (360, 120).into());
 }
+
+#[test]
+fn tiled_keyboard_resize_and_automation_share_geometry_and_cancel_without_leaking_text_focus() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, master(0.6, 0)).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (100, 80));
+    let b = client.window(&mut server, (100, 80));
+    let c = client.window(&mut server, (100, 80));
+    c.top.set_min_size(1, 280);
+    c.surface.commit();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    client.sync(&mut server);
+    client.commit(&mut server, &a.surface, (600, 600));
+    client.commit(&mut server, &b.surface, (400, 300));
+    client.commit(&mut server, &c.surface, (400, 300));
+    assert!(server.activate_window(&b.id));
+    chord(&mut server, &mut policy, &[125, 13]); // Super+equal grows the focused stack width.
+    assert_eq!(slot(&server, &a).size.w, 584);
+    assert_eq!(slot(&server, &b).size.w, 416);
+    let invoke = elara_control::Invocation::parse(
+        elara_control::json!({
+            "action":"window.resize", "args":{"dx":-16,"dy":0}
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    )
+    .unwrap();
+    policy.execute_control(&mut server, invoke).unwrap();
+    assert_eq!(slot(&server, &a).size.w, 600);
+    assert_eq!(slot(&server, &b).size.w, 400);
+    chord(&mut server, &mut policy, &[125, 42, 13]); // Super+plus grows the focused row.
+    assert_eq!(slot(&server, &b).size.h, 316);
+    assert_eq!(slot(&server, &c).size.h, 284);
+    chord(&mut server, &mut policy, &[125, 29, 19]); // Super+Ctrl+R starts an owned resize.
+    assert_eq!(
+        server.keyboard_window_interaction(),
+        Some((&b.id, KeyboardWindowOperation::Resize))
+    );
+    assert_eq!(server.keyboard_focus(), Some(&b.id));
+    chord(&mut server, &mut policy, &[105]); // Left moves the shared divider left.
+    assert_eq!(slot(&server, &a).size.w, 584);
+    chord(&mut server, &mut policy, &[29, 108]); // Ctrl+Down is one logical pixel.
+    assert_eq!(slot(&server, &b).size.h, 317);
+    chord(&mut server, &mut policy, &[42, 108]);
+    assert_eq!(slot(&server, &b).size.h, 320);
+    chord(&mut server, &mut policy, &[103]);
+    assert_eq!(
+        slot(&server, &b).size.h,
+        304,
+        "reversing after a clamped step must move immediately"
+    );
+    chord(&mut server, &mut policy, &[1]);
+    policy.recover_windows(&mut server);
+    assert!(server.keyboard_window_interaction().is_none());
+    assert_eq!(server.keyboard_focus(), Some(&b.id));
+    assert_eq!(slot(&server, &a).size.w, 600);
+    assert_eq!(slot(&server, &b).size.h, 316);
+    chord(&mut server, &mut policy, &[125, 29, 19]);
+    chord(&mut server, &mut policy, &[108]);
+    chord(&mut server, &mut policy, &[28]);
+    policy.recover_windows(&mut server);
+    assert!(server.keyboard_window_interaction().is_none());
+    assert_eq!(slot(&server, &b).size.h, 320);
+    assert_eq!(server.keyboard_focus(), Some(&b.id));
+    let inhibitor = client.probe.shortcuts.as_ref().unwrap().inhibit_shortcuts(
+        &b.surface,
+        client.probe.seat.as_ref().unwrap(),
+        &client.queue.handle(),
+        (),
+    );
+    client.sync(&mut server);
+    chord(&mut server, &mut policy, &[125, 13]);
+    assert_eq!(slot(&server, &b).size.w, 400);
+    inhibitor.destroy();
+}

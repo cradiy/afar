@@ -56,7 +56,8 @@ impl Active {
                     && !window.is_minimized()
                     && (matches!(operation, Shortcut::KeyboardStep(_))
                         || (window.mode() == WindowMode::Normal
-                            && window.tiled_geometry().is_none()
+                            && (window.tiled_geometry().is_none()
+                                || matches!(operation, Shortcut::Resize(_)))
                             && !window.is_changing_mode()))
                     && (!matches!(operation, Shortcut::Move(_)) || !window.is_resizing())
             })

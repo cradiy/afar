@@ -24,6 +24,10 @@ bindings {
     bind "Super+Shift+Tab" { focus.switch previous=#true; }
     bind "Super+Ctrl+M" { window.begin_move; }
     bind "Super+Ctrl+R" { window.begin_resize; }
+    bind "Super+minus" { window.resize dx=-16 dy=0; }
+    bind "Super+equal" { window.resize dx=16 dy=0; }
+    bind "Super+Shift+underscore" { window.resize dx=0 dy=-16; }
+    bind "Super+Shift+plus" { window.resize dx=0 dy=16; }
     bind "Super+Escape" { shortcuts.toggle_inhibition; }
 }
 keyboard {

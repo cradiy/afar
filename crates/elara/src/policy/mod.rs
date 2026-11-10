@@ -404,15 +404,17 @@ impl DesktopPolicy {
         }
     }
 
+    fn update_layout_resize(&mut self, server: &mut WaylandServer) -> bool {
+        let changed = self
+            .layout
+            .update_resize(server, self.settings.borrow().layout);
+        self.layout_pending |= changed;
+        changed
+    }
+
     pub fn dispatch_shortcuts(&mut self, server: &mut WaylandServer) -> io::Result<bool> {
         let mut changed = self.switching.refresh(server, &self.shortcuts);
-        if self
-            .layout
-            .update_resize(server, self.settings.borrow().layout)
-        {
-            self.layout_pending = true;
-            changed = true;
-        }
+        changed |= self.update_layout_resize(server);
         changed |= self.apply_configuration(server)?;
         while let Some(invocation) = self.shortcuts.next(server)? {
             let (operation, target) = match invocation {
@@ -447,13 +449,27 @@ impl DesktopPolicy {
                         .is_ok_and(|outcome| outcome != OperationOutcome::Unchanged);
                 }
                 Shortcut::KeyboardOperation(operation) => {
-                    if commands::execute(
-                        server,
+                    let command = if operation == KeyboardWindowOperation::Resize
+                        && let Some(slot) = server
+                            .window(&target)
+                            .and_then(|window| window.tiled_geometry())
+                        && let Some(area) = server.output_work_area()
+                    {
+                        Command::KeyboardResize {
+                            target: target.clone(),
+                            edge: tiled_resize_edge(
+                                area,
+                                slot,
+                                (f64::from(slot.size.w) / 2., f64::from(slot.size.h) / 2.).into(),
+                            ),
+                        }
+                    } else {
                         Command::KeyboardInteraction {
                             target: target.clone(),
                             operation,
-                        },
-                    ) {
+                        }
+                    };
+                    if commands::execute(server, command) {
                         changed = true;
                         if !self.recovery.contains(&target) {
                             self.recovery.push(target);
@@ -533,6 +549,7 @@ impl DesktopPolicy {
                 }
             }
         }
+        changed |= self.update_layout_resize(server);
         changed |= self.switching.refresh(server, &self.shortcuts);
         changed |= self.apply_configuration(server)?;
         Ok(changed)
@@ -619,26 +636,13 @@ fn pointer_press(
             let size = window.geometry().unwrap().size;
             if let Some(slot) = window.tiled_geometry() {
                 let area = server.output_work_area().unwrap();
-                let horizontal = if slot.loc.x == area.loc.x { 8 } else { 4 };
-                let vertical = if slot.size.h == area.size.h {
-                    0
-                } else if slot.loc.y == area.loc.y {
-                    2
-                } else if i64::from(slot.loc.y) + i64::from(slot.size.h)
-                    == i64::from(area.loc.y) + i64::from(area.size.h)
-                    || point.y < f64::from(slot.size.h) / 2.
-                {
-                    1
-                } else {
-                    2
-                };
                 return commands::execute(
                     server,
                     Command::PointerInteraction {
                         target,
                         button,
                         time,
-                        edge: Some(ResizeEdge::try_from(horizontal | vertical).unwrap()),
+                        edge: Some(tiled_resize_edge(area, slot, point)),
                     },
                 );
             }
@@ -673,4 +677,25 @@ pub(super) fn focus_touch(server: &mut WaylandServer, location: Point<f64, Logic
     {
         commands::execute(server, Command::Focus(hit.window));
     }
+}
+
+fn tiled_resize_edge(
+    area: Rectangle<i32, Logical>,
+    slot: Rectangle<i32, Logical>,
+    point: Point<f64, Logical>,
+) -> ResizeEdge {
+    let horizontal = if slot.loc.x == area.loc.x { 8 } else { 4 };
+    let vertical = if slot.size.h == area.size.h {
+        0
+    } else if slot.loc.y == area.loc.y {
+        2
+    } else if i64::from(slot.loc.y) + i64::from(slot.size.h)
+        == i64::from(area.loc.y) + i64::from(area.size.h)
+        || point.y < f64::from(slot.size.h) / 2.
+    {
+        1
+    } else {
+        2
+    };
+    ResizeEdge::try_from(horizontal | vertical).unwrap()
 }

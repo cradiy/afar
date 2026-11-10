@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
-use elara_core::wayland::{WindowLayoutResize, WindowMapping};
+use elara_core::wayland::WindowMapping;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge;
 use smithay::utils::{Logical, Point, Rectangle, Serial};
 
 use super::*;
@@ -12,6 +13,24 @@ pub(super) struct Adjustments {
 }
 
 impl Adjustments {
+    fn record(&mut self, layout: Layout, slots: &[(WindowMapping, Rectangle<i32, Logical>)]) {
+        let master = slots[0].1;
+        let width = master.size.w + slots[1].1.size.w;
+        self.ratio = Some((
+            layout.master_ratio,
+            (f64::from(master.size.w) + 0.25) / f64::from(width),
+        ));
+        let total: f64 = slots[1..]
+            .iter()
+            .map(|(_, slot)| f64::from(slot.size.h))
+            .sum();
+        let unit = (slots.len() - 1) as f64 / total;
+        for (mapping, slot) in &slots[1..] {
+            self.weights
+                .insert(mapping.clone(), f64::from(slot.size.h) * unit);
+        }
+    }
+
     pub(super) fn effective(&self, mut layout: Layout) -> Layout {
         if let Some((configured, ratio)) = self.ratio
             && configured == layout.master_ratio
@@ -49,6 +68,96 @@ pub(super) struct Session {
 }
 
 impl Arrangement {
+    pub(in super::super) fn resize_by(
+        &mut self,
+        server: &mut WaylandServer,
+        layout: Layout,
+        target: &WindowId,
+        delta: Point<i32, Logical>,
+    ) -> Result<OperationOutcome, OperationError> {
+        if server.session_locked() {
+            return Err(OperationError::Locked);
+        }
+        let window = server
+            .window(target)
+            .filter(|window| window.is_mapped())
+            .ok_or(OperationError::StaleTarget)?;
+        if window.mode() != WindowMode::Normal {
+            return Err(OperationError::Unsupported);
+        }
+        if window.is_minimized() || window.location().is_none() {
+            return Err(OperationError::BlockedTarget);
+        }
+        if delta == (0, 0).into() {
+            return Ok(OperationOutcome::Unchanged);
+        }
+        if server.window_interacting()
+            || server.pointer_grabbed()
+            || server.touch_grabbed()
+            || window.is_changing_mode()
+        {
+            return Err(OperationError::Busy);
+        }
+        let target = window.mapping().unwrap();
+        self.refresh(server);
+        let mut slots: Vec<_> = self
+            .order
+            .iter()
+            .filter_map(|mapping| {
+                let window = server.window(mapping.id())?;
+                (!window.is_minimized()).then_some(())?;
+                Some((mapping.clone(), window.tiled_geometry()?))
+            })
+            .collect();
+        let index = slots
+            .iter()
+            .position(|(mapping, _)| *mapping == target)
+            .unwrap();
+        if slots.len() < 2 {
+            return Ok(OperationOutcome::Unchanged);
+        }
+        let last = index == slots.len() - 1;
+        let edge = ResizeEdge::try_from(if index == 0 {
+            8
+        } else {
+            4 | if last { 1 } else { 2 }
+        })
+        .unwrap();
+        let delta = (
+            if index == 0 {
+                f64::from(delta.x)
+            } else {
+                -f64::from(delta.x)
+            },
+            if last {
+                -f64::from(delta.y)
+            } else {
+                f64::from(delta.y)
+            },
+        )
+            .into();
+        if !resize_slots(server, &target, edge, delta, &mut slots) {
+            return Err(OperationError::Busy);
+        }
+        let outcome = server
+            .arrange_windows(|_| {
+                slots
+                    .iter()
+                    .map(|(target, geometry)| WindowPlacement::Tiled {
+                        target: target.clone(),
+                        geometry: *geometry,
+                    })
+                    .collect()
+            })
+            .map_err(|error| match error {
+                LayoutError::Operation(error) => error,
+                LayoutError::ConstraintConflict => OperationError::Unsupported,
+                error => panic!("Invalid discrete layout resize: {error}"),
+            })?;
+        self.adjustments.record(layout, &slots);
+        Ok(outcome)
+    }
+
     pub(in super::super) fn update_resize(
         &mut self,
         server: &mut WaylandServer,
@@ -89,7 +198,13 @@ impl Arrangement {
         }
         session.delta = Some(resize.delta);
         let mut slots = session.slots.clone();
-        let result = resize_slots(server, &resize, &mut slots);
+        let result = resize_slots(
+            server,
+            &resize.target,
+            resize.edges,
+            resize.delta,
+            &mut slots,
+        );
         let mut changed = false;
         if result && layout.selected == LayoutKind::MasterStack {
             let placements = slots
@@ -106,22 +221,7 @@ impl Arrangement {
             };
             match applied {
                 Ok(outcome) => {
-                    let master = slots[0].1;
-                    let width = master.size.w + slots[1].1.size.w;
-                    self.adjustments.ratio = Some((
-                        layout.master_ratio,
-                        (f64::from(master.size.w) + 0.25) / f64::from(width),
-                    ));
-                    let total: f64 = slots[1..]
-                        .iter()
-                        .map(|(_, slot)| f64::from(slot.size.h))
-                        .sum();
-                    let unit = (slots.len() - 1) as f64 / total;
-                    for (mapping, slot) in &slots[1..] {
-                        self.adjustments
-                            .weights
-                            .insert(mapping.clone(), f64::from(slot.size.h) * unit);
-                    }
+                    self.adjustments.record(layout, &slots);
                     changed = outcome != OperationOutcome::Unchanged;
                 }
                 Err(LayoutError::Operation(
@@ -143,7 +243,9 @@ impl Arrangement {
 
 fn resize_slots(
     server: &WaylandServer,
-    resize: &WindowLayoutResize,
+    target: &WindowMapping,
+    edges: ResizeEdge,
+    delta: Point<f64, Logical>,
     slots: &mut [(WindowMapping, Rectangle<i32, Logical>)],
 ) -> bool {
     if slots.len() < 2
@@ -159,13 +261,10 @@ fn resize_slots(
     {
         return false;
     }
-    let Some(index) = slots
-        .iter()
-        .position(|(mapping, _)| *mapping == resize.target)
-    else {
+    let Some(index) = slots.iter().position(|(mapping, _)| mapping == target) else {
         return false;
     };
-    let edge = resize.edges as u32;
+    let edge = edges as u32;
     let master = slots[0].1;
     let width = master.size.w + slots[1].1.size.w;
     let gap = slots[1].1.loc.x - master.loc.x - master.size.w;
@@ -191,7 +290,7 @@ fn resize_slots(
         if min > max {
             return false;
         }
-        let wanted = (f64::from(master.size.w) + resize.delta.x)
+        let wanted = (f64::from(master.size.w) + delta.x)
             .round()
             .clamp(f64::from(min), f64::from(max)) as i32;
         slots[0].1.size.w = wanted;
@@ -228,7 +327,7 @@ fn resize_slots(
         if min > max {
             return false;
         }
-        let wanted = (f64::from(slots[upper].1.size.h) + resize.delta.y)
+        let wanted = (f64::from(slots[upper].1.size.h) + delta.y)
             .round()
             .clamp(f64::from(min), f64::from(max)) as i32;
         slots[upper].1.size.h = wanted;

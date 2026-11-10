@@ -19,6 +19,34 @@ pub struct WindowLayoutResize {
 }
 
 impl WindowLayoutResize {
+    pub(super) fn step(
+        &self,
+        current: Rectangle<i32, Logical>,
+        delta: Point<i32, Logical>,
+    ) -> Point<f64, Logical> {
+        let edge = |rect: Rectangle<i32, Logical>| {
+            let edges = self.edges as u32;
+            (
+                f64::from(rect.loc.x)
+                    + if edges & 8 != 0 {
+                        f64::from(rect.size.w)
+                    } else {
+                        0.
+                    },
+                f64::from(rect.loc.y)
+                    + if edges & 2 != 0 {
+                        f64::from(rect.size.h)
+                    } else {
+                        0.
+                    },
+            )
+                .into()
+        };
+        let initial: Point<f64, Logical> = edge(self.initial);
+        let current: Point<f64, Logical> = edge(current);
+        current - initial + delta.to_f64()
+    }
+
     pub(super) fn new(
         target: WindowMapping,
         serial: Serial,

@@ -30,6 +30,17 @@ impl super::super::WaylandServer {
             .begin_keyboard_interaction(target, edge, SERIAL_COUNTER.next_serial())
     }
 
+    /// Begin resizing the focused window through the edges selected by its
+    /// interaction policy. Tiled geometry remains owned by the layout.
+    pub fn begin_keyboard_window_resize(
+        &mut self,
+        target: &WindowId,
+        edge: xdg_toplevel::ResizeEdge,
+    ) -> bool {
+        self.state
+            .begin_keyboard_interaction(target, Some(edge), SERIAL_COUNTER.next_serial())
+    }
+
     /// Change the captured operation's intent. A resize accumulates from the
     /// last constrained pending size even while a client delays acknowledgements
     /// or buffer commits. Focus loss completes the operation; a stale target
@@ -52,6 +63,12 @@ impl super::super::WaylandServer {
             && let Some(changed) = self.state.step_keyboard_restore_move(target, delta)
         {
             return changed;
+        }
+        if let Some(resize) = &self.state.interaction.as_ref().unwrap().layout_resize {
+            let geometry = self.state.window(target).unwrap().tiled_geometry().unwrap();
+            let location = resize.step(geometry, delta);
+            self.state.interaction_motion(location);
+            return true;
         }
         self.state
             .observe_window(target, super::super::WindowChange::Geometry);
@@ -153,7 +170,8 @@ impl State {
                 && window.mapped
                 && !window.is_minimized()
                 && window.location.is_some()
-                && (window.accepts_floating_operation()
+                && ((edge.is_some() && window.accepts_normal_operation())
+                    || window.accepts_floating_operation()
                     || (edge.is_none() && window.accepts_maximized_move()))
         }) else {
             return false;
