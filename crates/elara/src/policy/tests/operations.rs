@@ -47,10 +47,10 @@ fn owner_operations_preserve_the_dragged_window_while_operating_on_another_windo
         server.execute_window_operation(&other.id, Op::Focus),
         Err(Error::Busy)
     );
-    assert!(commands::execute(
-        &mut server,
-        Command::Move(other.id.clone(), (320, 220).into())
-    ));
+    assert_eq!(
+        server.execute_window_operation(&other.id, Op::Move((320, 220).into())),
+        Ok(Outcome::Applied)
+    );
     assert_eq!(
         server.execute_window_operation(&other.id, Op::Resize((20, 10).into())),
         Ok(Outcome::Accepted)

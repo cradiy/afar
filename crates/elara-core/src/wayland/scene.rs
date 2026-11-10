@@ -139,29 +139,10 @@ impl WaylandServer {
         if self.window(id).unwrap().location == Some(location) {
             return false;
         }
-        self.state.observe_window(id, super::WindowChange::Geometry);
-        self.state.supersede_interaction(id);
-        let window = self.state.windows.get_mut(&id.surface).unwrap();
-        let inserted = window.location.is_none();
-        window.place_mode(location);
-        if inserted {
-            self.state.dialog_focus_dirty = true;
-            // Insert below descendants that may already have placements.
-            self.state.stacking.insert(0, id.clone());
-            self.state.observe_order();
-            self.state.raise_window_branch(&id.surface);
-        }
-        self.state.output_update = true;
-        self.state.refresh_root_popups(&id.surface);
-        self.state.refresh_input_popup();
+        let inserted = self.window(id).unwrap().location.is_none();
+        self.state.place_window_geometry(id, location);
         self.state
-            .refresh_pointer(smithay::backend::input::InputTime::now());
-        self.state.placed_x11(id);
-        if inserted {
-            self.state.sync_x11_stacking();
-        }
-        let surface = self.state.windows[&id.surface].surface().clone();
-        self.state.refresh_output_tree(&surface);
+            .finish_window_placements(std::iter::once(id), inserted);
         true
     }
 
@@ -532,7 +513,53 @@ impl State {
         }
     }
 
+    pub(super) fn place_window_geometry(&mut self, id: &WindowId, location: Point<i32, Logical>) {
+        self.observe_window(id, super::WindowChange::Geometry);
+        self.supersede_interaction(id);
+        let window = self.windows.get_mut(&id.surface).unwrap();
+        let inserted = window.location.is_none();
+        window.place_mode(location);
+        if inserted {
+            self.dialog_focus_dirty = true;
+            // Insert below descendants that may already have placements.
+            self.stacking.insert(0, id.clone());
+            self.observe_order();
+            self.raise_window_branch_order(&id.surface);
+        }
+        self.output_update = true;
+    }
+
+    pub(super) fn finish_window_placements<'a>(
+        &mut self,
+        windows: impl IntoIterator<Item = &'a WindowId>,
+        inserted: bool,
+    ) {
+        let mut changed = false;
+        for id in windows {
+            changed = true;
+            self.refresh_root_popups(&id.surface);
+            self.placed_x11(id);
+            let surface = self.window(id).unwrap().surface().clone();
+            self.refresh_output_tree(&surface);
+        }
+        if changed {
+            self.refresh_input_popup();
+            self.refresh_pointer(smithay::backend::input::InputTime::now());
+        }
+        if inserted {
+            self.sync_x11_stacking();
+        }
+    }
+
     pub(super) fn raise_window_branch(&mut self, surface: &ObjectId) -> bool {
+        let changed = self.raise_window_branch_order(surface);
+        if changed {
+            self.sync_x11_stacking();
+        }
+        changed
+    }
+
+    fn raise_window_branch_order(&mut self, surface: &ObjectId) -> bool {
         let windows = &self.windows;
         let in_branch = |candidate: &WindowId| window_in_branch(windows, candidate, surface);
         let Some(last_outside) = self.stacking.iter().rposition(|id| !in_branch(id)) else {
@@ -545,7 +572,6 @@ impl State {
         let raised: Vec<_> = self.stacking.extract_if(.., |id| in_branch(id)).collect();
         self.stacking.extend(raised);
         self.observe_order();
-        self.sync_x11_stacking();
         self.output_update = true;
         true
     }

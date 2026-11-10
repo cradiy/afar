@@ -39,6 +39,19 @@ pub(super) enum WindowProtocol {
     },
 }
 
+/// Identifies one mapped lifetime, renewed when the same role maps again.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WindowMapping {
+    pub(super) id: WindowId,
+    pub(super) sequence: u64,
+}
+
+impl WindowMapping {
+    pub fn id(&self) -> &WindowId {
+        &self.id
+    }
+}
+
 /// One managed window. Protocol state and committed buffers remain
 /// owned by Smithay; this record owns mapping, placement, and parent membership.
 #[derive(Debug)]
@@ -96,6 +109,13 @@ impl Window {
     /// Independent of role creation, client IDs, placement, focus and stacking.
     pub fn mapping_order(&self) -> Option<u64> {
         self.mapped.then_some(self.mapping_order)
+    }
+
+    pub fn mapping(&self) -> Option<WindowMapping> {
+        self.mapped.then(|| WindowMapping {
+            id: self.id.clone(),
+            sequence: self.mapping_order,
+        })
     }
 
     pub fn parent(&self) -> Option<&WindowId> {

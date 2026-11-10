@@ -24,7 +24,6 @@ mod repeat;
 pub(super) enum Command {
     Focus(WindowId),
     Close(WindowId),
-    Move(WindowId, Point<i32, Logical>),
     Mode(WindowId, WindowModeAction),
     SetMinimized(WindowId, bool),
     ClearFocus,
@@ -73,9 +72,6 @@ pub(super) fn execute(server: &mut WaylandServer, command: Command) -> bool {
             execute_window(server, &target, WindowOperation::SetMinimized(minimized))
         }
         Command::ClearFocus => server.set_keyboard_focus(None),
-        Command::Move(target, position) => {
-            execute_window(server, &target, WindowOperation::Move(position))
-        }
     }
 }
 

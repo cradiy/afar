@@ -76,10 +76,19 @@ impl WaylandServer {
     ) -> bool {
         let window = self.window(id).unwrap();
         let size = window.size_constraints().constrain(requested);
+        self.apply_window_size(id, base, size)
+    }
+
+    pub(super) fn apply_window_size(
+        &mut self,
+        id: &WindowId,
+        base: Size<i32, Logical>,
+        size: Size<i32, Logical>,
+    ) -> bool {
         if size == base {
             return false;
         }
-        if window.x11().is_some() {
+        if self.window(id).unwrap().x11().is_some() {
             self.configure_window(id, size);
             return true;
         }

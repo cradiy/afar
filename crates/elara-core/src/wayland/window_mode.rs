@@ -114,21 +114,36 @@ impl Window {
         self.position_mode(self.geometry().unwrap().size);
     }
 
-    fn position_mode(&mut self, size: Size<i32, Logical>) {
-        if self.location.is_none() {
-            return;
-        }
-        self.location = match self.mode.applied {
-            WindowMode::Floating => self.mode.floating_location.or(self.location),
-            WindowMode::Maximized => Some(self.mode.area.unwrap().loc),
+    /// Resolves a proposed placement through the currently applied window mode.
+    /// The requested floating restore position is retained separately on apply.
+    pub fn location_for_placement(
+        &self,
+        location: Point<i32, Logical>,
+    ) -> Option<Point<i32, Logical>> {
+        self.geometry()
+            .map(|geometry| self.mode_location(location, geometry.size))
+    }
+
+    fn mode_location(
+        &self,
+        floating: Point<i32, Logical>,
+        size: Size<i32, Logical>,
+    ) -> Point<i32, Logical> {
+        match self.mode.applied {
+            WindowMode::Floating => floating,
+            WindowMode::Maximized => self.mode.area.unwrap().loc,
             WindowMode::Fullscreen => {
                 let area = self.mode.area.unwrap();
-                Some(
-                    area.loc
-                        + Point::from(((area.size.w - size.w) / 2, (area.size.h - size.h) / 2)),
-                )
+                area.loc + Point::from(((area.size.w - size.w) / 2, (area.size.h - size.h) / 2))
             }
-        };
+        }
+    }
+
+    fn position_mode(&mut self, size: Size<i32, Logical>) {
+        if let Some(location) = self.location {
+            self.location =
+                Some(self.mode_location(self.mode.floating_location.unwrap_or(location), size));
+        }
     }
 
     fn remember_floating(&mut self, size: Size<i32, Logical>) {

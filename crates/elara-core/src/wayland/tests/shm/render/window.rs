@@ -19,6 +19,7 @@ mod installed_client;
 mod interaction;
 mod keyboard;
 mod layer;
+mod layout;
 mod minimize;
 mod mode;
 mod output;

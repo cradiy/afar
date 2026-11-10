@@ -1,12 +1,19 @@
 use elara_core::wayland::{
-    KeyboardWindowOperation, OperationOutcome, WaylandServer, WindowId, WindowMode, WindowOperation,
+    KeyboardWindowOperation, LayoutError, OperationError, OperationOutcome, WaylandServer,
+    WindowId, WindowMode, WindowOperation, WindowPlacement,
 };
 use smithay::{
     backend::input::InputTime,
     reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
     utils::{Logical, Point, Rectangle, Size},
 };
-use std::{cell::RefCell, io, os::fd::BorrowedFd, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    io,
+    os::fd::BorrowedFd,
+    rc::Rc,
+};
 
 use crate::config::{Pointer, Settings};
 
@@ -111,43 +118,58 @@ impl FloatingPolicy {
             self.recovery.clear();
             return;
         };
-        let pending: Vec<_> = server
-            .mapped_windows()
-            .filter(|window| {
+        let mut next_mapping = self.last_mapping;
+        let mut focus = Vec::new();
+        let result = server.arrange_windows(|view| {
+            let mut placements = Vec::new();
+            let mut staged = HashMap::new();
+            let bounds = view.work_area().unwrap();
+            for window in view.windows().filter(|window| {
                 window.mapping_order().unwrap() > self.last_mapping || window.location().is_none()
-            })
-            .map(|window| {
-                (
-                    window.mapping_order().unwrap(),
-                    window.id().clone(),
-                    window.geometry().unwrap().size,
-                )
-            })
-            .collect();
-        for (mapping, id, size) in pending {
-            self.last_mapping = self.last_mapping.max(mapping);
-            if server.window(&id).unwrap().location().is_none() {
-                let reference = server
-                    .window(&id)
-                    .unwrap()
-                    .parent()
-                    .and_then(|parent| {
-                        let parent = server.window(parent).unwrap();
-                        Some(Rectangle::new(parent.location()?, parent.geometry()?.size))
-                    })
-                    .unwrap_or(bounds);
-                let requested = (
-                    i64::from(reference.loc.x)
-                        + (i64::from(reference.size.w) - i64::from(size.w)).div_euclid(2),
-                    i64::from(reference.loc.y)
-                        + (i64::from(reference.size.h) - i64::from(size.h)).div_euclid(2),
-                )
-                    .into();
-                server.place_window(&id, reachable_position(bounds, size, requested));
+            }) {
+                next_mapping = next_mapping.max(window.mapping_order().unwrap());
+                if window.location().is_none() {
+                    let size = window.geometry().unwrap().size;
+                    let reference = window
+                        .parent()
+                        .and_then(|parent| view.window(parent))
+                        .and_then(|parent| {
+                            let location = parent
+                                .location()
+                                .or_else(|| staged.get(parent.id()).copied())?;
+                            Some(Rectangle::new(location, parent.geometry()?.size))
+                        })
+                        .unwrap_or(bounds);
+                    let requested = (
+                        i64::from(reference.loc.x)
+                            + (i64::from(reference.size.w) - i64::from(size.w)).div_euclid(2),
+                        i64::from(reference.loc.y)
+                            + (i64::from(reference.size.h) - i64::from(size.h)).div_euclid(2),
+                    )
+                        .into();
+                    let location = reachable_position(bounds, size, requested);
+                    staged.insert(
+                        window.id(),
+                        window.location_for_placement(location).unwrap(),
+                    );
+                    placements.push(WindowPlacement {
+                        target: window.mapping().unwrap(),
+                        location,
+                        size: None,
+                    });
+                }
+                if active && !window.is_minimized() {
+                    focus.push(window.id().clone());
+                }
             }
-            if active && !server.window(&id).unwrap().is_minimized() {
-                commands::execute(server, Command::Focus(id));
-            }
+            placements
+        });
+        if !accepted_layout(result) {
+            return;
+        }
+        self.last_mapping = next_mapping;
+        for id in focus {
+            commands::execute(server, Command::Focus(id));
         }
         if self.bounds != Some(bounds) {
             self.bounds = Some(bounds);
@@ -199,35 +221,45 @@ impl FloatingPolicy {
         if self.recovery.is_empty() || server.window_interacting() {
             return;
         }
-        let Some(bounds) = server.output_work_area() else {
-            return;
-        };
-        self.recovery.retain(|id| {
-            let Some(window) = server
-                .window(id)
-                .filter(|window| window.is_mapped() && window.location().is_some())
-            else {
-                return false;
+        let mut completed = HashSet::new();
+        let result = server.arrange_windows(|view| {
+            let Some(bounds) = view.work_area() else {
+                return Vec::new();
             };
-            if window.is_minimized()
-                || window.mode() != WindowMode::Floating
-                || window.is_resizing()
-                || window.is_changing_mode()
-            {
-                return true;
+            let mut placements = Vec::new();
+            for id in &self.recovery {
+                let Some(window) = view.window(id).filter(|window| window.location().is_some())
+                else {
+                    completed.insert(id.clone());
+                    continue;
+                };
+                if window.is_minimized()
+                    || window.mode() != WindowMode::Floating
+                    || window.is_resizing()
+                    || window.is_changing_mode()
+                {
+                    continue;
+                }
+                let current = window.location().unwrap();
+                let position = reachable_position(
+                    bounds,
+                    window.geometry().unwrap().size,
+                    (i64::from(current.x), i64::from(current.y)).into(),
+                );
+                if position != current {
+                    placements.push(WindowPlacement {
+                        target: window.mapping().unwrap(),
+                        location: position,
+                        size: None,
+                    });
+                }
+                completed.insert(id.clone());
             }
-            let current = window.location().unwrap();
-            let size = window.geometry().unwrap().size;
-            let position = reachable_position(
-                bounds,
-                size,
-                (i64::from(current.x), i64::from(current.y)).into(),
-            );
-            if position != current {
-                commands::execute(server, Command::Move(id.clone(), position));
-            }
-            false
+            placements
         });
+        if accepted_layout(result) {
+            self.recovery.retain(|id| !completed.contains(id));
+        }
     }
 
     fn maximize_top_drop(&mut self, server: &mut WaylandServer) {
@@ -400,6 +432,14 @@ impl FloatingPolicy {
         changed |= self.switching.refresh(server, &self.shortcuts);
         changed |= self.apply_configuration(server)?;
         Ok(changed)
+    }
+}
+
+fn accepted_layout(result: Result<OperationOutcome, LayoutError>) -> bool {
+    match result {
+        Ok(_) => true,
+        Err(LayoutError::Operation(OperationError::Locked | OperationError::Busy)) => false,
+        Err(error) => panic!("Invalid built-in floating layout proposal: {error}"),
     }
 }
 
