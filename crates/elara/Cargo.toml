@@ -20,6 +20,7 @@ required-features = ["direct-runtime-tests"]
 
 [dependencies]
 elara-core = { path = "../elara-core" }
+elara-control = { path = "../elara-control" }
 clap.workspace = true
 calloop.workspace = true
 rustix.workspace = true

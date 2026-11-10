@@ -37,6 +37,7 @@ impl DesktopService {
         server: &mut WaylandServer,
         executable: &Path,
         kind: ServiceKind,
+        control_socket: &Path,
     ) -> io::Result<(Self, OwnedFd)> {
         let (server_socket, socket) = UnixStream::pair()?;
         match kind {
@@ -48,6 +49,7 @@ impl DesktopService {
             .stdin(Stdio::from(OwnedFd::from(socket)))
             .stdout(Stdio::from(io::stderr()))
             .env("WAYLAND_SOCKET", "0")
+            .env("ELARA_CONTROL_SOCKET", control_socket)
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("DISPLAY")
             .process_group(0)
@@ -110,6 +112,7 @@ mod tests {
              test \"$WAYLAND_SOCKET\" = 0 || exit 1\n\
              test -S /proc/$$/fd/0 || exit 2\n\
              test -z \"${DISPLAY+x}${WAYLAND_DISPLAY+x}\" || exit 3\n\
+             printf '%s' \"$ELARA_CONTROL_SOCKET\" > \"$0.control\"\n\
              sleep 60 &\n\
              echo $! > \"$0.engine\"\n\
              exit 23\n",
@@ -117,8 +120,13 @@ mod tests {
         .unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
         let mut server = WaylandServer::new().unwrap();
-        let (mut process, fd) =
-            DesktopService::spawn(&mut server, &executable, ServiceKind::InputMethod).unwrap();
+        let (mut process, fd) = DesktopService::spawn(
+            &mut server,
+            &executable,
+            ServiceKind::InputMethod,
+            &directory.path().join("control.sock"),
+        )
+        .unwrap();
         let mut event_loop = EventLoop::<DesktopService>::try_new().unwrap();
         event_loop
             .handle()
@@ -133,6 +141,10 @@ mod tests {
         event_loop
             .dispatch(Duration::from_secs(2), &mut process)
             .unwrap();
+        assert_eq!(
+            fs::read_to_string(executable.with_extension("control")).unwrap(),
+            directory.path().join("control.sock").to_str().unwrap()
+        );
         assert!(
             process.child.is_none(),
             "pidfd must report the service exit"
@@ -167,8 +179,13 @@ mod tests {
         fs::write(&executable, "#!/bin/sh\nexec sleep 60\n").unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
         let mut server = WaylandServer::new().unwrap();
-        let (process, fd) =
-            DesktopService::spawn(&mut server, &executable, ServiceKind::InputMethod).unwrap();
+        let (process, fd) = DesktopService::spawn(
+            &mut server,
+            &executable,
+            ServiceKind::InputMethod,
+            &directory.path().join("control.sock"),
+        )
+        .unwrap();
         let pid = Pid::from_raw(process.child.as_ref().unwrap().id() as i32).unwrap();
         drop(process);
         let mut descriptors = [PollFd::new(&fd, PollFlags::IN)];

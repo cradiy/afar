@@ -983,6 +983,19 @@ fn main() {
     println!(
         "native session: trusted layer shell, FIFO refresh gates, timed single-pixel content, alpha blending and output capture pixels, cursor options, presentation timestamps and remapping passed"
     );
+    let control_socket = elara_control::select_endpoint(
+        None,
+        None,
+        std::env::var_os("XDG_RUNTIME_DIR").map(Into::into),
+    )
+    .unwrap();
+    let hello = elara_control::Client::connect(&control_socket)
+        .unwrap()
+        .hello()
+        .unwrap();
+    assert_eq!(hello.backend, elara_control::Backend::Direct);
+    assert!(hello.actions.is_empty());
+    println!("native session: default control endpoint discovery and direct-backend hello passed");
     if std::env::var("ELARA_NATIVE_REVIEW").as_deref() == Ok("1") {
         native_client::run(&wayland_socket, directory.path());
         shutdown(&mut child, broker, &wayland_socket, &error_path);
@@ -1421,6 +1434,12 @@ fn shutdown(
     wayland_socket: &std::path::Path,
     error_path: &std::path::Path,
 ) {
+    let control_socket = elara_control::select_endpoint(
+        None,
+        None,
+        std::env::var_os("XDG_RUNTIME_DIR").map(Into::into),
+    )
+    .unwrap();
     rustix::process::kill_process(
         rustix::process::Pid::from_raw(child.0.id() as i32).unwrap(),
         rustix::process::Signal::TERM,
@@ -1464,6 +1483,14 @@ fn shutdown(
     assert!(
         !wayland_socket.exists(),
         "session retained its listening socket"
+    );
+    assert!(
+        !control_socket.exists(),
+        "session retained its control socket"
+    );
+    assert!(
+        !control_socket.parent().unwrap().exists(),
+        "session retained its control directory"
     );
     broker.join().unwrap();
     println!(

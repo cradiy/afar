@@ -7,12 +7,17 @@ mod commands;
 #[path = "../src/config/mod.rs"]
 #[allow(dead_code, unused_imports)]
 mod config;
+#[path = "../src/control.rs"]
+#[allow(dead_code)]
+mod control;
 #[path = "../src/policy/mod.rs"]
 #[allow(dead_code, unused_imports)]
 mod policy;
 #[path = "../src/services.rs"]
 #[allow(unused_imports)]
 mod services;
+#[path = "../src/startup.rs"]
+mod startup;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -60,6 +65,7 @@ mod session {
             failure: None,
             paced_callbacks: Vec::new(),
             closing: false,
+            control_token: None,
             host_focused: false,
             host_cursor: None,
             policy,

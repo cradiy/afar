@@ -1,4 +1,4 @@
-use std::{io, mem::ManuallyDrop, path::PathBuf, process::Stdio, time::Duration};
+use std::{io, mem::ManuallyDrop, process::Stdio, time::Duration};
 
 use calloop::{
     Dispatcher, EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction, RegistrationToken,
@@ -53,6 +53,7 @@ struct Session {
     failure: Option<Box<dyn std::error::Error>>,
     paced_callbacks: Vec<FrameCallbacks>,
     closing: bool,
+    control_token: Option<RegistrationToken>,
     host_focused: bool,
     host_cursor: Option<CursorImage>,
     configuration: Dispatcher<'static, crate::config::reload::ReloadSource, Self>,
@@ -64,13 +65,16 @@ struct Session {
     output: NestedOutput,
 }
 
-pub(super) fn run(
-    socket: PathBuf,
-    input_method: Option<PathBuf>,
-    shell: Option<PathBuf>,
-    xwayland: bool,
-    configuration: crate::config::Startup,
-) -> Result<()> {
+pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
+    let crate::startup::SessionOptions {
+        socket,
+        input_method,
+        shell,
+        xwayland,
+        configuration,
+        control,
+    } = options;
+    let control_path = control.path().to_owned();
     let crate::config::Startup {
         settings,
         selection,
@@ -82,12 +86,22 @@ pub(super) fn run(
     let mut source = WaylandSource::bind_absolute(server, socket.clone())?;
     let input_method = input_method
         .map(|executable| {
-            DesktopService::spawn(source.server_mut(), &executable, ServiceKind::InputMethod)
+            DesktopService::spawn(
+                source.server_mut(),
+                &executable,
+                ServiceKind::InputMethod,
+                &control_path,
+            )
         })
         .transpose()?;
     let shell = shell
         .map(|executable| {
-            DesktopService::spawn(source.server_mut(), &executable, ServiceKind::Shell)
+            DesktopService::spawn(
+                source.server_mut(),
+                &executable,
+                ServiceKind::Shell,
+                &control_path,
+            )
         })
         .transpose()?;
     // The service has its original signal mask; graphics workers inherit ours.
@@ -137,6 +151,7 @@ pub(super) fn run(
     }
     let mut event_loop = EventLoop::<Session>::try_new()?;
     let handle = event_loop.handle();
+    let control_token = control.register(&handle, elara_control::Backend::Nested)?;
     let input_method = if let Some((process, fd)) = input_method {
         handle
             .insert_source(
@@ -277,6 +292,7 @@ pub(super) fn run(
         failure: None,
         paced_callbacks: Vec::new(),
         closing: false,
+        control_token: Some(control_token),
         host_focused: false,
         host_cursor: None,
         policy,
@@ -288,6 +304,7 @@ pub(super) fn run(
     };
     session.redraw();
     println!("WAYLAND_DISPLAY={}", socket.display());
+    println!("ELARA_CONTROL_SOCKET={}", control_path.display());
     let result = event_loop.run(None, &mut session, |_| {});
     session.close();
     let retirement = session.retire_frame();
@@ -327,6 +344,9 @@ impl Session {
 
     fn close(&mut self) {
         self.closing = true;
+        if let Some(token) = self.control_token.take() {
+            self.handle.remove(token);
+        }
         self.schedule.close();
         self.signal.stop();
     }

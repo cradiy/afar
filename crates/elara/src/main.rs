@@ -4,11 +4,13 @@ use clap::Parser;
 
 mod commands;
 mod config;
+mod control;
 mod cursor;
 mod direct;
 mod policy;
 mod services;
 mod session;
+mod startup;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -42,6 +44,10 @@ struct Arguments {
     /// Absolute path of the Wayland listening socket
     #[arg(long)]
     socket: Option<PathBuf>,
+
+    /// Absolute automation socket path (otherwise created under XDG_RUNTIME_DIR)
+    #[arg(long)]
+    control_socket: Option<PathBuf>,
 
     /// Input method executable, connected through a private WAYLAND_SOCKET
     #[arg(long)]
@@ -89,23 +95,18 @@ fn run(arguments: Arguments) -> Result<()> {
         selection,
         settings,
     };
+    let control = control::Startup::bind(arguments.control_socket)?;
+    let options = startup::SessionOptions {
+        socket,
+        input_method: arguments.input_method,
+        shell: arguments.shell,
+        xwayland: arguments.xwayland,
+        configuration,
+        control,
+    };
     match (arguments.drm_device, arguments.connector) {
-        (Some(device), Some(connector)) => direct::run(
-            socket,
-            arguments.input_method,
-            arguments.shell,
-            arguments.xwayland,
-            device,
-            connector,
-            configuration,
-        ),
-        (None, None) => session::run(
-            socket,
-            arguments.input_method,
-            arguments.shell,
-            arguments.xwayland,
-            configuration,
-        ),
+        (Some(device), Some(connector)) => direct::run(options, device, connector),
+        (None, None) => session::run(options),
         _ => unreachable!("clap requires the DRM device and connector together"),
     }
 }

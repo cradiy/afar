@@ -1,0 +1,26 @@
+[package]
+name = "elara-control"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "elara-ctl"
+path = "src/main.rs"
+
+[dependencies]
+calloop.workspace = true
+clap.workspace = true
+getrandom.workspace = true
+log.workspace = true
+env_logger.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,45 @@
+use std::{path::PathBuf, process::ExitCode};
+
+use clap::{Parser, Subcommand};
+use elara_control::{Client, select_endpoint};
+
+#[derive(Parser)]
+#[command(version, about = "Inspect an Elara control session")]
+struct Arguments {
+    #[arg(long)]
+    socket: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    Hello,
+}
+
+fn main() -> ExitCode {
+    let arguments = Arguments::parse();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
+        .format_timestamp(None)
+        .init();
+    match run(arguments) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            log::error!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
+    let path = select_endpoint(
+        arguments.socket,
+        std::env::var_os("ELARA_CONTROL_SOCKET").map(Into::into),
+        std::env::var_os("XDG_RUNTIME_DIR").map(Into::into),
+    )?;
+    let mut client = Client::connect(&path)?;
+    match arguments.command {
+        Command::Hello => println!("{}", serde_json::to_string(&client.hello()?)?),
+    }
+    Ok(())
+}

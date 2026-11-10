@@ -92,18 +92,24 @@ struct Session {
     pointer_initialized: bool,
     active: bool,
     closing: bool,
+    control_token: Option<RegistrationToken>,
     failure: Option<Box<dyn std::error::Error>>,
 }
 
 pub(super) fn run(
-    socket: PathBuf,
-    input_method: Option<PathBuf>,
-    shell: Option<PathBuf>,
-    xwayland: bool,
+    options: crate::startup::SessionOptions,
     path: PathBuf,
     connector: String,
-    configuration: crate::config::Startup,
 ) -> Result<()> {
+    let crate::startup::SessionOptions {
+        socket,
+        input_method,
+        shell,
+        xwayland,
+        configuration,
+        control,
+    } = options;
+    let control_path = control.path().to_owned();
     let crate::config::Startup {
         settings,
         selection,
@@ -134,12 +140,22 @@ pub(super) fn run(
     let mut source = WaylandSource::bind_absolute(server, socket.clone())?;
     let input_method = input_method
         .map(|executable| {
-            DesktopService::spawn(source.server_mut(), &executable, ServiceKind::InputMethod)
+            DesktopService::spawn(
+                source.server_mut(),
+                &executable,
+                ServiceKind::InputMethod,
+                &control_path,
+            )
         })
         .transpose()?;
     let shell = shell
         .map(|executable| {
-            DesktopService::spawn(source.server_mut(), &executable, ServiceKind::Shell)
+            DesktopService::spawn(
+                source.server_mut(),
+                &executable,
+                ServiceKind::Shell,
+                &control_path,
+            )
         })
         .transpose()?;
     let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP])?;
@@ -155,6 +171,7 @@ pub(super) fn run(
     }
     let mut event_loop = EventLoop::<Session>::try_new()?;
     let handle = event_loop.handle();
+    let control_token = control.register(&handle, elara_control::Backend::Direct)?;
     let (redraw_ping, redraw_source) = make_ping()?;
     let wayland = Dispatcher::new(source, |event, server, session: &mut Session| {
         if session.closing {
@@ -240,6 +257,7 @@ pub(super) fn run(
         pointer_initialized: false,
         active: false,
         closing: false,
+        control_token: Some(control_token),
         failure: None,
     };
     let start = (|| -> Result<()> {
@@ -385,6 +403,7 @@ pub(super) fn run(
     let result = match start {
         Ok(()) => {
             println!("WAYLAND_DISPLAY={}", socket.display());
+            println!("ELARA_CONTROL_SOCKET={}", control_path.display());
             event_loop
                 .run(None, &mut session, |_| {})
                 .map_err(Into::into)
@@ -417,6 +436,9 @@ pub(super) fn run(
 impl Session {
     fn close(&mut self) {
         self.closing = true;
+        if let Some(token) = self.control_token.take() {
+            self.handle.remove(token);
+        }
         self.active = false;
         self.signal.stop();
         self.cancel_cursor_timer();
