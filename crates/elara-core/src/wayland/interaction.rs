@@ -47,7 +47,7 @@ pub(super) struct Interaction {
     start: Point<f64, Logical>,
     initial: Rectangle<i32, Logical>,
     edges: Option<Edges>,
-    restore: Option<super::window_mode::FloatingRestore>,
+    restore: Option<super::window_mode::NormalRestore>,
 }
 
 impl super::Window {
@@ -330,7 +330,7 @@ impl State {
         // A new operation supersedes anchoring from an earlier unfinished commit.
         let window = self.windows.get_mut(&id.surface).unwrap();
         if window.accepts_maximized_move() {
-            interaction.restore = Some(window.floating_restore());
+            interaction.restore = Some(window.normal_restore());
         }
         window.owner_resize = None;
         window.resize = edges.map(|edges| {

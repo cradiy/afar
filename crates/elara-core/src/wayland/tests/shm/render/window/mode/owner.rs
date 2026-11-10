@@ -34,7 +34,7 @@ fn owner_mode_toggles_use_desired_state_and_preserve_the_floating_restore_record
     let (serial, size, _) = latest(&native);
     native.xdg.ack_configure(serial);
     client.sync(&mut server);
-    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Floating);
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Normal);
     assert!(server.window(&id).unwrap().is_changing_mode());
     assert_eq!(
         server.window(&id).unwrap().location(),
@@ -46,7 +46,7 @@ fn owner_mode_toggles_use_desired_state_and_preserve_the_floating_restore_record
     assert_eq!(size, (4, 3));
     assert!(!states.contains(&(xdg_toplevel::State::Maximized as u32)));
     let _restored = commit(&native, &mut client, &mut server, serial, size);
-    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Floating);
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Normal);
     assert!(!server.window(&id).unwrap().is_changing_mode());
     assert_eq!(
         server.window(&id).unwrap().location(),
@@ -63,7 +63,7 @@ fn owner_mode_toggles_use_desired_state_and_preserve_the_floating_restore_record
     let _max_from_full = apply(&native, &id, &mut client, &mut server, ToggleMaximize);
     assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Maximized);
     let _restore = apply(&native, &id, &mut client, &mut server, Restore);
-    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Floating);
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Normal);
     assert_eq!(
         server.window(&id).unwrap().geometry().unwrap().size,
         (4, 3).into()

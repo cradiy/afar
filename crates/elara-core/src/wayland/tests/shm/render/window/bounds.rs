@@ -158,7 +158,7 @@ fn new_bounds_do_not_replace_an_in_flight_mode_size_or_its_commit_barrier() {
     );
     assert_eq!(
         server.window(&id).unwrap().mode(),
-        crate::wayland::WindowMode::Floating
+        crate::wayland::WindowMode::Normal
     );
     native.xdg.ack_configure(serial);
     let old_size = scene::solid(&client, (8, 4), 0xffff0000);

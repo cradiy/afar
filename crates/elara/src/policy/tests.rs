@@ -521,6 +521,36 @@ fn output_recovery_waits_for_grabs_resize_commits_and_floating_restore() {
         server.window(&window.id).unwrap().geometry().unwrap().size,
         (100, 80).into()
     );
+    let target = server.window(&window.id).unwrap().mapping().unwrap();
+    let slot = Rectangle::new((30, 20).into(), (50, 40).into());
+    server
+        .arrange_windows(|_| {
+            vec![WindowPlacement::Tiled {
+                target,
+                geometry: slot,
+            }]
+        })
+        .unwrap();
+    client.sync(&mut server);
+    client.commit(&mut server, &window.surface, (50, 40));
+    output(&mut server, (40, 30), 1.);
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(
+        server.window(&window.id).unwrap().location(),
+        Some(slot.loc),
+        "floating recovery must not take ownership of a tile slot"
+    );
+    let target = server.window(&window.id).unwrap().mapping().unwrap();
+    server
+        .arrange_windows(|_| vec![WindowPlacement::RestoreFloating { target }])
+        .unwrap();
+    client.sync(&mut server);
+    client.commit(&mut server, &window.surface, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(
+        server.window(&window.id).unwrap().location(),
+        Some((0, 0).into())
+    );
 }
 
 #[test]

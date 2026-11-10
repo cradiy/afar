@@ -446,7 +446,7 @@ fn handle(window: &Window) -> String {
 
 fn mode(mode: WindowMode) -> &'static str {
     match mode {
-        WindowMode::Floating => "normal",
+        WindowMode::Normal => "normal",
         WindowMode::Maximized => "maximized",
         WindowMode::Fullscreen => "fullscreen",
     }

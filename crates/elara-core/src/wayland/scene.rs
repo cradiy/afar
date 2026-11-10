@@ -514,8 +514,16 @@ impl State {
     }
 
     pub(super) fn place_window_geometry(&mut self, id: &WindowId, location: Point<i32, Logical>) {
-        self.observe_window(id, super::WindowChange::Geometry);
         self.supersede_interaction(id);
+        self.place_arranged_window_geometry(id, location);
+    }
+
+    pub(super) fn place_arranged_window_geometry(
+        &mut self,
+        id: &WindowId,
+        location: Point<i32, Logical>,
+    ) {
+        self.observe_window(id, super::WindowChange::Geometry);
         let window = self.windows.get_mut(&id.surface).unwrap();
         let inserted = window.location.is_none();
         window.place_mode(location);

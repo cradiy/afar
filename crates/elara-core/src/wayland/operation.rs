@@ -137,7 +137,7 @@ impl WaylandServer {
                 self.set_window_minimized(id, minimized)
             }
             Operation::Move(position) => {
-                if window.mode() != WindowMode::Floating {
+                if window.mode() != WindowMode::Normal || window.tiled.is_some() {
                     return Err(Error::Unsupported);
                 }
                 if window.is_minimized() || window.location.is_none() {
@@ -155,7 +155,7 @@ impl WaylandServer {
                 self.place_window(id, position)
             }
             Operation::Resize(delta) => {
-                if window.mode() != WindowMode::Floating {
+                if window.mode() != WindowMode::Normal || window.tiled.is_some() {
                     return Err(Error::Unsupported);
                 }
                 if window.is_minimized() || window.location.is_none() {

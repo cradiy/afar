@@ -402,7 +402,7 @@ fn maximized_attachments_restore_asynchronously_and_cancel_to_the_original_mode(
         };
         if outcome % 2 == 1 {
             commit(&mut a, &mut server, restore);
-            assert_eq!(server.window(&a.id).unwrap().mode(), WindowMode::Floating);
+            assert_eq!(server.window(&a.id).unwrap().mode(), WindowMode::Normal);
         }
         if outcome < 2 {
             release(&mut server);

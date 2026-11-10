@@ -13,7 +13,7 @@ use super::{Resource, State, WaylandServer, Window, WindowId, WlSurface};
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum WindowMode {
     #[default]
-    Floating,
+    Normal,
     Maximized,
     Fullscreen,
 }
@@ -53,7 +53,7 @@ struct Transition {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct FloatingRestore {
+pub(super) struct NormalRestore {
     location: Option<Point<i32, Logical>>,
     size: Option<Size<i32, Logical>>,
 }
@@ -67,7 +67,7 @@ enum RestoreMove {
     Keyboard {
         delta: Point<i32, Logical>,
     },
-    Cancelled(FloatingRestore),
+    Cancelled(NormalRestore),
 }
 
 #[derive(Debug, Default)]
@@ -76,8 +76,8 @@ pub(super) struct ModeState {
     fullscreen: bool,
     applied: WindowMode,
     area: Option<Rectangle<i32, Logical>>,
-    floating_location: Option<Point<i32, Logical>>,
-    floating_size: Option<Size<i32, Logical>>,
+    normal_location: Option<Point<i32, Logical>>,
+    normal_size: Option<Size<i32, Logical>>,
     transition: Option<Transition>,
     pub(super) backdrop: Option<SolidColorBuffer>,
 }
@@ -94,28 +94,54 @@ impl Window {
     }
 
     pub(super) fn accepts_floating_operation(&self) -> bool {
-        self.mode.applied == WindowMode::Floating && self.mode.transition.is_none()
+        self.tiled.is_none() && self.accepts_normal_operation()
+    }
+
+    pub(super) fn accepts_normal_operation(&self) -> bool {
+        self.mode.applied == WindowMode::Normal && self.mode.transition.is_none()
     }
 
     pub(super) fn accepts_maximized_move(&self) -> bool {
-        self.mode.applied == WindowMode::Maximized && self.mode.transition.is_none()
+        self.tiled.is_none()
+            && self.mode.applied == WindowMode::Maximized
+            && self.mode.transition.is_none()
     }
 
-    pub(super) fn floating_restore(&self) -> FloatingRestore {
-        FloatingRestore {
-            location: self.mode.floating_location,
-            size: self.mode.floating_size,
+    pub(super) fn normal_restore(&self) -> NormalRestore {
+        NormalRestore {
+            location: self.mode.normal_location,
+            size: self.mode.normal_size,
         }
     }
 
+    pub(super) fn normal_geometry(&self) -> Option<Rectangle<i32, Logical>> {
+        if let Some(tiled) = self.tiled {
+            return Some(tiled.geometry);
+        }
+        let (location, size) = if self.accepts_normal_operation() {
+            (
+                self.location?,
+                self.owner_resize
+                    .as_ref()
+                    .map_or_else(|| self.geometry().unwrap().size, |resize| resize.desired),
+            )
+        } else {
+            (
+                self.mode.normal_location.or(self.location)?,
+                self.mode.normal_size?,
+            )
+        };
+        Some(Rectangle::new(location, size))
+    }
+
     pub(super) fn place_mode(&mut self, location: Point<i32, Logical>) {
-        self.mode.floating_location = Some(location);
+        self.mode.normal_location = Some(location);
         self.location = Some(location);
         self.position_mode(self.geometry().unwrap().size);
     }
 
     /// Resolves a proposed placement through the currently applied window mode.
-    /// The requested floating restore position is retained separately on apply.
+    /// The requested normal-mode restore position is retained separately on apply.
     pub fn location_for_placement(
         &self,
         location: Point<i32, Logical>,
@@ -126,11 +152,11 @@ impl Window {
 
     fn mode_location(
         &self,
-        floating: Point<i32, Logical>,
+        normal: Point<i32, Logical>,
         size: Size<i32, Logical>,
     ) -> Point<i32, Logical> {
         match self.mode.applied {
-            WindowMode::Floating => floating,
+            WindowMode::Normal => normal,
             WindowMode::Maximized => self.mode.area.unwrap().loc,
             WindowMode::Fullscreen => {
                 let area = self.mode.area.unwrap();
@@ -142,13 +168,18 @@ impl Window {
     fn position_mode(&mut self, size: Size<i32, Logical>) {
         if let Some(location) = self.location {
             self.location =
-                Some(self.mode_location(self.mode.floating_location.unwrap_or(location), size));
+                Some(self.mode_location(self.mode.normal_location.unwrap_or(location), size));
         }
     }
 
-    fn remember_floating(&mut self, size: Size<i32, Logical>) {
-        self.mode.floating_location = self.location.or(self.mode.floating_location);
-        self.mode.floating_size = Some(size);
+    fn remember_normal(&mut self, size: Size<i32, Logical>) {
+        if let Some(tiled) = &self.tiled {
+            self.mode.normal_location = Some(tiled.geometry.loc);
+            self.mode.normal_size = Some(tiled.geometry.size);
+        } else {
+            self.mode.normal_location = self.location.or(self.mode.normal_location);
+            self.mode.normal_size = Some(size);
+        }
     }
 }
 
@@ -169,7 +200,7 @@ impl WaylandServer {
             let size = target.area.map(|area| area.size).or_else(|| {
                 window
                     .mode
-                    .floating_size
+                    .normal_size
                     .map(|size| window.size_constraints().constrain(size))
             });
             return Some(WindowPending {
@@ -252,6 +283,7 @@ impl State {
         let Some(window) = self.windows.get(&id) else {
             return;
         };
+        let normal = window.normal_geometry();
         let window_id = window.id.clone();
         self.supersede_interaction(&window_id);
         let window = self.windows.get_mut(&id).unwrap();
@@ -261,7 +293,7 @@ impl State {
         if let Some(value) = fullscreen {
             window.mode.fullscreen = value && self.output.is_some();
         }
-        self.configure_mode(&id, reply);
+        self.configure_mode(&id, reply, normal);
     }
 
     fn mode_target(&self, window: &Window) -> Target {
@@ -286,11 +318,11 @@ impl State {
         } else if window.mode.maximized {
             WindowMode::Maximized
         } else {
-            WindowMode::Floating
+            WindowMode::Normal
         };
         Target {
             mode,
-            area: if mode == WindowMode::Floating {
+            area: if mode == WindowMode::Normal {
                 None
             } else {
                 area
@@ -298,7 +330,12 @@ impl State {
         }
     }
 
-    fn configure_mode(&mut self, id: &super::ObjectId, reply: bool) {
+    fn configure_mode(
+        &mut self,
+        id: &super::ObjectId,
+        reply: bool,
+        normal: Option<Rectangle<i32, Logical>>,
+    ) {
         self.observe_surface(id, super::WindowChange::Geometry);
         let window = &self.windows[id];
         let target = self.mode_target(window);
@@ -327,28 +364,37 @@ impl State {
             area: window.mode.area,
         };
         if target != applied || window.mode.transition.is_some() {
-            if window.mode.applied == WindowMode::Floating
+            if window.mode.applied == WindowMode::Normal
                 && window.mode.transition.is_none()
                 && window.mapped
             {
-                window.remember_floating(window.geometry().unwrap().size);
+                if let Some(normal) = normal {
+                    window.mode.normal_location = Some(normal.loc);
+                    window.mode.normal_size = Some(normal.size);
+                } else {
+                    window.remember_normal(window.geometry().unwrap().size);
+                }
             }
             let size = match target.area {
                 Some(area) => area.size,
                 None => window
                     .mode
-                    .floating_size
+                    .normal_size
                     .map(|size| window.size_constraints().constrain(size))
                     .unwrap_or_else(|| (0, 0).into()),
             };
             native.with_pending_state(|state| {
+                super::layout::set_tiled_states(
+                    state,
+                    mode == WindowMode::Normal && window.tiled.is_some(),
+                );
                 state.states.unset(xdg_toplevel::State::Maximized);
                 state.states.unset(xdg_toplevel::State::Fullscreen);
                 state.states.unset(xdg_toplevel::State::Resizing);
                 match mode {
                     WindowMode::Maximized => state.states.set(xdg_toplevel::State::Maximized),
                     WindowMode::Fullscreen => state.states.set(xdg_toplevel::State::Fullscreen),
-                    WindowMode::Floating => false,
+                    WindowMode::Normal => false,
                 };
                 state.fullscreen_output = None;
                 state.size = Some(size);
@@ -391,7 +437,7 @@ impl State {
         else {
             return;
         };
-        let (serial, configured_size, maximized, fullscreen) =
+        let (serial, configured_size, maximized, fullscreen, tiled) =
             window.native().unwrap().with_cached_state(|state| {
                 let configure = state
                     .last_acked
@@ -408,6 +454,10 @@ impl State {
                         .state
                         .states
                         .contains(xdg_toplevel::State::Fullscreen),
+                    configure
+                        .state
+                        .states
+                        .contains(xdg_toplevel::State::TiledLeft),
                 )
             });
         let geometry = window.geometry().unwrap();
@@ -421,8 +471,12 @@ impl State {
             );
             return;
         }
-        if window.mode.applied == WindowMode::Floating && !maximized && !fullscreen {
-            window.remember_floating(geometry.size);
+        if window.mode.applied == WindowMode::Normal
+            && tiled == window.tiled.is_some()
+            && !maximized
+            && !fullscreen
+        {
+            window.remember_normal(geometry.size);
         }
         let applies = window
             .mode
@@ -482,9 +536,9 @@ impl State {
             self.commit_restored_move(&id, Rectangle::new(location, geometry.size), start);
         }
         if applies {
-            self.configure_mode(&root.id(), false);
+            self.configure_mode(&root.id(), false, None);
             if let Some(RestoreMove::Cancelled(original)) = restore_move {
-                self.restore_floating_record(&root.id(), original);
+                self.restore_normal_record(&root.id(), original);
             }
             self.refresh_managed_toplevel(&root.id());
         }
@@ -511,7 +565,7 @@ impl State {
         window.mode.fullscreen = false;
         // Continue the admitted operation without superseding it. Pointer motion
         // also enters here while its grab holds the pointer lock.
-        self.configure_mode(&id.surface, false);
+        self.configure_mode(&id.surface, false, None);
         self.windows
             .get_mut(&id.surface)
             .unwrap()
@@ -588,13 +642,13 @@ impl State {
         }
     }
 
-    fn restore_floating_record(&mut self, id: &super::ObjectId, original: FloatingRestore) {
+    fn restore_normal_record(&mut self, id: &super::ObjectId, original: NormalRestore) {
         let window = self.windows.get_mut(id).unwrap();
-        window.mode.floating_location = original.location;
-        window.mode.floating_size = original.size;
+        window.mode.normal_location = original.location;
+        window.mode.normal_size = original.size;
     }
 
-    pub(super) fn cancel_restored_move(&mut self, id: &WindowId, original: FloatingRestore) {
+    pub(super) fn cancel_restored_move(&mut self, id: &WindowId, original: NormalRestore) {
         let native = self.window(id).unwrap().native().unwrap().clone();
         self.request_mode(native, Some(true), Some(false), false);
         if let Some(transition) = self
@@ -604,13 +658,13 @@ impl State {
             .mode
             .transition
             .as_mut()
-            && transition.target.mode == WindowMode::Floating
+            && transition.target.mode == WindowMode::Normal
         {
             // The already-sent restore configure still needs a commit. Preserve
-            // the original floating record after queuing the maximized reply.
+            // the original normal-mode record after queuing the maximized reply.
             transition.restore_move = Some(RestoreMove::Cancelled(original));
         } else {
-            self.restore_floating_record(&id.surface, original);
+            self.restore_normal_record(&id.surface, original);
         }
     }
 
@@ -622,7 +676,7 @@ impl State {
             {
                 backdrop.resize(output.configuration.bounds().size.to_i32_ceil());
             }
-            self.configure_mode(&id, false);
+            self.configure_mode(&id, false, None);
         }
     }
 
@@ -632,28 +686,28 @@ impl State {
         for id in ids {
             let window = self.windows.get_mut(&id).unwrap();
             let mode = &mut window.mode;
-            if mode.applied == WindowMode::Floating && mode.transition.is_none() {
-                self.configure_mode(&id, false);
+            if mode.applied == WindowMode::Normal && mode.transition.is_none() {
+                self.configure_mode(&id, false, None);
                 continue;
             }
             mode.maximized = false;
             mode.fullscreen = false;
-            mode.applied = WindowMode::Floating;
+            mode.applied = WindowMode::Normal;
             mode.area = None;
             mode.backdrop = None;
-            // A fresh floating configure is a barrier against old output plans.
+            // A fresh normal configure is a barrier against old output plans.
             mode.transition = Some(Transition {
                 target: Target {
-                    mode: WindowMode::Floating,
+                    mode: WindowMode::Normal,
                     area: None,
                 },
                 first: None,
                 restore_move: None,
             });
             if window.location.is_some() {
-                window.location = window.mode.floating_location.or(window.location);
+                window.location = window.mode.normal_location.or(window.location);
             }
-            self.configure_mode(&id, false);
+            self.configure_mode(&id, false, None);
         }
     }
 }

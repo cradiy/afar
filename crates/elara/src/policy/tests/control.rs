@@ -459,7 +459,7 @@ fn control_navigation_minimization_and_mode_setters_share_committed_state_and_po
     .unwrap();
     client.sync(&mut server);
     client.commit(&mut server, &b.surface, (100, 80));
-    assert_eq!(server.window(&b.id).unwrap().mode(), WindowMode::Floating);
+    assert_eq!(server.window(&b.id).unwrap().mode(), WindowMode::Normal);
     let before = read(&mut observations, &mut server, &policy, &reload);
     for _ in 0..2 {
         let close = invoke(

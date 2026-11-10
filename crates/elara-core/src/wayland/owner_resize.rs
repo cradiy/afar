@@ -1,4 +1,7 @@
-use smithay::utils::{Logical, Point, Serial, Size};
+use smithay::{
+    reexports::wayland_protocols::xdg::shell::server::xdg_toplevel,
+    utils::{Logical, Point, Serial, Size},
+};
 
 use super::{Resource, State, WaylandServer, WindowId, WlSurface};
 
@@ -7,6 +10,8 @@ pub(super) struct OwnerResize {
     serial: Serial,
     sent: Size<i32, Logical>,
     pub(super) desired: Size<i32, Logical>,
+    sent_tiled: bool,
+    desired_tiled: bool,
 }
 
 fn adjusted(size: Size<i32, Logical>, delta: Point<i32, Logical>) -> Size<i32, Logical> {
@@ -85,12 +90,26 @@ impl WaylandServer {
         base: Size<i32, Logical>,
         size: Size<i32, Logical>,
     ) -> bool {
-        if size == base {
-            return false;
-        }
-        if self.window(id).unwrap().x11().is_some() {
-            self.configure_window(id, size);
+        let window = self.window(id).unwrap();
+        let tiled = window.tiled.is_some();
+        if window.x11().is_some() {
+            if size == base {
+                return false;
+            }
+            self.configure_normal_window(id, size);
             return true;
+        }
+        let native = window.native().unwrap();
+        let previous_tiled = window.owner_resize.as_ref().map_or_else(
+            || {
+                native.with_pending_state(|state| {
+                    state.states.contains(xdg_toplevel::State::TiledLeft)
+                })
+            },
+            |resize| resize.desired_tiled,
+        );
+        if size == base && tiled == previous_tiled {
+            return false;
         }
         self.state.observe_window(id, super::WindowChange::Geometry);
         if let Some(resize) = &mut self
@@ -101,9 +120,10 @@ impl WaylandServer {
             .owner_resize
         {
             resize.desired = size;
+            resize.desired_tiled = tiled;
         } else {
             let serial = self
-                .configure_window(id, size)
+                .configure_normal_window(id, size)
                 .expect("placed native window has an initial configure");
             self.state
                 .windows
@@ -113,6 +133,8 @@ impl WaylandServer {
                 serial,
                 sent: size,
                 desired: size,
+                sent_tiled: tiled,
+                desired_tiled: tiled,
             });
         }
         true
@@ -136,19 +158,24 @@ impl State {
         }
         self.placement_update = true;
         let resize = window.owner_resize.take().unwrap();
-        if resize.desired == resize.sent {
+        if resize.desired == resize.sent && resize.desired_tiled == resize.sent_tiled {
             return;
         }
         let size = window.size_constraints().constrain(resize.desired);
-        if size == window.geometry().unwrap().size {
+        if size == window.geometry().unwrap().size && resize.desired_tiled == resize.sent_tiled {
             return;
         }
         let native = window.native().unwrap();
-        native.with_pending_state(|state| state.size = Some(size));
+        native.with_pending_state(|state| {
+            super::layout::set_tiled_states(state, resize.desired_tiled);
+            state.size = Some(size);
+        });
         window.owner_resize = Some(OwnerResize {
             serial: native.send_configure(),
             sent: size,
             desired: size,
+            sent_tiled: resize.desired_tiled,
+            desired_tiled: resize.desired_tiled,
         });
     }
 }

@@ -21,7 +21,12 @@ pub(super) fn assert_capabilities(bytes: &[u8]) {
     );
 }
 
-fn output(server: &mut WaylandServer, size: (i32, i32), scale: f64, location: (i32, i32)) {
+pub(super) fn output(
+    server: &mut WaylandServer,
+    size: (i32, i32),
+    scale: f64,
+    location: (i32, i32),
+) {
     let configuration = OutputConfiguration {
         refresh_millihertz: 0,
         size: size.into(),
@@ -107,7 +112,7 @@ fn maximize_fullscreen_and_restore_apply_only_the_committed_configuration() {
     assert!(states.contains(&(xdg_toplevel::State::Maximized as u32)));
     native.xdg.ack_configure(serial);
     client.sync(&mut server);
-    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Floating);
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Normal);
     assert_eq!(
         server.window(&id).unwrap().location(),
         Some((20, 30).into())
@@ -146,7 +151,7 @@ fn maximize_fullscreen_and_restore_apply_only_the_committed_configuration() {
     let (serial, size, _) = latest(&native);
     assert_eq!(size, (4, 3));
     let _restored = commit(&native, &mut client, &mut server, serial, size);
-    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Floating);
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Normal);
     assert_eq!(
         server.window(&id).unwrap().location(),
         Some((20, 30).into())
@@ -192,6 +197,33 @@ fn initial_modes_do_not_admit_windows_and_unknown_restore_size_is_client_chosen(
 }
 
 #[test]
+fn mapped_windows_can_request_maximization_before_their_first_owner_placement() {
+    let mut server = WaylandServer::new().unwrap();
+    output(&mut server, (8, 6), 1., (2, 3));
+    let mut client = TestClient::connect(&mut server);
+    let native = Native::new(&client);
+    let serial = native.initial(&mut client, &mut server);
+    let _first = commit(&native, &mut client, &mut server, serial, (4, 3));
+    let id = native.id(&server, &client);
+    native.top.set_maximized();
+    client.sync(&mut server);
+    let (serial, size, _) = latest(&native);
+    let _max = commit(&native, &mut client, &mut server, serial, size);
+    assert_eq!(server.window(&id).unwrap().location(), None);
+    assert!(server.place_window(&id, (40, 50).into()));
+    assert_eq!(server.window(&id).unwrap().location(), Some((2, 3).into()));
+    native.top.unset_maximized();
+    client.sync(&mut server);
+    let (serial, size, _) = latest(&native);
+    assert_eq!(size, (4, 3));
+    let _restored = commit(&native, &mut client, &mut server, serial, size);
+    assert_eq!(
+        server.window(&id).unwrap().location(),
+        Some((40, 50).into())
+    );
+}
+
+#[test]
 fn delayed_commits_and_coalesced_requests_cannot_apply_future_geometry() {
     let mut server = WaylandServer::new().unwrap();
     output(&mut server, (8, 6), 1.0, (0, 0));
@@ -209,7 +241,7 @@ fn delayed_commits_and_coalesced_requests_cannot_apply_future_geometry() {
     let (max_serial, _, states) = latest(&native);
     assert!(states.contains(&(xdg_toplevel::State::Maximized as u32)));
     let _late = commit(&native, &mut client, &mut server, old.into(), (5, 4));
-    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Floating);
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Normal);
     assert_eq!(
         server.window(&id).unwrap().location(),
         Some((20, 30).into())
@@ -252,20 +284,20 @@ fn output_resize_removal_and_republication_do_not_resurrect_constrained_modes() 
     server.remove_output();
     client.sync(&mut server);
     let restore = latest(&native).0;
-    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Floating);
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Normal);
     assert_eq!(
         server.window(&id).unwrap().location(),
         Some((20, 30).into())
     );
     output(&mut server, (20, 16), 2.0, (10, 20));
     let _stale = commit(&native, &mut client, &mut server, new, (12, 8));
-    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Floating);
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Normal);
     assert_eq!(
         server.window(&id).unwrap().location(),
         Some((20, 30).into())
     );
     let _restored = commit(&native, &mut client, &mut server, restore, (4, 3));
-    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Floating);
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Normal);
     native.top.set_maximized();
     client.sync(&mut server);
     let serial = latest(&native).0;
@@ -289,7 +321,7 @@ fn unmap_and_role_recreation_discard_modes_and_restore_records() {
     native.surface.attach(None, 0, 0);
     native.surface.commit();
     client.sync(&mut server);
-    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Floating);
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Normal);
     let serial = native.initial(&mut client, &mut server);
     assert_eq!(latest(&native).1, (0, 0));
     let _remap = commit(&native, &mut client, &mut server, serial, (3, 2));
@@ -311,7 +343,7 @@ fn unmap_and_role_recreation_discard_modes_and_restore_records() {
             .window(&replacement.id(&server, &client))
             .unwrap()
             .mode(),
-        WindowMode::Floating
+        WindowMode::Normal
     );
 }
 
@@ -644,7 +676,7 @@ fn continuous_output_replacement_preserves_modes_and_pending_configure_ownership
     let (serial, size, _) = latest(&native);
     assert_eq!(size, (4, 3));
     let _restored = commit(&native, &mut client, &mut server, serial, size);
-    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Floating);
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Normal);
     assert_eq!(
         server.window(&id).unwrap().location(),
         Some((20, 30).into())

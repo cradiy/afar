@@ -365,7 +365,7 @@ fn installed_gtk_titlebar_and_resize_handles_drive_window_geometry_and_modes() {
     assert_eq!(server.window(&id).unwrap().location(), Some(moved));
     for target in [
         crate::wayland::WindowMode::Maximized,
-        crate::wayland::WindowMode::Floating,
+        crate::wayland::WindowMode::Normal,
     ] {
         // Start a fresh gesture after GTK's default 400 ms multi-click timeout;
         // the preceding resize and each double-click are independent actions.

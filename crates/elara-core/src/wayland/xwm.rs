@@ -249,6 +249,7 @@ impl XWaylandShellHandler for State {
                 resize: None,
                 owner_resize: None,
                 mode: Default::default(),
+                tiled: None,
                 foreign: None,
                 management: None,
                 visibility: Default::default(),

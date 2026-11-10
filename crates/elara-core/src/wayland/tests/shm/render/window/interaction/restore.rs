@@ -79,7 +79,7 @@ fn maximized_owner_move_waits_for_committed_restore_and_anchors_the_actual_clien
     restored.attach(&native.surface);
     native.surface.commit();
     client.sync(&mut server);
-    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Floating);
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Normal);
     assert_eq!(
         server.window(&id).unwrap().location(),
         Some((23, 22).into())
@@ -220,7 +220,7 @@ fn output_loss_retires_live_restore_capture_and_late_buffer_commits_cannot_repla
             server.window(&id).unwrap().location(),
             Some((10, 10).into())
         );
-        assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Floating);
+        assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Normal);
     }
 }
 
@@ -255,7 +255,7 @@ fn an_initially_maximized_client_can_choose_its_first_floating_size_during_a_mov
     );
     button(&mut server, 0x110, ButtonState::Released);
     let _floating = commit_size(&native, &mut client, &mut server, latest(&native).0, 8, 5);
-    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Floating);
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Normal);
     assert_eq!(
         server.window(&id).unwrap().location(),
         Some((23, 22).into())

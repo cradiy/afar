@@ -27,7 +27,7 @@ fn rapid_mode_restore_keeps_recovery_pending_after_an_older_resize_changes_float
     policy.reconcile_windows(&mut server, true);
     assert_eq!(
         server.window(&window.id).unwrap().mode(),
-        WindowMode::Floating
+        WindowMode::Normal
     );
     assert_eq!(client.probe.sizes.last(), Some(&(600, 400)));
     client.commit(&mut server, &window.surface, (600, 400));
@@ -41,7 +41,7 @@ fn rapid_mode_restore_keeps_recovery_pending_after_an_older_resize_changes_float
     policy.reconcile_windows(&mut server, true);
     assert_eq!(
         server.window(&window.id).unwrap().mode(),
-        WindowMode::Floating
+        WindowMode::Normal
     );
     assert!(!server.window(&window.id).unwrap().is_changing_mode());
     assert_eq!(
@@ -92,7 +92,7 @@ fn keyboard_modes_preserve_maximize_under_fullscreen_and_honor_grabs_and_inhibit
         (&[56, 68][..], WindowMode::Maximized, (600, 400)),
         (&[56, 87][..], WindowMode::Fullscreen, (600, 400)),
         (&[56, 87][..], WindowMode::Maximized, (600, 400)),
-        (&[56, 42, 68][..], WindowMode::Floating, (100, 80)),
+        (&[56, 42, 68][..], WindowMode::Normal, (100, 80)),
     ] {
         chord(&mut server, &mut policy, keys);
         client.sync(&mut server);
@@ -121,10 +121,7 @@ fn keyboard_modes_preserve_maximize_under_fullscreen_and_honor_grabs_and_inhibit
         server.window(&window.id).unwrap().mode(),
         WindowMode::Fullscreen
     );
-    assert_eq!(
-        server.window(&other.id).unwrap().mode(),
-        WindowMode::Floating
-    );
+    assert_eq!(server.window(&other.id).unwrap().mode(), WindowMode::Normal);
     assert_eq!(server.keyboard_focus(), Some(&other.id));
     server.remove_output();
     assert!(!commands::execute(

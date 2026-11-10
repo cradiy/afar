@@ -152,7 +152,7 @@ impl FloatingPolicy {
                         window.id(),
                         window.location_for_placement(location).unwrap(),
                     );
-                    placements.push(WindowPlacement {
+                    placements.push(WindowPlacement::Floating {
                         target: window.mapping().unwrap(),
                         location,
                         size: None,
@@ -234,7 +234,8 @@ impl FloatingPolicy {
                     continue;
                 };
                 if window.is_minimized()
-                    || window.mode() != WindowMode::Floating
+                    || window.tiled_geometry().is_some()
+                    || window.mode() != WindowMode::Normal
                     || window.is_resizing()
                     || window.is_changing_mode()
                 {
@@ -247,7 +248,7 @@ impl FloatingPolicy {
                     (i64::from(current.x), i64::from(current.y)).into(),
                 );
                 if position != current {
-                    placements.push(WindowPlacement {
+                    placements.push(WindowPlacement::Floating {
                         target: window.mapping().unwrap(),
                         location: position,
                         size: None,
@@ -303,7 +304,7 @@ impl FloatingPolicy {
             return;
         };
         let window = server.window(target).unwrap();
-        if window.mode() != WindowMode::Floating || window.is_changing_mode() {
+        if window.mode() != WindowMode::Normal || window.is_changing_mode() {
             return;
         }
         let Some(bounds) = server.output_work_area() else {
@@ -378,7 +379,7 @@ impl FloatingPolicy {
                         continue;
                     }
                     if operation == KeyboardWindowOperation::Move
-                        && server.window(&target).unwrap().mode() == WindowMode::Floating
+                        && server.window(&target).unwrap().mode() == WindowMode::Normal
                         && !server.window(&target).unwrap().is_changing_mode()
                     {
                         let window = server.window(&target).unwrap();

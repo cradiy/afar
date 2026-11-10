@@ -180,7 +180,7 @@ pub(super) fn check(
             .window(&app.owner)
             .unwrap()
             .mode(),
-        WindowMode::Floating
+        WindowMode::Normal
     );
     app.commit(loop_, runtime, (4, 2), wl_shm::Format::Argb8888, 0);
     let location = ((size.w - 4) / 2, (size.h - 2) / 2);

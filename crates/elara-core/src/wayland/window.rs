@@ -65,6 +65,7 @@ pub struct Window {
     pub(super) resize: Option<super::interaction::Resize>,
     pub(super) owner_resize: Option<super::owner_resize::OwnerResize>,
     pub(super) mode: super::window_mode::ModeState,
+    pub(super) tiled: Option<super::layout::TiledPlacement>,
     pub(super) foreign: Option<smithay::wayland::foreign_toplevel_list::ForeignToplevelHandle>,
     pub(super) management: Option<super::toplevel_management::Managed>,
     pub(super) visibility: super::minimize::Visibility,
@@ -204,6 +205,14 @@ impl WaylandServer {
         if !self.window(id)?.accepts_floating_operation() {
             return None;
         }
+        self.configure_normal_window(id, size)
+    }
+
+    pub(super) fn configure_normal_window(
+        &mut self,
+        id: &WindowId,
+        size: Size<i32, Logical>,
+    ) -> Option<Serial> {
         self.state.observe_window(id, super::WindowChange::Geometry);
         self.state.supersede_interaction(id);
         let window = self.window(id).unwrap();
@@ -218,7 +227,10 @@ impl WaylandServer {
             return None;
         }
         let native = window.native().unwrap();
-        native.with_pending_state(|state| state.size = Some(size));
+        native.with_pending_state(|state| {
+            super::layout::set_tiled_states(state, window.tiled.is_some());
+            state.size = Some(size);
+        });
         native
             .is_initial_configure_sent()
             .then(|| native.send_configure())
@@ -420,6 +432,7 @@ impl State {
             window.resize = None;
             window.owner_resize = None;
             window.mode = Default::default();
+            window.tiled = None;
             window.visibility = Default::default();
             let id = window.id.clone();
             let parent = window.parent.take();
@@ -471,6 +484,7 @@ impl XdgShellHandler for State {
                 resize: None,
                 owner_resize: None,
                 mode: Default::default(),
+                tiled: None,
                 foreign: None,
                 management: None,
                 visibility: Default::default(),

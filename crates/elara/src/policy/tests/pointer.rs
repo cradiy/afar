@@ -237,7 +237,7 @@ fn modifier_move_restores_maximized_windows_but_modifier_resize_preserves_their_
     client.sync(&mut server);
     assert_eq!(
         server.window(&window.id).unwrap().mode(),
-        WindowMode::Floating
+        WindowMode::Normal
     );
     assert!(!server.pointer_grabbed());
     assert_eq!(

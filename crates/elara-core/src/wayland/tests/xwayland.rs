@@ -1012,6 +1012,37 @@ fn installed_x11_windows_share_scene_and_retire_each_surface_association() {
         .window(&id)
         .unwrap()
         .size_constraints();
+    {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        let target = server.window(&id).unwrap().mapping().unwrap();
+        assert_eq!(
+            server.arrange_windows(|_| vec![WindowPlacement::Tiled {
+                target,
+                geometry: smithay::utils::Rectangle::new((12, 16).into(), (140, 80).into()),
+            }]),
+            Ok(OperationOutcome::Accepted)
+        );
+        assert!(!server.resize_window(&id, (10, 5).into()));
+        assert!(!server.place_window(&id, (20, 20).into()));
+    }
+    until(&mut loop_, &source, |server| {
+        let _ = scene_pixel(server, &mut renderer);
+        server.window(&id).unwrap().geometry().unwrap().size == (140, 80).into()
+    });
+    {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        let target = server.window(&id).unwrap().mapping().unwrap();
+        assert_eq!(
+            server.arrange_windows(|_| vec![WindowPlacement::RestoreFloating { target }]),
+            Ok(OperationOutcome::Accepted)
+        );
+    }
+    until(&mut loop_, &source, |server| {
+        let _ = scene_pixel(server, &mut renderer);
+        server.window(&id).unwrap().geometry().unwrap().size == (70, 40).into()
+    });
     let child_handle = watcher
         .handles()
         .into_iter()

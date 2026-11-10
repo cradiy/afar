@@ -1,6 +1,10 @@
 use std::{collections::HashSet, fmt};
 
-use smithay::utils::{Logical, Point, Rectangle, Size};
+use smithay::{
+    reexports::wayland_protocols::xdg::shell::server::xdg_toplevel,
+    utils::{Logical, Point, Rectangle, Size},
+    wayland::shell::xdg::ToplevelState,
+};
 
 use super::{
     OperationError, OperationOutcome, Resource, WaylandServer, Window, WindowId, WindowMapping,
@@ -26,10 +30,66 @@ impl LayoutView<'_> {
     }
 }
 
-pub struct WindowPlacement {
-    pub target: WindowMapping,
-    pub location: Point<i32, Logical>,
-    pub size: Option<Size<i32, Logical>>,
+pub enum WindowPlacement {
+    Floating {
+        target: WindowMapping,
+        location: Point<i32, Logical>,
+        size: Option<Size<i32, Logical>>,
+    },
+    Tiled {
+        target: WindowMapping,
+        geometry: Rectangle<i32, Logical>,
+    },
+    RestoreFloating {
+        target: WindowMapping,
+    },
+}
+
+impl WindowPlacement {
+    fn target(&self) -> &WindowMapping {
+        match self {
+            Self::Floating { target, .. }
+            | Self::Tiled { target, .. }
+            | Self::RestoreFloating { target } => target,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TiledPlacement {
+    pub(super) geometry: Rectangle<i32, Logical>,
+    floating: Rectangle<i32, Logical>,
+}
+
+impl Window {
+    /// The accepted tile slot, independent of normal/maximized/fullscreen mode
+    /// and the size of the client's latest committed buffer.
+    pub fn tiled_geometry(&self) -> Option<Rectangle<i32, Logical>> {
+        self.tiled.map(|tiled| tiled.geometry)
+    }
+
+    /// Floating restore intent is saved once when joining a managed arrangement.
+    /// Pending resize commits cannot overwrite it with a tile's buffer dimensions.
+    pub fn floating_geometry(&self) -> Option<Rectangle<i32, Logical>> {
+        self.tiled
+            .map(|tiled| tiled.floating)
+            .or_else(|| self.normal_geometry())
+    }
+}
+
+pub(super) fn set_tiled_states(state: &mut ToplevelState, tiled: bool) {
+    for edge in [
+        xdg_toplevel::State::TiledLeft,
+        xdg_toplevel::State::TiledRight,
+        xdg_toplevel::State::TiledTop,
+        xdg_toplevel::State::TiledBottom,
+    ] {
+        if tiled {
+            state.states.set(edge);
+        } else {
+            state.states.unset(edge);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,7 +118,11 @@ impl From<OperationError> for LayoutError {
 }
 
 struct CheckedPlacement {
-    placement: WindowPlacement,
+    target: WindowMapping,
+    location: Point<i32, Logical>,
+    size: Option<Size<i32, Logical>>,
+    tiled: Option<TiledPlacement>,
+    layout_changed: bool,
     moved: bool,
     inserted: bool,
     size_base: Option<Size<i32, Logical>>,
@@ -81,14 +145,16 @@ impl WaylandServer {
             return Err(OperationError::Locked.into());
         }
         let mut seen = HashSet::with_capacity(placements.len());
+        let mut checked = Vec::with_capacity(placements.len());
         for placement in &placements {
-            if !seen.insert(&placement.target) {
+            let target = placement.target();
+            if !seen.insert(target) {
                 return Err(LayoutError::DuplicateWindow);
             }
             let window = self
-                .window(placement.target.id())
+                .window(target.id())
                 .filter(|window| {
-                    window.mapping_order() == Some(placement.target.sequence)
+                    window.mapping_order() == Some(target.sequence)
                         && window.surface().is_alive()
                         && window
                             .native()
@@ -96,24 +162,61 @@ impl WaylandServer {
                         && window.x11().is_none_or(|window| window.alive())
                 })
                 .ok_or(OperationError::StaleTarget)?;
-            if window.location().is_some() && !window.accepts_floating_operation() {
-                return Err(OperationError::Unsupported.into());
-            }
             if self.state.window_geometry_busy(window.id()) {
                 return Err(OperationError::Busy.into());
             }
+            let (location, size, tiled) = match placement {
+                WindowPlacement::Floating { location, size, .. } => {
+                    if window.tiled.is_some()
+                        || (window.location().is_some() && !window.accepts_normal_operation())
+                    {
+                        return Err(OperationError::Unsupported.into());
+                    }
+                    if window.location() != Some(*location) && window.is_resizing() {
+                        return Err(OperationError::Busy.into());
+                    }
+                    (*location, *size, None)
+                }
+                WindowPlacement::Tiled { geometry, .. } => {
+                    if !window.accepts_normal_operation() || window.parent().is_some() {
+                        return Err(OperationError::Unsupported.into());
+                    }
+                    let floating = window
+                        .floating_geometry()
+                        .ok_or(OperationError::BlockedTarget)?;
+                    (
+                        geometry.loc,
+                        Some(geometry.size),
+                        Some(TiledPlacement {
+                            geometry: *geometry,
+                            floating,
+                        }),
+                    )
+                }
+                WindowPlacement::RestoreFloating { .. } => {
+                    if !window.accepts_normal_operation() {
+                        return Err(OperationError::Unsupported.into());
+                    }
+                    let floating = window
+                        .floating_geometry()
+                        .ok_or(OperationError::BlockedTarget)?;
+                    (
+                        floating.loc,
+                        window
+                            .tiled
+                            .map(|_| window.size_constraints().constrain(floating.size)),
+                        None,
+                    )
+                }
+            };
             if window.location().is_some() && window.is_minimized() {
                 return Err(OperationError::BlockedTarget.into());
             }
-            let moved = window.location() != Some(placement.location);
-            if moved && window.is_resizing() {
-                return Err(OperationError::Busy.into());
-            }
-            if let Some(size) = placement.size {
+            if let Some(size) = size {
                 if size.w <= 0 || size.h <= 0 {
                     return Err(LayoutError::InvalidSize);
                 }
-                if !window.accepts_floating_operation() {
+                if !window.accepts_normal_operation() {
                     return Err(OperationError::Unsupported.into());
                 }
                 if window.is_minimized() {
@@ -123,55 +226,57 @@ impl WaylandServer {
                     return Err(LayoutError::ConstraintConflict);
                 }
             }
-        }
-        drop(seen);
-        let checked: Vec<_> = placements
-            .into_iter()
-            .map(|placement| {
-                let window = self.window(placement.target.id()).unwrap();
-                let size_base = placement.size.map(|_| {
-                    if let Some(x11) = window.x11() {
-                        x11.last_configure().size
-                    } else {
-                        window.owner_resize.as_ref().map_or_else(
-                            || window.geometry().unwrap().size,
-                            |resize| resize.desired,
-                        )
-                    }
-                });
-                CheckedPlacement {
-                    moved: window.location() != Some(placement.location),
-                    inserted: window.location().is_none(),
-                    placement,
-                    size_base,
+            let size_base = size.map(|_| {
+                if let Some(x11) = window.x11() {
+                    x11.last_configure().size
+                } else {
+                    window
+                        .owner_resize
+                        .as_ref()
+                        .map_or_else(|| window.geometry().unwrap().size, |resize| resize.desired)
                 }
-            })
-            .collect();
-        let mut moved = false;
+            });
+            checked.push(CheckedPlacement {
+                target: target.clone(),
+                location,
+                size,
+                tiled,
+                layout_changed: tiled != window.tiled,
+                moved: window.location() != Some(location),
+                inserted: window.location().is_none(),
+                size_base,
+            });
+        }
+        let mut applied = false;
         let mut resized = false;
         let mut inserted = false;
         for checked in &checked {
-            let id = checked.placement.target.id();
+            let id = checked.target.id();
+            if checked.layout_changed {
+                self.state.observe_window(id, super::WindowChange::Geometry);
+                self.state.windows.get_mut(&id.surface).unwrap().tiled = checked.tiled;
+                applied = true;
+            }
             if checked.moved {
                 self.state
-                    .place_window_geometry(id, checked.placement.location);
-                moved = true;
+                    .place_arranged_window_geometry(id, checked.location);
+                applied = true;
                 inserted |= checked.inserted;
             }
             if let Some(base) = checked.size_base {
-                resized |= self.apply_window_size(id, base, checked.placement.size.unwrap());
+                resized |= self.apply_window_size(id, base, checked.size.unwrap());
             }
         }
         self.state.finish_window_placements(
             checked
                 .iter()
                 .filter(|checked| checked.moved)
-                .map(|checked| checked.placement.target.id()),
+                .map(|checked| checked.target.id()),
             inserted,
         );
         Ok(if resized {
             OperationOutcome::Accepted
-        } else if moved {
+        } else if applied {
             OperationOutcome::Applied
         } else {
             OperationOutcome::Unchanged

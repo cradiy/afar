@@ -42,7 +42,7 @@ fn native_titlebar_drop_maximizes_on_the_logical_output_edge_after_release_and_c
     assert_eq!(server.window(&window.id).unwrap().location(), moved);
     assert_eq!(
         server.window(&window.id).unwrap().mode(),
-        WindowMode::Floating
+        WindowMode::Normal
     );
     client.commit(&mut server, &window.surface, (600, 400));
     policy.reconcile_windows(&mut server, true);
@@ -63,7 +63,7 @@ fn native_titlebar_drop_maximizes_on_the_logical_output_edge_after_release_and_c
     policy.reconcile_windows(&mut server, true);
     assert_eq!(
         server.window(&window.id).unwrap().mode(),
-        WindowMode::Floating
+        WindowMode::Normal
     );
     assert_eq!(
         server.window(&window.id).unwrap().location(),
@@ -100,7 +100,7 @@ fn top_edge_requires_a_move_with_real_displacement_and_does_not_capture_resize_o
         assert!(!server.window(&window.id).unwrap().is_changing_mode());
         assert_eq!(
             server.window(&window.id).unwrap().mode(),
-            WindowMode::Floating
+            WindowMode::Normal
         );
     }
 }

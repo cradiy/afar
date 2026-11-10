@@ -82,10 +82,7 @@ fn shell_controls_share_core_activation_and_publish_modes_only_after_acknowledge
     handles[0].set_maximized();
     handles[0].set_maximized();
     watcher.sync(&mut server);
-    assert_eq!(
-        server.window(&first_id).unwrap().mode(),
-        WindowMode::Floating
-    );
+    assert_eq!(server.window(&first_id).unwrap().mode(), WindowMode::Normal);
     assert_eq!(
         snapshot(&handles[0]).states,
         [handle::State::Activated as u32]
@@ -172,10 +169,7 @@ fn shell_controls_share_core_activation_and_publish_modes_only_after_acknowledge
     watcher.sync(&mut server);
     let _unmaximized = apply(&first, &mut app, &mut server, (4, 2));
     watcher.sync(&mut server);
-    assert_eq!(
-        server.window(&first_id).unwrap().mode(),
-        WindowMode::Floating
-    );
+    assert_eq!(server.window(&first_id).unwrap().mode(), WindowMode::Normal);
     handles[0].set_fullscreen(None);
     watcher.sync(&mut server);
     let _fullscreen_again = apply(&first, &mut app, &mut server, (12, 8));
@@ -184,10 +178,7 @@ fn shell_controls_share_core_activation_and_publish_modes_only_after_acknowledge
     watcher.sync(&mut server);
     let _restored = apply(&first, &mut app, &mut server, (4, 2));
     watcher.sync(&mut server);
-    assert_eq!(
-        server.window(&first_id).unwrap().mode(),
-        WindowMode::Floating
-    );
+    assert_eq!(server.window(&first_id).unwrap().mode(), WindowMode::Normal);
     handles[0].close();
     watcher.sync(&mut server);
     app.sync(&mut server);
