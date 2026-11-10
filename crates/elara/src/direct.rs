@@ -93,6 +93,7 @@ struct Session {
     active: bool,
     closing: bool,
     control_token: Option<RegistrationToken>,
+    observations: crate::control::Observations,
     failure: Option<Box<dyn std::error::Error>>,
 }
 
@@ -126,6 +127,7 @@ pub(super) fn run(
     let identity = device::identity(target.dev_id())?;
     let cursor = NativeCursor::load()?;
     let mut server = WaylandServer::new()?;
+    let observations = crate::control::Observations::new(&mut server);
     server.enable_toplevel_drag();
     let bindings = VtBindings::new(server.physical_keyboard_keymap())?;
     server.set_rendering_active(false);
@@ -174,12 +176,7 @@ pub(super) fn run(
     let control_token = control.register(
         &handle,
         elara_control::Backend::Direct,
-        |session: &mut Session| {
-            let source = session.wayland.clone();
-            let source = source.as_source_ref();
-            let configuration = session.configuration.as_source_ref();
-            crate::control::snapshot(source.server(), &session.policy, &configuration)
-        },
+        |request, session: &mut Session| session.control_request(request),
     )?;
     let (redraw_ping, redraw_source) = make_ping()?;
     let wayland = Dispatcher::new(source, |event, server, session: &mut Session| {
@@ -268,6 +265,7 @@ pub(super) fn run(
         active: false,
         closing: false,
         control_token: Some(control_token),
+        observations,
         failure: None,
     };
     let start = (|| -> Result<()> {
@@ -415,7 +413,14 @@ pub(super) fn run(
             println!("WAYLAND_DISPLAY={}", socket.display());
             println!("ELARA_CONTROL_SOCKET={}", control_path.display());
             event_loop
-                .run(None, &mut session, |_| {})
+                .run(None, &mut session, |session| {
+                    let source = session.wayland.clone();
+                    let mut source = source.as_source_mut();
+                    let configuration = session.configuration.as_source_ref();
+                    session
+                        .observations
+                        .sync(source.server_mut(), &session.policy, &configuration);
+                })
                 .map_err(Into::into)
         }
         Err(error) => Err(error),
@@ -444,6 +449,30 @@ pub(super) fn run(
 }
 
 impl Session {
+    fn control_request(&mut self, request: elara_control::Request) -> elara_control::Reply {
+        let source = self.wayland.clone();
+        let mut source = source.as_source_mut();
+        let server = source.server_mut();
+        let processed = {
+            let configuration = self.configuration.as_source_ref();
+            self.observations
+                .begin(request, server, &mut self.policy, &configuration)?
+        };
+        let result = match processed {
+            crate::control::Processed::Snapshot(snapshot) => return Ok(snapshot),
+            crate::control::Processed::Mutation(result) => result,
+        };
+        let output = server.take_output_update();
+        if let Err(error) = self.update(server, false, output) {
+            let message = error.to_string();
+            self.fail(error);
+            return Err(elara_control::Failure::new("internal_error", message));
+        }
+        let configuration = self.configuration.as_source_ref();
+        self.observations.sync(server, &self.policy, &configuration);
+        self.observations.finish(result)
+    }
+
     fn close(&mut self) {
         self.closing = true;
         if let Some(token) = self.control_token.take() {

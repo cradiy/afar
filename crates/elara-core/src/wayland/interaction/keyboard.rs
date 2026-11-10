@@ -53,6 +53,8 @@ impl super::super::WaylandServer {
         {
             return changed;
         }
+        self.state
+            .observe_window(target, super::super::WindowChange::Geometry);
         let interaction = self.state.interaction.as_ref().unwrap();
         let window = self.state.window(target).unwrap();
         let native = window.native().unwrap().clone();

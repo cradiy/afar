@@ -156,6 +156,7 @@ pub(super) fn run(
     queue.roundtrip(state).unwrap();
     let lock = request(state, qh);
     let locked = map(connection, queue, state, qh, lock, restore);
+    control::locked();
     let id = locked.surface.id().protocol_id();
     let keys = state.keys.len();
     marker(if restore.is_some() {

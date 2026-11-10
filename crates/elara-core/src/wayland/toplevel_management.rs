@@ -221,6 +221,7 @@ impl State {
     }
 
     pub(super) fn refresh_managed_toplevel(&mut self, surface: &ObjectId) {
+        self.observe_surface(surface, super::WindowChange::Full);
         let Some(window) = self
             .windows
             .get(surface)

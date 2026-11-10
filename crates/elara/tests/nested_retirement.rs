@@ -33,6 +33,7 @@ mod session {
         let event_loop = EventLoop::<Session>::try_new().unwrap();
         let handle = event_loop.handle();
         let mut server = WaylandServer::new().unwrap();
+        let observations = crate::control::Observations::new(&mut server);
         let policy =
             crate::policy::FloatingPolicy::new(&mut server, crate::config::Settings::defaults())
                 .unwrap();
@@ -66,6 +67,7 @@ mod session {
             paced_callbacks: Vec::new(),
             closing: false,
             control_token: None,
+            observations,
             host_focused: false,
             host_cursor: None,
             policy,

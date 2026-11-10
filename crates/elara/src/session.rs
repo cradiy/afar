@@ -54,6 +54,7 @@ struct Session {
     paced_callbacks: Vec<FrameCallbacks>,
     closing: bool,
     control_token: Option<RegistrationToken>,
+    observations: crate::control::Observations,
     host_focused: bool,
     host_cursor: Option<CursorImage>,
     configuration: Dispatcher<'static, crate::config::reload::ReloadSource, Self>,
@@ -80,6 +81,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
         selection,
     } = configuration;
     let mut server = WaylandServer::new()?;
+    let observations = crate::control::Observations::new(&mut server);
     server.enable_toplevel_drag();
     let policy = crate::policy::FloatingPolicy::new(&mut server, settings)?;
     let repeat_fd = policy.repeat_fd().try_clone_to_owned()?;
@@ -154,12 +156,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
     let control_token = control.register(
         &handle,
         elara_control::Backend::Nested,
-        |session: &mut Session| {
-            let source = session.wayland.clone();
-            let source = source.as_source_ref();
-            let configuration = session.configuration.as_source_ref();
-            crate::control::snapshot(source.server(), &session.policy, &configuration)
-        },
+        |request, session: &mut Session| session.control_request(request),
     )?;
     let input_method = if let Some((process, fd)) = input_method {
         handle
@@ -303,6 +300,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
         paced_callbacks: Vec::new(),
         closing: false,
         control_token: Some(control_token),
+        observations,
         host_focused: false,
         host_cursor: None,
         policy,
@@ -315,7 +313,14 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
     session.redraw();
     println!("WAYLAND_DISPLAY={}", socket.display());
     println!("ELARA_CONTROL_SOCKET={}", control_path.display());
-    let result = event_loop.run(None, &mut session, |_| {});
+    let result = event_loop.run(None, &mut session, |session| {
+        let source = session.wayland.clone();
+        let mut source = source.as_source_mut();
+        let configuration = session.configuration.as_source_ref();
+        session
+            .observations
+            .sync(source.server_mut(), &session.policy, &configuration);
+    });
     session.close();
     let retirement = session.retire_frame();
     if let Err(error) = &retirement {
@@ -346,6 +351,42 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
 }
 
 impl Session {
+    fn control_request(&mut self, request: elara_control::Request) -> elara_control::Reply {
+        let source = self.wayland.clone();
+        let mut source = source.as_source_mut();
+        let server = source.server_mut();
+        let processed = {
+            let configuration = self.configuration.as_source_ref();
+            self.observations
+                .begin(request, server, &mut self.policy, &configuration)?
+        };
+        let result = match processed {
+            crate::control::Processed::Snapshot(snapshot) => return Ok(snapshot),
+            crate::control::Processed::Mutation(result) => result,
+        };
+        let settle = (|| -> Result<()> {
+            if server.take_placement_update() {
+                self.policy.reconcile_windows(server, self.host_focused);
+            }
+            self.policy.dispatch_shortcuts(server)?;
+            self.policy.recover_windows(server);
+            if server.take_output_update() {
+                self.apply_cursor(server);
+                self.redraw();
+            }
+            server.flush()?;
+            Ok(())
+        })();
+        if let Err(error) = settle {
+            let message = error.to_string();
+            self.fail(error);
+            return Err(elara_control::Failure::new("internal_error", message));
+        }
+        let configuration = self.configuration.as_source_ref();
+        self.observations.sync(server, &self.policy, &configuration);
+        self.observations.finish(result)
+    }
+
     fn redraw(&mut self) {
         if self.schedule.request_update() {
             self.output.window().request_redraw();

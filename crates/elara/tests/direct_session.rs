@@ -46,6 +46,8 @@ mod alpha_modifier;
 mod capture;
 #[path = "direct_session/configuration.rs"]
 mod configuration;
+#[path = "direct_session/control.rs"]
+mod control;
 #[path = "direct_session/diagnostics.rs"]
 mod diagnostics;
 #[path = "direct_session/dialog.rs"]
@@ -994,7 +996,7 @@ fn main() {
         .hello()
         .unwrap();
     assert_eq!(hello.backend, elara_control::Backend::Direct);
-    assert!(hello.actions.is_empty());
+    assert_eq!(hello.actions, elara_control::ACTIONS);
     println!("native session: default control endpoint discovery and direct-backend hello passed");
     if std::env::var("ELARA_NATIVE_REVIEW").as_deref() == Ok("1") {
         native_client::run(&wayland_socket, directory.path());
@@ -1079,7 +1081,12 @@ fn main() {
     );
     let mut control = elara_control::Client::connect(&control_socket).unwrap();
     let desktop = control.call("state.get", elara_control::json!({})).unwrap();
-    assert_eq!(desktop["revision"], "1");
+    let initial_revision = desktop["revision"]
+        .as_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!(initial_revision >= 1);
     assert_eq!(desktop["windows"].as_array().unwrap().len(), 2);
     let first_handle = desktop["windows"][0]["id"].clone();
     let second_handle = desktop["windows"][1]["id"].clone();
@@ -1132,6 +1139,14 @@ fn main() {
             "native session: elara-ctl state queries the running compositor through its inherited endpoint"
         );
     }
+    control::run(
+        &connection,
+        &mut queue,
+        &mut state,
+        &mut control,
+        &control_socket,
+        &windows[0].3,
+    );
     assert_eq!(
         state.presentation_clock,
         Some(rustix::time::ClockId::Monotonic as u32)
@@ -1221,7 +1236,7 @@ fn main() {
         state.focus == Some(first) && state.suspensions[&second_top].last() == Some(&true)
     });
     let hidden = control.call("state.get", elara_control::json!({})).unwrap();
-    assert!(hidden["revision"].as_str().unwrap().parse::<u64>().unwrap() > 1);
+    assert!(hidden["revision"].as_str().unwrap().parse::<u64>().unwrap() > initial_revision);
     assert_eq!(hidden["focused_window"], first_handle);
     assert_eq!(hidden["windows"].as_array().unwrap().len(), 2);
     let second_window = hidden["windows"]

@@ -1,10 +1,10 @@
 use std::{path::PathBuf, process::ExitCode};
 
 use clap::{Parser, Subcommand};
-use elara_control::{Client, select_endpoint};
+use elara_control::{Action, Client, Invocation, select_endpoint};
 
 #[derive(Parser)]
-#[command(version, about = "Inspect an Elara control session")]
+#[command(version, about = "Inspect and control an Elara desktop")]
 struct Arguments {
     #[arg(long)]
     socket: Option<PathBuf>,
@@ -16,6 +16,13 @@ struct Arguments {
 enum Command {
     Hello,
     State,
+    #[command(name = "command")]
+    Execute {
+        #[arg(long, global = true)]
+        target: Option<String>,
+        #[command(subcommand)]
+        action: Action,
+    },
 }
 
 fn main() -> ExitCode {
@@ -42,6 +49,10 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     match arguments.command {
         Command::Hello => println!("{}", serde_json::to_string(&client.hello()?)?),
         Command::State => println!("{}", client.call("state.get", serde_json::json!({}))?),
+        Command::Execute { target, action } => println!(
+            "{}",
+            client.call("command.execute", Invocation { action, target }.params())?
+        ),
     }
     Ok(())
 }

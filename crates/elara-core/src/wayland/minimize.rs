@@ -38,6 +38,7 @@ impl WaylandServer {
 
 impl State {
     pub(super) fn set_window_minimized(&mut self, id: &WindowId, minimized: bool) -> bool {
+        self.observe_window(id, super::WindowChange::Full);
         if self.session_lock.active() || self.input_activity != InputActivity::Enabled {
             return false;
         }
@@ -65,6 +66,7 @@ impl State {
         let mut current = Some(id.clone());
         let mut root = id.surface.clone();
         while let Some(id) = current {
+            self.observe_window(&id, super::WindowChange::Full);
             let window = self.windows.get_mut(&id.surface).unwrap();
             if window.visibility.requested {
                 window.visibility.requested = false;

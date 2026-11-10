@@ -25,7 +25,6 @@ pub(super) enum Command {
     Focus(WindowId),
     Close(WindowId),
     Move(WindowId, Point<i32, Logical>),
-    Resize(WindowId, Point<i32, Logical>),
     Mode(WindowId, WindowModeAction),
     SetMinimized(WindowId, bool),
     ClearFocus,
@@ -67,9 +66,6 @@ pub(super) fn execute(server: &mut WaylandServer, command: Command) -> bool {
         Command::ReleasePointer(target) => server.release_pointer_constraint(&target),
         Command::Focus(target) => execute_window(server, &target, WindowOperation::Focus),
         Command::Close(target) => execute_window(server, &target, WindowOperation::Close),
-        Command::Resize(target, delta) => {
-            execute_window(server, &target, WindowOperation::Resize(delta))
-        }
         Command::Mode(target, action) => {
             execute_window(server, &target, WindowOperation::SetMode(action))
         }

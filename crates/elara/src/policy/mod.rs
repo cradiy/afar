@@ -1,4 +1,6 @@
-use elara_core::wayland::{KeyboardWindowOperation, WaylandServer, WindowId, WindowMode};
+use elara_core::wayland::{
+    KeyboardWindowOperation, OperationOutcome, WaylandServer, WindowId, WindowMode, WindowOperation,
+};
 use smithay::{
     backend::input::InputTime,
     reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
@@ -10,6 +12,7 @@ use crate::config::{Pointer, Settings};
 
 use crate::commands::{self, Command, Shortcut, Shortcuts};
 
+mod control;
 mod navigation;
 mod switching;
 
@@ -317,36 +320,9 @@ impl FloatingPolicy {
                     continue;
                 }
                 commands::Invocation::Cycle { origin, previous } => {
-                    let index = if let Some(origin) = origin.as_ref() {
-                        let Some(index) = self.order.iter().position(|id| id == origin) else {
-                            continue;
-                        };
-                        Some(index)
-                    } else {
-                        None
-                    };
-                    let count = self.order.len();
-                    for step in usize::from(index.is_some())..count {
-                        let next = match (index, previous) {
-                            (Some(index), true) => (index + count - step) % count,
-                            (Some(index), false) => (index + step) % count,
-                            (None, true) => count - 1 - step,
-                            (None, false) => step,
-                        };
-                        let target = self.order[next].clone();
-                        if origin.as_ref().is_some_and(|origin| {
-                            server.keyboard_focus_target(&target).as_ref() == Some(origin)
-                        }) {
-                            continue;
-                        }
-                        changed |= commands::execute(server, Command::Focus(target.clone()));
-                        if server.keyboard_focus().is_some()
-                            && server.keyboard_focus()
-                                == server.keyboard_focus_target(&target).as_ref()
-                        {
-                            break;
-                        }
-                    }
+                    changed |= self
+                        .cycle_focus(server, origin.as_ref(), previous)
+                        .is_ok_and(|outcome| outcome != OperationOutcome::Unchanged);
                     continue;
                 }
             };
@@ -408,37 +384,19 @@ impl FloatingPolicy {
                     changed |= commands::execute(server, Command::ReleasePointer(target));
                 }
                 Shortcut::Resize(delta) => {
-                    if commands::execute(server, Command::Resize(target.clone(), delta)) {
-                        changed = true;
-                        if !self.recovery.contains(&target) {
-                            self.recovery.push(target);
-                        }
-                    }
+                    changed |= self
+                        .request_window(server, &target, WindowOperation::Resize(delta))
+                        .is_ok_and(|outcome| outcome != OperationOutcome::Unchanged);
                 }
                 Shortcut::Mode(action) => {
-                    if commands::execute(server, Command::Mode(target.clone(), action)) {
-                        changed = true;
-                        if !self.recovery.contains(&target) {
-                            self.recovery.push(target);
-                        }
-                    }
+                    changed |= self
+                        .request_window(server, &target, WindowOperation::SetMode(action))
+                        .is_ok_and(|outcome| outcome != OperationOutcome::Unchanged);
                 }
                 Shortcut::Move(delta) => {
-                    let Some(window) = server.window(&target) else {
-                        continue;
-                    };
-                    let (Some(bounds), Some(current), Some(geometry)) =
-                        (self.bounds, window.location(), window.geometry())
-                    else {
-                        continue;
-                    };
-                    let requested = (
-                        i64::from(current.x) + i64::from(delta.x),
-                        i64::from(current.y) + i64::from(delta.y),
-                    )
-                        .into();
-                    let position = reachable_position(bounds, geometry.size, requested);
-                    changed |= commands::execute(server, Command::Move(target, position));
+                    changed |= self
+                        .move_relative(server, &target, delta)
+                        .is_ok_and(|outcome| outcome != OperationOutcome::Unchanged);
                 }
                 Shortcut::Close => changed |= commands::execute(server, Command::Close(target)),
                 Shortcut::Minimize => {

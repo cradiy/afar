@@ -26,6 +26,7 @@ impl Toplevels {
 
 impl State {
     pub(super) fn refresh_foreign_toplevel(&mut self, surface: &ObjectId) {
+        self.observe_surface(surface, super::WindowChange::Full);
         self.refresh_managed_mapping(surface);
         let Some(window) = self.windows.get_mut(surface) else {
             return;

@@ -59,6 +59,7 @@ mod interaction;
 mod keyboard;
 mod layer;
 mod minimize;
+mod observation;
 mod operation;
 mod output;
 mod output_power;
@@ -92,6 +93,7 @@ pub use frame::FrameCallbacks;
 pub use idle::SceneVisibility;
 pub use interaction::{KeyboardWindowOperation, WindowMoveDrop};
 pub use keyboard::{KeyboardAction, KeyboardPress};
+pub use observation::{DesktopChanges, WindowChange};
 pub use operation::{OperationError, OperationOutcome, WindowOperation};
 pub use output::{OutputConfiguration, OutputDescription, OutputModeSet};
 pub use pointer::CursorImage;
@@ -252,6 +254,7 @@ impl WaylandServer {
             surfaces: HashMap::new(),
             windows: HashMap::new(),
             mapping_sequence: 0,
+            observations: None,
             popups: HashMap::new(),
             popup_order: HashMap::new(),
             popup_grab: None,
@@ -509,6 +512,7 @@ struct State {
     surfaces: HashMap<ObjectId, WlSurface>,
     windows: HashMap<ObjectId, Window>,
     mapping_sequence: u64,
+    observations: Option<DesktopChanges>,
     popups: HashMap<ObjectId, Popup>,
     popup_order: HashMap<ObjectId, Vec<PopupId>>,
     popup_grab: Option<popup::PopupGrab>,
@@ -621,6 +625,7 @@ impl CompositorHandler for State {
         self.commit_resize(surface);
         self.commit_mode(surface);
         self.commit_owner_resize(surface);
+        self.observe_committed_geometry(surface);
         self.commit_popup(surface);
         self.refresh_input_popup();
         self.cursor_commit(surface);

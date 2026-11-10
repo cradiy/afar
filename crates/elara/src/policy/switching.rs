@@ -25,7 +25,11 @@ fn available(server: &WaylandServer, id: &WindowId) -> bool {
         .is_some_and(|window| window.is_mapped() && window.location().is_some())
 }
 
-fn in_branch(server: &WaylandServer, focus: Option<&WindowId>, ancestor: &WindowId) -> bool {
+pub(super) fn in_branch(
+    server: &WaylandServer,
+    focus: Option<&WindowId>,
+    ancestor: &WindowId,
+) -> bool {
     let mut current = focus;
     while let Some(id) = current {
         if id == ancestor {

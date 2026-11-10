@@ -1,0 +1,140 @@
+use clap::{Subcommand, ValueEnum};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::Failure;
+
+pub const ACTIONS: [&str; 10] = [
+    "window.focus",
+    "window.close",
+    "window.move",
+    "window.resize",
+    "window.set_minimized",
+    "window.set_mode",
+    "window.toggle_fullscreen",
+    "window.toggle_maximized",
+    "focus.direction",
+    "focus.cycle",
+];
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Direction {
+    Left,
+    Down,
+    Up,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    Normal,
+    Maximized,
+    Fullscreen,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Subcommand)]
+#[serde(tag = "action", content = "args", deny_unknown_fields)]
+pub enum Action {
+    #[serde(rename = "window.focus")]
+    #[command(name = "window.focus")]
+    Focus {},
+    #[serde(rename = "window.close")]
+    #[command(name = "window.close")]
+    Close {},
+    #[serde(rename = "window.move")]
+    #[command(name = "window.move")]
+    Move {
+        #[arg(long, allow_hyphen_values = true)]
+        dx: i32,
+        #[arg(long, allow_hyphen_values = true)]
+        dy: i32,
+    },
+    #[serde(rename = "window.resize")]
+    #[command(name = "window.resize")]
+    Resize {
+        #[arg(long, allow_hyphen_values = true)]
+        dx: i32,
+        #[arg(long, allow_hyphen_values = true)]
+        dy: i32,
+    },
+    #[serde(rename = "window.set_minimized")]
+    #[command(name = "window.set_minimized")]
+    SetMinimized {
+        #[arg(long, action = clap::ArgAction::Set, required = true)]
+        minimized: bool,
+    },
+    #[serde(rename = "window.set_mode")]
+    #[command(name = "window.set_mode")]
+    SetMode {
+        #[arg(long, value_enum)]
+        mode: Mode,
+    },
+    #[serde(rename = "window.toggle_fullscreen")]
+    #[command(name = "window.toggle_fullscreen")]
+    ToggleFullscreen {},
+    #[serde(rename = "window.toggle_maximized")]
+    #[command(name = "window.toggle_maximized")]
+    ToggleMaximized {},
+    #[serde(rename = "focus.direction")]
+    #[command(name = "focus.direction")]
+    FocusDirection {
+        #[arg(long, value_enum)]
+        direction: Direction,
+    },
+    #[serde(rename = "focus.cycle")]
+    #[command(name = "focus.cycle")]
+    FocusCycle {
+        #[arg(long)]
+        previous: bool,
+    },
+}
+
+#[derive(Debug)]
+pub struct Invocation {
+    pub action: Action,
+    pub target: Option<String>,
+}
+
+impl Invocation {
+    pub fn parse(mut params: Map<String, Value>) -> Result<Self, Failure> {
+        let invalid = |message| Failure::new("invalid_params", message);
+        let target = match params.remove("target") {
+            None => None,
+            Some(Value::String(target)) if target == "focused" || valid_handle(&target) => {
+                Some(target)
+            }
+            Some(_) => {
+                return Err(invalid(
+                    "Target must be focused or a canonical window handle",
+                ));
+            }
+        };
+        let action = serde_json::from_value(Value::Object(params))
+            .map_err(|error| Failure::new("invalid_params", error.to_string()))?;
+        Ok(Self { action, target })
+    }
+
+    pub fn params(&self) -> Value {
+        let mut value = serde_json::to_value(&self.action).expect("command serializes");
+        if let Some(target) = &self.target {
+            value
+                .as_object_mut()
+                .unwrap()
+                .insert("target".into(), Value::String(target.clone()));
+        }
+        value
+    }
+}
+
+fn valid_handle(handle: &str) -> bool {
+    let Some(counter) = handle.strip_prefix('w') else {
+        return false;
+    };
+    counter
+        .as_bytes()
+        .first()
+        .is_some_and(|byte| (b'1'..=b'9').contains(byte))
+        && counter.bytes().all(|byte| byte.is_ascii_digit())
+}

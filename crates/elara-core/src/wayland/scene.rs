@@ -139,6 +139,7 @@ impl WaylandServer {
         if self.window(id).unwrap().location == Some(location) {
             return false;
         }
+        self.state.observe_window(id, super::WindowChange::Geometry);
         self.state.supersede_interaction(id);
         let window = self.state.windows.get_mut(&id.surface).unwrap();
         let inserted = window.location.is_none();
@@ -147,6 +148,7 @@ impl WaylandServer {
             self.state.dialog_focus_dirty = true;
             // Insert below descendants that may already have placements.
             self.state.stacking.insert(0, id.clone());
+            self.state.observe_order();
             self.state.raise_window_branch(&id.surface);
         }
         self.state.output_update = true;
@@ -542,6 +544,7 @@ impl State {
         // Only the affected branch is retained temporarily, off the frame path.
         let raised: Vec<_> = self.stacking.extract_if(.., |id| in_branch(id)).collect();
         self.stacking.extend(raised);
+        self.observe_order();
         self.sync_x11_stacking();
         self.output_update = true;
         true

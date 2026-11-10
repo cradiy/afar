@@ -500,6 +500,14 @@ impl XwmHandler for State {
         }
         geometry.size = constrain_size(&window, geometry.size);
         self.xwm_result(window.configure(geometry));
+        if let Some(id) = self
+            .windows
+            .values()
+            .find(|record| record.x11() == Some(&window))
+            .map(|record| record.id.clone())
+        {
+            self.observe_window(&id, super::WindowChange::Geometry);
+        }
     }
     fn configure_notify(
         &mut self,

@@ -1,0 +1,220 @@
+use elara_control::{Action, Direction, Failure, Invocation, Mode};
+use elara_core::wayland::{
+    OperationError, OperationOutcome, WaylandServer, WindowId, WindowModeAction, WindowOperation,
+};
+use smithay::utils::{Logical, Point};
+
+use super::{FloatingPolicy, navigation, reachable_position, switching};
+
+fn failure(error: OperationError) -> Failure {
+    let code = match error {
+        OperationError::Locked => "locked",
+        OperationError::StaleTarget => "stale_target",
+        OperationError::Inactive => "inactive",
+        OperationError::NoOutput => "no_output",
+        OperationError::BlockedTarget => "blocked_target",
+        OperationError::Busy => "busy",
+        OperationError::Unsupported => "unsupported_operation",
+        OperationError::Failed => "internal_error",
+    };
+    Failure::new(code, error.to_string())
+}
+
+impl FloatingPolicy {
+    pub(crate) fn execute_control(
+        &mut self,
+        server: &mut WaylandServer,
+        invocation: Invocation,
+    ) -> Result<OperationOutcome, Failure> {
+        if server.session_locked() {
+            return Err(failure(OperationError::Locked));
+        }
+        // Resolve once, before any operation or asynchronous client handshake.
+        let target = if let Some(handle) = invocation
+            .target
+            .as_deref()
+            .filter(|target| *target != "focused")
+        {
+            let mapping = handle[1..].parse::<u64>().ok();
+            Some(
+                server
+                    .windows()
+                    .find(|window| {
+                        window
+                            .mapping_order()
+                            .is_some_and(|value| Some(value) == mapping)
+                    })
+                    .ok_or_else(|| failure(OperationError::StaleTarget))?
+                    .id()
+                    .clone(),
+            )
+        } else {
+            server.keyboard_focus().cloned()
+        };
+        let Some(target) = target else {
+            return if let Action::FocusCycle { previous } = invocation.action {
+                self.control_focus_admission(server)?;
+                self.cycle_focus(server, None, previous).map_err(failure)
+            } else {
+                Err(Failure::new(
+                    "no_focused_window",
+                    "No managed window has keyboard focus",
+                ))
+            };
+        };
+        let operation = match invocation.action {
+            Action::Focus {} => {
+                self.control_focus_admission(server)?;
+                WindowOperation::Focus
+            }
+            Action::Close {} => WindowOperation::Close,
+            Action::Move { dx, dy } => {
+                return self
+                    .move_relative(server, &target, (dx, dy).into())
+                    .map_err(failure);
+            }
+            Action::Resize { dx, dy } => WindowOperation::Resize((dx, dy).into()),
+            Action::SetMinimized { minimized } => {
+                if minimized
+                    && self.switching.is_active()
+                    && switching::in_branch(server, server.keyboard_focus(), &target)
+                {
+                    return Err(failure(OperationError::Busy));
+                }
+                WindowOperation::SetMinimized(minimized)
+            }
+            Action::SetMode { mode } => WindowOperation::SetMode(match mode {
+                Mode::Normal => WindowModeAction::Restore,
+                Mode::Maximized => WindowModeAction::SetMaximized(true),
+                Mode::Fullscreen => WindowModeAction::SetFullscreen(true),
+            }),
+            Action::ToggleFullscreen {} => {
+                WindowOperation::SetMode(WindowModeAction::ToggleFullscreen)
+            }
+            Action::ToggleMaximized {} => {
+                WindowOperation::SetMode(WindowModeAction::ToggleMaximize)
+            }
+            Action::FocusCycle { previous } => {
+                self.control_focus_admission(server)?;
+                return self
+                    .cycle_focus(server, Some(&target), previous)
+                    .map_err(failure);
+            }
+            Action::FocusDirection { direction } => {
+                self.control_focus_admission(server)?;
+                if server.keyboard_focus_target(&target).as_ref() != Some(&target) {
+                    return Err(failure(OperationError::BlockedTarget));
+                }
+                let direction = match direction {
+                    Direction::Left => crate::commands::Direction::Left,
+                    Direction::Down => crate::commands::Direction::Down,
+                    Direction::Up => crate::commands::Direction::Up,
+                    Direction::Right => crate::commands::Direction::Right,
+                };
+                let Some(target) = navigation::target(server, &target, direction) else {
+                    return Ok(OperationOutcome::Unchanged);
+                };
+                return self
+                    .request_window(server, &target, WindowOperation::Focus)
+                    .map_err(failure);
+            }
+        };
+        self.request_window(server, &target, operation)
+            .map_err(failure)
+    }
+
+    fn control_focus_admission(&self, server: &WaylandServer) -> Result<(), Failure> {
+        if self.switching.is_active() {
+            return Err(failure(OperationError::Busy));
+        }
+        if !server.input_active() {
+            return Err(failure(OperationError::Inactive));
+        }
+        Ok(())
+    }
+
+    pub(super) fn request_window(
+        &mut self,
+        server: &mut WaylandServer,
+        target: &WindowId,
+        operation: WindowOperation,
+    ) -> Result<OperationOutcome, OperationError> {
+        let outcome = server.execute_window_operation(target, operation)?;
+        if outcome != OperationOutcome::Unchanged
+            && matches!(
+                operation,
+                WindowOperation::Resize(_) | WindowOperation::SetMode(_)
+            )
+            && !self.recovery.contains(target)
+        {
+            self.recovery.push(target.clone());
+        }
+        Ok(outcome)
+    }
+
+    pub(super) fn move_relative(
+        &mut self,
+        server: &mut WaylandServer,
+        target: &WindowId,
+        delta: Point<i32, Logical>,
+    ) -> Result<OperationOutcome, OperationError> {
+        let window = server
+            .window(target)
+            .filter(|window| window.is_mapped())
+            .ok_or(OperationError::StaleTarget)?;
+        let current = window.location().ok_or(OperationError::BlockedTarget)?;
+        let geometry = window.geometry().unwrap();
+        let position = if delta == (0, 0).into() {
+            current
+        } else {
+            let bounds = server.output_work_area().ok_or(OperationError::NoOutput)?;
+            reachable_position(
+                bounds,
+                geometry.size,
+                (
+                    i64::from(current.x) + i64::from(delta.x),
+                    i64::from(current.y) + i64::from(delta.y),
+                )
+                    .into(),
+            )
+        };
+        self.request_window(server, target, WindowOperation::Move(position))
+    }
+
+    pub(super) fn cycle_focus(
+        &mut self,
+        server: &mut WaylandServer,
+        origin: Option<&WindowId>,
+        previous: bool,
+    ) -> Result<OperationOutcome, OperationError> {
+        let index = origin
+            .map(|origin| {
+                self.order
+                    .iter()
+                    .position(|id| id == origin)
+                    .ok_or(OperationError::StaleTarget)
+            })
+            .transpose()?;
+        let count = self.order.len();
+        for step in usize::from(index.is_some())..count {
+            let next = match (index, previous) {
+                (Some(index), true) => (index + count - step) % count,
+                (Some(index), false) => (index + step) % count,
+                (None, true) => count - 1 - step,
+                (None, false) => step,
+            };
+            let target = self.order[next].clone();
+            let resolved = server.keyboard_focus_target(&target);
+            if (resolved.is_none()
+                && !server
+                    .window(&target)
+                    .is_some_and(|window| window.is_minimized()))
+                || origin.is_some_and(|origin| resolved.as_ref() == Some(origin))
+            {
+                continue;
+            }
+            return self.request_window(server, &target, WindowOperation::Focus);
+        }
+        Ok(OperationOutcome::Unchanged)
+    }
+}

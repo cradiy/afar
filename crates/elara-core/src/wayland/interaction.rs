@@ -323,6 +323,7 @@ impl State {
             ..
         } = interaction;
         let id = window.clone();
+        self.observe_window(&id, super::WindowChange::Geometry);
         let native = self.windows[&id.surface].native().unwrap().clone();
         // A new operation supersedes anchoring from an earlier unfinished commit.
         let window = self.windows.get_mut(&id.surface).unwrap();
@@ -436,6 +437,7 @@ impl State {
                 .unwrap()
                 .place_mode(position);
             self.stacking.insert(0, id.clone());
+            self.observe_order();
             self.dialog_focus_dirty = true;
             self.placement_update = true;
         }
@@ -476,6 +478,9 @@ impl State {
         let Some(interaction) = &self.interaction else {
             return;
         };
+        let owner = interaction.window.clone();
+        self.observe_window(&owner, super::WindowChange::Geometry);
+        let interaction = self.interaction.as_ref().unwrap();
         if interaction.restore.is_some() {
             let id = interaction.window.clone();
             if self.window(&id).unwrap().accepts_maximized_move() {
@@ -591,6 +596,7 @@ impl State {
         let Some(interaction) = self.interaction.take() else {
             return;
         };
+        self.observe_window(&interaction.window, super::WindowChange::Geometry);
         self.placement_update = true;
         if let Some(window) = self.windows.get_mut(&interaction.window.surface)
             && window.id == interaction.window
@@ -664,6 +670,7 @@ impl State {
     }
 
     pub(super) fn supersede_interaction(&mut self, id: &WindowId) {
+        self.observe_window(id, super::WindowChange::Geometry);
         if self
             .move_drop
             .as_ref()
@@ -696,6 +703,7 @@ impl State {
     }
 
     pub(super) fn ack_resize(&mut self, surface: &WlSurface, configure: Configure) {
+        self.observe_committed_geometry(surface);
         let Configure::Toplevel(configure) = configure else {
             return;
         };

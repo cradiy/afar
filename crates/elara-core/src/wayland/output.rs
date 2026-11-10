@@ -295,6 +295,7 @@ impl WaylandServer {
     }
 
     fn refresh_output_configuration(&mut self) {
+        self.state.observe_output();
         self.state.arrange_layers();
         self.state.configure_lock_surface();
         self.state.refresh_surface_scales();
@@ -334,6 +335,7 @@ impl WaylandServer {
         let Some(output) = self.state.output.take() else {
             return false;
         };
+        self.state.observe_output();
         self.state.key_filter.cancel_press();
         self.state.close_layers();
         self.state.output_power.removed();

@@ -173,6 +173,7 @@ impl WaylandServer {
         if !self.window(id)?.accepts_floating_operation() {
             return None;
         }
+        self.state.observe_window(id, super::WindowChange::Geometry);
         self.state.supersede_interaction(id);
         let window = self.window(id).unwrap();
         if let Some(x11) = window.x11().cloned() {
@@ -264,6 +265,10 @@ impl State {
     }
 
     pub(super) fn remove_window(&mut self, surface: &ObjectId) {
+        if self.windows.contains_key(surface) {
+            self.observe_surface(surface, super::WindowChange::Full);
+            self.observe_order();
+        }
         let restore = self
             .windows
             .get(surface)
@@ -343,6 +348,12 @@ impl State {
         } && with_renderer_surface_state(surface, |state| state.buffer().is_some())
             .unwrap_or(false);
         if was_mapped != window.mapped {
+            if let Some(changes) = &mut self.observations {
+                changes
+                    .windows
+                    .insert(window.id.clone(), super::WindowChange::Full);
+                changes.order = true;
+            }
             self.dialog_focus_dirty = true;
             self.placement_update = true;
             if window.mapped {

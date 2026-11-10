@@ -284,6 +284,7 @@ impl State {
     }
 
     fn configure_mode(&mut self, id: &super::ObjectId, reply: bool) {
+        self.observe_surface(id, super::WindowChange::Geometry);
         let window = &self.windows[id];
         let target = self.mode_target(window);
         let mode = target.mode;

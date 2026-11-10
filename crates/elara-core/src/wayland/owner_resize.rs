@@ -58,6 +58,7 @@ impl WaylandServer {
         if size == base {
             return false;
         }
+        self.state.observe_window(id, super::WindowChange::Geometry);
         if let Some(resize) = &mut self
             .state
             .windows
