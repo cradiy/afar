@@ -159,6 +159,7 @@ fn explicit_configuration_modes_pointer_interactions_and_unmap_retire_queued_siz
     native.top.set_maximized();
     client.sync(&mut server);
     assert!(!server.resize_window(&id, (1, 0).into()));
+    assert!(!server.set_window_size(&id, (5, 4).into()));
     let (serial, size, count) = latest(&native);
     native.xdg.ack_configure(serial);
     let _max = content(&native, &mut client, &mut server, size);
@@ -194,6 +195,7 @@ fn explicit_configuration_modes_pointer_interactions_and_unmap_retire_queued_siz
     );
     client.sync(&mut server);
     assert!(!server.resize_window(&id, (1, 0).into()));
+    assert!(!server.set_window_size(&id, (5, 4).into()));
     server.pointer_button(0x110, ButtonState::Released, InputTime::now());
     client.sync(&mut server);
     assert!(
@@ -226,5 +228,81 @@ fn explicit_configuration_modes_pointer_interactions_and_unmap_retire_queued_siz
     let fresh_id = replacement.id(&server, &client);
     server.place_window(&fresh_id, (10, 10).into());
     assert!(!server.resize_window(&id, (1, 0).into()));
+    assert!(!server.set_window_size(&id, (5, 4).into()));
     assert!(!server.window(&fresh_id).unwrap().is_resizing());
+}
+
+#[test]
+fn absolute_size_intents_share_coalescing_and_revalidate_constraint_snapshots_at_commit() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut client = TestClient::connect(&mut server);
+    let (native, id, _buffer) = app(&mut client, &mut server);
+    native.top.set_min_size(2, 2);
+    native.top.set_max_size(10, 8);
+    native.surface.commit();
+    client.sync(&mut server);
+    let constraints = server.window(&id).unwrap().size_constraints();
+    let proposed = constraints.constrain((20, 20).into());
+    let count = latest(&native).2;
+    native.top.set_max_size(7, 6);
+    client.sync(&mut server); // New limits remain pending until wl_surface.commit.
+    assert!(server.set_window_size(&id, (6, 4).into()));
+    assert!(server.set_window_size(&id, proposed));
+    assert!(!server.set_window_size(&id, proposed));
+    assert!(server.resize_window(&id, (-1, -1).into()));
+    assert!(server.set_window_size(&id, (8, 7).into()));
+    assert_eq!(
+        server.window_pending(&id).unwrap().size,
+        Some((8, 7).into())
+    );
+    client.sync(&mut server);
+    let (serial, size, events) = latest(&native);
+    assert_eq!(size, (6, 4));
+    assert_eq!(
+        events,
+        count + 1,
+        "absolute requests must not flood a slow client"
+    );
+    native.xdg.ack_configure(serial);
+    client.sync(&mut server);
+    assert_eq!(latest(&native).2, events);
+    assert_eq!(
+        server.window(&id).unwrap().geometry().unwrap().size,
+        (4, 3).into()
+    );
+    let _chosen = content(&native, &mut client, &mut server, (5, 4));
+    let (serial, size, events) = latest(&native);
+    assert_eq!(
+        size,
+        (7, 6),
+        "the queued absolute intent must use newly committed limits"
+    );
+    assert_eq!(events, count + 2);
+    assert_eq!(constraints.constrain((20, 20).into()), proposed);
+    assert!(
+        !server.set_window_size(&id, proposed),
+        "an old planning snapshot cannot override current constraints"
+    );
+    native.xdg.ack_configure(serial);
+    let _final = content(&native, &mut client, &mut server, (6, 5));
+    assert!(!server.window(&id).unwrap().is_resizing());
+    assert!(!server.set_window_size(&id, (6, 5).into()));
+    assert!(
+        server.set_window_size(&id, (7, 6).into()),
+        "an idle absolute request compares against committed client geometry"
+    );
+    assert!(server.set_window_size(&id, (3, 3).into()));
+    native.surface.attach(None, 0, 0);
+    native.surface.commit();
+    client.sync(&mut server);
+    assert!(!server.set_window_size(&id, (9, 8).into()));
+    native.map(&mut client, &mut server, &_buffer);
+    assert!(server.place_window(&id, (10, 10).into()));
+    assert!(server.set_window_size(&id, (9, 8).into()));
+    client.sync(&mut server);
+    assert_eq!(
+        latest(&native).1,
+        (9, 8),
+        "remapping must not retain queued sizes or old client limits"
+    );
 }

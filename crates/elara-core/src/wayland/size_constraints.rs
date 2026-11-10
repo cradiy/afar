@@ -1,0 +1,215 @@
+use smithay::{
+    reexports::x11rb::properties::WmSizeHints,
+    utils::{Logical, Size},
+    wayland::{
+        compositor::with_states,
+        shell::xdg::{SurfaceCachedState, ToplevelSurface},
+    },
+    xwayland::X11Surface,
+};
+
+use super::Window;
+
+/// A value snapshot of committed native limits or X11 size hints. Capturing it
+/// holds no protocol resources; later client updates do not change its result.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowSizeConstraints(Constraints);
+
+#[derive(Debug, Clone, Copy)]
+enum Constraints {
+    Native {
+        minimum: Size<i32, Logical>,
+        maximum: Size<i32, Logical>,
+    },
+    X11(WmSizeHints),
+}
+
+impl Window {
+    pub fn size_constraints(&self) -> WindowSizeConstraints {
+        if let Some(native) = self.native() {
+            WindowSizeConstraints::native(native)
+        } else {
+            WindowSizeConstraints::x11(self.x11().unwrap())
+        }
+    }
+}
+
+impl WindowSizeConstraints {
+    pub(super) fn native(native: &ToplevelSurface) -> Self {
+        with_states(native.wl_surface(), |states| {
+            let mut cached = states.cached_state.get::<SurfaceCachedState>();
+            let current = cached.current();
+            Self(Constraints::Native {
+                minimum: current.min_size,
+                maximum: current.max_size,
+            })
+        })
+    }
+
+    pub(super) fn x11(window: &X11Surface) -> Self {
+        Self(Constraints::X11(window.size_hints().unwrap_or_default()))
+    }
+
+    /// Resolves a requested size to positive content dimensions. Native zero
+    /// limits are unbounded; X11 retains its increment, base-size and aspect rules.
+    pub fn constrain(self, requested: Size<i32, Logical>) -> Size<i32, Logical> {
+        match self.0 {
+            Constraints::Native { minimum, maximum } => {
+                let dimension = |size: i32, min: i32, max: i32| {
+                    size.clamp(min.max(1), if max == 0 { i32::MAX } else { max })
+                };
+                (
+                    dimension(requested.w, minimum.w, maximum.w),
+                    dimension(requested.h, minimum.h, maximum.h),
+                )
+                    .into()
+            }
+            Constraints::X11(hints) => constrain_x11(&hints, requested),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SizeAxis {
+    first: i64,
+    last: i64,
+    step: i64,
+}
+impl SizeAxis {
+    fn new(minimum: i32, maximum: i32, base: i32, increment: i32) -> Self {
+        let minimum = i64::from(minimum.clamp(1, u16::MAX.into()));
+        let maximum = i64::from(maximum.clamp(minimum as i32, u16::MAX.into()));
+        let base = i64::from(base.clamp(0, u16::MAX.into()));
+        let step = i64::from(increment.clamp(1, u16::MAX.into()));
+        let first = base + ((minimum - base).max(0) + step - 1) / step * step;
+        let last = base + (maximum - base).div_euclid(step) * step;
+        if first > last {
+            // Contradictory increments cannot override the client's size bounds.
+            Self {
+                first: minimum,
+                last: maximum,
+                step: 1,
+            }
+        } else {
+            Self { first, last, step }
+        }
+    }
+    fn nearest(self, requested: i64, lower: i64, upper: i64) -> Option<i64> {
+        let lower = self.first.max(lower);
+        let upper = self.last.min(upper);
+        if lower > upper {
+            return None;
+        }
+        let first = self.first + (lower - self.first + self.step - 1) / self.step * self.step;
+        let last = self.first + (upper - self.first).div_euclid(self.step) * self.step;
+        if first > last {
+            return None;
+        }
+        Some(
+            (self.first + (requested - self.first).div_euclid(self.step) * self.step)
+                .clamp(first, last),
+        )
+    }
+    fn count(self) -> i64 {
+        (self.last - self.first) / self.step + 1
+    }
+}
+
+fn constrain_x11(hints: &WmSizeHints, requested: Size<i32, Logical>) -> Size<i32, Logical> {
+    let base = hints.base_size.or(hints.min_size).unwrap_or((0, 0));
+    let minimum = hints.min_size.or(hints.base_size).unwrap_or((1, 1));
+    let maximum = hints.max_size.unwrap_or((u16::MAX.into(), u16::MAX.into()));
+    let increment = hints.size_increment.unwrap_or((1, 1));
+    let width = SizeAxis::new(minimum.0, maximum.0, base.0, increment.0);
+    let height = SizeAxis::new(minimum.1, maximum.1, base.1, increment.1);
+    let requested = (i64::from(requested.w), i64::from(requested.h));
+    let unconstrained = (
+        width.nearest(requested.0, width.first, width.last).unwrap(),
+        height
+            .nearest(requested.1, height.first, height.last)
+            .unwrap(),
+    );
+    if let Some((min, max)) = hints.aspect
+        && min.numerator > 0
+        && min.denominator > 0
+        && max.numerator > 0
+        && max.denominator > 0
+        && i64::from(min.numerator) * i64::from(max.denominator)
+            <= i64::from(max.numerator) * i64::from(min.denominator)
+    {
+        // ICCCM subtracts an explicitly supplied base for the aspect check;
+        // the minimum-size fallback applies only to resize increments.
+        let base = hints.base_size.unwrap_or((0, 0));
+        let base = (
+            i64::from(base.0.clamp(0, u16::MAX.into())),
+            i64::from(base.1.clamp(0, u16::MAX.into())),
+        );
+        let (
+            axis,
+            other,
+            target,
+            base_axis,
+            base_other,
+            low_num,
+            low_den,
+            high_num,
+            high_den,
+            swapped,
+        ) = if width.count() <= height.count() {
+            (
+                width,
+                height,
+                requested.0,
+                base.0,
+                base.1,
+                i64::from(max.denominator),
+                i64::from(max.numerator),
+                i64::from(min.denominator),
+                i64::from(min.numerator),
+                false,
+            )
+        } else {
+            (
+                height,
+                width,
+                requested.1,
+                base.1,
+                base.0,
+                i64::from(min.numerator),
+                i64::from(min.denominator),
+                i64::from(max.numerator),
+                i64::from(max.denominator),
+                true,
+            )
+        };
+        let center = ((target - axis.first).div_euclid(axis.step)).clamp(0, axis.count() - 1);
+        // Search the smaller legal grid, nearest the requested axis first.
+        // X11 CARD16 dimensions bound even incompatible or narrow aspect hints.
+        for distance in 0..axis.count() {
+            for index in [center + distance, center - distance] {
+                if index < 0 || index >= axis.count() {
+                    continue;
+                }
+                let value = axis.first + index * axis.step;
+                let content = value - base_axis;
+                if content <= 0 {
+                    continue;
+                }
+                let lower = base_other + ((content * low_num + low_den - 1) / low_den).max(1);
+                let upper = base_other + content * high_num / high_den;
+                if let Some(other) = other.nearest(
+                    if swapped { requested.0 } else { requested.1 },
+                    lower,
+                    upper,
+                ) {
+                    return if swapped {
+                        (other as i32, value as i32).into()
+                    } else {
+                        (value as i32, other as i32).into()
+                    };
+                }
+            }
+        }
+    }
+    (unconstrained.0 as i32, unconstrained.1 as i32).into()
+}

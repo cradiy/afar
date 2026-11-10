@@ -7,12 +7,14 @@ use smithay::{
     },
     utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Serial, Size},
     wayland::{
-        compositor::{get_parent, with_states},
-        shell::xdg::{Configure, SurfaceCachedState, ToplevelSurface},
+        compositor::get_parent,
+        shell::xdg::{Configure, ToplevelSurface},
     },
 };
 
-use super::{CursorImage, InputActivity, Resource, State, WindowId, WlSurface};
+use super::{
+    CursorImage, InputActivity, Resource, State, WindowId, WindowSizeConstraints, WlSurface,
+};
 
 mod keyboard;
 pub use keyboard::KeyboardWindowOperation;
@@ -332,7 +334,7 @@ impl State {
         }
         window.owner_resize = None;
         window.resize = edges.map(|edges| {
-            let size = constrain_size(&native, initial.size);
+            let size = WindowSizeConstraints::native(&native).constrain(initial.size);
             native.with_pending_state(|state| {
                 state.states.set(xdg_toplevel::State::Resizing);
                 state.size = Some(size);
@@ -507,7 +509,7 @@ impl State {
                 size.h = (f64::from(size.h) + if edges.top() { -delta.y } else { delta.y }).round()
                     as i32;
             }
-            let size = constrain_size(&native, size);
+            let size = WindowSizeConstraints::native(&native).constrain(size);
             native.with_pending_state(|state| state.size = Some(size));
             let resize = window.resize.as_mut().unwrap();
             if resize.in_flight.is_none() {
@@ -536,7 +538,8 @@ impl State {
         if restore.is_none() {
             if interaction.edges.is_some() {
                 let native = self.windows[&interaction.window.surface].native().unwrap();
-                let size = constrain_size(native, interaction.initial.size);
+                let size =
+                    WindowSizeConstraints::native(native).constrain(interaction.initial.size);
                 native.with_pending_state(|state| state.size = Some(size));
             } else {
                 self.interaction_motion(interaction.start);
@@ -606,7 +609,7 @@ impl State {
             if window.mapped && native.wl_surface().is_alive() && native.xdg_toplevel().is_alive() {
                 let size = native
                     .with_pending_state(|state| state.size)
-                    .map(|size| constrain_size(&native, size));
+                    .map(|size| WindowSizeConstraints::native(&native).constrain(size));
                 native.with_pending_state(|state| {
                     state.states.unset(xdg_toplevel::State::Resizing);
                     state.size = size;
@@ -718,30 +721,12 @@ impl State {
             if resize.final_configure.is_none() {
                 let size = native
                     .with_pending_state(|state| state.size)
-                    .map(|size| constrain_size(&native, size));
+                    .map(|size| WindowSizeConstraints::native(&native).constrain(size));
                 native.with_pending_state(|state| state.size = size);
                 resize.in_flight = native.send_pending_configure();
             }
         }
     }
-}
-
-pub(super) fn constrain_size(
-    native: &ToplevelSurface,
-    size: Size<i32, Logical>,
-) -> Size<i32, Logical> {
-    with_states(native.wl_surface(), |states| {
-        let mut cached = states.cached_state.get::<SurfaceCachedState>();
-        let current = cached.current();
-        let dimension = |size: i32, min: i32, max: i32| {
-            size.clamp(min.max(1), if max == 0 { i32::MAX } else { max })
-        };
-        (
-            dimension(size.w, current.min_size.w, current.max_size.w),
-            dimension(size.h, current.min_size.h, current.max_size.h),
-        )
-            .into()
-    })
 }
 
 struct WindowGrab {

@@ -155,7 +155,7 @@ impl WaylandServer {
                 window
                     .mode
                     .floating_size
-                    .map(|size| super::interaction::constrain_size(native, size))
+                    .map(|size| window.size_constraints().constrain(size))
             });
             return Some(WindowPending {
                 mode: target.mode,
@@ -323,7 +323,7 @@ impl State {
                 None => window
                     .mode
                     .floating_size
-                    .map(|size| super::interaction::constrain_size(&native, size))
+                    .map(|size| window.size_constraints().constrain(size))
                     .unwrap_or_else(|| (0, 0).into()),
             };
             native.with_pending_state(|state| {

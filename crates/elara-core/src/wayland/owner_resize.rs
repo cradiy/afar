@@ -1,6 +1,6 @@
 use smithay::utils::{Logical, Point, Serial, Size};
 
-use super::{Resource, State, WaylandServer, WindowId, WlSurface, interaction::constrain_size};
+use super::{Resource, State, WaylandServer, WindowId, WlSurface};
 
 #[derive(Debug)]
 pub(super) struct OwnerResize {
@@ -26,37 +26,62 @@ impl WaylandServer {
     /// Grabs owning this window and pending mode transitions reject this operation.
     /// Returns whether a different size intent was accepted, not presented.
     pub fn resize_window(&mut self, id: &WindowId, delta: Point<i32, Logical>) -> bool {
-        if self.session_locked() {
+        let Some(base) = self.owner_size_base(id) else {
             return false;
-        }
-        if self.state.window_geometry_busy(id) {
+        };
+        self.request_window_size(id, base, adjusted(base, delta))
+    }
+
+    /// Sets a placed floating window's logical size intent using committed
+    /// constraints. Native requests coalesce behind the in-flight configure;
+    /// X11 uses its existing configure path. Acceptance does not imply client
+    /// commit or presentation. Dimensions must be positive; user interactions
+    /// and mode transitions retain ownership.
+    pub fn set_window_size(&mut self, id: &WindowId, size: Size<i32, Logical>) -> bool {
+        assert!(
+            size.w > 0 && size.h > 0,
+            "size intent dimensions must be positive"
+        );
+        let Some(base) = self.owner_size_base(id) else {
             return false;
+        };
+        self.request_window_size(id, base, size)
+    }
+
+    fn owner_size_base(&self, id: &WindowId) -> Option<Size<i32, Logical>> {
+        if self.session_locked() || self.state.window_geometry_busy(id) {
+            return None;
         }
-        let Some(window) = self.window(id).filter(|window| {
+        let window = self.window(id).filter(|window| {
             window.location.is_some()
                 && !window.is_minimized()
                 && window.accepts_floating_operation()
                 && window.resize.is_none()
-        }) else {
-            return false;
-        };
-        if let Some(x11) = window.x11() {
-            let base = x11.last_configure().size;
-            let size = super::xwm::constrain_size(x11, adjusted(base, delta));
-            if size == base {
-                return false;
-            }
-            self.configure_window(id, size);
-            return true;
-        }
-        let native = window.native().unwrap();
-        let base = window
-            .owner_resize
-            .as_ref()
-            .map_or_else(|| window.geometry().unwrap().size, |resize| resize.desired);
-        let size = constrain_size(native, adjusted(base, delta));
+        })?;
+        Some(if let Some(x11) = window.x11() {
+            x11.last_configure().size
+        } else {
+            window
+                .owner_resize
+                .as_ref()
+                .map_or_else(|| window.geometry().unwrap().size, |resize| resize.desired)
+        })
+    }
+
+    fn request_window_size(
+        &mut self,
+        id: &WindowId,
+        base: Size<i32, Logical>,
+        requested: Size<i32, Logical>,
+    ) -> bool {
+        let window = self.window(id).unwrap();
+        let size = window.size_constraints().constrain(requested);
         if size == base {
             return false;
+        }
+        if window.x11().is_some() {
+            self.configure_window(id, size);
+            return true;
         }
         self.state.observe_window(id, super::WindowChange::Geometry);
         if let Some(resize) = &mut self
@@ -105,11 +130,11 @@ impl State {
         if resize.desired == resize.sent {
             return;
         }
-        let native = window.native().unwrap();
-        let size = constrain_size(native, resize.desired);
+        let size = window.size_constraints().constrain(resize.desired);
         if size == window.geometry().unwrap().size {
             return;
         }
+        let native = window.native().unwrap();
         native.with_pending_state(|state| state.size = Some(size));
         window.owner_resize = Some(OwnerResize {
             serial: native.send_configure(),

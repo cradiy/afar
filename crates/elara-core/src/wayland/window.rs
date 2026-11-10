@@ -189,13 +189,10 @@ impl WaylandServer {
         let window = self.window(id).unwrap();
         if let Some(x11) = window.x11().cloned() {
             let mut rect = x11.last_configure();
-            rect.size = super::xwm::constrain_size(
-                &x11,
-                Size::from((
-                    if size.w == 0 { rect.size.w } else { size.w },
-                    if size.h == 0 { rect.size.h } else { size.h },
-                )),
-            );
+            rect.size = window.size_constraints().constrain(Size::from((
+                if size.w == 0 { rect.size.w } else { size.w },
+                if size.h == 0 { rect.size.h } else { size.h },
+            )));
             let result = x11.configure(rect);
             self.state.xwm_result(result);
             return None;

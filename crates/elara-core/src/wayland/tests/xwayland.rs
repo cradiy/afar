@@ -1006,6 +1006,12 @@ fn installed_x11_windows_share_scene_and_retire_each_surface_association() {
         .unwrap();
     let initial = metadata(&main_handle);
     assert_eq!(initial.app_id, "ElaraX11");
+    let initial_constraints = source
+        .as_source_ref()
+        .server()
+        .window(&id)
+        .unwrap()
+        .size_constraints();
     let child_handle = watcher
         .handles()
         .into_iter()
@@ -1044,6 +1050,19 @@ fn installed_x11_windows_share_scene_and_retire_each_surface_association() {
     assert_eq!(metadata(&main_handle).identifier, initial.identifier);
     assert_eq!(metadata(&main_handle).title, "Updated\u{fffd}X11 title");
     assert_eq!(metadata(&main_handle).app_id, "UpdatedX11");
+    assert_eq!(
+        initial_constraints.constrain((143, 81).into()),
+        (140, 80).into()
+    );
+    assert!(
+        source
+            .as_source_mut()
+            .server_mut()
+            .set_window_size(&id, (143, 81).into())
+    );
+    until(&mut loop_, &source, |server| {
+        server.window(&id).unwrap().geometry().unwrap().size == (140, 70).into()
+    });
     proceed.send(()).unwrap();
     receive(&mut loop_);
     until(&mut loop_, &source, |server| server.window(&id).is_none());
