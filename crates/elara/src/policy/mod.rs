@@ -20,7 +20,6 @@ mod switching;
 mod tests;
 
 pub(super) struct FloatingPolicy {
-    order: Vec<WindowId>,
     last_mapping: u64,
     shortcuts: Shortcuts,
     bounds: Option<Rectangle<i32, Logical>>,
@@ -35,7 +34,6 @@ impl FloatingPolicy {
     pub fn new(server: &mut WaylandServer, settings: Settings) -> io::Result<Self> {
         let settings = Rc::new(RefCell::new(settings));
         Ok(Self {
-            order: Vec::new(),
             last_mapping: 0,
             shortcuts: Shortcuts::install(server, settings.clone())?,
             bounds: None,
@@ -113,19 +111,10 @@ impl FloatingPolicy {
             self.recovery.clear();
             return;
         };
-        self.order.retain(|id| {
-            server.window(id).is_some_and(|window| {
-                window.is_mapped()
-                    && window.location().is_some()
-                    && window.mapping_order().unwrap() <= self.last_mapping
-            })
-        });
-        let mut pending: Vec<_> = server
-            .windows()
+        let pending: Vec<_> = server
+            .mapped_windows()
             .filter(|window| {
-                window.is_mapped()
-                    && (window.mapping_order().unwrap() > self.last_mapping
-                        || window.location().is_none())
+                window.mapping_order().unwrap() > self.last_mapping || window.location().is_none()
             })
             .map(|window| {
                 (
@@ -135,7 +124,6 @@ impl FloatingPolicy {
                 )
             })
             .collect();
-        pending.sort_unstable_by_key(|(order, _, _)| *order);
         for (mapping, id, size) in pending {
             self.last_mapping = self.last_mapping.max(mapping);
             if server.window(&id).unwrap().location().is_none() {
@@ -157,14 +145,19 @@ impl FloatingPolicy {
                     .into();
                 server.place_window(&id, reachable_position(bounds, size, requested));
             }
-            self.order.push(id.clone());
             if active && !server.window(&id).unwrap().is_minimized() {
                 commands::execute(server, Command::Focus(id));
             }
         }
         if self.bounds != Some(bounds) {
             self.bounds = Some(bounds);
-            self.recovery.clone_from(&self.order);
+            self.recovery.clear();
+            self.recovery.extend(
+                server
+                    .mapped_windows()
+                    .filter(|window| window.location().is_some())
+                    .map(|window| window.id().clone()),
+            );
         } else {
             self.recovery.retain(|id| {
                 server

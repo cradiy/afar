@@ -12,7 +12,6 @@ fn minimized_windows_are_not_automatically_activated_but_keyboard_cycling_restor
     policy.reconcile_windows(&mut server, true);
     assert!(server.window(&window.id).unwrap().is_minimized());
     assert!(server.keyboard_focus().is_none());
-    assert_eq!(policy.order, std::slice::from_ref(&window.id));
     chord(&mut server, &mut policy, &[56, 64]);
     assert_eq!(server.keyboard_focus(), Some(&window.id));
     assert!(!server.window(&window.id).unwrap().is_minimized());

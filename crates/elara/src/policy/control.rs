@@ -38,7 +38,7 @@ impl FloatingPolicy {
             let mapping = handle[1..].parse::<u64>().ok();
             Some(
                 server
-                    .windows()
+                    .mapped_windows()
                     .find(|window| {
                         window
                             .mapping_order()
@@ -189,13 +189,13 @@ impl FloatingPolicy {
     ) -> Result<OperationOutcome, OperationError> {
         let index = origin
             .map(|origin| {
-                self.order
-                    .iter()
-                    .position(|id| id == origin)
+                server
+                    .mapped_windows()
+                    .position(|window| window.id() == origin && window.location().is_some())
                     .ok_or(OperationError::StaleTarget)
             })
             .transpose()?;
-        let count = self.order.len();
+        let count = server.mapped_windows().len();
         for step in usize::from(index.is_some())..count {
             let next = match (index, previous) {
                 (Some(index), true) => (index + count - step) % count,
@@ -203,7 +203,11 @@ impl FloatingPolicy {
                 (None, true) => count - 1 - step,
                 (None, false) => step,
             };
-            let target = self.order[next].clone();
+            let window = server.mapped_windows().nth(next).unwrap();
+            if window.location().is_none() {
+                continue;
+            }
+            let target = window.id().clone();
             let resolved = server.keyboard_focus_target(&target);
             if (resolved.is_none()
                 && !server

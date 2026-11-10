@@ -365,6 +365,63 @@ fn role_recreation_stale_ids_disconnect_and_shutdown_do_not_cross_window_boundar
 }
 
 #[test]
+fn mapping_order_tracks_live_commits_without_placement_policy_or_an_output() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut first = TestClient::connect(&mut server);
+    let mut second = TestClient::connect(&mut server);
+    let a = Native::new(&first);
+    let b = Native::new(&second);
+    let first_buffer = pixels(&first, 1);
+    let second_buffer = pixels(&second, 1);
+    b.map(&mut second, &mut server, &second_buffer);
+    a.map(&mut first, &mut server, &first_buffer);
+    let a_id = a.id(&server, &first);
+    let b_id = b.id(&server, &second);
+    let ids = |server: &WaylandServer| {
+        server
+            .mapped_windows()
+            .map(|window| window.id().clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&server), [b_id.clone(), a_id.clone()]);
+    assert!(server.place_window(&a_id, (30, 40).into()));
+    assert!(server.place_window(&b_id, (10, 20).into()));
+    assert!(server.raise_window(&a_id));
+    assert!(server.set_window_minimized(&b_id, true));
+    assert_eq!(ids(&server), [b_id.clone(), a_id.clone()]);
+    let old_mapping = server.window(&b_id).unwrap().mapping_order().unwrap();
+    b.surface.attach(None, 0, 0);
+    b.surface.commit();
+    second.sync(&mut server);
+    assert_eq!(ids(&server), std::slice::from_ref(&a_id));
+    b.map(&mut second, &mut server, &second_buffer);
+    assert_eq!(ids(&server), [a_id.clone(), b_id.clone()]);
+    assert!(server.window(&b_id).unwrap().mapping_order().unwrap() > old_mapping);
+
+    a.surface.attach(None, 0, 0);
+    a.surface.commit();
+    a.top.destroy();
+    a.xdg.destroy();
+    first.sync(&mut server);
+    let replacement = Native::on_surface(&first, a.surface.clone());
+    replacement.map(&mut first, &mut server, &first_buffer);
+    let replacement_id = replacement.id(&server, &first);
+    assert_ne!(replacement_id, a_id);
+    assert_eq!(ids(&server), [b_id.clone(), replacement_id]);
+    replacement.destroy();
+    first.sync(&mut server);
+    assert_eq!(ids(&server), std::slice::from_ref(&b_id));
+    let last = Native::new(&first);
+    last.map(&mut first, &mut server, &first_buffer);
+    let last_id = last.id(&server, &first);
+    assert_eq!(ids(&server), [b_id.clone(), last_id]);
+    first.disconnect(&mut server);
+    assert_eq!(ids(&server), [b_id]);
+    server.shutdown().unwrap();
+    assert_eq!(server.mapped_windows().len(), 0);
+}
+
+#[test]
 fn malformed_native_requests_disconnect_only_the_offender_with_the_standard_error() {
     let mut server = WaylandServer::new().unwrap();
     let mut healthy = TestClient::connect(&mut server);

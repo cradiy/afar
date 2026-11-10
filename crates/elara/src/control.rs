@@ -183,9 +183,8 @@ impl Observations {
                 }
             }
             if order_changed {
-                let mut unplaced: Vec<_> = server.windows().filter(|window| window.is_mapped() && window.location().is_none()).collect();
-                unplaced.sort_unstable_by_key(|window| window.mapping_order());
-                let order: Vec<_> = unplaced.into_iter().chain(server.stacked_windows().rev()).map(|window| window.mapping_order().unwrap()).collect();
+                let unplaced = server.mapped_windows().filter(|window| window.location().is_none());
+                let order: Vec<_> = unplaced.chain(server.stacked_windows().rev()).map(|window| window.mapping_order().unwrap()).collect();
                 if self.order != order {
                     changed = true;
                     self.order = order;

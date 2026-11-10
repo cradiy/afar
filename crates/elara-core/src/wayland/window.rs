@@ -154,6 +154,17 @@ impl WaylandServer {
         self.state.windows.values()
     }
 
+    /// Live mappings in commit order, including unplaced and minimized windows.
+    /// Unmapping removes membership; remapping appends a fresh entry. Placement,
+    /// focus, stacking, and output availability do not change this order.
+    pub fn mapped_windows(&self) -> impl DoubleEndedIterator<Item = &Window> + ExactSizeIterator {
+        self.state.mapped_order.iter().map(|id| {
+            self.state
+                .window(id)
+                .expect("mapped order contains live window identities")
+        })
+    }
+
     pub fn window(&self, id: &WindowId) -> Option<&Window> {
         self.state.window(id)
     }
@@ -287,6 +298,9 @@ impl State {
             self.cancel_keyboard();
         }
         if let Some(window) = self.windows.remove(surface) {
+            if window.mapped {
+                self.mapped_order.retain(|id| id != &window.id);
+            }
             self.dialog_focus_dirty = true;
             self.placement_update = true;
             self.stacking.retain(|id| id != &window.id);
@@ -362,6 +376,9 @@ impl State {
                     .checked_add(1)
                     .expect("mapping sequence exhausted");
                 window.mapping_order = self.mapping_sequence;
+                self.mapped_order.push(window.id.clone());
+            } else {
+                self.mapped_order.retain(|id| id != &window.id);
             }
         }
         // A null-buffer unmap is not the fresh initial commit of a remap.
