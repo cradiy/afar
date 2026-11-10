@@ -74,6 +74,8 @@ mod keyboard_operation;
 mod keyboard_repeat;
 #[path = "direct_session/layer.rs"]
 mod layer;
+#[path = "direct_session/layout.rs"]
+mod layout;
 #[path = "direct_session/maximized_move.rs"]
 mod maximized_move;
 #[path = "direct_session/native_client.rs"]
@@ -1299,6 +1301,17 @@ fn main() {
         (&windows[1].0, &windows[1].2, &windows[1].3),
         &config_path,
         &error_path,
+    );
+    layout::run(
+        &connection,
+        &mut queue,
+        &mut state,
+        &qh,
+        &[
+            (&windows[0].0, &windows[0].2, &windows[0].3),
+            (&windows[1].0, &windows[1].2, &windows[1].3),
+        ],
+        &config_path,
     );
     keyboard_repeat::run(
         &connection,

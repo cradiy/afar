@@ -47,7 +47,7 @@ impl Dispatch<layer::ZwlrLayerSurfaceV1, Log> for Probe {
 #[test]
 fn keyboard_cycle_leaves_on_demand_shell_focus_without_overriding_an_exclusive_layer() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (600, 400), 1.);
     let mut client = Client::new(&mut server);
     let window = client.window(&mut server, (100, 80));
@@ -112,7 +112,7 @@ fn keyboard_cycle_leaves_on_demand_shell_focus_without_overriding_an_exclusive_l
 #[test]
 fn pointer_top_edge_uses_the_physical_output_but_maximizes_inside_the_shell_work_area() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (600, 400), 1.);
     let mut client = Client::new(&mut server);
     let window = client.window(&mut server, (100, 80));

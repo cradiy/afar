@@ -12,7 +12,7 @@ fn position(server: &WaylandServer, window: &Native) -> Point<i32, Logical> {
 #[test]
 fn transient_chains_use_placed_parent_geometry_and_remapping_recomputes_initial_position() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (1500, 1050), 1.5);
     let mut client = Client::new(&mut server);
     let root = client.window(&mut server, (200, 100));
@@ -48,7 +48,7 @@ fn transient_chains_use_placed_parent_geometry_and_remapping_recomputes_initial_
 #[test]
 fn edge_and_oversized_transients_stay_reachable_in_offset_work_areas() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, interaction_settings()).unwrap();
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
@@ -86,7 +86,7 @@ fn edge_and_oversized_transients_stay_reachable_in_offset_work_areas() {
 #[test]
 fn transient_placement_uses_committed_window_geometry_instead_of_pending_or_buffer_sizes() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (1000, 700), 1.);
     let mut client = Client::new(&mut server);
     let root = client.window(&mut server, (100, 80));

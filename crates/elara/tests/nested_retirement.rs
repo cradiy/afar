@@ -38,7 +38,7 @@ mod session {
             elara_control::Publisher::new().unwrap(),
         );
         let policy =
-            crate::policy::FloatingPolicy::new(&mut server, crate::config::Settings::defaults())
+            crate::policy::DesktopPolicy::new(&mut server, crate::config::Settings::defaults())
                 .unwrap();
         let client = crate::client::Client::new(&mut server);
         let (output, events) = NestedOutput::new(

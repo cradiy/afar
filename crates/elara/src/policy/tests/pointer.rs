@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn press(server: &mut WaylandServer, policy: &FloatingPolicy, button: u32) -> bool {
+pub(super) fn press(server: &mut WaylandServer, policy: &DesktopPolicy, button: u32) -> bool {
     let time = InputTime::now();
     let consumed = policy.pointer_press(server, button, time);
     if !consumed {
@@ -16,7 +16,7 @@ fn alt(server: &mut WaylandServer, state: KeyState) {
 #[test]
 fn modifier_move_focuses_its_hit_window_and_keeps_normal_clicks_and_inhibition_intact() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (1000, 700), 1.5);
     let mut client = Client::new(&mut server);
     let native = client.window(&mut server, (100, 80));
@@ -82,7 +82,7 @@ fn modifier_resize_selects_each_corner_and_waits_for_the_clients_committed_geome
         ((190., 170.), (120, 90), (100, 100)),
     ] {
         let mut server = WaylandServer::new().unwrap();
-        let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
+        let mut policy = DesktopPolicy::new(&mut server, interaction_settings()).unwrap();
         output(&mut server, (1000, 700), 1.);
         let mut client = Client::new(&mut server);
         let native = client.window(&mut server, (100, 80));
@@ -123,7 +123,7 @@ fn modifier_resize_selects_each_corner_and_waits_for_the_clients_committed_geome
 #[test]
 fn modifier_drag_uses_the_clicked_windows_inhibition_after_focus_changes() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (800, 600), 1.);
     let mut origin_client = Client::new(&mut server);
     let origin = origin_client.window(&mut server, (100, 80));
@@ -204,7 +204,7 @@ fn modifier_drag_uses_the_clicked_windows_inhibition_after_focus_changes() {
 #[test]
 fn modifier_move_restores_maximized_windows_but_modifier_resize_preserves_their_mode() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (800, 600), 1.);
     let mut client = Client::new(&mut server);
     let window = client.window(&mut server, (100, 80));

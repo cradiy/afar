@@ -49,6 +49,7 @@ mod dialog;
 mod keyboard_layout;
 mod keyboard_operation;
 mod layer;
+mod layout;
 mod minimize;
 mod modes;
 mod movement;
@@ -370,7 +371,7 @@ fn interaction_settings() -> crate::config::Settings {
     .unwrap()
 }
 
-fn chord(server: &mut WaylandServer, policy: &mut FloatingPolicy, keys: &[u32]) {
+fn chord(server: &mut WaylandServer, policy: &mut DesktopPolicy, keys: &[u32]) {
     for state in [KeyState::Pressed, KeyState::Released] {
         for key in keys {
             server.keyboard_key(Keycode::new(key + 8), state, InputTime::now());
@@ -382,7 +383,7 @@ fn chord(server: &mut WaylandServer, policy: &mut FloatingPolicy, keys: &[u32]) 
 #[test]
 fn output_shrink_recovers_existing_windows_without_changing_focus_or_stacking() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (1000, 700), 1.);
     let mut client = Client::new(&mut server);
     let first = client.window(&mut server, (200, 120));
@@ -434,7 +435,7 @@ fn output_shrink_recovers_existing_windows_without_changing_focus_or_stacking() 
 #[test]
 fn output_recovery_waits_for_grabs_resize_commits_and_floating_restore() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (1000, 700), 1.);
     let mut client = Client::new(&mut server);
     let _pointer = client
@@ -556,7 +557,7 @@ fn output_recovery_waits_for_grabs_resize_commits_and_floating_restore() {
 #[test]
 fn reserved_override_restores_window_navigation_and_reenables_inhibition_on_user_request() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (1000, 700), 1.);
     let mut client = Client::new(&mut server);
     let first = client.window(&mut server, (100, 80));

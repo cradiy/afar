@@ -10,7 +10,7 @@ use elara_control::{
 };
 use elara_core::wayland::{OperationOutcome, WaylandServer, Window, WindowMode};
 
-use crate::{config::reload::ReloadSource, policy::FloatingPolicy};
+use crate::{config::reload::ReloadSource, policy::DesktopPolicy};
 
 pub(crate) struct Startup {
     source: Source,
@@ -136,7 +136,7 @@ impl Observations {
     pub fn sync(
         &mut self,
         server: &mut WaylandServer,
-        policy: &FloatingPolicy,
+        policy: &DesktopPolicy,
         reload: &ReloadSource,
     ) -> io::Result<()> {
         server.observe_desktop(|server, changes| -> io::Result<()> {
@@ -258,7 +258,7 @@ impl Observations {
         request: Request,
         responder: Responder,
         server: &mut WaylandServer,
-        policy: &mut FloatingPolicy,
+        policy: &mut DesktopPolicy,
         reload: &mut ReloadSource,
     ) -> io::Result<()> {
         if !request.params.is_empty() {
@@ -282,7 +282,7 @@ impl Observations {
     pub fn configuration_requested(
         &mut self,
         candidate: u64,
-        policy: &FloatingPolicy,
+        policy: &DesktopPolicy,
         responder: Option<Responder>,
     ) {
         self.finish_deferred_configuration(policy);
@@ -303,7 +303,7 @@ impl Observations {
         &mut self,
         event: crate::config::reload::Event,
         server: &mut WaylandServer,
-        policy: &mut FloatingPolicy,
+        policy: &mut DesktopPolicy,
     ) -> io::Result<()> {
         use crate::config::reload::Event;
         match event {
@@ -351,7 +351,7 @@ impl Observations {
         Ok(())
     }
 
-    fn finish_deferred_configuration(&mut self, policy: &FloatingPolicy) {
+    fn finish_deferred_configuration(&mut self, policy: &DesktopPolicy) {
         if let Some(before) = self
             .candidate
             .as_ref()
@@ -400,7 +400,7 @@ impl Observations {
         &mut self,
         request: Request,
         server: &mut WaylandServer,
-        policy: &mut FloatingPolicy,
+        policy: &mut DesktopPolicy,
         reload: &ReloadSource,
     ) -> Result<Processed, Failure> {
         let invocation = match request.method.as_str() {

@@ -6,7 +6,7 @@ use elara_core::wayland::{
 #[test]
 fn owner_operations_preserve_the_dragged_window_while_operating_on_another_window() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
     output(&mut server, (800, 600), 1.);
     let mut client = Client::new(&mut server);
     let dragged = client.window(&mut server, (100, 80));
@@ -93,7 +93,7 @@ fn owner_operations_preserve_the_dragged_window_while_operating_on_another_windo
 #[test]
 fn operation_outcomes_distinguish_committed_changes_coalesced_requests_and_stale_targets() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
     output(&mut server, (800, 600), 1.);
     let mut client = Client::new(&mut server);
     let window = client.window(&mut server, (100, 80));
@@ -180,7 +180,7 @@ fn operation_outcomes_distinguish_committed_changes_coalesced_requests_and_stale
 #[test]
 fn seat_inactivity_does_not_block_operations_that_do_not_require_input_authority() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
     output(&mut server, (800, 600), 1.);
     let mut client = Client::new(&mut server);
     let window = client.window(&mut server, (100, 80));
@@ -221,7 +221,7 @@ fn seat_inactivity_does_not_block_operations_that_do_not_require_input_authority
 #[test]
 fn an_implicit_client_pointer_grab_blocks_its_window_without_blocking_another_window() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
     output(&mut server, (800, 600), 1.);
     let mut client = Client::new(&mut server);
     let grabbed = client.window(&mut server, (100, 80));

@@ -4,7 +4,7 @@ use super::{
 };
 use smithay::input::keyboard::XkbConfig;
 
-fn configured(layout: &str, variant: &str, options: &str) -> (WaylandServer, FloatingPolicy) {
+fn configured(layout: &str, variant: &str, options: &str) -> (WaylandServer, DesktopPolicy) {
     let mut server = WaylandServer::with_keyboard(XkbConfig {
         rules: "evdev",
         model: "pc105",
@@ -13,7 +13,7 @@ fn configured(layout: &str, variant: &str, options: &str) -> (WaylandServer, Flo
         options: Some(options.into()),
     })
     .unwrap();
-    let policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
+    let policy = DesktopPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (800, 600), 1.);
     (server, policy)
 }

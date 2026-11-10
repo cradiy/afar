@@ -21,7 +21,7 @@ use smithay::backend::{
 use crate::{
     Result,
     cursor::NativeCursor,
-    policy::FloatingPolicy,
+    policy::DesktopPolicy,
     services::{DesktopService, ServiceKind},
 };
 mod bindings;
@@ -87,7 +87,7 @@ struct Session {
     input_method_token: Option<RegistrationToken>,
     shell_token: Option<RegistrationToken>,
     configuration: Dispatcher<'static, crate::config::reload::ReloadSource, Self>,
-    policy: FloatingPolicy,
+    policy: DesktopPolicy,
     bindings: VtBindings,
     pointer_initialized: bool,
     active: bool,
@@ -137,7 +137,7 @@ pub(super) fn run(
     server.enable_pointer_constraints();
     server.enable_session_lock();
     server.enable_output_power();
-    let policy = FloatingPolicy::new(&mut server, settings)?;
+    let policy = DesktopPolicy::new(&mut server, settings)?;
     let repeat_fd = policy.repeat_fd().try_clone_to_owned()?;
     let mut source = WaylandSource::bind_absolute(server, socket.clone())?;
     let input_method = input_method

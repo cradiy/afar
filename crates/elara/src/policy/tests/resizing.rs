@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn keyboard_resizing_uses_logical_steps_and_recovers_actual_geometry_after_commit() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (900, 600), 1.5);
     let mut client = Client::new(&mut server);
     let window = client.window(&mut server, (100, 80));
@@ -74,7 +74,7 @@ fn keyboard_resizing_uses_logical_steps_and_recovers_actual_geometry_after_commi
 #[test]
 fn a_deferred_resize_targets_its_captured_window_without_stealing_new_focus() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (1000, 700), 1.);
     let mut client = Client::new(&mut server);
     let first = client.window(&mut server, (100, 80));

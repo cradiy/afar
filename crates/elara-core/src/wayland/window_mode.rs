@@ -134,6 +134,11 @@ impl Window {
         Some(Rectangle::new(location, size))
     }
 
+    pub(super) fn set_normal_geometry(&mut self, geometry: Rectangle<i32, Logical>) {
+        self.mode.normal_location = Some(geometry.loc);
+        self.mode.normal_size = Some(geometry.size);
+    }
+
     pub(super) fn place_mode(&mut self, location: Point<i32, Logical>) {
         self.mode.normal_location = Some(location);
         self.location = Some(location);

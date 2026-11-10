@@ -29,24 +29,24 @@ impl Dispatch<wl_keyboard::WlKeyboard, Keys> for Probe {
 
 pub(super) fn key(
     server: &mut WaylandServer,
-    policy: &mut FloatingPolicy,
+    policy: &mut DesktopPolicy,
     code: u32,
     state: KeyState,
 ) {
     server.keyboard_key(Keycode::new(code + 8), state, InputTime::now());
     policy.dispatch_shortcuts(server).unwrap();
 }
-pub(super) fn tap(server: &mut WaylandServer, policy: &mut FloatingPolicy, code: u32) {
+pub(super) fn tap(server: &mut WaylandServer, policy: &mut DesktopPolicy, code: u32) {
     key(server, policy, code, KeyState::Pressed);
     key(server, policy, code, KeyState::Released);
 }
-fn focus(server: &mut WaylandServer, policy: &mut FloatingPolicy, window: &Native) {
+fn focus(server: &mut WaylandServer, policy: &mut DesktopPolicy, window: &Native) {
     commands::execute(server, Command::Focus(window.id.clone()));
     policy.dispatch_shortcuts(server).unwrap();
 }
-fn server() -> (WaylandServer, FloatingPolicy) {
+fn server() -> (WaylandServer, DesktopPolicy) {
     let mut server = WaylandServer::new().unwrap();
-    let policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
+    let policy = DesktopPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (800, 600), 1.);
     (server, policy)
 }

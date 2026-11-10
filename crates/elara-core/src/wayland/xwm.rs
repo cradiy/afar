@@ -200,6 +200,7 @@ impl State {
             }
             let parent = parent.filter(|_| !cyclic);
             if self.windows[&id.surface].parent != parent {
+                self.placement_update = true;
                 self.windows.get_mut(&id.surface).unwrap().parent = parent;
                 self.raise_window_branch(&id.surface);
                 self.refresh_minimized_branch(&id.surface);
@@ -250,6 +251,8 @@ impl XWaylandShellHandler for State {
                 owner_resize: None,
                 mode: Default::default(),
                 tiled: None,
+                constraint_floating: false,
+                layout_limits: None,
                 foreign: None,
                 management: None,
                 visibility: Default::default(),
@@ -333,9 +336,12 @@ impl XwmHandler for State {
         _: Option<Reorder>,
     ) {
         let mut geometry = window.last_configure();
-        let placed = self.windows.values().any(|record| {
-            record.x11_window_id() == Some(window.window_id()) && record.location.is_some()
-        });
+        let record = self
+            .windows
+            .values()
+            .find(|record| record.x11() == Some(&window));
+        let placed = record.is_some_and(|record| record.location.is_some());
+        let tiled = record.and_then(|record| record.tiled_geometry());
         if !placed {
             if let Some(x) = x {
                 geometry.loc.x = x;
@@ -344,11 +350,15 @@ impl XwmHandler for State {
                 geometry.loc.y = y;
             }
         }
-        if let Some(width) = width {
-            geometry.size.w = width as i32;
-        }
-        if let Some(height) = height {
-            geometry.size.h = height as i32;
+        if let Some(tiled) = tiled {
+            geometry.size = tiled.size;
+        } else {
+            if let Some(width) = width {
+                geometry.size.w = width as i32;
+            }
+            if let Some(height) = height {
+                geometry.size.h = height as i32;
+            }
         }
         geometry.size = WindowSizeConstraints::x11(&window).constrain(geometry.size);
         self.xwm_result(window.configure(geometry));
@@ -381,7 +391,7 @@ impl XwmHandler for State {
         }
         if matches!(
             property,
-            WmWindowProperty::Hints | WmWindowProperty::Protocols
+            WmWindowProperty::Hints | WmWindowProperty::NormalHints | WmWindowProperty::Protocols
         ) {
             self.placement_update = true;
         }

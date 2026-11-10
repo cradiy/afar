@@ -20,13 +20,14 @@ use crate::config::{Pointer, Settings};
 use crate::commands::{self, Command, Shortcut, Shortcuts};
 
 mod control;
+mod layout;
 mod navigation;
 mod switching;
 
 #[cfg(test)]
 mod tests;
 
-pub(super) struct FloatingPolicy {
+pub(super) struct DesktopPolicy {
     last_mapping: u64,
     shortcuts: Shortcuts,
     bounds: Option<Rectangle<i32, Logical>>,
@@ -35,9 +36,10 @@ pub(super) struct FloatingPolicy {
     settings: Rc<RefCell<Settings>>,
     pending_settings: Option<Settings>,
     configuration_revision: u64,
+    layout_pending: bool,
 }
 
-impl FloatingPolicy {
+impl DesktopPolicy {
     pub fn new(server: &mut WaylandServer, settings: Settings) -> io::Result<Self> {
         let settings = Rc::new(RefCell::new(settings));
         Ok(Self {
@@ -49,6 +51,7 @@ impl FloatingPolicy {
             settings,
             pending_settings: None,
             configuration_revision: 1,
+            layout_pending: false,
         })
     }
 
@@ -92,6 +95,21 @@ impl FloatingPolicy {
         // A completed pointer grab still has one drop decision belonging to
         // its original settings before the replacement can affect new gestures.
         self.maximize_top_drop(server);
+        if settings.layout != self.settings.borrow().layout {
+            let progress = layout::apply(server, settings.layout);
+            if progress != layout::Progress::Applied {
+                self.pending_settings = Some(settings);
+                return Ok(false);
+            }
+            for window in server
+                .mapped_windows()
+                .filter(|window| window.location().is_some())
+            {
+                if !self.recovery.contains(window.id()) {
+                    self.recovery.push(window.id().clone());
+                }
+            }
+        }
         self.shortcuts.reconfigure(server)?;
         *self.settings.borrow_mut() = settings;
         self.configuration_revision = self
@@ -167,6 +185,9 @@ impl FloatingPolicy {
         if !accepted_layout(result) {
             return;
         }
+        if !self.reconcile_layout(server) {
+            return;
+        }
         self.last_mapping = next_mapping;
         for id in focus {
             commands::execute(server, Command::Focus(id));
@@ -209,6 +230,9 @@ impl FloatingPolicy {
 
     pub fn recover_windows(&mut self, server: &mut WaylandServer) {
         self.maximize_top_drop(server);
+        if self.layout_pending {
+            self.reconcile_layout(server);
+        }
         if let Some((target, _)) = server.keyboard_window_interaction()
             && !self.recovery.contains(target)
         {
@@ -261,6 +285,26 @@ impl FloatingPolicy {
         if accepted_layout(result) {
             self.recovery.retain(|id| !completed.contains(id));
         }
+    }
+
+    fn reconcile_layout(&mut self, server: &mut WaylandServer) -> bool {
+        let selected = self.settings.borrow().layout;
+        if selected.selected == crate::config::LayoutKind::Floating && !self.layout_pending {
+            return true;
+        }
+        let progress = layout::apply(server, selected);
+        self.layout_pending = progress == layout::Progress::Input;
+        if progress == layout::Progress::Applied {
+            for window in server
+                .mapped_windows()
+                .filter(|window| window.is_constraint_floating())
+            {
+                if !self.recovery.contains(window.id()) {
+                    self.recovery.push(window.id().clone());
+                }
+            }
+        }
+        progress == layout::Progress::Applied
     }
 
     fn maximize_top_drop(&mut self, server: &mut WaylandServer) {

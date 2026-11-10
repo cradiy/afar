@@ -4,7 +4,7 @@ use elara_core::wayland::{
 };
 use smithay::utils::{Logical, Point};
 
-use super::{FloatingPolicy, navigation, reachable_position, switching};
+use super::{DesktopPolicy, navigation, reachable_position, switching};
 
 fn failure(error: OperationError) -> Failure {
     let code = match error {
@@ -20,7 +20,7 @@ fn failure(error: OperationError) -> Failure {
     Failure::new(code, error.to_string())
 }
 
-impl FloatingPolicy {
+impl DesktopPolicy {
     pub(crate) fn execute_control(
         &mut self,
         server: &mut WaylandServer,

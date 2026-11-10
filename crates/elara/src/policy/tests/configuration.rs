@@ -9,7 +9,7 @@ fn settings(source: &str) -> Settings {
 #[test]
 fn defaults_use_super_for_keyboard_and_pointer_actions_and_leave_alt_to_clients() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
     output(&mut server, (800, 600), 1.);
     let mut client = Client::new(&mut server);
     let left = client.window(&mut server, (100, 80));
@@ -96,7 +96,7 @@ fn defaults_use_super_for_keyboard_and_pointer_actions_and_leave_alt_to_clients(
 #[test]
 fn replacing_bindings_keeps_old_press_release_ownership_and_retires_held_repeat() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(
+    let mut policy = DesktopPolicy::new(
         &mut server,
         settings(r#"bindings { bind "Super+Ctrl+Right" { window.move dx=10 dy=0; } }"#),
     )
@@ -175,7 +175,7 @@ fn reload_defers_active_moves_and_switches_then_uses_the_new_steps_and_modifier(
     let initial = settings(
         r#"bindings { bind "Super+G" { window.begin_move; }; bind "Super+Tab" { focus.switch; } }"#,
     );
-    let mut policy = FloatingPolicy::new(&mut server, initial).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, initial).unwrap();
     output(&mut server, (800, 600), 1.);
     let mut client = Client::new(&mut server);
     let a = client.window(&mut server, (100, 80));
@@ -238,7 +238,7 @@ fn reload_defers_active_moves_and_switches_then_uses_the_new_steps_and_modifier(
 #[test]
 fn pointer_settings_survive_capture_and_disabled_top_edge_does_not_maximize() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
     output(&mut server, (800, 600), 1.);
     let mut client = Client::new(&mut server);
     let window = client.window(&mut server, (100, 80));
@@ -263,7 +263,7 @@ fn pointer_settings_survive_capture_and_disabled_top_edge_does_not_maximize() {
     assert!(!server.window(&window.id).unwrap().is_changing_mode());
 }
 
-fn press_new(server: &mut WaylandServer, policy: &FloatingPolicy, modifier: u32) -> bool {
+fn press_new(server: &mut WaylandServer, policy: &DesktopPolicy, modifier: u32) -> bool {
     server.keyboard_key(
         Keycode::new(modifier + 8),
         KeyState::Pressed,
@@ -284,7 +284,7 @@ fn press_new(server: &mut WaylandServer, policy: &FloatingPolicy, modifier: u32)
 #[test]
 fn a_prepared_replacement_cannot_change_the_drop_policy_of_the_move_just_completed() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
     output(&mut server, (800, 600), 1.);
     let mut client = Client::new(&mut server);
     let window = client.window(&mut server, (100, 80));

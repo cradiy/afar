@@ -58,7 +58,7 @@ struct Session {
     host_focused: bool,
     host_cursor: Option<CursorImage>,
     configuration: Dispatcher<'static, crate::config::reload::ReloadSource, Self>,
-    policy: crate::policy::FloatingPolicy,
+    policy: crate::policy::DesktopPolicy,
     registration: RegistrationToken,
     wayland: Dispatcher<'static, WaylandSource, Self>,
     schedule: OutputSchedule,
@@ -83,7 +83,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
     let mut server = WaylandServer::new()?;
     let mut observations = crate::control::Observations::new(&mut server, control.publisher());
     server.enable_toplevel_drag();
-    let policy = crate::policy::FloatingPolicy::new(&mut server, settings)?;
+    let policy = crate::policy::DesktopPolicy::new(&mut server, settings)?;
     let repeat_fd = policy.repeat_fd().try_clone_to_owned()?;
     let mut source = WaylandSource::bind_absolute(server, socket.clone())?;
     let input_method = input_method

@@ -4,7 +4,7 @@ use super::*;
 fn keyboard_window_repeats_change_speed_without_repressing_the_direction_or_restarting_its_delay() {
     for binding in [65, 66] {
         let mut server = WaylandServer::new().unwrap();
-        let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
+        let mut policy = DesktopPolicy::new(&mut server, interaction_settings()).unwrap();
         output(&mut server, (800, 600), 1.);
         let mut client = Client::new(&mut server);
         let window = client.window(&mut server, (100, 80));
@@ -77,7 +77,7 @@ fn keyboard_window_repeats_change_speed_without_repressing_the_direction_or_rest
 fn releasing_a_modifier_held_before_keyboard_admission_keeps_the_direction_repeating() {
     for code in [29, 42] {
         let mut server = WaylandServer::new().unwrap();
-        let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
+        let mut policy = DesktopPolicy::new(&mut server, interaction_settings()).unwrap();
         output(&mut server, (800, 600), 1.);
         let mut client = Client::new(&mut server);
         let window = client.window(&mut server, (100, 80));
@@ -102,12 +102,12 @@ fn releasing_a_modifier_held_before_keyboard_admission_keeps_the_direction_repea
     }
 }
 
-fn key(server: &mut WaylandServer, policy: &mut FloatingPolicy, key: u32, state: KeyState) {
+fn key(server: &mut WaylandServer, policy: &mut DesktopPolicy, key: u32, state: KeyState) {
     server.keyboard_key(Keycode::new(key + 8), state, InputTime::now());
     policy.dispatch_shortcuts(server).unwrap();
 }
 
-fn ready(policy: &FloatingPolicy, timeout: Duration) -> bool {
+fn ready(policy: &DesktopPolicy, timeout: Duration) -> bool {
     poll(
         &mut [PollFd::new(&policy.repeat_fd(), PollFlags::IN)],
         Some(&Timespec::try_from(timeout).unwrap()),
@@ -123,7 +123,7 @@ fn position(server: &WaylandServer, window: &Native) -> Point<i32, Logical> {
 #[test]
 fn held_movement_uses_the_timer_without_catching_up_or_repeating_close() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (1000, 700), 1.);
     let mut client = Client::new(&mut server);
     let window = client.window(&mut server, (100, 80));
@@ -166,7 +166,7 @@ fn held_movement_uses_the_timer_without_catching_up_or_repeating_close() {
 #[test]
 fn repeats_do_not_resume_when_the_original_focus_modifiers_seat_or_inhibition_returns() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (1000, 700), 1.);
     let mut client = Client::new(&mut server);
     let window = client.window(&mut server, (100, 80));
@@ -227,7 +227,7 @@ fn repeats_do_not_resume_when_the_original_focus_modifiers_seat_or_inhibition_re
 #[test]
 fn held_resize_coalesces_intent_until_acknowledged_buffers_commit() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (1000, 700), 1.);
     let mut client = Client::new(&mut server);
     let window = client.window(&mut server, (100, 80));

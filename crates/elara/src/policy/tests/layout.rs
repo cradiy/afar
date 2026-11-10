@@ -1,0 +1,277 @@
+use super::*;
+
+fn master(ratio: f64, gap: i32) -> Settings {
+    Settings::parse(std::path::Path::new("layout.kdl"), &format!(
+        "layout {{ default \"master-stack\"; master-stack {{ master-ratio {ratio:?}; gap {gap}; }} }}"
+    )).unwrap()
+}
+
+fn slot(server: &WaylandServer, window: &Native) -> Rectangle<i32, Logical> {
+    server.window(&window.id).unwrap().tiled_geometry().unwrap()
+}
+
+#[test]
+fn configured_tiles_apply_real_sizes_and_switch_back_without_replacing_windows_or_focus() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, master(0.6, 10)).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (100, 80));
+    let b = client.window(&mut server, (100, 80));
+    let c = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(
+        slot(&server, &a),
+        Rectangle::new((0, 0).into(), (594, 600).into())
+    );
+    assert_eq!(
+        slot(&server, &b),
+        Rectangle::new((604, 0).into(), (396, 295).into())
+    );
+    assert_eq!(
+        slot(&server, &c),
+        Rectangle::new((604, 305).into(), (396, 295).into())
+    );
+    assert_eq!(server.keyboard_focus(), Some(&c.id));
+    let mappings: Vec<_> = server
+        .mapped_windows()
+        .map(|window| window.mapping().unwrap())
+        .collect();
+    client.sync(&mut server);
+    for (window, size) in [(&a, (594, 600)), (&b, (396, 295)), (&c, (396, 295))] {
+        client.commit(&mut server, &window.surface, size);
+        assert_eq!(
+            server.window(&window.id).unwrap().geometry().unwrap().size,
+            size.into()
+        );
+    }
+    let count = client.probe.sizes.len();
+    for _ in 0..3 {
+        policy.reconcile_windows(&mut server, true);
+    }
+    client.sync(&mut server);
+    assert_eq!(
+        client.probe.sizes.len(),
+        count,
+        "unchanged arrangements must not reconfigure compliant clients"
+    );
+    assert!(
+        policy
+            .offer_configuration(&mut server, Settings::defaults())
+            .unwrap()
+    );
+    client.sync(&mut server);
+    for window in [&a, &b, &c] {
+        client.commit(&mut server, &window.surface, (100, 80));
+        assert!(
+            server
+                .window(&window.id)
+                .unwrap()
+                .tiled_geometry()
+                .is_none()
+        );
+        assert_eq!(
+            server.window(&window.id).unwrap().location(),
+            Some((450, 260).into())
+        );
+    }
+    assert_eq!(server.keyboard_focus(), Some(&c.id));
+    assert_eq!(
+        server
+            .mapped_windows()
+            .map(|window| window.mapping().unwrap())
+            .collect::<Vec<_>>(),
+        mappings
+    );
+}
+
+#[test]
+fn hidden_modes_keep_their_order_and_accept_layout_switches_without_forcing_a_restore() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, master(0.5, 0)).unwrap();
+    output(&mut server, (600, 400), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (100, 80));
+    let b = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    client.sync(&mut server);
+    client.commit(&mut server, &a.surface, (300, 400));
+    client.commit(&mut server, &b.surface, (300, 400));
+    b.top.set_maximized();
+    client.sync(&mut server);
+    client.commit(&mut server, &b.surface, (600, 400));
+    policy.reconcile_windows(&mut server, true);
+    assert!(
+        policy
+            .offer_configuration(&mut server, master(0.6, 0))
+            .unwrap()
+    );
+    assert_eq!(
+        slot(&server, &b),
+        Rectangle::new((360, 0).into(), (240, 400).into())
+    );
+    assert_eq!(server.window(&b.id).unwrap().mode(), WindowMode::Maximized);
+    assert_eq!(
+        server.window(&b.id).unwrap().location(),
+        Some((0, 0).into())
+    );
+    client.sync(&mut server);
+    client.commit(&mut server, &a.surface, (360, 400));
+    assert!(server.set_window_minimized(&a.id, true));
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(slot(&server, &b), Rectangle::from_size((600, 400).into()));
+    assert!(
+        policy
+            .offer_configuration(&mut server, Settings::defaults())
+            .unwrap()
+    );
+    assert!(server.window(&a.id).unwrap().is_minimized());
+    assert_eq!(server.window(&b.id).unwrap().mode(), WindowMode::Maximized);
+    assert!(server.window(&b.id).unwrap().tiled_geometry().is_none());
+    client.sync(&mut server);
+    client.commit(&mut server, &a.surface, (100, 80));
+    b.top.unset_maximized();
+    client.sync(&mut server);
+    assert_eq!(client.probe.sizes.last(), Some(&(100, 80)));
+    client.commit(&mut server, &b.surface, (100, 80));
+    assert_eq!(
+        server.window(&b.id).unwrap().location(),
+        Some((250, 160).into())
+    );
+    assert!(server.set_window_minimized(&a.id, false));
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(
+        server.window(&a.id).unwrap().location(),
+        Some((250, 160).into())
+    );
+}
+
+#[test]
+fn an_impossible_insertion_retains_existing_tiles_until_explicit_layout_reselection() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, master(0.5, 0)).unwrap();
+    output(&mut server, (600, 400), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    client.sync(&mut server);
+    client.commit(&mut server, &a.surface, (600, 400));
+    let b = client.window(&mut server, (400, 80));
+    b.top.set_min_size(400, 1);
+    b.surface.commit();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    client.sync(&mut server);
+    assert_eq!(slot(&server, &a), Rectangle::from_size((600, 400).into()));
+    assert!(server.window(&b.id).unwrap().is_constraint_floating());
+    assert!(
+        server.window_pending(&a.id).is_none(),
+        "a refused insertion must not introduce a resize intent"
+    );
+    assert_eq!(
+        server.window(&a.id).unwrap().geometry().unwrap().size,
+        (600, 400).into()
+    );
+    server.take_placement_update();
+    b.top.set_min_size(0, 0);
+    b.surface.commit();
+    client.sync(&mut server);
+    assert!(
+        server.take_placement_update(),
+        "committed constraints must wake layout policy even when buffer dimensions stay unchanged"
+    );
+    policy.reconcile_windows(&mut server, true);
+    assert!(server.window(&b.id).unwrap().is_constraint_floating());
+    assert!(
+        policy
+            .offer_configuration(&mut server, Settings::defaults())
+            .unwrap()
+    );
+    client.sync(&mut server);
+    assert!(!server.window(&b.id).unwrap().is_constraint_floating());
+    assert!(
+        policy
+            .offer_configuration(&mut server, master(0.5, 0))
+            .unwrap()
+    );
+    client.sync(&mut server);
+    // Re-enter tiling before the old floating configure's buffer arrives.
+    client.commit(&mut server, &a.surface, (100, 80));
+    client.commit(&mut server, &a.surface, (300, 400));
+    client.commit(&mut server, &b.surface, (300, 400));
+    assert_eq!(slot(&server, &a).size, (300, 400).into());
+    assert_eq!(slot(&server, &b).loc, (300, 0).into());
+    b.surface.attach(None, 0, 0);
+    b.surface.commit();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(slot(&server, &a), Rectangle::from_size((600, 400).into()));
+    assert!(!server.window(&b.id).unwrap().is_constraint_floating());
+}
+
+#[test]
+fn a_live_move_defers_configuration_and_attached_windows_do_not_enter_the_tile_sequence() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    output(&mut server, (600, 400), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (100, 80));
+    let b = client.window(&mut server, (80, 60));
+    b.top.set_parent(Some(&a.top));
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    assert!(server.set_keyboard_focus(Some(&a.id)));
+    assert!(server.begin_keyboard_window_interaction(&a.id, KeyboardWindowOperation::Move));
+    assert!(
+        !policy
+            .offer_configuration(&mut server, master(0.6, 8))
+            .unwrap()
+    );
+    assert!(server.window(&a.id).unwrap().tiled_geometry().is_none());
+    assert!(policy.configuration_deferred());
+    assert!(server.finish_keyboard_window_interaction(&a.id));
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    assert!(!policy.configuration_deferred());
+    assert_eq!(slot(&server, &a), Rectangle::from_size((600, 400).into()));
+    assert!(server.window(&b.id).unwrap().tiled_geometry().is_none());
+    client.sync(&mut server);
+    client.commit(&mut server, &a.surface, (600, 400));
+    server.take_placement_update();
+    b.top.set_parent(None);
+    b.surface.commit();
+    client.sync(&mut server);
+    assert!(
+        server.take_placement_update(),
+        "parent membership changes must wake layout policy"
+    );
+    policy.reconcile_windows(&mut server, true);
+    assert!(server.window(&b.id).unwrap().tiled_geometry().is_some());
+    b.top.set_parent(Some(&a.top));
+    b.surface.commit();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    assert!(server.window(&b.id).unwrap().tiled_geometry().is_none());
+    assert_eq!(slot(&server, &a), Rectangle::from_size((600, 400).into()));
+}
+
+#[test]
+fn a_refused_member_does_not_reject_later_compatible_windows_in_the_same_dispatch() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, master(0.5, 9)).unwrap();
+    output(&mut server, (1001, 601), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (100, 80));
+    let b = client.window(&mut server, (900, 80));
+    b.top.set_min_size(900, 1);
+    b.surface.commit();
+    client.sync(&mut server);
+    let c = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(slot(&server, &a), Rectangle::from_size((496, 601).into()));
+    assert!(server.window(&b.id).unwrap().is_constraint_floating());
+    assert_eq!(
+        slot(&server, &c),
+        Rectangle::new((505, 0).into(), (496, 601).into())
+    );
+    assert_eq!(server.keyboard_focus(), Some(&c.id));
+}

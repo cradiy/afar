@@ -43,6 +43,9 @@ pub enum WindowPlacement {
     RestoreFloating {
         target: WindowMapping,
     },
+    ConstraintFloating {
+        target: WindowMapping,
+    },
 }
 
 impl WindowPlacement {
@@ -50,7 +53,8 @@ impl WindowPlacement {
         match self {
             Self::Floating { target, .. }
             | Self::Tiled { target, .. }
-            | Self::RestoreFloating { target } => target,
+            | Self::RestoreFloating { target }
+            | Self::ConstraintFloating { target } => target,
         }
     }
 }
@@ -74,6 +78,10 @@ impl Window {
         self.tiled
             .map(|tiled| tiled.floating)
             .or_else(|| self.normal_geometry())
+    }
+
+    pub fn is_constraint_floating(&self) -> bool {
+        self.constraint_floating
     }
 }
 
@@ -123,6 +131,8 @@ struct CheckedPlacement {
     size: Option<Size<i32, Logical>>,
     tiled: Option<TiledPlacement>,
     layout_changed: bool,
+    constraint_floating: bool,
+    normal: Option<Rectangle<i32, Logical>>,
     moved: bool,
     inserted: bool,
     size_base: Option<Size<i32, Logical>>,
@@ -165,6 +175,12 @@ impl WaylandServer {
             if self.state.window_geometry_busy(window.id()) {
                 return Err(OperationError::Busy.into());
             }
+            let constraint_floating = match placement {
+                WindowPlacement::ConstraintFloating { .. } => true,
+                WindowPlacement::Floating { .. } => window.constraint_floating,
+                _ => false,
+            };
+            let mut normal = None;
             let (location, size, tiled) = match placement {
                 WindowPlacement::Floating { location, size, .. } => {
                     if window.tiled.is_some()
@@ -178,12 +194,16 @@ impl WaylandServer {
                     (*location, *size, None)
                 }
                 WindowPlacement::Tiled { geometry, .. } => {
-                    if !window.accepts_normal_operation() || window.parent().is_some() {
+                    if window.is_changing_mode() {
+                        return Err(OperationError::Busy.into());
+                    }
+                    if window.parent().is_some() {
                         return Err(OperationError::Unsupported.into());
                     }
                     let floating = window
                         .floating_geometry()
                         .ok_or(OperationError::BlockedTarget)?;
+                    normal = Some(*geometry);
                     (
                         geometry.loc,
                         Some(geometry.size),
@@ -193,39 +213,57 @@ impl WaylandServer {
                         }),
                     )
                 }
-                WindowPlacement::RestoreFloating { .. } => {
-                    if !window.accepts_normal_operation() {
-                        return Err(OperationError::Unsupported.into());
+                WindowPlacement::RestoreFloating { .. }
+                | WindowPlacement::ConstraintFloating { .. } => {
+                    if window.is_changing_mode() && window.tiled.is_some() {
+                        return Err(OperationError::Busy.into());
                     }
-                    let floating = window
-                        .floating_geometry()
-                        .ok_or(OperationError::BlockedTarget)?;
-                    (
-                        floating.loc,
-                        window
-                            .tiled
-                            .map(|_| window.size_constraints().constrain(floating.size)),
-                        None,
-                    )
+                    if let Some(tiled) = window.tiled {
+                        let floating = Rectangle::new(
+                            tiled.floating.loc,
+                            window.size_constraints().constrain(tiled.floating.size),
+                        );
+                        normal = Some(floating);
+                        (floating.loc, Some(floating.size), None)
+                    } else {
+                        (
+                            window.location().ok_or(OperationError::BlockedTarget)?,
+                            None,
+                            None,
+                        )
+                    }
                 }
             };
-            if window.location().is_some() && window.is_minimized() {
+            if matches!(placement, WindowPlacement::Floating { .. })
+                && window.location().is_some()
+                && window.is_minimized()
+            {
                 return Err(OperationError::BlockedTarget.into());
             }
             if let Some(size) = size {
                 if size.w <= 0 || size.h <= 0 {
                     return Err(LayoutError::InvalidSize);
                 }
-                if !window.accepts_normal_operation() {
+                if matches!(placement, WindowPlacement::Floating { .. })
+                    && !window.accepts_normal_operation()
+                {
                     return Err(OperationError::Unsupported.into());
                 }
-                if window.is_minimized() {
+                if matches!(placement, WindowPlacement::Floating { .. }) && window.is_minimized() {
                     return Err(OperationError::BlockedTarget.into());
                 }
                 if window.size_constraints().constrain(size) != size {
                     return Err(LayoutError::ConstraintConflict);
                 }
             }
+            // Constrained modes retain the new normal-mode intent without moving
+            // their visible fullscreen/maximized content or sending a size hint.
+            let size = size.filter(|_| window.mode() == super::WindowMode::Normal);
+            let location = if window.mode() == super::WindowMode::Normal {
+                location
+            } else {
+                window.location().unwrap_or(location)
+            };
             let size_base = size.map(|_| {
                 if let Some(x11) = window.x11() {
                     x11.last_configure().size
@@ -241,7 +279,10 @@ impl WaylandServer {
                 location,
                 size,
                 tiled,
-                layout_changed: tiled != window.tiled,
+                layout_changed: tiled != window.tiled
+                    || constraint_floating != window.constraint_floating,
+                constraint_floating,
+                normal,
                 moved: window.location() != Some(location),
                 inserted: window.location().is_none(),
                 size_base,
@@ -254,7 +295,12 @@ impl WaylandServer {
             let id = checked.target.id();
             if checked.layout_changed {
                 self.state.observe_window(id, super::WindowChange::Geometry);
-                self.state.windows.get_mut(&id.surface).unwrap().tiled = checked.tiled;
+                let window = self.state.windows.get_mut(&id.surface).unwrap();
+                window.tiled = checked.tiled;
+                window.constraint_floating = checked.constraint_floating;
+                if let Some(normal) = checked.normal {
+                    window.set_normal_geometry(normal);
+                }
                 applied = true;
             }
             if checked.moved {

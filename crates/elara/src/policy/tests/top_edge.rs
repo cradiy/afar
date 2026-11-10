@@ -4,7 +4,7 @@ use elara_core::wayland::WindowModeAction;
 #[test]
 fn native_titlebar_drop_maximizes_on_the_logical_output_edge_after_release_and_commit() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (900, 600), 1.5);
     server.configure_output(OutputConfiguration {
         location: (-40, 70).into(),
@@ -79,7 +79,7 @@ fn top_edge_requires_a_move_with_real_displacement_and_does_not_capture_resize_o
         ((120., 130.), (200., 1.), 0x111),
     ] {
         let mut server = WaylandServer::new().unwrap();
-        let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
+        let mut policy = DesktopPolicy::new(&mut server, interaction_settings()).unwrap();
         output(&mut server, (800, 600), 1.);
         let mut client = Client::new(&mut server);
         let window = client.window(&mut server, (100, 80));
@@ -108,7 +108,7 @@ fn top_edge_requires_a_move_with_real_displacement_and_does_not_capture_resize_o
 #[test]
 fn dropping_at_the_top_supersedes_an_uncommitted_maximized_drag_restore() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (800, 600), 1.);
     let mut client = Client::new(&mut server);
     let window = client.window(&mut server, (100, 80));

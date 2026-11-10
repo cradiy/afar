@@ -60,11 +60,25 @@ pub(crate) struct Pointer {
     pub edge_threshold: i32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LayoutKind {
+    Floating,
+    MasterStack,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Layout {
+    pub selected: LayoutKind,
+    pub master_ratio: f64,
+    pub gap: i32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Settings {
     pub bindings: BTreeMap<Chord, Action>,
     pub steps: Steps,
     pub pointer: Pointer,
+    pub layout: Layout,
 }
 
 #[derive(Debug)]
@@ -116,6 +130,10 @@ impl Settings {
             .children(section("keyboard").get("operation").unwrap())
             .unwrap();
         let pointer = section("pointer");
+        let layout = section("layout");
+        let master_stack = reader
+            .children(layout.get("master-stack").unwrap())
+            .unwrap();
         let mut settings = Self {
             bindings: BTreeMap::new(),
             steps: Steps {
@@ -139,6 +157,15 @@ impl Settings {
                     .unwrap(),
                 edge_threshold: reader
                     .positive(pointer.get("edge-threshold").unwrap())
+                    .unwrap(),
+            },
+            layout: Layout {
+                selected: reader.layout_kind(layout.get("default").unwrap()).unwrap(),
+                master_ratio: reader
+                    .ratio(master_stack.get("master-ratio").unwrap())
+                    .unwrap(),
+                gap: reader
+                    .nonnegative(master_stack.get("gap").unwrap())
                     .unwrap(),
             },
         };
@@ -216,11 +243,26 @@ impl Settings {
                 "layout" => {
                     reader.unique(children)?;
                     for node in children.nodes() {
-                        if node.name().value() != "default" {
-                            return reader.fail(node, "unknown layout setting");
-                        }
-                        if reader.string(node)? != "floating" {
-                            return reader.fail(node, "only the floating layout is implemented");
+                        match node.name().value() {
+                            "default" => self.layout.selected = reader.layout_kind(node)?,
+                            "master-stack" => {
+                                reader.shape(node, 0, &[], true)?;
+                                let parameters = reader.children(node)?;
+                                reader.unique(parameters)?;
+                                for node in parameters.nodes() {
+                                    match node.name().value() {
+                                        "master-ratio" => {
+                                            self.layout.master_ratio = reader.ratio(node)?
+                                        }
+                                        "gap" => self.layout.gap = reader.nonnegative(node)?,
+                                        _ => {
+                                            return reader
+                                                .fail(node, "unknown master-stack setting");
+                                        }
+                                    }
+                                }
+                            }
+                            _ => return reader.fail(node, "unknown layout setting"),
                         }
                     }
                 }
@@ -353,6 +395,31 @@ impl Reader<'_> {
         node.get(0)
             .and_then(KdlValue::as_bool)
             .ok_or_else(|| self.error(node, "expected #true or #false"))
+    }
+
+    fn nonnegative(&self, node: &KdlNode) -> Result<i32, Error> {
+        self.shape(node, 1, &[], false)?;
+        node.get(0)
+            .and_then(KdlValue::as_integer)
+            .and_then(|value| i32::try_from(value).ok())
+            .filter(|value| *value >= 0)
+            .ok_or_else(|| self.error(node, "expected a nonnegative 32-bit logical distance"))
+    }
+
+    fn layout_kind(&self, node: &KdlNode) -> Result<LayoutKind, Error> {
+        match self.string(node)? {
+            "floating" => Ok(LayoutKind::Floating),
+            "master-stack" => Ok(LayoutKind::MasterStack),
+            _ => self.fail(node, "layout must be floating or master-stack"),
+        }
+    }
+
+    fn ratio(&self, node: &KdlNode) -> Result<f64, Error> {
+        self.shape(node, 1, &[], false)?;
+        node.get(0)
+            .and_then(KdlValue::as_float)
+            .filter(|value| (0.1..=0.9).contains(value))
+            .ok_or_else(|| self.error(node, "expected a finite master ratio from 0.1 to 0.9"))
     }
     fn property_bool(&self, node: &KdlNode, name: &str) -> Result<bool, Error> {
         node.get(name)

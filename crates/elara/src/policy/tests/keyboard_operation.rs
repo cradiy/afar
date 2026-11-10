@@ -3,9 +3,9 @@ use super::{
     *,
 };
 
-fn setup() -> (WaylandServer, FloatingPolicy, Client, Native) {
+fn setup() -> (WaylandServer, DesktopPolicy, Client, Native) {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = FloatingPolicy::new(&mut server, interaction_settings()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (800, 600), 1.);
     let mut client = Client::new(&mut server);
     let window = client.window(&mut server, (100, 80));

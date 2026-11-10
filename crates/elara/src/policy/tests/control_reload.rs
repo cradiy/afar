@@ -15,7 +15,7 @@ use std::{
 
 struct Owner {
     server: WaylandServer,
-    policy: FloatingPolicy,
+    policy: DesktopPolicy,
     observations: Observations,
     reload: Dispatcher<'static, ReloadSource, Owner>,
 }
@@ -38,7 +38,7 @@ impl Harness {
         let source = Source::new(endpoint).unwrap();
         let mut server = WaylandServer::new().unwrap();
         let observations = Observations::new(&mut server, source.publisher());
-        let policy = FloatingPolicy::new(&mut server, Settings::defaults()).unwrap();
+        let policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
         let loop_ = EventLoop::<Owner>::try_new().unwrap();
         let reload = Dispatcher::new(
             ReloadSource::new(FileSelection::resolve(Some(path.clone())).unwrap()).unwrap(),

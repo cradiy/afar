@@ -66,6 +66,8 @@ pub struct Window {
     pub(super) owner_resize: Option<super::owner_resize::OwnerResize>,
     pub(super) mode: super::window_mode::ModeState,
     pub(super) tiled: Option<super::layout::TiledPlacement>,
+    pub(super) constraint_floating: bool,
+    pub(super) layout_limits: Option<(Size<i32, Logical>, Size<i32, Logical>)>,
     pub(super) foreign: Option<smithay::wayland::foreign_toplevel_list::ForeignToplevelHandle>,
     pub(super) management: Option<super::toplevel_management::Managed>,
     pub(super) visibility: super::minimize::Visibility,
@@ -383,6 +385,16 @@ impl State {
             return false;
         };
         let was_mapped = window.mapped;
+        if window.native().is_some() {
+            let limits = with_states(surface, |states| {
+                let mut cached = states.cached_state.get::<SurfaceCachedState>();
+                let current = cached.current();
+                (current.min_size, current.max_size)
+            });
+            if window.layout_limits.replace(limits) != Some(limits) && was_mapped {
+                self.placement_update = true;
+            }
+        }
         window.mapped = match &window.protocol {
             WindowProtocol::Native(native) => {
                 native.with_cached_state(|state| state.last_acked.is_some())
@@ -433,6 +445,8 @@ impl State {
             window.owner_resize = None;
             window.mode = Default::default();
             window.tiled = None;
+            window.constraint_floating = false;
+            window.layout_limits = None;
             window.visibility = Default::default();
             let id = window.id.clone();
             let parent = window.parent.take();
@@ -485,6 +499,8 @@ impl XdgShellHandler for State {
                 owner_resize: None,
                 mode: Default::default(),
                 tiled: None,
+                constraint_floating: false,
+                layout_limits: None,
                 foreign: None,
                 management: None,
                 visibility: Default::default(),
@@ -511,6 +527,7 @@ impl XdgShellHandler for State {
             return;
         }
         self.dialog_focus_dirty = true;
+        self.placement_update = true;
         let parent = native.parent().and_then(|surface| {
             self.windows
                 .get(&surface.id())
