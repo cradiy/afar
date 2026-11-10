@@ -1,7 +1,9 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    cell::RefCell,
+    collections::HashMap,
     io::{self, Read, Write},
     os::{fd::OwnedFd, unix::net::UnixStream},
+    rc::Rc,
 };
 
 use calloop::{
@@ -13,53 +15,58 @@ use rustix::{
 };
 
 use crate::{
-    Endpoint, Failure, Reply, Request,
+    Endpoint, Failure, Publisher, Reply, Request, Subscription,
     protocol::{REQUEST_LIMIT, RESPONSE_LIMIT, encode, response},
+    publisher::Outbox,
 };
 
 const CONNECTION_LIMIT: usize = 64;
-const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 const IO_BUDGET: usize = 64 * 1024;
 const REQUEST_BUDGET: usize = 8;
 
 struct Peer {
     stream: UnixStream,
     input: Vec<u8>,
-    output: VecDeque<Vec<u8>>,
-    offset: usize,
-    queued: usize,
+    output: Rc<RefCell<Outbox>>,
+    publisher: Publisher,
     eof: bool,
     closing: bool,
 }
 
 impl Peer {
-    fn queue(&mut self, id: Option<&str>, reply: Reply) -> bool {
+    fn queue(&mut self, id: Option<&str>, reply: Reply) -> Option<bool> {
+        let success = reply.is_ok();
+        let mut fits = true;
         let frame = match encode(&response(id, reply), RESPONSE_LIMIT) {
             Ok(frame) => frame,
-            Err(_) => encode(
-                &response(
-                    id,
-                    Err(Failure::new(
-                        "resource_limit",
-                        "Response exceeds frame limit",
-                    )),
-                ),
-                RESPONSE_LIMIT,
-            )
-            .unwrap(),
+            Err(_) => {
+                fits = false;
+                encode(
+                    &response(
+                        id,
+                        Err(Failure::new(
+                            "resource_limit",
+                            "Response exceeds frame limit",
+                        )),
+                    ),
+                    RESPONSE_LIMIT,
+                )
+                .unwrap()
+            }
         };
-        if frame.len() > OUTPUT_LIMIT - self.queued {
-            return false;
-        }
-        self.queued += frame.len();
-        self.output.push_back(frame);
-        true
+        self.output
+            .borrow_mut()
+            .queue(frame.into())
+            .then_some(success && fits)
     }
 
-    fn process<F: FnMut(Request, &mut ()) -> Reply>(
+    fn process<F: FnMut(Request, &mut Subscription) -> Reply>(
         &mut self,
         callback: &mut F,
     ) -> io::Result<bool> {
+        if self.output.borrow().closed {
+            return Ok(false);
+        }
         let mut budget = IO_BUDGET;
         let mut storage = [0; 8192];
         while budget > 0 && !self.eof && !self.closing && self.input.len() < REQUEST_LIMIT {
@@ -92,14 +99,27 @@ impl Peer {
             match Request::parse(&frame) {
                 Ok(request) => {
                     let id = request.id.clone();
-                    if !self.queue(Some(&id), callback(request, &mut ())) {
-                        return Ok(false);
+                    let mut subscription = Subscription {
+                        subscribed: self.output.borrow().subscribed,
+                        requested: false,
+                    };
+                    let reply = callback(request, &mut subscription);
+                    match self.queue(Some(&id), reply) {
+                        Some(true) if subscription.requested => {
+                            self.publisher.subscribe(&self.output)
+                        }
+                        Some(_) => (),
+                        None => return Ok(false),
                     }
                 }
                 Err(rejection) => {
                     self.closing = true;
+                    self.publisher.unsubscribe(&self.output);
                     self.input.clear();
-                    if !self.queue(rejection.id.as_deref(), Err(rejection.failure)) {
+                    if self
+                        .queue(rejection.id.as_deref(), Err(rejection.failure))
+                        .is_none()
+                    {
                         return Ok(false);
                     }
                 }
@@ -107,31 +127,43 @@ impl Peer {
         }
         if !self.closing && self.input.len() == REQUEST_LIMIT && !self.input.contains(&b'\n') {
             self.closing = true;
+            self.publisher.unsubscribe(&self.output);
             self.input.clear();
-            if !self.queue(
-                None,
-                Err(Failure::new(
-                    "resource_limit",
-                    "Request exceeds frame limit",
-                )),
-            ) {
+            if self
+                .queue(
+                    None,
+                    Err(Failure::new(
+                        "resource_limit",
+                        "Request exceeds frame limit",
+                    )),
+                )
+                .is_none()
+            {
                 return Ok(false);
             }
         }
+        if self.eof && !self.input.contains(&b'\n') {
+            self.input.clear();
+        }
+        let mut output = self.output.borrow_mut();
+        if output.closed {
+            return Ok(false);
+        }
         while budget > 0 {
-            let Some(frame) = self.output.front() else {
+            let Some(frame) = output.frames.front() else {
                 break;
             };
-            let end = frame.len().min(self.offset + budget);
-            match self.stream.write(&frame[self.offset..end]) {
+            let end = frame.len().min(output.offset + budget);
+            match self.stream.write(&frame[output.offset..end]) {
                 Ok(0) => return Ok(false),
                 Ok(count) => {
-                    self.offset += count;
-                    self.queued -= count;
+                    let length = frame.len();
+                    output.offset += count;
+                    output.queued -= count;
                     budget -= count;
-                    if self.offset == frame.len() {
-                        self.output.pop_front();
-                        self.offset = 0;
+                    if output.offset == length {
+                        output.frames.pop_front();
+                        output.offset = 0;
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
@@ -139,7 +171,9 @@ impl Peer {
                 Err(error) => return Err(error),
             }
         }
-        Ok(!((self.eof || self.closing) && !self.input.contains(&b'\n') && self.output.is_empty()))
+        Ok(!((self.closing || (self.eof && !output.subscribed))
+            && !self.input.contains(&b'\n')
+            && output.frames.is_empty()))
     }
 }
 
@@ -150,6 +184,7 @@ pub struct Source {
     peers: HashMap<u64, Peer>,
     next_id: u64,
     events: Vec<epoll::Event>,
+    publisher: Publisher,
 }
 
 impl Source {
@@ -161,16 +196,28 @@ impl Source {
             epoll::EventData::new_u64(0),
             epoll::EventFlags::IN,
         )?;
+        let publisher = Publisher::new()?;
+        epoll::add(
+            &fd,
+            publisher.wake_fd(),
+            epoll::EventData::new_u64(1),
+            epoll::EventFlags::IN,
+        )?;
         Ok(Self {
             endpoint,
             readiness: Generic::new(fd, Interest::READ, Mode::Level),
             peers: HashMap::new(),
-            next_id: 0,
+            next_id: 1,
             events: Vec::with_capacity(1),
+            publisher,
         })
     }
 
-    fn dispatch<F: FnMut(Request, &mut ()) -> Reply>(
+    pub fn publisher(&self) -> Publisher {
+        self.publisher.clone()
+    }
+
+    fn dispatch<F: FnMut(Request, &mut Subscription) -> Reply>(
         &mut self,
         callback: &mut F,
     ) -> io::Result<()> {
@@ -188,7 +235,12 @@ impl Source {
             return Ok(());
         };
         let id = event.data.u64();
-        if id == 0 {
+        let flags = event.flags;
+        if id == 1 {
+            for id in self.publisher.dirty()? {
+                self.update_interest(id)?;
+            }
+        } else if id == 0 {
             let Some(mut stream) = self.endpoint.accept()? else {
                 return Ok(());
             };
@@ -212,47 +264,77 @@ impl Source {
                 epoll::EventData::new_u64(id),
                 epoll::EventFlags::IN | epoll::EventFlags::RDHUP,
             )?;
+            let output = Rc::new(RefCell::new(Outbox::default()));
+            self.publisher.attach(id, output.clone());
             self.peers.insert(
                 id,
                 Peer {
                     stream,
                     input: Vec::new(),
-                    output: VecDeque::new(),
-                    offset: 0,
-                    queued: 0,
+                    output,
+                    publisher: self.publisher.clone(),
                     eof: false,
                     closing: false,
                 },
             );
         } else if let Some(peer) = self.peers.get_mut(&id) {
-            let keep = match peer.process(callback) {
-                Ok(keep) => keep,
-                Err(error) => {
-                    log::debug!("Control connection ended: {error}");
-                    false
+            let keep = if flags.contains(epoll::EventFlags::HUP) {
+                false
+            } else {
+                match peer.process(callback) {
+                    Ok(keep) => keep,
+                    Err(error) => {
+                        log::debug!("Control connection ended: {error}");
+                        false
+                    }
                 }
             };
             if keep {
-                let mut interest = epoll::EventFlags::empty();
-                if !peer.eof && !peer.closing {
-                    interest |= epoll::EventFlags::IN | epoll::EventFlags::RDHUP;
-                }
-                // Writable readiness also drains complete frames already in userspace.
-                if !peer.output.is_empty() || peer.input.contains(&b'\n') {
-                    interest |= epoll::EventFlags::OUT;
-                }
-                epoll::modify(
-                    self.readiness.get_ref(),
-                    &peer.stream,
-                    epoll::EventData::new_u64(id),
-                    interest,
-                )?;
+                self.update_interest(id)?;
             } else {
-                let peer = self.peers.remove(&id).unwrap();
-                epoll::delete(self.readiness.get_ref(), &peer.stream)?;
+                self.remove_peer(id)?;
             }
         }
+
         Ok(())
+    }
+    fn remove_peer(&mut self, id: u64) -> io::Result<()> {
+        if let Some(peer) = self.peers.remove(&id) {
+            self.publisher.remove(id);
+            epoll::delete(self.readiness.get_ref(), &peer.stream)?;
+        }
+        Ok(())
+    }
+
+    fn update_interest(&mut self, id: u64) -> io::Result<()> {
+        let Some(peer) = self.peers.get(&id) else {
+            return Ok(());
+        };
+        let output = peer.output.borrow();
+        if output.closed {
+            drop(output);
+            return self.remove_peer(id);
+        }
+        let mut interest = epoll::EventFlags::empty();
+        if !peer.eof && !peer.closing {
+            interest |= epoll::EventFlags::IN | epoll::EventFlags::RDHUP;
+        }
+        if !output.frames.is_empty() || peer.input.contains(&b'\n') {
+            interest |= epoll::EventFlags::OUT;
+        }
+        epoll::modify(
+            self.readiness.get_ref(),
+            &peer.stream,
+            epoll::EventData::new_u64(id),
+            interest,
+        )?;
+        Ok(())
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        self.publisher.retire();
     }
 }
 
@@ -262,7 +344,7 @@ mod tests;
 
 impl EventSource for Source {
     type Event = Request;
-    type Metadata = ();
+    type Metadata = Subscription;
     type Ret = Reply;
     type Error = io::Error;
 
@@ -273,7 +355,7 @@ impl EventSource for Source {
         mut callback: F,
     ) -> io::Result<PostAction>
     where
-        F: FnMut(Request, &mut ()) -> Reply,
+        F: FnMut(Request, &mut Subscription) -> Reply,
     {
         let mut ready = false;
         self.readiness.process_events(readiness, token, |_, _| {

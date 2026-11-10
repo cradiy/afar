@@ -10,6 +10,7 @@ pub(super) fn run(
     socket: &Path,
     buffer: &wl_buffer::WlBuffer,
 ) {
+    let (mut watcher, mut observed) = subscriptions::start();
     let return_focus = control.call("state.get", json!({})).unwrap()["focused_window"].clone();
     let return_surface = state.focus.unwrap();
     let qh = queue.handle();
@@ -35,15 +36,25 @@ pub(super) fn run(
         .unwrap();
     let handle = window["id"].clone();
     let geometry = window["geometry"].clone();
-    let moved = control
-        .call(
+    subscriptions::follow(&mut watcher, &mut observed, &mapped);
+    let moved = watcher
+        .call_with_events(
             "command.execute",
             json!({"action":"window.move","target":handle,"args":{"dx":12,"dy":8}}),
+            |event| {
+                subscriptions::apply(&mut observed, event);
+                Ok(())
+            },
         )
         .unwrap();
+    assert_eq!(
+        observed["revision"], moved["revision"],
+        "response overtook its published mutation"
+    );
     assert_eq!(moved["outcome"], "applied");
     let changed = control.call("state.get", json!({})).unwrap();
     assert_eq!(changed["revision"], moved["revision"]);
+    subscriptions::follow(&mut watcher, &mut observed, &changed);
     let window = changed["windows"]
         .as_array()
         .unwrap()
@@ -174,6 +185,7 @@ pub(super) fn run(
         matches!(control.call("command.execute",json!({"action":"window.close","target":handle,"args":{}})), Err(ClientError::Server(error)) if error.code=="stale_target")
     );
     let remapped = control.call("state.get", json!({})).unwrap();
+    subscriptions::follow(&mut watcher, &mut observed, &remapped);
     let window = remapped["windows"]
         .as_array()
         .unwrap()
@@ -194,6 +206,15 @@ pub(super) fn run(
     until(connection, queue, state, |state| {
         state.focus == Some(return_surface)
     });
+    let final_state = control.call("state.get", json!({})).unwrap();
+    subscriptions::follow(&mut watcher, &mut observed, &final_state);
+    assert!(
+        matches!(watcher.call_with_events("events.subscribe",json!({}), |_|Ok(())),Err(ClientError::Server(error)) if error.code=="invalid_params")
+    );
+    subscriptions::watch_cli(control, socket);
+    println!(
+        "native session: subscription replay matches state.get across mapping, mode intent, focus, minimization, unmap/remap and destruction; same-connection events precede command responses"
+    );
     println!(
         "native session: command.execute and CLI share movement, asynchronous resize, focus, minimization and close; remapped handles are stale and operation errors preserve the connection"
     );

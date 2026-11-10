@@ -45,11 +45,14 @@ impl Harness {
                 .handle()
                 .insert_source(source, move |_, _, _| signal.stop())
                 .unwrap();
+            let source = Source::new(endpoint).unwrap();
+            let publisher = source.publisher();
+            let mut revision = 1_u64;
             loop_
                 .handle()
                 .insert_source(
-                    Source::new(endpoint).unwrap(),
-                    move |request, _, _| match request.method.as_str() {
+                    source,
+                    move |request, subscription, _| match request.method.as_str() {
                         "hello" if request.params.is_empty() => Ok(json!(Hello {
                             protocol: 1,
                             session: identity.clone(),
@@ -57,6 +60,17 @@ impl Harness {
                             actions: Vec::new()
                         })),
                         "hello" => Err(Failure::new("invalid_params", "hello takes empty params")),
+                        "events.subscribe" | "oversized-subscribe" => {
+                            subscription.request()?;
+                            Ok(if request.method == "oversized-subscribe" { json!({"revision":revision.to_string(),"large":"x".repeat(RESPONSE_LIMIT)}) }
+                                else { json!({"revision":revision.to_string(),"windows":[]}) })
+                        }
+                        "publish" | "large-event" | "oversized-event" => {
+                            revision += 1;
+                            let title = "x".repeat(match request.method.as_str() { "large-event"=>900_000,"oversized-event"=>RESPONSE_LIMIT,_=>0 });
+                            publisher.publish(&json!({"v":1,"event":"desktop.changed","data":{"revision":revision.to_string(),"changes":[{"type":"window.upsert","window":{"title":title}}]}})).unwrap();
+                            Ok(json!({"revision":revision.to_string()}))
+                        }
                         "large" => Ok(json!("x".repeat(900_000))),
                         "oversized" => Ok(json!("x".repeat(RESPONSE_LIMIT))),
                         _ => Err(Failure::new("unknown_method", "Unknown control method")),
@@ -386,4 +400,104 @@ fn requests_cannot_starve_other_owner_sources_and_unterminated_eof_is_discarded(
             .iter()
             .all(|reply| reply.get("result") == Some(&Value::Null))
     );
+}
+
+#[test]
+fn subscriptions_queue_events_before_responses_and_failed_snapshots_do_not_subscribe() {
+    let runtime = tempfile::tempdir().unwrap();
+    let harness = Harness::start(runtime.path(), None);
+    let mut client = Client::connect(&harness.path).unwrap();
+    assert_eq!(client.subscribe().unwrap()["revision"], "1");
+    let mut events = Vec::new();
+    let reply = client
+        .call_with_events("publish", json!({}), |event| {
+            events.push(event);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(reply["revision"], "2");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].revision, "2");
+    assert!(
+        matches!(client.call_with_events("events.subscribe", json!({}), |_|Ok(())), Err(crate::ClientError::Server(error)) if error.code=="invalid_params")
+    );
+    let mut other = Client::connect(&harness.path).unwrap();
+    assert!(
+        matches!(other.call("oversized-subscribe", json!({})), Err(crate::ClientError::Server(error)) if error.code=="resource_limit")
+    );
+    other.call("publish", json!({})).unwrap();
+    assert_eq!(client.next_event().unwrap().revision, "3");
+    other.hello().unwrap();
+    let snapshot = other.subscribe().unwrap();
+    assert_eq!(snapshot["revision"], "3");
+    other
+        .call_with_events("publish", json!({}), |_| Ok(()))
+        .unwrap();
+    assert_eq!(client.next_event().unwrap().revision, "4");
+}
+
+#[test]
+fn half_closed_subscribers_receive_events_and_slow_or_oversized_streams_retire_only_their_peers() {
+    let runtime = tempfile::tempdir().unwrap();
+    let harness = Harness::start(runtime.path(), None);
+    let mut slow = harness.raw();
+    slow.get_mut()
+        .write_all(b"{\"v\":1,\"id\":\"s\",\"method\":\"events.subscribe\",\"params\":{}}\n")
+        .unwrap();
+    slow.get_ref().shutdown(Shutdown::Write).unwrap();
+    assert_eq!(read(&mut slow)["result"]["revision"], "1");
+    let mut producer = Client::connect(&harness.path).unwrap();
+    producer.call("publish", json!({})).unwrap();
+    assert_eq!(read(&mut slow)["data"]["revision"], "2");
+    let mut fast = Client::connect(&harness.path).unwrap();
+    fast.subscribe().unwrap();
+    for revision in 3..=10 {
+        producer.call("large-event", json!({})).unwrap();
+        assert_eq!(fast.next_event().unwrap().revision, revision.to_string());
+    }
+    let mut remaining = Vec::new();
+    slow.read_to_end(&mut remaining).unwrap();
+    producer.hello().unwrap();
+    producer.call("oversized-event", json!({})).unwrap();
+    assert!(fast.next_event().is_err());
+    producer.hello().unwrap();
+    // Closing an otherwise idle subscriber must not leave HUP spinning the source.
+    let mut idle = Client::connect(&harness.path).unwrap();
+    idle.subscribe().unwrap();
+    drop(idle);
+    thread::sleep(Duration::from_millis(50));
+    let turns = harness.turns.load(Ordering::Relaxed);
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(harness.turns.load(Ordering::Relaxed), turns);
+}
+
+#[test]
+fn subscribed_clients_reject_revision_gaps_repeats_and_ambiguous_event_envelopes() {
+    for frame in [
+        json!({"v":1,"event":"desktop.changed","data":{"revision":"1","changes":[{}]}}),
+        json!({"v":1,"event":"desktop.changed","data":{"revision":"3","changes":[{}]}}),
+        json!({"v":1,"event":"desktop.changed","data":{"revision":"02","changes":[{}]}}),
+        json!({"v":1,"event":"desktop.changed","data":{"revision":"2","changes":[]}}),
+        json!({"v":1,"event":"desktop.changed","data":{"revision":"2","changes":[{}],"extra":true}}),
+    ] {
+        let runtime = tempfile::tempdir().unwrap();
+        let path = runtime.path().join("peer.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let worker = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut peer = BufReader::new(stream);
+            let request = read(&mut peer);
+            writeln!(
+                peer.get_mut(),
+                "{}",
+                json!({"v":1,"id":request["id"],"result":{"revision":"1"}})
+            )
+            .unwrap();
+            writeln!(peer.get_mut(), "{frame}").unwrap();
+        });
+        let mut client = Client::connect(&path).unwrap();
+        client.subscribe().unwrap();
+        assert!(client.next_event().is_err());
+        worker.join().unwrap();
+    }
 }

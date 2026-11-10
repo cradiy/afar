@@ -81,7 +81,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
         selection,
     } = configuration;
     let mut server = WaylandServer::new()?;
-    let observations = crate::control::Observations::new(&mut server);
+    let mut observations = crate::control::Observations::new(&mut server, control.publisher());
     server.enable_toplevel_drag();
     let policy = crate::policy::FloatingPolicy::new(&mut server, settings)?;
     let repeat_fd = policy.repeat_fd().try_clone_to_owned()?;
@@ -252,9 +252,18 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
         .map_err(|error| error.error)?;
     handle
         .insert_source(signals, |event, _, session| {
+            if session.closing {
+                return;
+            }
             if event.signal() == Signal::SIGHUP {
+                let candidate = session.configuration.as_source_mut().reload();
+                session
+                    .observations
+                    .configuration_requested(candidate, &session.policy);
                 session.policy.discard_pending_configuration();
-                session.configuration.as_source_mut().reload();
+                if let Err(error) = session.publish_control() {
+                    session.fail(error.into());
+                }
             } else {
                 session.close();
             }
@@ -266,28 +275,17 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
             if session.closing {
                 return Ok(());
             }
-            match event {
-                crate::config::reload::Event::Requested => {
-                    session.policy.discard_pending_configuration()
-                }
-                crate::config::reload::Event::Prepared(Ok(Some(settings))) => {
-                    let source = session.wayland.clone();
-                    let mut source = source.as_source_mut();
-                    session
-                        .policy
-                        .offer_configuration(source.server_mut(), settings)?;
-                }
-                crate::config::reload::Event::Prepared(Ok(None)) => (),
-                crate::config::reload::Event::Prepared(Err(error)) => {
-                    log::warn!("Configuration reload rejected: {error}")
-                }
-                crate::config::reload::Event::WatchFailed(error) => log::warn!(
-                    "Automatic configuration watching stopped: {error}; SIGHUP still requests reload"
-                ),
-            }
+            let source = session.wayland.clone();
+            let mut source = source.as_source_mut();
+            session.observations.configuration_event(
+                event,
+                source.server_mut(),
+                &mut session.policy,
+            )?;
             Ok(())
         },
     );
+    observations.configuration_requested(configuration.as_source_ref().generation(), &policy);
     handle.register_dispatcher(configuration.clone())?;
     let mut session = Session {
         handle,
@@ -314,12 +312,9 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
     println!("WAYLAND_DISPLAY={}", socket.display());
     println!("ELARA_CONTROL_SOCKET={}", control_path.display());
     let result = event_loop.run(None, &mut session, |session| {
-        let source = session.wayland.clone();
-        let mut source = source.as_source_mut();
-        let configuration = session.configuration.as_source_ref();
-        session
-            .observations
-            .sync(source.server_mut(), &session.policy, &configuration);
+        if let Err(error) = session.publish_control() {
+            session.fail(error.into());
+        }
     });
     session.close();
     let retirement = session.retire_frame();
@@ -351,12 +346,22 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
 }
 
 impl Session {
+    fn publish_control(&mut self) -> io::Result<()> {
+        let source = self.wayland.clone();
+        let mut source = source.as_source_mut();
+        let configuration = self.configuration.clone();
+        let configuration = configuration.as_source_ref();
+        self.observations
+            .sync(source.server_mut(), &self.policy, &configuration)
+    }
+
     fn control_request(&mut self, request: elara_control::Request) -> elara_control::Reply {
         let source = self.wayland.clone();
         let mut source = source.as_source_mut();
         let server = source.server_mut();
         let processed = {
-            let configuration = self.configuration.as_source_ref();
+            let configuration = self.configuration.clone();
+            let configuration = configuration.as_source_ref();
             self.observations
                 .begin(request, server, &mut self.policy, &configuration)?
         };
@@ -382,8 +387,13 @@ impl Session {
             self.fail(error);
             return Err(elara_control::Failure::new("internal_error", message));
         }
-        let configuration = self.configuration.as_source_ref();
-        self.observations.sync(server, &self.policy, &configuration);
+        let configuration = self.configuration.clone();
+        let configuration = configuration.as_source_ref();
+        if let Err(error) = self.observations.sync(server, &self.policy, &configuration) {
+            let message = error.to_string();
+            self.fail(error.into());
+            return Err(elara_control::Failure::new("internal_error", message));
+        }
         self.observations.finish(result)
     }
 

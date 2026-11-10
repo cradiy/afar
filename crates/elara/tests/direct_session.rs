@@ -88,6 +88,8 @@ mod owner_pointer;
 mod pointer_capture;
 #[path = "direct_session/session_lock.rs"]
 mod session_lock;
+#[path = "direct_session/subscriptions.rs"]
+mod subscriptions;
 #[path = "direct_session/top_edge.rs"]
 mod top_edge;
 #[path = "direct_session/touch.rs"]

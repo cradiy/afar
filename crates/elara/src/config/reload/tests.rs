@@ -26,14 +26,16 @@ fn install(
         ReloadSource::new(FileSelection { path, explicit }).unwrap(),
         |event, _, state: &mut State| {
             match event {
-                Event::Prepared(Ok(Some(settings))) => {
+                Event::Prepared(_, Ok(Some(settings))) => {
                     state.accepted.push(settings.steps.fine);
                     state.active = settings;
                 }
-                Event::Prepared(Ok(None)) => (),
-                Event::Prepared(Err(_)) => state.errors += 1,
-                Event::WatchFailed(error) => panic!("watch stopped: {error}"),
-                Event::Requested => state.requests += 1,
+                Event::Prepared(_, Ok(None)) => (),
+                Event::Prepared(_, Err(_)) => state.errors += 1,
+                Event::WatchFailed(error) | Event::WorkerStopped(error) => {
+                    panic!("watch stopped: {error}")
+                }
+                Event::Requested(_) => state.requests += 1,
             }
             Ok(())
         },

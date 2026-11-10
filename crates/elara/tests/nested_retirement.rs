@@ -33,7 +33,10 @@ mod session {
         let event_loop = EventLoop::<Session>::try_new().unwrap();
         let handle = event_loop.handle();
         let mut server = WaylandServer::new().unwrap();
-        let observations = crate::control::Observations::new(&mut server);
+        let observations = crate::control::Observations::new(
+            &mut server,
+            elara_control::Publisher::new().unwrap(),
+        );
         let policy =
             crate::policy::FloatingPolicy::new(&mut server, crate::config::Settings::defaults())
                 .unwrap();

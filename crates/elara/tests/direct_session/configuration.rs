@@ -13,6 +13,15 @@ pub(super) fn run(
     configuration: &std::path::Path,
     log: &std::path::Path,
 ) {
+    let (mut watcher, mut observed) = subscriptions::start();
+    let socket = elara_control::select_endpoint(
+        None,
+        None,
+        std::env::var_os("XDG_RUNTIME_DIR").map(Into::into),
+    )
+    .unwrap();
+    let mut control = elara_control::Client::connect(&socket).unwrap();
+    let mut finished = Vec::new();
     let (surface, top, original) = window;
     let top_id = top.id().protocol_id();
     let target = surface.id().protocol_id();
@@ -76,15 +85,84 @@ pub(super) fn run(
             "the configured Super+Z leaked into application input"
         );
     }
+    let stable = control.call("state.get", elara_control::json!({})).unwrap();
+    finished.extend(subscriptions::follow(&mut watcher, &mut observed, &stable));
+    let rejected_before = std::fs::read_to_string(log)
+        .unwrap()
+        .matches("Configuration reload rejected:")
+        .count();
+    std::fs::write(configuration, "pointer { edge-threshold -1; }").unwrap();
+    until(connection, queue, state, |_| {
+        std::fs::read_to_string(log)
+            .unwrap()
+            .matches("Configuration reload rejected:")
+            .count()
+            > rejected_before
+    });
+    let rejected = control.call("state.get", elara_control::json!({})).unwrap();
+    assert_eq!(
+        rejected["configuration"]["revision"],
+        stable["configuration"]["revision"]
+    );
+    finished.extend(subscriptions::follow(
+        &mut watcher,
+        &mut observed,
+        &rejected,
+    ));
+    assert!(
+        finished
+            .iter()
+            .any(|event| event["outcome"] == "rejected"
+                && event["error"]["code"] == "invalid_config")
+    );
     let before = updates();
     std::fs::write(configuration, old).unwrap();
     until(connection, queue, state, |_| updates() > before);
+    let restored = control.call("state.get", elara_control::json!({})).unwrap();
+    finished.extend(subscriptions::follow(
+        &mut watcher,
+        &mut observed,
+        &restored,
+    ));
+    let last = finished
+        .iter()
+        .map(|event| event["candidate"].as_str().unwrap().parse::<u64>().unwrap())
+        .max()
+        .unwrap();
     rustix::process::kill_process(
         rustix::process::Pid::from_raw(state.compositor_pid.unwrap() as i32).unwrap(),
         rustix::process::Signal::HUP,
     )
     .unwrap();
     queue.roundtrip(state).unwrap();
+    loop {
+        let events = subscriptions::apply(&mut observed, watcher.next_event().unwrap());
+        let done = events
+            .iter()
+            .any(|event| event["candidate"].as_str().unwrap().parse::<u64>().unwrap() > last);
+        finished.extend(events);
+        if done {
+            break;
+        }
+    }
+    let snapshot = control.call("state.get", elara_control::json!({})).unwrap();
+    finished.extend(subscriptions::follow(
+        &mut watcher,
+        &mut observed,
+        &snapshot,
+    ));
+    let mut candidates = std::collections::HashSet::new();
+    assert!(
+        finished
+            .iter()
+            .all(|event| candidates.insert(event["candidate"].as_str().unwrap().to_owned())),
+        "configuration candidate completed twice"
+    );
+    assert!(finished.iter().any(|event| event["outcome"] == "applied"));
+    assert!(finished.iter().any(|event| event["outcome"] == "unchanged"));
+    println!(
+        "native session: configuration subscriptions retain applied, rejected and unchanged completions and reproduce the active configuration state"
+    );
     buffer.destroy();
     pool.destroy();
     queue.roundtrip(state).unwrap();

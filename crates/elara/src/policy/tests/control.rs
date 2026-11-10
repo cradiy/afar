@@ -11,7 +11,7 @@ fn read(
     policy: &FloatingPolicy,
     reload: &ReloadSource,
 ) -> Value {
-    observations.sync(server, policy, reload);
+    observations.sync(server, policy, reload).unwrap();
     observations.snapshot()
 }
 
@@ -23,7 +23,7 @@ fn snapshots_preserve_mapped_identity_order_parent_visibility_and_remapping() {
     )
     .unwrap();
     let mut server = WaylandServer::new().unwrap();
-    let mut observations = Observations::new(&mut server);
+    let mut observations = Observations::new(&mut server, elara_control::Publisher::new().unwrap());
     let mut policy = FloatingPolicy::new(&mut server, Settings::defaults()).unwrap();
     let empty = read(&mut observations, &mut server, &policy, &reload);
     assert_eq!(empty["revision"], "1");
@@ -100,7 +100,7 @@ fn snapshots_separate_coalesced_intent_acknowledgement_and_committed_geometry() 
     )
     .unwrap();
     let mut server = WaylandServer::new().unwrap();
-    let mut observations = Observations::new(&mut server);
+    let mut observations = Observations::new(&mut server, elara_control::Publisher::new().unwrap());
     let mut policy = FloatingPolicy::new(&mut server, Settings::defaults()).unwrap();
     output(&mut server, (800, 600), 1.);
     let mut client = Client::new(&mut server);
@@ -185,7 +185,7 @@ fn invoke(
         policy.reconcile_windows(server, true);
     }
     policy.recover_windows(server);
-    observations.sync(server, policy, reload);
+    observations.sync(server, policy, reload).unwrap();
     observations.finish(result)
 }
 
@@ -197,7 +197,7 @@ fn commands_capture_mapping_lifetimes_publish_before_reply_and_reject_invalid_pa
     )
     .unwrap();
     let mut server = WaylandServer::new().unwrap();
-    let mut observations = Observations::new(&mut server);
+    let mut observations = Observations::new(&mut server, elara_control::Publisher::new().unwrap());
     let mut policy = FloatingPolicy::new(&mut server, Settings::defaults()).unwrap();
     output(&mut server, (800, 600), 1.);
     let mut client = Client::new(&mut server);
@@ -341,7 +341,7 @@ fn control_navigation_minimization_and_mode_setters_share_committed_state_and_po
     )
     .unwrap();
     let mut server = WaylandServer::new().unwrap();
-    let mut observations = Observations::new(&mut server);
+    let mut observations = Observations::new(&mut server, elara_control::Publisher::new().unwrap());
     let mut policy = FloatingPolicy::new(&mut server, Settings::defaults()).unwrap();
     output(&mut server, (800, 600), 1.);
     let mut client = Client::new(&mut server);
@@ -485,7 +485,7 @@ fn incremental_observations_track_metadata_and_user_motion_but_ignore_pixel_only
     )
     .unwrap();
     let mut server = WaylandServer::new().unwrap();
-    let mut observations = Observations::new(&mut server);
+    let mut observations = Observations::new(&mut server, elara_control::Publisher::new().unwrap());
     let mut policy = FloatingPolicy::new(&mut server, Settings::defaults()).unwrap();
     output(&mut server, (800, 600), 1.);
     let mut client = Client::new(&mut server);
@@ -538,4 +538,171 @@ fn incremental_observations_track_metadata_and_user_motion_but_ignore_pixel_only
     server.pointer_button(0x110, ButtonState::Released, InputTime::now());
     server.keyboard_key(Keycode::new(125 + 8), KeyState::Released, InputTime::now());
     client.sync(&mut server);
+}
+
+#[test]
+fn deferred_configuration_completions_survive_supersession_and_activation_before_publication() {
+    use crate::config::reload::{Event, ReloadSource};
+    use calloop::{Dispatcher, EventLoop};
+    use elara_control::{Client as ControlClient, Endpoint, Source};
+    use std::{sync::mpsc, thread};
+    struct Owner {
+        server: WaylandServer,
+        policy: FloatingPolicy,
+        observations: Observations,
+        reload: Dispatcher<'static, ReloadSource, Owner>,
+    }
+    fn sync(owner: &mut Owner) {
+        let reload = owner.reload.clone();
+        let reload = reload.as_source_ref();
+        owner
+            .observations
+            .sync(&mut owner.server, &owner.policy, &reload)
+            .unwrap();
+    }
+    fn until(
+        loop_: &mut EventLoop<'static, Owner>,
+        owner: &mut Owner,
+        ready: impl Fn(&Owner) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready(owner) {
+            assert!(
+                Instant::now() < deadline,
+                "configuration subscription stalled"
+            );
+            loop_
+                .dispatch(Some(Duration::from_millis(20)), owner)
+                .unwrap();
+            sync(owner);
+        }
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.kdl");
+    std::fs::write(&path, crate::config::DEFAULT).unwrap();
+    let endpoint = Endpoint::bind(Some(directory.path()), None).unwrap();
+    let socket = endpoint.path().to_owned();
+    let source = Source::new(endpoint).unwrap();
+    let mut server = WaylandServer::new().unwrap();
+    let observations = Observations::new(&mut server, source.publisher());
+    let policy = FloatingPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut loop_ = EventLoop::<Owner>::try_new().unwrap();
+    let reload = Dispatcher::new(
+        ReloadSource::new(FileSelection::resolve(Some(path.clone())).unwrap()).unwrap(),
+        |event: Event, _, owner: &mut Owner| {
+            owner
+                .observations
+                .configuration_event(event, &mut owner.server, &mut owner.policy)
+        },
+    );
+    let mut owner = Owner {
+        server,
+        policy,
+        observations,
+        reload: reload.clone(),
+    };
+    owner
+        .observations
+        .configuration_requested(reload.as_source_ref().generation(), &owner.policy);
+    loop_.handle().register_dispatcher(reload).unwrap();
+    loop_
+        .handle()
+        .insert_source(source, |request, subscription, owner| {
+            if request.method == "events.subscribe" {
+                subscription.request()?;
+            }
+            let reload = owner.reload.clone();
+            let reload = reload.as_source_ref();
+            match owner.observations.begin(
+                request,
+                &mut owner.server,
+                &mut owner.policy,
+                &reload,
+            )? {
+                crate::control::Processed::Snapshot(snapshot) => Ok(snapshot),
+                _ => panic!("unexpected mutation"),
+            }
+        })
+        .unwrap();
+    until(&mut loop_, &mut owner, |owner| {
+        !owner.reload.as_source_ref().preparing()
+    });
+    owner.server.set_input_active(false);
+    sync(&mut owner);
+    let (ready, receive) = mpsc::channel();
+    let (done, finished) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let mut client = ControlClient::connect(&socket).unwrap();
+        ready.send(client.subscribe().unwrap()).unwrap();
+        let mut completions = Vec::new();
+        let mut outputs = Vec::new();
+        let mut resumed = false;
+        while completions.len() < 3 {
+            for change in client.next_event().unwrap().changes {
+                match change["type"].as_str().unwrap() {
+                    "configuration.finished" => completions.push(change),
+                    "output.changed" => outputs.push(change["output"].clone()),
+                    "session.changed" => {
+                        resumed |= change["active"] == true && change["locked"] == false
+                    }
+                    _ => (),
+                }
+            }
+        }
+        done.send((completions, outputs, resumed)).unwrap();
+    });
+    until(&mut loop_, &mut owner, |_| receive.try_recv().is_ok());
+    output(&mut owner.server, (800, 600), 1.);
+    sync(&mut owner);
+    owner.server.remove_output();
+    sync(&mut owner);
+    std::fs::write(&path, "keyboard { operation { fine-step 7; } }").unwrap();
+    until(&mut loop_, &mut owner, |owner| {
+        owner.policy.configuration_deferred() && !owner.reload.as_source_ref().preparing()
+    });
+    let first = owner.reload.as_source_ref().generation();
+    std::fs::write(&path, "keyboard { operation { fine-step 8; } }").unwrap();
+    until(&mut loop_, &mut owner, |owner| {
+        owner.reload.as_source_ref().generation() > first
+            && owner.policy.configuration_deferred()
+            && !owner.reload.as_source_ref().preparing()
+    });
+    let second = owner.reload.as_source_ref().generation();
+    owner.server.set_input_active(true);
+    owner.policy.dispatch_shortcuts(&mut owner.server).unwrap();
+    // Admit another reload before the owner's next observation boundary.
+    let third = owner.reload.as_source_mut().reload();
+    owner
+        .observations
+        .configuration_requested(third, &owner.policy);
+    owner.policy.discard_pending_configuration();
+    sync(&mut owner);
+    until(&mut loop_, &mut owner, |_| worker.is_finished());
+    let (completions, outputs, resumed) = finished.recv().unwrap();
+    assert!(resumed);
+    assert_eq!(
+        outputs,
+        [
+            json!({"name":"elara-nested-0","x":0,"y":0,"pixel_width":800,"pixel_height":600,"scale":1.0}),
+            Value::Null
+        ]
+    );
+    worker.join().unwrap();
+    let actual: Vec<_> = completions
+        .iter()
+        .map(|event| {
+            (
+                event["candidate"].as_str().unwrap().parse::<u64>().unwrap(),
+                event["outcome"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            (first, "superseded"),
+            (second, "applied"),
+            (third, "unchanged")
+        ]
+    );
 }

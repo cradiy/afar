@@ -20,9 +20,10 @@ use super::{Error, FileSelection, Settings};
 type Preparation = Result<Option<Settings>, Error>;
 
 pub(crate) enum Event {
-    Requested,
-    Prepared(Preparation),
+    Requested(u64),
+    Prepared(u64, Preparation),
     WatchFailed(io::Error),
+    WorkerStopped(io::Error),
 }
 
 #[derive(Default)]
@@ -95,7 +96,7 @@ impl ReloadSource {
         Ok(source)
     }
 
-    pub fn reload(&mut self) {
+    pub fn reload(&mut self) -> u64 {
         self.generation = self
             .generation
             .checked_add(1)
@@ -104,6 +105,7 @@ impl ReloadSource {
         let (lock, wake) = &*self.request;
         lock.lock().unwrap().latest = Some(self.generation);
         wake.notify_one();
+        self.generation
     }
 
     pub fn path(&self) -> &std::path::Path {
@@ -234,11 +236,11 @@ impl EventSource for ReloadSource {
             }
         }
         if changed {
-            callback(Event::Requested, &mut ())?;
+            let generation = self.reload();
+            callback(Event::Requested(generation), &mut ())?;
             if let Err(error) = self.rearm(changed_watch, invalidated) {
                 watch_error = Some(error);
             }
-            self.reload();
         }
         let mut action = PostAction::Continue;
         if let Some(error) = watch_error {
@@ -256,7 +258,7 @@ impl EventSource for ReloadSource {
             .process_events(readiness, token, |event, _| match event {
                 channel::Event::Msg((prepared, settings)) if prepared == generation => {
                     *preparing = false;
-                    result = callback(Event::Prepared(settings), &mut ());
+                    result = callback(Event::Prepared(prepared, settings), &mut ());
                 }
                 channel::Event::Closed => {
                     closed = true;
@@ -268,7 +270,7 @@ impl EventSource for ReloadSource {
         if closed {
             self.preparing = false;
             callback(
-                Event::WatchFailed(io::Error::other("configuration preparation worker stopped")),
+                Event::WorkerStopped(io::Error::other("configuration preparation worker stopped")),
                 &mut (),
             )?;
             return Ok(PostAction::Remove);

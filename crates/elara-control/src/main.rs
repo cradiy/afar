@@ -1,4 +1,8 @@
-use std::{path::PathBuf, process::ExitCode};
+use std::{
+    io::{self, Write},
+    path::PathBuf,
+    process::ExitCode,
+};
 
 use clap::{Parser, Subcommand};
 use elara_control::{Action, Client, Invocation, select_endpoint};
@@ -16,6 +20,7 @@ struct Arguments {
 enum Command {
     Hello,
     State,
+    Watch,
     #[command(name = "command")]
     Execute {
         #[arg(long, global = true)]
@@ -49,6 +54,21 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     match arguments.command {
         Command::Hello => println!("{}", serde_json::to_string(&client.hello()?)?),
         Command::State => println!("{}", client.call("state.get", serde_json::json!({}))?),
+        Command::Watch => {
+            let snapshot = client.subscribe()?;
+            let mut output = io::stdout().lock();
+            writeln!(output, "{snapshot}")?;
+            output.flush()?;
+            loop {
+                let event = client.next_event()?;
+                writeln!(
+                    output,
+                    "{}",
+                    elara_control::json!({"v":1,"event":"desktop.changed","data":event})
+                )?;
+                output.flush()?;
+            }
+        }
         Command::Execute { target, action } => println!(
             "{}",
             client.call("command.execute", Invocation { action, target }.params())?
