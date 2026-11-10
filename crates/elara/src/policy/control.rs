@@ -170,7 +170,8 @@ impl DesktopPolicy {
         let enabled =
             enabled.unwrap_or(!(window.has_floating_override() || window.is_constraint_floating()));
         let outcome =
-            super::layout::set_floating(server, self.settings.borrow().layout, target, enabled)?;
+            self.layout
+                .set_floating(server, self.settings.borrow().layout, target, enabled)?;
         if outcome != OperationOutcome::Unchanged && !self.recovery.contains(target) {
             self.recovery.push(target.clone());
         }

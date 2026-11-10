@@ -512,7 +512,15 @@ impl State {
                 window.mode.backdrop = None;
             }
         }
-        window.position_mode(geometry.size);
+        // Normal client redraws must not snap a dragged tile back to its slot.
+        if !(window.tiled.is_some()
+            && self
+                .interaction
+                .as_ref()
+                .is_some_and(|interaction| interaction.window == window.id))
+        {
+            window.position_mode(geometry.size);
+        }
         let placement = match restore_move.as_ref() {
             Some(RestoreMove::Pointer { fraction, cursor }) => {
                 let offset: Point<f64, Logical> = (

@@ -37,6 +37,7 @@ pub(super) struct DesktopPolicy {
     pending_settings: Option<Settings>,
     configuration_revision: u64,
     layout_pending: bool,
+    layout: layout::Arrangement,
 }
 
 impl DesktopPolicy {
@@ -52,6 +53,7 @@ impl DesktopPolicy {
             pending_settings: None,
             configuration_revision: 1,
             layout_pending: false,
+            layout: layout::Arrangement::default(),
         })
     }
 
@@ -94,9 +96,9 @@ impl DesktopPolicy {
         }
         // A completed pointer grab still has one drop decision belonging to
         // its original settings before the replacement can affect new gestures.
-        self.maximize_top_drop(server);
+        self.finish_pointer_move(server);
         if settings.layout != self.settings.borrow().layout {
-            let progress = layout::apply(server, settings.layout);
+            let progress = self.layout.apply(server, settings.layout);
             if progress != layout::Progress::Applied {
                 self.pending_settings = Some(settings);
                 return Ok(false);
@@ -136,6 +138,7 @@ impl DesktopPolicy {
             self.recovery.clear();
             return;
         };
+        self.finish_pointer_move(server);
         let mut next_mapping = self.last_mapping;
         let mut focus = Vec::new();
         let result = server.arrange_windows(|view| {
@@ -229,7 +232,7 @@ impl DesktopPolicy {
     }
 
     pub fn recover_windows(&mut self, server: &mut WaylandServer) {
-        self.maximize_top_drop(server);
+        self.finish_pointer_move(server);
         if self.layout_pending {
             self.reconcile_layout(server);
         }
@@ -292,7 +295,7 @@ impl DesktopPolicy {
         if selected.selected == crate::config::LayoutKind::Floating && !self.layout_pending {
             return true;
         }
-        let progress = layout::apply(server, selected);
+        let progress = self.layout.apply(server, selected);
         self.layout_pending = progress == layout::Progress::Input;
         if progress == layout::Progress::Applied {
             for window in server
@@ -307,10 +310,40 @@ impl DesktopPolicy {
         progress == layout::Progress::Applied
     }
 
-    fn maximize_top_drop(&mut self, server: &mut WaylandServer) {
+    fn finish_pointer_move(&mut self, server: &mut WaylandServer) {
         let Some(drop) = server.take_window_move_drop() else {
             return;
         };
+        if server
+            .window(&drop.window)
+            .is_some_and(|window| window.tiled_geometry().is_some())
+        {
+            if (drop.location - drop.start)
+                .x
+                .abs()
+                .max((drop.location - drop.start).y.abs())
+                >= 8.
+            {
+                let target = server
+                    .mapped_windows()
+                    .find(|window| {
+                        window.id() != &drop.window
+                            && !window.is_minimized()
+                            && window.mode() == WindowMode::Normal
+                            && !window.is_changing_mode()
+                            && window
+                                .tiled_geometry()
+                                .is_some_and(|slot| slot.to_f64().contains(drop.location))
+                    })
+                    .map(|window| window.id().clone());
+                if let Some(target) = target {
+                    self.layout
+                        .swap(server, self.settings.borrow().layout, &drop.window, &target);
+                }
+            }
+            self.layout_pending = true;
+            return;
+        }
         if !self.settings.borrow().pointer.top_edge_maximize
             || server.pointer_grabbed()
             || server.touch_grabbed()
@@ -457,6 +490,16 @@ impl DesktopPolicy {
                 Shortcut::Focus(direction) => {
                     if let Some(target) = navigation::target(server, &target, direction) {
                         changed |= commands::execute(server, Command::Focus(target));
+                    }
+                }
+                Shortcut::Reorder(direction) => {
+                    if let Some(other) = navigation::tiled_target(server, &target, direction) {
+                        changed |= self.layout.swap(
+                            server,
+                            self.settings.borrow().layout,
+                            &target,
+                            &other,
+                        );
                     }
                 }
                 Shortcut::ReleasePointer => {

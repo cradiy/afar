@@ -1,6 +1,8 @@
+use std::collections::HashMap;
+
 use elara_core::wayland::{
     LayoutError, LayoutView, OperationError, OperationOutcome, WaylandServer, Window, WindowId,
-    WindowMode, WindowPlacement,
+    WindowMapping, WindowMode, WindowPlacement,
 };
 use smithay::utils::{Logical, Rectangle};
 
@@ -13,7 +15,106 @@ pub(super) enum Progress {
     Commit,
 }
 
-pub(super) fn apply(server: &mut WaylandServer, layout: Layout) -> Progress {
+#[derive(Default)]
+pub(super) struct Arrangement {
+    order: Vec<WindowMapping>,
+}
+
+impl Arrangement {
+    fn refresh(&mut self, server: &WaylandServer) {
+        self.order.retain(|mapping| {
+            server
+                .window(mapping.id())
+                .and_then(Window::mapping)
+                .as_ref()
+                == Some(mapping)
+        });
+        for window in server.mapped_windows() {
+            let mapping = window.mapping().unwrap();
+            if !self.order.contains(&mapping) {
+                self.order.push(mapping);
+            }
+        }
+    }
+
+    pub(super) fn apply(&mut self, server: &mut WaylandServer, layout: Layout) -> Progress {
+        self.refresh(server);
+        apply(server, layout, &self.order)
+    }
+
+    pub(super) fn set_floating(
+        &mut self,
+        server: &mut WaylandServer,
+        layout: Layout,
+        target: &WindowId,
+        enabled: bool,
+    ) -> Result<OperationOutcome, LayoutError> {
+        self.refresh(server);
+        set_floating(server, layout, &self.order, target, enabled)
+    }
+
+    pub(super) fn swap(
+        &mut self,
+        server: &mut WaylandServer,
+        layout: Layout,
+        source: &WindowId,
+        target: &WindowId,
+    ) -> bool {
+        if server.session_locked()
+            || !server.input_active()
+            || server.window_interacting()
+            || server.pointer_grabbed()
+            || server.touch_grabbed()
+        {
+            return false;
+        }
+        self.refresh(server);
+        let eligible = |id: &WindowId| {
+            server.window(id).is_some_and(|window| {
+                window.tiled_geometry().is_some()
+                    && !window.is_minimized()
+                    && window.mode() == WindowMode::Normal
+                    && !window.is_changing_mode()
+            })
+        };
+        if source == target || !eligible(source) || !eligible(target) {
+            return false;
+        }
+        let a = self
+            .order
+            .iter()
+            .position(|mapping| mapping.id() == source)
+            .unwrap();
+        let b = self
+            .order
+            .iter()
+            .position(|mapping| mapping.id() == target)
+            .unwrap();
+        let mut order = self.order.clone();
+        order.swap(a, b);
+        let mut conflicts = Vec::new();
+        let mut waiting = false;
+        let result = server.arrange_windows(|view| {
+            let placements = plan(view, layout, &order, None, &mut conflicts).unwrap();
+            waiting = view
+                .windows()
+                .any(|window| window.tiled_geometry().is_some() && window.is_changing_mode());
+            if conflicts.is_empty() && !waiting {
+                placements
+            } else {
+                Vec::new()
+            }
+        });
+        if super::accepted_layout(result) && conflicts.is_empty() && !waiting {
+            self.order = order;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn apply(server: &mut WaylandServer, layout: Layout, order: &[WindowMapping]) -> Progress {
     if server.session_locked()
         || server.window_interacting()
         || server.pointer_grabbed()
@@ -24,7 +125,7 @@ pub(super) fn apply(server: &mut WaylandServer, layout: Layout) -> Progress {
     let mut waiting = false;
     let mut conflicts = Vec::new();
     let result = server.arrange_windows(|view| {
-        let placements = plan(view, layout, None, &mut conflicts)
+        let placements = plan(view, layout, order, None, &mut conflicts)
             .expect("automatic planning has no forced insertion");
         waiting = placements.iter().any(|placement| match placement {
             WindowPlacement::Tiled { target, .. }
@@ -59,9 +160,10 @@ pub(super) fn apply(server: &mut WaylandServer, layout: Layout) -> Progress {
     }
 }
 
-pub(super) fn set_floating(
+fn set_floating(
     server: &mut WaylandServer,
     layout: Layout,
+    order: &[WindowMapping],
     target: &WindowId,
     enabled: bool,
 ) -> Result<OperationOutcome, LayoutError> {
@@ -87,7 +189,7 @@ pub(super) fn set_floating(
     let mut rejected = None;
     let mut conflicts = Vec::new();
     let outcome = server.arrange_windows(|view| {
-        match plan(view, layout, Some((target, enabled)), &mut conflicts) {
+        match plan(view, layout, order, Some((target, enabled)), &mut conflicts) {
             Ok(placements) => placements,
             Err(error) => {
                 rejected = Some(error);
@@ -109,6 +211,7 @@ pub(super) fn set_floating(
 fn plan(
     view: &LayoutView<'_>,
     layout: Layout,
+    order: &[WindowMapping],
     request: Option<(&WindowId, bool)>,
     conflicts: &mut Vec<u64>,
 ) -> Result<Vec<WindowPlacement>, LayoutError> {
@@ -149,7 +252,7 @@ fn plan(
             Ok(placements)
         };
     };
-    let eligible: Vec<_> = view
+    let mut eligible: Vec<_> = view
         .windows()
         .filter(|window| {
             window.location().is_some()
@@ -162,6 +265,13 @@ fn plan(
                     || !window.is_constraint_floating())
         })
         .collect();
+    let ranks: HashMap<_, _> = order
+        .iter()
+        .enumerate()
+        .map(|(index, mapping)| (mapping.id(), index))
+        .collect();
+    let rank = |window: &Window| ranks[window.id()];
+    eligible.sort_by_key(|window| rank(window));
     let mut windows: Vec<_> = eligible
         .iter()
         .copied()
@@ -188,8 +298,7 @@ fn plan(
         .into_iter()
         .filter(|window| window.tiled_geometry().is_none())
     {
-        let index =
-            windows.partition_point(|window| window.mapping_order() < candidate.mapping_order());
+        let index = windows.partition_point(|window| rank(window) < rank(candidate));
         windows.insert(index, candidate);
         match fit(area, layout, &windows) {
             Ok(slots) => geometry = slots,
@@ -209,7 +318,9 @@ fn plan(
         // A newly mapped maximized/fullscreen client has no established
         // floating size yet. Reserve its order and join after restoration.
         let joining = request.is_some_and(|(target, enabled)| target == window.id() && !enabled);
-        if (joining || window.tiled_geometry() != Some(geometry))
+        if (joining
+            || window.tiled_geometry() != Some(geometry)
+            || (window.mode() == WindowMode::Normal && window.location() != Some(geometry.loc)))
             && (window.tiled_geometry().is_some()
                 || (window.mode() == WindowMode::Normal && !window.is_changing_mode()))
         {

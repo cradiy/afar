@@ -205,7 +205,8 @@ impl State {
         let Some(window) = self.window(target).filter(|window| {
             window.native().is_some()
                 && (window.accepts_floating_operation()
-                    || (edge.is_none() && window.accepts_maximized_move()))
+                    || (edge.is_none()
+                        && (window.accepts_maximized_move() || window.accepts_normal_operation())))
         }) else {
             return false;
         };
@@ -289,7 +290,7 @@ impl State {
                 && (window.accepts_floating_operation()
                     || (edge.is_none()
                         && matches!(input, Input::Pointer)
-                        && window.accepts_maximized_move()))
+                        && (window.accepts_maximized_move() || window.accepts_normal_operation())))
         }) else {
             return;
         };
@@ -332,7 +333,9 @@ impl State {
         if window.accepts_maximized_move() {
             interaction.restore = Some(window.normal_restore());
         }
-        window.owner_resize = None;
+        if window.tiled.is_none() {
+            window.owner_resize = None;
+        }
         window.resize = edges.map(|edges| {
             let size = WindowSizeConstraints::native(&native).constrain(initial.size);
             native.with_pending_state(|state| {

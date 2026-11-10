@@ -477,17 +477,20 @@ impl Reader<'_> {
                     },
                 ))
             }
-            "focus.direction" => {
+            "focus.direction" | "layout.move" => {
                 self.shape(node, 0, &["direction"], false)?;
-                window(Shortcut::Focus(
-                    match node.get("direction").and_then(KdlValue::as_string) {
-                        Some("left") => Direction::Left,
-                        Some("down") => Direction::Down,
-                        Some("up") => Direction::Up,
-                        Some("right") => Direction::Right,
-                        _ => return self.fail(node, "direction must be left, down, up, or right"),
-                    },
-                ))
+                let direction = match node.get("direction").and_then(KdlValue::as_string) {
+                    Some("left") => Direction::Left,
+                    Some("down") => Direction::Down,
+                    Some("up") => Direction::Up,
+                    Some("right") => Direction::Right,
+                    _ => return self.fail(node, "direction must be left, down, up, or right"),
+                };
+                window(if node.name().value() == "layout.move" {
+                    Shortcut::Reorder(direction)
+                } else {
+                    Shortcut::Focus(direction)
+                })
             }
             "focus.cycle" | "focus.switch" => {
                 self.shape(node, 0, &["previous"], false)?;

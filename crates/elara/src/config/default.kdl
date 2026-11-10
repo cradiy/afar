@@ -8,9 +8,22 @@ bindings {
     bind "Super+Down" { focus.direction direction="down"; }
     bind "Super+Up" { focus.direction direction="up"; }
     bind "Super+Right" { focus.direction direction="right"; }
+    bind "Super+Shift+H" { layout.move direction="left"; }
+    bind "Super+Shift+J" { layout.move direction="down"; }
+    bind "Super+Shift+K" { layout.move direction="up"; }
+    bind "Super+Shift+L" { layout.move direction="right"; }
+    bind "Super+Shift+Left" { layout.move direction="left"; }
+    bind "Super+Shift+Down" { layout.move direction="down"; }
+    bind "Super+Shift+Up" { layout.move direction="up"; }
+    bind "Super+Shift+Right" { layout.move direction="right"; }
     bind "Super+Shift+F" { window.toggle_fullscreen; }
     bind "Super+M" { window.toggle_maximized; }
     bind "Super+V" { window.toggle_floating; }
+    bind "Super+N" { window.minimize; }
+    bind "Super+Tab" { focus.switch; }
+    bind "Super+Shift+Tab" { focus.switch previous=#true; }
+    bind "Super+Ctrl+M" { window.begin_move; }
+    bind "Super+Ctrl+R" { window.begin_resize; }
     bind "Super+Escape" { shortcuts.toggle_inhibition; }
 }
 keyboard {

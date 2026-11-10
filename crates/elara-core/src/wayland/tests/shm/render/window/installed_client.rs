@@ -18,6 +18,13 @@ struct Application {
 impl Application {
     fn spawn(server: &mut WaylandServer, executable: &std::ffi::OsStr, args: &[&str]) -> Self {
         let directory = tempfile::tempdir().unwrap();
+        let settings = directory.path().join("config/glib-2.0/settings");
+        fs::create_dir_all(&settings).unwrap();
+        fs::write(
+            settings.join("keyfile"),
+            "[org/gnome/desktop/wm/preferences]\nbutton-layout=':minimize,maximize,close'\n",
+        )
+        .unwrap();
         let (server_socket, socket) = UnixStream::pair().unwrap();
         let client = server.insert_client(server_socket).unwrap().id();
         let log = File::create(directory.path().join("stderr")).unwrap();
@@ -45,7 +52,7 @@ impl Application {
             .env("XDG_RUNTIME_DIR", directory.path())
             .env("XDG_CONFIG_HOME", directory.path().join("config"))
             .env("XDG_CACHE_HOME", directory.path().join("cache"))
-            .env("GSETTINGS_BACKEND", "memory")
+            .env("GSETTINGS_BACKEND", "keyfile")
             .spawn()
             .unwrap();
         Self {
@@ -399,4 +406,75 @@ fn installed_gtk_titlebar_and_resize_handles_drive_window_geometry_and_modes() {
     app.wait(&mut server, &mut canvas, |server, _| {
         server.window(&id).is_none()
     });
+}
+
+#[test]
+#[ignore = "requires ELARA_GTK3_DEMO_EXECUTABLE; run with --test-threads=1"]
+fn installed_gtk_titlebar_buttons_maximize_restore_and_minimize_a_tiled_window() {
+    let executable =
+        std::env::var_os("ELARA_GTK3_DEMO_EXECUTABLE").expect("set ELARA_GTK3_DEMO_EXECUTABLE");
+    let mut server = server();
+    let mut canvas = scene::Canvas::new((1024, 768), (0, 0), 1.);
+    let mut app = Application::spawn(&mut server, &executable, &[]);
+    app.wait(&mut server, &mut canvas, |server, _| {
+        server.windows().any(|w| w.is_mapped())
+    });
+    let id = server
+        .windows()
+        .find(|w| w.is_mapped())
+        .unwrap()
+        .id()
+        .clone();
+    assert!(server.activate_window(&id));
+    let floating = server.window(&id).unwrap().floating_geometry();
+    let slot = smithay::utils::Rectangle::new((200, 100).into(), (780, 640).into());
+    let target = server.window(&id).unwrap().mapping().unwrap();
+    server
+        .arrange_windows(|_| {
+            vec![crate::wayland::WindowPlacement::Tiled {
+                target,
+                geometry: slot,
+            }]
+        })
+        .unwrap();
+    app.wait(&mut server, &mut canvas, |server, _| {
+        server.window_pending(&id).is_none()
+    });
+    for mode in [
+        crate::wayland::WindowMode::Maximized,
+        crate::wayland::WindowMode::Normal,
+    ] {
+        let window = server.window(&id).unwrap();
+        let size = window.geometry().unwrap().size;
+        let button = (window.location().unwrap() + Point::from((size.w - 64, 24))).to_f64();
+        server.pointer_motion(button, InputTime::now());
+        app.input_turn(&mut server, &mut canvas);
+        for state in [ButtonState::Pressed, ButtonState::Released] {
+            server.pointer_button(0x110, state, InputTime::now());
+            app.input_turn(&mut server, &mut canvas);
+        }
+        app.wait(&mut server, &mut canvas, |server, _| {
+            let window = server.window(&id).unwrap();
+            window.mode() == mode && !window.is_changing_mode()
+        });
+    }
+    assert_eq!(server.window(&id).unwrap().location(), Some(slot.loc));
+    assert_eq!(server.window(&id).unwrap().floating_geometry(), floating);
+    let button = (slot.loc + Point::from((slot.size.w - 104, 24))).to_f64();
+    server.pointer_motion(button, InputTime::now());
+    app.input_turn(&mut server, &mut canvas);
+    for state in [ButtonState::Pressed, ButtonState::Released] {
+        server.pointer_button(0x110, state, InputTime::now());
+        app.input_turn(&mut server, &mut canvas);
+    }
+    app.wait(&mut server, &mut canvas, |server, _| {
+        server.window(&id).unwrap().is_minimized()
+    });
+    assert!(server.keyboard_focus().is_none());
+    assert!(server.activate_window(&id));
+    app.wait(&mut server, &mut canvas, |server, _| {
+        !server.window(&id).unwrap().is_minimized()
+    });
+    assert_eq!(server.window(&id).unwrap().location(), Some(slot.loc));
+    assert_eq!(server.window(&id).unwrap().tiled_geometry(), Some(slot));
 }

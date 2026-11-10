@@ -104,6 +104,7 @@ pub(super) enum Shortcut {
     ToggleFloating,
     SetFloating(bool),
     Focus(Direction),
+    Reorder(Direction),
     KeyboardOperation(KeyboardWindowOperation),
     KeyboardStep(Point<i32, Logical>),
     FinishKeyboardOperation,

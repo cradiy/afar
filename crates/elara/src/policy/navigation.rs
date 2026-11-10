@@ -63,6 +63,23 @@ pub(super) fn target(
     origin: &WindowId,
     direction: Direction,
 ) -> Option<WindowId> {
+    select(server, origin, direction, false)
+}
+
+pub(super) fn tiled_target(
+    server: &WaylandServer,
+    origin: &WindowId,
+    direction: Direction,
+) -> Option<WindowId> {
+    select(server, origin, direction, true)
+}
+
+fn select(
+    server: &WaylandServer,
+    origin: &WindowId,
+    direction: Direction,
+    tiled: bool,
+) -> Option<WindowId> {
     // A disappeared, minimized or newly blocked origin does not retarget the request.
     if server.keyboard_focus_target(origin).as_ref() != Some(origin) {
         return None;
@@ -70,7 +87,7 @@ pub(super) fn target(
     let origin_bounds = Bounds::new(server.window(origin).unwrap());
     let mut best = None;
     for window in server.keyboard_focus_candidates() {
-        if window.id() == origin {
+        if window.id() == origin || (tiled && window.tiled_geometry().is_none()) {
             continue;
         }
         let Some(score) = Bounds::new(window).score(&origin_bounds, direction) else {
