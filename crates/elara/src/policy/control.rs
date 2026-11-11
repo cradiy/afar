@@ -383,23 +383,7 @@ fn initial_floating_size(
         (i64::from(area.w) * 7 / 10).max(1) as i32,
         (i64::from(area.h) * 7 / 10).max(1) as i32,
     ));
-    let Some(size) = natural else { return bounds };
-    if size.w <= bounds.w && size.h <= bounds.h {
-        return size;
-    }
-    // An application's saved startup geometry may itself come from a tiled
-    // session. Fit it into the initial floating area without changing its aspect.
-    if i64::from(size.w) * i64::from(bounds.h) > i64::from(size.h) * i64::from(bounds.w) {
-        (
-            bounds.w,
-            (i64::from(size.h) * i64::from(bounds.w) / i64::from(size.w)).max(1) as i32,
-        )
-            .into()
-    } else {
-        (
-            (i64::from(size.w) * i64::from(bounds.h) / i64::from(size.h)).max(1) as i32,
-            bounds.h,
-        )
-            .into()
-    }
+    natural
+        .filter(|size| size.w <= bounds.w && size.h <= bounds.h)
+        .unwrap_or(bounds)
 }

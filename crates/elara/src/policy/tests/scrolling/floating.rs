@@ -325,7 +325,7 @@ fn pointer_resizes_survive_cancelled_grabs_modes_and_smaller_outputs_in_both_til
 }
 
 #[test]
-fn saved_screen_sized_startup_geometry_shrinks_on_the_first_unconfigured_float() {
+fn oversized_startup_geometry_uses_the_screen_proportions_for_the_first_float() {
     let mut server = WaylandServer::new().unwrap();
     let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
     output(&mut server, (2560, 1600), 1.);
@@ -336,17 +336,17 @@ fn saved_screen_sized_startup_geometry_shrinks_on_the_first_unconfigured_float()
     chord(&mut server, &mut policy, &[125, 33]);
     settle(&mut client, &mut server, &[&window]);
     chord(&mut server, &mut policy, &[125, 47]);
-    commit_float(&mut client, &mut server, &window, (896, 1120));
+    commit_float(&mut client, &mut server, &window, (1792, 1120));
     assert_eq!(
         server.window(&window.id).unwrap().location(),
-        Some((832, 240).into())
+        Some((384, 240).into())
     );
     // The screen-relative initial limit must not cap a later user-selected size.
     control(
         &mut policy,
         &mut server,
         &window,
-        elara_control::Action::Resize { dx: 1104, dy: 280 },
+        elara_control::Action::Resize { dx: 208, dy: 280 },
     );
     client.sync(&mut server);
     client.commit(&mut server, &window.surface, (2000, 1400));
