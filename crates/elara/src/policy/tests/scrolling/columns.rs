@@ -45,7 +45,7 @@ fn toggle_full_width(
 #[test]
 fn super_f_and_ipc_toggle_column_width_without_changing_client_modes_or_neighbor_widths() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, unpadded_settings()).unwrap();
     output(&mut server, (1000, 600), 1.);
     let mut client = Client::new(&mut server);
     let a = client.window(&mut server, (100, 80));
@@ -90,7 +90,7 @@ fn super_f_and_ipc_toggle_column_width_without_changing_client_modes_or_neighbor
 #[test]
 fn full_width_keeps_grouped_row_heights_and_rejects_a_constrained_member_atomically() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, unpadded_settings()).unwrap();
     output(&mut server, (1000, 600), 1.);
     let mut client = Client::new(&mut server);
     let a = client.window(&mut server, (100, 80));
@@ -149,7 +149,7 @@ fn full_width_keeps_grouped_row_heights_and_rejects_a_constrained_member_atomica
 #[test]
 fn full_width_tracks_output_changes_and_vertical_resize_keeps_the_saved_column_width() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, unpadded_settings()).unwrap();
     output(&mut server, (1000, 600), 1.);
     let mut client = Client::new(&mut server);
     let a = client.window(&mut server, (100, 80));
@@ -194,7 +194,7 @@ fn full_width_tracks_output_changes_and_vertical_resize_keeps_the_saved_column_w
 #[test]
 fn grouped_rows_accept_modified_navigation_and_reordering_while_plain_j_k_reach_the_client() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, unpadded_settings()).unwrap();
     output(&mut server, (1000, 600), 1.);
     let mut client = Client::new(&mut server);
     let a = client.window(&mut server, (100, 80));
@@ -275,7 +275,7 @@ fn grouped_rows_accept_modified_navigation_and_reordering_while_plain_j_k_reach_
 #[test]
 fn constrained_join_is_atomic_and_ipc_moves_rows_and_columns_with_the_same_semantics() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, unpadded_settings()).unwrap();
     output(&mut server, (1000, 600), 1.);
     let mut client = Client::new(&mut server);
     let a = client.window(&mut server, (100, 80));
@@ -326,7 +326,7 @@ fn constrained_join_is_atomic_and_ipc_moves_rows_and_columns_with_the_same_seman
 fn fullscreen_and_maximized_rows_get_temporary_columns_and_return_to_their_original_row() {
     for maximize in [false, true] {
         let mut server = WaylandServer::new().unwrap();
-        let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+        let mut policy = DesktopPolicy::new(&mut server, unpadded_settings()).unwrap();
         output(&mut server, (1000, 600), 1.);
         let mut client = Client::new(&mut server);
         let a = client.window(&mut server, (100, 80));
@@ -379,7 +379,7 @@ fn fullscreen_and_maximized_rows_get_temporary_columns_and_return_to_their_origi
 #[test]
 fn minimization_floating_unmapping_and_new_constraints_reflow_only_the_affected_column() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, unpadded_settings()).unwrap();
     output(&mut server, (1000, 600), 1.);
     let mut client = Client::new(&mut server);
     let a = client.window(&mut server, (100, 80));
@@ -436,7 +436,7 @@ fn minimization_floating_unmapping_and_new_constraints_reflow_only_the_affected_
 #[test]
 fn grouped_resize_shares_width_adjusts_adjacent_heights_and_escape_restores_every_member() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, unpadded_settings()).unwrap();
     output(&mut server, (1000, 600), 1.);
     let mut client = Client::new(&mut server);
     let a = client.window(&mut server, (100, 80));
@@ -516,7 +516,7 @@ fn grouped_resize_shares_width_adjusts_adjacent_heights_and_escape_restores_ever
 fn disconnecting_the_original_column_does_not_attach_a_restored_fullscreen_window_to_a_new_column()
 {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, unpadded_settings()).unwrap();
     output(&mut server, (1000, 600), 1.);
     let mut original_client = Client::new(&mut server);
     let a = original_client.window(&mut server, (100, 80));
@@ -559,7 +559,7 @@ fn disconnecting_the_original_column_does_not_attach_a_restored_fullscreen_windo
 #[test]
 fn all_fullscreen_members_restore_one_column_in_the_original_row_order() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, unpadded_settings()).unwrap();
     output(&mut server, (1000, 600), 1.);
     let mut client = Client::new(&mut server);
     let a = client.window(&mut server, (100, 80));
@@ -602,7 +602,7 @@ fn all_fullscreen_members_restore_one_column_in_the_original_row_order() {
 #[test]
 fn a_fullscreen_return_keeps_relative_row_order_after_the_preceding_window_closes() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, unpadded_settings()).unwrap();
     output(&mut server, (1000, 600), 1.);
     let mut client = Client::new(&mut server);
     let a = client.window(&mut server, (100, 80));

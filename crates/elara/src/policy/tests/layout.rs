@@ -2,7 +2,7 @@ use super::*;
 
 fn master(ratio: f64, gap: i32) -> Settings {
     Settings::parse(std::path::Path::new("layout.kdl"), &format!(
-        "layout {{ default \"master-stack\"; master-stack {{ master-ratio {ratio:?}; gap {gap}; }} }}"
+        "layout {{ default \"master-stack\"; padding {{ top 0; right 0; bottom 0; left 0; }}; master-stack {{ master-ratio {ratio:?}; gap {gap}; }} }}"
     )).unwrap()
 }
 

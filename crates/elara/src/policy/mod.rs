@@ -126,13 +126,7 @@ impl DesktopPolicy {
 
     pub fn pointer_press(&self, server: &mut WaylandServer, button: u32, time: InputTime) -> bool {
         let settings = self.settings.borrow();
-        pointer_press(
-            server,
-            button,
-            time,
-            &settings.pointer,
-            settings.layout.selected,
-        )
+        pointer_press(server, button, time, &settings.pointer, settings.layout)
     }
 
     pub fn repeat_fd(&self) -> BorrowedFd<'_> {
@@ -507,7 +501,9 @@ impl DesktopPolicy {
                         && let Some(slot) = server
                             .window(&target)
                             .and_then(|window| window.tiled_geometry())
-                        && let Some(area) = server.output_work_area()
+                        && let Some(area) = server
+                            .output_work_area()
+                            .and_then(|area| self.settings.borrow().layout.area(area))
                     {
                         Command::KeyboardResize {
                             target: target.clone(),
@@ -673,7 +669,7 @@ fn pointer_press(
     button: u32,
     time: InputTime,
     settings: &Pointer,
-    layout: crate::config::LayoutKind,
+    layout: crate::config::Layout,
 ) -> bool {
     log::info!(target: "elara::interaction", "Pointer press button={button:#x} position={:?} modifiers={:?} active={} grabbed={} inhibited={}",
         server.cursor_position(), server.physical_keyboard_modifiers(), server.input_active(), server.pointer_grabbed(), server.keyboard_shortcuts_inhibited());
@@ -714,14 +710,16 @@ fn pointer_press(
             let point = point - window.location().unwrap().to_f64();
             let size = window.geometry().unwrap().size;
             if let Some(slot) = window.tiled_geometry() {
-                let area = server.output_work_area().unwrap();
+                let Some(area) = layout.area(server.output_work_area().unwrap()) else {
+                    return false;
+                };
                 return commands::execute(
                     server,
                     Command::PointerInteraction {
                         target,
                         button,
                         time,
-                        edge: Some(if layout == crate::config::LayoutKind::Scrolling {
+                        edge: Some(if layout.selected == crate::config::LayoutKind::Scrolling {
                             if tiled_resize_edge(area, slot, point) as u32 & 1 != 0 {
                                 ResizeEdge::TopRight
                             } else {

@@ -1,6 +1,13 @@
 use super::*;
 
 mod columns;
+mod padding;
+
+fn unpadded_settings() -> Settings {
+    let mut settings = Settings::defaults();
+    settings.layout.padding = crate::config::Padding::default();
+    settings
+}
 
 fn slot(server: &WaylandServer, window: &Native) -> Rectangle<i32, Logical> {
     server.window(&window.id).unwrap().tiled_geometry().unwrap()
@@ -17,7 +24,7 @@ fn settle(client: &mut Client, server: &mut WaylandServer, windows: &[&Native]) 
 #[test]
 fn super_shift_f_enters_real_fullscreen_and_restores_the_original_half_width_tile() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, unpadded_settings()).unwrap();
     output(&mut server, (1000, 600), 1.);
     let mut client = Client::new(&mut server);
     let a = client.window(&mut server, (100, 80));
@@ -81,7 +88,7 @@ fn super_shift_f_enters_real_fullscreen_and_restores_the_original_half_width_til
 #[test]
 fn fullscreen_columns_pan_with_the_strip_when_keyboard_and_automation_change_focus() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, unpadded_settings()).unwrap();
     output(&mut server, (1000, 600), 1.);
     let mut client = Client::new(&mut server);
     let a = client.window(&mut server, (100, 80));
@@ -150,7 +157,7 @@ fn fullscreen_columns_pan_with_the_strip_when_keyboard_and_automation_change_foc
 #[test]
 fn shift_h_l_reorder_fullscreen_columns_and_normal_neighbors_without_changing_modes() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, unpadded_settings()).unwrap();
     output(&mut server, (1000, 600), 1.);
     let mut client = Client::new(&mut server);
     let a = client.window(&mut server, (100, 80));
@@ -204,7 +211,7 @@ fn shift_h_l_reorder_fullscreen_columns_and_normal_neighbors_without_changing_mo
 #[test]
 fn default_columns_extend_beyond_the_screen_and_keyboard_and_ipc_focus_reveal_each_window() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, unpadded_settings()).unwrap();
     output(&mut server, (1000, 600), 1.);
     let mut client = Client::new(&mut server);
     let mut windows = Vec::new();
@@ -272,7 +279,7 @@ fn default_columns_extend_beyond_the_screen_and_keyboard_and_ipc_focus_reveal_ea
     );
     let full_width = Settings::parse(
         std::path::Path::new("scrolling.kdl"),
-        "layout { scrolling { column-width 1.0; } }",
+        "layout { padding { top 0; right 0; bottom 0; left 0; }; scrolling { column-width 1.0; } }",
     )
     .unwrap();
     assert!(policy.offer_configuration(&mut server, full_width).unwrap());
@@ -293,7 +300,7 @@ fn default_columns_extend_beyond_the_screen_and_keyboard_and_ipc_focus_reveal_ea
 #[test]
 fn scrolling_drag_resize_and_constraints_change_only_the_chosen_column_and_cancel_cleanly() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, unpadded_settings()).unwrap();
     output(&mut server, (1000, 600), 1.);
     let mut client = Client::new(&mut server);
     let a = client.window(&mut server, (100, 80));
@@ -364,7 +371,7 @@ fn scrolling_drag_resize_and_constraints_change_only_the_chosen_column_and_cance
 #[test]
 fn scrolling_modes_minimization_floating_switch_and_unmapping_preserve_window_lifetimes() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, unpadded_settings()).unwrap();
     output(&mut server, (1000, 600), 1.);
     let mut client = Client::new(&mut server);
     let a = client.window(&mut server, (100, 80));
@@ -417,7 +424,7 @@ fn scrolling_modes_minimization_floating_switch_and_unmapping_preserve_window_li
     }
     assert!(
         policy
-            .offer_configuration(&mut server, Settings::defaults())
+            .offer_configuration(&mut server, unpadded_settings())
             .unwrap()
     );
     assert_eq!(slot(&server, &c).size.w, 496);
@@ -431,7 +438,7 @@ fn scrolling_modes_minimization_floating_switch_and_unmapping_preserve_window_li
 #[test]
 fn scrolling_viewport_moves_transient_branches_with_their_column() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, unpadded_settings()).unwrap();
     output(&mut server, (1000, 600), 1.);
     let mut client = Client::new(&mut server);
     let a = client.window(&mut server, (100, 80));

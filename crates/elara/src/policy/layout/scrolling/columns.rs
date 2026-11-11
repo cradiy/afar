@@ -260,7 +260,11 @@ impl Scrolling {
             LayoutOperation::ToggleFullWidth => {
                 self.normal_column(server, column)?;
                 if !self.columns[column].full_width {
-                    let width = server.output_work_area().unwrap().size.w;
+                    let width = layout
+                        .area(server.output_work_area().unwrap())
+                        .ok_or(LayoutError::ConstraintConflict)?
+                        .size
+                        .w;
                     if self.visible(server, column).any(|mapping| {
                         let window = server.window(mapping.id()).unwrap();
                         let height = window.tiled_geometry().unwrap().size.h;

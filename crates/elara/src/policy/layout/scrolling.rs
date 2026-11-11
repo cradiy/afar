@@ -104,6 +104,13 @@ impl Scrolling {
         if let Some(error) = error {
             return Err(error);
         }
+        if outcome != OperationOutcome::Unchanged
+            && server
+                .output_work_area()
+                .is_some_and(|area| layout.area(area).is_none())
+        {
+            log::warn!("No scrolling area remains after padding; windows retained as floating");
+        }
         if let Some((offset, waiting)) = projection {
             if waiting {
                 return Err(OperationError::Busy.into());
@@ -154,13 +161,24 @@ impl Scrolling {
                 enabled: true,
             });
         }
-        let Some(area) = view.work_area() else {
+        let Some(work_area) = view.work_area() else {
             if request.is_some_and(|(_, enabled)| !enabled) {
                 return Err(OperationError::NoOutput.into());
             }
             return Ok(Projection {
                 placements,
                 offset: self.offset,
+                waiting: false,
+            });
+        };
+        let Some(area) = layout.area(work_area) else {
+            if request.is_some_and(|(_, enabled)| !enabled) {
+                return Err(LayoutError::ConstraintConflict);
+            }
+            placements.extend(without_layout_area(view, request.map(|(target, _)| target)));
+            return Ok(Projection {
+                placements,
+                offset: 0,
                 waiting: false,
             });
         };
@@ -187,7 +205,7 @@ impl Scrolling {
             let sizes = self.sizes(column, &windows, layout, area.size)?;
             let extent = match windows[0].mode() {
                 WindowMode::Normal => sizes[0].w,
-                WindowMode::Maximized => area.size.w,
+                WindowMode::Maximized => work_area.size.w,
                 WindowMode::Fullscreen => output.size.w,
             };
             let mut top = 0;
@@ -218,8 +236,13 @@ impl Scrolling {
                 .any(|(window, _, _)| root.is_some_and(|root| root.id() == window.id()))
         }) {
             let right = *left + i64::from(*extent);
-            if rows[0].0.mode() == WindowMode::Fullscreen {
-                offset = *left + i64::from(area.loc.x) - i64::from(output.loc.x);
+            if rows[0].0.mode() != WindowMode::Normal {
+                let target = if rows[0].0.mode() == WindowMode::Fullscreen {
+                    output
+                } else {
+                    work_area
+                };
+                offset = *left + i64::from(area.loc.x) - i64::from(target.loc.x);
             } else if *left < offset || *extent > area.size.w {
                 offset = *left;
             } else if right > offset + i64::from(area.size.w) {
@@ -262,6 +285,8 @@ impl Scrolling {
                     x,
                     if window.mode() == WindowMode::Fullscreen {
                         output.loc.y
+                    } else if window.mode() == WindowMode::Maximized {
+                        work_area.loc.y
                     } else {
                         area.loc.y
                     },
@@ -402,7 +427,7 @@ impl Scrolling {
         }
         let old_height = self.columns[column].height;
         let old_heights = self.heights.clone();
-        if let Err(error) = self.resize_height(server, column, target, size.h, above) {
+        if let Err(error) = self.resize_height(server, layout, column, target, size.h, above) {
             self.columns[column].full_width = old_full_width;
             self.columns[column].width = old_width;
             self.columns[column].height = old_height;

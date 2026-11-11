@@ -52,6 +52,12 @@ pointer {
 }
 layout {
     default "scrolling"
+    padding {
+        top 8
+        right 8
+        bottom 8
+        left 8
+    }
     scrolling {
         column-width 0.5
         gap 8

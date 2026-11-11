@@ -14,6 +14,35 @@ use crate::{
 mod resize;
 mod scrolling;
 
+impl Layout {
+    pub(super) fn area(
+        self,
+        work_area: Rectangle<i32, Logical>,
+    ) -> Option<Rectangle<i32, Logical>> {
+        let width = work_area
+            .size
+            .w
+            .checked_sub(self.padding.left)?
+            .checked_sub(self.padding.right)?;
+        let height = work_area
+            .size
+            .h
+            .checked_sub(self.padding.top)?
+            .checked_sub(self.padding.bottom)?;
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        Some(Rectangle::new(
+            (
+                work_area.loc.x.checked_add(self.padding.left)?,
+                work_area.loc.y.checked_add(self.padding.top)?,
+            )
+                .into(),
+            (width, height).into(),
+        ))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Progress {
     Applied,
@@ -295,7 +324,15 @@ fn apply(
         return Progress::Commit;
     }
     match result {
-        Ok(_) => {
+        Ok(outcome) => {
+            if outcome != OperationOutcome::Unchanged
+                && layout.selected != LayoutKind::Floating
+                && server
+                    .output_work_area()
+                    .is_some_and(|area| layout.area(area).is_none())
+            {
+                log::warn!("No layout area remains after padding; windows retained as floating");
+            }
             for mapping in conflicts {
                 log::warn!(
                     "Window w{mapping} cannot fit the master-stack arrangement; retained as floating"
@@ -385,7 +422,7 @@ fn plan(
         }
         return Ok(placements);
     }
-    let Some(area) = view
+    let Some(work_area) = view
         .work_area()
         .filter(|area| area.size.w > 0 && area.size.h > 0)
     else {
@@ -394,6 +431,13 @@ fn plan(
         } else {
             Ok(placements)
         };
+    };
+    let Some(area) = layout.area(work_area) else {
+        if request.is_some_and(|(_, enabled)| !enabled) {
+            return Err(LayoutError::ConstraintConflict);
+        }
+        placements.extend(without_layout_area(view, request.map(|(target, _)| target)));
+        return Ok(placements);
     };
     let mut eligible: Vec<_> = view
         .windows()
@@ -486,6 +530,22 @@ fn plan(
         placements.push(WindowPlacement::FloatingOverride { target: view.window(target).unwrap().mapping().unwrap(), enabled: false });
     }
     Ok(placements)
+}
+
+fn without_layout_area(view: &LayoutView<'_>, excluded: Option<&WindowId>) -> Vec<WindowPlacement> {
+    view.windows()
+        .filter(|window| {
+            window.parent().is_none()
+                && window.location().is_some()
+                && !window.is_minimized()
+                && !window.has_floating_override()
+                && !window.is_constraint_floating()
+                && excluded != Some(window.id())
+        })
+        .map(|window| WindowPlacement::ConstraintFloating {
+            target: window.mapping().unwrap(),
+        })
+        .collect()
 }
 
 fn fit(

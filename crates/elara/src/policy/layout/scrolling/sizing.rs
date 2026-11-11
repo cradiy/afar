@@ -127,7 +127,7 @@ impl Scrolling {
     }
 
     pub(super) fn normalize(&mut self, server: &WaylandServer, layout: Layout) {
-        let Some(area) = server.output_work_area() else {
+        let Some(area) = server.output_work_area().and_then(|area| layout.area(area)) else {
             return;
         };
         loop {
@@ -158,6 +158,7 @@ impl Scrolling {
     pub(super) fn resize_height(
         &mut self,
         server: &WaylandServer,
+        layout: Layout,
         column: usize,
         target: &WindowMapping,
         desired: i32,
@@ -172,6 +173,7 @@ impl Scrolling {
             self.columns[column].height = None;
             if server
                 .output_work_area()
+                .and_then(|area| layout.area(area))
                 .is_some_and(|area| desired < area.size.h)
             {
                 self.columns[column].height = Some(desired);

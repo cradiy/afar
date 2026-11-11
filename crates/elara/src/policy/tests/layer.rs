@@ -173,3 +173,84 @@ fn pointer_top_edge_uses_the_physical_output_but_maximizes_inside_the_shell_work
         Some((0, 32).into())
     );
 }
+
+#[test]
+fn padding_is_applied_inside_the_shell_work_area_in_logical_units_for_both_tiled_layouts() {
+    for kind in [
+        crate::config::LayoutKind::Scrolling,
+        crate::config::LayoutKind::MasterStack,
+    ] {
+        let mut server = WaylandServer::new().unwrap();
+        let mut settings = Settings::parse(
+            std::path::Path::new("padding.kdl"),
+            "layout { padding { top 10; right 20; bottom 30; left 40; } }",
+        )
+        .unwrap();
+        settings.layout.selected = kind;
+        let mut policy = DesktopPolicy::new(&mut server, settings).unwrap();
+        output(&mut server, (1250, 750), 1.25);
+        let mut client = Client::new(&mut server);
+        let window = client.window(&mut server, (100, 80));
+        policy.reconcile_windows(&mut server, true);
+        let (server_socket, socket) = UnixStream::pair().unwrap();
+        let identity = server.insert_shell_client(server_socket).unwrap();
+        let mut shell = Client::connected(&mut server, identity, socket);
+        let log = Log::default();
+        shell
+            .connection
+            .display()
+            .get_registry(&shell.queue.handle(), log.clone());
+        shell.sync(&mut server);
+        let surface = shell
+            .probe
+            .compositor
+            .as_ref()
+            .unwrap()
+            .create_surface(&shell.queue.handle(), ());
+        let role = log
+            .lock()
+            .unwrap()
+            .shell
+            .as_ref()
+            .unwrap()
+            .get_layer_surface(
+                &surface,
+                None,
+                shell::Layer::Top,
+                "padding-panel".into(),
+                &shell.queue.handle(),
+                log.clone(),
+            );
+        role.set_size(0, 32);
+        role.set_anchor(layer::Anchor::Top | layer::Anchor::Left | layer::Anchor::Right);
+        role.set_exclusive_zone(32);
+        surface.commit();
+        shell.sync(&mut server);
+        shell.commit(&mut server, &surface, (1000, 32));
+        policy.reconcile_windows(&mut server, true);
+        let width = if kind == crate::config::LayoutKind::Scrolling {
+            466
+        } else {
+            940
+        };
+        let padded = Rectangle::new((40, 42).into(), (width, 528).into());
+        assert_eq!(
+            server.window(&window.id).unwrap().tiled_geometry(),
+            Some(padded)
+        );
+        client.sync(&mut server);
+        client.commit(&mut server, &window.surface, (width, 528));
+        assert_eq!(
+            server.window(&window.id).unwrap().location(),
+            Some(padded.loc)
+        );
+        assert_eq!(server.keyboard_focus(), Some(&window.id));
+        surface.attach(None, 0, 0);
+        surface.commit();
+        shell.sync(&mut server);
+        policy.reconcile_windows(&mut server, true);
+        let tile = server.window(&window.id).unwrap().tiled_geometry().unwrap();
+        assert_eq!(tile.loc, (40, 10).into());
+        assert_eq!(tile.size, (width, 560).into());
+    }
+}

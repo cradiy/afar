@@ -74,6 +74,15 @@ pub(crate) struct Layout {
     pub gap: i32,
     pub column_width: f64,
     pub column_gap: i32,
+    pub padding: Padding,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Padding {
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub left: i32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -138,6 +147,10 @@ impl Settings {
             .children(layout.get("master-stack").unwrap())
             .unwrap();
         let scrolling = reader.children(layout.get("scrolling").unwrap()).unwrap();
+        let mut padding = Padding::default();
+        reader
+            .padding(layout.get("padding").unwrap(), &mut padding)
+            .unwrap();
         let mut settings = Self {
             bindings: BTreeMap::new(),
             steps: Steps {
@@ -175,6 +188,7 @@ impl Settings {
                     .column_ratio(scrolling.get("column-width").unwrap())
                     .unwrap(),
                 column_gap: reader.nonnegative(scrolling.get("gap").unwrap()).unwrap(),
+                padding,
             },
         };
         settings
@@ -253,6 +267,7 @@ impl Settings {
                     for node in children.nodes() {
                         match node.name().value() {
                             "default" => self.layout.selected = reader.layout_kind(node)?,
+                            "padding" => reader.padding(node, &mut self.layout.padding)?,
                             "scrolling" => {
                                 reader.shape(node, 0, &[], true)?;
                                 let parameters = reader.children(node)?;
@@ -442,6 +457,23 @@ impl Reader<'_> {
             "scrolling" => Ok(LayoutKind::Scrolling),
             _ => self.fail(node, "layout must be floating, scrolling or master-stack"),
         }
+    }
+
+    fn padding(&self, node: &KdlNode, padding: &mut Padding) -> Result<(), Error> {
+        self.shape(node, 0, &[], true)?;
+        let children = self.children(node)?;
+        self.unique(children)?;
+        for node in children.nodes() {
+            let target = match node.name().value() {
+                "top" => &mut padding.top,
+                "right" => &mut padding.right,
+                "bottom" => &mut padding.bottom,
+                "left" => &mut padding.left,
+                _ => return self.fail(node, "unknown padding edge"),
+            };
+            *target = self.nonnegative(node)?;
+        }
+        Ok(())
     }
 
     fn column_ratio(&self, node: &KdlNode) -> Result<f64, Error> {
