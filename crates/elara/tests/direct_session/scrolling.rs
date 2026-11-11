@@ -135,6 +135,40 @@ pub(super) fn run(
                 .all(|window| window["geometry"]["width"] == width)
         );
     }
+    for (phase, expected) in [
+        ("SCROLL_FULLSCREEN_ENTER", output_width as i32),
+        ("SCROLL_FULLSCREEN_LEAVE", width),
+    ] {
+        marker(phase);
+        until(connection, queue, state, |state| {
+            state.window_configurations[&extra[3].2.id().protocol_id()].0 == expected
+        });
+        let (_, h, _) = state.window_configurations[&extra[3].2.id().protocol_id()];
+        let buffer = new_buffer(state, qh, expected, h);
+        let tag = if expected == width {
+            0xfec1_0041
+        } else {
+            0xfec1_0040
+        };
+        maximized_move::present(connection, queue, state, qh, &extra[3].0, &buffer.2, tag);
+        buffers.push(buffer);
+        let desktop = control.call("state.get", json!({})).unwrap();
+        let focused = desktop["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|window| window["id"] == handles[5])
+            .unwrap();
+        assert_eq!(focused["geometry"]["width"], expected);
+        assert_eq!(
+            focused["mode"],
+            if expected == width {
+                "normal"
+            } else {
+                "fullscreen"
+            }
+        );
+    }
     marker("SCROLL_ALT_TAB");
     until(connection, queue, state, |state| {
         state.focus == Some(extra[2].0.id().protocol_id())

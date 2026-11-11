@@ -16,6 +16,7 @@ bindings {
     bind "Super+Shift+Down" { layout.move direction="down"; }
     bind "Super+Shift+Up" { layout.move direction="up"; }
     bind "Super+Shift+Right" { layout.move direction="right"; }
+    bind "Super+F" { window.toggle_fullscreen; }
     bind "Super+Shift+F" { window.toggle_fullscreen; }
     bind "Super+M" { window.toggle_maximized; }
     bind "Super+V" { window.toggle_floating; }

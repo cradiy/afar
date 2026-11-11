@@ -13,6 +13,67 @@ fn settle(client: &mut Client, server: &mut WaylandServer, windows: &[&Native]) 
 }
 
 #[test]
+fn super_f_enters_real_fullscreen_and_restores_the_original_half_width_tile() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (100, 80));
+    let b = client.window(&mut server, (100, 80));
+    let c = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&a, &b, &c]);
+    let original = slot(&server, &c);
+    let floating = server.window(&c.id).unwrap().floating_geometry();
+    for fullscreen in [true, false] {
+        chord(&mut server, &mut policy, &[125, 33]);
+        client.sync(&mut server);
+        let states = &client.probe.toplevel_states[&c.top.id().protocol_id()];
+        assert_eq!(
+            states.contains(&(xdg_toplevel::State::Fullscreen as u32)),
+            fullscreen
+        );
+        assert!(!states.contains(&(xdg_toplevel::State::Maximized as u32)));
+        client.commit(
+            &mut server,
+            &c.surface,
+            if fullscreen { (1000, 600) } else { (496, 600) },
+        );
+        policy.reconcile_windows(&mut server, true);
+        assert_eq!(
+            server.window(&c.id).unwrap().mode(),
+            if fullscreen {
+                WindowMode::Fullscreen
+            } else {
+                WindowMode::Normal
+            }
+        );
+        assert_eq!(
+            server.window(&c.id).unwrap().location(),
+            Some(if fullscreen {
+                (0, 0).into()
+            } else {
+                original.loc
+            })
+        );
+        assert_eq!(slot(&server, &a).size.w, 496);
+        assert_eq!(slot(&server, &c), original);
+    }
+    // A second keypress before the first fullscreen buffer arrives still restores the tile.
+    chord(&mut server, &mut policy, &[125, 33]);
+    chord(&mut server, &mut policy, &[125, 33]);
+    client.sync(&mut server);
+    client.commit(&mut server, &c.surface, (1000, 600));
+    client.sync(&mut server);
+    client.commit(&mut server, &c.surface, (496, 600));
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(server.window(&c.id).unwrap().mode(), WindowMode::Normal);
+    assert_eq!(slot(&server, &c), original);
+    assert_eq!(server.window(&c.id).unwrap().floating_geometry(), floating);
+    assert_eq!(server.keyboard_focus(), Some(&c.id));
+}
+
+#[test]
 fn default_columns_extend_beyond_the_screen_and_keyboard_and_ipc_focus_reveal_each_window() {
     let mut server = WaylandServer::new().unwrap();
     let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();

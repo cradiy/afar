@@ -77,6 +77,7 @@ struct Probe {
     shortcuts: Option<manager::ZwpKeyboardShortcutsInhibitManagerV1>,
     inhibition: Vec<bool>,
     sizes: Vec<(i32, i32)>,
+    toplevel_states: HashMap<u32, Vec<u32>>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
@@ -180,7 +181,7 @@ delegate_noop!(Probe: ignore wl_seat::WlSeat);
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Probe {
     fn event(
         probe: &mut Self,
-        _: &xdg_toplevel::XdgToplevel,
+        toplevel: &xdg_toplevel::XdgToplevel,
         event: xdg_toplevel::Event,
         _: &(),
         _: &Connection,
@@ -189,8 +190,22 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Probe {
         if let xdg_toplevel::Event::Close = event {
             probe.closed += 1;
         }
-        if let xdg_toplevel::Event::Configure { width, height, .. } = event {
+        if let xdg_toplevel::Event::Configure {
+            width,
+            height,
+            states,
+        } = event
+        {
             probe.sizes.push((width, height));
+            probe.toplevel_states.insert(
+                toplevel.id().protocol_id(),
+                states
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|bytes| u32::from_ne_bytes(*bytes))
+                    .collect(),
+            );
         }
     }
 }
