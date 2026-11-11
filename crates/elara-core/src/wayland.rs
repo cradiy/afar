@@ -47,6 +47,7 @@ mod activation;
 mod capture;
 mod commit_timing;
 mod data_device;
+mod decoration;
 mod dialog;
 mod dmabuf;
 mod fifo;
@@ -219,6 +220,9 @@ impl WaylandServer {
             x11_ids: HashMap::new(),
             xwm_setup: None,
             xwm_error: None,
+            _decorations: smithay::wayland::shell::xdg::decoration::XdgDecorationState::new::<State>(
+                &display.handle(),
+            ),
             xdg_shell: XdgShellState::new_with_capabilities::<State>(
                 &display.handle(),
                 [
@@ -504,6 +508,7 @@ struct State {
     _alpha_modifier: AlphaModifierState,
     rendering_active: bool,
     xdg_shell: XdgShellState,
+    _decorations: smithay::wayland::shell::xdg::decoration::XdgDecorationState,
     foreign_toplevels: foreign_toplevel::Toplevels,
     xdg_foreign: XdgForeignState,
     _dialogs: smithay::wayland::shell::xdg::dialog::XdgDialogState,

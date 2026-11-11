@@ -68,6 +68,7 @@ struct Probe {
     viewporter: Option<wp_viewporter::WpViewporter>,
     fractional_scale: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     xdg: Option<xdg_wm_base::XdgWmBase>,
+    decorations: Option<wayland_protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     dialogs: Option<xdg_wm_dialog_v1::XdgWmDialogV1>,
     xdg_exporter: Option<zxdg_exporter_v2::ZxdgExporterV2>,
     xdg_importer: Option<zxdg_importer_v2::ZxdgImporterV2>,
@@ -242,6 +243,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
         } = event
         {
             match interface.as_str() {
+                "zxdg_decoration_manager_v1" => {
+                    assert_eq!(version, 1);
+                    state.decorations = Some(registry.bind(name, 1, qh, ()));
+                }
                 "xwayland_shell_v1" => state.xwayland_shell_seen = true,
                 "wl_compositor" => state.compositor = Some(registry.bind(name, 5, qh, ())),
                 "wl_subcompositor" => state.subcompositor = Some(registry.bind(name, 1, qh, ())),

@@ -8,6 +8,7 @@ mod alpha_modifier;
 mod bounds;
 mod capture;
 mod data_device;
+mod decoration;
 mod dialog;
 mod fifo;
 mod foreign_toplevel;
