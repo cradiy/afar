@@ -10,6 +10,9 @@ mod config;
 #[path = "../src/control.rs"]
 #[allow(dead_code)]
 mod control;
+#[path = "../src/launch/mod.rs"]
+#[allow(dead_code, unused_imports)]
+mod launch;
 #[path = "../src/policy/mod.rs"]
 #[allow(dead_code, unused_imports)]
 mod policy;
@@ -59,7 +62,21 @@ mod session {
             crate::config::reload::ReloadSource::new(selection).unwrap(),
             |_, _, _: &mut Session| Ok(()),
         );
+        let launcher = Dispatcher::new(
+            crate::launch::Launcher::new(
+                std::env::temp_dir()
+                    .join(format!("elara-retirement-{}.wayland", std::process::id())),
+                std::env::temp_dir()
+                    .join(format!("elara-retirement-{}.control", std::process::id())),
+            )
+            .unwrap(),
+            |event, _, session: &mut Session| {
+                crate::launch::complete(&session.handle, event, &session.observations)
+            },
+        );
+        handle.register_dispatcher(launcher.clone()).unwrap();
         let session = Session {
+            launcher,
             handle,
             signal: event_loop.get_signal(),
             in_flight: None,

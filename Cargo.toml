@@ -16,6 +16,7 @@ rustix = { version = "1.1.6", features = ["event", "fs", "net", "process", "time
 xcursor = "0.3.11"
 kdl = { version = "6.7.1", default-features = false, features = ["span"] }
 log = "0.4.35"
+nix = { version = "0.31.3", default-features = false, features = ["process", "signal"] }
 env_logger = { version = "0.11.11", default-features = false }
 getrandom = "0.4.3"
 serde = { version = "1.0.228", features = ["derive"] }

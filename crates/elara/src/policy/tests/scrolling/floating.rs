@@ -23,7 +23,7 @@ fn control(
         server.window(&window.id).unwrap().mapping_order().unwrap()
     );
     policy
-        .execute_control(
+        .execute_window_control(
             server,
             elara_control::Invocation {
                 action,

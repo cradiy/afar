@@ -20,6 +20,7 @@ use crate::config::{Pointer, Settings};
 use crate::commands::{self, Command, Shortcut, Shortcuts};
 
 mod control;
+pub(crate) use control::ControlEffect;
 mod layout;
 mod navigation;
 mod switching;
@@ -39,6 +40,7 @@ pub(super) struct DesktopPolicy {
     layout_pending: bool,
     layout: layout::Arrangement,
     tile_drop: Option<(WindowMapping, WindowMoveDrop)>,
+    spawns: std::collections::VecDeque<std::sync::Arc<[String]>>,
 }
 
 impl DesktopPolicy {
@@ -57,6 +59,7 @@ impl DesktopPolicy {
             layout_pending: false,
             layout: layout::Arrangement::default(),
             tile_drop: None,
+            spawns: Default::default(),
         })
     }
 
@@ -468,6 +471,16 @@ impl DesktopPolicy {
         changed |= self.apply_configuration(server)?;
         while let Some(invocation) = self.shortcuts.next(server)? {
             let (operation, target) = match invocation {
+                commands::Invocation::Spawn(argv) => {
+                    match Self::prepare_spawn(server, argv, false) {
+                        Ok(argv) if self.spawns.len() < crate::launch::REQUEST_LIMIT => {
+                            self.spawns.push_back(argv)
+                        }
+                        Ok(_) => log::warn!("Application launch queue is full"),
+                        Err(error) => log::warn!("Application launch rejected: {error:?}"),
+                    }
+                    continue;
+                }
                 commands::Invocation::Window {
                     operation, target, ..
                 } => (operation, target),
@@ -623,6 +636,12 @@ impl DesktopPolicy {
         changed |= self.apply_configuration(server)?;
         changed |= self.reveal_focus(server);
         Ok(changed)
+    }
+}
+
+impl DesktopPolicy {
+    pub fn take_spawn(&mut self) -> Option<std::sync::Arc<[String]>> {
+        self.spawns.pop_front()
     }
 }
 

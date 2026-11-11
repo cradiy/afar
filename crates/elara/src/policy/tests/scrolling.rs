@@ -139,7 +139,9 @@ fn fullscreen_columns_pan_with_the_strip_when_keyboard_and_automation_change_foc
             .clone(),
     )
     .unwrap();
-    policy.execute_control(&mut server, invocation).unwrap();
+    policy
+        .execute_window_control(&mut server, invocation)
+        .unwrap();
     policy.dispatch_shortcuts(&mut server).unwrap();
     assert_eq!(
         (x(&server, &a), x(&server, &b), x(&server, &c)),
@@ -258,7 +260,9 @@ fn default_columns_extend_beyond_the_screen_and_keyboard_and_ipc_focus_reveal_ea
             .clone(),
     )
     .unwrap();
-    policy.execute_control(&mut server, invocation).unwrap();
+    policy
+        .execute_window_control(&mut server, invocation)
+        .unwrap();
     policy.dispatch_shortcuts(&mut server).unwrap();
     assert_eq!(slot(&server, &windows[11]).loc.x, 504);
     assert_eq!(

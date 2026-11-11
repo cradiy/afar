@@ -80,6 +80,12 @@ impl Startup {
 pub(crate) enum Processed {
     Snapshot(Value),
     Mutation(Result<OperationOutcome, Failure>),
+    Spawn(std::sync::Arc<[String]>),
+}
+
+pub(crate) enum Response {
+    Immediate(Value),
+    Spawn(std::sync::Arc<[String]>),
 }
 
 struct ConfigurationCandidate {
@@ -417,7 +423,13 @@ impl Observations {
             .map_err(|error| Failure::new("internal_error", error.to_string()))?;
         Ok(match invocation {
             None => Processed::Snapshot(self.snapshot()),
-            Some(invocation) => Processed::Mutation(policy.execute_control(server, invocation)),
+            Some(invocation) => match policy.execute_control(server, invocation) {
+                Ok(crate::policy::ControlEffect::Window(outcome)) => {
+                    Processed::Mutation(Ok(outcome))
+                }
+                Ok(crate::policy::ControlEffect::Spawn(argv)) => Processed::Spawn(argv),
+                Err(error) => Processed::Mutation(Err(error)),
+            },
         })
     }
 

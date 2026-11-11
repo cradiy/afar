@@ -282,7 +282,7 @@ fn floating_control(
     handle: &str,
     floating: bool,
 ) -> Result<OperationOutcome, elara_control::Failure> {
-    policy.execute_control(
+    policy.execute_window_control(
         server,
         elara_control::Invocation {
             action: elara_control::Action::SetFloating { floating },
@@ -320,7 +320,7 @@ fn super_v_and_explicit_controls_share_floating_override_and_preserve_it_across_
     assert!(server.begin_keyboard_window_interaction(&b.id, KeyboardWindowOperation::Move));
     assert_eq!(
         policy
-            .execute_control(
+            .execute_window_control(
                 &mut server,
                 elara_control::Invocation {
                     action: elara_control::Action::ToggleFloating {},
@@ -395,7 +395,7 @@ fn rejected_rejoins_preserve_the_override_and_remapping_retires_its_previous_lif
     );
     assert_eq!(
         policy
-            .execute_control(
+            .execute_window_control(
                 &mut server,
                 elara_control::Invocation {
                     action: elara_control::Action::ToggleFloating {},
@@ -760,7 +760,7 @@ fn tiled_keyboard_resize_and_automation_share_geometry_and_cancel_without_leakin
         .clone(),
     )
     .unwrap();
-    policy.execute_control(&mut server, invoke).unwrap();
+    policy.execute_window_control(&mut server, invoke).unwrap();
     assert_eq!(slot(&server, &a).size.w, 600);
     assert_eq!(slot(&server, &b).size.w, 400);
     chord(&mut server, &mut policy, &[125, 42, 13]); // Super+plus grows the focused row.

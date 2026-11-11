@@ -7,6 +7,7 @@ mod config;
 mod control;
 mod cursor;
 mod direct;
+mod launch;
 mod policy;
 mod services;
 mod session;

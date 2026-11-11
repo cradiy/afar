@@ -4,7 +4,8 @@ use serde_json::{Map, Value};
 
 use crate::Failure;
 
-pub const ACTIONS: [&str; 16] = [
+pub const ACTIONS: [&str; 17] = [
+    "app.spawn",
     "window.focus",
     "window.close",
     "window.move",
@@ -50,6 +51,12 @@ pub enum Mode {
 #[derive(Debug, Clone, Serialize, Deserialize, Subcommand)]
 #[serde(tag = "action", content = "args", deny_unknown_fields)]
 pub enum Action {
+    #[serde(rename = "app.spawn")]
+    #[command(name = "app.spawn")]
+    Spawn {
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        argv: Vec<String>,
+    },
     #[serde(rename = "layout.toggle_full_width")]
     #[command(name = "layout.toggle_full_width")]
     LayoutToggleFullWidth {},
@@ -156,6 +163,12 @@ impl Invocation {
         };
         let action = serde_json::from_value(Value::Object(params))
             .map_err(|error| Failure::new("invalid_params", error.to_string()))?;
+        if let Action::Spawn { argv } = &action {
+            validate_spawn(argv).map_err(invalid)?;
+            if target.is_some() {
+                return Err(invalid("app.spawn does not accept a window target"));
+            }
+        }
         Ok(Self { action, target })
     }
 
@@ -169,6 +182,16 @@ impl Invocation {
         }
         value
     }
+}
+
+pub fn validate_spawn(argv: &[String]) -> Result<(), &'static str> {
+    if argv.first().is_none_or(|program| program.is_empty()) {
+        return Err("app.spawn requires a nonempty executable");
+    }
+    if argv.iter().any(|argument| argument.contains('\0')) {
+        return Err("app.spawn arguments cannot contain NUL");
+    }
+    Ok(())
 }
 
 fn valid_handle(handle: &str) -> bool {

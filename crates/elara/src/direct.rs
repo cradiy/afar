@@ -57,6 +57,7 @@ enum FailedFrame {
 }
 
 struct Session {
+    launcher: Dispatcher<'static, crate::launch::Launcher, Self>,
     handle: LoopHandle<'static, Self>,
     signal: LoopSignal,
     wayland: Dispatcher<'static, WaylandSource, Self>,
@@ -161,6 +162,7 @@ pub(super) fn run(
         })
         .transpose()?;
     let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP])?;
+    let launcher = crate::launch::Launcher::new(socket.clone(), control_path.clone())?;
     let (seat, seat_source) = SeatSession::new()?;
     let devices = DrmDeviceSource::new(&seat.seat())?;
     if !devices.device_list().any(|(id, _)| id == target.dev_id()) {
@@ -173,6 +175,10 @@ pub(super) fn run(
     }
     let mut event_loop = EventLoop::<Session>::try_new()?;
     let handle = event_loop.handle();
+    let launcher = Dispatcher::new(launcher, |event, _, session: &mut Session| {
+        crate::launch::complete(&session.handle, event, &session.observations)
+    });
+    handle.register_dispatcher(launcher.clone())?;
     let control_token = control.register(
         &handle,
         elara_control::Backend::Direct,
@@ -189,11 +195,18 @@ pub(super) fn run(
                     XWaylandEvent::Ready {
                         display,
                         xauthority,
-                    } => log::info!(
-                        "XWayland ready: DISPLAY={display} XAUTHORITY={}",
-                        xauthority.display()
-                    ),
+                    } => {
+                        log::info!(
+                            "XWayland ready: DISPLAY={display} XAUTHORITY={}",
+                            xauthority.display()
+                        );
+                        session
+                            .launcher
+                            .as_source_mut()
+                            .set_xwayland(Some((display, xauthority)));
+                    }
                     XWaylandEvent::Exited { status, reason } => {
+                        session.launcher.as_source_mut().set_xwayland(None);
                         log::info!("XWayland exited: {status} ({reason:?})")
                     }
                 }
@@ -224,6 +237,7 @@ pub(super) fn run(
     observations.configuration_requested(configuration.as_source_ref().generation(), &policy, None);
     handle.register_dispatcher(configuration.clone())?;
     let mut session = Session {
+        launcher,
         handle: handle.clone(),
         signal: event_loop.get_signal(),
         wayland,
@@ -444,6 +458,15 @@ pub(super) fn run(
 }
 
 impl Session {
+    fn launch_shortcuts(&mut self) -> io::Result<()> {
+        let launcher = self.launcher.clone();
+        let mut launcher = launcher.as_source_mut();
+        while let Some(argv) = self.policy.take_spawn() {
+            launcher.request(argv, None)?;
+        }
+        Ok(())
+    }
+
     fn publish_control(&mut self) -> io::Result<()> {
         let source = self.wayland.clone();
         let mut source = source.as_source_mut();
@@ -474,10 +497,19 @@ impl Session {
             }
             return Ok(());
         }
-        responder.respond(self.control_request(request))
+        match self.control_request(request) {
+            Ok(crate::control::Response::Immediate(value)) => responder.respond(Ok(value)),
+            Ok(crate::control::Response::Spawn(argv)) => {
+                self.launcher.as_source_mut().request(argv, Some(responder))
+            }
+            Err(error) => responder.respond(Err(error)),
+        }
     }
 
-    fn control_request(&mut self, request: elara_control::Request) -> elara_control::Reply {
+    fn control_request(
+        &mut self,
+        request: elara_control::Request,
+    ) -> std::result::Result<crate::control::Response, elara_control::Failure> {
         let source = self.wayland.clone();
         let mut source = source.as_source_mut();
         let server = source.server_mut();
@@ -488,7 +520,12 @@ impl Session {
                 .begin(request, server, &mut self.policy, &configuration)?
         };
         let result = match processed {
-            crate::control::Processed::Snapshot(snapshot) => return Ok(snapshot),
+            crate::control::Processed::Snapshot(snapshot) => {
+                return Ok(crate::control::Response::Immediate(snapshot));
+            }
+            crate::control::Processed::Spawn(argv) => {
+                return Ok(crate::control::Response::Spawn(argv));
+            }
             crate::control::Processed::Mutation(result) => result,
         };
         let output = server.take_output_update();
@@ -504,7 +541,9 @@ impl Session {
             self.fail(error.into());
             return Err(elara_control::Failure::new("internal_error", message));
         }
-        self.observations.finish(result)
+        self.observations
+            .finish(result)
+            .map(crate::control::Response::Immediate)
     }
 
     fn close(&mut self) {
@@ -575,6 +614,7 @@ impl Session {
             self.policy.reconcile_windows(server, self.active);
         }
         let commands = self.policy.dispatch_shortcuts(server)?;
+        self.launch_shortcuts()?;
         if commands {
             self.policy.recover_windows(server);
         }

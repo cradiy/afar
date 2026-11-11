@@ -29,8 +29,9 @@ pub(crate) struct Startup {
 pub const DEFAULT: &str = include_str!("default.kdl");
 const MAX_FILE_SIZE: u64 = 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Action {
+    Spawn(std::sync::Arc<[String]>),
     Window(Shortcut),
     Cycle { previous: bool },
     Switch { previous: bool },
@@ -602,6 +603,21 @@ impl Reader<'_> {
     fn action(&self, node: &KdlNode) -> Result<Action, Error> {
         let window = |operation| Ok(Action::Window(operation));
         match node.name().value() {
+            "app.spawn" => {
+                self.shape(node, node.entries().len(), &[], false)?;
+                let argv: Vec<_> =
+                    node.entries()
+                        .iter()
+                        .map(|entry| {
+                            entry.value().as_string().map(String::from).ok_or_else(|| {
+                                self.error(node, "app.spawn arguments must be strings")
+                            })
+                        })
+                        .collect::<Result<_, _>>()?;
+                elara_control::validate_spawn(&argv)
+                    .map_err(|message| self.error(node, message))?;
+                Ok(Action::Spawn(argv.into()))
+            }
             "window.close"
             | "window.minimize"
             | "window.toggle_fullscreen"

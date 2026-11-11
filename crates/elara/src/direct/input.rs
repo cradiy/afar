@@ -180,6 +180,7 @@ impl Session {
             crate::policy::focus_touch,
         );
         let commands = self.policy.dispatch_shortcuts(server)?;
+        self.launch_shortcuts()?;
         if commands
             || matches!(
                 event,

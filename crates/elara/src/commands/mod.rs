@@ -122,6 +122,7 @@ pub(super) enum Shortcut {
 
 #[derive(Clone)]
 pub(super) enum Invocation {
+    Spawn(std::sync::Arc<[String]>),
     Window {
         operation: Shortcut,
         target: WindowId,
@@ -225,20 +226,21 @@ impl Shortcuts {
             if inhibited && *action != Action::Window(Shortcut::ReleasePointer) {
                 return KeyboardAction::Forward;
             }
-            let invocation = match *action {
+            let invocation = match action {
+                Action::Spawn(argv) => Invocation::Spawn(argv.clone()),
                 Action::Window(operation) => {
                     let Some(target) = target else {
                         return KeyboardAction::Forward;
                     };
                     Invocation::Window {
-                        operation,
+                        operation: *operation,
                         target: target.clone(),
                         key: symbol.raw_code(),
                     }
                 }
                 Action::Cycle { previous } => Invocation::Cycle {
                     origin: target.cloned(),
-                    previous,
+                    previous: *previous,
                 },
                 Action::Switch { previous } => {
                     if !active_switch.get() {
@@ -246,7 +248,7 @@ impl Shortcuts {
                     }
                     Invocation::Switch {
                         origin: target.cloned(),
-                        previous,
+                        previous: *previous,
                     }
                 }
                 Action::ToggleInhibition => unreachable!(),

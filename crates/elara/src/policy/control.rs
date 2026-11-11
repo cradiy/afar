@@ -7,6 +7,12 @@ use smithay::utils::{Logical, Point, Rectangle, Size};
 
 use super::{DesktopPolicy, reachable_position, switching};
 
+#[derive(Debug)]
+pub(crate) enum ControlEffect {
+    Window(OperationOutcome),
+    Spawn(std::sync::Arc<[String]>),
+}
+
 fn failure(error: OperationError) -> Failure {
     let code = match error {
         OperationError::Locked => "locked",
@@ -33,6 +39,36 @@ fn layout_failure(error: LayoutError) -> Failure {
 
 impl DesktopPolicy {
     pub(crate) fn execute_control(
+        &mut self,
+        server: &mut WaylandServer,
+        invocation: Invocation,
+    ) -> Result<ControlEffect, Failure> {
+        if let Action::Spawn { argv } = invocation.action {
+            return Self::prepare_spawn(server, argv.into(), invocation.target.is_some())
+                .map(ControlEffect::Spawn);
+        }
+        self.execute_window_control(server, invocation)
+            .map(ControlEffect::Window)
+    }
+
+    pub(super) fn prepare_spawn(
+        server: &WaylandServer,
+        argv: std::sync::Arc<[String]>,
+        has_target: bool,
+    ) -> Result<std::sync::Arc<[String]>, Failure> {
+        if server.session_locked() {
+            return Err(failure(OperationError::Locked));
+        }
+        if has_target {
+            return Err(Failure::new(
+                "invalid_params",
+                "app.spawn does not accept a window target",
+            ));
+        }
+        Ok(argv)
+    }
+
+    pub(super) fn execute_window_control(
         &mut self,
         server: &mut WaylandServer,
         invocation: Invocation,
@@ -74,6 +110,9 @@ impl DesktopPolicy {
             };
         };
         let operation = match invocation.action {
+            Action::Spawn { .. } => {
+                unreachable!("application launch does not resolve a window target")
+            }
             Action::LayoutToggleFullWidth {} => {
                 return self
                     .request_layout(

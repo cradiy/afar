@@ -44,6 +44,7 @@ enum FailedFrame {
 }
 
 struct Session {
+    launcher: Dispatcher<'static, crate::launch::Launcher, Self>,
     handle: LoopHandle<'static, Self>,
     signal: LoopSignal,
     in_flight: Option<RegistrationToken>,
@@ -108,6 +109,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
         .transpose()?;
     // The service has its original signal mask; graphics workers inherit ours.
     let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP])?;
+    let launcher = crate::launch::Launcher::new(socket.clone(), control_path.clone())?;
     let (mut output, events) = NestedOutput::new(
         WindowAttributes::default()
             .with_title("Elara")
@@ -153,6 +155,10 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
     }
     let mut event_loop = EventLoop::<Session>::try_new()?;
     let handle = event_loop.handle();
+    let launcher = Dispatcher::new(launcher, |event, _, session: &mut Session| {
+        crate::launch::complete(&session.handle, event, &session.observations)
+    });
+    handle.register_dispatcher(launcher.clone())?;
     let control_token = control.register(
         &handle,
         elara_control::Backend::Nested,
@@ -197,11 +203,18 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
                     XWaylandEvent::Ready {
                         display,
                         xauthority,
-                    } => log::info!(
-                        "XWayland ready: DISPLAY={display} XAUTHORITY={}",
-                        xauthority.display()
-                    ),
+                    } => {
+                        log::info!(
+                            "XWayland ready: DISPLAY={display} XAUTHORITY={}",
+                            xauthority.display()
+                        );
+                        session
+                            .launcher
+                            .as_source_mut()
+                            .set_xwayland(Some((display, xauthority)));
+                    }
                     XWaylandEvent::Exited { status, reason } => {
+                        session.launcher.as_source_mut().set_xwayland(None);
                         log::info!("XWayland exited: {status} ({reason:?})")
                     }
                 }
@@ -217,6 +230,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
                 .reconcile_windows(server, session.host_focused);
         }
         let commands = session.policy.dispatch_shortcuts(server)?;
+        session.launch_shortcuts()?;
         if commands {
             session.policy.recover_windows(server);
         }
@@ -237,7 +251,9 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
                 let source = session.wayland.clone();
                 let mut source = source.as_source_mut();
                 let server = source.server_mut();
-                if session.policy.dispatch_shortcuts(server)? {
+                let commands = session.policy.dispatch_shortcuts(server)?;
+                session.launch_shortcuts()?;
+                if commands {
                     session.policy.recover_windows(server);
                     session.apply_cursor(server);
                     session.redraw();
@@ -288,6 +304,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
     observations.configuration_requested(configuration.as_source_ref().generation(), &policy, None);
     handle.register_dispatcher(configuration.clone())?;
     let mut session = Session {
+        launcher,
         handle,
         signal: event_loop.get_signal(),
         in_flight: None,
@@ -346,6 +363,15 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
 }
 
 impl Session {
+    fn launch_shortcuts(&mut self) -> io::Result<()> {
+        let launcher = self.launcher.clone();
+        let mut launcher = launcher.as_source_mut();
+        while let Some(argv) = self.policy.take_spawn() {
+            launcher.request(argv, None)?;
+        }
+        Ok(())
+    }
+
     fn publish_control(&mut self) -> io::Result<()> {
         let source = self.wayland.clone();
         let mut source = source.as_source_mut();
@@ -376,10 +402,19 @@ impl Session {
             }
             return Ok(());
         }
-        responder.respond(self.control_request(request))
+        match self.control_request(request) {
+            Ok(crate::control::Response::Immediate(value)) => responder.respond(Ok(value)),
+            Ok(crate::control::Response::Spawn(argv)) => {
+                self.launcher.as_source_mut().request(argv, Some(responder))
+            }
+            Err(error) => responder.respond(Err(error)),
+        }
     }
 
-    fn control_request(&mut self, request: elara_control::Request) -> elara_control::Reply {
+    fn control_request(
+        &mut self,
+        request: elara_control::Request,
+    ) -> std::result::Result<crate::control::Response, elara_control::Failure> {
         let source = self.wayland.clone();
         let mut source = source.as_source_mut();
         let server = source.server_mut();
@@ -390,7 +425,12 @@ impl Session {
                 .begin(request, server, &mut self.policy, &configuration)?
         };
         let result = match processed {
-            crate::control::Processed::Snapshot(snapshot) => return Ok(snapshot),
+            crate::control::Processed::Snapshot(snapshot) => {
+                return Ok(crate::control::Response::Immediate(snapshot));
+            }
+            crate::control::Processed::Spawn(argv) => {
+                return Ok(crate::control::Response::Spawn(argv));
+            }
             crate::control::Processed::Mutation(result) => result,
         };
         let settle = (|| -> Result<()> {
@@ -398,6 +438,7 @@ impl Session {
                 self.policy.reconcile_windows(server, self.host_focused);
             }
             self.policy.dispatch_shortcuts(server)?;
+            self.launch_shortcuts()?;
             self.policy.recover_windows(server);
             if server.take_output_update() {
                 self.apply_cursor(server);
@@ -418,7 +459,9 @@ impl Session {
             self.fail(error.into());
             return Err(elara_control::Failure::new("internal_error", message));
         }
-        self.observations.finish(result)
+        self.observations
+            .finish(result)
+            .map(crate::control::Response::Immediate)
     }
 
     fn redraw(&mut self) {
@@ -486,6 +529,10 @@ impl Session {
                     return;
                 }
             };
+            if let Err(error) = self.launch_shortcuts() {
+                self.fail(error.into());
+                return;
+            }
             if !consumed {
                 server.handle_pointer_event(&event, (0, 0).into(), geometry.scale);
             }

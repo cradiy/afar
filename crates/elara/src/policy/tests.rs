@@ -60,6 +60,7 @@ mod pointer;
 mod repeat;
 mod resizing;
 mod scrolling;
+mod spawn;
 mod switching;
 mod top_edge;
 

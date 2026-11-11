@@ -92,3 +92,34 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawn_cli_passes_program_options_and_whitespace_as_literal_arguments() {
+        let args = Arguments::try_parse_from([
+            "elara-ctl",
+            "command",
+            "app.spawn",
+            "test-app",
+            "--title",
+            "two words",
+            "$(touch marker)",
+        ])
+        .unwrap();
+        let Command::Execute {
+            target,
+            action: Action::Spawn { argv },
+        } = args.command
+        else {
+            panic!("expected spawn command")
+        };
+        assert!(target.is_none());
+        assert_eq!(
+            argv,
+            ["test-app", "--title", "two words", "$(touch marker)"]
+        );
+    }
+}

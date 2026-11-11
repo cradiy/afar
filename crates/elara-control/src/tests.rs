@@ -592,3 +592,25 @@ fn deferred_replies_preserve_correlation_limits_half_close_and_connection_retire
     // Completion after rejection/disconnect must not resurrect a retired socket.
     pending.pop().unwrap().respond(Ok(json!(true))).unwrap();
 }
+
+#[test]
+fn spawn_contract_preserves_argument_vectors_and_rejects_invalid_programs_and_window_targets() {
+    let value = json!({"action":"app.spawn","args":{"argv":["a program","two words","$(touch marker)","", "--flag"]}});
+    let invocation = crate::Invocation::parse(value.as_object().unwrap().clone()).unwrap();
+    assert_eq!(invocation.params(), value);
+    for params in [
+        json!({"action":"app.spawn","args":{"argv":[]}}),
+        json!({"action":"app.spawn","args":{"argv":[""]}}),
+        json!({"action":"app.spawn","args":{"argv":["app","bad\u{0}argument"]}}),
+        json!({"action":"app.spawn","args":{"argv":["app",1]}}),
+        json!({"action":"app.spawn","args":{"argv":["app"]},"target":"focused"}),
+        json!({"action":"app.spawn","args":{"argv":["app"]},"target":"w1"}),
+    ] {
+        assert_eq!(
+            crate::Invocation::parse(params.as_object().unwrap().clone())
+                .unwrap_err()
+                .code,
+            "invalid_params"
+        );
+    }
+}

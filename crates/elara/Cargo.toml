@@ -28,6 +28,7 @@ smithay.workspace = true
 xcursor.workspace = true
 kdl.workspace = true
 log.workspace = true
+nix.workspace = true
 env_logger.workspace = true
 
 [dev-dependencies]

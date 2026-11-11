@@ -394,6 +394,7 @@ dependencies = [
  "env_logger",
  "kdl",
  "log",
+ "nix",
  "rustix 1.1.6",
  "smithay",
  "tempfile",

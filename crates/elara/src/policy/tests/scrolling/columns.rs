@@ -22,7 +22,7 @@ fn invoke(
         .clone(),
     )
     .unwrap();
-    policy.execute_control(server, invocation)
+    policy.execute_window_control(server, invocation)
 }
 
 fn toggle_full_width(
@@ -30,7 +30,7 @@ fn toggle_full_width(
     server: &mut WaylandServer,
     window: &Native,
 ) -> Result<OperationOutcome, elara_control::Failure> {
-    policy.execute_control(
+    policy.execute_window_control(
         server,
         elara_control::Invocation {
             action: elara_control::Action::LayoutToggleFullWidth {},
