@@ -113,6 +113,15 @@ impl DesktopPolicy {
             Action::Spawn { .. } => {
                 unreachable!("application launch does not resolve a window target")
             }
+            Action::LayoutCenterColumn {} => {
+                return self
+                    .request_layout(
+                        server,
+                        &target,
+                        super::layout::LayoutOperation::CenterColumn,
+                    )
+                    .map_err(layout_failure);
+            }
             Action::LayoutCycleWidth {} => {
                 return self
                     .request_layout(server, &target, super::layout::LayoutOperation::CycleWidth)

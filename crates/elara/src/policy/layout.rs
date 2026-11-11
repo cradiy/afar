@@ -57,6 +57,7 @@ pub(super) enum LayoutOperation {
     Split(elara_control::HorizontalDirection),
     ToggleFullWidth,
     CycleWidth,
+    CenterColumn,
 }
 
 #[derive(Default)]
@@ -189,6 +190,7 @@ impl Arrangement {
             &self.adjustments.weights,
         );
         if progress == Progress::Applied {
+            self.scrolling.clear_center();
             self.adjustments.configuration_applied(layout);
         }
         progress

@@ -657,6 +657,7 @@ impl Reader<'_> {
             | "window.toggle_floating"
             | "window.begin_move"
             | "window.begin_resize"
+            | "layout.center_column"
             | "layout.cycle_width"
             | "layout.toggle_full_width"
             | "pointer.release"
@@ -665,6 +666,7 @@ impl Reader<'_> {
                 match node.name().value() {
                     "window.close" => window(Shortcut::Close),
                     "window.minimize" => window(Shortcut::Minimize),
+                    "layout.center_column" => window(Shortcut::CenterColumn),
                     "layout.cycle_width" => window(Shortcut::CycleWidth),
                     "layout.toggle_full_width" => window(Shortcut::ToggleFullWidth),
                     "window.toggle_floating" => window(Shortcut::ToggleFloating),

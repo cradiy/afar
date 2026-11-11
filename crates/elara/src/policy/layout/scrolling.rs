@@ -42,9 +42,16 @@ struct ReturnSlot {
     size: Size<i32, Logical>,
 }
 
+#[derive(Clone, Copy)]
+struct Centered {
+    column: u64,
+    focus_column: Option<u64>,
+}
+
 #[derive(Default)]
 pub(super) struct Scrolling {
     offset: i64,
+    centered: Option<Centered>,
     focused: Option<WindowMapping>,
     configured_width: Option<f64>,
     columns: Vec<Column>,
@@ -64,10 +71,26 @@ struct Resize {
 struct Projection {
     placements: Vec<WindowPlacement>,
     offset: i64,
+    centered: Option<Centered>,
     waiting: bool,
 }
 
 impl Scrolling {
+    pub(super) fn clear_center(&mut self) {
+        self.centered = None;
+    }
+
+    fn focused_column(&self, server: &WaylandServer) -> Option<u64> {
+        let mut root = server.keyboard_focus().and_then(|id| server.window(id))?;
+        while let Some(parent) = root.parent() {
+            root = server.window(parent).unwrap();
+        }
+        let (column, _) = self.position(root.id())?;
+        self.visible(server, column)
+            .any(|mapping| mapping.id() == root.id())
+            .then_some(self.columns[column].id)
+    }
+
     pub(super) fn focus_changed(&self, server: &WaylandServer) -> bool {
         self.focused != focused_mapping(server)
     }
@@ -103,7 +126,7 @@ impl Scrolling {
                     } else {
                         plan.placements
                     };
-                    projection = Some((plan.offset, plan.waiting));
+                    projection = Some((plan.offset, plan.waiting, plan.centered));
                     placements
                 }
                 Err(failure) => {
@@ -126,7 +149,7 @@ impl Scrolling {
         {
             log::warn!("No scrolling area remains after padding; windows retained as floating");
         }
-        if let Some((offset, waiting)) = projection {
+        if let Some((offset, waiting, centered)) = projection {
             if waiting {
                 return Err(OperationError::Busy.into());
             }
@@ -135,6 +158,7 @@ impl Scrolling {
                 log::info!(target: "elara::layout", "Scrolling focus={focused:?} viewport_offset={offset}");
             }
             self.offset = offset;
+            self.centered = centered;
             if let Some(focused) = &focused
                 && let Some((column, _)) = self.position(focused.id())
             {
@@ -183,6 +207,7 @@ impl Scrolling {
             return Ok(Projection {
                 placements,
                 offset: self.offset,
+                centered: None,
                 waiting: false,
             });
         };
@@ -194,6 +219,7 @@ impl Scrolling {
             return Ok(Projection {
                 placements,
                 offset: 0,
+                centered: None,
                 waiting: false,
             });
         };
@@ -235,7 +261,7 @@ impl Scrolling {
                     row
                 })
                 .collect();
-            columns.push((rows, x, extent));
+            columns.push((column.id, rows, x, extent));
             x += i64::from(extent) + i64::from(layout.column_gap);
         }
         let total = (x - i64::from(layout.column_gap)).max(0);
@@ -248,24 +274,42 @@ impl Scrolling {
         {
             root = view.window(parent);
         }
-        if let Some((rows, left, extent)) = columns.iter().find(|(rows, _, _)| {
+        let focused = columns.iter().find(|(_, rows, _, _)| {
             rows.iter()
                 .any(|(window, _, _)| root.is_some_and(|root| root.id() == window.id()))
-        }) {
-            let right = *left + i64::from(*extent);
-            if rows[0].0.mode() != WindowMode::Normal {
-                let target = if rows[0].0.mode() == WindowMode::Fullscreen {
-                    output
-                } else {
-                    work_area
-                };
-                offset = *left + i64::from(area.loc.x) - i64::from(target.loc.x);
-            } else if *left < offset || *extent > area.size.w {
-                offset = *left;
-            } else if right > offset + i64::from(area.size.w) {
-                offset = right - i64::from(area.size.w);
+        });
+        let centered = self
+            .centered
+            .filter(|centered| centered.focus_column == focused.map(|(id, _, _, _)| *id));
+        let center = centered.and_then(|centered| {
+            columns.iter().find(|(id, rows, _, _)| {
+                *id == centered.column
+                    && rows.iter().all(|(window, _, _)| {
+                        window.mode() == WindowMode::Normal && !window.is_changing_mode()
+                    })
+            })
+        });
+        let centered = if let Some((_, _, left, extent)) = center {
+            offset = *left - (i64::from(area.size.w) - i64::from(*extent)).max(0) / 2;
+            centered
+        } else {
+            if let Some((_, rows, left, extent)) = focused {
+                let right = *left + i64::from(*extent);
+                if rows[0].0.mode() != WindowMode::Normal {
+                    let target = if rows[0].0.mode() == WindowMode::Fullscreen {
+                        output
+                    } else {
+                        work_area
+                    };
+                    offset = *left + i64::from(area.loc.x) - i64::from(target.loc.x);
+                } else if *left < offset || *extent > area.size.w {
+                    offset = *left;
+                } else if right > offset + i64::from(area.size.w) {
+                    offset = right - i64::from(area.size.w);
+                }
             }
-        }
+            None
+        };
         let mut branches: HashMap<&WindowId, Vec<&Window>> = HashMap::new();
         for child in view.windows().filter(|child| {
             child.parent().is_some()
@@ -285,7 +329,7 @@ impl Scrolling {
             }
         }
         let mut waiting = false;
-        for (rows, left, extent) in &columns {
+        for (_, rows, left, extent) in &columns {
             for (window, top, size) in rows {
                 // Content coordinates remain wide; only far-offscreen scene positions saturate.
                 let x = (i64::from(area.loc.x) + left - offset).clamp(
@@ -369,6 +413,7 @@ impl Scrolling {
         Ok(Projection {
             placements,
             offset,
+            centered,
             waiting,
         })
     }

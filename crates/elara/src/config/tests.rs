@@ -50,6 +50,7 @@ fn invalid_kdl_and_semantic_errors_reject_the_complete_candidate_with_locations(
         "layout { scrolling { width-presets 0.7 0.3; } }",
         "layout { scrolling { width-presets 0.5 extra=0.7; } }",
         "bindings { bind \"Super+R\" { layout.cycle_width step=1; } }",
+        "bindings { bind \"Super+C\" { layout.center_column target=1; } }",
         "layout { scrolling { column-width 0.0; } }",
         "layout { scrolling { column-width 1.1; } }",
         "layout { scrolling { column-width #inf; } }",

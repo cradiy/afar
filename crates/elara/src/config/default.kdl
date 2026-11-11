@@ -27,6 +27,7 @@ bindings {
     bind "Super+bracketright" { layout.join direction="right"; }
     bind "Super+Ctrl+bracketleft" { layout.split direction="left"; }
     bind "Super+Ctrl+bracketright" { layout.split direction="right"; }
+    bind "Super+C" { layout.center_column; }
     bind "Super+R" { layout.cycle_width; }
     bind "Super+F" { layout.toggle_full_width; }
     bind "Super+Shift+F" { window.toggle_fullscreen; }

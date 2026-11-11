@@ -298,7 +298,18 @@ impl Scrolling {
         let (column, row) = self.position(source).ok_or(OperationError::Unsupported)?;
         let previous = self.columns.clone();
         let heights = self.heights.clone();
+        let centered = self.centered;
         match operation {
+            LayoutOperation::CenterColumn => {
+                self.normal_column(server, column)?;
+                layout
+                    .area(server.output_work_area().unwrap())
+                    .ok_or(LayoutError::ConstraintConflict)?;
+                self.centered = Some(Centered {
+                    column: self.columns[column].id,
+                    focus_column: self.focused_column(server),
+                });
+            }
             LayoutOperation::CycleWidth => {
                 self.normal_column(server, column)?;
                 let area = layout
@@ -398,6 +409,7 @@ impl Scrolling {
             Err(error) => {
                 self.columns = previous;
                 self.heights = heights;
+                self.centered = centered;
                 Err(error)
             }
         }
