@@ -577,14 +577,12 @@ impl DesktopPolicy {
                     }
                 }
                 Shortcut::Reorder(direction) => {
-                    if let Some(other) = navigation::tiled_target(server, &target, direction) {
-                        changed |= self.layout.swap(
-                            server,
-                            self.settings.borrow().layout,
-                            &target,
-                            &other,
-                        );
-                    }
+                    changed |= self.layout.move_window(
+                        server,
+                        self.settings.borrow().layout,
+                        &target,
+                        direction,
+                    );
                 }
                 Shortcut::ReleasePointer => {
                     changed |= commands::execute(server, Command::ReleasePointer(target));

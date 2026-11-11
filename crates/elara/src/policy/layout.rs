@@ -6,7 +6,10 @@ use elara_core::wayland::{
 };
 use smithay::utils::{Logical, Rectangle};
 
-use crate::config::{Layout, LayoutKind};
+use crate::{
+    commands::Direction,
+    config::{Layout, LayoutKind},
+};
 
 mod resize;
 mod scrolling;
@@ -27,6 +30,49 @@ pub(super) struct Arrangement {
 }
 
 impl Arrangement {
+    pub(super) fn move_window(
+        &mut self,
+        server: &mut WaylandServer,
+        layout: Layout,
+        source: &WindowId,
+        direction: Direction,
+    ) -> bool {
+        let target = if layout.selected == LayoutKind::Scrolling {
+            if server.keyboard_focus_target(source).as_ref() != Some(source) {
+                return false;
+            }
+            self.refresh(server);
+            let Some(index) = self.order.iter().position(|mapping| mapping.id() == source) else {
+                return false;
+            };
+            self.order
+                .iter()
+                .enumerate()
+                .filter(|(other, mapping)| {
+                    let ahead = match direction {
+                        Direction::Left => *other < index,
+                        Direction::Right => *other > index,
+                        Direction::Up | Direction::Down => false,
+                    };
+                    ahead
+                        && server.window(mapping.id()).is_some_and(|window| {
+                            window.tiled_geometry().is_some()
+                                && !window.is_minimized()
+                                && window.parent().is_none()
+                        })
+                })
+                .min_by_key(|(other, _)| other.abs_diff(index))
+                .map(|(_, mapping)| mapping.id().clone())
+        } else {
+            super::navigation::tiled_target(server, source, direction)
+        };
+        let changed = target
+            .as_ref()
+            .is_some_and(|target| self.swap(server, layout, source, target));
+        log::info!(target: "elara::layout", "Layout move source={source:?} direction={direction:?} neighbor={target:?} applied={changed}");
+        changed
+    }
+
     fn refresh(&mut self, server: &WaylandServer) {
         self.adjustments.retain(server);
         self.order.retain(|mapping| {
@@ -125,7 +171,8 @@ impl Arrangement {
             server.window(id).is_some_and(|window| {
                 window.tiled_geometry().is_some()
                     && !window.is_minimized()
-                    && window.mode() == WindowMode::Normal
+                    && (window.mode() == WindowMode::Normal
+                        || layout.selected == LayoutKind::Scrolling)
                     && !window.is_changing_mode()
             })
         };

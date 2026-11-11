@@ -226,6 +226,52 @@ pub(super) fn run(
                     .unwrap()["geometry"]["x"],
                 0
             );
+            for (phase, left, right, tag) in [
+                (
+                    "SCROLL_FULLSCREEN_REORDER_LEFT",
+                    &handles[5],
+                    &handles[4],
+                    0xfec1_0053,
+                ),
+                (
+                    "SCROLL_FULLSCREEN_REORDER_RIGHT",
+                    &handles[4],
+                    &handles[5],
+                    0xfec1_0054,
+                ),
+            ] {
+                marker(phase);
+                until(connection, queue, state, |_| {
+                    let desktop = control.call("state.get", json!({})).unwrap();
+                    let windows = desktop["windows"].as_array().unwrap();
+                    let x = |id: &elara_control::Value| {
+                        windows.iter().find(|window| window["id"] == *id).unwrap()["geometry"]["x"]
+                            .as_i64()
+                            .unwrap()
+                    };
+                    x(left) < x(right)
+                });
+                maximized_move::present(
+                    connection,
+                    queue,
+                    state,
+                    qh,
+                    &extra[3].0,
+                    &buffers.last().unwrap().2,
+                    tag,
+                );
+                let moved = control.call("state.get", json!({})).unwrap();
+                assert_eq!(moved["focused_window"], handles[5]);
+                let full = moved["windows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|window| window["id"] == handles[5])
+                    .unwrap();
+                assert_eq!(full["mode"], "fullscreen");
+                assert_eq!(full["geometry"]["x"], 0);
+                assert_eq!(full["geometry"]["width"], output_width);
+            }
         }
     }
     marker("SCROLL_ALT_TAB");
@@ -271,7 +317,7 @@ pub(super) fn run(
         pool.destroy();
     }
     println!(
-        "native session: six scrolling columns retain their width, translate together when physical focus leaves fullscreen, present the focused neighbor, and return to fullscreen before restoring the normal tile"
+        "native session: six scrolling columns retain their width, pan with focus, and present fullscreen Super-Shift-H/L reordering while preserving focus and mode before restoring the normal tile"
     );
 }
 

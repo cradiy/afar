@@ -146,6 +146,60 @@ fn fullscreen_columns_pan_with_the_strip_when_keyboard_and_automation_change_foc
 }
 
 #[test]
+fn shift_h_l_reorder_fullscreen_columns_and_normal_neighbors_without_changing_modes() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (100, 80));
+    let b = client.window(&mut server, (100, 80));
+    let c = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&a, &b, &c]);
+    let floating = server.window(&b.id).unwrap().floating_geometry();
+    chord(&mut server, &mut policy, &[125, 35]);
+    let original = [slot(&server, &a), slot(&server, &b), slot(&server, &c)];
+    chord(&mut server, &mut policy, &[125, 33]);
+    chord(&mut server, &mut policy, &[125, 42, 35]);
+    assert_eq!(
+        [slot(&server, &a), slot(&server, &b), slot(&server, &c)],
+        original,
+        "an uncommitted mode transition must not reorder columns"
+    );
+    client.sync(&mut server);
+    client.commit(&mut server, &b.surface, (1000, 600));
+    policy.reconcile_windows(&mut server, true);
+    chord(&mut server, &mut policy, &[125, 42, 38]);
+    assert!(slot(&server, &a).loc.x < slot(&server, &c).loc.x);
+    assert!(slot(&server, &c).loc.x < slot(&server, &b).loc.x);
+    assert_eq!(server.keyboard_focus(), Some(&b.id));
+    assert_eq!(
+        server.window(&b.id).unwrap().location(),
+        Some((0, 0).into())
+    );
+    chord(&mut server, &mut policy, &[125, 42, 35]);
+    assert!(slot(&server, &a).loc.x < slot(&server, &b).loc.x);
+    assert!(slot(&server, &b).loc.x < slot(&server, &c).loc.x);
+    chord(&mut server, &mut policy, &[125, 38]);
+    chord(&mut server, &mut policy, &[125, 42, 35]);
+    assert!(
+        slot(&server, &c).loc.x < slot(&server, &b).loc.x,
+        "a normal column must be able to move past its fullscreen neighbor"
+    );
+    assert_eq!(server.keyboard_focus(), Some(&c.id));
+    chord(&mut server, &mut policy, &[125, 42, 38]);
+    assert!(slot(&server, &b).loc.x < slot(&server, &c).loc.x);
+    client.sync(&mut server);
+    assert_eq!(server.window(&b.id).unwrap().mode(), WindowMode::Fullscreen);
+    assert_eq!(
+        server.window(&b.id).unwrap().geometry().unwrap().size,
+        (1000, 600).into()
+    );
+    assert!(server.window_pending(&b.id).is_none());
+    assert_eq!(server.window(&b.id).unwrap().floating_geometry(), floating);
+}
+
+#[test]
 fn default_columns_extend_beyond_the_screen_and_keyboard_and_ipc_focus_reveal_each_window() {
     let mut server = WaylandServer::new().unwrap();
     let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
