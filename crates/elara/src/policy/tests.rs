@@ -59,6 +59,7 @@ mod placement;
 mod pointer;
 mod repeat;
 mod resizing;
+mod scrolling;
 mod switching;
 mod top_edge;
 
@@ -598,4 +599,10 @@ fn reserved_override_restores_window_navigation_and_reenables_inhibition_on_user
     assert_eq!(client.probe.inhibition.last(), Some(&true));
     chord(&mut server, &mut policy, &[56, 64]);
     assert_eq!(server.keyboard_focus(), Some(&second.id));
+}
+
+fn floating_settings() -> crate::config::Settings {
+    let mut settings = crate::config::Settings::defaults();
+    settings.layout.selected = crate::config::LayoutKind::Floating;
+    settings
 }

@@ -1,0 +1,267 @@
+use super::*;
+
+fn slot(server: &WaylandServer, window: &Native) -> Rectangle<i32, Logical> {
+    server.window(&window.id).unwrap().tiled_geometry().unwrap()
+}
+
+fn settle(client: &mut Client, server: &mut WaylandServer, windows: &[&Native]) {
+    client.sync(server);
+    for window in windows {
+        let size = slot(server, window).size;
+        client.commit(server, &window.surface, (size.w, size.h));
+    }
+}
+
+#[test]
+fn default_columns_extend_beyond_the_screen_and_keyboard_and_ipc_focus_reveal_each_window() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let mut windows = Vec::new();
+    for _ in 0..12 {
+        windows.push(client.window(&mut server, (100, 80)));
+        policy.reconcile_windows(&mut server, true);
+        assert!(
+            windows
+                .iter()
+                .all(|window| slot(&server, window).size == (496, 600).into()),
+            "adding columns must never squeeze existing windows"
+        );
+    }
+    assert!(slot(&server, &windows[0]).loc.x < -4000);
+    let refs: Vec<_> = windows.iter().collect();
+    settle(&mut client, &mut server, &refs);
+    let mappings: Vec<_> = server
+        .mapped_windows()
+        .map(|window| window.mapping().unwrap())
+        .collect();
+    for index in (0..11).rev() {
+        chord(&mut server, &mut policy, &[125, 35]);
+        assert_eq!(server.keyboard_focus(), Some(&windows[index].id));
+        let geometry = slot(&server, &windows[index]);
+        assert!(geometry.loc.x >= 0 && geometry.loc.x + geometry.size.w <= 1000);
+        assert_eq!(geometry.size.w, 496);
+    }
+    chord(&mut server, &mut policy, &[56, 15]);
+    assert_eq!(server.keyboard_focus(), Some(&windows[1].id));
+    let target = format!(
+        "w{}",
+        server
+            .window(&windows[11].id)
+            .unwrap()
+            .mapping_order()
+            .unwrap()
+    );
+    let invocation = elara_control::Invocation::parse(
+        elara_control::json!({"action":"window.focus", "target":target, "args":{}})
+            .as_object()
+            .unwrap()
+            .clone(),
+    )
+    .unwrap();
+    policy.execute_control(&mut server, invocation).unwrap();
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    assert_eq!(slot(&server, &windows[11]).loc.x, 504);
+    assert_eq!(
+        server
+            .mapped_windows()
+            .map(|window| window.mapping().unwrap())
+            .collect::<Vec<_>>(),
+        mappings
+    );
+    client.sync(&mut server);
+    let count = client.probe.sizes.len();
+    for _ in 0..3 {
+        policy.dispatch_shortcuts(&mut server).unwrap();
+    }
+    client.sync(&mut server);
+    assert_eq!(
+        client.probe.sizes.len(),
+        count,
+        "viewport translation must not send redundant size configures"
+    );
+    let full_width = Settings::parse(
+        std::path::Path::new("scrolling.kdl"),
+        "layout { scrolling { column-width 1.0; } }",
+    )
+    .unwrap();
+    assert!(policy.offer_configuration(&mut server, full_width).unwrap());
+    assert!(
+        windows
+            .iter()
+            .all(|window| slot(&server, window).size.w == 992)
+    );
+    assert_eq!(
+        server
+            .mapped_windows()
+            .map(|window| window.mapping().unwrap())
+            .collect::<Vec<_>>(),
+        mappings
+    );
+}
+
+#[test]
+fn scrolling_drag_resize_and_constraints_change_only_the_chosen_column_and_cancel_cleanly() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (100, 80));
+    let b = client.window(&mut server, (100, 80));
+    let c = client.window(&mut server, (100, 80));
+    c.top.set_min_size(300, 1);
+    c.surface.commit();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&a, &b, &c]);
+    let floating = server.window(&c.id).unwrap().floating_geometry();
+    let _pointer = client
+        .probe
+        .seat
+        .as_ref()
+        .unwrap()
+        .get_pointer(&client.queue.handle(), ());
+    client.sync(&mut server);
+    server.pointer_motion((750., 200.).into(), InputTime::now());
+    server.keyboard_key(Keycode::new(125 + 8), KeyState::Pressed, InputTime::now());
+    assert!(pointer::press(&mut server, &policy, 0x110));
+    server.keyboard_key(Keycode::new(125 + 8), KeyState::Released, InputTime::now());
+    server.pointer_motion((200., 200.).into(), InputTime::now());
+    assert!(server.window(&c.id).unwrap().location().unwrap().x < 0);
+    server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+    policy.reconcile_windows(&mut server, true);
+    assert!(slot(&server, &c).loc.x < slot(&server, &b).loc.x);
+    chord(&mut server, &mut policy, &[125, 13]);
+    assert_eq!(slot(&server, &c).size.w, 512);
+    assert_eq!(slot(&server, &b).size.w, 496);
+    chord(&mut server, &mut policy, &[125, 29, 19]);
+    chord(&mut server, &mut policy, &[106]);
+    chord(&mut server, &mut policy, &[106]);
+    assert_eq!(
+        slot(&server, &c).size.w,
+        544,
+        "successive steps must resize even while the viewport follows the column"
+    );
+    chord(&mut server, &mut policy, &[1]);
+    policy.recover_windows(&mut server);
+    assert_eq!(slot(&server, &c).size.w, 512);
+    let geometry = slot(&server, &c);
+    server.pointer_motion(
+        (f64::from(geometry.loc.x) + 40., 200.).into(),
+        InputTime::now(),
+    );
+    server.keyboard_key(Keycode::new(125 + 8), KeyState::Pressed, InputTime::now());
+    assert!(pointer::press(&mut server, &policy, 0x111));
+    server.keyboard_key(Keycode::new(125 + 8), KeyState::Released, InputTime::now());
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    server.pointer_motion(
+        (f64::from(geometry.loc.x) - 500., 200.).into(),
+        InputTime::now(),
+    );
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    assert_eq!(slot(&server, &c).size.w, 300);
+    assert_eq!(slot(&server, &b).size.w, 496);
+    server.pointer_button(0x111, ButtonState::Released, InputTime::now());
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(server.window(&c.id).unwrap().floating_geometry(), floating);
+    output(&mut server, (1200, 900), 1.);
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(slot(&server, &c).size, (300, 900).into());
+    assert_eq!(slot(&server, &b).size, (596, 900).into());
+}
+
+#[test]
+fn scrolling_modes_minimization_floating_switch_and_unmapping_preserve_window_lifetimes() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (100, 80));
+    let b = client.window(&mut server, (100, 80));
+    let c = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&a, &b, &c]);
+    let mapping = server.window(&c.id).unwrap().mapping();
+    let floating = server.window(&c.id).unwrap().floating_geometry();
+    c.top.set_maximized();
+    client.sync(&mut server);
+    client.commit(&mut server, &c.surface, (1000, 600));
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(
+        server.window(&c.id).unwrap().location(),
+        Some((0, 0).into())
+    );
+    assert_eq!(slot(&server, &a).size.w, 496);
+    c.top.unset_maximized();
+    client.sync(&mut server);
+    client.commit(&mut server, &c.surface, (496, 600));
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(slot(&server, &c).loc.x, 504);
+    chord(&mut server, &mut policy, &[125, 49]);
+    policy.reconcile_windows(&mut server, true);
+    assert!(server.window(&c.id).unwrap().is_minimized());
+    chord(&mut server, &mut policy, &[56, 15]);
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(server.keyboard_focus(), Some(&c.id));
+    assert!(!server.window(&c.id).unwrap().is_minimized());
+    chord(&mut server, &mut policy, &[125, 47]);
+    policy.reconcile_windows(&mut server, true);
+    client.sync(&mut server);
+    client.commit(&mut server, &c.surface, (100, 80));
+    assert!(server.window(&c.id).unwrap().tiled_geometry().is_none());
+    assert_eq!(server.window(&c.id).unwrap().floating_geometry(), floating);
+    chord(&mut server, &mut policy, &[125, 47]);
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&a, &b, &c]);
+    assert_eq!(slot(&server, &c).loc.x, 504);
+    assert_eq!(server.window(&c.id).unwrap().mapping(), mapping);
+    assert!(
+        policy
+            .offer_configuration(&mut server, floating_settings())
+            .unwrap()
+    );
+    client.sync(&mut server);
+    for window in [&a, &b, &c] {
+        client.commit(&mut server, &window.surface, (100, 80));
+    }
+    assert!(
+        policy
+            .offer_configuration(&mut server, Settings::defaults())
+            .unwrap()
+    );
+    assert_eq!(slot(&server, &c).size.w, 496);
+    c.surface.attach(None, 0, 0);
+    c.surface.commit();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(slot(&server, &b).size.w, 496);
+}
+
+#[test]
+fn scrolling_viewport_moves_transient_branches_with_their_column() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&a]);
+    let dialog = client.window(&mut server, (80, 60));
+    dialog.top.set_parent(Some(&a.top));
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    let before = server.window(&dialog.id).unwrap().location().unwrap();
+    let mut others = Vec::new();
+    for _ in 0..4 {
+        others.push(client.window(&mut server, (100, 80)));
+        policy.reconcile_windows(&mut server, true);
+    }
+    let shifted = server.window(&dialog.id).unwrap().location().unwrap();
+    assert_eq!(shifted.x - before.x, slot(&server, &a).loc.x);
+    assert!(server.activate_window(&dialog.id));
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    assert_eq!(slot(&server, &a).loc.x, 0);
+    assert_eq!(server.window(&dialog.id).unwrap().location(), Some(before));
+}

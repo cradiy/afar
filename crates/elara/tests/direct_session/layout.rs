@@ -27,9 +27,7 @@ pub(super) fn run(
         std::fs::write(&temporary, content).unwrap();
         std::fs::rename(&temporary, configuration).unwrap();
     };
-    replace(&format!(
-        "{old}\nlayout {{ default \"master-stack\"; master-stack {{ master-ratio 0.6; gap 8; }} }}\n"
-    ));
+    replace(&old.replace("default \"floating\"", "default \"master-stack\""));
     let reloaded = control.call("config.reload", json!({})).unwrap();
     assert!(reloaded["outcome"] == "applied" || reloaded["outcome"] == "unchanged");
     let mut buffers = Vec::new();
@@ -274,6 +272,7 @@ pub(super) fn run(
         pool.destroy();
     }
     queue.roundtrip(state).unwrap();
+    super::scrolling::run(connection, queue, state, qh, windows, configuration);
     println!(
         "native session: KDL master-stack presents real tile buffers, preserves focus and window identities, supports directional navigation, per-window floating overrides and presented keyboard/automation divider resizing, rejects floating movement on tiles and restores original floating geometry"
     );

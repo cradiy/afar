@@ -24,7 +24,7 @@ fn snapshots_preserve_mapped_identity_order_parent_visibility_and_remapping() {
     .unwrap();
     let mut server = WaylandServer::new().unwrap();
     let mut observations = Observations::new(&mut server, elara_control::Publisher::new().unwrap());
-    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, floating_settings()).unwrap();
     let empty = read(&mut observations, &mut server, &policy, &reload);
     assert_eq!(empty["revision"], "1");
     assert_eq!(empty["windows"], json!([]));
@@ -101,7 +101,7 @@ fn snapshots_separate_coalesced_intent_acknowledgement_and_committed_geometry() 
     .unwrap();
     let mut server = WaylandServer::new().unwrap();
     let mut observations = Observations::new(&mut server, elara_control::Publisher::new().unwrap());
-    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, floating_settings()).unwrap();
     output(&mut server, (800, 600), 1.);
     let mut client = Client::new(&mut server);
     let window = client.window(&mut server, (100, 80));
@@ -198,7 +198,7 @@ fn commands_capture_mapping_lifetimes_publish_before_reply_and_reject_invalid_pa
     .unwrap();
     let mut server = WaylandServer::new().unwrap();
     let mut observations = Observations::new(&mut server, elara_control::Publisher::new().unwrap());
-    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, floating_settings()).unwrap();
     output(&mut server, (800, 600), 1.);
     let mut client = Client::new(&mut server);
     let a = client.window(&mut server, (100, 80));
@@ -342,7 +342,7 @@ fn control_navigation_minimization_and_mode_setters_share_committed_state_and_po
     .unwrap();
     let mut server = WaylandServer::new().unwrap();
     let mut observations = Observations::new(&mut server, elara_control::Publisher::new().unwrap());
-    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, floating_settings()).unwrap();
     output(&mut server, (800, 600), 1.);
     let mut client = Client::new(&mut server);
     let a = client.window(&mut server, (100, 80));
@@ -486,7 +486,7 @@ fn incremental_observations_track_metadata_and_user_motion_but_ignore_pixel_only
     .unwrap();
     let mut server = WaylandServer::new().unwrap();
     let mut observations = Observations::new(&mut server, elara_control::Publisher::new().unwrap());
-    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, floating_settings()).unwrap();
     output(&mut server, (800, 600), 1.);
     let mut client = Client::new(&mut server);
     let a = client.window(&mut server, (100, 80));
@@ -585,7 +585,7 @@ fn deferred_configuration_completions_survive_supersession_and_activation_before
     let source = Source::new(endpoint).unwrap();
     let mut server = WaylandServer::new().unwrap();
     let observations = Observations::new(&mut server, source.publisher());
-    let policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let policy = DesktopPolicy::new(&mut server, floating_settings()).unwrap();
     let mut loop_ = EventLoop::<Owner>::try_new().unwrap();
     let reload = Dispatcher::new(
         ReloadSource::new(FileSelection::resolve(Some(path.clone())).unwrap()).unwrap(),

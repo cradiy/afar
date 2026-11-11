@@ -75,6 +75,12 @@ impl Arrangement {
         target: &WindowId,
         delta: Point<i32, Logical>,
     ) -> Result<OperationOutcome, OperationError> {
+        if layout.selected == LayoutKind::Scrolling {
+            self.refresh(server);
+            return self
+                .scrolling
+                .resize_by(server, layout, &self.order, target, delta);
+        }
         if server.session_locked() {
             return Err(OperationError::Locked);
         }
@@ -163,6 +169,10 @@ impl Arrangement {
         server: &mut WaylandServer,
         layout: Layout,
     ) -> bool {
+        if layout.selected == LayoutKind::Scrolling {
+            self.refresh(server);
+            return self.scrolling.update_resize(server, layout, &self.order);
+        }
         let Some(resize) = server.take_window_layout_resize() else {
             return false;
         };

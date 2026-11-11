@@ -24,27 +24,27 @@ impl WindowLayoutResize {
         current: Rectangle<i32, Logical>,
         delta: Point<i32, Logical>,
     ) -> Point<f64, Logical> {
-        let edge = |rect: Rectangle<i32, Logical>| {
-            let edges = self.edges as u32;
-            (
-                f64::from(rect.loc.x)
-                    + if edges & 8 != 0 {
-                        f64::from(rect.size.w)
-                    } else {
-                        0.
-                    },
-                f64::from(rect.loc.y)
-                    + if edges & 2 != 0 {
-                        f64::from(rect.size.h)
-                    } else {
-                        0.
-                    },
-            )
-                .into()
-        };
-        let initial: Point<f64, Logical> = edge(self.initial);
-        let current: Point<f64, Logical> = edge(current);
-        current - initial + delta.to_f64()
+        let edge = self.edges as u32;
+        let width = f64::from(current.size.w) - f64::from(self.initial.size.w);
+        let height = f64::from(current.size.h) - f64::from(self.initial.size.h);
+        let displacement: Point<f64, Logical> = (
+            if edge & 4 != 0 {
+                -width
+            } else if edge & 8 != 0 {
+                width
+            } else {
+                0.
+            },
+            if edge & 1 != 0 {
+                -height
+            } else if edge & 2 != 0 {
+                height
+            } else {
+                0.
+            },
+        )
+            .into();
+        displacement + delta.to_f64()
     }
 
     pub(super) fn new(

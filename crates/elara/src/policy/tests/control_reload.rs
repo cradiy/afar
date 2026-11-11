@@ -32,13 +32,17 @@ impl Harness {
     fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.kdl");
-        std::fs::write(&path, crate::config::DEFAULT).unwrap();
+        std::fs::write(
+            &path,
+            crate::config::DEFAULT.replace("default \"scrolling\"", "default \"floating\""),
+        )
+        .unwrap();
         let endpoint = Endpoint::bind(Some(directory.path()), None).unwrap();
         let socket = endpoint.path().to_owned();
         let source = Source::new(endpoint).unwrap();
         let mut server = WaylandServer::new().unwrap();
         let observations = Observations::new(&mut server, source.publisher());
-        let policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+        let policy = DesktopPolicy::new(&mut server, floating_settings()).unwrap();
         let loop_ = EventLoop::<Owner>::try_new().unwrap();
         let reload = Dispatcher::new(
             ReloadSource::new(FileSelection::resolve(Some(path.clone())).unwrap()).unwrap(),
@@ -143,6 +147,9 @@ impl Harness {
             .open(&self.path)
             .unwrap();
         writer.write_all(contents.as_bytes()).unwrap();
+        writer
+            .write_all(b"\nlayout { default \"floating\"; }\n")
+            .unwrap();
         // Explicit reload reads the selected file while no completed save is queued.
         writer
     }
@@ -211,7 +218,7 @@ fn reloads_publish_before_replies_and_preserve_active_settings_on_rejection_and_
     writer.set_len(0).unwrap();
     writer.seek(SeekFrom::Start(0)).unwrap();
     writer
-        .write_all(b"keyboard { operation { fine-step 9; } }")
+        .write_all(b"keyboard { operation { fine-step 9; } }\nlayout { default \"floating\"; }")
         .unwrap();
     let mut peer = BufReader::new(UnixStream::connect(&harness.socket).unwrap());
     peer.get_mut()
@@ -294,7 +301,7 @@ fn deferred_reload_is_final_and_supersession_preserves_the_current_keyboard_oper
     writer.set_len(0).unwrap();
     writer.seek(SeekFrom::Start(0)).unwrap();
     writer
-        .write_all(b"keyboard { operation { fine-step 8; } }")
+        .write_all(b"keyboard { operation { fine-step 8; } }\nlayout { default \"floating\"; }")
         .unwrap();
     let (returned, second) = harness.run(move |_| {
         let (reply, changes) = reload(&mut client);

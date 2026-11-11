@@ -88,6 +88,8 @@ mod output_power;
 mod owner_pointer;
 #[path = "direct_session/pointer_capture.rs"]
 mod pointer_capture;
+#[path = "direct_session/scrolling.rs"]
+mod scrolling;
 #[path = "direct_session/session_lock.rs"]
 mod session_lock;
 #[path = "direct_session/subscriptions.rs"]

@@ -125,7 +125,14 @@ impl DesktopPolicy {
     }
 
     pub fn pointer_press(&self, server: &mut WaylandServer, button: u32, time: InputTime) -> bool {
-        pointer_press(server, button, time, &self.settings.borrow().pointer)
+        let settings = self.settings.borrow();
+        pointer_press(
+            server,
+            button,
+            time,
+            &settings.pointer,
+            settings.layout.selected,
+        )
     }
 
     pub fn repeat_fd(&self) -> BorrowedFd<'_> {
@@ -230,6 +237,7 @@ impl DesktopPolicy {
         if active && let Some(target) = server.take_activation_request() {
             commands::execute(server, Command::Focus(target));
         }
+        self.reveal_focus(server);
         self.switching.refresh(server, &self.shortcuts);
     }
 
@@ -262,6 +270,20 @@ impl DesktopPolicy {
                     completed.insert(id.clone());
                     continue;
                 };
+                if self.settings.borrow().layout.selected == crate::config::LayoutKind::Scrolling
+                    && window.parent().is_some()
+                {
+                    let mut parent = window.parent().and_then(|id| view.window(id));
+                    while let Some(ancestor) = parent
+                        && ancestor.parent().is_some()
+                    {
+                        parent = ancestor.parent().and_then(|id| view.window(id));
+                    }
+                    if parent.is_some_and(|parent| parent.tiled_geometry().is_some()) {
+                        completed.insert(id.clone());
+                        continue;
+                    }
+                }
                 if window.is_minimized()
                     || window.tiled_geometry().is_some()
                     || window.mode() != WindowMode::Normal
@@ -426,6 +448,16 @@ impl DesktopPolicy {
         }
     }
 
+    fn reveal_focus(&mut self, server: &mut WaylandServer) -> bool {
+        if self.settings.borrow().layout.selected != crate::config::LayoutKind::Scrolling
+            || server.output_work_area().is_none()
+            || !self.layout.focus_changed(server)
+        {
+            return false;
+        }
+        self.reconcile_layout(server)
+    }
+
     fn update_layout_resize(&mut self, server: &mut WaylandServer) -> bool {
         let changed = self
             .layout
@@ -479,11 +511,18 @@ impl DesktopPolicy {
                     {
                         Command::KeyboardResize {
                             target: target.clone(),
-                            edge: tiled_resize_edge(
-                                area,
-                                slot,
-                                (f64::from(slot.size.w) / 2., f64::from(slot.size.h) / 2.).into(),
-                            ),
+                            edge: if self.settings.borrow().layout.selected
+                                == crate::config::LayoutKind::Scrolling
+                            {
+                                ResizeEdge::BottomRight
+                            } else {
+                                tiled_resize_edge(
+                                    area,
+                                    slot,
+                                    (f64::from(slot.size.w) / 2., f64::from(slot.size.h) / 2.)
+                                        .into(),
+                                )
+                            },
                         }
                     } else {
                         Command::KeyboardInteraction {
@@ -574,6 +613,7 @@ impl DesktopPolicy {
         changed |= self.update_layout_resize(server);
         changed |= self.switching.refresh(server, &self.shortcuts);
         changed |= self.apply_configuration(server)?;
+        changed |= self.reveal_focus(server);
         Ok(changed)
     }
 }
@@ -623,6 +663,7 @@ fn pointer_press(
     button: u32,
     time: InputTime,
     settings: &Pointer,
+    layout: crate::config::LayoutKind,
 ) -> bool {
     log::info!(target: "elara::interaction", "Pointer press button={button:#x} position={:?} modifiers={:?} active={} grabbed={} inhibited={}",
         server.cursor_position(), server.physical_keyboard_modifiers(), server.input_active(), server.pointer_grabbed(), server.keyboard_shortcuts_inhibited());
@@ -670,7 +711,11 @@ fn pointer_press(
                         target,
                         button,
                         time,
-                        edge: Some(tiled_resize_edge(area, slot, point)),
+                        edge: Some(if layout == crate::config::LayoutKind::Scrolling {
+                            ResizeEdge::BottomRight
+                        } else {
+                            tiled_resize_edge(area, slot, point)
+                        }),
                     },
                 );
             }

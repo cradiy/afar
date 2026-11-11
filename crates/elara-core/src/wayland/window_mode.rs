@@ -286,7 +286,7 @@ impl State {
         let Some(window) = self.windows.get(&id) else {
             return;
         };
-        log::info!(target: "elara::window", "Mode request window={:?} maximized={maximized:?} fullscreen={fullscreen:?} current={:?} output={} locked={}", window.id, window.mode(), self.output.is_some(), self.session_lock.active());
+        log::info!(target: "elara::window", "Mode request window={:?} mapping={:?} app_id={:?} maximized={maximized:?} fullscreen={fullscreen:?} current={:?} output={} locked={}", window.id, window.mapping_order(), window.app_id(), window.mode(), self.output.is_some(), self.session_lock.active());
         let normal = window.normal_geometry();
         let window_id = window.id.clone();
         self.supersede_interaction(&window_id);

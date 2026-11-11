@@ -64,6 +64,7 @@ pub(crate) struct Pointer {
 pub(crate) enum LayoutKind {
     Floating,
     MasterStack,
+    Scrolling,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -71,6 +72,8 @@ pub(crate) struct Layout {
     pub selected: LayoutKind,
     pub master_ratio: f64,
     pub gap: i32,
+    pub column_width: f64,
+    pub column_gap: i32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -134,6 +137,7 @@ impl Settings {
         let master_stack = reader
             .children(layout.get("master-stack").unwrap())
             .unwrap();
+        let scrolling = reader.children(layout.get("scrolling").unwrap()).unwrap();
         let mut settings = Self {
             bindings: BTreeMap::new(),
             steps: Steps {
@@ -167,6 +171,10 @@ impl Settings {
                 gap: reader
                     .nonnegative(master_stack.get("gap").unwrap())
                     .unwrap(),
+                column_width: reader
+                    .column_ratio(scrolling.get("column-width").unwrap())
+                    .unwrap(),
+                column_gap: reader.nonnegative(scrolling.get("gap").unwrap()).unwrap(),
             },
         };
         settings
@@ -245,6 +253,27 @@ impl Settings {
                     for node in children.nodes() {
                         match node.name().value() {
                             "default" => self.layout.selected = reader.layout_kind(node)?,
+                            "scrolling" => {
+                                reader.shape(node, 0, &[], true)?;
+                                let parameters = reader.children(node)?;
+                                reader.unique(parameters)?;
+                                for parameter in parameters.nodes() {
+                                    match parameter.name().value() {
+                                        "column-width" => {
+                                            self.layout.column_width =
+                                                reader.column_ratio(parameter)?
+                                        }
+                                        "gap" => {
+                                            self.layout.column_gap =
+                                                reader.nonnegative(parameter)?
+                                        }
+                                        _ => {
+                                            return reader
+                                                .fail(parameter, "unknown scrolling parameter");
+                                        }
+                                    }
+                                }
+                            }
                             "master-stack" => {
                                 reader.shape(node, 0, &[], true)?;
                                 let parameters = reader.children(node)?;
@@ -410,8 +439,22 @@ impl Reader<'_> {
         match self.string(node)? {
             "floating" => Ok(LayoutKind::Floating),
             "master-stack" => Ok(LayoutKind::MasterStack),
-            _ => self.fail(node, "layout must be floating or master-stack"),
+            "scrolling" => Ok(LayoutKind::Scrolling),
+            _ => self.fail(node, "layout must be floating, scrolling or master-stack"),
         }
+    }
+
+    fn column_ratio(&self, node: &KdlNode) -> Result<f64, Error> {
+        self.shape(node, 1, &[], false)?;
+        node.get(0)
+            .and_then(KdlValue::as_float)
+            .filter(|value| value.is_finite() && *value > 0. && *value <= 1.)
+            .ok_or_else(|| {
+                self.error(
+                    node,
+                    "column-width must be a finite fraction greater than zero and at most 1.0",
+                )
+            })
     }
 
     fn ratio(&self, node: &KdlNode) -> Result<f64, Error> {

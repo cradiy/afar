@@ -7,7 +7,7 @@ fn place(server: &mut WaylandServer, window: &Native, point: (i32, i32)) {
 #[test]
 fn coincident_centers_remain_reachable_with_default_directional_bindings_after_focus_raises() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = DesktopPolicy::new(&mut server, crate::config::Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, floating_settings()).unwrap();
     output(&mut server, (800, 600), 1.);
     let mut client = Client::new(&mut server);
     let first = client.window(&mut server, (100, 80));

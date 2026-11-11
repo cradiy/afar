@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use elara_core::wayland::{
     LayoutError, LayoutView, OperationError, OperationOutcome, WaylandServer, Window, WindowId,
@@ -9,6 +9,7 @@ use smithay::utils::{Logical, Rectangle};
 use crate::config::{Layout, LayoutKind};
 
 mod resize;
+mod scrolling;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Progress {
@@ -22,6 +23,7 @@ pub(super) struct Arrangement {
     order: Vec<WindowMapping>,
     adjustments: resize::Adjustments,
     resize: Option<resize::Session>,
+    scrolling: scrolling::Scrolling,
 }
 
 impl Arrangement {
@@ -34,16 +36,33 @@ impl Arrangement {
                 .as_ref()
                 == Some(mapping)
         });
+        let mut present: HashSet<_> = self.order.iter().cloned().collect();
         for window in server.mapped_windows() {
             let mapping = window.mapping().unwrap();
-            if !self.order.contains(&mapping) {
+            if present.insert(mapping.clone()) {
                 self.order.push(mapping);
             }
         }
     }
 
+    pub(super) fn focus_changed(&self, server: &WaylandServer) -> bool {
+        self.scrolling.focus_changed(server)
+    }
+
     pub(super) fn apply(&mut self, server: &mut WaylandServer, layout: Layout) -> Progress {
         self.refresh(server);
+        if layout.selected == LayoutKind::Scrolling {
+            return match self
+                .scrolling
+                .apply(server, layout, &self.order, None, None)
+            {
+                Ok(_) => Progress::Applied,
+                Err(LayoutError::Operation(OperationError::Busy | OperationError::Locked)) => {
+                    Progress::Input
+                }
+                Err(error) => panic!("Invalid scrolling proposal: {error}"),
+            };
+        }
         let progress = apply(
             server,
             self.adjustments.effective(layout),
@@ -64,6 +83,18 @@ impl Arrangement {
         enabled: bool,
     ) -> Result<OperationOutcome, LayoutError> {
         self.refresh(server);
+        if layout.selected == LayoutKind::Scrolling {
+            if let Some(outcome) = floating_admission(server, target, enabled)? {
+                return Ok(outcome);
+            }
+            return self.scrolling.apply(
+                server,
+                layout,
+                &self.order,
+                Some((target, enabled)),
+                None,
+            );
+        }
         set_floating(
             server,
             self.adjustments.effective(layout),
@@ -113,6 +144,17 @@ impl Arrangement {
             .unwrap();
         let layout = self.adjustments.effective(layout);
         let mut order = self.order.clone();
+        if layout.selected == LayoutKind::Scrolling {
+            order.swap(a, b);
+            return match self.scrolling.apply(server, layout, &order, None, None) {
+                Ok(_) => {
+                    self.order = order;
+                    true
+                }
+                Err(LayoutError::Operation(OperationError::Busy | OperationError::Locked)) => false,
+                Err(error) => panic!("Invalid scrolling reorder: {error}"),
+            };
+        }
         let mut weights = self.adjustments.weights.clone();
         let source_weight = weights.get(&order[a]).copied().unwrap_or(1.);
         let target_weight = weights.get(&order[b]).copied().unwrap_or(1.);
@@ -201,24 +243,8 @@ fn set_floating(
     target: &WindowId,
     enabled: bool,
 ) -> Result<OperationOutcome, LayoutError> {
-    if server.session_locked() {
-        return Err(OperationError::Locked.into());
-    }
-    let window = server
-        .window(target)
-        .filter(|window| window.is_mapped())
-        .ok_or(OperationError::StaleTarget)?;
-    if window.parent().is_some() {
-        return Err(OperationError::Unsupported.into());
-    }
-    if window.location().is_none() {
-        return Err(OperationError::BlockedTarget.into());
-    }
-    if window.has_floating_override() == enabled && (enabled || !window.is_constraint_floating()) {
-        return Ok(OperationOutcome::Unchanged);
-    }
-    if server.window_interacting() || server.pointer_grabbed() || server.touch_grabbed() {
-        return Err(OperationError::Busy.into());
+    if let Some(outcome) = floating_admission(server, target, enabled)? {
+        return Ok(outcome);
     }
     let mut rejected = None;
     let mut conflicts = Vec::new();
@@ -461,4 +487,31 @@ fn slots(
         y += size + gap;
     }
     Some(result)
+}
+
+fn floating_admission(
+    server: &WaylandServer,
+    target: &WindowId,
+    enabled: bool,
+) -> Result<Option<OperationOutcome>, LayoutError> {
+    if server.session_locked() {
+        return Err(OperationError::Locked.into());
+    }
+    let window = server
+        .window(target)
+        .filter(|window| window.is_mapped())
+        .ok_or(OperationError::StaleTarget)?;
+    if window.parent().is_some() {
+        return Err(OperationError::Unsupported.into());
+    }
+    if window.location().is_none() {
+        return Err(OperationError::BlockedTarget.into());
+    }
+    if window.has_floating_override() == enabled && (enabled || !window.is_constraint_floating()) {
+        return Ok(Some(OperationOutcome::Unchanged));
+    }
+    if server.window_interacting() || server.pointer_grabbed() || server.touch_grabbed() {
+        return Err(OperationError::Busy.into());
+    }
+    Ok(None)
 }

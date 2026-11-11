@@ -57,7 +57,7 @@ fn configured_tiles_apply_real_sizes_and_switch_back_without_replacing_windows_o
     );
     assert!(
         policy
-            .offer_configuration(&mut server, Settings::defaults())
+            .offer_configuration(&mut server, floating_settings())
             .unwrap()
     );
     client.sync(&mut server);
@@ -122,7 +122,7 @@ fn hidden_modes_keep_their_order_and_accept_layout_switches_without_forcing_a_re
     assert_eq!(slot(&server, &b), Rectangle::from_size((600, 400).into()));
     assert!(
         policy
-            .offer_configuration(&mut server, Settings::defaults())
+            .offer_configuration(&mut server, floating_settings())
             .unwrap()
     );
     assert!(server.window(&a.id).unwrap().is_minimized());
@@ -184,7 +184,7 @@ fn an_impossible_insertion_retains_existing_tiles_until_explicit_layout_reselect
     assert!(server.window(&b.id).unwrap().is_constraint_floating());
     assert!(
         policy
-            .offer_configuration(&mut server, Settings::defaults())
+            .offer_configuration(&mut server, floating_settings())
             .unwrap()
     );
     client.sync(&mut server);
@@ -212,7 +212,7 @@ fn an_impossible_insertion_retains_existing_tiles_until_explicit_layout_reselect
 #[test]
 fn a_live_move_defers_configuration_and_attached_windows_do_not_enter_the_tile_sequence() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, floating_settings()).unwrap();
     output(&mut server, (600, 400), 1.);
     let mut client = Client::new(&mut server);
     let a = client.window(&mut server, (100, 80));
@@ -353,7 +353,7 @@ fn super_v_and_explicit_controls_share_floating_override_and_preserve_it_across_
     assert!(server.place_window(&b.id, (10, 20).into()));
     assert!(
         policy
-            .offer_configuration(&mut server, Settings::defaults())
+            .offer_configuration(&mut server, floating_settings())
             .unwrap()
     );
     assert!(
