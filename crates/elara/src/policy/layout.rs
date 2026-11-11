@@ -195,15 +195,12 @@ impl Arrangement {
         server: &mut WaylandServer,
         layout: Layout,
         target: &WindowId,
-        enabled: bool,
+        geometry: Option<Rectangle<i32, Logical>>,
     ) -> Result<OperationOutcome, LayoutError> {
         if layout.selected == LayoutKind::Scrolling {
-            if let Some(outcome) = floating_admission(server, target, enabled)? {
-                return Ok(outcome);
-            }
             return self
                 .scrolling
-                .apply(server, layout, Some((target, enabled)), None, false);
+                .apply(server, layout, Some((target, geometry)), None, false);
         }
         self.refresh(server);
         set_floating(
@@ -212,7 +209,7 @@ impl Arrangement {
             &self.order,
             &self.adjustments.weights,
             target,
-            enabled,
+            geometry,
         )
     }
 
@@ -353,11 +350,8 @@ fn set_floating(
     order: &[WindowMapping],
     weights: &HashMap<WindowMapping, f64>,
     target: &WindowId,
-    enabled: bool,
+    geometry: Option<Rectangle<i32, Logical>>,
 ) -> Result<OperationOutcome, LayoutError> {
-    if let Some(outcome) = floating_admission(server, target, enabled)? {
-        return Ok(outcome);
-    }
     let mut rejected = None;
     let mut conflicts = Vec::new();
     let outcome = server.arrange_windows(|view| {
@@ -366,7 +360,7 @@ fn set_floating(
             layout,
             order,
             weights,
-            Some((target, enabled)),
+            Some((target, geometry)),
             &mut conflicts,
         ) {
             Ok(placements) => placements,
@@ -392,7 +386,7 @@ fn plan(
     layout: Layout,
     order: &[WindowMapping],
     weights: &HashMap<WindowMapping, f64>,
-    request: Option<(&WindowId, bool)>,
+    request: Option<(&WindowId, Option<Rectangle<i32, Logical>>)>,
     conflicts: &mut Vec<u64>,
 ) -> Result<Vec<WindowPlacement>, LayoutError> {
     let mut placements: Vec<_> = view
@@ -407,17 +401,17 @@ fn plan(
             target: window.mapping().unwrap(),
         })
         .collect();
-    if let Some((target, true)) = request {
+    if let Some((target, Some(geometry))) = request {
         placements.push(WindowPlacement::FloatingOverride {
             target: view.window(target).unwrap().mapping().unwrap(),
-            enabled: true,
+            geometry: Some(geometry),
         });
     }
     if layout.selected == LayoutKind::Floating {
-        if let Some((target, false)) = request {
+        if let Some((target, None)) = request {
             placements.push(WindowPlacement::FloatingOverride {
                 target: view.window(target).unwrap().mapping().unwrap(),
-                enabled: false,
+                geometry: None,
             });
         }
         return Ok(placements);
@@ -426,14 +420,14 @@ fn plan(
         .work_area()
         .filter(|area| area.size.w > 0 && area.size.h > 0)
     else {
-        return if request.is_some_and(|(_, enabled)| !enabled) {
+        return if request.is_some_and(|(_, geometry)| geometry.is_none()) {
             Err(OperationError::NoOutput.into())
         } else {
             Ok(placements)
         };
     };
     let Some(area) = layout.area(work_area) else {
-        if request.is_some_and(|(_, enabled)| !enabled) {
+        if request.is_some_and(|(_, geometry)| geometry.is_none()) {
             return Err(LayoutError::ConstraintConflict);
         }
         placements.extend(without_layout_area(view, request.map(|(target, _)| target)));
@@ -447,8 +441,11 @@ fn plan(
                 && !window.is_minimized()
                 && !request
                     .filter(|(target, _)| window.id() == *target)
-                    .map_or(window.has_floating_override(), |(_, enabled)| enabled)
-                && (request.is_some_and(|(target, enabled)| window.id() == target && !enabled)
+                    .map_or(window.has_floating_override(), |(_, geometry)| {
+                        geometry.is_some()
+                    })
+                && (request
+                    .is_some_and(|(target, geometry)| window.id() == target && geometry.is_none())
                     || !window.is_constraint_floating())
         })
         .collect();
@@ -471,7 +468,9 @@ fn plan(
                 // Output or committed constraints can invalidate an old slot.
                 // Release the affected member rather than retain an unreachable tile.
                 let window = windows.remove(index.unwrap_or(windows.len() - 1));
-                if request.is_some_and(|(target, enabled)| target == window.id() && !enabled) {
+                if request
+                    .is_some_and(|(target, geometry)| target == window.id() && geometry.is_none())
+                {
                     return Err(LayoutError::ConstraintConflict);
                 }
                 conflicts.push(window.mapping_order().unwrap());
@@ -490,7 +489,9 @@ fn plan(
         match fit(area, layout, &windows, weights) {
             Ok(slots) => geometry = slots,
             Err(_) => {
-                if request.is_some_and(|(target, enabled)| target == candidate.id() && !enabled) {
+                if request.is_some_and(|(target, geometry)| {
+                    target == candidate.id() && geometry.is_none()
+                }) {
                     return Err(LayoutError::ConstraintConflict);
                 }
                 windows.remove(index);
@@ -504,7 +505,8 @@ fn plan(
     for (window, geometry) in windows.iter().zip(geometry) {
         // A newly mapped maximized/fullscreen client has no established
         // floating size yet. Reserve its order and join after restoration.
-        let joining = request.is_some_and(|(target, enabled)| target == window.id() && !enabled);
+        let joining =
+            request.is_some_and(|(target, geometry)| target == window.id() && geometry.is_none());
         if (joining
             || window.tiled_geometry() != Some(geometry)
             || (window.mode() == WindowMode::Normal && window.location() != Some(geometry.loc)))
@@ -524,10 +526,10 @@ fn plan(
             });
         }
     }
-    if let Some((target, false)) = request
+    if let Some((target, None)) = request
         && !placements.iter().any(|placement| matches!(placement, WindowPlacement::JoinTiled { target: mapping, .. } if mapping.id() == target))
     {
-        placements.push(WindowPlacement::FloatingOverride { target: view.window(target).unwrap().mapping().unwrap(), enabled: false });
+        placements.push(WindowPlacement::FloatingOverride { target: view.window(target).unwrap().mapping().unwrap(), geometry: None });
     }
     Ok(placements)
 }
@@ -624,7 +626,7 @@ fn slots(
     Some(result)
 }
 
-fn floating_admission(
+pub(super) fn floating_admission(
     server: &WaylandServer,
     target: &WindowId,
     enabled: bool,

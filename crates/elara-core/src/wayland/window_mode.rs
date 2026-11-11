@@ -475,6 +475,15 @@ impl State {
                 )
             });
         let geometry = window.geometry().unwrap();
+        if !tiled
+            && !maximized
+            && !fullscreen
+            && window.tiled.is_none()
+            && window.mode.applied == WindowMode::Normal
+            && configured_size.is_none_or(|size| size.w == 0 && size.h == 0)
+        {
+            window.floating.natural_size = Some(geometry.size);
+        }
         if let Some(size) = configured_size
             && ((maximized && geometry.size != size)
                 || (fullscreen && (geometry.size.w > size.w || geometry.size.h > size.h)))

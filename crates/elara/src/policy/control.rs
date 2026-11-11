@@ -3,7 +3,7 @@ use elara_core::wayland::{
     LayoutError, OperationError, OperationOutcome, WaylandServer, WindowId, WindowModeAction,
     WindowOperation,
 };
-use smithay::utils::{Logical, Point};
+use smithay::utils::{Logical, Point, Rectangle};
 
 use super::{DesktopPolicy, reachable_position, switching};
 
@@ -233,9 +233,49 @@ impl DesktopPolicy {
             .ok_or(OperationError::StaleTarget)?;
         let enabled =
             enabled.unwrap_or(!(window.has_floating_override() || window.is_constraint_floating()));
-        let outcome =
+        if let Some(outcome) = super::layout::floating_admission(server, target, enabled)? {
+            return Ok(outcome);
+        }
+        let geometry = if enabled {
+            let area = server.output_work_area().ok_or(OperationError::NoOutput)?;
+            let settings = self.settings.borrow();
+            let configured = window
+                .app_id()
+                .and_then(|id| settings.floating_sizes.get(&id).copied());
+            let size = window
+                .floating_user_size()
+                .or(configured)
+                .or(window.floating_natural_size())
+                .unwrap_or_else(|| {
+                    (
+                        (i64::from(area.size.w) * 7 / 10).max(1) as i32,
+                        (i64::from(area.size.h) * 7 / 10).max(1) as i32,
+                    )
+                        .into()
+                });
+            let size = window
+                .size_constraints()
+                .constrain((size.w.min(area.size.w), size.h.min(area.size.h)).into());
+            let location = window.floating_restore_location().map_or_else(
+                || {
+                    (
+                        i64::from(area.loc.x) + (i64::from(area.size.w) - i64::from(size.w)) / 2,
+                        i64::from(area.loc.y) + (i64::from(area.size.h) - i64::from(size.h)) / 2,
+                    )
+                        .into()
+                },
+                |location| (i64::from(location.x), i64::from(location.y)).into(),
+            );
+            let location = reachable_position(area, size, location);
+            Some(Rectangle::new(location, size))
+        } else {
+            None
+        };
+        let result =
             self.layout
-                .set_floating(server, self.settings.borrow().layout, target, enabled)?;
+                .set_floating(server, self.settings.borrow().layout, target, geometry);
+        log::info!(target: "elara::layout", "Floating request target={target:?} enabled={enabled} geometry={geometry:?} result={result:?}");
+        let outcome = result?;
         if outcome != OperationOutcome::Unchanged && !self.recovery.contains(target) {
             self.recovery.push(target.clone());
         }

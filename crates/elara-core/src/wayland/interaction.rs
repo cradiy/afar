@@ -728,9 +728,13 @@ impl State {
             location.y = coordinate(resize.anchor.loc.y, resize.anchor.size.h, size.h);
         }
         let finished = resize.final_configure.is_some_and(|last| serial >= last);
+        let size_changed = size != resize.anchor.size;
         let window = self.windows.get_mut(&surface.id()).unwrap();
         window.location = Some(location);
         if finished {
+            if size_changed {
+                window.floating.user_size = Some(size);
+            }
             window.resize = None;
             self.placement_update = true;
         }

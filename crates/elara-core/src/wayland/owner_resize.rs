@@ -12,6 +12,8 @@ pub(super) struct OwnerResize {
     pub(super) desired: Size<i32, Logical>,
     sent_tiled: bool,
     desired_tiled: bool,
+    sent_user_resize: bool,
+    desired_user_resize: bool,
 }
 
 fn adjusted(size: Size<i32, Logical>, delta: Point<i32, Logical>) -> Size<i32, Logical> {
@@ -81,7 +83,16 @@ impl WaylandServer {
     ) -> bool {
         let window = self.window(id).unwrap();
         let size = window.size_constraints().constrain(requested);
-        self.apply_window_size(id, base, size)
+        let changed = self.apply_window_size(id, base, size, true);
+        if changed {
+            self.state
+                .windows
+                .get_mut(&id.surface)
+                .unwrap()
+                .floating
+                .user_size = Some(size);
+        }
+        changed
     }
 
     pub(super) fn apply_window_size(
@@ -89,6 +100,7 @@ impl WaylandServer {
         id: &WindowId,
         base: Size<i32, Logical>,
         size: Size<i32, Logical>,
+        user_resize: bool,
     ) -> bool {
         let window = self.window(id).unwrap();
         let tiled = window.tiled.is_some();
@@ -121,6 +133,7 @@ impl WaylandServer {
         {
             resize.desired = size;
             resize.desired_tiled = tiled;
+            resize.desired_user_resize = user_resize;
         } else {
             let serial = self
                 .configure_normal_window(id, size)
@@ -135,6 +148,8 @@ impl WaylandServer {
                 desired: size,
                 sent_tiled: tiled,
                 desired_tiled: tiled,
+                sent_user_resize: user_resize,
+                desired_user_resize: user_resize,
             });
         }
         true
@@ -158,6 +173,9 @@ impl State {
         }
         self.placement_update = true;
         let resize = window.owner_resize.take().unwrap();
+        if resize.sent_user_resize && window.floating.user_size == Some(resize.sent) {
+            window.floating.user_size = Some(window.geometry().unwrap().size);
+        }
         if resize.desired == resize.sent && resize.desired_tiled == resize.sent_tiled {
             return;
         }
@@ -176,6 +194,8 @@ impl State {
             desired: size,
             sent_tiled: resize.desired_tiled,
             desired_tiled: resize.desired_tiled,
+            sent_user_resize: resize.desired_user_resize,
+            desired_user_resize: resize.desired_user_resize,
         });
     }
 }

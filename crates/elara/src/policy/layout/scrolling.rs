@@ -61,7 +61,7 @@ impl Scrolling {
         &mut self,
         server: &mut WaylandServer,
         layout: Layout,
-        request: Option<(&WindowId, bool)>,
+        request: Option<(&WindowId, Option<Rectangle<i32, Logical>>)>,
         resize: Option<&WindowLayoutResize>,
         strict: bool,
     ) -> Result<OperationOutcome, LayoutError> {
@@ -144,7 +144,7 @@ impl Scrolling {
         view: &LayoutView<'_>,
         layout: Layout,
         focus: Option<&WindowId>,
-        request: Option<(&WindowId, bool)>,
+        request: Option<(&WindowId, Option<Rectangle<i32, Logical>>)>,
     ) -> Result<Projection, LayoutError> {
         let mut placements = Vec::new();
         for window in view
@@ -155,14 +155,14 @@ impl Scrolling {
                 target: window.mapping().unwrap(),
             });
         }
-        if let Some((target, true)) = request {
+        if let Some((target, Some(geometry))) = request {
             placements.push(WindowPlacement::FloatingOverride {
                 target: view.window(target).unwrap().mapping().unwrap(),
-                enabled: true,
+                geometry: Some(geometry),
             });
         }
         let Some(work_area) = view.work_area() else {
-            if request.is_some_and(|(_, enabled)| !enabled) {
+            if request.is_some_and(|(_, geometry)| geometry.is_none()) {
                 return Err(OperationError::NoOutput.into());
             }
             return Ok(Projection {
@@ -172,7 +172,7 @@ impl Scrolling {
             });
         };
         let Some(area) = layout.area(work_area) else {
-            if request.is_some_and(|(_, enabled)| !enabled) {
+            if request.is_some_and(|(_, geometry)| geometry.is_none()) {
                 return Err(LayoutError::ConstraintConflict);
             }
             placements.extend(without_layout_area(view, request.map(|(target, _)| target)));
@@ -195,7 +195,9 @@ impl Scrolling {
                             && !window.is_minimized()
                             && !request
                                 .filter(|(target, _)| *target == window.id())
-                                .map_or(window.has_floating_override(), |(_, enabled)| enabled)
+                                .map_or(window.has_floating_override(), |(_, geometry)| {
+                                    geometry.is_some()
+                                })
                     })
                 })
                 .collect();
@@ -279,8 +281,8 @@ impl Scrolling {
                     .clamp(i64::from(i32::MIN), i64::from(i32::MAX) - i64::from(size.h))
                     as i32;
                 let geometry = Rectangle::new((x, y).into(), *size);
-                let joining =
-                    request.is_some_and(|(target, floating)| target == window.id() && !floating);
+                let joining = request
+                    .is_some_and(|(target, geometry)| target == window.id() && geometry.is_none());
                 let mode_origin = (
                     x,
                     if window.mode() == WindowMode::Fullscreen {
@@ -344,10 +346,10 @@ impl Scrolling {
                 }
             }
         }
-        if let Some((target, false)) = request
+        if let Some((target, None)) = request
             && !placements.iter().any(|placement| matches!(placement, WindowPlacement::JoinTiled { target: mapping, .. } if mapping.id() == target))
         {
-            placements.push(WindowPlacement::FloatingOverride { target: view.window(target).unwrap().mapping().unwrap(), enabled: false });
+            placements.push(WindowPlacement::FloatingOverride { target: view.window(target).unwrap().mapping().unwrap(), geometry: None });
         }
         Ok(Projection {
             placements,

@@ -71,6 +71,16 @@ fn invalid_kdl_and_semantic_errors_reject_the_complete_candidate_with_locations(
         "appearance { focus-ring { width 1.5; } }",
         "appearance { focus-ring { color \"#12345\"; } }",
         "appearance { focus-ring { color \"#123456gg\"; } }",
+        "window-rules { rule { floating-size width=800 height=600; } }",
+        "window-rules { rule app-id=\"\" { floating-size width=800 height=600; } }",
+        "window-rules { rule app-id=\"app\" {} }",
+        "window-rules { rule app-id=\"app\" { floating-size width=0 height=600; } }",
+        "window-rules { rule app-id=\"app\" { floating-size width=800 height=-1; } }",
+        "window-rules { rule app-id=\"app\" { floating-size width=2147483648 height=600; } }",
+        "window-rules { rule app-id=\"app\" { floating-size width=800.5 height=600; } }",
+        "window-rules { rule app-id=\"app\" { floating-size width=800; } }",
+        "window-rules { rule app-id=\"app\" { floating-size width=800 height=600; }; rule app-id=\"app\" { floating-size width=900 height=700; } }",
+        "window-rules { rule app-id=\"app\" { floating-size width=800 height=600; unknown 1; } }",
     ] {
         let source = format!("// Configuration with a deliberate error\n{source}");
         let error = Settings::parse(Path::new("review.kdl"), &source).unwrap_err();

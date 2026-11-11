@@ -1,6 +1,7 @@
 use super::*;
 
 mod columns;
+mod floating;
 mod insertion;
 mod padding;
 

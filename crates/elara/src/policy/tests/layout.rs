@@ -596,10 +596,11 @@ fn divider_resize_clamps_all_windows_coalesces_slow_clients_and_escape_restores_
     policy.dispatch_shortcuts(&mut server).unwrap();
     let gesture = server.take_window_layout_resize().unwrap();
     let target = server.window(&a.id).unwrap().mapping().unwrap();
+    let geometry = server.window(&a.id).unwrap().floating_geometry();
     assert_eq!(
         server.arrange_layout_resize(&gesture, |_| vec![WindowPlacement::FloatingOverride {
             target,
-            enabled: true
+            geometry
         }]),
         Err(LayoutError::Operation(OperationError::Unsupported))
     );

@@ -68,6 +68,7 @@ pub struct Window {
     pub(super) tiled: Option<super::layout::TiledPlacement>,
     pub(super) constraint_floating: bool,
     pub(super) floating_override: bool,
+    pub(super) floating: super::layout::FloatingState,
     pub(super) layout_limits: Option<(Size<i32, Logical>, Size<i32, Logical>)>,
     pub(super) foreign: Option<smithay::wayland::foreign_toplevel_list::ForeignToplevelHandle>,
     pub(super) management: Option<super::toplevel_management::Managed>,
@@ -415,6 +416,9 @@ impl State {
             self.dialog_focus_dirty = true;
             self.placement_update = true;
             if window.mapped {
+                if window.x11().is_some() {
+                    window.floating.natural_size = window.geometry().map(|geometry| geometry.size);
+                }
                 self.mapping_sequence = self
                     .mapping_sequence
                     .checked_add(1)
@@ -450,6 +454,7 @@ impl State {
             window.tiled = None;
             window.constraint_floating = false;
             window.floating_override = false;
+            window.floating = Default::default();
             window.layout_limits = None;
             window.visibility = Default::default();
             let id = window.id.clone();
@@ -505,6 +510,7 @@ impl XdgShellHandler for State {
                 tiled: None,
                 constraint_floating: false,
                 floating_override: false,
+                floating: Default::default(),
                 layout_limits: None,
                 foreign: None,
                 management: None,

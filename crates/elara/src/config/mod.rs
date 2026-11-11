@@ -8,7 +8,10 @@ use std::{
 
 use elara_core::wayland::{Appearance, KeyboardWindowOperation, WindowModeAction};
 use kdl::{KdlDocument, KdlNode, KdlValue};
-use smithay::input::keyboard::ModifiersState;
+use smithay::{
+    input::keyboard::ModifiersState,
+    utils::{Logical, Size},
+};
 
 use crate::commands::{Direction, Shortcut};
 
@@ -92,6 +95,7 @@ pub(crate) struct Settings {
     pub steps: Steps,
     pub pointer: Pointer,
     pub layout: Layout,
+    pub floating_sizes: BTreeMap<String, Size<i32, Logical>>,
 }
 
 #[derive(Debug)]
@@ -157,6 +161,7 @@ impl Settings {
             .appearance(document.get("appearance").unwrap(), &mut appearance)
             .unwrap();
         let mut settings = Self {
+            floating_sizes: BTreeMap::new(),
             appearance,
             bindings: BTreeMap::new(),
             steps: Steps {
@@ -225,6 +230,49 @@ impl Settings {
             reader.shape(node, 0, &[], true)?;
             let children = reader.children(node)?;
             match node.name().value() {
+                "window-rules" => {
+                    for rule in children.nodes() {
+                        if rule.name().value() != "rule" {
+                            return reader.fail(rule, "expected a window rule");
+                        }
+                        reader.shape(rule, 0, &["app-id"], true)?;
+                        let app_id = rule
+                            .get("app-id")
+                            .and_then(KdlValue::as_string)
+                            .filter(|id| !id.is_empty())
+                            .ok_or_else(|| {
+                                reader.error(rule, "expected a nonempty app-id string")
+                            })?;
+                        let parameters = reader.children(rule)?;
+                        reader.unique(parameters)?;
+                        if parameters.nodes().len() != 1
+                            || parameters.get("floating-size").is_none()
+                        {
+                            return reader.fail(rule, "expected one floating-size setting");
+                        }
+                        let size = parameters.get("floating-size").unwrap();
+                        reader.shape(size, 0, &["width", "height"], false)?;
+                        let dimension = |name| {
+                            size.get(name)
+                                .and_then(KdlValue::as_integer)
+                                .and_then(|value| i32::try_from(value).ok())
+                                .filter(|value| *value > 0)
+                                .ok_or_else(|| {
+                                    reader.error(size, format!("expected a positive 32-bit {name}"))
+                                })
+                        };
+                        if self
+                            .floating_sizes
+                            .insert(
+                                app_id.into(),
+                                (dimension("width")?, dimension("height")?).into(),
+                            )
+                            .is_some()
+                        {
+                            return reader.fail(rule, "duplicate app-id rule");
+                        }
+                    }
+                }
                 "appearance" => reader.appearance(node, &mut self.appearance)?,
                 "bindings" => self.bindings(&reader, children)?,
                 "keyboard" => {

@@ -327,6 +327,14 @@ impl Client {
         self.sync(server);
     }
     fn window(&mut self, server: &mut WaylandServer, size: (i32, i32)) -> Native {
+        self.window_with(server, size, |_| {})
+    }
+    fn window_with(
+        &mut self,
+        server: &mut WaylandServer,
+        size: (i32, i32),
+        setup: impl FnOnce(&xdg_toplevel::XdgToplevel),
+    ) -> Native {
         let surface = self
             .probe
             .compositor
@@ -340,6 +348,7 @@ impl Client {
                 .unwrap()
                 .get_xdg_surface(&surface, &self.queue.handle(), ());
         let top = xdg.get_toplevel(&self.queue.handle(), ());
+        setup(&top);
         surface.commit();
         self.sync(server);
         self.commit(server, &surface, size);

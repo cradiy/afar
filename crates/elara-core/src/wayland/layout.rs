@@ -57,7 +57,7 @@ pub enum WindowPlacement {
     },
     FloatingOverride {
         target: WindowMapping,
-        enabled: bool,
+        geometry: Option<Rectangle<i32, Logical>>,
     },
     RestoreFloating {
         target: WindowMapping,
@@ -88,7 +88,27 @@ pub(super) struct TiledPlacement {
     floating: Rectangle<i32, Logical>,
 }
 
+#[derive(Debug, Default)]
+pub(super) struct FloatingState {
+    pub(super) user_size: Option<Size<i32, Logical>>,
+    pub(super) natural_size: Option<Size<i32, Logical>>,
+    pub(super) location: Option<Point<i32, Logical>>,
+}
+
 impl Window {
+    /// Last size explicitly chosen by an owner or interactive floating resize.
+    pub fn floating_user_size(&self) -> Option<Size<i32, Logical>> {
+        self.floating.user_size
+    }
+
+    /// Client geometry committed without a compositor-selected size or mode.
+    pub fn floating_natural_size(&self) -> Option<Size<i32, Logical>> {
+        self.floating.natural_size
+    }
+
+    pub fn floating_restore_location(&self) -> Option<Point<i32, Logical>> {
+        self.floating.location
+    }
     pub fn scrolling_origin(&self) -> Option<Point<i32, Logical>> {
         self.tiled.and_then(|tiled| tiled.mode_origin)
     }
@@ -244,7 +264,7 @@ impl WaylandServer {
                 _ => false,
             };
             let floating_override = match placement {
-                WindowPlacement::FloatingOverride { enabled, .. } => *enabled,
+                WindowPlacement::FloatingOverride { geometry, .. } => geometry.is_some(),
                 WindowPlacement::JoinTiled { .. } => false,
                 _ => window.floating_override,
             };
@@ -296,13 +316,22 @@ impl WaylandServer {
                         }),
                     )
                 }
-                WindowPlacement::FloatingOverride { enabled: false, .. } => (
+                WindowPlacement::FloatingOverride { geometry: None, .. } => (
                     window.location().ok_or(OperationError::BlockedTarget)?,
                     None,
                     window.tiled,
                 ),
-                WindowPlacement::FloatingOverride { enabled: true, .. }
-                | WindowPlacement::RestoreFloating { .. }
+                WindowPlacement::FloatingOverride {
+                    geometry: Some(geometry),
+                    ..
+                } => {
+                    if window.is_changing_mode() && window.tiled.is_some() {
+                        return Err(OperationError::Busy.into());
+                    }
+                    normal = Some(*geometry);
+                    (geometry.loc, Some(geometry.size), None)
+                }
+                WindowPlacement::RestoreFloating { .. }
                 | WindowPlacement::ConstraintFloating { .. } => {
                     if window.is_changing_mode() && window.tiled.is_some() {
                         return Err(OperationError::Busy.into());
@@ -391,6 +420,15 @@ impl WaylandServer {
             if checked.layout_changed {
                 self.state.observe_window(id, super::WindowChange::Geometry);
                 let window = self.state.windows.get_mut(&id.surface).unwrap();
+                if window.tiled.is_none()
+                    && checked.tiled.is_some()
+                    && (window.floating.location.is_some() || window.floating.user_size.is_some())
+                {
+                    window.floating.location = window.normal_geometry().map(|rect| rect.loc);
+                }
+                if checked.floating_override && !window.floating_override {
+                    window.floating.location = checked.normal.map(|rect| rect.loc);
+                }
                 window.tiled = checked.tiled;
                 window.constraint_floating = checked.constraint_floating;
                 window.floating_override = checked.floating_override;
@@ -408,7 +446,7 @@ impl WaylandServer {
                 inserted |= checked.inserted;
             }
             if let Some(base) = checked.size_base {
-                resized |= self.apply_window_size(id, base, checked.size.unwrap());
+                resized |= self.apply_window_size(id, base, checked.size.unwrap(), false);
             }
         }
         self.state.finish_window_placements(
