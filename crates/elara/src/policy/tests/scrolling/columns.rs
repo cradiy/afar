@@ -25,6 +25,172 @@ fn invoke(
     policy.execute_control(server, invocation)
 }
 
+fn toggle_full_width(
+    policy: &mut DesktopPolicy,
+    server: &mut WaylandServer,
+    window: &Native,
+) -> Result<OperationOutcome, elara_control::Failure> {
+    policy.execute_control(
+        server,
+        elara_control::Invocation {
+            action: elara_control::Action::LayoutToggleFullWidth {},
+            target: Some(format!(
+                "w{}",
+                server.window(&window.id).unwrap().mapping_order().unwrap()
+            )),
+        },
+    )
+}
+
+#[test]
+fn super_f_and_ipc_toggle_column_width_without_changing_client_modes_or_neighbor_widths() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (100, 80));
+    let b = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&a, &b]);
+    policy
+        .request_window(
+            &mut server,
+            &b.id,
+            elara_core::wayland::WindowOperation::Resize((80, 0).into()),
+        )
+        .unwrap();
+    settle(&mut client, &mut server, &[&a, &b]);
+    let original = slot(&server, &b).size;
+    assert_eq!(original.w, 576);
+    chord(&mut server, &mut policy, &[125, 33]);
+    settle(&mut client, &mut server, &[&a, &b]);
+    assert_eq!(
+        slot(&server, &b),
+        Rectangle::new((0, 0).into(), (1000, 600).into())
+    );
+    let states = &client.probe.toplevel_states[&b.top.id().protocol_id()];
+    assert!(!states.contains(&(xdg_toplevel::State::Fullscreen as u32)));
+    assert!(!states.contains(&(xdg_toplevel::State::Maximized as u32)));
+    assert_eq!(server.window(&b.id).unwrap().mode(), WindowMode::Normal);
+    chord(&mut server, &mut policy, &[125, 35]);
+    assert_eq!(slot(&server, &b).loc.x, 504);
+    assert_eq!(slot(&server, &a).size.w, 496);
+    assert_eq!(server.keyboard_focus(), Some(&a.id));
+    toggle_full_width(&mut policy, &mut server, &b).unwrap();
+    settle(&mut client, &mut server, &[&a, &b]);
+    assert_eq!(slot(&server, &b).size, original);
+    assert_eq!(server.keyboard_focus(), Some(&a.id));
+    // Repeated toggles need not wait for a client buffer to preserve the saved width.
+    toggle_full_width(&mut policy, &mut server, &b).unwrap();
+    toggle_full_width(&mut policy, &mut server, &b).unwrap();
+    settle(&mut client, &mut server, &[&a, &b]);
+    assert_eq!(slot(&server, &b).size, original);
+}
+
+#[test]
+fn full_width_keeps_grouped_row_heights_and_rejects_a_constrained_member_atomically() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (100, 80));
+    let b = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&a, &b]);
+    invoke(&mut policy, &mut server, &b, "layout.join", "left").unwrap();
+    settle(&mut client, &mut server, &[&a, &b]);
+    policy
+        .request_window(
+            &mut server,
+            &b.id,
+            elara_core::wayland::WindowOperation::Resize((0, 40).into()),
+        )
+        .unwrap();
+    settle(&mut client, &mut server, &[&a, &b]);
+    a.top.set_max_size(700, 0);
+    a.surface.commit();
+    client.sync(&mut server);
+    let original = [slot(&server, &a), slot(&server, &b)];
+    let count = client.probe.sizes.len();
+    assert_eq!(
+        toggle_full_width(&mut policy, &mut server, &b)
+            .unwrap_err()
+            .code,
+        "constraint_conflict"
+    );
+    client.sync(&mut server);
+    assert_eq!([slot(&server, &a), slot(&server, &b)], original);
+    assert_eq!(
+        client.probe.sizes.len(),
+        count,
+        "a rejected width toggle sent partial configures"
+    );
+    a.top.set_max_size(0, 0);
+    a.surface.commit();
+    client.sync(&mut server);
+    toggle_full_width(&mut policy, &mut server, &b).unwrap();
+    settle(&mut client, &mut server, &[&a, &b]);
+    for (window, old) in [&a, &b].into_iter().zip(original) {
+        let geometry = slot(&server, window);
+        assert_eq!(geometry.size.w, 1000);
+        assert_eq!(geometry.size.h, old.size.h);
+        assert_eq!(geometry.loc.y, old.loc.y);
+        let states = &client.probe.toplevel_states[&window.top.id().protocol_id()];
+        assert!(!states.contains(&(xdg_toplevel::State::Fullscreen as u32)));
+        assert!(!states.contains(&(xdg_toplevel::State::Maximized as u32)));
+    }
+    chord(&mut server, &mut policy, &[125, 37]);
+    assert_eq!(server.keyboard_focus(), Some(&a.id));
+    chord(&mut server, &mut policy, &[125, 33]);
+    settle(&mut client, &mut server, &[&a, &b]);
+    assert_eq!([slot(&server, &a), slot(&server, &b)], original);
+}
+
+#[test]
+fn full_width_tracks_output_changes_and_vertical_resize_keeps_the_saved_column_width() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&a]);
+    toggle_full_width(&mut policy, &mut server, &a).unwrap();
+    settle(&mut client, &mut server, &[&a]);
+    output(&mut server, (1200, 700), 1.);
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&a]);
+    assert_eq!(slot(&server, &a).size.w, 1200);
+    policy
+        .request_window(
+            &mut server,
+            &a.id,
+            elara_core::wayland::WindowOperation::Resize((0, -100).into()),
+        )
+        .unwrap();
+    settle(&mut client, &mut server, &[&a]);
+    toggle_full_width(&mut policy, &mut server, &a).unwrap();
+    settle(&mut client, &mut server, &[&a]);
+    assert_eq!(slot(&server, &a).size.w, 596);
+    toggle_full_width(&mut policy, &mut server, &a).unwrap();
+    settle(&mut client, &mut server, &[&a]);
+    policy
+        .request_window(
+            &mut server,
+            &a.id,
+            elara_core::wayland::WindowOperation::Resize((-50, 0).into()),
+        )
+        .unwrap();
+    settle(&mut client, &mut server, &[&a]);
+    assert_eq!(slot(&server, &a).size.w, 1150);
+    toggle_full_width(&mut policy, &mut server, &a).unwrap();
+    settle(&mut client, &mut server, &[&a]);
+    assert_eq!(slot(&server, &a).size.w, 1200);
+    toggle_full_width(&mut policy, &mut server, &a).unwrap();
+    settle(&mut client, &mut server, &[&a]);
+    assert_eq!(slot(&server, &a).size.w, 1150);
+}
+
 #[test]
 fn grouped_rows_accept_modified_navigation_and_reordering_while_plain_j_k_reach_the_client() {
     let mut server = WaylandServer::new().unwrap();
@@ -176,7 +342,7 @@ fn fullscreen_and_maximized_rows_get_temporary_columns_and_return_to_their_origi
         chord(
             &mut server,
             &mut policy,
-            &[125, if maximize { 50 } else { 33 }],
+            if maximize { &[125, 50] } else { &[125, 42, 33] },
         );
         client.sync(&mut server);
         client.commit(&mut server, &b.surface, (1000, 600));
@@ -194,7 +360,7 @@ fn fullscreen_and_maximized_rows_get_temporary_columns_and_return_to_their_origi
         chord(
             &mut server,
             &mut policy,
-            &[125, if maximize { 50 } else { 33 }],
+            if maximize { &[125, 50] } else { &[125, 42, 33] },
         );
         client.sync(&mut server);
         assert_eq!(
@@ -366,7 +532,7 @@ fn disconnecting_the_original_column_does_not_attach_a_restored_fullscreen_windo
     original_client.commit(&mut server, &a.surface, (496, 296));
     client.sync(&mut server);
     client.commit(&mut server, &b.surface, (496, 296));
-    chord(&mut server, &mut policy, &[125, 33]);
+    chord(&mut server, &mut policy, &[125, 42, 33]);
     client.sync(&mut server);
     client.commit(&mut server, &b.surface, (1000, 600));
     policy.reconcile_windows(&mut server, true);
@@ -380,7 +546,7 @@ fn disconnecting_the_original_column_does_not_attach_a_restored_fullscreen_windo
     client.commit(&mut server, &c.surface, (496, 600));
     server.activate_window(&b.id);
     policy.dispatch_shortcuts(&mut server).unwrap();
-    chord(&mut server, &mut policy, &[125, 33]);
+    chord(&mut server, &mut policy, &[125, 42, 33]);
     client.sync(&mut server);
     client.commit(&mut server, &b.surface, (496, 296));
     policy.reconcile_windows(&mut server, true);

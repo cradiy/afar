@@ -29,7 +29,9 @@ impl Scrolling {
             * layout.column_width)
             .round()
             .max(1.) as i32;
-        let desired = if self
+        let desired = if column.full_width {
+            area.w
+        } else if self
             .configured_width
             .is_none_or(|configured| configured == layout.column_width)
         {

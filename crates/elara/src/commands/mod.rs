@@ -114,6 +114,7 @@ pub(super) enum Shortcut {
     Reorder(Direction),
     Join(elara_control::HorizontalDirection),
     Split(elara_control::HorizontalDirection),
+    ToggleFullWidth,
     KeyboardOperation(KeyboardWindowOperation),
     KeyboardStep(Point<i32, Logical>),
     FinishKeyboardOperation,

@@ -153,6 +153,7 @@ impl Scrolling {
             id: self.next_column,
             members,
             width,
+            full_width: false,
             height: None,
             focused: None,
         }
@@ -256,6 +257,24 @@ impl Scrolling {
         let previous = self.columns.clone();
         let heights = self.heights.clone();
         match operation {
+            LayoutOperation::ToggleFullWidth => {
+                self.normal_column(server, column)?;
+                if !self.columns[column].full_width {
+                    let width = server.output_work_area().unwrap().size.w;
+                    if self.visible(server, column).any(|mapping| {
+                        let window = server.window(mapping.id()).unwrap();
+                        let height = window.tiled_geometry().unwrap().size.h;
+                        window
+                            .size_constraints()
+                            .constrain((width, height).into())
+                            .w
+                            != width
+                    }) {
+                        return Err(LayoutError::ConstraintConflict);
+                    }
+                }
+                self.columns[column].full_width = !self.columns[column].full_width;
+            }
             LayoutOperation::Move(Direction::Left | Direction::Right) => {
                 let direction = match operation {
                     LayoutOperation::Move(Direction::Left) => HorizontalDirection::Left,

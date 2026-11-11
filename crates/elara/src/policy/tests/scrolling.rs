@@ -15,7 +15,7 @@ fn settle(client: &mut Client, server: &mut WaylandServer, windows: &[&Native]) 
 }
 
 #[test]
-fn super_f_enters_real_fullscreen_and_restores_the_original_half_width_tile() {
+fn super_shift_f_enters_real_fullscreen_and_restores_the_original_half_width_tile() {
     let mut server = WaylandServer::new().unwrap();
     let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
     output(&mut server, (1000, 600), 1.);
@@ -28,7 +28,7 @@ fn super_f_enters_real_fullscreen_and_restores_the_original_half_width_tile() {
     let original = slot(&server, &c);
     let floating = server.window(&c.id).unwrap().floating_geometry();
     for fullscreen in [true, false] {
-        chord(&mut server, &mut policy, &[125, 33]);
+        chord(&mut server, &mut policy, &[125, 42, 33]);
         client.sync(&mut server);
         let states = &client.probe.toplevel_states[&c.top.id().protocol_id()];
         assert_eq!(
@@ -65,8 +65,8 @@ fn super_f_enters_real_fullscreen_and_restores_the_original_half_width_tile() {
         }
     }
     // A second keypress before the first fullscreen buffer arrives still restores the tile.
-    chord(&mut server, &mut policy, &[125, 33]);
-    chord(&mut server, &mut policy, &[125, 33]);
+    chord(&mut server, &mut policy, &[125, 42, 33]);
+    chord(&mut server, &mut policy, &[125, 42, 33]);
     client.sync(&mut server);
     client.commit(&mut server, &c.surface, (1000, 600));
     client.sync(&mut server);
@@ -90,7 +90,7 @@ fn fullscreen_columns_pan_with_the_strip_when_keyboard_and_automation_change_foc
     policy.reconcile_windows(&mut server, true);
     settle(&mut client, &mut server, &[&a, &b, &c]);
     chord(&mut server, &mut policy, &[125, 35]);
-    chord(&mut server, &mut policy, &[125, 33]);
+    chord(&mut server, &mut policy, &[125, 42, 33]);
     client.sync(&mut server);
     client.commit(&mut server, &b.surface, (1000, 600));
     policy.reconcile_windows(&mut server, true);
@@ -161,7 +161,7 @@ fn shift_h_l_reorder_fullscreen_columns_and_normal_neighbors_without_changing_mo
     let floating = server.window(&b.id).unwrap().floating_geometry();
     chord(&mut server, &mut policy, &[125, 35]);
     let original = [slot(&server, &a), slot(&server, &b), slot(&server, &c)];
-    chord(&mut server, &mut policy, &[125, 33]);
+    chord(&mut server, &mut policy, &[125, 42, 33]);
     chord(&mut server, &mut policy, &[125, 42, 35]);
     assert_eq!(
         [slot(&server, &a), slot(&server, &b), slot(&server, &c)],

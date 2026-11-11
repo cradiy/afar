@@ -581,11 +581,15 @@ impl DesktopPolicy {
                         changed |= commands::execute(server, Command::Focus(target));
                     }
                 }
-                Shortcut::Reorder(_) | Shortcut::Join(_) | Shortcut::Split(_) => {
+                Shortcut::Reorder(_)
+                | Shortcut::Join(_)
+                | Shortcut::Split(_)
+                | Shortcut::ToggleFullWidth => {
                     let operation = match operation {
                         Shortcut::Reorder(direction) => layout::LayoutOperation::Move(direction),
                         Shortcut::Join(direction) => layout::LayoutOperation::Join(direction),
                         Shortcut::Split(direction) => layout::LayoutOperation::Split(direction),
+                        Shortcut::ToggleFullWidth => layout::LayoutOperation::ToggleFullWidth,
                         _ => unreachable!(),
                     };
                     changed |= self

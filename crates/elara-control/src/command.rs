@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 
 use crate::Failure;
 
-pub const ACTIONS: [&str; 15] = [
+pub const ACTIONS: [&str; 16] = [
     "window.focus",
     "window.close",
     "window.move",
@@ -20,6 +20,7 @@ pub const ACTIONS: [&str; 15] = [
     "layout.move",
     "layout.join",
     "layout.split",
+    "layout.toggle_full_width",
 ];
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, ValueEnum)]
@@ -49,6 +50,9 @@ pub enum Mode {
 #[derive(Debug, Clone, Serialize, Deserialize, Subcommand)]
 #[serde(tag = "action", content = "args", deny_unknown_fields)]
 pub enum Action {
+    #[serde(rename = "layout.toggle_full_width")]
+    #[command(name = "layout.toggle_full_width")]
+    LayoutToggleFullWidth {},
     #[serde(rename = "layout.move")]
     #[command(name = "layout.move")]
     LayoutMove {

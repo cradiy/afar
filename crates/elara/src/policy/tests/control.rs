@@ -245,6 +245,7 @@ fn commands_capture_mapping_lifetimes_publish_before_reply_and_reject_invalid_pa
         json!({"action":"does.not.exist","args":{}}),
         json!({"action":"layout.join","args":{"direction":"up"}}),
         json!({"action":"layout.split","args":{"direction":"down"}}),
+        json!({"action":"layout.toggle_full_width","args":{"extra":true}}),
         json!({"action":"layout.move","args":{"direction":"left","extra":true}}),
     ] {
         let error =

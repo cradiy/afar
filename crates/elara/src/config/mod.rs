@@ -479,12 +479,14 @@ impl Reader<'_> {
             | "window.toggle_floating"
             | "window.begin_move"
             | "window.begin_resize"
+            | "layout.toggle_full_width"
             | "pointer.release"
             | "shortcuts.toggle_inhibition" => {
                 self.shape(node, 0, &[], false)?;
                 match node.name().value() {
                     "window.close" => window(Shortcut::Close),
                     "window.minimize" => window(Shortcut::Minimize),
+                    "layout.toggle_full_width" => window(Shortcut::ToggleFullWidth),
                     "window.toggle_floating" => window(Shortcut::ToggleFloating),
                     "window.toggle_fullscreen" => {
                         window(Shortcut::Mode(WindowModeAction::ToggleFullscreen))

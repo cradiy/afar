@@ -13,6 +13,7 @@ struct Column {
     id: u64,
     members: Vec<WindowMapping>,
     width: Option<i32>,
+    full_width: bool,
     height: Option<i32>,
     focused: Option<WindowMapping>,
 }
@@ -384,10 +385,25 @@ impl Scrolling {
         above: bool,
     ) -> Result<OperationOutcome, LayoutError> {
         let (column, _) = self.position(target.id()).unwrap();
-        let old_width = self.columns[column].width.replace(size.w);
+        let old_full_width = self.columns[column].full_width;
+        let current_width = server
+            .window(target.id())
+            .unwrap()
+            .tiled_geometry()
+            .unwrap()
+            .size
+            .w;
+        if size.w != current_width {
+            self.columns[column].full_width = false;
+        }
+        let old_width = self.columns[column].width;
+        if !self.columns[column].full_width {
+            self.columns[column].width = Some(size.w);
+        }
         let old_height = self.columns[column].height;
         let old_heights = self.heights.clone();
         if let Err(error) = self.resize_height(server, column, target, size.h, above) {
+            self.columns[column].full_width = old_full_width;
             self.columns[column].width = old_width;
             self.columns[column].height = old_height;
             self.heights = old_heights;
@@ -395,6 +411,7 @@ impl Scrolling {
         }
         let result = self.apply(server, layout, None, resize, true);
         if result.is_err() {
+            self.columns[column].full_width = old_full_width;
             self.columns[column].width = old_width;
             self.columns[column].height = old_height;
             self.heights = old_heights;

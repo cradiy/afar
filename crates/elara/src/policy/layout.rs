@@ -26,6 +26,7 @@ pub(super) enum LayoutOperation {
     Move(Direction),
     Join(elara_control::HorizontalDirection),
     Split(elara_control::HorizontalDirection),
+    ToggleFullWidth,
 }
 
 #[derive(Default)]

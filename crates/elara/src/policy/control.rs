@@ -74,6 +74,15 @@ impl DesktopPolicy {
             };
         };
         let operation = match invocation.action {
+            Action::LayoutToggleFullWidth {} => {
+                return self
+                    .request_layout(
+                        server,
+                        &target,
+                        super::layout::LayoutOperation::ToggleFullWidth,
+                    )
+                    .map_err(layout_failure);
+            }
             Action::LayoutMove { direction } => {
                 let direction = match direction {
                     Direction::Left => crate::commands::Direction::Left,

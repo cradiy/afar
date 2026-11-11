@@ -62,6 +62,7 @@ fn invalid_kdl_and_semantic_errors_reject_the_complete_candidate_with_locations(
         "bindings { bind \"Tab\" { focus.switch; } }",
         "bindings { bind \"Super+bracketleft\" { layout.join direction=\"up\"; } }",
         "bindings { bind \"Super+bracketright\" { layout.split direction=\"down\"; } }",
+        "bindings { bind \"Super+F\" { layout.toggle_full_width extra=#true; } }",
     ] {
         let source = format!("// Configuration with a deliberate error\n{source}");
         let error = Settings::parse(Path::new("review.kdl"), &source).unwrap_err();
