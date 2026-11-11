@@ -310,6 +310,31 @@ fn popup_handshake_scene_coordinates_and_group_stacking_share_the_pointer_target
 }
 
 #[test]
+fn rounded_parent_corners_do_not_clip_a_popup_or_its_input_target() {
+    let mut server = server();
+    server.set_appearance(crate::wayland::Appearance {
+        corner_radius: 12,
+        ..Default::default()
+    });
+    let mut client = TestClient::connect(&mut server);
+    let log = Log::default();
+    let (parent, _buffer, owner) = make_parent(&mut client, &mut server, &log, (2, 1));
+    assert!(server.window_under((2.1, 1.1).into()).is_none());
+    let pos = positioner(&client, (3, 2), (-1, -1), false);
+    let popup = Pop::new(&client, &parent.xdg, &pos, &log);
+    let image = solid(&client, (3, 2), 0xffffffff);
+    popup.map(&mut client, &mut server, &image);
+    let hit = server.window_under((2.1, 1.1).into()).unwrap();
+    assert_eq!(hit.window, owner);
+    assert_eq!(
+        hit.surface,
+        client.server_surface(&server, &popup.surface).id()
+    );
+    let mut canvas = scene::Canvas::new((12, 6), (0, 0), 1.);
+    assert_eq!(canvas.draw(&server).0[12 + 2], 0xffffffff);
+}
+
+#[test]
 fn positioner_flip_slide_and_resize_constraints_produce_exact_configure_geometry() {
     use xdg_positioner::ConstraintAdjustment as C;
     for (flags, offset, expected, size) in [

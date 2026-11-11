@@ -1,4 +1,8 @@
 // Explicit interaction bindings for the native and policy acceptance suites.
+appearance {
+    corner-radius 0
+    focus-ring { width 0; }
+}
 bindings {
     bind "Alt+Tab" { focus.switch; }
     bind "Alt+Shift+Tab" { focus.switch previous=#true; }

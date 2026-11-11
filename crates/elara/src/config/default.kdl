@@ -1,3 +1,10 @@
+appearance {
+    corner-radius 12
+    focus-ring {
+        width 3
+        color "#c49bff"
+    }
+}
 bindings {
     bind "Super+Q" { window.close; }
     bind "Super+H" { focus.direction direction="left"; }

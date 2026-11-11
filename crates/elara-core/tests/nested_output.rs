@@ -49,6 +49,8 @@ use wayland_client::{
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
+#[path = "nested_output/appearance.rs"]
+mod appearance;
 #[path = "nested_output/data_device.rs"]
 mod data_device;
 #[path = "nested_output/dmabuf.rs"]
@@ -1199,6 +1201,7 @@ fn main() {
             &window_id,
         );
     }
+    appearance::check(runtime.output.renderer());
     window_mode::check(&mut event_loop, &mut runtime, &dispatcher);
     scaling::check(&mut event_loop, &mut runtime, &dispatcher, &window_id);
     dmabuf::check(&mut event_loop, &mut runtime, &dispatcher, &window_id);

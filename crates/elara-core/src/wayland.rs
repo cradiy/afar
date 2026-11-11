@@ -104,6 +104,8 @@ pub use pointer::CursorImage;
 pub use popup::{Popup, PopupId};
 pub use presentation::ScenePresentation;
 pub use scene::{SceneElement, WindowHit};
+pub mod appearance;
+pub use appearance::{Appearance, AppearanceRenderer};
 pub(crate) use session_lock::LockFrame;
 pub use size_constraints::WindowSizeConstraints;
 pub use source::{WaylandEvent, WaylandSource};
@@ -209,6 +211,8 @@ impl WaylandServer {
             .add_keyboard(keymap, 600, 25)
             .map_err(InitError::Keyboard)?;
         let state = State {
+            appearance: Appearance::default(),
+            appearance_revision: Default::default(),
             compositor: CompositorState::new_v6::<State>(&display.handle()),
             shm: ShmState::new::<State>(&display.handle(), []),
             _single_pixel: SinglePixelBufferState::new::<State>(&display.handle()),
@@ -502,6 +506,8 @@ enum InputActivity {
 }
 
 struct State {
+    appearance: Appearance,
+    appearance_revision: smithay::backend::renderer::utils::CommitCounter,
     compositor: CompositorState,
     shm: ShmState,
     _single_pixel: SinglePixelBufferState,

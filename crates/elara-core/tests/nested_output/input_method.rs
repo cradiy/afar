@@ -280,6 +280,14 @@ pub(super) fn check(
         first.client.probe.keyboard.surface.as_ref(),
         Some(&first.surface.id())
     );
+    dispatcher
+        .as_source_mut()
+        .server_mut()
+        .set_appearance(elara_core::wayland::Appearance {
+            corner_radius: 12,
+            focus_width: 3,
+            focus_color: [196. / 255., 155. / 255., 1., 1.],
+        });
     let pixels = dispatcher
         .as_source_ref()
         .server()
@@ -291,6 +299,10 @@ pub(super) fn check(
         .unwrap();
     check_gpu_pixels(runtime.output.renderer(), &pixels, [0xff00ff00; 4]);
     drop(pixels);
+    dispatcher
+        .as_source_mut()
+        .server_mut()
+        .set_appearance(Default::default());
     let old_done = Arc::new(AtomicBool::new(false));
     surface.frame(&ime.queue.handle(), old_done.clone());
     surface.commit();

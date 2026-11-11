@@ -1,0 +1,92 @@
+use super::*;
+use smithay::backend::renderer::{
+    Color32F, Frame, element::surface::WaylandSurfaceTexture, pixman::PixmanRenderer,
+};
+use std::collections::BTreeMap;
+
+// Pixman's software path groups equal-coverage runs; the GLES path evaluates the mask in its shader.
+fn spans(
+    draw: &Draw<'_>,
+    coverage: impl Fn(Point<f64, Physical>) -> f64,
+) -> BTreeMap<u8, Vec<Rectangle<i32, Physical>>> {
+    let mut spans = BTreeMap::<u8, Vec<_>>::new();
+    for rect in draw.damage {
+        for y in rect.loc.y..rect.loc.y + rect.size.h {
+            let mut start = rect.loc.x;
+            let mut previous = 0;
+            for x in rect.loc.x..=rect.loc.x + rect.size.w {
+                let alpha = if x == rect.loc.x + rect.size.w {
+                    0
+                } else {
+                    (coverage(
+                        (
+                            f64::from(draw.dst.loc.x + x) + 0.5,
+                            f64::from(draw.dst.loc.y + y) + 0.5,
+                        )
+                            .into(),
+                    ) * 255.)
+                        .round() as u8
+                };
+                if alpha != previous {
+                    if previous != 0 {
+                        spans
+                            .entry(previous)
+                            .or_default()
+                            .push(Rectangle::new((start, y).into(), (x - start, 1).into()));
+                    }
+                    start = x;
+                    previous = alpha;
+                }
+            }
+        }
+    }
+    spans
+}
+
+impl AppearanceRenderer for PixmanRenderer {
+    type Programs = ();
+    fn appearance_programs(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn draw_rounded(
+        frame: &mut Self::Frame<'_, '_>,
+        _: &(),
+        surface: &WaylandSurfaceRenderElement<Self>,
+        shape: Shape,
+        draw: Draw<'_>,
+    ) -> Result<(), Self::Error> {
+        for (alpha, damage) in spans(&draw, |point| shape.coverage(point)) {
+            let alpha = surface.alpha() * f32::from(alpha) / 255.;
+            match surface.texture() {
+                WaylandSurfaceTexture::Texture(texture) => frame.render_texture_from_to(
+                    texture,
+                    draw.src,
+                    draw.dst,
+                    &damage,
+                    &[],
+                    surface.transform(),
+                    alpha,
+                )?,
+                WaylandSurfaceTexture::SolidColor(color) => {
+                    frame.draw_solid(draw.dst, &damage, *color * alpha)?
+                }
+            }
+        }
+        Ok(())
+    }
+    fn draw_ring(
+        frame: &mut Self::Frame<'_, '_>,
+        _: &(),
+        ring: &Ring,
+        draw: Draw<'_>,
+    ) -> Result<(), Self::Error> {
+        for (alpha, damage) in spans(&draw, |point| ring.coverage(point)) {
+            frame.draw_solid(
+                draw.dst,
+                &damage,
+                Color32F::from(ring.color) * (f32::from(alpha) / 255.),
+            )?;
+        }
+        Ok(())
+    }
+}

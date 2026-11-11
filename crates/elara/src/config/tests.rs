@@ -67,6 +67,10 @@ fn invalid_kdl_and_semantic_errors_reject_the_complete_candidate_with_locations(
         "layout { padding { left 2147483648; } }",
         "layout { padding { right 4; right 8; } }",
         "layout { padding { horizontal 8; } }",
+        "appearance { corner-radius -1; }",
+        "appearance { focus-ring { width 1.5; } }",
+        "appearance { focus-ring { color \"#12345\"; } }",
+        "appearance { focus-ring { color \"#123456gg\"; } }",
     ] {
         let source = format!("// Configuration with a deliberate error\n{source}");
         let error = Settings::parse(Path::new("review.kdl"), &source).unwrap_err();

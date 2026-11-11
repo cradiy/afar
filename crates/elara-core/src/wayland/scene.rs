@@ -2,15 +2,11 @@ use std::ops::ControlFlow;
 
 use smithay::wayland::shell::wlr_layer::Layer;
 use smithay::{
-    backend::renderer::{
-        ImportAll, ImportMem, Renderer,
-        element::{
-            Kind,
-            memory::MemoryRenderBufferRenderElement,
-            render_elements,
-            solid::{SolidColorBuffer, SolidColorRenderElement},
-            surface::WaylandSurfaceRenderElement,
-        },
+    backend::renderer::element::{
+        Kind,
+        memory::MemoryRenderBufferRenderElement,
+        solid::{SolidColorBuffer, SolidColorRenderElement},
+        surface::WaylandSurfaceRenderElement,
     },
     desktop::{
         WindowSurfaceType,
@@ -20,13 +16,103 @@ use smithay::{
     wayland::{compositor::with_states, shell::xdg::SurfaceCachedState},
 };
 
+use super::appearance::{AppearanceRenderer, Ring, RingElement, RoundedSurface, Shape};
 use super::{ObjectId, Resource, State, WaylandServer, Window, WindowId, WlSurface};
 
-render_elements! {
-    pub SceneElement<R> where R: ImportAll + ImportMem;
-    Surface=WaylandSurfaceRenderElement<R>,
-    Backdrop=SolidColorRenderElement,
-    Cursor=MemoryRenderBufferRenderElement<R>,
+pub enum SceneElement<R: AppearanceRenderer> {
+    Surface(WaylandSurfaceRenderElement<R>),
+    Backdrop(SolidColorRenderElement),
+    Cursor(MemoryRenderBufferRenderElement<R>),
+    Rounded(RoundedSurface<R>),
+    Ring(RingElement<R>),
+}
+
+macro_rules! scene_dispatch {
+    ($value:expr, $element:ident => $body:expr) => {
+        match $value {
+            Self::Surface($element) => $body,
+            Self::Backdrop($element) => $body,
+            Self::Cursor($element) => $body,
+            Self::Rounded($element) => $body,
+            Self::Ring($element) => $body,
+        }
+    };
+}
+
+use smithay::{
+    backend::renderer::{
+        element::{Element, Id, RenderElement, UnderlyingStorage},
+        utils::{CommitCounter, DamageSet, OpaqueRegions},
+    },
+    utils::{Buffer as BufferCoord, Physical, Transform, user_data::UserDataMap},
+};
+
+impl<R: AppearanceRenderer> Element for SceneElement<R> {
+    fn id(&self) -> &Id {
+        scene_dispatch!(self, e => e.id())
+    }
+    fn current_commit(&self) -> CommitCounter {
+        scene_dispatch!(self, e => e.current_commit())
+    }
+    fn src(&self) -> Rectangle<f64, BufferCoord> {
+        scene_dispatch!(self, e => e.src())
+    }
+    fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        scene_dispatch!(self, e => e.geometry(scale))
+    }
+    fn transform(&self) -> Transform {
+        scene_dispatch!(self, e => e.transform())
+    }
+    fn damage_since(
+        &self,
+        scale: Scale<f64>,
+        commit: Option<CommitCounter>,
+    ) -> DamageSet<i32, Physical> {
+        scene_dispatch!(self, e => e.damage_since(scale, commit))
+    }
+    fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+        scene_dispatch!(self, e => e.opaque_regions(scale))
+    }
+    fn alpha(&self) -> f32 {
+        scene_dispatch!(self, e => e.alpha())
+    }
+    fn kind(&self) -> Kind {
+        scene_dispatch!(self, e => e.kind())
+    }
+}
+impl<R: AppearanceRenderer> RenderElement<R> for SceneElement<R>
+where
+    R::TextureId: 'static,
+{
+    fn draw(
+        &self,
+        frame: &mut R::Frame<'_, '_>,
+        src: Rectangle<f64, BufferCoord>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        opaque: &[Rectangle<i32, Physical>],
+        cache: Option<&UserDataMap>,
+    ) -> Result<(), R::Error> {
+        scene_dispatch!(self, e => RenderElement::<R>::draw(e, frame, src, dst, damage, opaque, cache))
+    }
+    fn underlying_storage(&self, renderer: &mut R) -> Option<UnderlyingStorage<'_>> {
+        scene_dispatch!(self, e => RenderElement::<R>::underlying_storage(e, renderer))
+    }
+}
+impl<R: AppearanceRenderer> From<SolidColorRenderElement> for SceneElement<R> {
+    fn from(element: SolidColorRenderElement) -> Self {
+        Self::Backdrop(element)
+    }
+}
+impl<R: AppearanceRenderer> From<WaylandSurfaceRenderElement<R>> for SceneElement<R> {
+    fn from(element: WaylandSurfaceRenderElement<R>) -> Self {
+        Self::Surface(element)
+    }
+}
+impl<R: AppearanceRenderer> From<MemoryRenderBufferRenderElement<R>> for SceneElement<R> {
+    fn from(element: MemoryRenderBufferRenderElement<R>) -> Self {
+        Self::Cursor(element)
+    }
 }
 
 /// An input-region hit in desktop logical coordinates. The position is relative
@@ -74,6 +160,7 @@ pub(super) enum SceneNode<'a> {
         origin: Point<f64, Logical>,
         window: Option<&'a WindowId>,
         input: bool,
+        decorate: bool,
     },
     Backdrop {
         buffer: &'a SolidColorBuffer,
@@ -164,7 +251,7 @@ impl WaylandServer {
         scale: Scale<f64>,
     ) -> Result<Vec<SceneElement<R>>, R::Error>
     where
-        R: Renderer + ImportAll + ImportMem,
+        R: AppearanceRenderer,
         R::TextureId: Clone + 'static,
     {
         self.scene_render_elements_with_cursor(renderer, output_origin, scale, true)
@@ -178,23 +265,78 @@ impl WaylandServer {
         cursor: bool,
     ) -> Result<Vec<SceneElement<R>>, R::Error>
     where
-        R: Renderer + ImportAll + ImportMem,
+        R: AppearanceRenderer,
         R::TextureId: Clone + 'static,
     {
         let mut elements = Vec::new();
+        let style = self.state.appearance;
+        let programs = if style.corner_radius > 0 || style.focus_width > 0 {
+            Some(renderer.appearance_programs()?)
+        } else {
+            None
+        };
         let result = self.state.visit_scene_with_cursor(cursor, |node| {
             match node {
                 SceneNode::Tree {
-                    surface, origin, ..
+                    surface,
+                    origin,
+                    window,
+                    decorate,
+                    ..
                 } => {
+                    let rect = decorate
+                        .then(|| self.window(window.unwrap()).unwrap().appearance_rect())
+                        .flatten();
+                    let shape = rect
+                        .filter(|_| style.corner_radius > 0)
+                        .map(|rect| Shape::new(rect, style.corner_radius, output_origin, scale));
                     if let Err(error) = self.append_surface_tree_render_elements(
                         surface,
                         renderer,
                         (origin - output_origin.to_f64()).to_physical(scale),
                         scale,
                         &mut elements,
+                        |states, element| {
+                            if decorate {
+                                SceneElement::Rounded(RoundedSurface::new(
+                                    element,
+                                    programs.clone(),
+                                    shape,
+                                    states,
+                                    scale,
+                                ))
+                            } else {
+                                SceneElement::Surface(element)
+                            }
+                        },
                     ) {
                         return ControlFlow::Break(Err(error));
+                    }
+                    if let Some(rect) = rect
+                        && window == self.keyboard_focus()
+                        && style.focus_width > 0
+                        && style.focus_color[3] > 0.
+                    {
+                        let ring = with_states(surface, |states| {
+                            Ring::new(
+                                states,
+                                Shape::new(rect, style.corner_radius, output_origin, scale),
+                                style,
+                                self.state.appearance_revision,
+                            )
+                        });
+                        let output = self.state.output.as_ref().map(|output| {
+                            let bounds = output.configuration.bounds();
+                            Rectangle::new(
+                                (bounds.loc - output_origin.to_f64()).to_physical(scale),
+                                bounds.size.to_physical(scale),
+                            )
+                        });
+                        if let Some(ring) =
+                            RingElement::new(ring, programs.as_ref().unwrap().clone(), output)
+                        {
+                            elements.push(SceneElement::Ring(ring));
+                        }
                     }
                 }
                 SceneNode::Backdrop {
@@ -282,8 +424,16 @@ impl State {
                     origin,
                     window,
                     input: true,
+                    decorate,
                 } => {
                     if window.is_some() && window == excluded {
+                        return ControlFlow::Continue(());
+                    }
+                    if decorate
+                        && self.appearance.corner_radius > 0
+                        && let Some(rect) = self.windows[&window.unwrap().surface].appearance_rect()
+                        && !Shape::contains(rect, self.appearance.corner_radius, point)
+                    {
                         return ControlFlow::Continue(());
                     }
                     if let Some((surface, offset)) = under_from_surface_tree(
@@ -331,6 +481,7 @@ impl State {
                 origin: self.pointer.current_location() - *hotspot,
                 window: None,
                 input: false,
+                decorate: false,
             })?;
         }
         if self.session_lock.active() {
@@ -346,6 +497,7 @@ impl State {
                         .to_f64(),
                     window: None,
                     input: true,
+                    decorate: false,
                 })?;
             }
             return ControlFlow::Continue(());
@@ -356,6 +508,7 @@ impl State {
                 origin,
                 window: None,
                 input: false,
+                decorate: false,
             })?;
         }
         for layer in [Layer::Overlay, Layer::Top] {
@@ -418,6 +571,7 @@ impl State {
                 origin,
                 window,
                 input: true,
+                decorate: false,
             })?;
         }
         for (popup, origin) in self.scene_popups(&surface.id()) {
@@ -426,6 +580,7 @@ impl State {
                 origin,
                 window,
                 input: true,
+                decorate: false,
             })?;
         }
         visit(SceneNode::Tree {
@@ -433,6 +588,7 @@ impl State {
             origin,
             window,
             input: true,
+            decorate: window.is_some(),
         })
     }
 

@@ -74,7 +74,14 @@ impl WaylandServer {
             return Ok(Vec::new());
         };
         let mut elements = Vec::new();
-        self.append_surface_tree_render_elements(root, renderer, location, scale, &mut elements)?;
+        self.append_surface_tree_render_elements(
+            root,
+            renderer,
+            location,
+            scale,
+            &mut elements,
+            |_, element| element,
+        )?;
         Ok(elements)
     }
 
@@ -85,11 +92,11 @@ impl WaylandServer {
         location: Point<f64, Physical>,
         scale: Scale<f64>,
         elements: &mut Vec<E>,
+        mut map: impl FnMut(&SurfaceData, WaylandSurfaceRenderElement<R>) -> E,
     ) -> Result<(), R::Error>
     where
         R: Renderer + ImportAll,
         R::TextureId: Clone + 'static,
-        E: From<WaylandSurfaceRenderElement<R>>,
     {
         let mut error = None;
         let failed = Cell::new(false);
@@ -110,7 +117,7 @@ impl WaylandServer {
                     return;
                 };
                 match self.render_surface_element(renderer, surface, states, location) {
-                    Ok(Some(element)) => elements.push(element.into()),
+                    Ok(Some(element)) => elements.push(map(states, element)),
                     Ok(None) => {}
                     Err(err) => {
                         failed.set(true);

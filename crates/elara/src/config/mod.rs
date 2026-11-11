@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use elara_core::wayland::{KeyboardWindowOperation, WindowModeAction};
+use elara_core::wayland::{Appearance, KeyboardWindowOperation, WindowModeAction};
 use kdl::{KdlDocument, KdlNode, KdlValue};
 use smithay::input::keyboard::ModifiersState;
 
@@ -87,6 +87,7 @@ pub(crate) struct Padding {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Settings {
+    pub appearance: Appearance,
     pub bindings: BTreeMap<Chord, Action>,
     pub steps: Steps,
     pub pointer: Pointer,
@@ -151,7 +152,12 @@ impl Settings {
         reader
             .padding(layout.get("padding").unwrap(), &mut padding)
             .unwrap();
+        let mut appearance = Appearance::default();
+        reader
+            .appearance(document.get("appearance").unwrap(), &mut appearance)
+            .unwrap();
         let mut settings = Self {
+            appearance,
             bindings: BTreeMap::new(),
             steps: Steps {
                 normal: reader.positive(operation.get("step").unwrap()).unwrap(),
@@ -219,6 +225,7 @@ impl Settings {
             reader.shape(node, 0, &[], true)?;
             let children = reader.children(node)?;
             match node.name().value() {
+                "appearance" => reader.appearance(node, &mut self.appearance)?,
                 "bindings" => self.bindings(&reader, children)?,
                 "keyboard" => {
                     reader.unique(children)?;
@@ -474,6 +481,49 @@ impl Reader<'_> {
             *target = self.nonnegative(node)?;
         }
         Ok(())
+    }
+
+    fn appearance(&self, node: &KdlNode, appearance: &mut Appearance) -> Result<(), Error> {
+        self.shape(node, 0, &[], true)?;
+        let children = self.children(node)?;
+        self.unique(children)?;
+        for node in children.nodes() {
+            match node.name().value() {
+                "corner-radius" => appearance.corner_radius = self.nonnegative(node)? as u32,
+                "focus-ring" => {
+                    self.shape(node, 0, &[], true)?;
+                    let children = self.children(node)?;
+                    self.unique(children)?;
+                    for node in children.nodes() {
+                        match node.name().value() {
+                            "width" => appearance.focus_width = self.nonnegative(node)? as u32,
+                            "color" => appearance.focus_color = self.color(node)?,
+                            _ => return self.fail(node, "unknown focus-ring setting"),
+                        }
+                    }
+                }
+                _ => return self.fail(node, "unknown appearance setting"),
+            }
+        }
+        Ok(())
+    }
+
+    fn color(&self, node: &KdlNode) -> Result<[f32; 4], Error> {
+        let value = self.string(node)?;
+        let Some(hex) = value.strip_prefix('#').filter(|hex| {
+            matches!(hex.len(), 6 | 8) && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }) else {
+            return self.fail(node, "color must be #RRGGBB or #RRGGBBAA");
+        };
+        let mut color = [1.; 4];
+        for (index, value) in color.iter_mut().take(hex.len() / 2).enumerate() {
+            *value =
+                f32::from(u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).unwrap()) / 255.;
+        }
+        for index in 0..3 {
+            color[index] *= color[3];
+        }
+        Ok(color)
     }
 
     fn column_ratio(&self, node: &KdlNode) -> Result<f64, Error> {
