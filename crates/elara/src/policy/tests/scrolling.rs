@@ -2,6 +2,7 @@ use super::*;
 
 mod centering;
 mod columns;
+mod dropping;
 mod floating;
 mod insertion;
 mod padding;
@@ -331,7 +332,7 @@ fn scrolling_drag_resize_and_constraints_change_only_the_chosen_column_and_cance
     server.keyboard_key(Keycode::new(125 + 8), KeyState::Pressed, InputTime::now());
     assert!(pointer::press(&mut server, &policy, 0x110));
     server.keyboard_key(Keycode::new(125 + 8), KeyState::Released, InputTime::now());
-    server.pointer_motion((200., 200.).into(), InputTime::now());
+    server.pointer_motion((10., 200.).into(), InputTime::now());
     assert!(server.window(&c.id).unwrap().location().unwrap().x < 0);
     server.pointer_button(0x110, ButtonState::Released, InputTime::now());
     policy.reconcile_windows(&mut server, true);

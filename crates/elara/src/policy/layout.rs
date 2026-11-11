@@ -69,6 +69,28 @@ pub(super) struct Arrangement {
 }
 
 impl Arrangement {
+    pub(super) fn update_drop_preview(
+        &mut self,
+        server: &mut WaylandServer,
+        layout: Layout,
+        force: bool,
+    ) -> bool {
+        if layout.selected == LayoutKind::Scrolling {
+            self.scrolling.update_drop_preview(server, layout, force)
+        } else {
+            server.set_window_move_preview(None)
+        }
+    }
+
+    pub(super) fn drop_window(
+        &mut self,
+        server: &mut WaylandServer,
+        layout: Layout,
+        movement: &elara_core::wayland::WindowMove,
+    ) -> Result<OperationOutcome, LayoutError> {
+        self.scrolling.drop_window(server, layout, movement)
+    }
+
     pub(super) fn initialize_widths(
         &mut self,
         server: &WaylandServer,

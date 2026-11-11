@@ -190,7 +190,7 @@ impl Scrolling {
         destination.unwrap_or(column) + 1
     }
 
-    fn prune_columns(&mut self) {
+    pub(super) fn prune_columns(&mut self) {
         let returning: HashSet<_> = self.returns.values().map(|slot| slot.column).collect();
         self.columns
             .retain(|column| !column.members.is_empty() || returning.contains(&column.id));
@@ -430,7 +430,11 @@ impl Scrolling {
         }
     }
 
-    fn normal_column(&self, server: &WaylandServer, column: usize) -> Result<(), LayoutError> {
+    pub(super) fn normal_column(
+        &self,
+        server: &WaylandServer,
+        column: usize,
+    ) -> Result<(), LayoutError> {
         for mapping in self.visible(server, column) {
             let window = server.window(mapping.id()).unwrap();
             if window.is_changing_mode() {

@@ -1,6 +1,6 @@
 use elara_core::wayland::{
     KeyboardWindowOperation, LayoutError, OperationError, OperationOutcome, WaylandServer,
-    WindowId, WindowMapping, WindowMode, WindowMoveDrop, WindowOperation, WindowPlacement,
+    WindowId, WindowMode, WindowMove, WindowOperation, WindowPlacement,
 };
 use smithay::{
     backend::input::InputTime,
@@ -41,7 +41,7 @@ pub(super) struct DesktopPolicy {
     configuration_revision: u64,
     layout_pending: bool,
     layout: layout::Arrangement,
-    tile_drop: Option<(WindowMapping, WindowMoveDrop)>,
+    tile_drop: Option<WindowMove>,
     spawns: std::collections::VecDeque<std::sync::Arc<[String]>>,
 }
 
@@ -151,6 +151,8 @@ impl DesktopPolicy {
             return;
         };
         self.finish_pointer_move(server);
+        self.layout
+            .update_drop_preview(server, self.settings.borrow().layout, true);
         let mut next_mapping = self.last_mapping;
         let mut focus = Vec::new();
         let mut initialized = Vec::new();
@@ -365,14 +367,15 @@ impl DesktopPolicy {
         if let Some(drop) = server.take_window_move_drop() {
             let window = server.window(&drop.window).unwrap();
             if window.tiled_geometry().is_some() {
-                self.tile_drop = Some((window.mapping().unwrap(), drop));
+                self.tile_drop = Some(drop);
             } else {
                 self.maximize_floating_drop(server, drop);
             }
         }
-        let Some((mapping, drop)) = self.tile_drop.take() else {
+        let Some(drop) = self.tile_drop.take() else {
             return;
         };
+        let mapping = drop.mapping();
         let Some(window) = server.window(mapping.id()).filter(|window| {
             window.mapping().as_ref() == Some(&mapping)
                 && window.tiled_geometry().is_some()
@@ -382,7 +385,7 @@ impl DesktopPolicy {
         };
         // A release can precede the client's acknowledged restore buffer.
         if window.is_changing_mode() {
-            self.tile_drop = Some((mapping, drop));
+            self.tile_drop = Some(drop);
             return;
         }
         if window.mode() != WindowMode::Normal
@@ -394,27 +397,33 @@ impl DesktopPolicy {
         }
         let delta = drop.location - drop.start;
         if delta.x.abs().max(delta.y.abs()) >= 8. {
-            let target = server
-                .mapped_windows()
-                .find(|window| {
-                    window.id() != &drop.window
-                        && !window.is_minimized()
-                        && window.mode() == WindowMode::Normal
-                        && !window.is_changing_mode()
-                        && window
-                            .tiled_geometry()
-                            .is_some_and(|slot| slot.to_f64().contains(drop.location))
-                })
-                .map(|window| window.id().clone());
-            if let Some(target) = target {
-                self.layout
-                    .swap(server, self.settings.borrow().layout, &drop.window, &target);
+            let selected = self.settings.borrow().layout;
+            if selected.selected == crate::config::LayoutKind::Scrolling {
+                let result = self.layout.drop_window(server, selected, &drop);
+                log::info!(target: "elara::layout", "Scrolling drop target={mapping:?} result={result:?}");
+            } else {
+                let target = server
+                    .mapped_windows()
+                    .find(|window| {
+                        window.id() != &drop.window
+                            && !window.is_minimized()
+                            && window.mode() == WindowMode::Normal
+                            && !window.is_changing_mode()
+                            && window
+                                .tiled_geometry()
+                                .is_some_and(|slot| slot.to_f64().contains(drop.location))
+                    })
+                    .map(|window| window.id().clone());
+                if let Some(target) = target {
+                    self.layout
+                        .swap(server, self.settings.borrow().layout, &drop.window, &target);
+                }
             }
         }
         self.layout_pending = true;
     }
 
-    fn maximize_floating_drop(&mut self, server: &mut WaylandServer, drop: WindowMoveDrop) {
+    fn maximize_floating_drop(&mut self, server: &mut WaylandServer, drop: WindowMove) {
         if !self.settings.borrow().pointer.top_edge_maximize
             || server.pointer_grabbed()
             || server.touch_grabbed()
@@ -667,6 +676,9 @@ impl DesktopPolicy {
         changed |= self.switching.refresh(server, &self.shortcuts);
         changed |= self.apply_configuration(server)?;
         changed |= self.reveal_focus(server);
+        changed |= self
+            .layout
+            .update_drop_preview(server, self.settings.borrow().layout, false);
         Ok(changed)
     }
 }

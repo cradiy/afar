@@ -15,6 +15,7 @@ mod drop;
 mod escape;
 mod keyboard_operation;
 mod owner;
+mod preview;
 mod restore;
 mod touch;
 

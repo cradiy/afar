@@ -191,6 +191,10 @@ struct CheckedPlacement {
 }
 
 impl WaylandServer {
+    pub fn layout_view(&self) -> LayoutView<'_> {
+        LayoutView { server: self }
+    }
+
     /// Validates the complete proposal before changing any geometry or sending
     /// configures. Accepted intent is coherent before pointer/popup/output
     /// reconciliation; client commits and presentation remain asynchronous.

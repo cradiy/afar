@@ -166,6 +166,7 @@ pub(super) enum SceneNode<'a> {
         buffer: &'a SolidColorBuffer,
         area: Rectangle<f64, Logical>,
         occludes_output: bool,
+        input: bool,
     },
 }
 
@@ -343,6 +344,7 @@ impl WaylandServer {
                     buffer,
                     area,
                     occludes_output,
+                    ..
                 } => {
                     elements.push(
                         SolidColorRenderElement::from_buffer(
@@ -449,7 +451,9 @@ impl State {
                         }));
                     }
                 }
-                SceneNode::Backdrop { area, .. } if area.contains(point) => {
+                SceneNode::Backdrop {
+                    area, input: true, ..
+                } if area.contains(point) => {
                     return ControlFlow::Break(None);
                 }
                 _ => (),
@@ -521,6 +525,14 @@ impl State {
                 )?;
             }
         }
+        if let Some(preview) = &self.move_preview {
+            visit(SceneNode::Backdrop {
+                buffer: &preview.buffer,
+                area: preview.geometry.to_f64(),
+                occludes_output: false,
+                input: false,
+            })?;
+        }
         for window in self.stacked_windows() {
             if window.is_minimized() {
                 continue;
@@ -542,6 +554,7 @@ impl State {
                     buffer,
                     area,
                     occludes_output: area.contains_rect(output.configuration.bounds()),
+                    input: true,
                 })?;
             }
         }

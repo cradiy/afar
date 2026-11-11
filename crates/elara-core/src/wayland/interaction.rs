@@ -18,8 +18,10 @@ use super::{
 
 mod keyboard;
 mod layout_resize;
+mod move_preview;
 pub use keyboard::KeyboardWindowOperation;
 pub use layout_resize::WindowLayoutResize;
+pub(super) use move_preview::MovePreview;
 
 #[derive(Clone, Copy)]
 enum Input {
@@ -29,18 +31,26 @@ enum Input {
     Dnd(u64),
 }
 
-/// One pointer move completed by releasing its initiating button. This is a
-/// single-use policy proposal; keyboard operations, data drags, resize and
-/// cancellation do not produce it. New operations or geometry decisions retire
-/// an unconsumed proposal.
+/// A sample of an authenticated pointer move. Live samples and the single-use
+/// release proposal share the same mapping lifetime and physical press origin.
+/// Keyboard operations, data drags and resize do not produce these samples.
 #[derive(Debug)]
-pub struct WindowMoveDrop {
+pub struct WindowMove {
     pub window: WindowId,
     /// Desktop logical position of the initiating physical button press.
     pub start: Point<f64, Logical>,
-    /// Desktop logical position when that button was released.
+    /// Latest desktop logical pointer position, or its position at release.
     pub location: Point<f64, Logical>,
     mapping: u64,
+}
+
+impl WindowMove {
+    pub fn mapping(&self) -> super::WindowMapping {
+        super::WindowMapping {
+            id: self.window.clone(),
+            sequence: self.mapping,
+        }
+    }
 }
 
 pub(super) struct Interaction {
@@ -106,9 +116,24 @@ impl super::WaylandServer {
         self.state.interaction.is_some()
     }
 
+    pub fn window_pointer_move(&self) -> Option<WindowMove> {
+        let interaction = self.state.interaction.as_ref()?;
+        if !matches!(interaction.input, Input::Pointer) || interaction.edges.is_some() {
+            return None;
+        }
+        let window = self.state.window(&interaction.window)?;
+        let start = self.state.pointer.grab_start_data()?;
+        window.mapped.then(|| WindowMove {
+            window: window.id.clone(),
+            mapping: window.mapping_order,
+            start: start.location,
+            location: interaction.last_motion.unwrap_or(start.location),
+        })
+    }
+
     /// Take the latest completed pointer move before applying the owner's next
     /// placement decision. Only the original mapped lifetime can receive it.
-    pub fn take_window_move_drop(&mut self) -> Option<WindowMoveDrop> {
+    pub fn take_window_move_drop(&mut self) -> Option<WindowMove> {
         self.state.move_drop.take().filter(|drop| {
             self.state.window(&drop.window).is_some_and(|window| {
                 window.mapped && !window.is_minimized() && window.mapping_order == drop.mapping
@@ -150,7 +175,7 @@ impl State {
             return;
         }
         let window = self.window(&interaction.window).unwrap();
-        self.move_drop = Some(WindowMoveDrop {
+        self.move_drop = Some(WindowMove {
             window: window.id.clone(),
             start,
             location,
@@ -335,6 +360,7 @@ impl State {
         serial: Serial,
     ) {
         self.move_drop = None;
+        self.clear_move_preview();
         let Interaction {
             input,
             ref window,
@@ -646,6 +672,7 @@ impl State {
         let Some(interaction) = self.interaction.take() else {
             return;
         };
+        self.clear_move_preview();
         log::info!(target: "elara::interaction", "Operation finished target={:?} last_motion={:?}", interaction.window, interaction.last_motion);
         if let Some(mut resize) = interaction.layout_resize {
             resize.finished = true;
