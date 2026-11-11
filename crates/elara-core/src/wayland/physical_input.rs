@@ -118,7 +118,7 @@ impl WaylandServer {
                 }
             }
             InputEvent::PointerButton { event } => {
-                log::info!(target: "elara::interaction", "Physical pointer button={:#x} state={:?} seat_button_count={}", event.button_code(), event.state(), event.seat_button_count());
+                log::info!(target: "elara::interaction", "Physical pointer device={:?} button={:#x} state={:?} seat_button_count={}", event.device().name(), event.button_code(), event.state(), event.seat_button_count());
                 if matches!(
                     (event.state(), event.seat_button_count()),
                     (ButtonState::Pressed, 1) | (ButtonState::Released, 0)

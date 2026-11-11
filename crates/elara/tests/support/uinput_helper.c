@@ -155,6 +155,16 @@ int main(int argc, char **argv) {
             continue;
         }
         switch (command) {
+            case 'T': frame(1, 0, 0); usleep(30000); lift(); break;
+            case 'A':
+                frame(1, 0, 0); usleep(30000); lift(); usleep(50000);
+                frame(1, 0, 0); usleep(30000);
+                for (int step = 1; step <= 12; ++step) { frame(1, step * 40, 0); usleep(12000); }
+                break;
+            case 'R':
+                for (int step = 11; step >= 0; --step) { frame(1, step * 40, 0); usleep(12000); }
+                break;
+            case 'U': lift(); break;
             case 'B': frame(3, 0, 0); break;
             case 'H': frame(3, 0, 0); usleep(500000); lift(); break;
             case 'S':

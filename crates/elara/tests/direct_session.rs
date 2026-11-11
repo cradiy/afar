@@ -249,6 +249,7 @@ struct Probe {
     pointer_position: Option<(f64, f64)>,
     pointer_motions: usize,
     released_buttons: usize,
+    last_button: Option<(u32, wl_pointer::ButtonState)>,
     button_serial: Option<u32>,
     cursor_shapes: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     pointer_enter: Option<u32>,
@@ -512,8 +513,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Probe {
             }
             wl_pointer::Event::Button {
                 state: wayland_client::WEnum::Value(wl_pointer::ButtonState::Released),
+                button,
                 ..
             } => {
+                state.last_button = Some((button, wl_pointer::ButtonState::Released));
                 state.released_buttons += 1;
             }
             wl_pointer::Event::Button {
@@ -522,6 +525,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Probe {
                 state: wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed),
                 ..
             } => {
+                state.last_button = Some((button, wl_pointer::ButtonState::Pressed));
                 state.button_serial = Some(serial);
                 state.buttons.push((state.focus.unwrap(), button));
             }
@@ -728,7 +732,7 @@ fn until(
     connection: &Connection,
     queue: &mut EventQueue<Probe>,
     state: &mut Probe,
-    predicate: impl Fn(&Probe) -> bool,
+    mut predicate: impl FnMut(&Probe) -> bool,
 ) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {

@@ -289,13 +289,22 @@ impl EventSource for SeatInputSource {
         let leds = &mut self.leds;
         match self.backend.process_events(readiness, token, |event, _| {
             match &event {
-                InputEvent::DeviceAdded { device }
-                    if active && device.has_capability(input::DeviceCapability::Keyboard) =>
-                {
-                    keyboards.push(Keyboard {
-                        device: device.clone(),
-                        applied: None,
-                    });
+                InputEvent::DeviceAdded { device } if active => {
+                    if device.config_tap_finger_count() > 0 {
+                        let mut touchpad = device.clone();
+                        if let Err(error) = touchpad.config_tap_set_enabled(true) {
+                            log::warn!("Cannot enable tap-to-click on {}: {error:?}", touchpad.name());
+                        }
+                        if let Err(error) = touchpad.config_tap_set_drag_enabled(true) {
+                            log::warn!("Cannot enable tap-and-drag on {}: {error:?}", touchpad.name());
+                        }
+                        log::info!(target: "elara::interaction", "Touchpad configured name={:?} tap={} tap_drag={} drag_lock={} click_method={:?} disable_while_typing={}",
+                            touchpad.name(), touchpad.config_tap_enabled(), touchpad.config_tap_drag_enabled(),
+                            touchpad.config_tap_drag_lock_enabled(), touchpad.config_click_method(), touchpad.config_dwt_enabled());
+                    }
+                    if device.has_capability(input::DeviceCapability::Keyboard) {
+                        keyboards.push(Keyboard { device: device.clone(), applied: None });
+                    }
                 }
                 InputEvent::DeviceRemoved { device } => {
                     keyboards.retain(|keyboard| &keyboard.device != device)

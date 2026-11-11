@@ -180,6 +180,86 @@ pub(super) fn run(
     let hold = manager.get_hold_gesture(pointer, qh, ());
     queue.roundtrip(state).unwrap();
     let mut touchpad = VirtualDevice::new(connection, queue, state, pid, false);
+    let clicks = state.buttons.len();
+    touchpad.send(b'T');
+    until(connection, queue, state, |state| {
+        state.buttons.len() > clicks
+            && state.last_button == Some((0x110, wl_pointer::ButtonState::Released))
+    });
+    assert_eq!(state.buttons.last(), Some(&(target, 0x110)));
+    let keys = state.keys.len();
+    marker("TOUCHPAD_DRAG_ARM");
+    until(connection, queue, state, |state| {
+        state.keys[keys..].contains(&(target, 56))
+    });
+    let endpoint = elara_control::select_endpoint(
+        None,
+        None,
+        std::env::var_os("XDG_RUNTIME_DIR").map(Into::into),
+    )
+    .unwrap();
+    let mut control = elara_control::Client::connect(&endpoint).unwrap();
+    let before = control.call("state.get", elara_control::json!({})).unwrap();
+    let handle = before["focused_window"].clone();
+    let old = before["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|window| window["id"] == handle)
+        .unwrap()["geometry"]
+        .clone();
+    let point = state.pointer_position.unwrap();
+    let enters = state.pointer_enters;
+    let clicks = state.buttons.len();
+    touchpad.send(b'A');
+    until(connection, queue, state, |state| {
+        state.pointer_surface.is_none()
+    });
+    until(connection, queue, state, |_| {
+        let dragging = control.call("state.get", elara_control::json!({})).unwrap();
+        dragging["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|window| window["id"] == handle)
+            .unwrap()["geometry"]["x"]
+            != old["x"]
+    });
+    touchpad.send(b'R');
+    touchpad.send(b'U');
+    until(connection, queue, state, |state| {
+        state.pointer_enters > enters && state.pointer_surface == Some(target)
+    });
+    let actual = state.pointer_position.unwrap();
+    let tolerance = 0.5 + 1. / 256.;
+    assert!(
+        (actual.0 - point.0).abs() <= tolerance && (actual.1 - point.1).abs() <= tolerance,
+        "tap-and-drag lost its grabbed content point: {point:?} -> {actual:?}"
+    );
+    assert_eq!(
+        state.buttons.len(),
+        clicks,
+        "desktop tap-and-drag leaked a button to the client"
+    );
+    let after = control.call("state.get", elara_control::json!({})).unwrap();
+    let moved = &after["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|window| window["id"] == handle)
+        .unwrap()["geometry"];
+    control.call("command.execute", elara_control::json!({"action":"window.move", "target":handle,
+        "args":{"dx":old["x"].as_i64().unwrap() - moved["x"].as_i64().unwrap(), "dy":old["y"].as_i64().unwrap() - moved["y"].as_i64().unwrap()}})).unwrap();
+
+    let releases = state.key_releases.len();
+    marker("TOUCHPAD_DRAG_RELEASE");
+    until(connection, queue, state, |state| {
+        state.key_releases[releases..].contains(&(target, 56))
+            && state.pointer_surface == Some(target)
+    });
+    println!(
+        "native session: libinput touchpad tapping delivers left click; modifier tap-and-drag moves the window without leaking button edges"
+    );
     for (command, kind, fingers) in [
         (b'H', Kind::Hold, 3),
         (b'S', Kind::Swipe, 3),
