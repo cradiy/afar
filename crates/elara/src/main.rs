@@ -67,7 +67,7 @@ fn main() -> ExitCode {
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("warn,elara=info,elara_core=info"),
     )
-    .format_timestamp(None)
+    .format_timestamp_millis()
     .init();
     let result = run(arguments);
     match result {
@@ -90,6 +90,15 @@ fn run(arguments: Arguments) -> Result<()> {
         println!("Configuration is valid: {}", selection.path.display());
         return Ok(());
     }
+    log::info!(
+        "Starting Elara pid={} executable={} config={} layout={:?} move_modifier={:?} resize_modifier={:?}",
+        std::process::id(),
+        std::env::current_exe()?.display(),
+        selection.path.display(),
+        settings.layout.selected,
+        settings.pointer.move_modifier,
+        settings.pointer.resize_modifier
+    );
     let socket = socket_path(arguments.socket)?;
     let configuration = config::Startup {
         selection,

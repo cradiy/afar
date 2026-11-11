@@ -188,6 +188,7 @@ impl State {
                 edges: edge.map(Edges),
                 restore: None,
                 layout_resize: None,
+                last_motion: None,
             },
             None,
             serial,

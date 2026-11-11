@@ -7,7 +7,7 @@ fn settings(source: &str) -> Settings {
 }
 
 #[test]
-fn defaults_use_super_for_keyboard_and_pointer_actions_and_leave_alt_to_clients() {
+fn defaults_use_super_for_window_operations_and_both_alt_and_super_for_switching() {
     let mut server = WaylandServer::new().unwrap();
     let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
     output(&mut server, (800, 600), 1.);
@@ -42,6 +42,10 @@ fn defaults_use_super_for_keyboard_and_pointer_actions_and_leave_alt_to_clients(
             .count(),
         2
     );
+    chord(&mut server, &mut policy, &[56, 15]);
+    assert_eq!(server.keyboard_focus(), Some(&left.id));
+    chord(&mut server, &mut policy, &[125, 15]);
+    assert_eq!(server.keyboard_focus(), Some(&right.id));
     chord(&mut server, &mut policy, &[125, 35]);
     assert_eq!(server.keyboard_focus(), Some(&left.id));
     server.pointer_motion((50., 70.).into(), InputTime::now());

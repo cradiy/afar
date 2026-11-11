@@ -621,13 +621,15 @@ impl XdgShellHandler for State {
         self.request_mode(surface, Some(true), None, true);
     }
     fn minimize_request(&mut self, surface: ToplevelSurface) {
+        log::info!(target: "elara::window", "Client minimize request surface={:?}", surface.wl_surface().id());
         if let Some(window) = self
             .windows
             .get(&surface.wl_surface().id())
             .filter(|window| window.native() == Some(&surface))
         {
             let id = window.id.clone();
-            self.set_window_minimized(&id, true);
+            let changed = self.set_window_minimized(&id, true);
+            log::info!(target: "elara::window", "Client minimize result window={id:?} changed={changed}");
         }
     }
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {

@@ -127,6 +127,7 @@ impl WaylandServer {
         let pointer = self.state.pointer.clone();
         let interactive = self.state.pointer_interacting();
         let grabbed = pointer.is_grabbed();
+        log::info!(target: "elara::interaction", "Pointer button={button:#x} state={state:?} focus={:?} grabbed={grabbed} interaction={interactive}", pointer.current_focus().map(|surface| surface.id()));
         let serial = SERIAL_COUNTER.next_serial();
         if !interactive
             && !self.state.pointer_drag_active()

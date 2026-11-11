@@ -51,6 +51,7 @@ pub(super) struct Interaction {
     edges: Option<Edges>,
     restore: Option<super::window_mode::NormalRestore>,
     layout_resize: Option<WindowLayoutResize>,
+    last_motion: Option<Point<f64, Logical>>,
 }
 
 impl super::Window {
@@ -126,10 +127,11 @@ impl super::WaylandServer {
         time: InputTime,
         edge: Option<xdg_toplevel::ResizeEdge>,
     ) -> bool {
-        if !self
+        if let Err(reason) = self
             .state
             .begin_owner_interaction(target, button, time, edge)
         {
+            log::warn!(target: "elara::interaction", "Owner operation rejected target={target:?} edge={edge:?}: {reason}");
             return false;
         }
         self.pointer_button(button, ButtonState::Pressed, time);
@@ -180,7 +182,7 @@ impl State {
         button: u32,
         time: InputTime,
         edge: Option<xdg_toplevel::ResizeEdge>,
-    ) -> bool {
+    ) -> Result<(), &'static str> {
         if !self.interaction_allowed(edge)
             || !self.pointer_present
             || self.pointer_grabbed()
@@ -188,7 +190,7 @@ impl State {
             || self.pointer_constraints.is_active()
             || self.exclusive_layer().is_some()
         {
-            return false;
+            return Err("input disabled, grab, constraint, lock or exclusive layer owns input");
         }
         let pointer = self.pointer.clone();
         let location = pointer.current_location();
@@ -196,14 +198,14 @@ impl State {
             hit.window.as_ref() == Some(target)
                 && pointer.current_focus().as_ref() == Some(&hit.surface)
         }) else {
-            return false;
+            return Err("pointer hit or focus does not belong to target");
         };
         let mut root = hit.surface;
         while let Some(parent) = get_parent(&root) {
             root = parent;
         }
         if root.id() != target.surface {
-            return false;
+            return Err("hit surface tree does not belong to target");
         }
         let Some(window) = self.window(target).filter(|window| {
             window.native().is_some()
@@ -212,7 +214,7 @@ impl State {
                     || (edge.is_none()
                         && (window.accepts_maximized_move() || window.accepts_normal_operation())))
         }) else {
-            return false;
+            return Err("window lifecycle or mode does not allow this operation");
         };
         let initial = Rectangle::new(window.location.unwrap(), window.geometry().unwrap().size);
         let interaction = Interaction {
@@ -223,6 +225,7 @@ impl State {
             edges: edge.map(Edges),
             restore: None,
             layout_resize: None,
+            last_motion: None,
         };
         self.cancel_gesture(time);
         self.start_interaction(
@@ -234,7 +237,7 @@ impl State {
             }),
             SERIAL_COUNTER.next_serial(),
         );
-        true
+        Ok(())
     }
 
     pub(super) fn begin_interaction(
@@ -244,10 +247,13 @@ impl State {
         serial: Serial,
         edge: Option<xdg_toplevel::ResizeEdge>,
     ) {
+        log::info!(target: "elara::interaction", "Client operation request surface={:?} serial={serial:?} edge={edge:?}", native.wl_surface().id());
         if !self.interaction_allowed(edge) {
+            log::warn!(target: "elara::interaction", "Client operation rejected: interaction, drag, popup, lock, seat activity or invalid resize edge");
             return;
         }
         if Seat::<Self>::from_resource(&seat).as_ref() != Some(&self.seat) {
+            log::warn!(target: "elara::interaction", "Client operation rejected: foreign seat");
             return;
         }
         if self.keyboard_trigger.as_ref().is_some_and(|trigger| {
@@ -278,6 +284,7 @@ impl State {
         } else if let Some((slot, location, surface)) = self.touch_action(serial) {
             (surface, location, Input::Touch(slot))
         } else {
+            log::warn!(target: "elara::interaction", "Client operation rejected: serial has no held pointer/touch press with a focused surface");
             return;
         };
         let mut root = surface.clone();
@@ -285,6 +292,7 @@ impl State {
             root = parent;
         }
         if root != *native.wl_surface() {
+            log::warn!(target: "elara::interaction", "Client operation rejected: press belongs to another surface tree");
             return;
         }
         let Some(window) = self.windows.get(&root.id()).filter(|window| {
@@ -298,6 +306,7 @@ impl State {
                         && matches!(input, Input::Pointer)
                         && (window.accepts_maximized_move() || window.accepts_normal_operation())))
         }) else {
+            log::warn!(target: "elara::interaction", "Client operation rejected: target is unmapped, minimized, unplaced or in an unsupported mode transition");
             return;
         };
         let initial = Rectangle::new(window.location.unwrap(), window.geometry().unwrap().size);
@@ -312,6 +321,7 @@ impl State {
                 edges,
                 restore: None,
                 layout_resize: None,
+                last_motion: None,
             },
             pointer_start,
             serial,
@@ -333,6 +343,7 @@ impl State {
             ..
         } = interaction;
         let id = window.clone();
+        log::info!(target: "elara::interaction", "Operation started target={id:?} pointer={} edges={:?} initial={initial:?}", matches!(input, Input::Pointer), edges.map(|edge| edge.0));
         self.observe_window(&id, super::WindowChange::Geometry);
         let native = self.windows[&id.surface].native().unwrap().clone();
         // A new operation supersedes anchoring from an earlier unfinished commit.
@@ -469,6 +480,7 @@ impl State {
                 edges: None,
                 restore: None,
                 layout_resize: None,
+                last_motion: None,
             },
             None,
             SERIAL_COUNTER.next_serial(),
@@ -495,6 +507,12 @@ impl State {
     }
 
     pub(super) fn interaction_motion(&mut self, location: Point<f64, Logical>) {
+        if let Some(interaction) = &mut self.interaction {
+            if interaction.last_motion.is_none() {
+                log::info!(target: "elara::interaction", "Operation first motion target={:?} start={:?} location={location:?}", interaction.window, interaction.start);
+            }
+            interaction.last_motion = Some(location);
+        }
         if let Some(interaction) = &mut self.interaction
             && let Some(resize) = &mut interaction.layout_resize
         {
@@ -628,6 +646,7 @@ impl State {
         let Some(interaction) = self.interaction.take() else {
             return;
         };
+        log::info!(target: "elara::interaction", "Operation finished target={:?} last_motion={:?}", interaction.window, interaction.last_motion);
         if let Some(mut resize) = interaction.layout_resize {
             resize.finished = true;
             self.layout_resize_finished = Some(resize);

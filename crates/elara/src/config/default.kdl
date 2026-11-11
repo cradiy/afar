@@ -20,6 +20,8 @@ bindings {
     bind "Super+M" { window.toggle_maximized; }
     bind "Super+V" { window.toggle_floating; }
     bind "Super+N" { window.minimize; }
+    bind "Alt+Tab" { focus.switch; }
+    bind "Alt+Shift+Tab" { focus.switch previous=#true; }
     bind "Super+Tab" { focus.switch; }
     bind "Super+Shift+Tab" { focus.switch previous=#true; }
     bind "Super+Ctrl+M" { window.begin_move; }

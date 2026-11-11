@@ -490,7 +490,7 @@ impl AsFd for WaylandServer {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum InputActivity {
     Enabled,
     Suspended,

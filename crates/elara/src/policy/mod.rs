@@ -624,6 +624,8 @@ fn pointer_press(
     time: InputTime,
     settings: &Pointer,
 ) -> bool {
+    log::info!(target: "elara::interaction", "Pointer press button={button:#x} position={:?} modifiers={:?} active={} grabbed={} inhibited={}",
+        server.cursor_position(), server.physical_keyboard_modifiers(), server.input_active(), server.pointer_grabbed(), server.keyboard_shortcuts_inhibited());
     if let Some((target, _)) = server.keyboard_window_interaction() {
         return commands::execute(server, Command::FinishKeyboardInteraction(target.clone()));
     }
@@ -634,9 +636,12 @@ fn pointer_press(
         return false;
     };
     let Some(hit) = server.window_under(point) else {
+        log::info!(target: "elara::interaction", "Pointer press has no window hit");
         return false;
     };
+    log::info!(target: "elara::interaction", "Pointer hit window={:?} surface={:?} pointer_focus={:?}", hit.window, hit.surface, server.pointer_focus());
     if server.pointer_focus() != Some(hit.surface) {
+        log::warn!(target: "elara::interaction", "Window operation rejected: hit surface differs from pointer focus");
         return false;
     }
     let target = hit.window;
@@ -648,6 +653,7 @@ fn pointer_press(
         _ => return false,
     };
     if !modifier.matches(&mods) || server.keyboard_shortcuts_inhibited() {
+        log::info!(target: "elara::interaction", "Forwarding pointer press to client: modifier_matches={} inhibited={}", modifier.matches(&mods), server.keyboard_shortcuts_inhibited());
         return false;
     }
     let edge = match button {
