@@ -23,6 +23,7 @@ mod control;
 pub(crate) use control::ControlEffect;
 mod layout;
 mod navigation;
+mod rules;
 mod switching;
 
 #[cfg(test)]
@@ -30,6 +31,7 @@ mod tests;
 
 pub(super) struct DesktopPolicy {
     last_mapping: u64,
+    initial_rules: rules::InitialRules,
     shortcuts: Shortcuts,
     bounds: Option<Rectangle<i32, Logical>>,
     recovery: Vec<WindowId>,
@@ -49,6 +51,7 @@ impl DesktopPolicy {
         let settings = Rc::new(RefCell::new(settings));
         Ok(Self {
             last_mapping: 0,
+            initial_rules: rules::InitialRules::default(),
             shortcuts: Shortcuts::install(server, settings.clone())?,
             bounds: None,
             recovery: Vec::new(),
@@ -141,6 +144,7 @@ impl DesktopPolicy {
     pub fn reconcile_windows(&mut self, server: &mut WaylandServer, active: bool) {
         self.switching.prune(server);
         self.switching.refresh(server, &self.shortcuts);
+        self.initial_rules.observe(server, &self.settings.borrow());
         let Some(bounds) = server.output_work_area() else {
             self.bounds = None;
             self.recovery.clear();
@@ -149,6 +153,8 @@ impl DesktopPolicy {
         self.finish_pointer_move(server);
         let mut next_mapping = self.last_mapping;
         let mut focus = Vec::new();
+        let mut initialized = Vec::new();
+        let mut widths = Vec::new();
         let result = server.arrange_windows(|view| {
             let mut placements = Vec::new();
             let mut staged = HashMap::new();
@@ -157,7 +163,27 @@ impl DesktopPolicy {
                 window.mapping_order().unwrap() > self.last_mapping || window.location().is_none()
             }) {
                 next_mapping = next_mapping.max(window.mapping_order().unwrap());
-                if window.location().is_none() {
+                let initial = self.initial_rules.placement(window);
+                if let Some(rule) = initial {
+                    initialized.push(window.mapping().unwrap());
+                    if self.settings.borrow().layout.selected
+                        == crate::config::LayoutKind::Scrolling
+                        && let Some(width) = rule.column_width
+                    {
+                        widths.push((window.mapping().unwrap(), width));
+                    }
+                }
+                if let Some(rule) = initial.filter(|rule| rule.open_floating == Some(true)) {
+                    let geometry = control::floating_geometry(window, bounds, rule.floating_size);
+                    staged.insert(
+                        window.id(),
+                        window.location_for_placement(geometry.loc).unwrap(),
+                    );
+                    placements.push(WindowPlacement::FloatingOverride {
+                        target: window.mapping().unwrap(),
+                        geometry: Some(geometry),
+                    });
+                } else if window.location().is_none() {
                     let size = window.geometry().unwrap().size;
                     let reference = window
                         .parent()
@@ -187,7 +213,7 @@ impl DesktopPolicy {
                         size: None,
                     });
                 }
-                if active && !window.is_minimized() {
+                if active && !window.is_minimized() && self.initial_rules.allows_focus(window) {
                     focus.push(window.id().clone());
                 }
             }
@@ -196,6 +222,8 @@ impl DesktopPolicy {
         if !accepted_layout(result) {
             return;
         }
+        self.initial_rules.placed(&initialized);
+        self.layout.initialize_widths(server, &widths);
         if !self.reconcile_layout(server) {
             return;
         }
@@ -223,7 +251,7 @@ impl DesktopPolicy {
         if active && !server.has_keyboard_focus() {
             let candidates: Vec<_> = server
                 .stacked_windows()
-                .filter(|window| !window.is_minimized())
+                .filter(|window| !window.is_minimized() && self.initial_rules.allows_focus(window))
                 .map(|window| window.id().clone())
                 .collect();
             for id in candidates {

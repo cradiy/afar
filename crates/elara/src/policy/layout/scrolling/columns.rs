@@ -5,6 +5,21 @@ use elara_control::HorizontalDirection;
 use super::*;
 
 impl Scrolling {
+    pub(in super::super) fn initialize_widths(
+        &mut self,
+        server: &WaylandServer,
+        widths: &[(WindowMapping, f64)],
+    ) {
+        if widths.is_empty() {
+            return;
+        }
+        self.refresh(server);
+        for (mapping, width) in widths {
+            let (column, _) = self.position(mapping.id()).unwrap();
+            self.columns[column].width = Some(ColumnWidth::Proportion(*width));
+        }
+    }
+
     pub(super) fn refresh(&mut self, server: &WaylandServer) {
         let live = |mapping: &WindowMapping| {
             server.window(mapping.id()).is_some_and(|window| {

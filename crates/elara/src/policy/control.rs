@@ -1,7 +1,7 @@
 use elara_control::{Action, Direction, Failure, Invocation, Mode};
 use elara_core::wayland::{
-    LayoutError, OperationError, OperationOutcome, WaylandServer, WindowId, WindowModeAction,
-    WindowOperation,
+    LayoutError, OperationError, OperationOutcome, WaylandServer, Window, WindowId,
+    WindowModeAction, WindowOperation,
 };
 use smithay::utils::{Logical, Point, Rectangle, Size};
 
@@ -299,27 +299,13 @@ impl DesktopPolicy {
         let geometry = if enabled {
             let area = server.output_work_area().ok_or(OperationError::NoOutput)?;
             let settings = self.settings.borrow();
-            let configured = window
-                .app_id()
-                .and_then(|id| settings.floating_sizes.get(&id).copied());
-            let size = user_size
-                .or(configured)
-                .unwrap_or_else(|| initial_floating_size(natural_size, area.size));
-            let size = window
-                .size_constraints()
-                .constrain((size.w.min(area.size.w), size.h.min(area.size.h)).into());
-            let location = window.floating_restore_location().map_or_else(
-                || {
-                    (
-                        i64::from(area.loc.x) + (i64::from(area.size.w) - i64::from(size.w)) / 2,
-                        i64::from(area.loc.y) + (i64::from(area.size.h) - i64::from(size.h)) / 2,
-                    )
-                        .into()
-                },
-                |location| (i64::from(location.x), i64::from(location.y)).into(),
-            );
-            let location = reachable_position(area, size, location);
-            Some(Rectangle::new(location, size))
+            let configured = window.app_id().and_then(|id| {
+                settings
+                    .window_rules
+                    .get(&id)
+                    .and_then(|rule| rule.floating_size)
+            });
+            Some(floating_geometry(window, area, configured))
         } else {
             None
         };
@@ -431,6 +417,31 @@ impl DesktopPolicy {
         }
         Ok(OperationOutcome::Unchanged)
     }
+}
+
+pub(super) fn floating_geometry(
+    window: &Window,
+    area: Rectangle<i32, Logical>,
+    configured: Option<Size<i32, Logical>>,
+) -> Rectangle<i32, Logical> {
+    let size = window
+        .floating_user_size()
+        .or(configured)
+        .unwrap_or_else(|| initial_floating_size(window.floating_natural_size(), area.size));
+    let size = window
+        .size_constraints()
+        .constrain((size.w.min(area.size.w), size.h.min(area.size.h)).into());
+    let location = window.floating_restore_location().map_or_else(
+        || {
+            (
+                i64::from(area.loc.x) + (i64::from(area.size.w) - i64::from(size.w)) / 2,
+                i64::from(area.loc.y) + (i64::from(area.size.h) - i64::from(size.h)) / 2,
+            )
+                .into()
+        },
+        |location| (i64::from(location.x), i64::from(location.y)).into(),
+    );
+    Rectangle::new(reachable_position(area, size, location), size)
 }
 
 fn initial_floating_size(

@@ -97,7 +97,15 @@ pub(crate) struct Settings {
     pub pointer: Pointer,
     pub layout: Layout,
     pub width_presets: Vec<f64>,
-    pub floating_sizes: BTreeMap<String, Size<i32, Logical>>,
+    pub window_rules: BTreeMap<String, WindowRule>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub(crate) struct WindowRule {
+    pub open_floating: Option<bool>,
+    pub column_width: Option<f64>,
+    pub focus_on_open: Option<bool>,
+    pub floating_size: Option<Size<i32, Logical>>,
 }
 
 #[derive(Debug)]
@@ -163,7 +171,7 @@ impl Settings {
             .appearance(document.get("appearance").unwrap(), &mut appearance)
             .unwrap();
         let mut settings = Self {
-            floating_sizes: BTreeMap::new(),
+            window_rules: BTreeMap::new(),
             width_presets: reader
                 .width_presets(scrolling.get("width-presets").unwrap())
                 .unwrap(),
@@ -250,30 +258,49 @@ impl Settings {
                             })?;
                         let parameters = reader.children(rule)?;
                         reader.unique(parameters)?;
-                        if parameters.nodes().len() != 1
-                            || parameters.get("floating-size").is_none()
-                        {
-                            return reader.fail(rule, "expected one floating-size setting");
+                        if parameters.nodes().is_empty() {
+                            return reader.fail(rule, "expected at least one window rule setting");
                         }
-                        let size = parameters.get("floating-size").unwrap();
-                        reader.shape(size, 0, &["width", "height"], false)?;
-                        let dimension = |name| {
-                            size.get(name)
-                                .and_then(KdlValue::as_integer)
-                                .and_then(|value| i32::try_from(value).ok())
-                                .filter(|value| *value > 0)
-                                .ok_or_else(|| {
-                                    reader.error(size, format!("expected a positive 32-bit {name}"))
-                                })
-                        };
-                        if self
-                            .floating_sizes
-                            .insert(
-                                app_id.into(),
-                                (dimension("width")?, dimension("height")?).into(),
-                            )
-                            .is_some()
-                        {
+                        let mut value = WindowRule::default();
+                        for parameter in parameters.nodes() {
+                            match parameter.name().value() {
+                                "open-floating" => {
+                                    value.open_floating = Some(reader.boolean(parameter)?)
+                                }
+                                "focus-on-open" => {
+                                    value.focus_on_open = Some(reader.boolean(parameter)?)
+                                }
+                                "column-width" => {
+                                    value.column_width = Some(reader.column_ratio(parameter)?)
+                                }
+                                "floating-size" => {
+                                    reader.shape(parameter, 0, &["width", "height"], false)?;
+                                    let dimension = |name| {
+                                        parameter
+                                            .get(name)
+                                            .and_then(KdlValue::as_integer)
+                                            .and_then(|value| i32::try_from(value).ok())
+                                            .filter(|value| *value > 0)
+                                            .ok_or_else(|| {
+                                                reader.error(
+                                                    parameter,
+                                                    format!("expected a positive 32-bit {name}"),
+                                                )
+                                            })
+                                    };
+                                    value.floating_size =
+                                        Some((dimension("width")?, dimension("height")?).into());
+                                }
+                                _ => return reader.fail(parameter, "unknown window rule setting"),
+                            }
+                        }
+                        if value.open_floating == Some(true) && value.column_width.is_some() {
+                            return reader.fail(
+                                rule,
+                                "column-width cannot be combined with open-floating true",
+                            );
+                        }
+                        if self.window_rules.insert(app_id.into(), value).is_some() {
                             return reader.fail(rule, "duplicate app-id rule");
                         }
                     }

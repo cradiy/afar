@@ -69,6 +69,14 @@ pub(super) struct Arrangement {
 }
 
 impl Arrangement {
+    pub(super) fn initialize_widths(
+        &mut self,
+        server: &WaylandServer,
+        widths: &[(WindowMapping, f64)],
+    ) {
+        self.scrolling.initialize_widths(server, widths);
+    }
+
     pub(super) fn operation(
         &mut self,
         server: &mut WaylandServer,

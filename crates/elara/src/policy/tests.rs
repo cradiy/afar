@@ -59,6 +59,7 @@ mod placement;
 mod pointer;
 mod repeat;
 mod resizing;
+mod rules;
 mod scrolling;
 mod spawn;
 mod switching;

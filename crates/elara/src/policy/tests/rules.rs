@@ -1,0 +1,328 @@
+use super::*;
+
+fn settings(source: &str) -> Settings {
+    Settings::parse(std::path::Path::new("rules.kdl"), source).unwrap()
+}
+
+fn settle(
+    client: &mut Client,
+    server: &mut WaylandServer,
+    policy: &mut DesktopPolicy,
+    windows: &[&Native],
+) {
+    client.sync(server);
+    for window in windows {
+        let size = server
+            .window_pending(&window.id)
+            .and_then(|pending| pending.size)
+            .unwrap_or_else(|| server.window(&window.id).unwrap().geometry().unwrap().size);
+        client.commit(server, &window.surface, (size.w, size.h));
+    }
+    policy.reconcile_windows(server, true);
+}
+
+fn command(
+    policy: &mut DesktopPolicy,
+    server: &mut WaylandServer,
+    window: &Native,
+    action: elara_control::Action,
+) {
+    let target = format!(
+        "w{}",
+        server.window(&window.id).unwrap().mapping_order().unwrap()
+    );
+    policy
+        .execute_window_control(
+            server,
+            elara_control::Invocation {
+                action,
+                target: Some(target),
+            },
+        )
+        .unwrap();
+}
+
+fn tile_width(server: &WaylandServer, window: &Native) -> i32 {
+    server
+        .window(&window.id)
+        .unwrap()
+        .tiled_geometry()
+        .unwrap()
+        .size
+        .w
+}
+
+#[test]
+fn initial_geometry_rules_match_exact_ids_obey_constraints_and_leave_manual_changes_intact() {
+    let original = r#"window-rules {
+        rule app-id="test.float" { open-floating #true; floating-size width=800 height=500; }
+        rule app-id="test.tile" { open-floating #false; column-width 0.75; }
+    }"#;
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, settings(original)).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let floating = client.window_with(&mut server, (320, 200), |top| {
+        top.set_app_id("test.float".into());
+        top.set_max_size(640, 360);
+    });
+    let prefix = client.window_with(&mut server, (100, 80), |top| {
+        top.set_app_id("test.float.extra".into())
+    });
+    let tiled = client.window_with(&mut server, (100, 80), |top| {
+        top.set_app_id("test.tile".into())
+    });
+    policy.reconcile_windows(&mut server, true);
+    settle(
+        &mut client,
+        &mut server,
+        &mut policy,
+        &[&floating, &prefix, &tiled],
+    );
+    let window = server.window(&floating.id).unwrap();
+    assert!(window.has_floating_override());
+    assert!(window.tiled_geometry().is_none());
+    assert_eq!(window.geometry().unwrap().size, (640, 360).into());
+    assert_eq!(window.location(), Some((180, 120).into()));
+    assert_eq!(tile_width(&server, &prefix), 488);
+    assert_eq!(tile_width(&server, &tiled), 732);
+    let states = &client.probe.toplevel_states[&floating.top.id().protocol_id()];
+    assert!(!states.contains(&(xdg_toplevel::State::TiledLeft as u32)));
+    assert!(!states.contains(&(xdg_toplevel::State::Maximized as u32)));
+    assert!(!states.contains(&(xdg_toplevel::State::Fullscreen as u32)));
+    command(
+        &mut policy,
+        &mut server,
+        &tiled,
+        elara_control::Action::Resize { dx: -82, dy: 0 },
+    );
+    settle(
+        &mut client,
+        &mut server,
+        &mut policy,
+        &[&floating, &prefix, &tiled],
+    );
+    assert_eq!(tile_width(&server, &tiled), 650);
+    let updated = settings(
+        r#"window-rules {
+        rule app-id="test.float" { open-floating #false; floating-size width=600 height=300; }
+        rule app-id="test.tile" { open-floating #true; floating-size width=400 height=250; }
+    }"#,
+    );
+    assert!(policy.offer_configuration(&mut server, updated).unwrap());
+    tiled.top.set_app_id("test.float".into());
+    tiled.surface.commit();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(tile_width(&server, &tiled), 650);
+    assert!(server.window(&floating.id).unwrap().has_floating_override());
+    assert!(server.window_pending(&floating.id).is_none());
+    command(
+        &mut policy,
+        &mut server,
+        &floating,
+        elara_control::Action::SetFloating { floating: false },
+    );
+    settle(
+        &mut client,
+        &mut server,
+        &mut policy,
+        &[&floating, &prefix, &tiled],
+    );
+    command(
+        &mut policy,
+        &mut server,
+        &floating,
+        elara_control::Action::SetFloating { floating: true },
+    );
+    settle(
+        &mut client,
+        &mut server,
+        &mut policy,
+        &[&floating, &prefix, &tiled],
+    );
+    assert_eq!(
+        server
+            .window(&floating.id)
+            .unwrap()
+            .geometry()
+            .unwrap()
+            .size,
+        (600, 300).into(),
+        "manual floating must still use the current floating-size configuration"
+    );
+}
+
+#[test]
+fn background_rules_do_not_acquire_empty_desktop_focus_or_steal_it_during_delayed_commits() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(
+        &mut server,
+        settings(
+            r#"window-rules {
+        rule app-id="test.background" { focus-on-open #false; }
+    }"#,
+        ),
+    )
+    .unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let background = client.window_with(&mut server, (100, 80), |top| {
+        top.set_app_id("test.background".into())
+    });
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &mut policy, &[&background]);
+    assert!(server.keyboard_focus().is_none());
+    output(&mut server, (1200, 900), 1.25);
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &mut policy, &[&background]);
+    assert!(
+        server.keyboard_focus().is_none(),
+        "focus recovery bypassed the background rule"
+    );
+    let foreground = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    settle(
+        &mut client,
+        &mut server,
+        &mut policy,
+        &[&background, &foreground],
+    );
+    let another = client.window_with(&mut server, (100, 80), |top| {
+        top.set_app_id("test.background".into())
+    });
+    policy.reconcile_windows(&mut server, true);
+    settle(
+        &mut client,
+        &mut server,
+        &mut policy,
+        &[&background, &foreground, &another],
+    );
+    assert_eq!(server.keyboard_focus(), Some(&foreground.id));
+    command(
+        &mut policy,
+        &mut server,
+        &background,
+        elara_control::Action::Focus {},
+    );
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(server.keyboard_focus(), Some(&background.id));
+    command(
+        &mut policy,
+        &mut server,
+        &foreground,
+        elara_control::Action::Focus {},
+    );
+    foreground.top.destroy();
+    foreground._xdg.destroy();
+    foreground.surface.destroy();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(
+        server.keyboard_focus(),
+        Some(&background.id),
+        "a window already selected by the user must remain eligible for later focus recovery"
+    );
+}
+
+#[test]
+fn mapping_snapshots_survive_missing_outputs_and_reload_but_remapping_uses_the_new_rules() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(
+        &mut server,
+        settings(
+            r#"window-rules {
+        rule app-id="test.snapshot" { column-width 0.75; focus-on-open #false; }
+    }"#,
+        ),
+    )
+    .unwrap();
+    let mut client = Client::new(&mut server);
+    let matched = client.window_with(&mut server, (100, 80), |top| {
+        top.set_app_id("test.snapshot".into())
+    });
+    let late = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    assert!(server.window(&matched.id).unwrap().location().is_none());
+    assert!(policy.offer_configuration(&mut server, settings(r#"window-rules {
+        rule app-id="test.snapshot" { open-floating #true; floating-size width=500 height=300; focus-on-open #true; }
+    }"#)).unwrap());
+    late.top.set_app_id("test.snapshot".into());
+    late.surface.commit();
+    client.sync(&mut server);
+    output(&mut server, (1000, 600), 1.);
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &mut policy, &[&matched, &late]);
+    assert_eq!(tile_width(&server, &matched), 732);
+    assert_eq!(
+        tile_width(&server, &late),
+        488,
+        "late app-id must not retroactively match initial rules"
+    );
+    assert_eq!(server.keyboard_focus(), Some(&late.id));
+    let old_mapping = server.window(&matched.id).unwrap().mapping().unwrap();
+    matched.surface.attach(None, 0, 0);
+    matched.surface.commit();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    matched.top.set_app_id("test.snapshot".into());
+    matched.surface.commit();
+    client.sync(&mut server);
+    client.commit(&mut server, &matched.surface, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &mut policy, &[&matched, &late]);
+    let window = server.window(&matched.id).unwrap();
+    assert_ne!(window.mapping().unwrap(), old_mapping);
+    assert!(window.has_floating_override());
+    assert_eq!(window.geometry().unwrap().size, (500, 300).into());
+    assert_eq!(server.keyboard_focus(), Some(&matched.id));
+}
+
+#[test]
+fn initial_floating_preserves_client_modes_and_does_not_override_transient_or_modal_placement() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, settings(r#"window-rules {
+        rule app-id="test.mode" { open-floating #true; floating-size width=600 height=300; focus-on-open #false; }
+    }"#)).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let parent = client.window_with(&mut server, (1000, 600), |top| {
+        top.set_app_id("test.mode".into());
+        top.set_fullscreen(None);
+    });
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(
+        server.window(&parent.id).unwrap().mode(),
+        WindowMode::Fullscreen
+    );
+    assert!(server.keyboard_focus().is_none());
+    parent.top.unset_fullscreen();
+    client.sync(&mut server);
+    client.commit(&mut server, &parent.surface, (600, 300));
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(
+        server.window(&parent.id).unwrap().mode(),
+        WindowMode::Normal
+    );
+    assert!(server.window(&parent.id).unwrap().has_floating_override());
+    let child = client.window_with(&mut server, (100, 80), |top| {
+        top.set_app_id("test.mode".into());
+        top.set_parent(Some(&parent.top));
+    });
+    let modal = client.probe.dialogs.as_ref().unwrap().get_xdg_dialog(
+        &child.top,
+        &client.queue.handle(),
+        (),
+    );
+    modal.set_modal();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    let window = server.window(&child.id).unwrap();
+    assert_eq!(window.parent(), Some(&parent.id));
+    assert_eq!(window.geometry().unwrap().size, (100, 80).into());
+    assert!(!window.has_floating_override());
+    assert!(window.tiled_geometry().is_none());
+    assert_eq!(server.keyboard_focus(), Some(&child.id));
+    server.set_keyboard_focus(Some(&parent.id));
+    assert_eq!(server.keyboard_focus(), Some(&child.id));
+}
