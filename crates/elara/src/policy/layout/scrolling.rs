@@ -12,10 +12,25 @@ mod sizing;
 struct Column {
     id: u64,
     members: Vec<WindowMapping>,
-    width: Option<i32>,
+    width: Option<ColumnWidth>,
     full_width: bool,
     height: Option<i32>,
     focused: Option<WindowMapping>,
+}
+
+#[derive(Clone, Copy)]
+enum ColumnWidth {
+    Fixed(i32),
+    Proportion(f64),
+}
+
+impl ColumnWidth {
+    fn resolve(self, available: i32) -> i32 {
+        match self {
+            Self::Fixed(width) => width,
+            Self::Proportion(ratio) => (f64::from(available) * ratio).round().max(1.) as i32,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -424,8 +439,8 @@ impl Scrolling {
             self.columns[column].full_width = false;
         }
         let old_width = self.columns[column].width;
-        if !self.columns[column].full_width {
-            self.columns[column].width = Some(size.w);
+        if size.w != current_width {
+            self.columns[column].width = Some(ColumnWidth::Fixed(size.w));
         }
         let old_height = self.columns[column].height;
         let old_heights = self.heights.clone();

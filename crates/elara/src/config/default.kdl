@@ -27,6 +27,7 @@ bindings {
     bind "Super+bracketright" { layout.join direction="right"; }
     bind "Super+Ctrl+bracketleft" { layout.split direction="left"; }
     bind "Super+Ctrl+bracketright" { layout.split direction="right"; }
+    bind "Super+R" { layout.cycle_width; }
     bind "Super+F" { layout.toggle_full_width; }
     bind "Super+Shift+F" { window.toggle_fullscreen; }
     bind "Super+M" { window.toggle_maximized; }
@@ -67,6 +68,7 @@ layout {
     }
     scrolling {
         column-width 0.5
+        width-presets 0.333333 0.5 0.666667
         gap 8
     }
     master-stack {

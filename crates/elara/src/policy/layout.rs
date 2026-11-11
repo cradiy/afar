@@ -56,6 +56,7 @@ pub(super) enum LayoutOperation {
     Join(elara_control::HorizontalDirection),
     Split(elara_control::HorizontalDirection),
     ToggleFullWidth,
+    CycleWidth,
 }
 
 #[derive(Default)]
@@ -71,11 +72,14 @@ impl Arrangement {
         &mut self,
         server: &mut WaylandServer,
         layout: Layout,
+        width_presets: &[f64],
         source: &WindowId,
         operation: LayoutOperation,
     ) -> Result<OperationOutcome, LayoutError> {
         if layout.selected == LayoutKind::Scrolling {
-            return self.scrolling.operation(server, layout, source, operation);
+            return self
+                .scrolling
+                .operation(server, layout, width_presets, source, operation);
         }
         if server.session_locked() {
             return Err(OperationError::Locked.into());

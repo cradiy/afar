@@ -96,6 +96,7 @@ pub(crate) struct Settings {
     pub steps: Steps,
     pub pointer: Pointer,
     pub layout: Layout,
+    pub width_presets: Vec<f64>,
     pub floating_sizes: BTreeMap<String, Size<i32, Logical>>,
 }
 
@@ -163,6 +164,9 @@ impl Settings {
             .unwrap();
         let mut settings = Self {
             floating_sizes: BTreeMap::new(),
+            width_presets: reader
+                .width_presets(scrolling.get("width-presets").unwrap())
+                .unwrap(),
             appearance,
             bindings: BTreeMap::new(),
             steps: Steps {
@@ -333,6 +337,9 @@ impl Settings {
                                         "column-width" => {
                                             self.layout.column_width =
                                                 reader.column_ratio(parameter)?
+                                        }
+                                        "width-presets" => {
+                                            self.width_presets = reader.width_presets(parameter)?;
                                         }
                                         "gap" => {
                                             self.layout.column_gap =
@@ -588,6 +595,31 @@ impl Reader<'_> {
             })
     }
 
+    fn width_presets(&self, node: &KdlNode) -> Result<Vec<f64>, Error> {
+        self.shape(node, node.entries().len(), &[], false)?;
+        if node.entries().is_empty() {
+            return self.fail(node, "width-presets requires at least one fraction");
+        }
+        let mut presets = Vec::with_capacity(node.entries().len());
+        for entry in node.entries() {
+            let Some(value) = entry
+                .value()
+                .as_float()
+                .filter(|value| value.is_finite() && *value > 0. && *value <= 1.)
+            else {
+                return self.fail(
+                    node,
+                    "width-presets must contain finite fractions greater than zero and at most 1.0",
+                );
+            };
+            if presets.last().is_some_and(|previous| *previous >= value) {
+                return self.fail(node, "width-presets must be strictly increasing");
+            }
+            presets.push(value);
+        }
+        Ok(presets)
+    }
+
     fn ratio(&self, node: &KdlNode) -> Result<f64, Error> {
         self.shape(node, 1, &[], false)?;
         node.get(0)
@@ -625,6 +657,7 @@ impl Reader<'_> {
             | "window.toggle_floating"
             | "window.begin_move"
             | "window.begin_resize"
+            | "layout.cycle_width"
             | "layout.toggle_full_width"
             | "pointer.release"
             | "shortcuts.toggle_inhibition" => {
@@ -632,6 +665,7 @@ impl Reader<'_> {
                 match node.name().value() {
                     "window.close" => window(Shortcut::Close),
                     "window.minimize" => window(Shortcut::Minimize),
+                    "layout.cycle_width" => window(Shortcut::CycleWidth),
                     "layout.toggle_full_width" => window(Shortcut::ToggleFullWidth),
                     "window.toggle_floating" => window(Shortcut::ToggleFloating),
                     "window.toggle_fullscreen" => {

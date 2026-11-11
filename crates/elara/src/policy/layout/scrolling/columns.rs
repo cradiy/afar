@@ -114,7 +114,7 @@ impl Scrolling {
                 self.returns.insert(mapping.clone(), slot.clone());
             }
             for (offset, (_, mapping, slot)) in detached.into_iter().enumerate() {
-                let column = self.new_column(vec![mapping], Some(slot.size.w));
+                let column = self.new_column(vec![mapping], Some(ColumnWidth::Fixed(slot.size.w)));
                 self.columns.insert(index + 1 + offset, column);
             }
             index += 1;
@@ -181,7 +181,11 @@ impl Scrolling {
             .retain(|column| !column.members.is_empty() || returning.contains(&column.id));
     }
 
-    pub(super) fn new_column(&mut self, members: Vec<WindowMapping>, width: Option<i32>) -> Column {
+    pub(super) fn new_column(
+        &mut self,
+        members: Vec<WindowMapping>,
+        width: Option<ColumnWidth>,
+    ) -> Column {
         self.next_column = self
             .next_column
             .checked_add(1)
@@ -285,6 +289,7 @@ impl Scrolling {
         &mut self,
         server: &mut WaylandServer,
         layout: Layout,
+        width_presets: &[f64],
         source: &WindowId,
         operation: LayoutOperation,
     ) -> Result<OperationOutcome, LayoutError> {
@@ -294,6 +299,33 @@ impl Scrolling {
         let previous = self.columns.clone();
         let heights = self.heights.clone();
         match operation {
+            LayoutOperation::CycleWidth => {
+                self.normal_column(server, column)?;
+                let area = layout
+                    .area(server.output_work_area().unwrap())
+                    .ok_or(LayoutError::ConstraintConflict)?;
+                let windows: Vec<_> = self
+                    .visible(server, column)
+                    .map(|mapping| server.window(mapping.id()).unwrap())
+                    .collect();
+                let current = self.sizes(&self.columns[column], &windows, layout, area.size)?[0].w;
+                let available = area.size.w.saturating_sub(layout.column_gap).max(1);
+                let start = width_presets.partition_point(|ratio| {
+                    ColumnWidth::Proportion(*ratio).resolve(available) <= current
+                });
+                let next = width_presets[start..]
+                    .iter()
+                    .chain(&width_presets[..start])
+                    .find(|ratio| {
+                        let width = ColumnWidth::Proportion(**ratio).resolve(available);
+                        windows.iter().all(|window| {
+                            window.size_constraints().constrain((width, 1).into()).w == width
+                        })
+                    })
+                    .ok_or(LayoutError::ConstraintConflict)?;
+                self.columns[column].full_width = false;
+                self.columns[column].width = Some(ColumnWidth::Proportion(*next));
+            }
             LayoutOperation::ToggleFullWidth => {
                 self.normal_column(server, column)?;
                 if !self.columns[column].full_width {

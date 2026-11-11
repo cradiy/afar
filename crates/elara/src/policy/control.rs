@@ -113,6 +113,11 @@ impl DesktopPolicy {
             Action::Spawn { .. } => {
                 unreachable!("application launch does not resolve a window target")
             }
+            Action::LayoutCycleWidth {} => {
+                return self
+                    .request_layout(server, &target, super::layout::LayoutOperation::CycleWidth)
+                    .map_err(layout_failure);
+            }
             Action::LayoutToggleFullWidth {} => {
                 return self
                     .request_layout(
@@ -250,9 +255,14 @@ impl DesktopPolicy {
         if self.switching.is_active() {
             return Err(OperationError::Busy.into());
         }
-        let result =
-            self.layout
-                .operation(server, self.settings.borrow().layout, target, operation);
+        let settings = self.settings.borrow();
+        let result = self.layout.operation(
+            server,
+            settings.layout,
+            &settings.width_presets,
+            target,
+            operation,
+        );
         log::info!(target: "elara::layout", "Layout operation target={target:?} operation={operation:?} result={result:?}");
         result
     }

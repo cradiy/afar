@@ -595,11 +595,13 @@ impl DesktopPolicy {
                 Shortcut::Reorder(_)
                 | Shortcut::Join(_)
                 | Shortcut::Split(_)
-                | Shortcut::ToggleFullWidth => {
+                | Shortcut::ToggleFullWidth
+                | Shortcut::CycleWidth => {
                     let operation = match operation {
                         Shortcut::Reorder(direction) => layout::LayoutOperation::Move(direction),
                         Shortcut::Join(direction) => layout::LayoutOperation::Join(direction),
                         Shortcut::Split(direction) => layout::LayoutOperation::Split(direction),
+                        Shortcut::CycleWidth => layout::LayoutOperation::CycleWidth,
                         Shortcut::ToggleFullWidth => layout::LayoutOperation::ToggleFullWidth,
                         _ => unreachable!(),
                     };

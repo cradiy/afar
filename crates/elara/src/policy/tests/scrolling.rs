@@ -4,6 +4,7 @@ mod columns;
 mod floating;
 mod insertion;
 mod padding;
+mod widths;
 
 fn unpadded_settings() -> Settings {
     let mut settings = Settings::defaults();
