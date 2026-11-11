@@ -24,22 +24,6 @@ impl Scrolling {
         self.prune_columns();
         self.heights.retain(|mapping, _| live(mapping));
         self.returns.retain(|mapping, _| live(mapping));
-        let mut present: HashSet<_> = self
-            .columns
-            .iter()
-            .flat_map(|column| &column.members)
-            .cloned()
-            .collect();
-        for window in server
-            .mapped_windows()
-            .filter(|window| window.parent().is_none())
-        {
-            let mapping = window.mapping().unwrap();
-            if present.insert(mapping.clone()) {
-                let column = self.new_column(vec![mapping], None);
-                self.columns.push(column);
-            }
-        }
         let mut restored: Vec<_> = self
             .returns
             .keys()
@@ -136,6 +120,59 @@ impl Scrolling {
             index += 1;
         }
         self.prune_columns();
+        let mut present: HashSet<_> = self
+            .columns
+            .iter()
+            .flat_map(|column| &column.members)
+            .cloned()
+            .collect();
+        let mut insertion = None;
+        for window in server
+            .mapped_windows()
+            .filter(|window| window.parent().is_none())
+        {
+            let mapping = window.mapping().unwrap();
+            if present.insert(mapping.clone()) {
+                let index = insertion.unwrap_or_else(|| self.insertion_position(server));
+                let column = self.new_column(vec![mapping], None);
+                self.columns.insert(index, column);
+                insertion = Some(index + 1);
+            }
+        }
+    }
+
+    fn insertion_position(&self, server: &WaylandServer) -> usize {
+        let Some(mut window) = server.keyboard_focus().and_then(|id| server.window(id)) else {
+            return self.columns.len();
+        };
+        while let Some(parent) = window.parent() {
+            window = server.window(parent).unwrap();
+        }
+        let Some((column, _)) = self.position(window.id()).filter(|(column, _)| {
+            window.tiled_geometry().is_some()
+                && self
+                    .visible(server, *column)
+                    .any(|member| member.id() == window.id())
+        }) else {
+            return self.columns.len();
+        };
+        // A delayed normal-mode buffer must not leave a new application next to
+        // a temporary fullscreen/maximized column that is about to disappear.
+        let destination = self
+            .returns
+            .get(&window.mapping().unwrap())
+            .filter(|_| {
+                server
+                    .window_pending(window.id())
+                    .is_some_and(|pending| pending.mode == WindowMode::Normal)
+            })
+            .map(|slot| {
+                self.columns
+                    .iter()
+                    .position(|column| column.id == slot.column)
+                    .unwrap()
+            });
+        destination.unwrap_or(column) + 1
     }
 
     fn prune_columns(&mut self) {

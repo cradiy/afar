@@ -1,6 +1,7 @@
 use super::*;
 
 mod columns;
+mod insertion;
 mod padding;
 
 fn unpadded_settings() -> Settings {
