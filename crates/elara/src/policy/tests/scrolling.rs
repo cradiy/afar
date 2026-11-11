@@ -57,7 +57,10 @@ fn super_f_enters_real_fullscreen_and_restores_the_original_half_width_tile() {
             })
         );
         assert_eq!(slot(&server, &a).size.w, 496);
-        assert_eq!(slot(&server, &c), original);
+        assert_eq!(slot(&server, &c).size, original.size);
+        if !fullscreen {
+            assert_eq!(slot(&server, &c), original);
+        }
     }
     // A second keypress before the first fullscreen buffer arrives still restores the tile.
     chord(&mut server, &mut policy, &[125, 33]);
@@ -71,6 +74,75 @@ fn super_f_enters_real_fullscreen_and_restores_the_original_half_width_tile() {
     assert_eq!(slot(&server, &c), original);
     assert_eq!(server.window(&c.id).unwrap().floating_geometry(), floating);
     assert_eq!(server.keyboard_focus(), Some(&c.id));
+}
+
+#[test]
+fn fullscreen_columns_pan_with_the_strip_when_keyboard_and_automation_change_focus() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (100, 80));
+    let b = client.window(&mut server, (100, 80));
+    let c = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&a, &b, &c]);
+    chord(&mut server, &mut policy, &[125, 35]);
+    chord(&mut server, &mut policy, &[125, 33]);
+    client.sync(&mut server);
+    client.commit(&mut server, &b.surface, (1000, 600));
+    policy.reconcile_windows(&mut server, true);
+    let x = |server: &WaylandServer, window: &Native| {
+        server.window(&window.id).unwrap().location().unwrap().x
+    };
+    assert_eq!(
+        (x(&server, &a), x(&server, &b), x(&server, &c)),
+        (-504, 0, 1008)
+    );
+    client.sync(&mut server);
+    chord(&mut server, &mut policy, &[125, 38]);
+    assert_eq!(server.keyboard_focus(), Some(&c.id));
+    assert_eq!(
+        (x(&server, &a), x(&server, &b), x(&server, &c)),
+        (-1008, -504, 504)
+    );
+    assert_eq!(
+        server.window_under((750., 300.).into()).unwrap().window,
+        c.id
+    );
+    client.sync(&mut server);
+    // A client redraw while unfocused must not snap the full column back over its neighbor.
+    client.commit(&mut server, &b.surface, (1000, 600));
+    assert_eq!(x(&server, &b), -504);
+    chord(&mut server, &mut policy, &[56, 15]);
+    assert_eq!(server.keyboard_focus(), Some(&b.id));
+    assert_eq!(x(&server, &b), 0);
+    let handle = format!(
+        "w{}",
+        server.window(&a.id).unwrap().mapping_order().unwrap()
+    );
+    let invocation = elara_control::Invocation::parse(
+        elara_control::json!({"action":"window.focus", "target":handle, "args":{}})
+            .as_object()
+            .unwrap()
+            .clone(),
+    )
+    .unwrap();
+    policy.execute_control(&mut server, invocation).unwrap();
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    assert_eq!(
+        (x(&server, &a), x(&server, &b), x(&server, &c)),
+        (0, 504, 1512)
+    );
+    client.sync(&mut server);
+    for window in [&a, &b, &c] {
+        assert!(
+            server.window_pending(&window.id).is_none(),
+            "panning must not resize client buffers"
+        );
+    }
+    assert_eq!(server.window(&b.id).unwrap().mode(), WindowMode::Fullscreen);
+    assert_eq!(slot(&server, &b).size.w, 496);
 }
 
 #[test]

@@ -149,6 +149,7 @@ impl Scrolling {
             });
         };
         let mut columns = Vec::new();
+        let output = view.output_area().unwrap();
         let mut x = 0i64;
         let base = (f64::from(area.size.w.saturating_sub(layout.column_gap).max(1))
             * layout.column_width)
@@ -181,8 +182,13 @@ impl Scrolling {
                 .unwrap_or(area.size.h)
                 .min(area.size.h);
             let size = window.size_constraints().constrain((width, height).into());
-            columns.push((window, x, size));
-            x += i64::from(size.w) + i64::from(layout.column_gap);
+            let extent = match window.mode() {
+                WindowMode::Normal => size.w,
+                WindowMode::Maximized => area.size.w,
+                WindowMode::Fullscreen => output.size.w,
+            };
+            columns.push((window, x, size, extent));
+            x += i64::from(extent) + i64::from(layout.column_gap);
         }
         let total = (x - i64::from(layout.column_gap)).max(0);
         let mut offset = self
@@ -194,12 +200,14 @@ impl Scrolling {
         {
             root = view.window(parent);
         }
-        if let Some((_, left, size)) = columns
+        if let Some((window, left, _, extent)) = columns
             .iter()
-            .find(|(window, _, _)| root.is_some_and(|root| root.id() == window.id()))
+            .find(|(window, _, _, _)| root.is_some_and(|root| root.id() == window.id()))
         {
-            let right = *left + i64::from(size.w);
-            if *left < offset || size.w > area.size.w {
+            let right = *left + i64::from(*extent);
+            if window.mode() == WindowMode::Fullscreen {
+                offset = *left + i64::from(area.loc.x) - i64::from(output.loc.x);
+            } else if *left < offset || *extent > area.size.w {
                 offset = *left;
             } else if right > offset + i64::from(area.size.w) {
                 offset = right - i64::from(area.size.w);
@@ -224,16 +232,27 @@ impl Scrolling {
             }
         }
         let mut waiting = false;
-        for (window, left, size) in &columns {
+        for (window, left, size, extent) in &columns {
             // Content coordinates remain wide; only far-offscreen scene positions saturate.
-            let x = (i64::from(area.loc.x) + left - offset)
-                .clamp(i64::from(i32::MIN), i64::from(i32::MAX) - i64::from(size.w))
-                as i32;
+            let x = (i64::from(area.loc.x) + left - offset).clamp(
+                i64::from(i32::MIN),
+                i64::from(i32::MAX) - i64::from(size.w.max(*extent)),
+            ) as i32;
             let geometry = Rectangle::new((x, area.loc.y).into(), *size);
             let joining =
                 request.is_some_and(|(target, floating)| target == window.id() && !floating);
+            let mode_origin = (
+                x,
+                if window.mode() == WindowMode::Fullscreen {
+                    output.loc.y
+                } else {
+                    area.loc.y
+                },
+            )
+                .into();
             let changed = window.tiled_geometry() != Some(geometry)
-                || (window.mode() == WindowMode::Normal && window.location() != Some(geometry.loc))
+                || window.location_for_placement(geometry.loc) != window.location()
+                || window.mode() != WindowMode::Normal
                 || window.is_constraint_floating()
                 || joining;
             if changed {
@@ -248,15 +267,15 @@ impl Scrolling {
                             geometry,
                         }
                     } else {
-                        WindowPlacement::Tiled {
+                        WindowPlacement::Scrolling {
                             target: window.mapping().unwrap(),
                             geometry,
+                            mode_origin,
                         }
                     });
                 }
             }
             if let Some(old) = window.tiled_geometry()
-                && window.mode() == WindowMode::Normal
                 && !window.is_changing_mode()
             {
                 let dx = i64::from(geometry.loc.x) - i64::from(old.loc.x);

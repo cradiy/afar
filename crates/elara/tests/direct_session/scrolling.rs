@@ -168,6 +168,65 @@ pub(super) fn run(
                 "fullscreen"
             }
         );
+        if phase == "SCROLL_FULLSCREEN_ENTER" {
+            marker("SCROLL_FULLSCREEN_NEIGHBOR");
+            until(connection, queue, state, |state| {
+                state.focus == Some(extra[1].0.id().protocol_id())
+            });
+            maximized_move::present(
+                connection,
+                queue,
+                state,
+                qh,
+                &extra[1].0,
+                &buffers[3].2,
+                0xfec1_0050,
+            );
+            let shifted = control.call("state.get", json!({})).unwrap();
+            let old = desktop["windows"].as_array().unwrap();
+            let new = shifted["windows"].as_array().unwrap();
+            let next =
+                |id: &elara_control::Value| new.iter().find(|window| window["id"] == *id).unwrap();
+            let delta = next(&old[3]["id"])["geometry"]["x"].as_i64().unwrap()
+                - old[3]["geometry"]["x"].as_i64().unwrap();
+            assert_ne!(
+                delta, 0,
+                "focus must pan the strip away from the fullscreen column"
+            );
+            for old in old {
+                assert_eq!(
+                    next(&old["id"])["geometry"]["x"].as_i64().unwrap()
+                        - old["geometry"]["x"].as_i64().unwrap(),
+                    delta
+                );
+            }
+            let fullscreen = next(&handles[5]);
+            assert_eq!(fullscreen["mode"], "fullscreen");
+            assert!(fullscreen["geometry"]["x"].as_i64().unwrap() >= output_width);
+            marker("SCROLL_FULLSCREEN_RETURN");
+            until(connection, queue, state, |state| {
+                state.focus == Some(extra[3].0.id().protocol_id())
+            });
+            maximized_move::present(
+                connection,
+                queue,
+                state,
+                qh,
+                &extra[3].0,
+                &buffers.last().unwrap().2,
+                0xfec1_0052,
+            );
+            let returned = control.call("state.get", json!({})).unwrap();
+            assert_eq!(
+                returned["windows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|window| window["id"] == handles[5])
+                    .unwrap()["geometry"]["x"],
+                0
+            );
+        }
     }
     marker("SCROLL_ALT_TAB");
     until(connection, queue, state, |state| {
@@ -212,7 +271,7 @@ pub(super) fn run(
         pool.destroy();
     }
     println!(
-        "native session: six scrolling columns retain their width, reveal and present each focused buffer through IPC and physical Alt-Tab, and restore floating geometry"
+        "native session: six scrolling columns retain their width, translate together when physical focus leaves fullscreen, present the focused neighbor, and return to fullscreen before restoring the normal tile"
     );
 }
 

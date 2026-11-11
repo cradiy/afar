@@ -204,6 +204,7 @@ fn apply(
             .expect("automatic planning has no forced insertion");
         waiting = placements.iter().any(|placement| match placement {
             WindowPlacement::Tiled { target, .. }
+            | WindowPlacement::Scrolling { target, .. }
             | WindowPlacement::JoinTiled { target, .. }
             | WindowPlacement::FloatingOverride { target, .. }
             | WindowPlacement::RestoreFloating { target }

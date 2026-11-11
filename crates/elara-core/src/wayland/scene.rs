@@ -78,6 +78,7 @@ pub(super) enum SceneNode<'a> {
     Backdrop {
         buffer: &'a SolidColorBuffer,
         area: Rectangle<f64, Logical>,
+        occludes_output: bool,
     },
 }
 
@@ -196,7 +197,11 @@ impl WaylandServer {
                         return ControlFlow::Break(Err(error));
                     }
                 }
-                SceneNode::Backdrop { buffer, area } => {
+                SceneNode::Backdrop {
+                    buffer,
+                    area,
+                    occludes_output,
+                } => {
                     elements.push(
                         SolidColorRenderElement::from_buffer(
                             buffer,
@@ -209,7 +214,9 @@ impl WaylandServer {
                         )
                         .into(),
                     );
-                    return ControlFlow::Break(Ok(()));
+                    if occludes_output {
+                        return ControlFlow::Break(Ok(()));
+                    }
                 }
             }
             ControlFlow::Continue(())
@@ -374,9 +381,14 @@ impl State {
             if let Some(buffer) = &window.mode.backdrop
                 && let Some(output) = &self.output
             {
+                let mut area = output.configuration.bounds();
+                if let Some(origin) = window.tiled.and_then(|tile| tile.mode_origin) {
+                    area.loc = origin.to_f64();
+                }
                 visit(SceneNode::Backdrop {
                     buffer,
-                    area: output.configuration.bounds(),
+                    area,
+                    occludes_output: area.contains_rect(output.configuration.bounds()),
                 })?;
             }
         }

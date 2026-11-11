@@ -28,6 +28,12 @@ impl LayoutView<'_> {
     pub fn work_area(&self) -> Option<Rectangle<i32, Logical>> {
         self.server.output_work_area()
     }
+
+    pub fn output_area(&self) -> Option<Rectangle<i32, Logical>> {
+        self.server
+            .output_configuration()
+            .map(|output| Rectangle::new(output.location, output.bounds().size.to_i32_round()))
+    }
 }
 
 pub enum WindowPlacement {
@@ -39,6 +45,11 @@ pub enum WindowPlacement {
     Tiled {
         target: WindowMapping,
         geometry: Rectangle<i32, Logical>,
+    },
+    Scrolling {
+        target: WindowMapping,
+        geometry: Rectangle<i32, Logical>,
+        mode_origin: Point<i32, Logical>,
     },
     JoinTiled {
         target: WindowMapping,
@@ -61,6 +72,7 @@ impl WindowPlacement {
         match self {
             Self::Floating { target, .. }
             | Self::Tiled { target, .. }
+            | Self::Scrolling { target, .. }
             | Self::JoinTiled { target, .. }
             | Self::FloatingOverride { target, .. }
             | Self::RestoreFloating { target }
@@ -72,6 +84,7 @@ impl WindowPlacement {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct TiledPlacement {
     pub(super) geometry: Rectangle<i32, Logical>,
+    pub(super) mode_origin: Option<Point<i32, Logical>>,
     floating: Rectangle<i32, Logical>,
 }
 
@@ -209,8 +222,10 @@ impl WaylandServer {
                 })
                 .ok_or(OperationError::StaleTarget)?;
             if resizing.is_some()
-                && (!matches!(placement, WindowPlacement::Tiled { .. })
-                    || window.tiled.is_none()
+                && (!matches!(
+                    placement,
+                    WindowPlacement::Tiled { .. } | WindowPlacement::Scrolling { .. }
+                ) || window.tiled.is_none()
                     || !window.accepts_normal_operation()
                     || window.is_minimized())
             {
@@ -243,9 +258,12 @@ impl WaylandServer {
                     (*location, *size, None)
                 }
                 WindowPlacement::Tiled { geometry, .. }
+                | WindowPlacement::Scrolling { geometry, .. }
                 | WindowPlacement::JoinTiled { geometry, .. } => {
-                    if matches!(placement, WindowPlacement::Tiled { .. })
-                        && window.floating_override
+                    if matches!(
+                        placement,
+                        WindowPlacement::Tiled { .. } | WindowPlacement::Scrolling { .. }
+                    ) && window.floating_override
                     {
                         return Err(OperationError::Unsupported.into());
                     }
@@ -264,6 +282,12 @@ impl WaylandServer {
                         Some(geometry.size),
                         Some(TiledPlacement {
                             geometry: *geometry,
+                            mode_origin: match placement {
+                                WindowPlacement::Scrolling { mode_origin, .. } => {
+                                    Some(*mode_origin)
+                                }
+                                _ => None,
+                            },
                             floating,
                         }),
                     )
@@ -317,13 +341,17 @@ impl WaylandServer {
                     return Err(LayoutError::ConstraintConflict);
                 }
             }
-            // Constrained modes retain the new normal-mode intent without moving
-            // their visible fullscreen/maximized content or sending a size hint.
+            // Scrolling moves constrained content with its column while retaining
+            // the normal restore size. Other layouts keep output-anchored modes.
             let size = size.filter(|_| window.mode() == super::WindowMode::Normal);
             let location = if window.mode() == super::WindowMode::Normal {
                 location
             } else {
-                window.location().unwrap_or(location)
+                window.mode_location_for(
+                    location,
+                    window.geometry().unwrap().size,
+                    tiled.and_then(|tile| tile.mode_origin),
+                )
             };
             let size_base = size.map(|_| {
                 if let Some(x11) = window.x11() {
@@ -368,8 +396,10 @@ impl WaylandServer {
                 applied = true;
             }
             if checked.moved {
-                self.state
-                    .place_arranged_window_geometry(id, checked.location);
+                self.state.place_arranged_window_geometry(
+                    id,
+                    checked.normal.map_or(checked.location, |normal| normal.loc),
+                );
                 applied = true;
                 inserted |= checked.inserted;
             }

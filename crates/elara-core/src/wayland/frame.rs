@@ -63,7 +63,11 @@ impl WaylandServer {
         let _: std::ops::ControlFlow<()> = self.state.visit_scene(|node| {
             match node {
                 super::scene::SceneNode::Tree { surface, .. } => capture(surface),
-                super::scene::SceneNode::Backdrop { .. } => return std::ops::ControlFlow::Break(()),
+                super::scene::SceneNode::Backdrop {
+                    occludes_output: true,
+                    ..
+                } => return std::ops::ControlFlow::Break(()),
+                super::scene::SceneNode::Backdrop { .. } => (),
             }
             std::ops::ControlFlow::Continue(())
         });

@@ -158,12 +158,22 @@ impl Window {
         normal: Point<i32, Logical>,
         size: Size<i32, Logical>,
     ) -> Point<i32, Logical> {
+        self.mode_location_for(normal, size, self.tiled.and_then(|tile| tile.mode_origin))
+    }
+
+    pub(super) fn mode_location_for(
+        &self,
+        normal: Point<i32, Logical>,
+        size: Size<i32, Logical>,
+        origin: Option<Point<i32, Logical>>,
+    ) -> Point<i32, Logical> {
         match self.mode.applied {
             WindowMode::Normal => normal,
-            WindowMode::Maximized => self.mode.area.unwrap().loc,
+            WindowMode::Maximized => origin.unwrap_or(self.mode.area.unwrap().loc),
             WindowMode::Fullscreen => {
                 let area = self.mode.area.unwrap();
-                area.loc + Point::from(((area.size.w - size.w) / 2, (area.size.h - size.h) / 2))
+                origin.unwrap_or(area.loc)
+                    + Point::from(((area.size.w - size.w) / 2, (area.size.h - size.h) / 2))
             }
         }
     }

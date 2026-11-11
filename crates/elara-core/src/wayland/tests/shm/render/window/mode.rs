@@ -482,6 +482,55 @@ fn fullscreen_blocks_lower_pixels_input_holes_and_callbacks_without_reordering_g
     );
     client.sync(&mut server);
     assert_eq!(*events.lock().unwrap(), [(2, 5)]);
+    // Moving a full column offscreen must move its opaque backdrop and input
+    // boundary too, including after an ordinary client redraw.
+    let mapping = server.window(&id).unwrap().mapping().unwrap();
+    let restore = server.window(&id).unwrap().floating_geometry().unwrap();
+    server
+        .arrange_windows(|_| {
+            vec![WindowPlacement::Scrolling {
+                target: mapping.clone(),
+                geometry: restore,
+                mode_origin: (-8, 0).into(),
+            }]
+        })
+        .unwrap();
+    native.surface.commit();
+    client.sync(&mut server);
+    assert_eq!(server.window(&id).unwrap().location(), Some((-5, 2).into()));
+    assert_eq!(
+        server.window_under((1.5, 0.5).into()).unwrap().window,
+        below_id
+    );
+    let shifted = server
+        .scene_render_elements(&mut renderer, (0, 0).into(), 1.0.into())
+        .unwrap();
+    let mut target = renderer.bind(&mut image).unwrap();
+    let result = compositor
+        .render(
+            &mut renderer,
+            &mut target,
+            1,
+            &shifted,
+            Color32F::new(1., 1., 1., 1.),
+        )
+        .unwrap();
+    result.sync.wait().unwrap();
+    drop(target);
+    let shifted_pixels = read_pixels(&mut renderer, &mut image);
+    assert_eq!(
+        server.capture_scene_frame_callbacks(&result.states).len(),
+        1,
+        "an offscreen fullscreen backdrop blocked the visible lower client's frame pacing"
+    );
+    assert_eq!(shifted_pixels[0], 0xff00ff00);
+    assert!(
+        shifted_pixels[1..].iter().all(|pixel| *pixel == 0xffff0000),
+        "an offscreen fullscreen backdrop obscured lower content"
+    );
+    server
+        .arrange_windows(|_| vec![WindowPlacement::RestoreFloating { target: mapping }])
+        .unwrap();
     // The new border blocks an already stationary pointer before client resize.
     server.pointer_motion(
         (10.5, 7.5).into(),
