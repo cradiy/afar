@@ -3,7 +3,7 @@ use elara_core::wayland::{
     LayoutError, OperationError, OperationOutcome, WaylandServer, WindowId, WindowModeAction,
     WindowOperation,
 };
-use smithay::utils::{Logical, Point, Rectangle};
+use smithay::utils::{Logical, Point, Rectangle, Size};
 
 use super::{DesktopPolicy, reachable_position, switching};
 
@@ -236,23 +236,17 @@ impl DesktopPolicy {
         if let Some(outcome) = super::layout::floating_admission(server, target, enabled)? {
             return Ok(outcome);
         }
+        let user_size = window.floating_user_size();
+        let natural_size = window.floating_natural_size();
         let geometry = if enabled {
             let area = server.output_work_area().ok_or(OperationError::NoOutput)?;
             let settings = self.settings.borrow();
             let configured = window
                 .app_id()
                 .and_then(|id| settings.floating_sizes.get(&id).copied());
-            let size = window
-                .floating_user_size()
+            let size = user_size
                 .or(configured)
-                .or(window.floating_natural_size())
-                .unwrap_or_else(|| {
-                    (
-                        (i64::from(area.size.w) * 7 / 10).max(1) as i32,
-                        (i64::from(area.size.h) * 7 / 10).max(1) as i32,
-                    )
-                        .into()
-                });
+                .unwrap_or_else(|| initial_floating_size(natural_size, area.size));
             let size = window
                 .size_constraints()
                 .constrain((size.w.min(area.size.w), size.h.min(area.size.h)).into());
@@ -274,7 +268,7 @@ impl DesktopPolicy {
         let result =
             self.layout
                 .set_floating(server, self.settings.borrow().layout, target, geometry);
-        log::info!(target: "elara::layout", "Floating request target={target:?} enabled={enabled} geometry={geometry:?} result={result:?}");
+        log::info!(target: "elara::layout", "Floating request target={target:?} enabled={enabled} user_size={user_size:?} natural_size={natural_size:?} geometry={geometry:?} result={result:?}");
         let outcome = result?;
         if outcome != OperationOutcome::Unchanged && !self.recovery.contains(target) {
             self.recovery.push(target.clone());
@@ -378,5 +372,34 @@ impl DesktopPolicy {
             return self.request_window(server, &target, WindowOperation::Focus);
         }
         Ok(OperationOutcome::Unchanged)
+    }
+}
+
+fn initial_floating_size(
+    natural: Option<Size<i32, Logical>>,
+    area: Size<i32, Logical>,
+) -> Size<i32, Logical> {
+    let bounds = Size::from((
+        (i64::from(area.w) * 7 / 10).max(1) as i32,
+        (i64::from(area.h) * 7 / 10).max(1) as i32,
+    ));
+    let Some(size) = natural else { return bounds };
+    if size.w <= bounds.w && size.h <= bounds.h {
+        return size;
+    }
+    // An application's saved startup geometry may itself come from a tiled
+    // session. Fit it into the initial floating area without changing its aspect.
+    if i64::from(size.w) * i64::from(bounds.h) > i64::from(size.h) * i64::from(bounds.w) {
+        (
+            bounds.w,
+            (i64::from(size.h) * i64::from(bounds.w) / i64::from(size.w)).max(1) as i32,
+        )
+            .into()
+    } else {
+        (
+            (i64::from(size.w) * i64::from(bounds.h) / i64::from(size.h)).max(1) as i32,
+            bounds.h,
+        )
+            .into()
     }
 }

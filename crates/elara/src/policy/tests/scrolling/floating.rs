@@ -323,3 +323,35 @@ fn pointer_resizes_survive_cancelled_grabs_modes_and_smaller_outputs_in_both_til
         assert_eq!(server.keyboard_focus(), Some(&window.id));
     }
 }
+
+#[test]
+fn saved_screen_sized_startup_geometry_shrinks_on_the_first_unconfigured_float() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    output(&mut server, (2560, 1600), 1.);
+    let mut client = Client::new(&mut server);
+    let window = client.window(&mut server, (1268, 1584));
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&window]);
+    chord(&mut server, &mut policy, &[125, 33]);
+    settle(&mut client, &mut server, &[&window]);
+    chord(&mut server, &mut policy, &[125, 47]);
+    commit_float(&mut client, &mut server, &window, (896, 1120));
+    assert_eq!(
+        server.window(&window.id).unwrap().location(),
+        Some((832, 240).into())
+    );
+    // The screen-relative initial limit must not cap a later user-selected size.
+    control(
+        &mut policy,
+        &mut server,
+        &window,
+        elara_control::Action::Resize { dx: 1104, dy: 280 },
+    );
+    client.sync(&mut server);
+    client.commit(&mut server, &window.surface, (2000, 1400));
+    chord(&mut server, &mut policy, &[125, 47]);
+    settle(&mut client, &mut server, &[&window]);
+    chord(&mut server, &mut policy, &[125, 47]);
+    commit_float(&mut client, &mut server, &window, (2000, 1400));
+}
