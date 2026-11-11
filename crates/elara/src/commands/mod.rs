@@ -112,6 +112,8 @@ pub(super) enum Shortcut {
     SetFloating(bool),
     Focus(Direction),
     Reorder(Direction),
+    Join(elara_control::HorizontalDirection),
+    Split(elara_control::HorizontalDirection),
     KeyboardOperation(KeyboardWindowOperation),
     KeyboardStep(Point<i32, Logical>),
     FinishKeyboardOperation,

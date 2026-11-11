@@ -1,0 +1,386 @@
+use std::collections::HashSet;
+
+use elara_control::HorizontalDirection;
+
+use super::*;
+
+impl Scrolling {
+    pub(super) fn refresh(&mut self, server: &WaylandServer) {
+        let live = |mapping: &WindowMapping| {
+            server.window(mapping.id()).is_some_and(|window| {
+                window.mapping().as_ref() == Some(mapping) && window.parent().is_none()
+            })
+        };
+        for column in &mut self.columns {
+            column.members.retain(live);
+            if column
+                .focused
+                .as_ref()
+                .is_some_and(|mapping| !column.members.contains(mapping))
+            {
+                column.focused = None;
+            }
+        }
+        self.prune_columns();
+        self.heights.retain(|mapping, _| live(mapping));
+        self.returns.retain(|mapping, _| live(mapping));
+        let mut present: HashSet<_> = self
+            .columns
+            .iter()
+            .flat_map(|column| &column.members)
+            .cloned()
+            .collect();
+        for window in server
+            .mapped_windows()
+            .filter(|window| window.parent().is_none())
+        {
+            let mapping = window.mapping().unwrap();
+            if present.insert(mapping.clone()) {
+                let column = self.new_column(vec![mapping], None);
+                self.columns.push(column);
+            }
+        }
+        let mut restored: Vec<_> = self
+            .returns
+            .keys()
+            .filter(|mapping| {
+                server.window(mapping.id()).is_some_and(|window| {
+                    window.mode() == WindowMode::Normal && !window.is_changing_mode()
+                })
+            })
+            .cloned()
+            .collect();
+        restored.sort_by_key(|mapping| {
+            let slot = &self.returns[mapping];
+            (slot.column, slot.row)
+        });
+        for mapping in restored {
+            let slot = self.returns.remove(&mapping).unwrap();
+            if let Some(destination) = self
+                .columns
+                .iter()
+                .position(|column| column.id == slot.column)
+            {
+                let (source, row) = self.position(mapping.id()).unwrap();
+                if source != destination {
+                    self.columns[source].members.remove(row);
+                    let members = &mut self.columns[destination].members;
+                    let row = slot
+                        .after
+                        .as_ref()
+                        .and_then(|next| members.iter().position(|member| member == next))
+                        .or_else(|| {
+                            slot.before
+                                .as_ref()
+                                .and_then(|previous| {
+                                    members.iter().position(|member| member == previous)
+                                })
+                                .map(|row| row + 1)
+                        })
+                        .unwrap_or(slot.row.min(members.len()));
+                    members.insert(row, mapping);
+                }
+            }
+        }
+        self.prune_columns();
+        // A constrained member gets its own movable column, with a return slot
+        // tied to the original column identity rather than a reusable row index.
+        let mut index = 0;
+        while index < self.columns.len() {
+            let detached: Vec<_> = if self.columns[index].members.len() > 1 {
+                self.columns[index]
+                    .members
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, mapping)| {
+                        server.window(mapping.id()).is_some_and(|window| {
+                            window.mode() != WindowMode::Normal
+                                && !window.is_changing_mode()
+                                && window.tiled_geometry().is_some()
+                                && !window.has_floating_override()
+                        })
+                    })
+                    .map(|(row, mapping)| {
+                        (
+                            row,
+                            mapping.clone(),
+                            ReturnSlot {
+                                column: self.columns[index].id,
+                                row,
+                                before: row
+                                    .checked_sub(1)
+                                    .and_then(|row| self.columns[index].members.get(row))
+                                    .cloned(),
+                                after: self.columns[index].members.get(row + 1).cloned(),
+                                size: server
+                                    .window(mapping.id())
+                                    .unwrap()
+                                    .tiled_geometry()
+                                    .unwrap()
+                                    .size,
+                            },
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            for (row, mapping, slot) in detached.iter().rev() {
+                self.columns[index].members.remove(*row);
+                self.returns.insert(mapping.clone(), slot.clone());
+            }
+            for (offset, (_, mapping, slot)) in detached.into_iter().enumerate() {
+                let column = self.new_column(vec![mapping], Some(slot.size.w));
+                self.columns.insert(index + 1 + offset, column);
+            }
+            index += 1;
+        }
+        self.prune_columns();
+    }
+
+    fn prune_columns(&mut self) {
+        let returning: HashSet<_> = self.returns.values().map(|slot| slot.column).collect();
+        self.columns
+            .retain(|column| !column.members.is_empty() || returning.contains(&column.id));
+    }
+
+    pub(super) fn new_column(&mut self, members: Vec<WindowMapping>, width: Option<i32>) -> Column {
+        self.next_column = self
+            .next_column
+            .checked_add(1)
+            .expect("column identity exhausted");
+        Column {
+            id: self.next_column,
+            members,
+            width,
+            height: None,
+            focused: None,
+        }
+    }
+
+    pub(super) fn position(&self, id: &WindowId) -> Option<(usize, usize)> {
+        self.columns.iter().enumerate().find_map(|(column, entry)| {
+            entry
+                .members
+                .iter()
+                .position(|mapping| mapping.id() == id)
+                .map(|row| (column, row))
+        })
+    }
+
+    pub(super) fn visible<'a>(
+        &'a self,
+        server: &'a WaylandServer,
+        column: usize,
+    ) -> impl DoubleEndedIterator<Item = &'a WindowMapping> {
+        self.columns[column].members.iter().filter(|mapping| {
+            server.window(mapping.id()).is_some_and(|window| {
+                !window.is_minimized()
+                    && !window.has_floating_override()
+                    && !window.is_constraint_floating()
+                    && window.location().is_some()
+            })
+        })
+    }
+
+    fn adjacent(
+        &self,
+        server: &WaylandServer,
+        source: usize,
+        direction: HorizontalDirection,
+    ) -> Option<usize> {
+        self.columns
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| match direction {
+                HorizontalDirection::Left => *index < source,
+                HorizontalDirection::Right => *index > source,
+            })
+            .filter(|(index, _)| self.visible(server, *index).next().is_some())
+            .min_by_key(|(index, _)| index.abs_diff(source))
+            .map(|(index, _)| index)
+    }
+
+    pub(in super::super) fn focus_target(
+        &mut self,
+        server: &WaylandServer,
+        source: &WindowId,
+        direction: Direction,
+    ) -> Option<WindowId> {
+        self.refresh(server);
+        let (column, _) = self.position(source)?;
+        match direction {
+            Direction::Left | Direction::Right => {
+                let index = self.adjacent(
+                    server,
+                    column,
+                    if matches!(direction, Direction::Left) {
+                        HorizontalDirection::Left
+                    } else {
+                        HorizontalDirection::Right
+                    },
+                )?;
+                let target = self.columns[index]
+                    .focused
+                    .as_ref()
+                    .filter(|focused| {
+                        self.visible(server, index)
+                            .any(|mapping| mapping == *focused)
+                    })
+                    .or_else(|| self.visible(server, index).next())?;
+                Some(target.id().clone())
+            }
+            Direction::Up => self
+                .visible(server, column)
+                .take_while(|mapping| mapping.id() != source)
+                .last()
+                .map(|mapping| mapping.id().clone()),
+            Direction::Down => self
+                .visible(server, column)
+                .skip_while(|mapping| mapping.id() != source)
+                .nth(1)
+                .map(|mapping| mapping.id().clone()),
+        }
+    }
+
+    pub(in super::super) fn operation(
+        &mut self,
+        server: &mut WaylandServer,
+        layout: Layout,
+        source: &WindowId,
+        operation: LayoutOperation,
+    ) -> Result<OperationOutcome, LayoutError> {
+        self.admit(server, source)?;
+        self.refresh(server);
+        let (column, row) = self.position(source).ok_or(OperationError::Unsupported)?;
+        let previous = self.columns.clone();
+        let heights = self.heights.clone();
+        match operation {
+            LayoutOperation::Move(Direction::Left | Direction::Right) => {
+                let direction = match operation {
+                    LayoutOperation::Move(Direction::Left) => HorizontalDirection::Left,
+                    _ => HorizontalDirection::Right,
+                };
+                let Some(other) = self.adjacent(server, column, direction) else {
+                    return Ok(OperationOutcome::Unchanged);
+                };
+                self.columns.swap(column, other);
+            }
+            LayoutOperation::Move(direction) => {
+                let Some(other) = self.focus_target(server, source, direction) else {
+                    return Ok(OperationOutcome::Unchanged);
+                };
+                let (_, other) = self.position(&other).unwrap();
+                self.columns[column].members.swap(row, other);
+            }
+            LayoutOperation::Join(direction) => {
+                self.normal_column(server, column)?;
+                let Some(other) = self.adjacent(server, column, direction) else {
+                    return Ok(OperationOutcome::Unchanged);
+                };
+                self.normal_column(server, other)?;
+                let mapping = self.columns[column].members.remove(row);
+                self.heights.remove(&mapping);
+                self.columns[other].members.push(mapping);
+            }
+            LayoutOperation::Split(direction) => {
+                self.normal_column(server, column)?;
+                if self.columns[column].members.len() == 1 {
+                    return Ok(OperationOutcome::Unchanged);
+                }
+                let mapping = self.columns[column].members.remove(row);
+                let next = self.new_column(vec![mapping], self.columns[column].width);
+                self.columns.insert(
+                    column + usize::from(matches!(direction, HorizontalDirection::Right)),
+                    next,
+                );
+            }
+        }
+        self.prune_columns();
+        match self.apply(server, layout, None, None, true) {
+            Ok(outcome) => Ok(if outcome == OperationOutcome::Unchanged {
+                OperationOutcome::Applied
+            } else {
+                outcome
+            }),
+            Err(error) => {
+                self.columns = previous;
+                self.heights = heights;
+                Err(error)
+            }
+        }
+    }
+
+    fn normal_column(&self, server: &WaylandServer, column: usize) -> Result<(), LayoutError> {
+        for mapping in self.visible(server, column) {
+            let window = server.window(mapping.id()).unwrap();
+            if window.is_changing_mode() {
+                return Err(OperationError::Busy.into());
+            }
+            if window.mode() != WindowMode::Normal {
+                return Err(OperationError::Unsupported.into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn admit(
+        &self,
+        server: &WaylandServer,
+        source: &WindowId,
+    ) -> Result<(), LayoutError> {
+        if server.session_locked() {
+            return Err(OperationError::Locked.into());
+        }
+        if !server.input_active() {
+            return Err(OperationError::Inactive.into());
+        }
+        if server.output_work_area().is_none() {
+            return Err(OperationError::NoOutput.into());
+        }
+        if server.window_interacting() || server.pointer_grabbed() || server.touch_grabbed() {
+            return Err(OperationError::Busy.into());
+        }
+        let window = server
+            .window(source)
+            .filter(|window| window.is_mapped())
+            .ok_or(OperationError::StaleTarget)?;
+        if window.is_changing_mode() {
+            return Err(OperationError::Busy.into());
+        }
+        if window.tiled_geometry().is_none() || window.parent().is_some() {
+            return Err(OperationError::Unsupported.into());
+        }
+        if window.is_minimized() || server.keyboard_focus_target(source).as_ref() != Some(source) {
+            return Err(OperationError::BlockedTarget.into());
+        }
+        Ok(())
+    }
+
+    pub(in super::super) fn swap(
+        &mut self,
+        server: &mut WaylandServer,
+        layout: Layout,
+        source: &WindowId,
+        target: &WindowId,
+    ) -> bool {
+        if self.admit(server, source).is_err() || self.admit(server, target).is_err() {
+            return false;
+        }
+        self.refresh(server);
+        let (a, ar) = self.position(source).unwrap();
+        let (b, br) = self.position(target).unwrap();
+        let previous = self.columns.clone();
+        let mapping = self.columns[a].members[ar].clone();
+        self.columns[a].members[ar] = self.columns[b].members[br].clone();
+        self.columns[b].members[br] = mapping;
+        match self.apply(server, layout, None, None, true) {
+            Ok(_) => true,
+            Err(LayoutError::Operation(_) | LayoutError::ConstraintConflict) => {
+                self.columns = previous;
+                false
+            }
+            Err(error) => panic!("Invalid scrolling swap: {error}"),
+        }
+    }
+}

@@ -5,19 +5,42 @@ use smithay::utils::{Logical, Rectangle, Serial, Size};
 
 use super::*;
 
+mod columns;
+mod sizing;
+
+#[derive(Clone)]
+struct Column {
+    id: u64,
+    members: Vec<WindowMapping>,
+    width: Option<i32>,
+    height: Option<i32>,
+    focused: Option<WindowMapping>,
+}
+
+#[derive(Clone)]
+struct ReturnSlot {
+    column: u64,
+    row: usize,
+    before: Option<WindowMapping>,
+    after: Option<WindowMapping>,
+    size: Size<i32, Logical>,
+}
+
 #[derive(Default)]
 pub(super) struct Scrolling {
     offset: i64,
     focused: Option<WindowMapping>,
     configured_width: Option<f64>,
-    widths: HashMap<WindowMapping, i32>,
+    columns: Vec<Column>,
+    returns: HashMap<WindowMapping, ReturnSlot>,
+    next_column: u64,
     heights: HashMap<WindowMapping, i32>,
     resizing: Option<Resize>,
 }
 
 struct Resize {
     serial: Serial,
-    widths: HashMap<WindowMapping, i32>,
+    columns: Vec<Column>,
     heights: HashMap<WindowMapping, i32>,
     delta: Option<smithay::utils::Point<f64, Logical>>,
 }
@@ -33,25 +56,13 @@ impl Scrolling {
         self.focused != focused_mapping(server)
     }
 
-    fn retain(&mut self, server: &WaylandServer) {
-        let live = |mapping: &WindowMapping| {
-            server
-                .window(mapping.id())
-                .and_then(Window::mapping)
-                .as_ref()
-                == Some(mapping)
-        };
-        self.widths.retain(|mapping, _| live(mapping));
-        self.heights.retain(|mapping, _| live(mapping));
-    }
-
     pub(super) fn apply(
         &mut self,
         server: &mut WaylandServer,
         layout: Layout,
-        order: &[WindowMapping],
         request: Option<(&WindowId, bool)>,
         resize: Option<&WindowLayoutResize>,
+        strict: bool,
     ) -> Result<OperationOutcome, LayoutError> {
         if server.session_locked() {
             return Err(OperationError::Locked.into());
@@ -61,31 +72,29 @@ impl Scrolling {
         {
             return Err(OperationError::Busy.into());
         }
-        self.retain(server);
+        self.refresh(server);
+        if !strict {
+            self.normalize(server, layout);
+        }
         let focus = server.keyboard_focus().cloned();
         let mut projection = None;
         let mut error = None;
-        let propose = |view: &LayoutView<'_>| match self.project(
-            view,
-            layout,
-            order,
-            focus.as_ref(),
-            request,
-        ) {
-            Ok(plan) => {
-                let placements = if plan.waiting {
+        let propose =
+            |view: &LayoutView<'_>| match self.project(view, layout, focus.as_ref(), request) {
+                Ok(plan) => {
+                    let placements = if plan.waiting {
+                        Vec::new()
+                    } else {
+                        plan.placements
+                    };
+                    projection = Some((plan.offset, plan.waiting));
+                    placements
+                }
+                Err(failure) => {
+                    error = Some(failure);
                     Vec::new()
-                } else {
-                    plan.placements
-                };
-                projection = Some((plan.offset, plan.waiting));
-                placements
-            }
-            Err(failure) => {
-                error = Some(failure);
-                Vec::new()
-            }
-        };
+                }
+            };
         let outcome = if let Some(resize) = resize {
             server.arrange_layout_resize(resize, propose)
         } else {
@@ -103,12 +112,19 @@ impl Scrolling {
                 log::info!(target: "elara::layout", "Scrolling focus={focused:?} viewport_offset={offset}");
             }
             self.offset = offset;
+            if let Some(focused) = &focused
+                && let Some((column, _)) = self.position(focused.id())
+            {
+                self.columns[column].focused = Some(focused.clone());
+            }
             self.focused = focused;
             if self
                 .configured_width
                 .is_some_and(|previous| previous != layout.column_width)
             {
-                self.widths.clear();
+                for column in &mut self.columns {
+                    column.width = None;
+                }
             }
             self.configured_width = Some(layout.column_width);
         }
@@ -119,7 +135,6 @@ impl Scrolling {
         &self,
         view: &LayoutView<'_>,
         layout: Layout,
-        order: &[WindowMapping],
         focus: Option<&WindowId>,
         request: Option<(&WindowId, bool)>,
     ) -> Result<Projection, LayoutError> {
@@ -151,43 +166,40 @@ impl Scrolling {
         let mut columns = Vec::new();
         let output = view.output_area().unwrap();
         let mut x = 0i64;
-        let base = (f64::from(area.size.w.saturating_sub(layout.column_gap).max(1))
-            * layout.column_width)
-            .round()
-            .max(1.) as i32;
-        for mapping in order {
-            let Some(window) = view.window(mapping.id()).filter(|window| {
-                window.mapping().as_ref() == Some(mapping)
-                    && window.location().is_some()
-                    && window.parent().is_none()
-                    && !window.is_minimized()
-                    && !request
-                        .filter(|(target, _)| *target == window.id())
-                        .map_or(window.has_floating_override(), |(_, enabled)| enabled)
-            }) else {
+        for column in &self.columns {
+            let windows: Vec<_> = column
+                .members
+                .iter()
+                .filter_map(|mapping| {
+                    view.window(mapping.id()).filter(|window| {
+                        window.location().is_some()
+                            && !window.is_minimized()
+                            && !request
+                                .filter(|(target, _)| *target == window.id())
+                                .map_or(window.has_floating_override(), |(_, enabled)| enabled)
+                    })
+                })
+                .collect();
+            if windows.is_empty() {
                 continue;
-            };
-            let width = if self
-                .configured_width
-                .is_none_or(|configured| configured == layout.column_width)
-            {
-                self.widths.get(mapping).copied().unwrap_or(base)
-            } else {
-                base
-            };
-            let height = self
-                .heights
-                .get(mapping)
-                .copied()
-                .unwrap_or(area.size.h)
-                .min(area.size.h);
-            let size = window.size_constraints().constrain((width, height).into());
-            let extent = match window.mode() {
-                WindowMode::Normal => size.w,
+            }
+            let sizes = self.sizes(column, &windows, layout, area.size)?;
+            let extent = match windows[0].mode() {
+                WindowMode::Normal => sizes[0].w,
                 WindowMode::Maximized => area.size.w,
                 WindowMode::Fullscreen => output.size.w,
             };
-            columns.push((window, x, size, extent));
+            let mut top = 0;
+            let rows: Vec<_> = windows
+                .into_iter()
+                .zip(sizes)
+                .map(|(window, size)| {
+                    let row = (window, top, size);
+                    top += i64::from(size.h) + i64::from(layout.column_gap);
+                    row
+                })
+                .collect();
+            columns.push((rows, x, extent));
             x += i64::from(extent) + i64::from(layout.column_gap);
         }
         let total = (x - i64::from(layout.column_gap)).max(0);
@@ -200,12 +212,12 @@ impl Scrolling {
         {
             root = view.window(parent);
         }
-        if let Some((window, left, _, extent)) = columns
-            .iter()
-            .find(|(window, _, _, _)| root.is_some_and(|root| root.id() == window.id()))
-        {
+        if let Some((rows, left, extent)) = columns.iter().find(|(rows, _, _)| {
+            rows.iter()
+                .any(|(window, _, _)| root.is_some_and(|root| root.id() == window.id()))
+        }) {
             let right = *left + i64::from(*extent);
-            if window.mode() == WindowMode::Fullscreen {
+            if rows[0].0.mode() == WindowMode::Fullscreen {
                 offset = *left + i64::from(area.loc.x) - i64::from(output.loc.x);
             } else if *left < offset || *extent > area.size.w {
                 offset = *left;
@@ -232,67 +244,75 @@ impl Scrolling {
             }
         }
         let mut waiting = false;
-        for (window, left, size, extent) in &columns {
-            // Content coordinates remain wide; only far-offscreen scene positions saturate.
-            let x = (i64::from(area.loc.x) + left - offset).clamp(
-                i64::from(i32::MIN),
-                i64::from(i32::MAX) - i64::from(size.w.max(*extent)),
-            ) as i32;
-            let geometry = Rectangle::new((x, area.loc.y).into(), *size);
-            let joining =
-                request.is_some_and(|(target, floating)| target == window.id() && !floating);
-            let mode_origin = (
-                x,
-                if window.mode() == WindowMode::Fullscreen {
-                    output.loc.y
-                } else {
-                    area.loc.y
-                },
-            )
-                .into();
-            let changed = window.tiled_geometry() != Some(geometry)
-                || window.location_for_placement(geometry.loc) != window.location()
-                || window.mode() != WindowMode::Normal
-                || window.is_constraint_floating()
-                || joining;
-            if changed {
-                if window.is_changing_mode() && window.tiled_geometry().is_some() {
-                    waiting = true;
-                } else if window.tiled_geometry().is_some()
-                    || (window.mode() == WindowMode::Normal && !window.is_changing_mode())
-                {
-                    placements.push(if joining {
-                        WindowPlacement::JoinTiled {
-                            target: window.mapping().unwrap(),
-                            geometry,
-                        }
+        for (rows, left, extent) in &columns {
+            for (window, top, size) in rows {
+                // Content coordinates remain wide; only far-offscreen scene positions saturate.
+                let x = (i64::from(area.loc.x) + left - offset).clamp(
+                    i64::from(i32::MIN),
+                    i64::from(i32::MAX) - i64::from(size.w.max(*extent)),
+                ) as i32;
+                let y = (i64::from(area.loc.y) + top)
+                    .clamp(i64::from(i32::MIN), i64::from(i32::MAX) - i64::from(size.h))
+                    as i32;
+                let geometry = Rectangle::new((x, y).into(), *size);
+                let joining =
+                    request.is_some_and(|(target, floating)| target == window.id() && !floating);
+                let mode_origin = (
+                    x,
+                    if window.mode() == WindowMode::Fullscreen {
+                        output.loc.y
                     } else {
-                        WindowPlacement::Scrolling {
-                            target: window.mapping().unwrap(),
-                            geometry,
-                            mode_origin,
-                        }
-                    });
+                        area.loc.y
+                    },
+                )
+                    .into();
+                let changed = window.tiled_geometry() != Some(geometry)
+                    || window.location_for_placement(geometry.loc) != window.location()
+                    || window.scrolling_origin() != Some(mode_origin)
+                    || window.is_constraint_floating()
+                    || joining;
+                if changed {
+                    if window.is_changing_mode() && window.tiled_geometry().is_some() {
+                        waiting = true;
+                    } else if window.tiled_geometry().is_some()
+                        || (window.mode() == WindowMode::Normal && !window.is_changing_mode())
+                    {
+                        placements.push(if joining {
+                            WindowPlacement::JoinTiled {
+                                target: window.mapping().unwrap(),
+                                geometry,
+                            }
+                        } else {
+                            WindowPlacement::Scrolling {
+                                target: window.mapping().unwrap(),
+                                geometry,
+                                mode_origin,
+                            }
+                        });
+                    }
                 }
-            }
-            if let Some(old) = window.tiled_geometry()
-                && !window.is_changing_mode()
-            {
-                let dx = i64::from(geometry.loc.x) - i64::from(old.loc.x);
-                if dx != 0 {
-                    for child in branches.get(window.id()).into_iter().flatten() {
-                        if let Some(location) = child.location() {
-                            placements.push(WindowPlacement::Floating {
-                                target: child.mapping().unwrap(),
-                                location: (
-                                    (i64::from(location.x) + dx)
-                                        .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
-                                        as i32,
-                                    location.y,
-                                )
-                                    .into(),
-                                size: None,
-                            });
+                if let Some(old) = window.tiled_geometry()
+                    && !window.is_changing_mode()
+                {
+                    let dx = i64::from(geometry.loc.x) - i64::from(old.loc.x);
+                    let dy = i64::from(geometry.loc.y) - i64::from(old.loc.y);
+                    if dx != 0 || dy != 0 {
+                        for child in branches.get(window.id()).into_iter().flatten() {
+                            if let Some(location) = child.location() {
+                                placements.push(WindowPlacement::Floating {
+                                    target: child.mapping().unwrap(),
+                                    location: (
+                                        (i64::from(location.x) + dx)
+                                            .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                                            as i32,
+                                        (i64::from(location.y) + dy)
+                                            .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                                            as i32,
+                                    )
+                                        .into(),
+                                    size: None,
+                                });
+                            }
                         }
                     }
                 }
@@ -314,10 +334,10 @@ impl Scrolling {
         &mut self,
         server: &mut WaylandServer,
         layout: Layout,
-        order: &[WindowMapping],
         target: &WindowId,
         delta: smithay::utils::Point<i32, Logical>,
     ) -> Result<OperationOutcome, OperationError> {
+        self.refresh(server);
         if server.session_locked() {
             return Err(OperationError::Locked);
         }
@@ -346,7 +366,7 @@ impl Scrolling {
             )
                 .into(),
         );
-        self.resize_to(server, layout, order, &mapping, size, None)
+        self.resize_to(server, layout, &mapping, size, None, false)
             .map_err(|error| match error {
                 LayoutError::Operation(error) => error,
                 LayoutError::ConstraintConflict => OperationError::Unsupported,
@@ -358,36 +378,35 @@ impl Scrolling {
         &mut self,
         server: &mut WaylandServer,
         layout: Layout,
-        order: &[WindowMapping],
         target: &WindowMapping,
         size: Size<i32, Logical>,
         resize: Option<&WindowLayoutResize>,
+        above: bool,
     ) -> Result<OperationOutcome, LayoutError> {
-        let old_width = self.widths.insert(target.clone(), size.w);
-        let old_height = self.heights.remove(target);
-        if server
-            .output_work_area()
-            .is_some_and(|area| size.h < area.size.h)
-        {
-            self.heights.insert(target.clone(), size.h);
+        let (column, _) = self.position(target.id()).unwrap();
+        let old_width = self.columns[column].width.replace(size.w);
+        let old_height = self.columns[column].height;
+        let old_heights = self.heights.clone();
+        if let Err(error) = self.resize_height(server, column, target, size.h, above) {
+            self.columns[column].width = old_width;
+            self.columns[column].height = old_height;
+            self.heights = old_heights;
+            return Err(error);
         }
-        let result = self.apply(server, layout, order, None, resize);
+        let result = self.apply(server, layout, None, resize, true);
         if result.is_err() {
-            restore(&mut self.widths, target, old_width);
-            restore(&mut self.heights, target, old_height);
+            self.columns[column].width = old_width;
+            self.columns[column].height = old_height;
+            self.heights = old_heights;
         }
         result
     }
 
-    pub(super) fn update_resize(
-        &mut self,
-        server: &mut WaylandServer,
-        layout: Layout,
-        order: &[WindowMapping],
-    ) -> bool {
+    pub(super) fn update_resize(&mut self, server: &mut WaylandServer, layout: Layout) -> bool {
         let Some(event) = server.take_window_layout_resize() else {
             return false;
         };
+        self.refresh(server);
         if self
             .resizing
             .as_ref()
@@ -395,14 +414,14 @@ impl Scrolling {
         {
             self.resizing = Some(Resize {
                 serial: event.serial,
-                widths: self.widths.clone(),
+                columns: self.columns.clone(),
                 heights: self.heights.clone(),
                 delta: None,
             });
         }
         if event.cancelled {
             let original = self.resizing.take().unwrap();
-            self.widths = original.widths;
+            self.columns = original.columns;
             self.heights = original.heights;
             return true;
         }
@@ -447,10 +466,10 @@ impl Scrolling {
         let result = self.resize_to(
             server,
             layout,
-            order,
             &event.target,
             size,
             (!event.finished).then_some(&event),
+            edge & 1 != 0,
         );
         if event.finished {
             self.resizing = None;
@@ -463,6 +482,7 @@ impl Scrolling {
                 | OperationError::StaleTarget
                 | OperationError::Unsupported,
             )) => event.finished,
+            Err(LayoutError::ConstraintConflict) => event.finished,
             Err(error) => panic!("Invalid scrolling input proposal: {error}"),
         }
     }
@@ -473,12 +493,4 @@ fn focused_mapping(server: &WaylandServer) -> Option<WindowMapping> {
         .keyboard_focus()
         .and_then(|id| server.window(id))
         .and_then(Window::mapping)
-}
-
-fn restore(map: &mut HashMap<WindowMapping, i32>, target: &WindowMapping, value: Option<i32>) {
-    if let Some(value) = value {
-        map.insert(target.clone(), value);
-    } else {
-        map.remove(target);
-    }
 }

@@ -5,7 +5,7 @@ use elara_core::wayland::{
 };
 use smithay::utils::{Logical, Point};
 
-use super::{DesktopPolicy, navigation, reachable_position, switching};
+use super::{DesktopPolicy, reachable_position, switching};
 
 fn failure(error: OperationError) -> Failure {
     let code = match error {
@@ -74,6 +74,40 @@ impl DesktopPolicy {
             };
         };
         let operation = match invocation.action {
+            Action::LayoutMove { direction } => {
+                let direction = match direction {
+                    Direction::Left => crate::commands::Direction::Left,
+                    Direction::Right => crate::commands::Direction::Right,
+                    Direction::Up => crate::commands::Direction::Up,
+                    Direction::Down => crate::commands::Direction::Down,
+                };
+                return self
+                    .request_layout(
+                        server,
+                        &target,
+                        super::layout::LayoutOperation::Move(direction),
+                    )
+                    .map_err(layout_failure);
+            }
+            Action::LayoutJoin { direction } => {
+                return self
+                    .request_layout(
+                        server,
+                        &target,
+                        super::layout::LayoutOperation::Join(direction),
+                    )
+                    .map_err(layout_failure);
+            }
+            Action::LayoutSplit { direction } => {
+                return self
+                    .request_layout(
+                        server,
+                        &target,
+                        super::layout::LayoutOperation::Split(direction),
+                    )
+                    .map_err(layout_failure);
+            }
+
             Action::Focus {} => {
                 self.control_focus_admission(server)?;
                 WindowOperation::Focus
@@ -132,7 +166,12 @@ impl DesktopPolicy {
                     Direction::Up => crate::commands::Direction::Up,
                     Direction::Right => crate::commands::Direction::Right,
                 };
-                let Some(target) = navigation::target(server, &target, direction) else {
+                let Some(target) = self.layout.focus_target(
+                    server,
+                    self.settings.borrow().layout,
+                    &target,
+                    direction,
+                ) else {
                     return Ok(OperationOutcome::Unchanged);
                 };
                 return self
@@ -152,6 +191,22 @@ impl DesktopPolicy {
             return Err(failure(OperationError::Inactive));
         }
         Ok(())
+    }
+
+    pub(super) fn request_layout(
+        &mut self,
+        server: &mut WaylandServer,
+        target: &WindowId,
+        operation: super::layout::LayoutOperation,
+    ) -> Result<OperationOutcome, LayoutError> {
+        if self.switching.is_active() {
+            return Err(OperationError::Busy.into());
+        }
+        let result =
+            self.layout
+                .operation(server, self.settings.borrow().layout, target, operation);
+        log::info!(target: "elara::layout", "Layout operation target={target:?} operation={operation:?} result={result:?}");
+        result
     }
 
     pub(super) fn request_floating(

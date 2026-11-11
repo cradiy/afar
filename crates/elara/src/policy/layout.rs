@@ -21,6 +21,13 @@ pub(super) enum Progress {
     Commit,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) enum LayoutOperation {
+    Move(Direction),
+    Join(elara_control::HorizontalDirection),
+    Split(elara_control::HorizontalDirection),
+}
+
 #[derive(Default)]
 pub(super) struct Arrangement {
     order: Vec<WindowMapping>,
@@ -30,47 +37,82 @@ pub(super) struct Arrangement {
 }
 
 impl Arrangement {
-    pub(super) fn move_window(
+    pub(super) fn operation(
         &mut self,
         server: &mut WaylandServer,
         layout: Layout,
         source: &WindowId,
-        direction: Direction,
-    ) -> bool {
-        let target = if layout.selected == LayoutKind::Scrolling {
-            if server.keyboard_focus_target(source).as_ref() != Some(source) {
-                return false;
-            }
-            self.refresh(server);
-            let Some(index) = self.order.iter().position(|mapping| mapping.id() == source) else {
-                return false;
-            };
-            self.order
-                .iter()
-                .enumerate()
-                .filter(|(other, mapping)| {
-                    let ahead = match direction {
-                        Direction::Left => *other < index,
-                        Direction::Right => *other > index,
-                        Direction::Up | Direction::Down => false,
-                    };
-                    ahead
-                        && server.window(mapping.id()).is_some_and(|window| {
-                            window.tiled_geometry().is_some()
-                                && !window.is_minimized()
-                                && window.parent().is_none()
-                        })
-                })
-                .min_by_key(|(other, _)| other.abs_diff(index))
-                .map(|(_, mapping)| mapping.id().clone())
-        } else {
-            super::navigation::tiled_target(server, source, direction)
+        operation: LayoutOperation,
+    ) -> Result<OperationOutcome, LayoutError> {
+        if layout.selected == LayoutKind::Scrolling {
+            return self.scrolling.operation(server, layout, source, operation);
+        }
+        if server.session_locked() {
+            return Err(OperationError::Locked.into());
+        }
+        if !server.input_active() {
+            return Err(OperationError::Inactive.into());
+        }
+        if server.output_work_area().is_none() {
+            return Err(OperationError::NoOutput.into());
+        }
+        if server.window_interacting() || server.pointer_grabbed() || server.touch_grabbed() {
+            return Err(OperationError::Busy.into());
+        }
+        let window = server
+            .window(source)
+            .filter(|window| window.is_mapped())
+            .ok_or(OperationError::StaleTarget)?;
+        if window.is_changing_mode() {
+            return Err(OperationError::Busy.into());
+        }
+        if window.tiled_geometry().is_none() || window.mode() != WindowMode::Normal {
+            return Err(OperationError::Unsupported.into());
+        }
+        if window.is_minimized() || server.keyboard_focus_target(source).as_ref() != Some(source) {
+            return Err(OperationError::BlockedTarget.into());
+        }
+        let LayoutOperation::Move(direction) = operation else {
+            return Err(OperationError::Unsupported.into());
         };
-        let changed = target
-            .as_ref()
-            .is_some_and(|target| self.swap(server, layout, source, target));
-        log::info!(target: "elara::layout", "Layout move source={source:?} direction={direction:?} neighbor={target:?} applied={changed}");
-        changed
+        let Some(target) = super::navigation::tiled_target(server, source, direction) else {
+            return Ok(OperationOutcome::Unchanged);
+        };
+        if server
+            .mapped_windows()
+            .any(|window| window.tiled_geometry().is_some() && window.is_changing_mode())
+        {
+            return Err(OperationError::Busy.into());
+        }
+        if server.window(&target).unwrap().mode() != WindowMode::Normal {
+            return Err(OperationError::Unsupported.into());
+        }
+        if self.swap(server, layout, source, &target) {
+            Ok(OperationOutcome::Applied)
+        } else {
+            Err(LayoutError::ConstraintConflict)
+        }
+    }
+
+    pub(super) fn focus_target(
+        &mut self,
+        server: &WaylandServer,
+        layout: Layout,
+        source: &WindowId,
+        direction: Direction,
+    ) -> Option<WindowId> {
+        if server.keyboard_focus_target(source).as_ref() != Some(source) {
+            return None;
+        }
+        if layout.selected == LayoutKind::Scrolling
+            && server
+                .window(source)
+                .is_some_and(|window| window.tiled_geometry().is_some())
+        {
+            self.scrolling.focus_target(server, source, direction)
+        } else {
+            super::navigation::target(server, source, direction)
+        }
     }
 
     fn refresh(&mut self, server: &WaylandServer) {
@@ -96,12 +138,8 @@ impl Arrangement {
     }
 
     pub(super) fn apply(&mut self, server: &mut WaylandServer, layout: Layout) -> Progress {
-        self.refresh(server);
         if layout.selected == LayoutKind::Scrolling {
-            return match self
-                .scrolling
-                .apply(server, layout, &self.order, None, None)
-            {
+            return match self.scrolling.apply(server, layout, None, None, false) {
                 Ok(_) => Progress::Applied,
                 Err(LayoutError::Operation(OperationError::Busy | OperationError::Locked)) => {
                     Progress::Input
@@ -109,6 +147,7 @@ impl Arrangement {
                 Err(error) => panic!("Invalid scrolling proposal: {error}"),
             };
         }
+        self.refresh(server);
         let progress = apply(
             server,
             self.adjustments.effective(layout),
@@ -128,19 +167,15 @@ impl Arrangement {
         target: &WindowId,
         enabled: bool,
     ) -> Result<OperationOutcome, LayoutError> {
-        self.refresh(server);
         if layout.selected == LayoutKind::Scrolling {
             if let Some(outcome) = floating_admission(server, target, enabled)? {
                 return Ok(outcome);
             }
-            return self.scrolling.apply(
-                server,
-                layout,
-                &self.order,
-                Some((target, enabled)),
-                None,
-            );
+            return self
+                .scrolling
+                .apply(server, layout, Some((target, enabled)), None, false);
         }
+        self.refresh(server);
         set_floating(
             server,
             self.adjustments.effective(layout),
@@ -158,6 +193,9 @@ impl Arrangement {
         source: &WindowId,
         target: &WindowId,
     ) -> bool {
+        if layout.selected == LayoutKind::Scrolling {
+            return self.scrolling.swap(server, layout, source, target);
+        }
         if server.session_locked()
             || !server.input_active()
             || server.window_interacting()
@@ -171,8 +209,7 @@ impl Arrangement {
             server.window(id).is_some_and(|window| {
                 window.tiled_geometry().is_some()
                     && !window.is_minimized()
-                    && (window.mode() == WindowMode::Normal
-                        || layout.selected == LayoutKind::Scrolling)
+                    && window.mode() == WindowMode::Normal
                     && !window.is_changing_mode()
             })
         };
@@ -191,17 +228,6 @@ impl Arrangement {
             .unwrap();
         let layout = self.adjustments.effective(layout);
         let mut order = self.order.clone();
-        if layout.selected == LayoutKind::Scrolling {
-            order.swap(a, b);
-            return match self.scrolling.apply(server, layout, &order, None, None) {
-                Ok(_) => {
-                    self.order = order;
-                    true
-                }
-                Err(LayoutError::Operation(OperationError::Busy | OperationError::Locked)) => false,
-                Err(error) => panic!("Invalid scrolling reorder: {error}"),
-            };
-        }
         let mut weights = self.adjustments.weights.clone();
         let source_weight = weights.get(&order[a]).copied().unwrap_or(1.);
         let target_weight = weights.get(&order[b]).copied().unwrap_or(1.);

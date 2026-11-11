@@ -60,6 +60,8 @@ fn invalid_kdl_and_semantic_errors_reject_the_complete_candidate_with_locations(
         "keyboard { operation { step 3; step 7; } }",
         "pointer { top-edge-maximize true; }",
         "bindings { bind \"Tab\" { focus.switch; } }",
+        "bindings { bind \"Super+bracketleft\" { layout.join direction=\"up\"; } }",
+        "bindings { bind \"Super+bracketright\" { layout.split direction=\"down\"; } }",
     ] {
         let source = format!("// Configuration with a deliberate error\n{source}");
         let error = Settings::parse(Path::new("review.kdl"), &source).unwrap_err();

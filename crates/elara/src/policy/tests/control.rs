@@ -243,6 +243,9 @@ fn commands_capture_mapping_lifetimes_publish_before_reply_and_reject_invalid_pa
         json!({"action":"window.close","args":{},"target":"w01"}),
         json!({"action":"window.close"}),
         json!({"action":"does.not.exist","args":{}}),
+        json!({"action":"layout.join","args":{"direction":"up"}}),
+        json!({"action":"layout.split","args":{"direction":"down"}}),
+        json!({"action":"layout.move","args":{"direction":"left","extra":true}}),
     ] {
         let error =
             invoke(&mut observations, &mut server, &mut policy, &reload, params).unwrap_err();

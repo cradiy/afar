@@ -572,17 +572,25 @@ impl DesktopPolicy {
                     );
                 }
                 Shortcut::Focus(direction) => {
-                    if let Some(target) = navigation::target(server, &target, direction) {
-                        changed |= commands::execute(server, Command::Focus(target));
-                    }
-                }
-                Shortcut::Reorder(direction) => {
-                    changed |= self.layout.move_window(
+                    if let Some(target) = self.layout.focus_target(
                         server,
                         self.settings.borrow().layout,
                         &target,
                         direction,
-                    );
+                    ) {
+                        changed |= commands::execute(server, Command::Focus(target));
+                    }
+                }
+                Shortcut::Reorder(_) | Shortcut::Join(_) | Shortcut::Split(_) => {
+                    let operation = match operation {
+                        Shortcut::Reorder(direction) => layout::LayoutOperation::Move(direction),
+                        Shortcut::Join(direction) => layout::LayoutOperation::Join(direction),
+                        Shortcut::Split(direction) => layout::LayoutOperation::Split(direction),
+                        _ => unreachable!(),
+                    };
+                    changed |= self
+                        .request_layout(server, &target, operation)
+                        .is_ok_and(|outcome| outcome != OperationOutcome::Unchanged);
                 }
                 Shortcut::ReleasePointer => {
                     changed |= commands::execute(server, Command::ReleasePointer(target));
@@ -710,7 +718,11 @@ fn pointer_press(
                         button,
                         time,
                         edge: Some(if layout == crate::config::LayoutKind::Scrolling {
-                            ResizeEdge::BottomRight
+                            if tiled_resize_edge(area, slot, point) as u32 & 1 != 0 {
+                                ResizeEdge::TopRight
+                            } else {
+                                ResizeEdge::BottomRight
+                            }
                         } else {
                             tiled_resize_edge(area, slot, point)
                         }),

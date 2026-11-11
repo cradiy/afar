@@ -1,5 +1,7 @@
 use super::*;
 
+mod columns;
+
 fn slot(server: &WaylandServer, window: &Native) -> Rectangle<i32, Logical> {
     server.window(&window.id).unwrap().tiled_geometry().unwrap()
 }

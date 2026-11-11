@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 
 use crate::Failure;
 
-pub const ACTIONS: [&str; 12] = [
+pub const ACTIONS: [&str; 15] = [
     "window.focus",
     "window.close",
     "window.move",
@@ -17,6 +17,9 @@ pub const ACTIONS: [&str; 12] = [
     "window.toggle_floating",
     "focus.direction",
     "focus.cycle",
+    "layout.move",
+    "layout.join",
+    "layout.split",
 ];
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, ValueEnum)]
@@ -25,6 +28,13 @@ pub enum Direction {
     Left,
     Down,
     Up,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum HorizontalDirection {
+    Left,
     Right,
 }
 
@@ -39,6 +49,24 @@ pub enum Mode {
 #[derive(Debug, Clone, Serialize, Deserialize, Subcommand)]
 #[serde(tag = "action", content = "args", deny_unknown_fields)]
 pub enum Action {
+    #[serde(rename = "layout.move")]
+    #[command(name = "layout.move")]
+    LayoutMove {
+        #[arg(long, value_enum)]
+        direction: Direction,
+    },
+    #[serde(rename = "layout.join")]
+    #[command(name = "layout.join")]
+    LayoutJoin {
+        #[arg(long, value_enum)]
+        direction: HorizontalDirection,
+    },
+    #[serde(rename = "layout.split")]
+    #[command(name = "layout.split")]
+    LayoutSplit {
+        #[arg(long, value_enum)]
+        direction: HorizontalDirection,
+    },
     #[serde(rename = "window.focus")]
     #[command(name = "window.focus")]
     Focus {},

@@ -520,6 +520,19 @@ impl Reader<'_> {
                     },
                 ))
             }
+            "layout.join" | "layout.split" => {
+                self.shape(node, 0, &["direction"], false)?;
+                let direction = match node.get("direction").and_then(KdlValue::as_string) {
+                    Some("left") => elara_control::HorizontalDirection::Left,
+                    Some("right") => elara_control::HorizontalDirection::Right,
+                    _ => return self.fail(node, "direction must be left or right"),
+                };
+                window(if node.name().value() == "layout.join" {
+                    Shortcut::Join(direction)
+                } else {
+                    Shortcut::Split(direction)
+                })
+            }
             "focus.direction" | "layout.move" => {
                 self.shape(node, 0, &["direction"], false)?;
                 let direction = match node.get("direction").and_then(KdlValue::as_string) {

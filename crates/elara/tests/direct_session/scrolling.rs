@@ -1,6 +1,9 @@
 use super::*;
 use elara_control::{Client, json};
 
+#[path = "scrolling/columns.rs"]
+mod columns;
+
 pub(super) fn run(
     connection: &Connection,
     queue: &mut EventQueue<Probe>,
@@ -274,6 +277,18 @@ pub(super) fn run(
             }
         }
     }
+    columns::run(
+        connection,
+        queue,
+        state,
+        qh,
+        &mut control,
+        [
+            (&extra[1].0, &extra[1].2, &buffers[3].2, &handles[3]),
+            (&extra[2].0, &extra[2].2, &buffers[4].2, &handles[4]),
+            (&extra[3].0, &extra[3].2, &buffers[5].2, &handles[5]),
+        ],
+    );
     marker("SCROLL_ALT_TAB");
     until(connection, queue, state, |state| {
         state.focus == Some(extra[2].0.id().protocol_id())

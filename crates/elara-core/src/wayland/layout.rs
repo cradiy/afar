@@ -89,6 +89,10 @@ pub(super) struct TiledPlacement {
 }
 
 impl Window {
+    pub fn scrolling_origin(&self) -> Option<Point<i32, Logical>> {
+        self.tiled.and_then(|tiled| tiled.mode_origin)
+    }
+
     /// The accepted tile slot, independent of normal/maximized/fullscreen mode
     /// and the size of the client's latest committed buffer.
     pub fn tiled_geometry(&self) -> Option<Rectangle<i32, Logical>> {
