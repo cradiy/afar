@@ -269,6 +269,9 @@ fn grabbing_a_moving_window_starts_at_its_visual_position_and_lifecycle_retires_
     assert!(!server.advance_motion(Instant::now() + Duration::from_secs(1)));
     native.map(&mut client, &mut server, &image);
     server.place_window(&id, (20, 20).into());
+    let remap = Instant::now();
+    assert!(server.advance_motion(remap));
+    assert!(!server.advance_motion(remap + Duration::from_secs(1)));
     assert_eq!(
         server.window(&id).unwrap().surface_origin(),
         (20., 20.).into()

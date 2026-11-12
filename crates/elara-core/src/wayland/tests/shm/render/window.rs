@@ -38,6 +38,7 @@ mod shortcut_inhibit;
 mod suspension;
 mod toplevel_management;
 mod touch;
+mod transitions;
 mod xdg_foreign;
 
 #[derive(Default)]

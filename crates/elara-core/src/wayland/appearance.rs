@@ -35,7 +35,6 @@ impl WaylandServer {
             return false;
         }
         self.state.appearance = appearance;
-        self.state.appearance_revision.increment();
         self.state.output_update = true;
         self.state
             .refresh_pointer(smithay::backend::input::InputTime::now());
@@ -120,17 +119,30 @@ pub struct Draw<'a> {
     pub dst: Rectangle<i32, Physical>,
     pub damage: &'a [Rectangle<i32, Physical>],
     pub opaque: &'a [Rectangle<i32, Physical>],
+    pub alpha: f32,
 }
 
 /// Rendering operations needed by the two renderers used by Elara.
-pub trait AppearanceRenderer: Renderer + ImportAll + ImportMem + Sized {
+pub trait AppearanceRenderer: Renderer + ImportAll + ImportMem + Sized + 'static {
     type Programs: Clone + std::fmt::Debug;
-    fn appearance_programs(&mut self) -> Result<Self::Programs, Self::Error>;
-    fn draw_rounded(
+    type Snapshot: 'static;
+    fn window_snapshot(
+        &mut self,
+        previous: Option<Self::Snapshot>,
+        elements: &[RoundedSurface<Self>],
+        bounds: Rectangle<i32, Physical>,
+        scale: Scale<f64>,
+    ) -> Result<(Self::Snapshot, Self::TextureId), Self::Error>;
+    fn prepare_window(
         frame: &mut Self::Frame<'_, '_>,
-        programs: &Self::Programs,
+        image: &super::transition::WindowImage<Self>,
+    ) -> Result<(), Self::Error>;
+    fn appearance_programs(&mut self) -> Result<Self::Programs, Self::Error>;
+    fn draw_surface(
+        frame: &mut Self::Frame<'_, '_>,
+        programs: Option<&Self::Programs>,
         surface: &WaylandSurfaceRenderElement<Self>,
-        shape: Shape,
+        shape: Option<Shape>,
         draw: Draw<'_>,
     ) -> Result<(), Self::Error>;
     fn draw_ring(
@@ -147,6 +159,9 @@ struct SurfaceAppearance {
     shape: Option<Shape>,
     resize: Option<Scale<f64>>,
     initialized: bool,
+    opacity: f32,
+    ring_style: Option<(Shape, Appearance)>,
+    ring_commit: CommitCounter,
     damage: DamageBag<i32, Physical>,
 }
 
@@ -158,6 +173,9 @@ impl Default for SurfaceAppearance {
             shape: None,
             resize: None,
             initialized: false,
+            opacity: 1.,
+            ring_style: None,
+            ring_commit: Default::default(),
             damage: DamageBag::default(),
         }
     }
@@ -171,6 +189,7 @@ pub struct RoundedSurface<R: AppearanceRenderer> {
     damage: DamageSnapshot<i32, Physical>,
     resize: Scale<f64>,
     location: Point<f64, Physical>,
+    opacity: f32,
 }
 
 fn resized_geometry<R: AppearanceRenderer>(
@@ -191,16 +210,27 @@ fn resized_geometry<R: AppearanceRenderer>(
     )
 }
 
+pub(super) struct SurfaceStyle {
+    pub shape: Option<Shape>,
+    pub resize: Scale<f64>,
+    pub location: Point<f64, Physical>,
+    pub opacity: f32,
+}
+
 impl<R: AppearanceRenderer> RoundedSurface<R> {
     pub(super) fn new(
         surface: WaylandSurfaceRenderElement<R>,
         programs: Option<R::Programs>,
-        shape: Option<Shape>,
         states: &SurfaceData,
         scale: Scale<f64>,
-        resize: Scale<f64>,
-        location: Point<f64, Physical>,
+        style: SurfaceStyle,
     ) -> Self {
+        let SurfaceStyle {
+            shape,
+            resize,
+            location,
+            opacity,
+        } = style;
         states
             .data_map
             .insert_if_missing(|| RefCell::new(SurfaceAppearance::default()));
@@ -212,7 +242,11 @@ impl<R: AppearanceRenderer> RoundedSurface<R> {
         let geometry = resized_geometry(&surface, location, scale, resize);
         let relative = shape.map(|shape| shape.relative(geometry.loc));
         let original = surface.current_commit();
-        if !cache.initialized || cache.shape != relative || cache.resize != Some(resize) {
+        if !cache.initialized
+            || cache.shape != relative
+            || cache.resize != Some(resize)
+            || cache.opacity != opacity
+        {
             cache.damage.add([Rectangle::from_size(geometry.size)]);
         } else if cache.original != Some(original) {
             let damage = surface.damage_since(scale, cache.original);
@@ -226,6 +260,7 @@ impl<R: AppearanceRenderer> RoundedSurface<R> {
         cache.shape = relative;
         cache.resize = Some(resize);
         cache.initialized = true;
+        cache.opacity = opacity;
         Self {
             surface,
             programs,
@@ -233,6 +268,7 @@ impl<R: AppearanceRenderer> RoundedSurface<R> {
             damage: cache.damage.snapshot(),
             resize,
             location,
+            opacity,
         }
     }
 }
@@ -254,7 +290,7 @@ impl<R: AppearanceRenderer> Element for RoundedSurface<R> {
         self.surface.transform()
     }
     fn alpha(&self) -> f32 {
-        self.surface.alpha()
+        self.surface.alpha() * self.opacity
     }
     fn kind(&self) -> Kind {
         self.surface.kind()
@@ -269,6 +305,9 @@ impl<R: AppearanceRenderer> Element for RoundedSurface<R> {
         })
     }
     fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+        if self.opacity < 1. {
+            return OpaqueRegions::default();
+        }
         let Some(shape) = self.shape else {
             return self
                 .surface
@@ -317,28 +356,84 @@ where
         opaque: &[Rectangle<i32, Physical>],
         cache: Option<&UserDataMap>,
     ) -> Result<(), R::Error> {
-        match self.shape {
-            Some(shape) => R::draw_rounded(
-                frame,
-                self.programs.as_ref().unwrap(),
-                &self.surface,
-                shape,
-                Draw {
-                    src,
-                    dst,
-                    damage,
-                    opaque,
-                },
-            ),
-            None => self.surface.draw(frame, src, dst, damage, opaque, cache),
-        }
+        self.draw_with_opacity(
+            frame,
+            Draw {
+                src,
+                dst,
+                damage,
+                opaque,
+                alpha: 1.,
+            },
+            cache,
+        )
     }
+
     fn underlying_storage(&self, renderer: &mut R) -> Option<UnderlyingStorage<'_>> {
-        if self.shape.is_none() && self.resize == Scale::from(1.) {
+        if self.opacity == 1. && self.shape.is_none() && self.resize == Scale::from(1.) {
             self.surface.underlying_storage(renderer)
         } else {
             None
         }
+    }
+}
+
+impl<R: AppearanceRenderer> RoundedSurface<R> {
+    pub(super) fn texels(&self) -> u64 {
+        use smithay::backend::renderer::{Texture, element::surface::WaylandSurfaceTexture};
+        match self.surface.texture() {
+            WaylandSurfaceTexture::Texture(texture) => {
+                let size = texture.size();
+                size.w as u64 * size.h as u64
+            }
+            WaylandSurfaceTexture::SolidColor(_) => 1,
+        }
+    }
+    pub(super) fn draw_translated(
+        &self,
+        frame: &mut R::Frame<'_, '_>,
+        src: Rectangle<f64, BufferCoord>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        offset: Point<i32, Physical>,
+    ) -> Result<(), R::Error> {
+        let shape = self.shape.map(|mut shape| {
+            shape.rect.loc -= offset.to_f64();
+            shape
+        });
+        R::draw_surface(
+            frame,
+            self.programs.as_ref(),
+            &self.surface,
+            shape,
+            Draw {
+                src,
+                dst,
+                damage,
+                opaque: &[],
+                alpha: 1.,
+            },
+        )
+    }
+    pub(super) fn draw_with_opacity(
+        &self,
+        frame: &mut R::Frame<'_, '_>,
+        mut draw: Draw<'_>,
+        cache: Option<&UserDataMap>,
+    ) -> Result<(), R::Error> {
+        draw.alpha *= self.opacity;
+        if self.shape.is_none() && draw.alpha == 1. {
+            return self
+                .surface
+                .draw(frame, draw.src, draw.dst, draw.damage, draw.opaque, cache);
+        }
+        R::draw_surface(
+            frame,
+            self.programs.as_ref(),
+            &self.surface,
+            self.shape,
+            draw,
+        )
     }
 }
 
@@ -352,25 +447,22 @@ pub struct Ring {
 }
 
 impl Ring {
-    pub(super) fn new(
-        states: &SurfaceData,
-        shape: Shape,
-        style: Appearance,
-        commit: CommitCounter,
-    ) -> Self {
+    pub(super) fn new(states: &SurfaceData, shape: Shape, style: Appearance) -> Self {
         states
             .data_map
             .insert_if_missing(|| RefCell::new(SurfaceAppearance::default()));
-        let id = states
+        let mut cache = states
             .data_map
             .get::<RefCell<SurfaceAppearance>>()
             .unwrap()
-            .borrow()
-            .ring_id
-            .clone();
+            .borrow_mut();
+        if cache.ring_style != Some((shape, style)) {
+            cache.ring_style = Some((shape, style));
+            cache.ring_commit.increment();
+        }
         Self {
-            id,
-            commit,
+            id: cache.ring_id.clone(),
+            commit: cache.ring_commit,
             shape,
             width: f64::from(style.focus_width),
             color: style.focus_color,
@@ -460,6 +552,7 @@ impl<R: AppearanceRenderer> RenderElement<R> for RingElement<R> {
                 dst,
                 damage,
                 opaque,
+                alpha: 1.,
             },
         )
     }

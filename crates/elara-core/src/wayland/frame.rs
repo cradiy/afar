@@ -67,7 +67,7 @@ impl WaylandServer {
                     occludes_output: true,
                     ..
                 } => return std::ops::ControlFlow::Break(()),
-                super::scene::SceneNode::Backdrop { .. } => (),
+                super::scene::SceneNode::Backdrop { .. } | super::scene::SceneNode::Closing(_) => {}
             }
             std::ops::ControlFlow::Continue(())
         });

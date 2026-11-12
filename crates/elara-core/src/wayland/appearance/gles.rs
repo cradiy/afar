@@ -40,6 +40,24 @@ fn shape_uniforms(
 
 impl AppearanceRenderer for GlesRenderer {
     type Programs = Programs;
+    type Snapshot = smithay::backend::renderer::gles::GlesTexture;
+    fn window_snapshot(
+        &mut self,
+        previous: Option<Self::Snapshot>,
+        elements: &[RoundedSurface<Self>],
+        bounds: Rectangle<i32, Physical>,
+        scale: Scale<f64>,
+    ) -> Result<(Self::Snapshot, Self::TextureId), Self::Error> {
+        super::super::transition::snapshot::gles(self, previous, elements, bounds, scale)
+    }
+    fn prepare_window(
+        frame: &mut Self::Frame<'_, '_>,
+        image: &super::super::transition::WindowImage<Self>,
+    ) -> Result<(), Self::Error> {
+        use smithay::backend::renderer::FrameContext;
+        let mut renderer = frame.renderer();
+        image.prepare_group(renderer.as_mut())
+    }
     fn appearance_programs(&mut self) -> Result<Programs, Self::Error> {
         if let Some(programs) = self.egl_context().user_data().get::<Programs>() {
             return Ok(programs.clone());
@@ -69,14 +87,14 @@ impl AppearanceRenderer for GlesRenderer {
             .insert_if_missing(|| programs.clone());
         Ok(programs)
     }
-    fn draw_rounded(
+    fn draw_surface(
         frame: &mut Self::Frame<'_, '_>,
-        programs: &Programs,
+        programs: Option<&Programs>,
         surface: &WaylandSurfaceRenderElement<Self>,
-        shape: Shape,
+        shape: Option<Shape>,
         draw: Draw<'_>,
     ) -> Result<(), Self::Error> {
-        let uniforms = shape_uniforms(frame, shape);
+        let uniforms = shape.map(|shape| shape_uniforms(frame, shape));
         match surface.texture() {
             WaylandSurfaceTexture::Texture(texture) => frame.render_texture_from_to(
                 texture,
@@ -85,22 +103,33 @@ impl AppearanceRenderer for GlesRenderer {
                 draw.damage,
                 draw.opaque,
                 surface.transform(),
-                surface.alpha(),
-                Some(&programs.texture),
-                &uniforms,
+                surface.alpha() * draw.alpha,
+                programs
+                    .filter(|_| shape.is_some())
+                    .map(|programs| &programs.texture),
+                uniforms
+                    .as_ref()
+                    .map_or(&[], |uniforms| uniforms.as_slice()),
             ),
             WaylandSurfaceTexture::SolidColor(color) => {
-                let [a, b, c] = uniforms;
-                let uniforms = [a, b, c, Uniform::new("fill_color", color.components())];
-                frame.render_pixel_shader_to(
-                    &programs.solid,
-                    draw.src,
-                    draw.dst,
-                    smithay::utils::Size::from((draw.dst.size.w, draw.dst.size.h)),
-                    Some(draw.damage),
-                    surface.alpha(),
-                    &uniforms,
-                )
+                if let Some([a, b, c]) = uniforms {
+                    let uniforms = [a, b, c, Uniform::new("fill_color", color.components())];
+                    frame.render_pixel_shader_to(
+                        &programs.unwrap().solid,
+                        draw.src,
+                        draw.dst,
+                        smithay::utils::Size::from((draw.dst.size.w, draw.dst.size.h)),
+                        Some(draw.damage),
+                        surface.alpha() * draw.alpha,
+                        &uniforms,
+                    )
+                } else {
+                    frame.draw_solid(
+                        draw.dst,
+                        draw.damage,
+                        *color * (surface.alpha() * draw.alpha),
+                    )
+                }
             }
         }
     }

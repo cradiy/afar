@@ -84,6 +84,7 @@ mod suspension;
 mod syncobj;
 mod toplevel_management;
 mod touch;
+mod transition;
 mod transport;
 mod window;
 mod window_mode;
@@ -214,7 +215,6 @@ impl WaylandServer {
             .map_err(InitError::Keyboard)?;
         let state = State {
             appearance: Appearance::default(),
-            appearance_revision: Default::default(),
             compositor: CompositorState::new_v6::<State>(&display.handle()),
             shm: ShmState::new::<State>(&display.handle(), []),
             _single_pixel: SinglePixelBufferState::new::<State>(&display.handle()),
@@ -222,6 +222,7 @@ impl WaylandServer {
             rendering_active: true,
             motion_enabled: false,
             animations: Animations::default(),
+            closing: Vec::new(),
             xwayland_shell: None,
             xwm: None,
             x11_keys: None,
@@ -512,7 +513,6 @@ enum InputActivity {
 
 struct State {
     appearance: Appearance,
-    appearance_revision: smithay::backend::renderer::utils::CommitCounter,
     compositor: CompositorState,
     shm: ShmState,
     _single_pixel: SinglePixelBufferState,
@@ -520,6 +520,7 @@ struct State {
     rendering_active: bool,
     motion_enabled: bool,
     animations: Animations,
+    closing: Vec<transition::Closing>,
     xdg_shell: XdgShellState,
     _decorations: smithay::wayland::shell::xdg::decoration::XdgDecorationState,
     foreign_toplevels: foreign_toplevel::Toplevels,

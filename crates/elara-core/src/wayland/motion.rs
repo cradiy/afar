@@ -167,6 +167,11 @@ impl Window {
 
     /// Size of the sampled scene, independent of configure acknowledgement.
     pub fn displayed_size(&self) -> Option<Size<f64, Logical>> {
+        self.layout_displayed_size()
+            .map(|size| size.to_point().upscale(self.visual.scale()).to_size())
+    }
+
+    pub(super) fn layout_displayed_size(&self) -> Option<Size<f64, Logical>> {
         if let Some(extent) = self
             .motion
             .as_ref()
@@ -189,6 +194,7 @@ impl Window {
             .motion
             .as_ref()
             .is_none_or(|motion| motion.extent.is_none())
+            && self.visual.opening.is_none()
         {
             return 1.0.into();
         }
@@ -198,7 +204,7 @@ impl Window {
     }
 
     pub(super) fn animate_size(&mut self, target: Size<i32, Logical>, now: Instant, speed: f64) {
-        let previous = self.displayed_size().unwrap();
+        let previous = self.layout_displayed_size().unwrap();
         self.animate_from(self.location.unwrap(), now, speed);
         let motion = self.motion.as_mut().unwrap();
         if let Some(extent) = &mut motion.extent {
@@ -283,13 +289,24 @@ impl WaylandServer {
             return;
         }
         let now = Instant::now();
+        let old_speed = self.state.animations.speed();
+        for closing in &mut self.state.closing {
+            closing.fade.integrate(now, old_speed);
+        }
         for window in self.state.windows.values_mut() {
+            if let Some(fade) = &mut window.visual.opening {
+                fade.integrate(now, old_speed);
+            }
             if let Some(motion) = &mut window.motion {
                 motion.set_speed(settings.speed, now);
                 if !settings.enabled && !motion.held {
                     window.settle_motion();
                 }
             }
+        }
+        if !settings.enabled {
+            self.state.output_update = true;
+            self.state.finish_visuals();
         }
         self.state.animations = settings;
         self.state.refresh_input_popup();
@@ -307,11 +324,26 @@ impl WaylandServer {
     pub fn advance_motion(&mut self, now: Instant) -> bool {
         let mut changed = false;
         let mut active = false;
+        let speed = self.state.animations.speed();
+        let had_closing = !self.state.closing.is_empty();
+        self.state
+            .closing
+            .retain_mut(|closing| closing.fade.sample(now, speed));
+        changed |= had_closing;
+        active |= !self.state.closing.is_empty();
         for window in self.state.windows.values_mut() {
             if window.is_changing_mode() || window.mode() != super::WindowMode::Normal {
                 window.stop_size_motion();
             }
             let visible = window.mapped && !window.is_minimized();
+            if let Some(fade) = &mut window.visual.opening {
+                changed = true;
+                if visible && fade.sample(now, speed) {
+                    active = true;
+                } else {
+                    window.visual.opening = None;
+                }
+            }
             if let Some(motion) = &mut window.motion {
                 if visible && motion.held {
                     continue;
@@ -344,6 +376,7 @@ impl State {
     }
 
     pub(super) fn finish_motion(&mut self) {
+        self.finish_visuals();
         for window in self.windows.values_mut() {
             window.motion = None;
         }

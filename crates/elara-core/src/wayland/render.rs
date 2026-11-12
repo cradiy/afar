@@ -25,6 +25,7 @@ impl WaylandServer {
         R: Renderer,
         R::TextureId: 'static,
     {
+        self.state.finish_visuals();
         let context = renderer.context_id();
         for surface in self.surfaces() {
             with_states(surface, |states| {

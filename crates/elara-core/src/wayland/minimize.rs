@@ -116,6 +116,9 @@ impl State {
         }
         for (id, hidden) in &changes {
             if *hidden {
+                self.windows.get_mut(&id.surface).unwrap().visual = Default::default();
+            }
+            if *hidden {
                 self.windows.get_mut(&id.surface).unwrap().motion = None;
                 self.activation.forget_target(id);
                 self.supersede_interaction(id);

@@ -363,13 +363,19 @@ impl State {
         pointer_start: Option<GrabStartData<Self>>,
     ) {
         let window = self.windows.get_mut(&interaction.window.surface).unwrap();
+        let visual = window.visual_location().to_i32_round();
+        let opening = window.visual.opening.take().is_some();
         window.stop_size_motion();
         if interaction.edges.is_some() && window.tiled.is_some() {
             if let Some(motion) = &mut window.motion {
                 motion.hold();
             }
-        } else if window.motion.is_some() {
-            let location = window.visual_location().to_i32_round();
+        } else if window.motion.is_some() || opening {
+            let location = if opening {
+                visual
+            } else {
+                window.visual_location().to_i32_round()
+            };
             window.motion = None;
             if window.mode() == super::WindowMode::Normal {
                 window.place_mode(location);

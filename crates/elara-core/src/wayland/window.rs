@@ -63,6 +63,7 @@ pub struct Window {
     pub(super) parent: Option<WindowId>,
     pub(super) location: Option<Point<i32, Logical>>,
     pub(super) motion: Option<super::motion::Motion>,
+    pub(super) visual: super::transition::Visual,
     pub(super) resize: Option<super::interaction::Resize>,
     pub(super) owner_resize: Option<super::owner_resize::OwnerResize>,
     pub(super) mode: super::window_mode::ModeState,
@@ -312,6 +313,7 @@ impl State {
     }
 
     pub(super) fn remove_window(&mut self, surface: &ObjectId) {
+        self.close_window_visual(surface);
         if self.windows.contains_key(surface) {
             self.observe_surface(surface, super::WindowChange::Full);
             self.observe_order();
@@ -441,6 +443,9 @@ impl State {
             let serial = native.send_configure();
             self.initial_mode_configure(surface, serial);
         }
+        if was_mapped && !self.windows[&surface.id()].mapped {
+            self.close_window_visual(&surface.id());
+        }
         let window = self.windows.get_mut(&surface.id()).unwrap();
         if was_mapped && !window.mapped {
             if let Some(native) = window.native()
@@ -507,6 +512,7 @@ impl XdgShellHandler for State {
                 parent: None,
                 location: None,
                 motion: None,
+                visual: Default::default(),
                 resize: None,
                 owner_resize: None,
                 mode: Default::default(),

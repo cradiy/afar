@@ -16,7 +16,9 @@ use smithay::{
     wayland::{compositor::with_states, shell::xdg::SurfaceCachedState},
 };
 
-use super::appearance::{AppearanceRenderer, Ring, RingElement, RoundedSurface, Shape};
+use super::appearance::{
+    AppearanceRenderer, Ring, RingElement, RoundedSurface, Shape, SurfaceStyle,
+};
 use super::{ObjectId, Resource, State, WaylandServer, Window, WindowId, WlSurface};
 
 pub enum SceneElement<R: AppearanceRenderer> {
@@ -25,6 +27,7 @@ pub enum SceneElement<R: AppearanceRenderer> {
     Cursor(MemoryRenderBufferRenderElement<R>),
     Rounded(RoundedSurface<R>),
     Ring(RingElement<R>),
+    Window(super::transition::WindowElement<R>),
 }
 
 macro_rules! scene_dispatch {
@@ -35,6 +38,7 @@ macro_rules! scene_dispatch {
             Self::Cursor($element) => $body,
             Self::Rounded($element) => $body,
             Self::Ring($element) => $body,
+            Self::Window($element) => $body,
         }
     };
 }
@@ -186,6 +190,7 @@ impl SurfaceHit {
 }
 
 pub(super) enum SceneNode<'a> {
+    Closing(&'a super::transition::Closing),
     Tree {
         surface: &'a WlSurface,
         origin: Point<f64, Logical>,
@@ -211,8 +216,17 @@ impl Window {
     /// Position in the latest sampled scene, including compositor motion.
     /// Pointer policies use this; logical layout and control state use location.
     pub fn displayed_location(&self) -> Option<Point<f64, Logical>> {
-        self.location
-            .map(|location| location.to_f64() + self.motion_offset())
+        self.location.map(|location| {
+            let inset = if self.visual.opening.is_some() {
+                self.layout_displayed_size()
+                    .unwrap()
+                    .to_point()
+                    .upscale((1. - self.visual.scale()) / 2.)
+            } else {
+                (0., 0.).into()
+            };
+            location.to_f64() + self.motion_offset() + inset
+        })
     }
 
     /// Committed geometry clamped to the mapped surface tree's bounds, or the
@@ -315,6 +329,14 @@ impl WaylandServer {
         };
         let result = self.state.visit_scene_with_cursor(cursor, |node| {
             match node {
+                SceneNode::Closing(closing) => {
+                    elements.extend(
+                        closing
+                            .elements::<R>(renderer, output_origin, scale)
+                            .into_iter()
+                            .map(SceneElement::Window),
+                    );
+                }
                 SceneNode::Tree {
                     surface,
                     origin,
@@ -333,6 +355,12 @@ impl WaylandServer {
                     let shape = rect
                         .filter(|_| style.corner_radius > 0)
                         .map(|rect| Shape::new(rect, style.corner_radius, output_origin, scale));
+                    let start = elements.len();
+                    let opacity = if decorate {
+                        self.window(window.unwrap()).unwrap().visual.opacity()
+                    } else {
+                        1.
+                    };
                     if let Err(error) = self.append_surface_tree_render_elements(
                         surface,
                         renderer,
@@ -344,11 +372,14 @@ impl WaylandServer {
                                 SceneElement::Rounded(RoundedSurface::new(
                                     element,
                                     programs.clone(),
-                                    shape,
                                     states,
                                     scale,
-                                    resize,
-                                    location,
+                                    SurfaceStyle {
+                                        shape,
+                                        resize,
+                                        location,
+                                        opacity,
+                                    },
                                 ))
                             } else {
                                 SceneElement::Surface(element)
@@ -357,17 +388,55 @@ impl WaylandServer {
                     ) {
                         return ControlFlow::Break(Err(error));
                     }
+                    if decorate
+                        && self.window(window.unwrap()).unwrap().native().is_some()
+                        && self.state.animate_placements()
+                        && elements.len() > start
+                    {
+                        let surfaces = elements
+                            .drain(start..)
+                            .map(|element| match element {
+                                SceneElement::Rounded(surface) => surface,
+                                _ => {
+                                    unreachable!("a decorated root contains only rounded surfaces")
+                                }
+                            })
+                            .collect();
+                        let image = super::transition::WindowImage::new(
+                            surfaces,
+                            renderer.context_id().erased(),
+                            output_origin,
+                            scale,
+                            opacity,
+                            Rectangle::new(
+                                (self.state.output.as_ref().unwrap().configuration.location
+                                    - output_origin)
+                                    .to_f64()
+                                    .to_physical(scale)
+                                    .to_i32_round(),
+                                self.state.output.as_ref().unwrap().configuration.size,
+                            ),
+                        );
+                        self.window(window.unwrap())
+                            .unwrap()
+                            .visual
+                            .remember(image.clone());
+                        elements.extend(image.live().map(SceneElement::Window));
+                    }
                     if let Some(rect) = rect
                         && window == self.keyboard_focus()
                         && style.focus_width > 0
                         && style.focus_color[3] > 0.
                     {
+                        let mut ring_style = style;
+                        for channel in &mut ring_style.focus_color {
+                            *channel *= opacity;
+                        }
                         let ring = with_states(surface, |states| {
                             Ring::new(
                                 states,
                                 Shape::new(rect, style.corner_radius, output_origin, scale),
-                                style,
-                                self.state.appearance_revision,
+                                ring_style,
                             )
                         });
                         let output = self.state.output.as_ref().map(|output| {
@@ -586,6 +655,14 @@ impl State {
             })?;
         }
         for window in self.stacked_windows() {
+            for closing in self
+                .closing
+                .iter()
+                .rev()
+                .filter(|closing| closing.below.as_ref() == Some(&window.id))
+            {
+                visit(SceneNode::Closing(closing))?;
+            }
             if window.is_minimized() {
                 continue;
             }
@@ -610,6 +687,14 @@ impl State {
                     input: true,
                 })?;
             }
+        }
+        for closing in self
+            .closing
+            .iter()
+            .rev()
+            .filter(|closing| closing.below.is_none())
+        {
+            visit(SceneNode::Closing(closing))?;
         }
         for layer in [Layer::Bottom, Layer::Background] {
             for surface in self.scene_layers(layer) {
@@ -778,10 +863,14 @@ impl State {
         location: Point<i32, Logical>,
     ) {
         self.observe_window(id, super::WindowChange::Geometry);
+        let animate = self.animate_placements();
         let window = self.windows.get_mut(&id.surface).unwrap();
         let inserted = window.location.is_none();
         window.place_mode(location);
         if inserted {
+            if animate && window.native().is_some() {
+                window.visual.opening = Some(Default::default());
+            }
             self.dialog_focus_dirty = true;
             // Insert below descendants that may already have placements.
             self.stacking.insert(0, id.clone());

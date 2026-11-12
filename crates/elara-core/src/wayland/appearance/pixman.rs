@@ -45,18 +45,43 @@ fn spans(
 
 impl AppearanceRenderer for PixmanRenderer {
     type Programs = ();
+    type Snapshot = (
+        smithay::reexports::pixman::Image<'static, 'static>,
+        smithay::backend::renderer::pixman::PixmanTexture,
+    );
+    fn window_snapshot(
+        &mut self,
+        previous: Option<Self::Snapshot>,
+        elements: &[RoundedSurface<Self>],
+        bounds: Rectangle<i32, Physical>,
+        scale: Scale<f64>,
+    ) -> Result<(Self::Snapshot, Self::TextureId), Self::Error> {
+        super::super::transition::snapshot::pixman(self, previous, elements, bounds, scale)
+    }
+    fn prepare_window(
+        frame: &mut Self::Frame<'_, '_>,
+        image: &super::super::transition::WindowImage<Self>,
+    ) -> Result<(), Self::Error> {
+        use smithay::backend::renderer::FrameContext;
+        let mut renderer = frame.renderer();
+        image.prepare_group(renderer.as_mut())
+    }
     fn appearance_programs(&mut self) -> Result<(), Self::Error> {
         Ok(())
     }
-    fn draw_rounded(
+    fn draw_surface(
         frame: &mut Self::Frame<'_, '_>,
-        _: &(),
+        _: Option<&()>,
         surface: &WaylandSurfaceRenderElement<Self>,
-        shape: Shape,
+        shape: Option<Shape>,
         draw: Draw<'_>,
     ) -> Result<(), Self::Error> {
-        for (alpha, damage) in spans(&draw, |point| shape.coverage(point)) {
-            let alpha = surface.alpha() * f32::from(alpha) / 255.;
+        let spans = shape.map_or_else(
+            || BTreeMap::from([(255, draw.damage.to_vec())]),
+            |shape| spans(&draw, |point| shape.coverage(point)),
+        );
+        for (alpha, damage) in spans {
+            let alpha = surface.alpha() * draw.alpha * f32::from(alpha) / 255.;
             match surface.texture() {
                 WaylandSurfaceTexture::Texture(texture) => frame.render_texture_from_to(
                     texture,
