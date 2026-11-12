@@ -83,6 +83,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
         selection,
     } = configuration;
     let mut server = WaylandServer::new()?;
+    server.initialize_background_effects();
     server.enable_motion();
     let mut observations = crate::control::Observations::new(&mut server, control.publisher());
     server.enable_toplevel_drag();
@@ -119,6 +120,14 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
             .with_surface_size(PhysicalSize::new(1280, 720)),
     )?;
     let geometry = output.geometry();
+    if !source
+        .server_mut()
+        .enable_background_blur(output.renderer())?
+    {
+        log::warn!(
+            "Background blur unavailable: renderer requires GPU blits and exportable fences"
+        );
+    }
     source.server_mut().publish_output(
         OutputDescription::nested(),
         OutputConfiguration {

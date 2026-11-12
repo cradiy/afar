@@ -6,6 +6,7 @@ use super::*;
 mod activation;
 mod alpha_modifier;
 mod appearance;
+mod background;
 mod bounds;
 mod capture;
 mod data_device;

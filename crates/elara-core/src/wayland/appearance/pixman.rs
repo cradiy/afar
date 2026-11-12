@@ -44,6 +44,25 @@ fn spans(
 }
 
 impl AppearanceRenderer for PixmanRenderer {
+    type BlurPrograms = std::convert::Infallible;
+    fn blur_programs(&mut self) -> Result<Option<Self::BlurPrograms>, Self::Error> {
+        Ok(None)
+    }
+    fn capture_blur(
+        _: &mut Self::Frame<'_, '_>,
+        blur: &super::super::background::BlurElement<Self>,
+        _: &UserDataMap,
+    ) -> Result<(), Self::Error> {
+        match blur.programs {}
+    }
+    fn draw_blur(
+        _: &mut Self::Frame<'_, '_>,
+        blur: &super::super::background::BlurElement<Self>,
+        _: &[Rectangle<i32, Physical>],
+        _: &UserDataMap,
+    ) -> Result<(), Self::Error> {
+        match blur.programs {}
+    }
     type Programs = ();
     type Snapshot = (
         smithay::reexports::pixman::Image<'static, 'static>,

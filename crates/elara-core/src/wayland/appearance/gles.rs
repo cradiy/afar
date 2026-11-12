@@ -13,7 +13,7 @@ pub struct Programs {
     ring: GlesPixelProgram,
 }
 
-fn shape_uniforms(
+pub(in crate::wayland) fn shape_uniforms(
     frame: &smithay::backend::renderer::gles::GlesFrame<'_, '_>,
     shape: Shape,
 ) -> [Uniform<'static>; 3] {
@@ -39,6 +39,25 @@ fn shape_uniforms(
 }
 
 impl AppearanceRenderer for GlesRenderer {
+    type BlurPrograms = super::super::background::gles::Programs;
+    fn blur_programs(&mut self) -> Result<Option<Self::BlurPrograms>, Self::Error> {
+        super::super::background::gles::programs(self)
+    }
+    fn capture_blur(
+        frame: &mut Self::Frame<'_, '_>,
+        blur: &super::super::background::BlurElement<Self>,
+        cache: &UserDataMap,
+    ) -> Result<(), Self::Error> {
+        super::super::background::gles::capture(frame, blur, cache)
+    }
+    fn draw_blur(
+        frame: &mut Self::Frame<'_, '_>,
+        blur: &super::super::background::BlurElement<Self>,
+        damage: &[Rectangle<i32, Physical>],
+        cache: &UserDataMap,
+    ) -> Result<(), Self::Error> {
+        super::super::background::gles::draw(frame, blur, damage, cache)
+    }
     type Programs = Programs;
     type Snapshot = smithay::backend::renderer::gles::GlesTexture;
     fn window_snapshot(

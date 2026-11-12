@@ -1,0 +1,270 @@
+use std::cell::RefCell;
+
+use smithay::{
+    backend::renderer::{
+        element::{Element, Id, Kind, RenderElement},
+        gles::{GlesError, GlesRenderer},
+        utils::{CommitCounter, DamageSet},
+    },
+    utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, user_data::UserDataMap},
+    wayland::{
+        background_effect::{
+            BackgroundEffectState, BackgroundEffectSurfaceCachedState, Capability,
+            ExtBackgroundEffectHandler,
+        },
+        compositor::{RectangleKind, SurfaceData},
+    },
+};
+
+use super::appearance::{AppearanceRenderer, Shape};
+use super::{State, WaylandServer};
+
+pub(super) mod gles;
+
+pub(super) struct Background {
+    protocol: BackgroundEffectState,
+    available: bool,
+}
+
+impl Background {
+    pub(super) fn new(display: &smithay::reexports::wayland_server::DisplayHandle) -> Self {
+        Self {
+            protocol: BackgroundEffectState::new::<State>(display),
+            available: false,
+        }
+    }
+    pub(super) fn available(&self) -> bool {
+        self.available
+    }
+}
+
+impl WaylandServer {
+    /// Publishes the implemented protocol with empty capabilities before shell
+    /// startup. Clients can bind once and observe renderer readiness afterward.
+    pub fn initialize_background_effects(&mut self) {
+        if self.state.background.is_none() {
+            self.state.background = Some(Background::new(&self.display.handle()));
+        }
+    }
+
+    /// Enables the Blur capability only after compiling the GPU path and
+    /// verifying its required blit and fence capabilities.
+    pub fn enable_background_blur(
+        &mut self,
+        renderer: &mut GlesRenderer,
+    ) -> Result<bool, GlesError> {
+        if renderer.blur_programs()?.is_none() {
+            self.suspend_background_blur();
+            return Ok(false);
+        }
+        self.initialize_background_effects();
+        let background = self.state.background.as_mut().unwrap();
+        if !background.available {
+            background.available = true;
+            background.protocol.send_capabilities(Capability::Blur);
+            self.state.output_update = true;
+        }
+        Ok(true)
+    }
+
+    /// Withdraws blur while the graphics backend is unavailable. Existing
+    /// surface requests stay committed and resume after capability restoration.
+    pub fn suspend_background_blur(&mut self) {
+        if let Some(background) = &mut self.state.background
+            && background.available
+        {
+            background.available = false;
+            background.protocol.send_capabilities(Capability::empty());
+            self.state.output_update = true;
+        }
+    }
+}
+
+impl ExtBackgroundEffectHandler for State {
+    fn capabilities(&self) -> Capability {
+        if self.background.as_ref().is_some_and(Background::available) {
+            Capability::Blur
+        } else {
+            Capability::empty()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Placement {
+    bounds: Rectangle<i32, Physical>,
+    regions: Vec<Rectangle<i32, Physical>>,
+    shape: Option<Shape>,
+    opacity: f32,
+    scale: Scale<f64>,
+}
+
+#[derive(Default)]
+struct Identity(RefCell<Option<(Id, Placement, CommitCounter)>>);
+
+/// A background framebuffer effect. Its geometry includes the filter's sampling
+/// margin; only the committed, clipped region is composited back to the output.
+pub struct BlurElement<R: AppearanceRenderer> {
+    id: Id,
+    commit: CommitCounter,
+    placement: Placement,
+    pub(crate) programs: R::BlurPrograms,
+}
+
+pub(super) struct Geometry {
+    pub surface: Rectangle<f64, Physical>,
+    pub offset: Point<f64, Logical>,
+    pub output: Rectangle<i32, Physical>,
+    pub scale: Scale<f64>,
+    pub shape: Option<Shape>,
+    pub opacity: f32,
+}
+
+impl<R: AppearanceRenderer> BlurElement<R> {
+    pub(super) fn new(
+        states: &SurfaceData,
+        programs: R::BlurPrograms,
+        geometry: Geometry,
+    ) -> Option<Self> {
+        let Geometry {
+            surface,
+            offset,
+            output,
+            scale,
+            shape,
+            opacity,
+        } = geometry;
+        let region = states
+            .cached_state
+            .get::<BackgroundEffectSurfaceCachedState>()
+            .current()
+            .blur_region
+            .clone()?;
+        let mut regions = Vec::new();
+        for (kind, rect) in region.rects {
+            // Clip before conversion so a client's coordinates cannot overflow
+            // output-physical arithmetic. wl_region operations are ordered.
+            let local = Rectangle::new(offset, surface.size.to_logical(scale));
+            let Some(rect) = rect.to_f64().intersection(local) else {
+                continue;
+            };
+            let rect = Rectangle::new(
+                surface.loc + (rect.loc - offset).to_physical(scale),
+                rect.size.to_physical(scale),
+            )
+            .to_i32_round();
+            let Some(rect) = rect
+                .intersection(surface.to_i32_round())
+                .and_then(|rect| rect.intersection(output))
+            else {
+                continue;
+            };
+            regions = Rectangle::subtract_rects_many_in_place(regions, [rect]);
+            if matches!(kind, RectangleKind::Add) {
+                regions.push(rect);
+            }
+        }
+        let area = regions.iter().copied().reduce(|a, b| a.merge(b))?;
+        if opacity == 0. {
+            return None;
+        }
+        let margin = (8. * scale.x.max(scale.y)).ceil() as i32 + 2;
+        let bounds = Rectangle::new(
+            (area.loc.x - margin, area.loc.y - margin).into(),
+            (area.size.w + margin * 2, area.size.h + margin * 2).into(),
+        )
+        .intersection(output)?;
+        let placement = Placement {
+            bounds,
+            regions,
+            shape,
+            opacity,
+            scale,
+        };
+        let mut identity = states
+            .data_map
+            .get_or_insert(Identity::default)
+            .0
+            .borrow_mut();
+        match identity.as_mut() {
+            Some((_, previous, commit)) if previous != &placement => {
+                *previous = placement.clone();
+                commit.increment();
+            }
+            None => *identity = Some((Id::new(), placement.clone(), CommitCounter::default())),
+            _ => (),
+        }
+        Some(Self {
+            id: identity.as_ref().unwrap().0.clone(),
+            commit: identity.as_ref().unwrap().2,
+            placement,
+            programs,
+        })
+    }
+}
+
+impl<R: AppearanceRenderer> Element for BlurElement<R> {
+    fn id(&self) -> &Id {
+        &self.id
+    }
+    fn current_commit(&self) -> CommitCounter {
+        self.commit
+    }
+    fn src(&self) -> Rectangle<f64, Buffer> {
+        Rectangle::from_size(
+            (
+                f64::from(self.placement.bounds.size.w),
+                f64::from(self.placement.bounds.size.h),
+            )
+                .into(),
+        )
+    }
+    fn geometry(&self, _: Scale<f64>) -> Rectangle<i32, Physical> {
+        self.placement.bounds
+    }
+    fn damage_since(
+        &self,
+        _: Scale<f64>,
+        commit: Option<CommitCounter>,
+    ) -> DamageSet<i32, Physical> {
+        if commit == Some(self.current_commit()) {
+            DamageSet::default()
+        } else {
+            DamageSet::from_slice(&[Rectangle::from_size(self.placement.bounds.size)])
+        }
+    }
+    fn kind(&self) -> Kind {
+        Kind::Unspecified
+    }
+    fn is_framebuffer_effect(&self) -> bool {
+        true
+    }
+}
+
+impl<R: AppearanceRenderer> RenderElement<R> for BlurElement<R> {
+    fn capture_framebuffer(
+        &self,
+        frame: &mut R::Frame<'_, '_>,
+        _: Rectangle<f64, Buffer>,
+        _: Rectangle<i32, Physical>,
+        cache: &UserDataMap,
+    ) -> Result<(), R::Error> {
+        R::capture_blur(frame, self, cache)
+    }
+    fn draw(
+        &self,
+        frame: &mut R::Frame<'_, '_>,
+        _: Rectangle<f64, Buffer>,
+        _: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        _: &[Rectangle<i32, Physical>],
+        cache: Option<&UserDataMap>,
+    ) -> Result<(), R::Error> {
+        R::draw_blur(
+            frame,
+            self,
+            damage,
+            cache.expect("framebuffer effects own an output cache"),
+        )
+    }
+}

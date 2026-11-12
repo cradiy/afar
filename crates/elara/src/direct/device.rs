@@ -164,6 +164,11 @@ impl Session {
         let mut graphics = device.graphics.as_source_mut();
         let mut source = self.wayland.as_source_mut();
         let server = source.server_mut();
+        if !server.enable_background_blur(graphics.device_mut().renderer())? {
+            log::warn!(
+                "Background blur unavailable: renderer requires GPU blits and exportable fences"
+            );
+        }
         let clock = graphics.device().kms().presentation_clock()?;
         if let Some(previous) = self.presentation_clock {
             if previous != clock {
@@ -291,6 +296,7 @@ impl Session {
         server.set_rendering_active(false);
         server.remove_output();
         server.disable_output_capture();
+        server.suspend_background_blur();
         server.disable_dmabuf();
         server.flush()?;
         self.redraw_ping.ping();

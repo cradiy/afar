@@ -44,6 +44,7 @@ use smithay::{
 };
 
 mod activation;
+pub mod background;
 mod capture;
 mod commit_timing;
 mod data_device;
@@ -259,6 +260,7 @@ impl WaylandServer {
             presentation: None,
             session_lock: session_lock::Lock::default(),
             layers: layer::Layers::new(&display.handle()),
+            background: None,
             _viewporter: smithay::wayland::viewporter::ViewporterState::new::<State>(
                 &display.handle(),
             ),
@@ -569,6 +571,7 @@ struct State {
     presentation: Option<smithay::wayland::presentation::PresentationState>,
     session_lock: session_lock::Lock,
     layers: layer::Layers,
+    background: Option<background::Background>,
     pointer: PointerHandle<Self>,
     input_activity: InputActivity,
     pointer_present: bool,

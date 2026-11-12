@@ -128,6 +128,7 @@ pub(super) fn run(
     let identity = device::identity(target.dev_id())?;
     let cursor = NativeCursor::load()?;
     let mut server = WaylandServer::new()?;
+    server.initialize_background_effects();
     server.enable_motion();
     let mut observations = crate::control::Observations::new(&mut server, control.publisher());
     server.enable_toplevel_drag();

@@ -18,7 +18,7 @@ use smithay::{
 
 use super::{WaylandServer, Window, WindowMode};
 
-mod gles;
+pub(super) mod gles;
 mod pixman;
 
 /// Compositor-owned window appearance. Colors are premultiplied RGBA.
@@ -124,6 +124,19 @@ pub struct Draw<'a> {
 
 /// Rendering operations needed by the two renderers used by Elara.
 pub trait AppearanceRenderer: Renderer + ImportAll + ImportMem + Sized + 'static {
+    type BlurPrograms: Clone + std::fmt::Debug;
+    fn blur_programs(&mut self) -> Result<Option<Self::BlurPrograms>, Self::Error>;
+    fn capture_blur(
+        frame: &mut Self::Frame<'_, '_>,
+        blur: &super::background::BlurElement<Self>,
+        cache: &UserDataMap,
+    ) -> Result<(), Self::Error>;
+    fn draw_blur(
+        frame: &mut Self::Frame<'_, '_>,
+        blur: &super::background::BlurElement<Self>,
+        damage: &[Rectangle<i32, Physical>],
+        cache: &UserDataMap,
+    ) -> Result<(), Self::Error>;
     type Programs: Clone + std::fmt::Debug;
     type Snapshot: 'static;
     fn window_snapshot(

@@ -8,6 +8,7 @@ use smithay::{
         solid::{SolidColorBuffer, SolidColorRenderElement},
         surface::WaylandSurfaceRenderElement,
     },
+    backend::renderer::utils::RendererSurfaceStateUserData,
     desktop::{
         WindowSurfaceType,
         utils::{bbox_from_surface_tree, under_from_surface_tree},
@@ -28,6 +29,7 @@ pub enum SceneElement<R: AppearanceRenderer> {
     Rounded(RoundedSurface<R>),
     Ring(RingElement<R>),
     Window(super::transition::WindowElement<R>),
+    Blur(super::background::BlurElement<R>),
 }
 
 macro_rules! scene_dispatch {
@@ -39,6 +41,7 @@ macro_rules! scene_dispatch {
             Self::Rounded($element) => $body,
             Self::Ring($element) => $body,
             Self::Window($element) => $body,
+            Self::Blur($element) => $body,
         }
     };
 }
@@ -83,6 +86,9 @@ impl<R: AppearanceRenderer> Element for SceneElement<R> {
     fn kind(&self) -> Kind {
         scene_dispatch!(self, e => e.kind())
     }
+    fn is_framebuffer_effect(&self) -> bool {
+        scene_dispatch!(self, e => e.is_framebuffer_effect())
+    }
 }
 impl<R: AppearanceRenderer> RenderElement<R> for SceneElement<R>
 where
@@ -101,6 +107,15 @@ where
     }
     fn underlying_storage(&self, renderer: &mut R) -> Option<UnderlyingStorage<'_>> {
         scene_dispatch!(self, e => RenderElement::<R>::underlying_storage(e, renderer))
+    }
+    fn capture_framebuffer(
+        &self,
+        frame: &mut R::Frame<'_, '_>,
+        src: Rectangle<f64, BufferCoord>,
+        dst: Rectangle<i32, Physical>,
+        cache: &UserDataMap,
+    ) -> Result<(), R::Error> {
+        scene_dispatch!(self, e => RenderElement::<R>::capture_framebuffer(e, frame, src, dst, cache))
     }
 }
 impl<R: AppearanceRenderer> From<SolidColorRenderElement> for SceneElement<R> {
@@ -327,6 +342,17 @@ impl WaylandServer {
         } else {
             None
         };
+        let blur_programs = if self
+            .state
+            .background
+            .as_ref()
+            .is_some_and(super::background::Background::available)
+            && !self.session_locked()
+        {
+            renderer.blur_programs()?
+        } else {
+            None
+        };
         let result = self.state.visit_scene_with_cursor(cursor, |node| {
             match node {
                 SceneNode::Closing(closing) => {
@@ -422,6 +448,47 @@ impl WaylandServer {
                             .visual
                             .remember(image.clone());
                         elements.extend(image.live().map(SceneElement::Window));
+                    }
+                    if let Some(programs) = blur_programs.clone() {
+                        let output = self.state.output.as_ref().map(|output| {
+                            Rectangle::new(
+                                (output.configuration.location - output_origin)
+                                    .to_f64()
+                                    .to_physical(scale)
+                                    .to_i32_round(),
+                                output.configuration.size,
+                            )
+                        });
+                        let blur = with_states(surface, |states| {
+                            let view = states
+                                .data_map
+                                .get::<RendererSurfaceStateUserData>()?
+                                .lock()
+                                .unwrap()
+                                .view()?;
+                            let physical_scale: Scale<f64> =
+                                (scale.x * resize.x, scale.y * resize.y).into();
+                            super::background::BlurElement::new(
+                                states,
+                                programs,
+                                super::background::Geometry {
+                                    surface: Rectangle::new(
+                                        (origin - output_origin.to_f64()
+                                            + view.offset.to_f64().upscale(resize))
+                                        .to_physical(scale),
+                                        view.dst.to_f64().to_physical(physical_scale),
+                                    ),
+                                    offset: view.offset.to_f64(),
+                                    output: output?,
+                                    scale: physical_scale,
+                                    shape,
+                                    opacity: opacity * states.cached_state.get::<smithay::wayland::alpha_modifier::AlphaModifierSurfaceCachedState>().current().multiplier_f32().unwrap_or(1.),
+                                },
+                            )
+                        });
+                        if let Some(blur) = blur {
+                            elements.push(SceneElement::Blur(blur));
+                        }
                     }
                     if let Some(rect) = rect
                         && window == self.keyboard_focus()
