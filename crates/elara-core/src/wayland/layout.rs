@@ -503,6 +503,7 @@ impl WaylandServer {
         let mut resized = false;
         let mut inserted = false;
         let motion_enabled = self.state.animate_placements();
+        let speed = self.state.animations.speed();
         let animate = motion_enabled && moving.is_none() && resizing.is_none();
         let now = std::time::Instant::now();
         for checked in &checked {
@@ -541,15 +542,21 @@ impl WaylandServer {
                         .is_some_and(super::motion::Motion::is_held))
                     && let Some(previous) = previous
                 {
-                    window.animate_from(previous, now);
+                    window.animate_from(previous, now, speed);
                 } else if !motion_enabled {
-                    window.motion = None;
+                    if self.state.animations.enabled() {
+                        window.motion = None;
+                    } else {
+                        window.settle_motion();
+                    }
                 }
                 applied = true;
                 inserted |= checked.inserted;
             }
             if let Some(base) = checked.size_base {
-                if animate
+                if (animate
+                    || (!self.state.animations.enabled()
+                        && self.state.windows[&id.surface].motion.is_some()))
                     && base != checked.size.unwrap()
                     && self.state.windows[&id.surface].native().is_some()
                 {
@@ -557,7 +564,14 @@ impl WaylandServer {
                         .windows
                         .get_mut(&id.surface)
                         .unwrap()
-                        .animate_size(checked.size.unwrap(), now);
+                        .animate_size(checked.size.unwrap(), now, speed);
+                    if !motion_enabled {
+                        self.state
+                            .windows
+                            .get_mut(&id.surface)
+                            .unwrap()
+                            .settle_motion();
+                    }
                 }
                 resized |= self.apply_window_size(id, base, checked.size.unwrap(), false);
             }

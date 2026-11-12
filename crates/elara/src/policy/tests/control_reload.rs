@@ -418,3 +418,71 @@ fn pipelined_reload_supersession_publishes_its_completion_before_the_old_reply()
         }
     });
 }
+
+#[test]
+fn saved_animation_settings_retime_live_windows_and_invalid_speed_preserves_the_active_config() {
+    let mut harness = Harness::new();
+    let owner = &mut harness.owner;
+    output(&mut owner.server, (800, 600), 1.);
+    let mut client = Client::new(&mut owner.server);
+    let window = client.window(&mut owner.server, (100, 80));
+    owner.policy.reconcile_windows(&mut owner.server, true);
+    owner.server.place_window(&window.id, (100, 100).into());
+    owner.server.enable_motion();
+    let revision = owner.policy.configuration_revision();
+    drop(harness.writer("animations { speed 0.1; }"));
+    harness.until(|owner| owner.policy.configuration_revision() > revision);
+    let owner = &mut harness.owner;
+    owner.server.place_window(&window.id, (400, 100).into());
+    assert!(
+        owner
+            .server
+            .advance_motion(Instant::now() + Duration::from_millis(60))
+    );
+    let shown = owner
+        .server
+        .window(&window.id)
+        .unwrap()
+        .displayed_location()
+        .unwrap()
+        .x;
+    assert!(
+        shown > 100. && shown < 150.,
+        "saved speed was not applied to new motion"
+    );
+    let revision = owner.policy.configuration_revision();
+    let generation = owner.reload.as_source_ref().generation();
+    drop(harness.writer("animations { speed 0; }\nkeyboard { operation { step 99; } }"));
+    harness.until(|owner| {
+        !owner.reload.as_source_ref().preparing()
+            && owner.reload.as_source_ref().generation() > generation
+    });
+    assert_eq!(harness.owner.policy.configuration_revision(), revision);
+    assert_eq!(harness.owner.policy.settings.borrow().steps.normal, 16);
+    drop(harness.writer("animations { enabled #false; speed 2; }"));
+    harness.until(|owner| owner.policy.configuration_revision() > revision);
+    assert_eq!(
+        harness
+            .owner
+            .server
+            .window(&window.id)
+            .unwrap()
+            .displayed_location(),
+        Some((400., 100.).into())
+    );
+    assert!(
+        !harness
+            .owner
+            .server
+            .advance_motion(Instant::now() + Duration::from_secs(10))
+    );
+    let revision = harness.owner.policy.configuration_revision();
+    drop(harness.writer("animations { enabled #true; speed 10; }"));
+    harness.until(|owner| owner.policy.configuration_revision() > revision);
+    assert!(
+        !harness
+            .owner
+            .server
+            .advance_motion(Instant::now() + Duration::from_secs(10))
+    );
+}

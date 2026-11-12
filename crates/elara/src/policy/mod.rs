@@ -49,6 +49,7 @@ pub(super) struct DesktopPolicy {
 
 impl DesktopPolicy {
     pub fn new(server: &mut WaylandServer, settings: Settings) -> io::Result<Self> {
+        server.set_animations(settings.animations);
         server.set_appearance(settings.appearance);
         let settings = Rc::new(RefCell::new(settings));
         Ok(Self {
@@ -125,6 +126,7 @@ impl DesktopPolicy {
             }
         }
         self.shortcuts.reconfigure(server)?;
+        server.set_animations(settings.animations);
         server.set_appearance(settings.appearance);
         *self.settings.borrow_mut() = settings;
         self.configuration_revision = self

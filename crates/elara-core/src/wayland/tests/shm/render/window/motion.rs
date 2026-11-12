@@ -275,3 +275,93 @@ fn grabbing_a_moving_window_starts_at_its_visual_position_and_lifecycle_retires_
     );
     assert!(!server.advance_motion(Instant::now() + Duration::from_secs(1)));
 }
+
+#[test]
+fn disabling_motion_finishes_pending_resize_without_losing_input_transform_or_replaying_on_enable()
+{
+    let mut server = server();
+    let mut client = TestClient::connect(&mut server);
+    let native = Native::new(&client);
+    let image = solid(&client, (40, 40), 0xffff0000);
+    native.map(&mut client, &mut server, &image);
+    let id = native.id(&server, &client);
+    server.place_window(&id, (10, 10).into());
+    server.set_animations(Animations::new(true, 0.25).unwrap());
+    server.enable_motion();
+    let target = server.window(&id).unwrap().mapping().unwrap();
+    server
+        .arrange_windows(|_| {
+            vec![WindowPlacement::Floating {
+                target,
+                location: (60, 10).into(),
+                size: Some((80, 40).into()),
+            }]
+        })
+        .unwrap();
+    client.sync(&mut server);
+    assert!(server.advance_motion(Instant::now() + Duration::from_millis(60)));
+    let window = server.window(&id).unwrap();
+    let shown = window.displayed_size().unwrap().w;
+    assert!(
+        shown > 40. && shown < 60.,
+        "startup ignored slow animation settings"
+    );
+    let position = window.displayed_location();
+    server.set_animations(Animations::new(true, 2.).unwrap());
+    assert_eq!(
+        server.window(&id).unwrap().displayed_size().unwrap().w,
+        shown
+    );
+    assert_eq!(server.window(&id).unwrap().displayed_location(), position);
+    server.set_animations(Animations::new(false, 2.).unwrap());
+    assert_eq!(server.window(&id).unwrap().displayed_size().unwrap().w, 80.);
+    assert_eq!(
+        server.window(&id).unwrap().displayed_location(),
+        Some((60., 10.).into())
+    );
+    assert!(!server.advance_motion(Instant::now() + Duration::from_secs(10)));
+    let hit = server.window_under((120., 30.).into()).unwrap();
+    assert!((hit.position.x - 30.).abs() < 0.001);
+    let target = server.window(&id).unwrap().mapping().unwrap();
+    server
+        .arrange_windows(|_| {
+            vec![WindowPlacement::Floating {
+                target,
+                location: (60, 10).into(),
+                size: Some((80, 40).into()),
+            }]
+        })
+        .unwrap();
+    assert_eq!(
+        server.window(&id).unwrap().displayed_size().unwrap().w,
+        80.,
+        "an unchanged layout discarded the pending buffer transform"
+    );
+    server.place_window(&id, (70, 10).into());
+    assert_eq!(server.window(&id).unwrap().displayed_size().unwrap().w, 80.);
+    let hit = server.window_under((130., 30.).into()).unwrap();
+    assert!((hit.position.x - 30.).abs() < 0.001);
+    let mut canvas = Canvas::new((300, 120), (0, 0), 1.5);
+    let before = canvas.draw(&server).0;
+    let serial = *native.events.lock().unwrap().serials.last().unwrap();
+    native.xdg.ack_configure(serial);
+    let resized = solid(&client, (80, 40), 0xffff0000);
+    resized.attach(&native.surface);
+    native.surface.commit();
+    client.sync(&mut server);
+    assert_eq!(
+        canvas.draw(&server).0,
+        before,
+        "disabled resize jumped at buffer commit"
+    );
+    server.set_animations(Animations::default());
+    assert!(!server.advance_motion(Instant::now() + Duration::from_secs(1)));
+    assert_eq!(server.window(&id).unwrap().displayed_size().unwrap().w, 80.);
+    canvas.draw(&server);
+    assert!(
+        !canvas.draw(&server).1,
+        "completed transition kept damaging idle frames"
+    );
+    server.place_window(&id, (20, 10).into());
+    assert!(server.advance_motion(Instant::now() + Duration::from_millis(20)));
+}

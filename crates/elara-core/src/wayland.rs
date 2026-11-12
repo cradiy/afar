@@ -98,6 +98,7 @@ pub use idle::SceneVisibility;
 pub use interaction::{KeyboardWindowOperation, WindowLayoutResize, WindowMove};
 pub use keyboard::{KeyboardAction, KeyboardPress};
 pub use layout::{LayoutError, LayoutView, WindowPlacement};
+pub use motion::Animations;
 pub use observation::{DesktopChanges, WindowChange};
 pub use operation::{OperationError, OperationOutcome, WindowOperation};
 pub use output::{OutputConfiguration, OutputDescription, OutputModeSet};
@@ -220,6 +221,7 @@ impl WaylandServer {
             _alpha_modifier: AlphaModifierState::new::<State>(&display.handle()),
             rendering_active: true,
             motion_enabled: false,
+            animations: Animations::default(),
             xwayland_shell: None,
             xwm: None,
             x11_keys: None,
@@ -517,6 +519,7 @@ struct State {
     _alpha_modifier: AlphaModifierState,
     rendering_active: bool,
     motion_enabled: bool,
+    animations: Animations,
     xdg_shell: XdgShellState,
     _decorations: smithay::wayland::shell::xdg::decoration::XdgDecorationState,
     foreign_toplevels: foreign_toplevel::Toplevels,

@@ -177,12 +177,12 @@ impl State {
             window.floating.user_size = Some(window.geometry().unwrap().size);
         }
         if resize.desired == resize.sent && resize.desired_tiled == resize.sent_tiled {
-            window.complete_size_motion();
+            window.complete_size_motion(self.animations.enabled());
             return;
         }
         let size = window.size_constraints().constrain(resize.desired);
         if size == window.geometry().unwrap().size && resize.desired_tiled == resize.sent_tiled {
-            window.complete_size_motion();
+            window.complete_size_motion(self.animations.enabled());
             return;
         }
         let native = window.native().unwrap();

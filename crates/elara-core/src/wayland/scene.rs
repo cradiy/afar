@@ -764,9 +764,11 @@ impl State {
         self.place_arranged_window_geometry(id, location);
         let window = self.windows.get_mut(&id.surface).unwrap();
         if animate && let Some(previous) = previous {
-            window.animate_from(previous, std::time::Instant::now());
-        } else {
+            window.animate_from(previous, std::time::Instant::now(), self.animations.speed());
+        } else if self.animations.enabled() {
             window.motion = None;
+        } else {
+            window.settle_motion();
         }
     }
 

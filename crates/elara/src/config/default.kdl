@@ -1,3 +1,7 @@
+animations {
+    enabled #true
+    speed 1.0
+}
 appearance {
     corner-radius 12
     focus-ring {

@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use elara_core::wayland::{Appearance, KeyboardWindowOperation, WindowModeAction};
+use elara_core::wayland::{Animations, Appearance, KeyboardWindowOperation, WindowModeAction};
 use kdl::{KdlDocument, KdlNode, KdlValue};
 use smithay::{
     input::keyboard::ModifiersState,
@@ -91,6 +91,7 @@ pub(crate) struct Padding {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Settings {
+    pub animations: Animations,
     pub appearance: Appearance,
     pub bindings: BTreeMap<Chord, Action>,
     pub steps: Steps,
@@ -171,6 +172,9 @@ impl Settings {
             .appearance(document.get("appearance").unwrap(), &mut appearance)
             .unwrap();
         let mut settings = Self {
+            animations: reader
+                .animations(document.get("animations").unwrap(), Animations::default())
+                .unwrap(),
             window_rules: BTreeMap::new(),
             width_presets: reader
                 .width_presets(scrolling.get("width-presets").unwrap())
@@ -305,6 +309,7 @@ impl Settings {
                         }
                     }
                 }
+                "animations" => self.animations = reader.animations(node, self.animations)?,
                 "appearance" => reader.appearance(node, &mut self.appearance)?,
                 "bindings" => self.bindings(&reader, children)?,
                 "keyboard" => {
@@ -564,6 +569,38 @@ impl Reader<'_> {
             *target = self.nonnegative(node)?;
         }
         Ok(())
+    }
+
+    fn animations(&self, node: &KdlNode, current: Animations) -> Result<Animations, Error> {
+        self.shape(node, 0, &[], true)?;
+        let children = self.children(node)?;
+        self.unique(children)?;
+        let mut enabled = current.enabled();
+        let mut speed = current.speed();
+        for node in children.nodes() {
+            match node.name().value() {
+                "enabled" => enabled = self.boolean(node)?,
+                "speed" => {
+                    self.shape(node, 1, &[], false)?;
+                    speed = node
+                        .get(0)
+                        .and_then(|value| {
+                            value
+                                .as_float()
+                                .or_else(|| value.as_integer().map(|value| value as f64))
+                        })
+                        .ok_or_else(|| self.error(node, "expected a numeric animation speed"))?;
+                    if Animations::new(enabled, speed).is_none() {
+                        return self.fail(
+                            node,
+                            "animation speed must be finite and between 0.1 and 10.0",
+                        );
+                    }
+                }
+                _ => return self.fail(node, "unknown animation setting"),
+            }
+        }
+        Ok(Animations::new(enabled, speed).unwrap())
     }
 
     fn appearance(&self, node: &KdlNode, appearance: &mut Appearance) -> Result<(), Error> {

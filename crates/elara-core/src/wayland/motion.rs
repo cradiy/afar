@@ -7,6 +7,36 @@ use smithay::{
 
 use super::{State, WaylandServer, Window};
 
+/// Validated controls for compositor-owned visual transitions.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Animations {
+    enabled: bool,
+    speed: f64,
+}
+
+impl Animations {
+    pub fn new(enabled: bool, speed: f64) -> Option<Self> {
+        (speed.is_finite() && (0.1..=10.).contains(&speed)).then_some(Self { enabled, speed })
+    }
+
+    pub fn enabled(self) -> bool {
+        self.enabled
+    }
+
+    pub fn speed(self) -> f64 {
+        self.speed
+    }
+}
+
+impl Default for Animations {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            speed: 1.,
+        }
+    }
+}
+
 /// Displacement from accepted placement, sampled once for the composed frame.
 #[derive(Debug)]
 pub(super) struct Motion {
@@ -14,6 +44,7 @@ pub(super) struct Motion {
     rendered: Point<f64, Logical>,
     velocity: Point<f64, Logical>,
     sampled: Instant,
+    speed: f64,
     held: bool,
     extent: Option<Extent>,
 }
@@ -45,6 +76,13 @@ impl Motion {
         }
     }
 
+    fn set_speed(&mut self, speed: f64, now: Instant) {
+        if !self.held {
+            self.integrate(now);
+        }
+        self.speed = speed;
+    }
+
     fn retarget(&mut self, delta: Point<f64, Logical>, now: Instant) {
         if !self.held {
             self.integrate(now);
@@ -59,7 +97,7 @@ impl Motion {
         self.sampled = now;
         // Analytic critically damped spring: independent of frame rate and
         // stable after stalls, without integration substeps or catch-up work.
-        let omega = 32.;
+        let omega = 32. * self.speed;
         let decay = (-omega * dt).exp();
         let step = |offset: f64, velocity: f64| {
             let c = velocity + omega * offset;
@@ -107,7 +145,7 @@ impl Window {
         self.displayed_location().expect("visual window is placed")
     }
 
-    pub(super) fn animate_from(&mut self, previous: Point<i32, Logical>, now: Instant) {
+    pub(super) fn animate_from(&mut self, previous: Point<i32, Logical>, now: Instant, speed: f64) {
         if self
             .x11()
             .is_some_and(|surface| surface.is_override_redirect())
@@ -120,6 +158,7 @@ impl Window {
             rendered: (0., 0.).into(),
             velocity: (0., 0.).into(),
             sampled: now,
+            speed,
             held: false,
             extent: None,
         });
@@ -158,9 +197,9 @@ impl Window {
         (shown.w / actual.w, shown.h / actual.h).into()
     }
 
-    pub(super) fn animate_size(&mut self, target: Size<i32, Logical>, now: Instant) {
+    pub(super) fn animate_size(&mut self, target: Size<i32, Logical>, now: Instant, speed: f64) {
         let previous = self.displayed_size().unwrap();
-        self.animate_from(self.location.unwrap(), now);
+        self.animate_from(self.location.unwrap(), now, speed);
         let motion = self.motion.as_mut().unwrap();
         if let Some(extent) = &mut motion.extent {
             let delta = (
@@ -188,7 +227,11 @@ impl Window {
         }
     }
 
-    pub(super) fn complete_size_motion(&mut self) {
+    pub(super) fn complete_size_motion(&mut self, animate: bool) {
+        if !animate {
+            self.stop_size_motion();
+            return;
+        }
         let actual = self.geometry().unwrap().size;
         let Some(extent) = self
             .motion
@@ -198,7 +241,7 @@ impl Window {
             return;
         };
         if extent.target != actual {
-            self.animate_size(actual, Instant::now());
+            self.animate_size(actual, Instant::now(), self.motion.as_ref().unwrap().speed);
         }
         self.motion
             .as_mut()
@@ -214,9 +257,45 @@ impl Window {
             motion.extent = None;
         }
     }
+
+    pub(super) fn settle_motion(&mut self) {
+        let Some(motion) = &mut self.motion else {
+            return;
+        };
+        motion.offset = (0., 0.).into();
+        motion.rendered = (0., 0.).into();
+        motion.velocity = (0., 0.).into();
+        if let Some(extent) = &mut motion.extent {
+            extent.offset = (0., 0.).into();
+            extent.rendered = (0., 0.).into();
+            extent.velocity = (0., 0.).into();
+        }
+        if !motion.extent.as_ref().is_some_and(|extent| extent.pending) {
+            self.motion = None;
+        }
+    }
 }
 
 impl WaylandServer {
+    /// Apply controls without resetting active transitions or replaying old ones.
+    pub fn set_animations(&mut self, settings: Animations) {
+        if self.state.animations == settings {
+            return;
+        }
+        let now = Instant::now();
+        for window in self.state.windows.values_mut() {
+            if let Some(motion) = &mut window.motion {
+                motion.set_speed(settings.speed, now);
+                if !settings.enabled && !motion.held {
+                    window.settle_motion();
+                }
+            }
+        }
+        self.state.animations = settings;
+        self.state.refresh_input_popup();
+        self.state.refresh_pointer(InputTime::now());
+    }
+
     /// Enable compositor-owned placement motion. Owners must sample it before
     /// composing a frame and request another paced frame while it remains active.
     pub fn enable_motion(&mut self) {
@@ -256,6 +335,7 @@ impl WaylandServer {
 impl State {
     pub(super) fn animate_placements(&self) -> bool {
         self.motion_enabled
+            && self.animations.enabled
             && self.rendering_active
             && self.output.is_some()
             && self.output_power.enabled()
@@ -282,6 +362,7 @@ mod tests {
             rendered: (-100., 0.).into(),
             velocity: (0., 0.).into(),
             sampled: now,
+            speed: 1.,
             held: false,
             extent: None,
         }
@@ -303,6 +384,33 @@ mod tests {
             assert!(!motion.sample(start + Duration::from_secs(2)));
         }
         assert!((samples[0].x - samples[1].x).abs() < 0.000001);
+    }
+
+    #[test]
+    fn speed_scales_travel_time_and_live_changes_preserve_momentum_and_rendered_state() {
+        let start = Instant::now();
+        let mut normal = motion(start);
+        let mut slow = motion(start);
+        slow.set_speed(0.25, start);
+        normal.sample(start + Duration::from_millis(60));
+        slow.sample(start + Duration::from_millis(240));
+        assert!((normal.rendered.x - slow.rendered.x).abs() < 0.000001);
+
+        let turn = start + Duration::from_millis(90);
+        let mut reference = motion(start);
+        reference.sample(turn);
+        let rendered = normal.rendered;
+        normal.set_speed(0.25, turn);
+        assert!((normal.offset.x - reference.offset.x).abs() < 0.000001);
+        assert!((normal.velocity.x - reference.velocity.x).abs() < 0.000001);
+        assert_eq!(normal.rendered, rendered);
+        let position = normal.offset;
+        normal.sample(turn + Duration::from_millis(1));
+        assert!(
+            normal.offset.x > position.x,
+            "retiming lost forward momentum"
+        );
+        assert!(!normal.sample(start + Duration::from_secs(10)));
     }
 
     #[test]
