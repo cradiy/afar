@@ -465,6 +465,51 @@ fn unmapping_and_output_retirement_release_reservations_and_cannot_reuse_old_map
 }
 
 #[test]
+fn a_reconnected_shell_replaces_reservations_and_exclusive_focus_without_remapping_apps() {
+    let mut server = server();
+    let (mut client, _native, _image, id) = app(&mut server);
+    let (_keyboard, keys) = keyboard::bind(&mut client, &mut server);
+    server.set_keyboard_focus(Some(&id));
+    for _ in 0..2 {
+        let mut shell = Shell::new(&mut server, ClientRole::Shell);
+        let panel = shell.layer(
+            shell::Layer::Overlay,
+            (0, 2),
+            layer::Anchor::Top | layer::Anchor::Left | layer::Anchor::Right,
+            2,
+            layer::KeyboardInteractivity::Exclusive,
+        );
+        let _buffer = panel.map(&mut shell, &mut server, (12, 2), 0xff00ff00);
+        client.sync(&mut server);
+        assert_eq!(server.output_work_area().unwrap().size, (12, 6).into());
+        assert!(server.keyboard_focus().is_none());
+        assert_eq!(
+            server.state.keyboard.current_focus().unwrap().id(),
+            shell.client.server_surface(&server, &panel.surface).id()
+        );
+        keyboard::take(&keys);
+        shell.client.disconnect(&mut server);
+        client.sync(&mut server);
+        assert_eq!(server.output_work_area().unwrap().size, (12, 8).into());
+        assert!(server.state.layers.surfaces.is_empty());
+        assert_eq!(server.keyboard_focus(), Some(&id));
+        assert!(keyboard::take(&keys).iter().any(|event| matches!(
+            event, keyboard::Event::Enter(_, held, _) if held.is_empty()
+        )));
+        keyboard::key(&mut server, 30, KeyState::Pressed, 1);
+        keyboard::key(&mut server, 30, KeyState::Released, 2);
+        client.sync(&mut server);
+        assert_eq!(
+            keyboard::take(&keys)
+                .iter()
+                .filter(|event| matches!(event, keyboard::Event::Key(30, _, _, _)))
+                .count(),
+            2
+        );
+    }
+}
+
+#[test]
 fn layer_popups_map_above_their_parent_and_retire_with_its_mapping() {
     for interactivity in [
         layer::KeyboardInteractivity::OnDemand,
