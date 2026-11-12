@@ -114,6 +114,14 @@ impl WaylandServer {
         self.state.key_filter.press == Some(press)
     }
 
+    /// Whether an intercepted physical key remains down in the active session.
+    /// Unlike an operation token, this survives ordinary focus changes.
+    pub fn keyboard_shortcut_key_held(&self, key: Keycode) -> bool {
+        self.input_active()
+            && !self.session_locked()
+            && self.state.key_filter.intercepted.contains(&key)
+    }
+
     /// The compiled physical keymap used by seat-owner bindings. Input-method
     /// replay can replace the active client keymap without changing this map.
     pub fn physical_keyboard_keymap(&self) -> smithay::input::keyboard::KeymapFile {

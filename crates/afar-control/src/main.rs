@@ -29,6 +29,10 @@ enum Command {
         #[command(subcommand)]
         operation: ConfigCommand,
     },
+    Shortcuts {
+        #[command(subcommand)]
+        operation: ShortcutCommand,
+    },
     #[command(name = "command")]
     Execute {
         #[arg(long, global = true)]
@@ -42,6 +46,20 @@ enum Command {
 enum ConfigCommand {
     Check,
     Reload,
+}
+
+#[derive(Subcommand)]
+enum ShortcutCommand {
+    Check {
+        #[arg(long)]
+        trigger: String,
+    },
+    Listen {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        trigger: String,
+    },
 }
 
 fn main() -> ExitCode {
@@ -74,6 +92,32 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Command::Config {
             operation: ConfigCommand::Reload,
         } => println!("{}", client.call("config.reload", serde_json::json!({}))?),
+        Command::Shortcuts {
+            operation: ShortcutCommand::Check { trigger },
+        } => {
+            println!(
+                "{}",
+                client.call("shortcuts.check", afar_control::json!({"trigger":trigger}))?
+            );
+        }
+        Command::Shortcuts {
+            operation: ShortcutCommand::Listen { id, trigger },
+        } => {
+            let result = client.call(
+                "shortcuts.register",
+                afar_control::json!({"id":id,"trigger":trigger}),
+            )?;
+            let mut output = io::stdout().lock();
+            writeln!(output, "{result}")?;
+            output.flush()?;
+            loop {
+                let event = client.next_shortcut_event()?;
+                let mut frame = serde_json::to_value(event)?;
+                frame.as_object_mut().unwrap().insert("v".into(), 1.into());
+                writeln!(output, "{frame}")?;
+                output.flush()?;
+            }
+        }
         Command::Watch => {
             let snapshot = client.subscribe()?;
             let mut output = io::stdout().lock();

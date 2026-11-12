@@ -69,6 +69,7 @@ impl Chord {
             Some((modifiers, name)) => (Modifiers::parse(modifiers)?, name),
             None => (Modifiers::default(), value),
         };
+        let name = if name == "Space" { "space" } else { name };
         let symbol = xkb::keysym_from_name(name, xkb::KEYSYM_NO_FLAGS).raw();
         if symbol == xkb::keysyms::KEY_NoSymbol {
             return Err(format!("unknown XKB key name {name:?}"));

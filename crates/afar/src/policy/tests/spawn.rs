@@ -120,7 +120,8 @@ fn spawn_bindings_work_without_focus_capture_argv_and_keep_inhibited_text_and_re
 use wayland_protocols::ext::session_lock::v1::client::{
     ext_session_lock_manager_v1 as lock_manager, ext_session_lock_v1 as lock_surface,
 };
-type LockGlobal = std::sync::Arc<std::sync::Mutex<Option<lock_manager::ExtSessionLockManagerV1>>>;
+pub(super) type LockGlobal =
+    std::sync::Arc<std::sync::Mutex<Option<lock_manager::ExtSessionLockManagerV1>>>;
 delegate_noop!(Probe: lock_manager::ExtSessionLockManagerV1);
 delegate_noop!(Probe: ignore lock_surface::ExtSessionLockV1);
 

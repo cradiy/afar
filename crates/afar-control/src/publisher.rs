@@ -89,6 +89,34 @@ impl Publisher {
         self.hub.borrow().subscribers > 0
     }
 
+    pub fn connection_is_live(&self, connection: u64) -> bool {
+        self.hub
+            .borrow()
+            .peers
+            .get(&connection)
+            .is_some_and(|output| !output.borrow().closed && !output.borrow().rejecting)
+    }
+
+    /// Queue an owner-specific notification without creating a desktop subscription.
+    pub fn send_to(&self, connection: u64, event: &Value) -> io::Result<()> {
+        let frame = encode(event, RESPONSE_LIMIT)?;
+        let mut hub = self.hub.borrow_mut();
+        let Some(output) = hub.peers.get(&connection).cloned() else {
+            return Ok(());
+        };
+        let mut output = output.borrow_mut();
+        if output.closed || output.rejecting {
+            return Ok(());
+        }
+        if !output.queue(frame.into()) {
+            output.closed = true;
+        }
+        hub.dirty.insert(connection);
+        drop(output);
+        drop(hub);
+        self.wake()
+    }
+
     pub fn publish(&self, event: &Value) -> io::Result<()> {
         if !self.has_subscribers() {
             return Ok(());
@@ -237,6 +265,10 @@ pub struct Responder {
 }
 
 impl Responder {
+    pub fn connection(&self) -> u64 {
+        self.connection
+    }
+
     pub fn subscribe(&mut self) -> Result<(), Failure> {
         let hub = self.publisher.hub.borrow();
         if hub

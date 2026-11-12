@@ -141,6 +141,11 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
     }
     let mut event_loop = EventLoop::<Session>::try_new()?;
     let handle = event_loop.handle();
+    let _portal = crate::portal::install(
+        &handle,
+        policy.runtime_shortcuts(),
+        policy.shortcut_settings(),
+    )?;
     let launcher = Dispatcher::new(launcher, |event, _, session: &mut Session| {
         crate::launch::complete(&session.handle, event, &session.observations)
     });
@@ -333,6 +338,12 @@ impl Session {
         request: afar_control::Request,
         responder: afar_control::Responder,
     ) -> io::Result<()> {
+        if matches!(
+            request.method.as_str(),
+            "shortcuts.register" | "shortcuts.unregister" | "shortcuts.check"
+        ) {
+            return self.policy.shortcut_request(request, responder);
+        }
         if matches!(request.method.as_str(), "config.check" | "config.reload") {
             let wayland = self.wayland.clone();
             let mut wayland = wayland.as_source_mut();

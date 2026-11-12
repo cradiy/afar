@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     fmt, fs,
     io::{self, BufRead, BufReader, Read, Write},
     os::unix::net::UnixStream,
@@ -132,10 +133,28 @@ struct EventFrame {
     data: DesktopEvent,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "event", content = "data", deny_unknown_fields)]
+pub enum ShortcutEvent {
+    #[serde(rename = "shortcut.activated")]
+    Activated { id: String, timestamp: String },
+    #[serde(rename = "shortcut.deactivated")]
+    Deactivated { id: String, timestamp: String },
+    #[serde(rename = "shortcut.revoked")]
+    Revoked { id: String, reason: String },
+}
+
+pub enum Notification {
+    Desktop(DesktopEvent),
+    Shortcut(ShortcutEvent),
+}
+
 pub struct Client {
     stream: BufReader<UnixStream>,
     next_id: u64,
     revision: Option<u64>,
+    shortcuts: bool,
+    shortcut_events: VecDeque<ShortcutEvent>,
 }
 
 impl Client {
@@ -153,6 +172,8 @@ impl Client {
             stream: BufReader::new(stream),
             next_id: 0,
             revision: None,
+            shortcuts: false,
+            shortcut_events: VecDeque::new(),
         })
     }
 
@@ -184,7 +205,7 @@ impl Client {
         let result = self.exchange(method, params, &mut event);
         self.stream
             .get_ref()
-            .set_read_timeout(if self.revision.is_some() {
+            .set_read_timeout(if self.revision.is_some() || self.shortcuts {
                 None
             } else {
                 Some(Duration::from_secs(5))
@@ -210,6 +231,21 @@ impl Client {
         let invalid = invalid_response;
         loop {
             let mut object = self.read_frame()?;
+            if object
+                .get("event")
+                .and_then(Value::as_str)
+                .is_some_and(|name| name.starts_with("shortcut."))
+            {
+                if self.shortcut_events.len() == 256 {
+                    return Err(io::Error::other(
+                        "Too many shortcut events before a control reply",
+                    )
+                    .into());
+                }
+                self.shortcut_events
+                    .push_back(Self::shortcut_event(object)?);
+                continue;
+            }
             if object.contains_key("event") {
                 event(self.event(object)?)?;
                 continue;
@@ -234,6 +270,9 @@ impl Client {
                             .and_then(Value::as_str)
                             .ok_or_else(invalid)?,
                     )?);
+                }
+                if method == "shortcuts.register" {
+                    self.shortcuts = true;
                 }
                 return Ok(result);
             }
@@ -295,6 +334,56 @@ impl Client {
         }
         self.revision = Some(revision);
         Ok(frame.data)
+    }
+
+    /// Read either notification kind when one connection uses both interfaces.
+    pub fn next_notification(&mut self) -> Result<Notification, ClientError> {
+        if let Some(event) = self.shortcut_events.pop_front() {
+            return Ok(Notification::Shortcut(event));
+        }
+        let object = self.read_frame()?;
+        if object
+            .get("event")
+            .and_then(Value::as_str)
+            .is_some_and(|event| event.starts_with("shortcut."))
+        {
+            Ok(Notification::Shortcut(Self::shortcut_event(object)?))
+        } else {
+            Ok(Notification::Desktop(self.event(object)?))
+        }
+    }
+
+    pub fn next_shortcut_event(&mut self) -> Result<ShortcutEvent, ClientError> {
+        if let Some(event) = self.shortcut_events.pop_front() {
+            return Ok(event);
+        }
+        Self::shortcut_event(self.read_frame()?)
+    }
+
+    fn shortcut_event(mut object: Map<String, Value>) -> Result<ShortcutEvent, ClientError> {
+        if object.remove("v").and_then(|v| v.as_u64()) != Some(1) {
+            return Err(invalid_response().into());
+        }
+        let event: ShortcutEvent =
+            serde_json::from_value(Value::Object(object)).map_err(|_| invalid_response())?;
+        let (id, timestamp) = match &event {
+            ShortcutEvent::Activated { id, timestamp }
+            | ShortcutEvent::Deactivated { id, timestamp } => (id, Some(timestamp)),
+            ShortcutEvent::Revoked { id, reason } if reason == "configuration_conflict" => {
+                (id, None)
+            }
+            _ => return Err(invalid_response().into()),
+        };
+        if id.is_empty() || id.len() > 128 || id.contains('\0') {
+            return Err(invalid_response().into());
+        }
+        if let Some(timestamp) = timestamp {
+            let value: u64 = timestamp.parse().map_err(|_| invalid_response())?;
+            if value.to_string() != *timestamp {
+                return Err(invalid_response().into());
+            }
+        }
+        Ok(event)
     }
 
     pub fn hello(&mut self) -> Result<Hello, ClientError> {

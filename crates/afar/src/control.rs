@@ -145,6 +145,7 @@ impl Observations {
         policy: &DesktopPolicy,
         reload: &ReloadSource,
     ) -> io::Result<()> {
+        policy.publish_shortcuts(server, &self.publisher)?;
         server.observe_desktop(|server, changes| -> io::Result<()> {
             let emit = self.publisher.has_subscribers();
             let mut events = Vec::new();

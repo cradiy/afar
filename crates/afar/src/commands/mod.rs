@@ -125,6 +125,10 @@ pub(super) enum Shortcut {
 #[derive(Clone)]
 pub(super) enum Invocation {
     Spawn(std::sync::Arc<[String]>),
+    Global {
+        binding: crate::global_shortcuts::BindingId,
+        key: Keycode,
+    },
     Window {
         operation: Shortcut,
         target: WindowId,
@@ -142,6 +146,7 @@ pub(super) enum Invocation {
 }
 
 pub(super) struct Shortcuts {
+    pub globals: Rc<RefCell<crate::global_shortcuts::Registry>>,
     pending: Rc<RefCell<VecDeque<Invocation>>>,
     repeat: repeat::Repeat,
     switching: Rc<Cell<bool>>,
@@ -155,6 +160,7 @@ impl Shortcuts {
         settings: Rc<RefCell<Settings>>,
     ) -> io::Result<Self> {
         let mut shortcuts = Self {
+            globals: Rc::new(RefCell::new(crate::global_shortcuts::Registry::default())),
             pending: Rc::new(RefCell::new(VecDeque::new())),
             repeat: repeat::Repeat::new()?,
             switching: Rc::new(Cell::new(false)),
@@ -170,6 +176,7 @@ impl Shortcuts {
         let active_switch = self.switching.clone();
         let switch_modifiers = self.switch_modifiers.clone();
         let settings = self.settings.clone();
+        let globals = self.globals.clone();
         server.set_keyboard_filter(move |mods, symbol, target, inhibited, owned_operation| {
             let settings = settings.borrow();
             if owned_operation.is_some() {
@@ -210,16 +217,23 @@ impl Shortcuts {
                 return KeyboardAction::Consume;
             }
             let first = Chord::current(mods, 0);
-            if !settings
+            let configured_modifiers = settings
                 .bindings
                 .range(first..)
                 .next()
-                .is_some_and(|(chord, _)| chord.modifiers == first.modifiers)
-            {
+                .is_some_and(|(chord, _)| chord.modifiers == first.modifiers);
+            if !configured_modifiers && globals.borrow().is_empty() {
                 return KeyboardAction::Forward;
             }
             let chord = Chord::current(mods, binding_sym(&symbol));
             let Some(action) = settings.bindings.get(&chord) else {
+                if !inhibited && let Some(binding) = globals.borrow().find(&chord) {
+                    captured.borrow_mut().push_back(Invocation::Global {
+                        binding,
+                        key: symbol.raw_code(),
+                    });
+                    return KeyboardAction::Consume;
+                }
                 return KeyboardAction::Forward;
             };
             if *action == Action::ToggleInhibition {

@@ -10,12 +10,16 @@ mod config;
 #[path = "../src/control.rs"]
 #[allow(dead_code)]
 mod control;
+#[path = "../src/global_shortcuts.rs"]
+mod global_shortcuts;
 #[path = "../src/launch/mod.rs"]
 #[allow(dead_code, unused_imports)]
 mod launch;
 #[path = "../src/policy/mod.rs"]
 #[allow(dead_code, unused_imports)]
 mod policy;
+#[path = "../src/portal/mod.rs"]
+mod portal;
 #[path = "../src/startup.rs"]
 mod startup;
 

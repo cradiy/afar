@@ -30,6 +30,10 @@ kdl.workspace = true
 log.workspace = true
 nix.workspace = true
 env_logger.workspace = true
+zbus.workspace = true
+async-channel.workspace = true
+async-lock.workspace = true
+futures-lite.workspace = true
 
 [dev-dependencies]
 afar-protocols = { workspace = true, features = ["client"] }

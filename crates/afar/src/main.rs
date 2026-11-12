@@ -7,8 +7,10 @@ mod config;
 mod control;
 mod cursor;
 mod direct;
+mod global_shortcuts;
 mod launch;
 mod policy;
+mod portal;
 mod session;
 mod startup;
 

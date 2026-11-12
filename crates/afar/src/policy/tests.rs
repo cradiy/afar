@@ -47,6 +47,7 @@ mod configuration;
 mod control;
 mod control_reload;
 mod dialog;
+mod global_shortcuts;
 mod isolation;
 mod keyboard_layout;
 mod keyboard_operation;

@@ -48,6 +48,35 @@ pub(super) struct DesktopPolicy {
 }
 
 impl DesktopPolicy {
+    pub fn shortcut_settings(&self) -> Rc<RefCell<Settings>> {
+        self.settings.clone()
+    }
+
+    pub fn runtime_shortcuts(&self) -> Rc<RefCell<crate::global_shortcuts::Registry>> {
+        self.shortcuts.globals.clone()
+    }
+
+    pub fn shortcut_request(
+        &self,
+        request: afar_control::Request,
+        responder: afar_control::Responder,
+    ) -> io::Result<()> {
+        self.shortcuts
+            .globals
+            .borrow_mut()
+            .request(request, responder, &self.settings.borrow())
+    }
+
+    pub fn publish_shortcuts(
+        &self,
+        server: &WaylandServer,
+        publisher: &afar_control::Publisher,
+    ) -> io::Result<()> {
+        self.shortcuts
+            .globals
+            .borrow_mut()
+            .flush(server, &self.settings.borrow(), publisher)
+    }
     pub fn new(server: &mut WaylandServer, settings: Settings) -> io::Result<Self> {
         server.set_animations(settings.animations);
         server.set_appearance(settings.appearance);
@@ -531,6 +560,13 @@ impl DesktopPolicy {
         changed |= self.apply_configuration(server)?;
         while let Some(invocation) = self.shortcuts.next(server)? {
             let (operation, target) = match invocation {
+                commands::Invocation::Global { binding, key } => {
+                    self.shortcuts
+                        .globals
+                        .borrow_mut()
+                        .activate(binding, key, server);
+                    continue;
+                }
                 commands::Invocation::Spawn(argv) => {
                     match Self::prepare_spawn(server, argv, false) {
                         Ok(argv) if self.spawns.len() < crate::launch::REQUEST_LIMIT => {
