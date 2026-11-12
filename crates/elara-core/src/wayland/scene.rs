@@ -844,6 +844,11 @@ impl State {
 
     pub(super) fn place_window_geometry(&mut self, id: &WindowId, location: Point<i32, Logical>) {
         self.supersede_interaction(id);
+        self.windows
+            .get_mut(&id.surface)
+            .unwrap()
+            .floating
+            .position_recovered = false;
         let animate = self.animate_placements();
         let previous = self.windows[&id.surface].location;
         self.place_arranged_window_geometry(id, location);

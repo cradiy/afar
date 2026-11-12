@@ -475,6 +475,13 @@ impl State {
                 )
             });
         let geometry = window.geometry().unwrap();
+        let previous_size = window.floating.committed_size.replace(geometry.size);
+        if window.floating_override
+            && window.mode.applied == WindowMode::Normal
+            && previous_size != Some(geometry.size)
+        {
+            self.placement_update = true;
+        }
         if !tiled
             && !maximized
             && !fullscreen

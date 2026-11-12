@@ -425,7 +425,7 @@ fn defer_mode_transitions(view: &LayoutView<'_>, placements: &mut Vec<WindowPlac
                     window.tiled_geometry().is_some() && window.is_changing_mode()
                 })
             }
-            WindowPlacement::Floating { .. } => false,
+            WindowPlacement::Floating { .. } | WindowPlacement::RecoverFloating { .. } => false,
         };
         waiting |= deferred;
         !deferred

@@ -37,6 +37,10 @@ impl LayoutView<'_> {
 }
 
 pub enum WindowPlacement {
+    RecoverFloating {
+        target: WindowMapping,
+        location: Point<i32, Logical>,
+    },
     Floating {
         target: WindowMapping,
         location: Point<i32, Logical>,
@@ -70,7 +74,8 @@ pub enum WindowPlacement {
 impl WindowPlacement {
     fn target(&self) -> &WindowMapping {
         match self {
-            Self::Floating { target, .. }
+            Self::RecoverFloating { target, .. }
+            | Self::Floating { target, .. }
             | Self::Tiled { target, .. }
             | Self::Scrolling { target, .. }
             | Self::JoinTiled { target, .. }
@@ -92,6 +97,8 @@ pub(super) struct TiledPlacement {
 pub(super) struct FloatingState {
     pub(super) user_size: Option<Size<i32, Logical>>,
     pub(super) natural_size: Option<Size<i32, Logical>>,
+    pub(super) position_recovered: bool,
+    pub(super) committed_size: Option<Size<i32, Logical>>,
     pub(super) location: Option<Point<i32, Logical>>,
 }
 
@@ -108,6 +115,15 @@ impl Window {
 
     pub fn floating_restore_location(&self) -> Option<Point<i32, Logical>> {
         self.floating.location
+    }
+    /// Position intent for reachability correction. A temporary correction must
+    /// not replace the user's floating anchor when client geometry changes again.
+    pub fn floating_recovery_location(&self) -> Option<Point<i32, Logical>> {
+        if self.floating.position_recovered {
+            self.floating.location
+        } else {
+            self.location
+        }
     }
     pub fn scrolling_origin(&self) -> Option<Point<i32, Logical>> {
         self.tiled.and_then(|tiled| tiled.mode_origin)
@@ -187,6 +203,7 @@ struct CheckedPlacement {
     normal: Option<Rectangle<i32, Logical>>,
     moved: bool,
     inserted: bool,
+    recovery: bool,
     size_base: Option<Size<i32, Logical>>,
 }
 
@@ -346,7 +363,9 @@ impl WaylandServer {
             }
             let constraint_floating = match placement {
                 WindowPlacement::ConstraintFloating { .. } => true,
-                WindowPlacement::Floating { .. } => window.constraint_floating,
+                WindowPlacement::Floating { .. } | WindowPlacement::RecoverFloating { .. } => {
+                    window.constraint_floating
+                }
                 _ => false,
             };
             let floating_override = match placement {
@@ -356,7 +375,12 @@ impl WaylandServer {
             };
             let mut normal = None;
             let (location, size, tiled) = match placement {
-                WindowPlacement::Floating { location, size, .. } => {
+                WindowPlacement::Floating { location, .. }
+                | WindowPlacement::RecoverFloating { location, .. } => {
+                    let size = match placement {
+                        WindowPlacement::Floating { size, .. } => *size,
+                        _ => None,
+                    };
                     if window.tiled.is_some()
                         || (window.location().is_some() && !window.accepts_normal_operation())
                     {
@@ -365,7 +389,7 @@ impl WaylandServer {
                     if window.location() != Some(*location) && window.is_resizing() {
                         return Err(OperationError::Busy.into());
                     }
-                    (*location, *size, None)
+                    (*location, size, None)
                 }
                 WindowPlacement::Tiled { geometry, .. }
                 | WindowPlacement::Scrolling { geometry, .. }
@@ -438,8 +462,10 @@ impl WaylandServer {
                     }
                 }
             };
-            if matches!(placement, WindowPlacement::Floating { .. })
-                && window.location().is_some()
+            if matches!(
+                placement,
+                WindowPlacement::Floating { .. } | WindowPlacement::RecoverFloating { .. }
+            ) && window.location().is_some()
                 && window.is_minimized()
             {
                 return Err(OperationError::BlockedTarget.into());
@@ -496,6 +522,7 @@ impl WaylandServer {
                 normal,
                 moved: moving != Some(window.id()) && window.location() != Some(location),
                 inserted: window.location().is_none(),
+                recovery: matches!(placement, WindowPlacement::RecoverFloating { .. }),
                 size_base,
             });
         }
@@ -513,12 +540,15 @@ impl WaylandServer {
                 let window = self.state.windows.get_mut(&id.surface).unwrap();
                 if window.tiled.is_none()
                     && checked.tiled.is_some()
+                    // Automatic bounds correction is not a user-selected anchor.
+                    && !window.floating.position_recovered
                     && (window.floating.location.is_some() || window.floating.user_size.is_some())
                 {
                     window.floating.location = window.normal_geometry().map(|rect| rect.loc);
                 }
                 if checked.floating_override && !window.floating_override {
                     window.floating.location = checked.normal.map(|rect| rect.loc);
+                    window.floating.position_recovered = false;
                 }
                 window.tiled = checked.tiled;
                 window.constraint_floating = checked.constraint_floating;
@@ -529,6 +559,16 @@ impl WaylandServer {
                 applied = true;
             }
             if checked.moved {
+                if checked.recovery {
+                    let window = self.state.windows.get_mut(&id.surface).unwrap();
+                    if window.floating_override {
+                        if !window.floating.position_recovered {
+                            window.floating.location =
+                                window.normal_geometry().map(|geometry| geometry.loc);
+                        }
+                        window.floating.position_recovered = true;
+                    }
+                }
                 let previous = self.state.windows[&id.surface].location;
                 self.state.place_arranged_window_geometry(
                     id,

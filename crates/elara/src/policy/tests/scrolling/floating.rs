@@ -355,3 +355,97 @@ fn oversized_startup_geometry_uses_the_screen_proportions_for_the_first_float() 
     chord(&mut server, &mut policy, &[125, 47]);
     commit_float(&mut client, &mut server, &window, (2000, 1400));
 }
+
+#[test]
+fn pending_float_resize_keeps_its_requested_position_through_recovery_and_client_size_changes() {
+    for kind in [
+        crate::config::LayoutKind::Scrolling,
+        crate::config::LayoutKind::MasterStack,
+    ] {
+        let mut server = WaylandServer::new().unwrap();
+        let mut settings = rules(600, 300);
+        settings.layout.selected = kind;
+        let mut policy = DesktopPolicy::new(&mut server, settings).unwrap();
+        output(&mut server, (1000, 600), 1.);
+        let mut client = Client::new(&mut server);
+        let window = client.window_with(&mut server, (320, 200), |top| {
+            top.set_app_id("test.float".into())
+        });
+        policy.reconcile_windows(&mut server, true);
+        settle(&mut client, &mut server, &[&window]);
+        if kind == crate::config::LayoutKind::Scrolling {
+            chord(&mut server, &mut policy, &[125, 33]);
+            settle(&mut client, &mut server, &[&window]);
+        }
+        server.enable_motion();
+        chord(&mut server, &mut policy, &[125, 47]);
+        let expected = (200, 150).into();
+        assert_eq!(
+            server.window(&window.id).unwrap().location(),
+            Some(expected)
+        );
+        // Production runs recovery before the client can replace its large tiled buffer.
+        policy.recover_windows(&mut server);
+        assert_eq!(
+            server.window(&window.id).unwrap().location(),
+            Some(expected),
+            "recovery clamped the new floating placement against the old tiled buffer"
+        );
+        client.sync(&mut server); // A configure ack still is not a new buffer commit.
+        window.surface.commit(); // A metadata-only commit may precede the resized buffer.
+        client.sync(&mut server);
+        policy.reconcile_windows(&mut server, true);
+        assert_eq!(
+            server
+                .window(&window.id)
+                .unwrap()
+                .floating_restore_location(),
+            Some(expected)
+        );
+        server.take_placement_update();
+        client.commit(&mut server, &window.surface, (750, 500));
+        assert!(
+            server.take_placement_update(),
+            "a later client buffer did not wake position recovery"
+        );
+        policy.reconcile_windows(&mut server, true);
+        assert_eq!(
+            server.window(&window.id).unwrap().location(),
+            Some((200, 100).into()),
+            "recovery retired before the client's actual floating size was known"
+        );
+        server.take_placement_update();
+        window.surface.commit();
+        client.sync(&mut server);
+        assert!(
+            !server.take_placement_update(),
+            "unchanged commits continuously scheduled layout recovery"
+        );
+        chord(&mut server, &mut policy, &[125, 47]);
+        settle(&mut client, &mut server, &[&window]);
+        chord(&mut server, &mut policy, &[125, 47]);
+        policy.recover_windows(&mut server);
+        assert_eq!(
+            server.window(&window.id).unwrap().location(),
+            Some(expected),
+            "retiling replaced floating history with a tile-sized clamp"
+        );
+        commit_float(&mut client, &mut server, &window, (600, 300));
+        policy.recover_windows(&mut server);
+        assert_eq!(
+            server.window(&window.id).unwrap().location(),
+            Some(expected)
+        );
+        server.place_window(&window.id, (80, 90).into());
+        chord(&mut server, &mut policy, &[125, 47]);
+        settle(&mut client, &mut server, &[&window]);
+        chord(&mut server, &mut policy, &[125, 47]);
+        commit_float(&mut client, &mut server, &window, (600, 300));
+        policy.reconcile_windows(&mut server, true);
+        assert_eq!(
+            server.window(&window.id).unwrap().location(),
+            Some((80, 90).into()),
+            "a user move must replace the previous floating anchor"
+        );
+    }
+}

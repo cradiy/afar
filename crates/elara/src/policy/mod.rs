@@ -258,6 +258,15 @@ impl DesktopPolicy {
                     .is_some_and(|window| window.is_mapped() && window.location().is_some())
             });
         }
+        for window in server.mapped_windows().filter(|window| {
+            window.has_floating_override()
+                && window.parent().is_none()
+                && window.location().is_some()
+        }) {
+            if !self.recovery.contains(window.id()) {
+                self.recovery.push(window.id().clone());
+            }
+        }
         self.recover_windows(server);
         if active && !server.has_keyboard_focus() {
             let candidates: Vec<_> = server
@@ -331,16 +340,17 @@ impl DesktopPolicy {
                     continue;
                 }
                 let current = window.location().unwrap();
+                let requested = window.floating_recovery_location().unwrap();
                 let position = reachable_position(
                     bounds,
                     window.geometry().unwrap().size,
-                    (i64::from(current.x), i64::from(current.y)).into(),
+                    (i64::from(requested.x), i64::from(requested.y)).into(),
                 );
                 if position != current {
-                    placements.push(WindowPlacement::Floating {
+                    log::info!(target: "elara::layout", "Floating position recovery target={id:?} requested={requested:?} committed_size={:?} current={current:?} corrected={position:?}", window.geometry().unwrap().size);
+                    placements.push(WindowPlacement::RecoverFloating {
                         target: window.mapping().unwrap(),
                         location: position,
-                        size: None,
                     });
                 }
                 completed.insert(id.clone());

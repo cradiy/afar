@@ -703,6 +703,12 @@ impl State {
         {
             motion.release();
         }
+        if interaction.edges.is_none()
+            && let Some(window) = self.windows.get_mut(&interaction.window.surface)
+            && window.location != Some(interaction.initial.loc)
+        {
+            window.floating.position_recovered = false;
+        }
         self.clear_move_preview();
         log::info!(target: "elara::interaction", "Operation finished target={:?} last_motion={:?}", interaction.window, interaction.last_motion);
         if let Some(mut resize) = interaction.layout_resize {
@@ -792,6 +798,7 @@ impl State {
         if finished {
             if size_changed {
                 window.floating.user_size = Some(size);
+                window.floating.position_recovered = false;
             }
             window.resize = None;
             self.placement_update = true;
