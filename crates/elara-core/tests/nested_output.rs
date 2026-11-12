@@ -55,6 +55,8 @@ mod appearance;
 mod data_device;
 #[path = "nested_output/dmabuf.rs"]
 mod dmabuf;
+#[path = "nested_output/framebuffer.rs"]
+mod framebuffer;
 #[path = "nested_output/input_method.rs"]
 mod input_method;
 #[path = "nested_output/interaction.rs"]
@@ -642,6 +644,10 @@ fn main() {
         host_cursor_visible: true,
     };
     event_loop.dispatch(Duration::ZERO, &mut runtime).unwrap();
+    if std::env::var_os("ELARA_TEST_FRAMEBUFFER_ONLY").is_some() {
+        framebuffer::check(&mut runtime.output);
+        return;
+    }
     let mut server = WaylandServer::new().unwrap();
     let geometry = runtime.output.geometry();
     server.publish_output(
@@ -1332,6 +1338,7 @@ fn main() {
     runtime.wayland.take();
     drop(event_loop);
     drop(dispatcher);
+    framebuffer::check(&mut runtime.output);
     drop(runtime);
     println!(
         "passed: pointer routing, grabs, scroll and cursor pixels, keyboard seat, explicit focus, activation and key cleanup, managed two-client placement, stacking and hit targets, xdg-shell toplevel handshake, remap and close, SHM GPU pixels, targeted renderer cache eviction, offscreen buffer-age preservation, single-frame admission, asynchronous completion, host resize while in flight, failed-draw recovery, callback snapshot pacing, idle, injected zero-size suspend/resume and close, protocol-driven redraw and teardown"
