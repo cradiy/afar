@@ -241,10 +241,4 @@ impl State {
             self.finish_interaction();
         }
     }
-
-    pub(in super::super) fn cancel_keyboard_window_interaction(&mut self, time: InputTime) {
-        if self.keyboard_window_interaction().is_some() {
-            self.cancel_window_interaction(time);
-        }
-    }
 }

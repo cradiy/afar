@@ -154,6 +154,44 @@ fn leaving_the_edge_stops_wakeups_and_escape_restores_the_original_centered_view
 }
 
 #[test]
+fn seat_pause_retires_edge_scroll_and_does_not_insert_a_cancelled_drag_on_resume() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let windows: Vec<_> = (0..4)
+        .map(|_| client.window(&mut server, (100, 80)))
+        .collect();
+    let all: Vec<_> = windows.iter().collect();
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &all);
+    chord(&mut server, &mut policy, &[125, 46]);
+    let original: Vec<_> = all.iter().map(|window| slot(&server, window)).collect();
+    begin(&mut server, &mut policy, &windows[3]);
+    server.pointer_motion((1., 300.).into(), InputTime::now());
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    tick(&mut server, &mut policy);
+    assert_ne!(slot(&server, &windows[0]), original[0]);
+    server.set_input_active(false);
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    assert!(!server.window_interacting() && !server.pointer_grabbed());
+    assert!(!ready(&policy, Duration::from_millis(100)));
+    server.set_input_active(true);
+    server.activate_window(&windows[3].id);
+    server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    policy.recover_windows(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(
+        all.iter()
+            .map(|window| slot(&server, window))
+            .collect::<Vec<_>>(),
+        original
+    );
+    assert!(!ready(&policy, Duration::from_millis(100)));
+}
+
+#[test]
 fn output_removal_cancels_the_pan_timer_and_republishing_an_output_keeps_windows_reachable() {
     let mut server = WaylandServer::new().unwrap();
     let mut policy = DesktopPolicy::new(&mut server, unpadded_settings()).unwrap();

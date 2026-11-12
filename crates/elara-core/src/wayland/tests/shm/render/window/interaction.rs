@@ -18,6 +18,7 @@ mod owner;
 mod pan;
 mod preview;
 mod restore;
+mod suspension;
 mod touch;
 
 fn motion(server: &mut WaylandServer, x: f64, y: f64) {
