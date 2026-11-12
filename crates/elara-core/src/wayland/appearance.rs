@@ -51,7 +51,7 @@ impl Window {
                 .is_some_and(|surface| surface.is_override_redirect()))
         .then(|| {
             Rectangle::new(
-                self.location().unwrap().to_f64(),
+                self.visual_location(),
                 self.geometry().unwrap().size.to_f64(),
             )
         })

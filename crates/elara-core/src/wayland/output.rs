@@ -269,6 +269,7 @@ impl WaylandServer {
             return false;
         }
         self.state.prepare_output_input(previous, configuration);
+        self.state.finish_motion();
         let output = self.state.output.as_mut().unwrap();
         let mode = (previous.mode() != configuration.mode()).then(|| configuration.mode());
         if let Some(mode) = mode {
@@ -327,6 +328,7 @@ impl WaylandServer {
     /// Retires output membership and the global. Constrained windows return to
     /// their saved floating placement; their pending restore size still needs a commit.
     pub fn remove_output(&mut self) -> bool {
+        self.state.finish_motion();
         self.state.move_drop = None;
         self.state
             .cancel_window_interaction(smithay::backend::input::InputTime::now());

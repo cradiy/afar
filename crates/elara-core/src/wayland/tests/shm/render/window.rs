@@ -24,6 +24,7 @@ mod layer;
 mod layout;
 mod minimize;
 mod mode;
+mod motion;
 mod output;
 mod owner_resize;
 mod placement;

@@ -502,6 +502,9 @@ impl WaylandServer {
         let mut applied = false;
         let mut resized = false;
         let mut inserted = false;
+        let motion_enabled = self.state.animate_placements();
+        let animate = motion_enabled && moving.is_none() && resizing.is_none();
+        let now = std::time::Instant::now();
         for checked in &checked {
             let id = checked.target.id();
             if checked.layout_changed {
@@ -525,10 +528,23 @@ impl WaylandServer {
                 applied = true;
             }
             if checked.moved {
+                let previous = self.state.windows[&id.surface].location;
                 self.state.place_arranged_window_geometry(
                     id,
                     checked.normal.map_or(checked.location, |normal| normal.loc),
                 );
+                let window = self.state.windows.get_mut(&id.surface).unwrap();
+                if (animate
+                    || window
+                        .motion
+                        .as_ref()
+                        .is_some_and(super::motion::Motion::is_held))
+                    && let Some(previous) = previous
+                {
+                    window.animate_from(previous, now);
+                } else if !motion_enabled {
+                    window.motion = None;
+                }
                 applied = true;
                 inserted |= checked.inserted;
             }

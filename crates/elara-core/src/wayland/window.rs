@@ -62,6 +62,7 @@ pub struct Window {
     pub(super) mapping_order: u64,
     pub(super) parent: Option<WindowId>,
     pub(super) location: Option<Point<i32, Logical>>,
+    pub(super) motion: Option<super::motion::Motion>,
     pub(super) resize: Option<super::interaction::Resize>,
     pub(super) owner_resize: Option<super::owner_resize::OwnerResize>,
     pub(super) mode: super::window_mode::ModeState,
@@ -448,6 +449,7 @@ impl State {
                 manager.toplevel_unmapped(native);
             }
             window.location = None;
+            window.motion = None;
             window.resize = None;
             window.owner_resize = None;
             window.mode = Default::default();
@@ -504,6 +506,7 @@ impl XdgShellHandler for State {
                 mapping_order: 0,
                 parent: None,
                 location: None,
+                motion: None,
                 resize: None,
                 owner_resize: None,
                 mode: Default::default(),

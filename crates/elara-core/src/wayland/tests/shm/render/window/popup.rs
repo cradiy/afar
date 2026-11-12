@@ -249,6 +249,43 @@ fn configures(log: &Log) -> usize {
 }
 
 #[test]
+fn popup_pixels_and_input_follow_the_animated_parent_without_reconfiguring_the_popup() {
+    let mut server = server();
+    let mut client = TestClient::connect(&mut server);
+    let log = Log::default();
+    let (parent, _image, id) = make_parent(&mut client, &mut server, &log, (0, 1));
+    let positioner = positioner(&client, (2, 1), (0, 0), false);
+    let popup = Pop::new(&client, &parent.xdg, &positioner, &log);
+    let white = solid(&client, (2, 1), 0xffffffff);
+    popup.map(&mut client, &mut server, &white);
+    let pid = popup.id(&client, &server);
+    let initial = server.popup_location(&pid).unwrap();
+    let configurations = configures(&log);
+    server.enable_motion();
+    server.place_window(&id, (4, 1).into());
+    assert_eq!(server.popup_location(&pid).unwrap(), initial);
+    server.advance_motion(std::time::Instant::now() + Duration::from_millis(60));
+    let origin = server.window(&id).unwrap().surface_origin();
+    let position = server.popup_location(&pid).unwrap();
+    assert!((position.x - initial.x - origin.x).abs() < 0.001);
+    let hit = server
+        .window_under(position + smithay::utils::Point::from((0.5, 0.5)))
+        .unwrap();
+    assert_eq!(
+        hit.surface,
+        server.popup(&pid).unwrap().surface_id().clone()
+    );
+    let mut canvas = scene::Canvas::new((12, 6), (0, 0), 1.);
+    let pixels = canvas.draw(&server).0;
+    assert_eq!(
+        pixels[position.y.round() as usize * 12 + position.x.round() as usize],
+        0xffffffff
+    );
+    client.sync(&mut server);
+    assert_eq!(configures(&log), configurations);
+}
+
+#[test]
 fn popup_handshake_scene_coordinates_and_group_stacking_share_the_pointer_target() {
     let mut server = server();
     let mut client = TestClient::connect(&mut server);

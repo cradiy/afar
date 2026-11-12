@@ -790,7 +790,7 @@ fn pointer_press(
         0x110 => None,
         0x111 => {
             let window = server.window(&target).unwrap();
-            let point = point - window.location().unwrap().to_f64();
+            let point = point - window.displayed_location().unwrap();
             let size = window.geometry().unwrap().size;
             if let Some(slot) = window.tiled_geometry() {
                 let Some(area) = layout.area(server.output_work_area().unwrap()) else {

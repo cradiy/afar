@@ -212,6 +212,7 @@ mod session {
                     callbacks: vec![callbacks],
                     visibility: None,
                     submitted: true,
+                    animating: false,
                 },
             )
             .unwrap();

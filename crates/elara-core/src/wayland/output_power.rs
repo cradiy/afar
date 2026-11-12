@@ -205,6 +205,9 @@ impl Dispatch2<control::ZwlrOutputPowerV1, State> for Control {
                     }
                 };
                 state.output_power.enabled = enabled;
+                if !enabled {
+                    state.finish_motion();
+                }
                 state.output_power.pending = true;
                 state.refresh_window_suspensions();
                 state.refresh_output_captures();

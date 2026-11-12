@@ -61,6 +61,7 @@ mod keyboard;
 mod layer;
 mod layout;
 mod minimize;
+mod motion;
 mod observation;
 mod operation;
 mod output;
@@ -218,6 +219,7 @@ impl WaylandServer {
             _single_pixel: SinglePixelBufferState::new::<State>(&display.handle()),
             _alpha_modifier: AlphaModifierState::new::<State>(&display.handle()),
             rendering_active: true,
+            motion_enabled: false,
             xwayland_shell: None,
             xwm: None,
             x11_keys: None,
@@ -514,6 +516,7 @@ struct State {
     _single_pixel: SinglePixelBufferState,
     _alpha_modifier: AlphaModifierState,
     rendering_active: bool,
+    motion_enabled: bool,
     xdg_shell: XdgShellState,
     _decorations: smithay::wayland::shell::xdg::decoration::XdgDecorationState,
     foreign_toplevels: foreign_toplevel::Toplevels,

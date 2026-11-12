@@ -30,6 +30,12 @@ struct Saved {
     centered: Option<Centered>,
 }
 
+fn displayed_slot(window: &Window) -> Option<Rectangle<f64, Logical>> {
+    let mut slot = window.tiled_geometry()?.to_f64();
+    slot.loc += window.displayed_location()? - window.location()?.to_f64();
+    Some(slot)
+}
+
 impl Scrolling {
     fn target_at(
         &self,
@@ -64,7 +70,7 @@ impl Scrolling {
         {
             return None;
         }
-        if source.tiled_geometry()?.to_f64().contains(location) {
+        if displayed_slot(source)?.contains(location) {
             return None;
         }
         let (window, rect) = self
@@ -79,7 +85,7 @@ impl Scrolling {
                     && !window.is_changing_mode()
                     && !window.has_floating_override()
             })
-            .filter_map(|window| window.tiled_geometry().map(|rect| (window, rect.to_f64())))
+            .filter_map(|window| displayed_slot(window).map(|rect| (window, rect)))
             .min_by(|(_, a), (_, b)| {
                 let distance = |rect: &Rectangle<f64, Logical>| {
                     let dx = location.x - location.x.clamp(rect.loc.x, rect.loc.x + rect.size.w);

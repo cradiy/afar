@@ -177,6 +177,13 @@ impl Window {
         self.location
     }
 
+    /// Position in the latest sampled scene, including compositor motion.
+    /// Pointer policies use this; logical layout and control state use location.
+    pub fn displayed_location(&self) -> Option<Point<f64, Logical>> {
+        self.location
+            .map(|location| location.to_f64() + self.motion_offset())
+    }
+
     /// Committed geometry clamped to the mapped surface tree's bounds, or the
     /// full bounds when the client has not supplied an intersecting hint.
     pub fn geometry(&self) -> Option<Rectangle<i32, Logical>> {
@@ -190,9 +197,7 @@ impl Window {
     }
 
     pub(super) fn surface_origin(&self) -> Point<f64, Logical> {
-        self.location
-            .expect("scene window has a placement")
-            .to_f64()
+        self.visual_location()
             - self
                 .geometry()
                 .expect("scene window is mapped")
@@ -550,6 +555,7 @@ impl State {
                 if let Some(origin) = window.tiled.and_then(|tile| tile.mode_origin) {
                     area.loc = origin.to_f64();
                 }
+                area.loc += window.motion_offset();
                 visit(SceneNode::Backdrop {
                     buffer,
                     area,
@@ -656,8 +662,8 @@ impl State {
                 .windows
                 .get(&id.surface)
                 .filter(|window| window.id == *id && window.mapped && !window.is_minimized())
-                .and_then(|window| window.location)
-                .map(|location| location.to_f64()),
+                .filter(|window| window.location.is_some())
+                .map(Window::visual_location),
             SceneOwner::Layer(id) => self
                 .layer(id)
                 .filter(|layer| layer.mapped)
@@ -696,7 +702,15 @@ impl State {
 
     pub(super) fn place_window_geometry(&mut self, id: &WindowId, location: Point<i32, Logical>) {
         self.supersede_interaction(id);
+        let animate = self.animate_placements();
+        let previous = self.windows[&id.surface].location;
         self.place_arranged_window_geometry(id, location);
+        let window = self.windows.get_mut(&id.surface).unwrap();
+        if animate && let Some(previous) = previous {
+            window.animate_from(previous, std::time::Instant::now());
+        } else {
+            window.motion = None;
+        }
     }
 
     pub(super) fn place_arranged_window_geometry(

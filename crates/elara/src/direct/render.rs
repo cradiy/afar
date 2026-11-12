@@ -94,6 +94,7 @@ impl Session {
                     .map_err(|error| error.error)?,
             );
         }
+        server.flush()?;
         Ok(())
     }
 }

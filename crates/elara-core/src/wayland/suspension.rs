@@ -11,6 +11,9 @@ impl WaylandServer {
             return;
         }
         self.state.rendering_active = active;
+        if !active {
+            self.state.finish_motion();
+        }
         self.state.refresh_window_suspensions();
         self.state.refresh_output_captures();
         self.state.output_update = true;

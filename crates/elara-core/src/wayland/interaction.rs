@@ -362,6 +362,21 @@ impl State {
         mut interaction: Interaction,
         pointer_start: Option<GrabStartData<Self>>,
     ) {
+        let window = self.windows.get_mut(&interaction.window.surface).unwrap();
+        if interaction.edges.is_some() && window.tiled.is_some() {
+            if let Some(motion) = &mut window.motion {
+                motion.hold();
+            }
+        } else if window.motion.is_some() {
+            let location = window.visual_location().to_i32_round();
+            window.motion = None;
+            if window.mode() == super::WindowMode::Normal {
+                window.place_mode(location);
+            } else {
+                window.location = Some(location);
+            }
+            interaction.initial.loc = location;
+        }
         let serial = interaction.serial;
         self.move_drop = None;
         self.clear_move_preview();
@@ -676,6 +691,11 @@ impl State {
         let Some(interaction) = self.interaction.take() else {
             return;
         };
+        if let Some(window) = self.windows.get_mut(&interaction.window.surface)
+            && let Some(motion) = &mut window.motion
+        {
+            motion.release();
+        }
         self.clear_move_preview();
         log::info!(target: "elara::interaction", "Operation finished target={:?} last_motion={:?}", interaction.window, interaction.last_motion);
         if let Some(mut resize) = interaction.layout_resize {

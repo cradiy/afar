@@ -29,6 +29,87 @@ fn release(server: &mut WaylandServer, policy: &mut DesktopPolicy) {
 }
 
 #[test]
+fn resizing_a_moving_tile_holds_its_displayed_anchor_until_release() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, settings()).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (100, 80));
+    let b = client.window(&mut server, (100, 80));
+    let c = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&a, &b, &c]);
+    server.enable_motion();
+    chord(&mut server, &mut policy, &[125, 46]);
+    let visible = server.window(&b.id).unwrap().displayed_location().unwrap();
+    server.pointer_motion(
+        visible + smithay::utils::Point::from((200., 300.)),
+        InputTime::now(),
+    );
+    server.keyboard_key(Keycode::new(125 + 8), KeyState::Pressed, InputTime::now());
+    assert!(pointer::press(&mut server, &policy, 0x111));
+    server.keyboard_key(Keycode::new(125 + 8), KeyState::Released, InputTime::now());
+    server.pointer_motion(
+        visible + smithay::utils::Point::from((240., 300.)),
+        InputTime::now(),
+    );
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    settle(&mut client, &mut server, &[&a, &b, &c]);
+    assert_eq!(slot(&server, &b).size.w, 288);
+    assert_eq!(
+        server.window(&b.id).unwrap().displayed_location().unwrap(),
+        visible
+    );
+    server.advance_motion(Instant::now() + Duration::from_secs(1));
+    assert_eq!(
+        server.window(&b.id).unwrap().displayed_location().unwrap(),
+        visible
+    );
+    server.pointer_button(0x111, ButtonState::Released, InputTime::now());
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    policy.reconcile_windows(&mut server, true);
+    assert!(!server.advance_motion(Instant::now() + Duration::from_secs(1)));
+    assert_eq!(
+        server.window(&b.id).unwrap().displayed_location().unwrap(),
+        server.window(&b.id).unwrap().location().unwrap().to_f64()
+    );
+}
+
+#[test]
+fn dropping_onto_a_moving_column_uses_its_displayed_slot() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, settings()).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (100, 80));
+    let b = client.window(&mut server, (100, 80));
+    let c = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&a, &b, &c]);
+    let visible_b = server.window(&b.id).unwrap().displayed_location().unwrap();
+    server.enable_motion();
+    chord(&mut server, &mut policy, &[125, 46]);
+    let visible_a = server.window(&a.id).unwrap().displayed_location().unwrap();
+    server.pointer_motion(
+        visible_a + smithay::utils::Point::from((124., 300.)),
+        InputTime::now(),
+    );
+    server.keyboard_key(Keycode::new(125 + 8), KeyState::Pressed, InputTime::now());
+    assert!(pointer::press(&mut server, &policy, 0x110));
+    server.keyboard_key(Keycode::new(125 + 8), KeyState::Released, InputTime::now());
+    server.pointer_motion(
+        visible_b + smithay::utils::Point::from((124., 60.)),
+        InputTime::now(),
+    );
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    release(&mut server, &mut policy);
+    settle(&mut client, &mut server, &[&a, &b, &c]);
+    assert_eq!(slot(&server, &a).loc.x, slot(&server, &b).loc.x);
+    assert!(slot(&server, &a).loc.y < slot(&server, &b).loc.y);
+    assert_ne!(slot(&server, &a).loc.x, slot(&server, &c).loc.x);
+}
+
+#[test]
 fn pointer_drops_insert_columns_and_rows_and_preview_does_not_configure_clients() {
     let mut server = WaylandServer::new().unwrap();
     let mut policy = DesktopPolicy::new(&mut server, settings()).unwrap();

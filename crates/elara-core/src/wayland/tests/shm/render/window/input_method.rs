@@ -372,6 +372,43 @@ impl Ime {
 }
 
 #[test]
+fn candidates_follow_the_visual_parent_during_compositor_motion() {
+    let mut server = server();
+    let mut ime = Ime::new(&mut server);
+    let mut client = TestClient::connect(&mut server);
+    let (_native, _image, id, text, _log) = app(&mut client, &mut server, (1, 2));
+    server.set_keyboard_focus(Some(&id));
+    enable(&text);
+    client.sync(&mut server);
+    ime.sync(&mut server);
+    let candidate = ime.client.create_surface();
+    let _role =
+        ime.method
+            .get_input_popup_surface(&candidate, &ime.client.queue.handle(), ime.log.clone());
+    let image = ime.client.buffer(10, 3, wl_shm::Format::Xrgb8888);
+    write_pixels(&image.file, 0, &[0xff00ff00; 30]);
+    image.attach(&candidate);
+    candidate.commit();
+    ime.sync(&mut server);
+    let cid = ime.client.server_surface(&server, &candidate).id();
+    let before = server.state.input_popup_origin(&cid).unwrap();
+    server.enable_motion();
+    server.place_window(&id, (31, 2).into());
+    assert_eq!(server.state.input_popup_origin(&cid).unwrap(), before);
+    server.advance_motion(Instant::now() + Duration::from_millis(60));
+    let origin = server.state.input_popup_origin(&cid).unwrap();
+    let parent = server.window(&id).unwrap().surface_origin();
+    assert!((origin.x - before.x - (parent.x - 1.)).abs() < 0.001);
+    let hit = server.window_under(origin + Point::from((5., 1.))).unwrap();
+    assert_eq!(hit.surface, cid);
+    let mut canvas = scene::Canvas::new((80, 40), (0, 0), 1.);
+    assert_eq!(
+        canvas.draw(&server).0[origin.y.round() as usize * 80 + origin.x.round() as usize + 5],
+        0xff00ff00
+    );
+}
+
+#[test]
 fn layer_text_input_routes_commits_and_candidate_geometry_then_retires_them_on_unmap() {
     use wayland_protocols_wlr::layer_shell::v1::client::{
         zwlr_layer_shell_v1, zwlr_layer_surface_v1,

@@ -62,6 +62,7 @@ pub struct DirectFrame {
     capture: Option<CaptureReadback>,
     fifo: Option<SceneFifo>,
     rendered: Result<bool, GbmOutputError>,
+    animating: bool,
     sync: Option<SyncPoint>,
     owner: Rc<()>,
     activation: u64,
@@ -213,6 +214,7 @@ impl DirectOutput {
                 return Err(DirectOutputError::Output(error));
             }
         };
+        let animating = server.advance_motion(std::time::Instant::now());
         let mut elements = match server.scene_render_elements(
             graphics.renderer(),
             (0, 0).into(),
@@ -269,6 +271,9 @@ impl DirectOutput {
             );
         }
         self.phase = Phase::Rendering;
+        if animating {
+            let _ = self.schedule.request_update();
+        }
         Ok(Some(DirectFrame {
             target,
             elements,
@@ -279,6 +284,7 @@ impl DirectOutput {
             capture,
             fifo,
             rendered,
+            animating,
             sync,
             owner: self.owner.clone(),
             activation: kms.activation(),
@@ -310,6 +316,7 @@ impl DirectOutput {
             mut capture,
             fifo,
             rendered,
+            animating,
             activation,
             power_epoch,
             ..
@@ -335,6 +342,7 @@ impl DirectOutput {
             return Ok(self.finish());
         }
         if !damaged
+            && !animating
             && callbacks.is_empty()
             && presentation.is_none()
             && lock.is_none()

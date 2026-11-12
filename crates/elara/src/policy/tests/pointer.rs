@@ -88,6 +88,9 @@ fn modifier_resize_selects_each_corner_and_waits_for_the_clients_committed_geome
         let native = client.window(&mut server, (100, 80));
         policy.reconcile_windows(&mut server, true);
         server.place_window(&native.id, (100, 100).into());
+        // Resize quadrants follow the displayed window during placement motion.
+        server.enable_motion();
+        server.place_window(&native.id, (400, 300).into());
         let _pointer = client
             .probe
             .seat

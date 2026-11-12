@@ -110,5 +110,6 @@ impl State {
         self.cancel_touch();
         self.suspend_popup_grab();
         self.cancel_pointer(InputTime::now());
+        self.finish_motion();
     }
 }

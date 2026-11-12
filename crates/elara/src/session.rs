@@ -33,6 +33,7 @@ struct Frame {
     callbacks: Vec<FrameCallbacks>,
     visibility: Option<SceneVisibility>,
     submitted: bool,
+    animating: bool,
 }
 
 enum FailedFrame {
@@ -82,6 +83,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
         selection,
     } = configuration;
     let mut server = WaylandServer::new()?;
+    server.enable_motion();
     let mut observations = crate::control::Observations::new(&mut server, control.publisher());
     server.enable_toplevel_drag();
     let policy = crate::policy::DesktopPolicy::new(&mut server, settings)?;
@@ -593,6 +595,11 @@ impl Session {
         let mut source = source.as_source_mut();
         let server = source.server_mut();
         let scale = self.output.geometry().scale;
+        let animating = server.advance_motion(std::time::Instant::now());
+        if animating {
+            let _ = self.schedule.request_update();
+        }
+        server.flush()?;
         let elements =
             server.scene_render_elements(self.output.renderer(), (0, 0).into(), scale)?;
         let frame = match self
@@ -619,6 +626,7 @@ impl Session {
                 callbacks,
                 visibility,
                 submitted: frame.submitted,
+                animating,
             },
         )
     }
@@ -633,6 +641,7 @@ impl Session {
             callbacks: Vec::new(),
             visibility: None,
             submitted: false,
+            animating: false,
         };
         if let Some(sync) = error.completion_sync() {
             self.retain_frame(sync.clone(), frame)?;
@@ -689,7 +698,7 @@ impl Session {
                 if let Err(error) = self.send_callbacks(frame.callbacks) {
                     self.fail(error);
                 }
-            } else if !frame.callbacks.is_empty() {
+            } else if !frame.callbacks.is_empty() || frame.animating {
                 assert!(self.paced_callbacks.is_empty());
                 self.paced_callbacks = frame.callbacks;
                 self.output.request_paced_redraw();
