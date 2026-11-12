@@ -59,15 +59,21 @@ impl AppearanceRenderer for GlesRenderer {
         super::super::background::gles::draw(frame, blur, damage, cache)
     }
     type Programs = Programs;
+    fn capture_background(
+        frame: &mut Self::Frame<'_, '_>,
+        previous: Option<super::super::background::FrameImage<Self>>,
+        bounds: Rectangle<i32, Physical>,
+        _: &Self::BlurPrograms,
+    ) -> Result<super::super::background::FrameImage<Self>, Self::Error> {
+        super::super::background::gles::capture_background(frame, previous, bounds)
+    }
     type Snapshot = smithay::backend::renderer::gles::GlesTexture;
     fn window_snapshot(
         &mut self,
         previous: Option<Self::Snapshot>,
-        elements: &[RoundedSurface<Self>],
-        bounds: Rectangle<i32, Physical>,
-        scale: Scale<f64>,
+        image: &super::super::transition::WindowImage<Self>,
     ) -> Result<(Self::Snapshot, Self::TextureId), Self::Error> {
-        super::super::transition::snapshot::gles(self, previous, elements, bounds, scale)
+        super::super::transition::snapshot::gles(self, previous, image)
     }
     fn prepare_window(
         frame: &mut Self::Frame<'_, '_>,

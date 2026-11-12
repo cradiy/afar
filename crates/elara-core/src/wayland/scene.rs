@@ -8,7 +8,6 @@ use smithay::{
         solid::{SolidColorBuffer, SolidColorRenderElement},
         surface::WaylandSurfaceRenderElement,
     },
-    backend::renderer::utils::RendererSurfaceStateUserData,
     desktop::{
         WindowSurfaceType,
         utils::{bbox_from_surface_tree, under_from_surface_tree},
@@ -358,7 +357,7 @@ impl WaylandServer {
                 SceneNode::Closing(closing) => {
                     elements.extend(
                         closing
-                            .elements::<R>(renderer, output_origin, scale)
+                            .elements::<R>(renderer, output_origin, scale, blur_programs.is_some())
                             .into_iter()
                             .map(SceneElement::Window),
                     );
@@ -381,51 +380,84 @@ impl WaylandServer {
                     let shape = rect
                         .filter(|_| style.corner_radius > 0)
                         .map(|rect| Shape::new(rect, style.corner_radius, output_origin, scale));
-                    let start = elements.len();
                     let opacity = if decorate {
                         self.window(window.unwrap()).unwrap().visual.opacity()
                     } else {
                         1.
                     };
-                    if let Err(error) = self.append_surface_tree_render_elements(
-                        surface,
-                        renderer,
-                        (origin - output_origin.to_f64()).to_physical(scale),
-                        (scale.x * resize.x, scale.y * resize.y).into(),
-                        &mut elements,
-                        |states, element, location| {
-                            if decorate {
-                                SceneElement::Rounded(RoundedSurface::new(
-                                    element,
-                                    programs.clone(),
-                                    states,
-                                    scale,
-                                    SurfaceStyle {
-                                        shape,
-                                        resize,
-                                        location,
-                                        opacity,
+                    let physical_scale: Scale<f64> =
+                        (scale.x * resize.x, scale.y * resize.y).into();
+                    let output = self.state.output.as_ref().map(|output| {
+                        Rectangle::new(
+                            (output.configuration.location - output_origin)
+                                .to_f64()
+                                .to_physical(scale)
+                                .to_i32_round(),
+                            output.configuration.size,
+                        )
+                    });
+                    let mut tree = Vec::new();
+                    if let Err(error) =
+                        self.append_surface_tree_render_elements(
+                            surface,
+                            renderer,
+                            (origin - output_origin.to_f64()).to_physical(scale),
+                            physical_scale,
+                            &mut tree,
+                            |states, element, location| {
+                                let view = element.view();
+                                let blur = blur_programs.clone().zip(output).and_then(
+                                    |(programs, output)| {
+                                        super::background::BlurElement::new(
+                                            states,
+                                            programs,
+                                            super::background::Geometry {
+                                                surface: Rectangle::new(
+                                                    location,
+                                                    view.dst.to_f64().to_physical(physical_scale),
+                                                ),
+                                                output,
+                                                scale: physical_scale,
+                                                shape,
+                                                opacity: element.alpha(),
+                                            },
+                                        )
                                     },
-                                ))
-                            } else {
-                                SceneElement::Surface(element)
-                            }
-                        },
-                    ) {
+                                );
+                                let surface = if decorate {
+                                    SceneElement::Rounded(RoundedSurface::new(
+                                        element,
+                                        programs.clone(),
+                                        states,
+                                        scale,
+                                        SurfaceStyle {
+                                            shape,
+                                            resize,
+                                            location,
+                                            opacity,
+                                        },
+                                    ))
+                                } else {
+                                    SceneElement::Surface(element)
+                                };
+                                (surface, blur)
+                            },
+                        )
+                    {
                         return ControlFlow::Break(Err(error));
                     }
                     if decorate
                         && self.window(window.unwrap()).unwrap().native().is_some()
                         && self.state.animate_placements()
-                        && elements.len() > start
+                        && !tree.is_empty()
                     {
-                        let surfaces = elements
-                            .drain(start..)
-                            .map(|element| match element {
-                                SceneElement::Rounded(surface) => surface,
-                                _ => {
+                        let surfaces = tree
+                            .into_iter()
+                            .map(|(surface, blur)| {
+                                let SceneElement::Rounded(surface) = surface else {
                                     unreachable!("a decorated root contains only rounded surfaces")
-                                }
+                                };
+                                super::transition::WindowSurface { surface, blur }
                             })
                             .collect();
                         let image = super::transition::WindowImage::new(
@@ -434,60 +466,25 @@ impl WaylandServer {
                             output_origin,
                             scale,
                             opacity,
-                            Rectangle::new(
-                                (self.state.output.as_ref().unwrap().configuration.location
-                                    - output_origin)
-                                    .to_f64()
-                                    .to_physical(scale)
-                                    .to_i32_round(),
-                                self.state.output.as_ref().unwrap().configuration.size,
-                            ),
+                            output.unwrap(),
                         );
                         self.window(window.unwrap())
                             .unwrap()
                             .visual
                             .remember(image.clone());
-                        elements.extend(image.live().map(SceneElement::Window));
-                    }
-                    if let Some(programs) = blur_programs.clone() {
-                        let output = self.state.output.as_ref().map(|output| {
-                            Rectangle::new(
-                                (output.configuration.location - output_origin)
-                                    .to_f64()
-                                    .to_physical(scale)
-                                    .to_i32_round(),
-                                output.configuration.size,
-                            )
-                        });
-                        let blur = with_states(surface, |states| {
-                            let view = states
-                                .data_map
-                                .get::<RendererSurfaceStateUserData>()?
-                                .lock()
-                                .unwrap()
-                                .view()?;
-                            let physical_scale: Scale<f64> =
-                                (scale.x * resize.x, scale.y * resize.y).into();
-                            super::background::BlurElement::new(
-                                states,
-                                programs,
-                                super::background::Geometry {
-                                    surface: Rectangle::new(
-                                        (origin - output_origin.to_f64()
-                                            + view.offset.to_f64().upscale(resize))
-                                        .to_physical(scale),
-                                        view.dst.to_f64().to_physical(physical_scale),
-                                    ),
-                                    offset: view.offset.to_f64(),
-                                    output: output?,
-                                    scale: physical_scale,
-                                    shape,
-                                    opacity: opacity * states.cached_state.get::<smithay::wayland::alpha_modifier::AlphaModifierSurfaceCachedState>().current().multiplier_f32().unwrap_or(1.),
-                                },
-                            )
-                        });
-                        if let Some(blur) = blur {
-                            elements.push(SceneElement::Blur(blur));
+                        for surface in image.live() {
+                            let blur = surface.blur();
+                            elements.push(SceneElement::Window(surface));
+                            if let Some(blur) = blur {
+                                elements.push(SceneElement::Blur(blur));
+                            }
+                        }
+                    } else {
+                        for (surface, blur) in tree {
+                            elements.push(surface);
+                            if let Some(blur) = blur {
+                                elements.push(SceneElement::Blur(blur));
+                            }
                         }
                     }
                     if let Some(rect) = rect

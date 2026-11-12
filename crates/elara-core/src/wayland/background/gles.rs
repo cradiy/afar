@@ -15,7 +15,7 @@ use smithay::{
     utils::{Buffer, Physical, Rectangle, Size, Transform, user_data::UserDataMap},
 };
 
-use super::BlurElement;
+use super::{BlurElement, FrameImage, texture_capacity, texture_limit};
 use crate::wayland::appearance::{Shape, gles::shape_uniforms};
 
 #[derive(Debug, Clone)]
@@ -72,6 +72,46 @@ struct Scratch {
 }
 type Cache = RefCell<Option<Scratch>>;
 
+pub(in crate::wayland) fn capture_background(
+    frame: &mut GlesFrame<'_, '_>,
+    previous: Option<FrameImage<GlesRenderer>>,
+    bounds: Rectangle<i32, Physical>,
+) -> Result<FrameImage<GlesRenderer>, GlesError> {
+    let transform = frame.transformation();
+    let raw = transform.transform_rect_in(bounds, &frame.output_size());
+    let size: Size<i32, Buffer> = (raw.size.w, raw.size.h).into();
+    let capacity = texture_capacity(size);
+    let limit = texture_limit(size);
+    let mut texture = match previous.filter(|image| {
+        image.texture.width() >= size.w as u32
+            && image.texture.height() >= size.h as u32
+            && image.texture.width() <= limit.w as u32
+            && image.texture.height() <= limit.h as u32
+    }) {
+        Some(image) => image.texture,
+        None => {
+            let mut guard = frame.renderer();
+            guard.as_mut().create_buffer(Fourcc::Argb8888, capacity)?
+        }
+    };
+    let mut target = {
+        let mut guard = frame.renderer();
+        guard.as_mut().bind(&mut texture)?
+    };
+    drop(frame.blit_to(
+        &mut target,
+        raw,
+        Rectangle::from_size(raw.size),
+        TextureFilter::Nearest,
+    )?);
+    drop(target);
+    Ok(FrameImage {
+        texture,
+        size,
+        transform: transform.invert(),
+    })
+}
+
 pub(in crate::wayland) fn capture(
     frame: &mut GlesFrame<'_, '_>,
     blur: &BlurElement<GlesRenderer>,
@@ -81,17 +121,17 @@ pub(in crate::wayland) fn capture(
         .transformation()
         .transform_rect_in(blur.placement.bounds, &frame.output_size());
     let size: Size<i32, Buffer> = ((raw.size.w + 1) / 2, (raw.size.h + 1) / 2).into();
+    let capacity = texture_capacity(size);
+    let limit = texture_limit(size);
     let mut scratch = cache.get_or_insert(|| Cache::new(None)).borrow_mut();
     if scratch.as_ref().is_none_or(|scratch| {
-        scratch.source.width() < size.w as u32 || scratch.source.height() < size.h as u32
+        scratch.source.width() < size.w as u32
+            || scratch.source.height() < size.h as u32
+            || scratch.source.width() > limit.w as u32
+            || scratch.source.height() > limit.h as u32
     }) {
         let mut guard = frame.renderer();
         let renderer = guard.as_mut();
-        let capacity = (
-            (f64::from(size.w) / 0.96).ceil() as i32,
-            (f64::from(size.h) / 0.96).ceil() as i32,
-        )
-            .into();
         *scratch = Some(Scratch {
             size,
             source: renderer.create_buffer(Fourcc::Argb8888, capacity)?,

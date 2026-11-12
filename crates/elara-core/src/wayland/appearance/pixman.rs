@@ -64,6 +64,14 @@ impl AppearanceRenderer for PixmanRenderer {
         match blur.programs {}
     }
     type Programs = ();
+    fn capture_background(
+        _: &mut Self::Frame<'_, '_>,
+        _: Option<super::super::background::FrameImage<Self>>,
+        _: Rectangle<i32, Physical>,
+        programs: &Self::BlurPrograms,
+    ) -> Result<super::super::background::FrameImage<Self>, Self::Error> {
+        match *programs {}
+    }
     type Snapshot = (
         smithay::reexports::pixman::Image<'static, 'static>,
         smithay::backend::renderer::pixman::PixmanTexture,
@@ -71,11 +79,9 @@ impl AppearanceRenderer for PixmanRenderer {
     fn window_snapshot(
         &mut self,
         previous: Option<Self::Snapshot>,
-        elements: &[RoundedSurface<Self>],
-        bounds: Rectangle<i32, Physical>,
-        scale: Scale<f64>,
+        image: &super::super::transition::WindowImage<Self>,
     ) -> Result<(Self::Snapshot, Self::TextureId), Self::Error> {
-        super::super::transition::snapshot::pixman(self, previous, elements, bounds, scale)
+        super::super::transition::snapshot::pixman(self, previous, image)
     }
     fn prepare_window(
         frame: &mut Self::Frame<'_, '_>,

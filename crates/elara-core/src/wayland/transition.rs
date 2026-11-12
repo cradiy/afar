@@ -1,6 +1,7 @@
 use std::{
     any::Any,
     cell::{Cell, OnceCell, RefCell},
+    collections::HashMap,
     fmt,
     rc::Rc,
     time::Instant,
@@ -20,6 +21,7 @@ use smithay::{
 use super::{
     ObjectId, State, WindowId,
     appearance::{AppearanceRenderer, RoundedSurface},
+    background::{BlurElement, FrameImage, texture_limit},
 };
 
 // Closing pictures are optional visual state. Retire oldest pictures under
@@ -99,21 +101,40 @@ impl Visual {
     }
 
     pub fn remember<R: AppearanceRenderer>(&self, image: Rc<WindowImage<R>>) {
-        if image.opacity < 1.
-            && let Some(previous) = self
-                .image::<R>()
-                .filter(|previous| previous.context == image.context)
+        if let Some(previous) = self
+            .image::<R>()
+            .filter(|previous| previous.context == image.context)
         {
-            *image.target.borrow_mut() = previous.target.borrow_mut().take();
+            let mut revision = previous.revision.get();
+            // A child's blur-only commit can change the picture without a new
+            // buffer or damage on the window's root surface.
+            if !image.same_content(&previous) {
+                revision.increment();
+            }
+            image.revision.set(revision);
+            if image.opacity < 1. {
+                *image.target.borrow_mut() = previous.target.borrow_mut().take();
+                if image.has_blur() {
+                    *image.background.borrow_mut() = previous.background.borrow_mut().take();
+                    *image.effects.borrow_mut() =
+                        std::mem::take(&mut *previous.effects.borrow_mut());
+                }
+            }
         }
+        let capacity = texture_limit((image.bounds.size.w, image.bounds.size.h).into());
         self.texels.set(
             image
                 .elements
                 .iter()
-                .map(RoundedSurface::texels)
+                .map(|entry| entry.surface.texels())
                 .sum::<u64>()
-                + 2 * ((f64::from(image.bounds.size.w) / 0.96).ceil() as u64)
-                    * ((f64::from(image.bounds.size.h) / 0.96).ceil() as u64),
+                + (2 + u64::from(image.has_blur())) * capacity.w as u64 * capacity.h as u64
+                + image
+                    .elements
+                    .iter()
+                    .filter_map(|entry| entry.blur.as_ref())
+                    .map(BlurElement::scratch_texels)
+                    .sum::<u64>(),
         );
         *self.frame.borrow_mut() = Some(Box::new(image));
     }
@@ -133,8 +154,19 @@ pub(super) struct Closing {
     pub fade: Fade,
 }
 
+pub(super) struct WindowSurface<R: AppearanceRenderer> {
+    pub surface: RoundedSurface<R>,
+    pub blur: Option<BlurElement<R>>,
+}
+
+#[derive(Default)]
+struct CachedBlur {
+    data: UserDataMap,
+    used: bool,
+}
+
 pub struct WindowImage<R: AppearanceRenderer> {
-    pub(super) elements: Vec<RoundedSurface<R>>,
+    elements: Vec<WindowSurface<R>>,
     pub(super) context: ErasedContextId,
     pub(super) origin: Point<i32, Logical>,
     pub(super) scale: Scale<f64>,
@@ -143,11 +175,15 @@ pub struct WindowImage<R: AppearanceRenderer> {
     bounds: Rectangle<i32, Physical>,
     target: RefCell<Option<R::Snapshot>>,
     group: RefCell<Option<R::TextureId>>,
+    background: RefCell<Option<FrameImage<R>>>,
+    effects: RefCell<HashMap<Id, CachedBlur>>,
+    effects_enabled: Cell<bool>,
+    revision: Cell<CommitCounter>,
 }
 
 impl<R: AppearanceRenderer> WindowImage<R> {
     pub(super) fn new(
-        elements: Vec<RoundedSurface<R>>,
+        elements: Vec<WindowSurface<R>>,
         context: ErasedContextId,
         origin: Point<i32, Logical>,
         scale: Scale<f64>,
@@ -156,7 +192,13 @@ impl<R: AppearanceRenderer> WindowImage<R> {
     ) -> Rc<Self> {
         let bounds = elements
             .iter()
-            .map(|element| element.geometry(scale))
+            .map(|entry| entry.surface.geometry(scale))
+            .chain(
+                elements
+                    .iter()
+                    .filter_map(|entry| entry.blur.as_ref())
+                    .map(|blur| blur.geometry(scale)),
+            )
             .reduce(|a, b| a.merge(b))
             .and_then(|bounds| bounds.intersection(viewport))
             .unwrap_or_default();
@@ -170,17 +212,135 @@ impl<R: AppearanceRenderer> WindowImage<R> {
             bounds,
             target: RefCell::new(None),
             group: RefCell::new(None),
+            background: RefCell::new(None),
+            effects: RefCell::new(HashMap::new()),
+            effects_enabled: Cell::new(true),
+            revision: Cell::new(CommitCounter::default()),
         })
+    }
+
+    fn same_content(&self, previous: &Self) -> bool {
+        self.bounds == previous.bounds
+            && self.elements.len() == previous.elements.len()
+            && self.elements.iter().zip(&previous.elements).all(|(a, b)| {
+                let (left, right) = (&a.surface, &b.surface);
+                left.id() == right.id()
+                    && left.current_commit() == right.current_commit()
+                    && left.geometry(self.scale) == right.geometry(previous.scale)
+                    && left.src() == right.src()
+                    && left.transform() == right.transform()
+                    && left.alpha() == right.alpha()
+                    && match (&a.blur, &b.blur) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => {
+                            a.id() == b.id() && a.current_commit() == b.current_commit()
+                        }
+                        _ => false,
+                    }
+            })
+    }
+
+    fn has_blur(&self) -> bool {
+        self.effects_enabled.get() && self.elements.iter().any(|entry| entry.blur.is_some())
+    }
+
+    fn set_effects_enabled(&self, enabled: bool) {
+        if self.effects_enabled.replace(enabled) != enabled {
+            self.background.borrow_mut().take();
+            self.group.borrow_mut().take();
+        }
+    }
+
+    fn capture_background(&self, frame: &mut R::Frame<'_, '_>) -> Result<(), R::Error> {
+        let programs = &self
+            .elements
+            .iter()
+            .filter_map(|entry| entry.blur.as_ref())
+            .next()
+            .expect("a framebuffer-effect window contains a blur")
+            .programs;
+        let background = R::capture_background(
+            frame,
+            self.background.borrow_mut().take(),
+            self.bounds,
+            programs,
+        )?;
+        *self.background.borrow_mut() = Some(background);
+        self.group.borrow_mut().take();
+        Ok(())
+    }
+
+    fn paint(&self, frame: &mut R::Frame<'_, '_>) -> Result<(), R::Error> {
+        let full = Rectangle::from_size(self.bounds.size);
+        frame.clear(
+            smithay::backend::renderer::Color32F::new(0., 0., 0., 0.),
+            &[full],
+        )?;
+        if self.has_blur() {
+            // Compose effects against the lower scene before applying group
+            // opacity. Children then sample their already-painted ancestors.
+            let background = self.background.borrow();
+            let background = background
+                .as_ref()
+                .expect("group background capture precedes painting");
+            frame.render_texture_from_to(
+                &background.texture,
+                Rectangle::from_size(background.size.to_f64()),
+                full,
+                &[full],
+                &[],
+                background.transform,
+                1.,
+            )?;
+        }
+        let mut effects = self.effects.borrow_mut();
+        for cache in effects.values_mut() {
+            cache.used = false;
+        }
+        let result = (|| {
+            for entry in self.elements.iter().rev() {
+                if self.effects_enabled.get()
+                    && let Some(blur) = &entry.blur
+                {
+                    let blur = blur.translated(self.bounds.loc);
+                    let cache = effects.entry(blur.id().clone()).or_default();
+                    cache.used = true;
+                    let geometry = blur.geometry(self.scale);
+                    blur.capture_framebuffer(frame, blur.src(), geometry, &cache.data)?;
+                    blur.draw(
+                        frame,
+                        blur.src(),
+                        geometry,
+                        &[Rectangle::from_size(geometry.size)],
+                        &[],
+                        Some(&cache.data),
+                    )?;
+                }
+                let surface = &entry.surface;
+                let geometry = surface.geometry(self.scale);
+                let Some(visible) = geometry.intersection(self.bounds) else {
+                    continue;
+                };
+                let destination = Rectangle::new(geometry.loc - self.bounds.loc, geometry.size);
+                let damage = [Rectangle::new(visible.loc - geometry.loc, visible.size)];
+                surface.draw_translated(
+                    frame,
+                    surface.src(),
+                    destination,
+                    &damage,
+                    self.bounds.loc,
+                )?;
+            }
+            Ok(())
+        })();
+        effects.retain(|_, cache| cache.used);
+        result
     }
 
     pub(super) fn prepare_group(&self, renderer: &mut R) -> Result<(), R::Error> {
         if !self.bounds.is_empty() && self.group.borrow().is_none() {
-            let (target, texture) = renderer.window_snapshot(
-                self.target.borrow_mut().take(),
-                &self.elements,
-                self.bounds,
-                self.scale,
-            )?;
+            let (target, texture) =
+                renderer.window_snapshot(self.target.borrow_mut().take(), self)?;
             *self.target.borrow_mut() = Some(target);
             *self.group.borrow_mut() = Some(texture);
         }
@@ -201,6 +361,7 @@ impl Closing {
         renderer: &mut R,
         origin: Point<i32, Logical>,
         scale: Scale<f64>,
+        effects: bool,
     ) -> Vec<WindowElement<R>> {
         let Some(image) = self.visual.image::<R>().filter(|image| {
             image.context == renderer.context_id().erased()
@@ -209,6 +370,7 @@ impl Closing {
         }) else {
             return Vec::new();
         };
+        image.set_effects_enabled(effects);
         image
             .closing_ids
             .get_or_init(|| (0..image.elements.len()).map(|_| Id::new()).collect());
@@ -229,8 +391,17 @@ pub struct WindowElement<R: AppearanceRenderer> {
 }
 
 impl<R: AppearanceRenderer> WindowElement<R> {
+    pub(super) fn blur(&self) -> Option<BlurElement<R>> {
+        if self.grouped() || !self.image.effects_enabled.get() {
+            return None;
+        }
+        self.image.elements[self.index]
+            .blur
+            .as_ref()
+            .map(|blur| blur.translated((0, 0).into()))
+    }
     fn surface(&self) -> &RoundedSurface<R> {
-        &self.image.elements[self.index]
+        &self.image.elements[self.index].surface
     }
     fn grouped(&self) -> bool {
         (self.closing.is_some() || self.image.opacity < 1.) && !self.image.bounds.is_empty()
@@ -251,8 +422,16 @@ impl<R: AppearanceRenderer> Element for WindowElement<R> {
         )
     }
     fn current_commit(&self) -> CommitCounter {
-        self.closing
-            .map_or_else(|| self.surface().current_commit(), |(_, revision)| revision)
+        self.closing.map_or_else(
+            || {
+                if self.group_root() {
+                    self.image.revision.get()
+                } else {
+                    self.surface().current_commit()
+                }
+            },
+            |(_, revision)| revision,
+        )
     }
 
     fn src(&self) -> Rectangle<f64, Buffer> {
@@ -307,7 +486,7 @@ impl<R: AppearanceRenderer> Element for WindowElement<R> {
         }
     }
     fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
-        if self.opacity() < 1. {
+        if self.opacity() < 1. || (self.group_root() && self.image.has_blur()) {
             return OpaqueRegions::default();
         }
         if !self.grouped() {
@@ -319,7 +498,8 @@ impl<R: AppearanceRenderer> Element for WindowElement<R> {
         self.image
             .elements
             .iter()
-            .flat_map(|surface| {
+            .flat_map(|entry| {
+                let surface = &entry.surface;
                 let origin = surface.geometry(scale).loc - self.image.bounds.loc;
                 surface
                     .opaque_regions(scale)
@@ -333,12 +513,24 @@ impl<R: AppearanceRenderer> Element for WindowElement<R> {
             })
             .collect()
     }
+    fn is_framebuffer_effect(&self) -> bool {
+        self.group_root() && self.image.has_blur()
+    }
 }
 
 impl<R: AppearanceRenderer> RenderElement<R> for WindowElement<R>
 where
     R::TextureId: 'static,
 {
+    fn capture_framebuffer(
+        &self,
+        frame: &mut R::Frame<'_, '_>,
+        _: Rectangle<f64, Buffer>,
+        _: Rectangle<i32, Physical>,
+        _: &UserDataMap,
+    ) -> Result<(), R::Error> {
+        self.image.capture_background(frame)
+    }
     fn draw(
         &self,
         frame: &mut R::Frame<'_, '_>,

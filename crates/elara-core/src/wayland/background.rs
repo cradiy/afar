@@ -6,7 +6,7 @@ use smithay::{
         gles::{GlesError, GlesRenderer},
         utils::{CommitCounter, DamageSet},
     },
-    utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, user_data::UserDataMap},
+    utils::{Buffer, Physical, Point, Rectangle, Scale, Size, Transform, user_data::UserDataMap},
     wayland::{
         background_effect::{
             BackgroundEffectState, BackgroundEffectSurfaceCachedState, Capability,
@@ -20,6 +20,24 @@ use super::appearance::{AppearanceRenderer, Shape};
 use super::{State, WaylandServer};
 
 pub(super) mod gles;
+
+pub(super) fn texture_capacity(size: Size<i32, Buffer>) -> Size<i32, Buffer> {
+    (
+        (f64::from(size.w) / 0.96).ceil() as i32,
+        (f64::from(size.h) / 0.96).ceil() as i32,
+    )
+        .into()
+}
+
+// Keep a second growth interval as shrink hysteresis. This bounds retained
+// storage without reallocating textures on every pixel of a resize animation.
+pub(super) fn texture_limit(size: Size<i32, Buffer>) -> Size<i32, Buffer> {
+    (
+        (f64::from(size.w) / (0.96 * 0.96)).ceil() as i32,
+        (f64::from(size.h) / (0.96 * 0.96)).ceil() as i32,
+    )
+        .into()
+}
 
 pub(super) struct Background {
     protocol: BackgroundEffectState,
@@ -111,9 +129,16 @@ pub struct BlurElement<R: AppearanceRenderer> {
     pub(crate) programs: R::BlurPrograms,
 }
 
+/// A framebuffer region retained for composing a surface tree before applying
+/// its group opacity. Coordinates describe the valid part of the texture.
+pub struct FrameImage<R: AppearanceRenderer> {
+    pub(super) texture: R::TextureId,
+    pub(super) size: Size<i32, Buffer>,
+    pub(super) transform: Transform,
+}
+
 pub(super) struct Geometry {
     pub surface: Rectangle<f64, Physical>,
-    pub offset: Point<f64, Logical>,
     pub output: Rectangle<i32, Physical>,
     pub scale: Scale<f64>,
     pub shape: Option<Shape>,
@@ -121,6 +146,28 @@ pub(super) struct Geometry {
 }
 
 impl<R: AppearanceRenderer> BlurElement<R> {
+    pub(super) fn translated(&self, offset: Point<i32, Physical>) -> Self {
+        let mut placement = self.placement.clone();
+        placement.bounds.loc -= offset;
+        for region in &mut placement.regions {
+            region.loc -= offset;
+        }
+        if let Some(shape) = &mut placement.shape {
+            shape.rect.loc -= offset.to_f64();
+        }
+        Self {
+            id: self.id.clone(),
+            commit: self.commit,
+            placement,
+            programs: self.programs.clone(),
+        }
+    }
+
+    pub(super) fn scratch_texels(&self) -> u64 {
+        let size = self.placement.bounds.size;
+        let size = texture_limit(((size.w + 1) / 2, (size.h + 1) / 2).into());
+        3 * size.w as u64 * size.h as u64
+    }
     pub(super) fn new(
         states: &SurfaceData,
         programs: R::BlurPrograms,
@@ -128,7 +175,6 @@ impl<R: AppearanceRenderer> BlurElement<R> {
     ) -> Option<Self> {
         let Geometry {
             surface,
-            offset,
             output,
             scale,
             shape,
@@ -144,12 +190,12 @@ impl<R: AppearanceRenderer> BlurElement<R> {
         for (kind, rect) in region.rects {
             // Clip before conversion so a client's coordinates cannot overflow
             // output-physical arithmetic. wl_region operations are ordered.
-            let local = Rectangle::new(offset, surface.size.to_logical(scale));
+            let local = Rectangle::from_size(surface.size.to_logical(scale));
             let Some(rect) = rect.to_f64().intersection(local) else {
                 continue;
             };
             let rect = Rectangle::new(
-                surface.loc + (rect.loc - offset).to_physical(scale),
+                surface.loc + rect.loc.to_physical(scale),
                 rect.size.to_physical(scale),
             )
             .to_i32_round();

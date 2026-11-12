@@ -137,14 +137,18 @@ pub trait AppearanceRenderer: Renderer + ImportAll + ImportMem + Sized + 'static
         damage: &[Rectangle<i32, Physical>],
         cache: &UserDataMap,
     ) -> Result<(), Self::Error>;
+    fn capture_background(
+        frame: &mut Self::Frame<'_, '_>,
+        previous: Option<super::background::FrameImage<Self>>,
+        bounds: Rectangle<i32, Physical>,
+        programs: &Self::BlurPrograms,
+    ) -> Result<super::background::FrameImage<Self>, Self::Error>;
     type Programs: Clone + std::fmt::Debug;
     type Snapshot: 'static;
     fn window_snapshot(
         &mut self,
         previous: Option<Self::Snapshot>,
-        elements: &[RoundedSurface<Self>],
-        bounds: Rectangle<i32, Physical>,
-        scale: Scale<f64>,
+        image: &super::transition::WindowImage<Self>,
     ) -> Result<(Self::Snapshot, Self::TextureId), Self::Error>;
     fn prepare_window(
         frame: &mut Self::Frame<'_, '_>,

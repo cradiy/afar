@@ -19,6 +19,8 @@ struct Globals {
 }
 type Registry = Arc<Mutex<Globals>>;
 
+mod subsurface;
+
 impl Dispatch<wl_registry::WlRegistry, Registry> for Probe {
     fn event(
         _: &mut Self,
