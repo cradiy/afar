@@ -468,10 +468,11 @@ impl WaylandServer {
                             opacity,
                             output.unwrap(),
                         );
-                        self.window(window.unwrap())
-                            .unwrap()
-                            .visual
-                            .remember(image.clone());
+                        let window = self.window(window.unwrap()).unwrap();
+                        window.visual.remember(
+                            image.clone(),
+                            window.mode() == super::WindowMode::Fullscreen,
+                        );
                         for surface in image.live() {
                             let blur = surface.blur();
                             elements.push(SceneElement::Window(surface));
@@ -700,15 +701,45 @@ impl State {
                 decorate: false,
             })?;
         }
-        for layer in [Layer::Overlay, Layer::Top] {
-            for surface in self.scene_layers(layer) {
-                self.visit_scene_branch(
-                    surface.native.wl_surface(),
-                    surface.location.unwrap().to_f64(),
-                    None,
-                    &mut visit,
-                )?;
-            }
+        for surface in self.scene_layers(Layer::Overlay) {
+            self.visit_scene_branch(
+                surface.native.wl_surface(),
+                surface.location.unwrap().to_f64(),
+                None,
+                &mut visit,
+            )?;
+        }
+        self.visit_top_layers(true, &mut visit)?;
+        let output = self
+            .output
+            .as_ref()
+            .map(|output| output.configuration.bounds());
+        let passive_top = self
+            .scene_layers(Layer::Top)
+            .any(|surface| !self.layer_above_fullscreen(surface));
+        let mut fullscreen = if passive_top {
+            self.windows
+                .values()
+                .filter(|window| {
+                    output.is_some_and(|output| {
+                        window
+                            .fullscreen_area(output)
+                            .is_some_and(|area| area.overlaps(output))
+                    }) && window.is_mapped()
+                        && window.location.is_some()
+                        && !window.is_minimized()
+                })
+                .count()
+                + self
+                    .closing
+                    .iter()
+                    .filter(|closing| closing.is_fullscreen())
+                    .count()
+        } else {
+            0
+        };
+        if fullscreen == 0 {
+            self.visit_top_layers(false, &mut visit)?;
         }
         if let Some(preview) = &self.move_preview {
             visit(SceneNode::Backdrop {
@@ -718,6 +749,62 @@ impl State {
                 input: false,
             })?;
         }
+        // Keep the managed stack intact, including raised dialogs. Passive Top
+        // layers sit below the lowest visible fullscreen branch; modal and
+        // actively focused shell branches remain above it.
+        self.visit_windows(|node| {
+            let boundary = match &node {
+                SceneNode::Closing(closing) => closing.is_fullscreen(),
+                SceneNode::Backdrop { area, .. } => {
+                    output.is_some_and(|output| area.overlaps(output))
+                }
+                _ => false,
+            };
+            visit(node)?;
+            if passive_top && boundary {
+                fullscreen -= 1;
+                if fullscreen == 0 {
+                    self.visit_top_layers(false, &mut visit)?;
+                }
+            }
+            ControlFlow::Continue(())
+        })?;
+        for layer in [Layer::Bottom, Layer::Background] {
+            for surface in self.scene_layers(layer) {
+                self.visit_scene_branch(
+                    surface.native.wl_surface(),
+                    surface.location.unwrap().to_f64(),
+                    None,
+                    &mut visit,
+                )?;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn visit_top_layers<B>(
+        &self,
+        above_fullscreen: bool,
+        visit: &mut impl FnMut(SceneNode<'_>) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
+        for surface in self
+            .scene_layers(Layer::Top)
+            .filter(|surface| self.layer_above_fullscreen(surface) == above_fullscreen)
+        {
+            self.visit_scene_branch(
+                surface.native.wl_surface(),
+                surface.location.unwrap().to_f64(),
+                None,
+                visit,
+            )?;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn visit_windows<B>(
+        &self,
+        mut visit: impl FnMut(SceneNode<'_>) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
         for window in self.stacked_windows() {
             for closing in self
                 .closing
@@ -739,11 +826,9 @@ impl State {
             if let Some(buffer) = &window.mode.backdrop
                 && let Some(output) = &self.output
             {
-                let mut area = output.configuration.bounds();
-                if let Some(origin) = window.tiled.and_then(|tile| tile.mode_origin) {
-                    area.loc = origin.to_f64();
-                }
-                area.loc += window.motion_offset();
+                let area = window
+                    .fullscreen_area(output.configuration.bounds())
+                    .unwrap();
                 visit(SceneNode::Backdrop {
                     buffer,
                     area,
@@ -759,16 +844,6 @@ impl State {
             .filter(|closing| closing.below.is_none())
         {
             visit(SceneNode::Closing(closing))?;
-        }
-        for layer in [Layer::Bottom, Layer::Background] {
-            for surface in self.scene_layers(layer) {
-                self.visit_scene_branch(
-                    surface.native.wl_surface(),
-                    surface.location.unwrap().to_f64(),
-                    None,
-                    &mut visit,
-                )?;
-            }
         }
         ControlFlow::Continue(())
     }

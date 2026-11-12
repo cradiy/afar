@@ -240,7 +240,9 @@ impl State {
         }
         self.apply_scene_focus(target.map(SceneOwner::Window));
         self.refresh_keyboard_interaction();
-        if self.input_method.pointer_dirty {
+        // A released Top layer may now be below fullscreen. Re-hit only after
+        // the complete focus operation, outside surface lifecycle cleanup.
+        if self.input_method.pointer_dirty || matches!(previous, Some(SceneOwner::Layer(_))) {
             self.refresh_pointer(InputTime::now());
         }
         self.keyboard_focus != previous

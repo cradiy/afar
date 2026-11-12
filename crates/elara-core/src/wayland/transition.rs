@@ -77,6 +77,7 @@ pub(super) struct Visual {
     pub opening: Option<Fade>,
     frame: RefCell<Option<Box<dyn Any>>>,
     texels: Cell<u64>,
+    fullscreen: Cell<bool>,
 }
 
 impl fmt::Debug for Visual {
@@ -100,7 +101,8 @@ impl Visual {
             .map_or(1., |fade| 1. - 0.04 * fade.rendered)
     }
 
-    pub fn remember<R: AppearanceRenderer>(&self, image: Rc<WindowImage<R>>) {
+    pub fn remember<R: AppearanceRenderer>(&self, image: Rc<WindowImage<R>>, fullscreen: bool) {
+        self.fullscreen.set(fullscreen && !image.bounds.is_empty());
         if let Some(previous) = self
             .image::<R>()
             .filter(|previous| previous.context == image.context)
@@ -356,6 +358,10 @@ impl<R: AppearanceRenderer> WindowImage<R> {
 }
 
 impl Closing {
+    pub(super) fn is_fullscreen(&self) -> bool {
+        self.visual.fullscreen.get()
+    }
+
     pub(super) fn elements<R: AppearanceRenderer>(
         &self,
         renderer: &mut R,

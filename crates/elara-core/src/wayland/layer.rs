@@ -123,6 +123,16 @@ impl State {
         })
     }
 
+    pub(super) fn layer_above_fullscreen(&self, surface: &Surface) -> bool {
+        let owns = |owner: &SceneOwner| matches!(owner, SceneOwner::Layer(id) if *id == surface.id);
+        surface.state().keyboard_interactivity == KeyboardInteractivity::Exclusive
+            || self.keyboard_focus.as_ref().is_some_and(owns)
+            || self
+                .popup_grab
+                .as_ref()
+                .is_some_and(|grab| owns(grab.owner()))
+    }
+
     pub(super) fn layer_accepts_keyboard(&self, id: &LayerId) -> bool {
         self.layer(id).is_some_and(|surface| {
             surface.mapped

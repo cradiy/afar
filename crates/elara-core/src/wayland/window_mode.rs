@@ -83,6 +83,19 @@ pub(super) struct ModeState {
 }
 
 impl Window {
+    pub(super) fn fullscreen_area(
+        &self,
+        output: Rectangle<f64, Logical>,
+    ) -> Option<Rectangle<f64, Logical>> {
+        self.mode.backdrop.as_ref()?;
+        let mut area = output;
+        if let Some(origin) = self.tiled.and_then(|tile| tile.mode_origin) {
+            area.loc = origin.to_f64();
+        }
+        area.loc += self.motion_offset();
+        Some(area)
+    }
+
     /// The mode applied by a client buffer commit, independent of pending requests.
     pub fn mode(&self) -> WindowMode {
         self.mode.applied

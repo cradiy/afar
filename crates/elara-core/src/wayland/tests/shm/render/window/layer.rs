@@ -9,6 +9,8 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1 as shell, zwlr_layer_surface_v1 as layer,
 };
 
+mod fullscreen;
+
 #[derive(Default)]
 struct Globals {
     shell: Option<shell::ZwlrLayerShellV1>,
@@ -516,7 +518,7 @@ fn layer_popups_map_above_their_parent_and_retire_with_its_mapping() {
         layer::KeyboardInteractivity::None,
     ] {
         let mut server = server();
-        let (mut app_client, _native, _buffer, app_id) = app(&mut server);
+        let (mut app_client, native, _buffer, app_id) = app(&mut server);
         let (_keyboard, keys) = keyboard::bind(&mut app_client, &mut server);
         let mut shell = Shell::new(&mut server, ClientRole::Shell);
         let panel = shell.layer(
@@ -606,6 +608,17 @@ fn layer_popups_map_above_their_parent_and_retire_with_its_mapping() {
         server.pointer_button(272, ButtonState::Released, InputTime::now());
         let mut canvas = Canvas::new((12, 8), (10, 20), 1.);
         assert_eq!(canvas.draw(&server).0[2 * 12 + 1], 0xffffffff);
+        native.top.set_fullscreen(None);
+        app_client.sync(&mut server);
+        native
+            .xdg
+            .ack_configure(*native.events.lock().unwrap().serials.last().unwrap());
+        native.surface.commit();
+        app_client.sync(&mut server);
+        let pixels = canvas.draw(&server).0;
+        assert_eq!(pixels[0], 0xff00ff00);
+        assert_eq!(pixels[2 * 12 + 1], 0xffffffff);
+        assert_eq!(pixels[95], 0xff0000ff);
         server.pointer_motion((11.5, 22.5).into(), InputTime::now());
         assert_eq!(
             server.pointer_focus(),
