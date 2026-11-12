@@ -285,7 +285,7 @@ impl Scrolling {
         };
         let saved = self.stage_drop(server, &movement.mapping(), &target)?;
         match self.apply(server, layout, None, None, true) {
-            Ok(outcome) => Ok(outcome),
+            Ok(applied) => Ok(applied.outcome),
             Err(error) => {
                 self.restore_drop(saved);
                 match error {

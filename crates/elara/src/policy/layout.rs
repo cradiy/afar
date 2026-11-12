@@ -217,9 +217,28 @@ impl Arrangement {
     }
 
     pub(super) fn apply(&mut self, server: &mut WaylandServer, layout: Layout) -> Progress {
+        self.apply_inner(server, layout, false)
+    }
+
+    pub(super) fn configure(&mut self, server: &mut WaylandServer, layout: Layout) -> Progress {
+        self.apply_inner(server, layout, true)
+    }
+
+    fn apply_inner(
+        &mut self,
+        server: &mut WaylandServer,
+        layout: Layout,
+        strict: bool,
+    ) -> Progress {
         if layout.selected == LayoutKind::Scrolling {
-            return match self.scrolling.apply(server, layout, None, None, false) {
-                Ok(_) => Progress::Applied,
+            return match self.scrolling.apply(server, layout, None, None, strict) {
+                Ok(applied) => {
+                    if applied.waiting {
+                        Progress::Commit
+                    } else {
+                        Progress::Applied
+                    }
+                }
                 Err(LayoutError::Operation(OperationError::Busy | OperationError::Locked)) => {
                     Progress::Input
                 }
@@ -232,6 +251,7 @@ impl Arrangement {
             self.adjustments.effective(layout),
             &self.order,
             &self.adjustments.weights,
+            strict,
         );
         if progress == Progress::Applied {
             self.scrolling.clear_center();
@@ -250,7 +270,8 @@ impl Arrangement {
         if layout.selected == LayoutKind::Scrolling {
             return self
                 .scrolling
-                .apply(server, layout, Some((target, geometry)), None, false);
+                .apply(server, layout, Some((target, geometry)), None, false)
+                .map(|applied| applied.outcome);
         }
         self.refresh(server);
         set_floating(
@@ -339,6 +360,7 @@ fn apply(
     layout: Layout,
     order: &[WindowMapping],
     weights: &HashMap<WindowMapping, f64>,
+    strict: bool,
 ) -> Progress {
     if server.session_locked()
         || server.window_interacting()
@@ -350,26 +372,15 @@ fn apply(
     let mut waiting = false;
     let mut conflicts = Vec::new();
     let result = server.arrange_windows(|view| {
-        let placements = plan(view, layout, order, weights, None, &mut conflicts)
+        let mut placements = plan(view, layout, order, weights, None, &mut conflicts)
             .expect("automatic planning has no forced insertion");
-        waiting = placements.iter().any(|placement| match placement {
-            WindowPlacement::Tiled { target, .. }
-            | WindowPlacement::Scrolling { target, .. }
-            | WindowPlacement::JoinTiled { target, .. }
-            | WindowPlacement::FloatingOverride { target, .. }
-            | WindowPlacement::RestoreFloating { target }
-            | WindowPlacement::ConstraintFloating { target } => {
-                view.window(target.id()).is_some_and(|window| {
-                    window.tiled_geometry().is_some() && window.is_changing_mode()
-                })
-            }
-            WindowPlacement::Floating { .. } => unreachable!(),
-        });
-        if waiting { Vec::new() } else { placements }
+        waiting = defer_mode_transitions(view, &mut placements);
+        if strict && waiting {
+            Vec::new()
+        } else {
+            placements
+        }
     });
-    if waiting {
-        return Progress::Commit;
-    }
     match result {
         Ok(outcome) => {
             if outcome != OperationOutcome::Unchanged
@@ -385,13 +396,41 @@ fn apply(
                     "Window w{mapping} cannot fit the master-stack arrangement; retained as floating"
                 );
             }
-            Progress::Applied
+            if waiting {
+                Progress::Commit
+            } else {
+                Progress::Applied
+            }
         }
         Err(LayoutError::Operation(OperationError::Busy | OperationError::Locked)) => {
             Progress::Input
         }
         Err(error) => panic!("Invalid built-in layout proposal: {error}"),
     }
+}
+
+// A client's outstanding mode configure owns its geometry until it commits.
+// Keep that placement intact while applying independent windows in the batch.
+fn defer_mode_transitions(view: &LayoutView<'_>, placements: &mut Vec<WindowPlacement>) -> bool {
+    let mut waiting = false;
+    placements.retain(|placement| {
+        let deferred = match placement {
+            WindowPlacement::Tiled { target, .. }
+            | WindowPlacement::Scrolling { target, .. }
+            | WindowPlacement::JoinTiled { target, .. }
+            | WindowPlacement::FloatingOverride { target, .. }
+            | WindowPlacement::RestoreFloating { target }
+            | WindowPlacement::ConstraintFloating { target } => {
+                view.window(target.id()).is_some_and(|window| {
+                    window.tiled_geometry().is_some() && window.is_changing_mode()
+                })
+            }
+            WindowPlacement::Floating { .. } => false,
+        };
+        waiting |= deferred;
+        !deferred
+    });
+    waiting
 }
 
 fn set_floating(

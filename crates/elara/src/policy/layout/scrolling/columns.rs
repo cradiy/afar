@@ -416,10 +416,10 @@ impl Scrolling {
         }
         self.prune_columns();
         match self.apply(server, layout, None, None, true) {
-            Ok(outcome) => Ok(if outcome == OperationOutcome::Unchanged {
+            Ok(applied) => Ok(if applied.outcome == OperationOutcome::Unchanged {
                 OperationOutcome::Applied
             } else {
-                outcome
+                applied.outcome
             }),
             Err(error) => {
                 self.columns = previous;

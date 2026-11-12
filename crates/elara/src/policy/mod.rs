@@ -110,7 +110,7 @@ impl DesktopPolicy {
         // its original settings before the replacement can affect new gestures.
         self.finish_pointer_move(server);
         if settings.layout != self.settings.borrow().layout {
-            let progress = self.layout.apply(server, settings.layout);
+            let progress = self.layout.configure(server, settings.layout);
             if progress != layout::Progress::Applied {
                 self.pending_settings = Some(settings);
                 return Ok(false);
@@ -356,8 +356,8 @@ impl DesktopPolicy {
             return true;
         }
         let progress = self.layout.apply(server, selected);
-        self.layout_pending = progress == layout::Progress::Input;
-        if progress == layout::Progress::Applied {
+        self.layout_pending = progress != layout::Progress::Applied;
+        if progress != layout::Progress::Input {
             for window in server
                 .mapped_windows()
                 .filter(|window| window.is_constraint_floating())
@@ -367,7 +367,7 @@ impl DesktopPolicy {
                 }
             }
         }
-        progress == layout::Progress::Applied
+        progress != layout::Progress::Input
     }
 
     fn finish_pointer_move(&mut self, server: &mut WaylandServer) -> bool {

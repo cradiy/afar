@@ -79,6 +79,11 @@ struct Projection {
     waiting: bool,
 }
 
+pub(super) struct Applied {
+    pub(super) outcome: OperationOutcome,
+    pub(super) waiting: bool,
+}
+
 impl Scrolling {
     pub(super) fn clear_center(&mut self) {
         self.centered = None;
@@ -106,7 +111,7 @@ impl Scrolling {
         request: Option<(&WindowId, Option<Rectangle<i32, Logical>>)>,
         resize: Option<&WindowLayoutResize>,
         strict: bool,
-    ) -> Result<OperationOutcome, LayoutError> {
+    ) -> Result<Applied, LayoutError> {
         if server.session_locked() {
             return Err(OperationError::Locked.into());
         }
@@ -124,8 +129,9 @@ impl Scrolling {
         let mut error = None;
         let propose =
             |view: &LayoutView<'_>| match self.project(view, layout, focus.as_ref(), request) {
-                Ok(plan) => {
-                    let placements = if plan.waiting {
+                Ok(mut plan) => {
+                    plan.waiting |= defer_mode_transitions(view, &mut plan.placements);
+                    let placements = if plan.waiting && (strict || request.is_some()) {
                         Vec::new()
                     } else {
                         plan.placements
@@ -154,7 +160,7 @@ impl Scrolling {
             log::warn!("No scrolling area remains after padding; windows retained as floating");
         }
         if let Some((offset, waiting, centered)) = projection {
-            if waiting {
+            if waiting && (strict || request.is_some()) {
                 return Err(OperationError::Busy.into());
             }
             let focused = focused_mapping(server);
@@ -179,7 +185,10 @@ impl Scrolling {
             }
             self.configured_width = Some(layout.column_width);
         }
-        Ok(outcome)
+        Ok(Applied {
+            outcome,
+            waiting: projection.is_some_and(|(_, waiting, _)| waiting),
+        })
     }
 
     fn project(
@@ -507,7 +516,7 @@ impl Scrolling {
             self.columns[column].height = old_height;
             self.heights = old_heights;
         }
-        result
+        result.map(|applied| applied.outcome)
     }
 
     pub(super) fn update_resize(&mut self, server: &mut WaylandServer, layout: Layout) -> bool {
