@@ -80,7 +80,7 @@ impl WaylandServer {
             location,
             scale,
             &mut elements,
-            |_, element| element,
+            |_, element, _| element,
         )?;
         Ok(elements)
     }
@@ -92,7 +92,7 @@ impl WaylandServer {
         location: Point<f64, Physical>,
         scale: Scale<f64>,
         elements: &mut Vec<E>,
-        mut map: impl FnMut(&SurfaceData, WaylandSurfaceRenderElement<R>) -> E,
+        mut map: impl FnMut(&SurfaceData, WaylandSurfaceRenderElement<R>, Point<f64, Physical>) -> E,
     ) -> Result<(), R::Error>
     where
         R: Renderer + ImportAll,
@@ -117,7 +117,7 @@ impl WaylandServer {
                     return;
                 };
                 match self.render_surface_element(renderer, surface, states, location) {
-                    Ok(Some(element)) => elements.push(map(states, element)),
+                    Ok(Some(element)) => elements.push(map(states, element, location)),
                     Ok(None) => {}
                     Err(err) => {
                         failed.set(true);

@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use smithay::{
     backend::input::InputTime,
-    utils::{Logical, Point},
+    utils::{Logical, Point, Scale, Size},
 };
 
 use super::{State, WaylandServer, Window};
@@ -15,6 +15,16 @@ pub(super) struct Motion {
     velocity: Point<f64, Logical>,
     sampled: Instant,
     held: bool,
+    extent: Option<Extent>,
+}
+
+#[derive(Debug)]
+struct Extent {
+    target: Size<i32, Logical>,
+    offset: Point<f64, Logical>,
+    rendered: Point<f64, Logical>,
+    velocity: Point<f64, Logical>,
+    pending: bool,
 }
 
 impl Motion {
@@ -60,13 +70,29 @@ impl Motion {
         };
         (self.offset.x, self.velocity.x) = step(self.offset.x, self.velocity.x);
         (self.offset.y, self.velocity.y) = step(self.offset.y, self.velocity.y);
+        if let Some(extent) = &mut self.extent {
+            (extent.offset.x, extent.velocity.x) = step(extent.offset.x, extent.velocity.x);
+            (extent.offset.y, extent.velocity.y) = step(extent.offset.y, extent.velocity.y);
+        }
     }
 
     fn sample(&mut self, now: Instant) -> bool {
         self.integrate(now);
         self.rendered = self.offset;
-        self.offset.x.abs().max(self.offset.y.abs()) >= 0.05
-            || self.velocity.x.abs().max(self.velocity.y.abs()) >= 0.5
+        let position = self.offset.x.abs().max(self.offset.y.abs()) >= 0.05
+            || self.velocity.x.abs().max(self.velocity.y.abs()) >= 0.5;
+        let size = self.extent.as_mut().is_some_and(|extent| {
+            extent.rendered = extent.offset;
+            let active = extent.offset.x.abs().max(extent.offset.y.abs()) >= 0.05
+                || extent.velocity.x.abs().max(extent.velocity.y.abs()) >= 0.5;
+            if !active {
+                extent.offset = (0., 0.).into();
+                extent.rendered = (0., 0.).into();
+                extent.velocity = (0., 0.).into();
+            }
+            active
+        });
+        position || size
     }
 }
 
@@ -95,8 +121,98 @@ impl Window {
             velocity: (0., 0.).into(),
             sampled: now,
             held: false,
+            extent: None,
         });
         motion.retarget(delta, now);
+    }
+
+    /// Size of the sampled scene, independent of configure acknowledgement.
+    pub fn displayed_size(&self) -> Option<Size<f64, Logical>> {
+        if let Some(extent) = self
+            .motion
+            .as_ref()
+            .and_then(|motion| motion.extent.as_ref())
+        {
+            Some(
+                (
+                    (f64::from(extent.target.w) + extent.rendered.x).max(1.),
+                    (f64::from(extent.target.h) + extent.rendered.y).max(1.),
+                )
+                    .into(),
+            )
+        } else {
+            Some(self.geometry()?.size.to_f64())
+        }
+    }
+
+    pub(super) fn content_scale(&self) -> Scale<f64> {
+        if self
+            .motion
+            .as_ref()
+            .is_none_or(|motion| motion.extent.is_none())
+        {
+            return 1.0.into();
+        }
+        let actual = self.geometry().unwrap().size.to_f64();
+        let shown = self.displayed_size().unwrap();
+        (shown.w / actual.w, shown.h / actual.h).into()
+    }
+
+    pub(super) fn animate_size(&mut self, target: Size<i32, Logical>, now: Instant) {
+        let previous = self.displayed_size().unwrap();
+        self.animate_from(self.location.unwrap(), now);
+        let motion = self.motion.as_mut().unwrap();
+        if let Some(extent) = &mut motion.extent {
+            let delta = (
+                f64::from(extent.target.w) - f64::from(target.w),
+                f64::from(extent.target.h) - f64::from(target.h),
+            )
+                .into();
+            extent.offset += delta;
+            extent.rendered += delta;
+            extent.target = target;
+            extent.pending = true;
+        } else {
+            let offset = (
+                previous.w - f64::from(target.w),
+                previous.h - f64::from(target.h),
+            )
+                .into();
+            motion.extent = Some(Extent {
+                target,
+                offset,
+                rendered: offset,
+                velocity: (0., 0.).into(),
+                pending: true,
+            });
+        }
+    }
+
+    pub(super) fn complete_size_motion(&mut self) {
+        let actual = self.geometry().unwrap().size;
+        let Some(extent) = self
+            .motion
+            .as_ref()
+            .and_then(|motion| motion.extent.as_ref())
+        else {
+            return;
+        };
+        if extent.target != actual {
+            self.animate_size(actual, Instant::now());
+        }
+        self.motion
+            .as_mut()
+            .unwrap()
+            .extent
+            .as_mut()
+            .unwrap()
+            .pending = false;
+    }
+
+    pub(super) fn stop_size_motion(&mut self) {
+        if let Some(motion) = &mut self.motion {
+            motion.extent = None;
+        }
     }
 }
 
@@ -113,6 +229,9 @@ impl WaylandServer {
         let mut changed = false;
         let mut active = false;
         for window in self.state.windows.values_mut() {
+            if window.is_changing_mode() || window.mode() != super::WindowMode::Normal {
+                window.stop_size_motion();
+            }
             let visible = window.mapped && !window.is_minimized();
             if let Some(motion) = &mut window.motion {
                 if visible && motion.held {
@@ -121,7 +240,7 @@ impl WaylandServer {
                 changed = true;
                 if visible && motion.sample(now) {
                     active = true;
-                } else {
+                } else if !visible || !motion.extent.as_ref().is_some_and(|extent| extent.pending) {
                     window.motion = None;
                 }
             }
@@ -164,6 +283,7 @@ mod tests {
             velocity: (0., 0.).into(),
             sampled: now,
             held: false,
+            extent: None,
         }
     }
 

@@ -262,12 +262,22 @@ fn popup_pixels_and_input_follow_the_animated_parent_without_reconfiguring_the_p
     let initial = server.popup_location(&pid).unwrap();
     let configurations = configures(&log);
     server.enable_motion();
-    server.place_window(&id, (4, 1).into());
+    let target = server.window(&id).unwrap().mapping().unwrap();
+    server
+        .arrange_windows(|_| {
+            vec![WindowPlacement::Floating {
+                target,
+                location: (4, 1).into(),
+                size: Some((12, 3).into()),
+            }]
+        })
+        .unwrap();
     assert_eq!(server.popup_location(&pid).unwrap(), initial);
     server.advance_motion(std::time::Instant::now() + Duration::from_millis(60));
     let origin = server.window(&id).unwrap().surface_origin();
     let position = server.popup_location(&pid).unwrap();
-    assert!((position.x - initial.x - origin.x).abs() < 0.001);
+    let scale = server.window(&id).unwrap().displayed_size().unwrap().w / 6.;
+    assert!((position.x - initial.x * scale - origin.x).abs() < 0.001);
     let hit = server
         .window_under(position + smithay::utils::Point::from((0.5, 0.5)))
         .unwrap();

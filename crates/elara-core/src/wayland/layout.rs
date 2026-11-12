@@ -549,6 +549,16 @@ impl WaylandServer {
                 inserted |= checked.inserted;
             }
             if let Some(base) = checked.size_base {
+                if animate
+                    && base != checked.size.unwrap()
+                    && self.state.windows[&id.surface].native().is_some()
+                {
+                    self.state
+                        .windows
+                        .get_mut(&id.surface)
+                        .unwrap()
+                        .animate_size(checked.size.unwrap(), now);
+                }
                 resized |= self.apply_window_size(id, base, checked.size.unwrap(), false);
             }
         }

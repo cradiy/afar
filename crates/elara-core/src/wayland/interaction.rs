@@ -363,6 +363,7 @@ impl State {
         pointer_start: Option<GrabStartData<Self>>,
     ) {
         let window = self.windows.get_mut(&interaction.window.surface).unwrap();
+        window.stop_size_motion();
         if interaction.edges.is_some() && window.tiled.is_some() {
             if let Some(motion) = &mut window.motion {
                 motion.hold();

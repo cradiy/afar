@@ -253,6 +253,14 @@ impl State {
     }
 
     pub(super) fn surface_origin(&self, surface: &WlSurface) -> Option<Point<f64, Logical>> {
+        self.surface_transform(surface)
+            .map(|transform| transform.origin)
+    }
+
+    pub(super) fn surface_transform(
+        &self,
+        surface: &WlSurface,
+    ) -> Option<super::scene::SurfaceTransform> {
         let mut current = surface.clone();
         let mut offset = Point::<f64, Logical>::from((0.0, 0.0));
         loop {
@@ -268,13 +276,17 @@ impl State {
                 let window = self.windows.get(&current.id()).filter(|window| {
                     window.mapped && !window.is_minimized() && window.location.is_some()
                 });
+                let scale = window.map_or(1.0.into(), |window| window.content_scale());
                 return window
                     .map(|window| window.surface_origin())
                     .or_else(|| self.lock_surface_origin(&current))
                     .or_else(|| self.layer_origin(&current.id()))
                     .or_else(|| self.popup_root_origin(&current.id()))
                     .or_else(|| self.input_popup_origin(&current.id()))
-                    .map(|origin| origin + offset);
+                    .map(|origin| super::scene::SurfaceTransform {
+                        origin: origin + offset.upscale(scale),
+                        scale,
+                    });
             }
         }
     }
@@ -338,12 +350,17 @@ impl State {
         }
         let focus = if pointer.is_grabbed() {
             old.clone().map(|surface| {
-                let origin = self.surface_origin(&surface).unwrap();
+                let origin = self
+                    .surface_transform(&surface)
+                    .unwrap()
+                    .input_origin(location);
                 (surface, origin)
             })
         } else {
-            self.surface_under(location)
-                .map(|hit| (hit.surface, hit.origin))
+            self.surface_under(location).map(|hit| {
+                let origin = hit.transform().input_origin(location);
+                (hit.surface, origin)
+            })
         }
         .filter(|(surface, _)| self.popup_pointer_allowed(&surface.id()));
         let same = old.as_ref() == focus.as_ref().map(|(surface, _)| surface);

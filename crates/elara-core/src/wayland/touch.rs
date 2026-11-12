@@ -17,7 +17,7 @@ pub(super) struct Contact {
 
 struct Target {
     surface: WlSurface,
-    origin: Point<f64, Logical>,
+    transform: super::scene::SurfaceTransform,
 }
 
 #[derive(Default)]
@@ -99,7 +99,7 @@ impl State {
                 self.focus_layer_input(&hit.surface);
             }
             self.touch.target = self.touch_focus(location).map(|hit| Target {
-                origin: hit.origin,
+                transform: hit.transform(),
                 surface: hit.surface,
             });
             if self.touch.target.is_none() && self.popup_grab.is_some() {
@@ -107,11 +107,12 @@ impl State {
                 self.refresh_pointer(time);
             }
         }
-        let focus = self
-            .touch
-            .target
-            .as_ref()
-            .map(|target| (target.surface.clone(), target.origin));
+        let focus = self.touch.target.as_ref().map(|target| {
+            (
+                target.surface.clone(),
+                target.transform.input_origin(location),
+            )
+        });
         let serial = SERIAL_COUNTER.next_serial();
         self.touch.contacts.insert(
             slot,
@@ -166,6 +167,12 @@ impl State {
         if self.touch.target.is_none() {
             return;
         }
+        let transform = self.touch.target.as_ref().unwrap().transform;
+        self.touch
+            .handle
+            .as_ref()
+            .unwrap()
+            .update_focus_origin(slot, transform.input_origin(location));
         self.touch.pending = true;
         self.touch.handle.clone().unwrap().motion(
             self,
@@ -248,23 +255,23 @@ impl State {
         let Some(target) = &self.touch.target else {
             return;
         };
-        let origin = self
-            .surface_origin(&target.surface)
+        let transform = self
+            .surface_transform(&target.surface)
             .filter(|_| self.output.is_some() && self.popup_pointer_allowed(&target.surface.id()));
-        let Some(origin) = origin else {
+        let Some(transform) = transform else {
             self.cancel_touch();
             return;
         };
-        if target.origin == origin {
+        if target.transform == transform {
             return;
         }
-        self.touch.target.as_mut().unwrap().origin = origin;
-        for slot in self.touch.contacts.keys() {
+        self.touch.target.as_mut().unwrap().transform = transform;
+        for (slot, contact) in &self.touch.contacts {
             self.touch
                 .handle
                 .as_ref()
                 .unwrap()
-                .update_focus_origin(*slot, origin);
+                .update_focus_origin(*slot, transform.input_origin(contact.location));
         }
     }
 

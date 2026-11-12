@@ -180,14 +180,17 @@ impl State {
                 .popups
                 .get(&id.surface)
                 .filter(|popup| popup.id == *id && popup.mapped && !popup.dismissed)?;
-            location += popup
+            let relative = popup
                 .native
                 .with_committed_state(|state| state.map(|state| state.geometry.loc.to_f64()))?;
             match popup.parent.as_ref()? {
                 Parent::Root(id) => {
-                    return self.scene_owner_origin(id).map(|origin| origin + location);
+                    return self
+                        .scene_owner_transform(id)
+                        .map(|transform| transform.global(relative) + location);
                 }
                 Parent::Popup(parent) => {
+                    location += relative;
                     id = parent;
                 }
             }

@@ -33,6 +33,7 @@ struct Saved {
 fn displayed_slot(window: &Window) -> Option<Rectangle<f64, Logical>> {
     let mut slot = window.tiled_geometry()?.to_f64();
     slot.loc += window.displayed_location()? - window.location()?.to_f64();
+    slot.size = window.displayed_size()?;
     Some(slot)
 }
 

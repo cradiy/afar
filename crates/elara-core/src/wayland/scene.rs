@@ -152,6 +152,37 @@ pub(super) struct SurfaceHit {
     pub surface: WlSurface,
     pub origin: Point<f64, Logical>,
     pub window: Option<WindowId>,
+    pub scale: Scale<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct SurfaceTransform {
+    pub origin: Point<f64, Logical>,
+    pub scale: Scale<f64>,
+}
+
+impl SurfaceTransform {
+    pub fn local(self, point: Point<f64, Logical>) -> Point<f64, Logical> {
+        let relative = point - self.origin;
+        (relative.x / self.scale.x, relative.y / self.scale.y).into()
+    }
+    pub fn global(self, point: Point<f64, Logical>) -> Point<f64, Logical> {
+        self.origin + Point::from((point.x * self.scale.x, point.y * self.scale.y))
+    }
+    pub fn input_origin(self, point: Point<f64, Logical>) -> Point<f64, Logical> {
+        // Smithay seats subtract an origin; rebasing it per event applies the
+        // inverse scale while retaining desktop coordinates for grabs.
+        point - self.local(point)
+    }
+}
+
+impl SurfaceHit {
+    pub fn transform(&self) -> SurfaceTransform {
+        SurfaceTransform {
+            origin: self.origin,
+            scale: self.scale,
+        }
+    }
 }
 
 pub(super) enum SceneNode<'a> {
@@ -203,6 +234,7 @@ impl Window {
                 .expect("scene window is mapped")
                 .loc
                 .to_f64()
+                .upscale(self.content_scale())
     }
 }
 
@@ -290,6 +322,11 @@ impl WaylandServer {
                     decorate,
                     ..
                 } => {
+                    let resize = if decorate {
+                        self.window(window.unwrap()).unwrap().content_scale()
+                    } else {
+                        1.0.into()
+                    };
                     let rect = decorate
                         .then(|| self.window(window.unwrap()).unwrap().appearance_rect())
                         .flatten();
@@ -300,9 +337,9 @@ impl WaylandServer {
                         surface,
                         renderer,
                         (origin - output_origin.to_f64()).to_physical(scale),
-                        scale,
+                        (scale.x * resize.x, scale.y * resize.y).into(),
                         &mut elements,
-                        |states, element| {
+                        |states, element, location| {
                             if decorate {
                                 SceneElement::Rounded(RoundedSurface::new(
                                     element,
@@ -310,6 +347,8 @@ impl WaylandServer {
                                     shape,
                                     states,
                                     scale,
+                                    resize,
+                                    location,
                                 ))
                             } else {
                                 SceneElement::Surface(element)
@@ -408,10 +447,11 @@ impl State {
     }
     pub(super) fn window_under(&self, point: Point<f64, Logical>) -> Option<WindowHit> {
         let hit = self.surface_under(point)?;
+        let position = hit.transform().local(point);
         Some(WindowHit {
             window: hit.window?,
             surface: hit.surface.id(),
-            position: point - hit.origin,
+            position,
         })
     }
 
@@ -443,16 +483,23 @@ impl State {
                     {
                         return ControlFlow::Continue(());
                     }
+                    let scale = if decorate {
+                        self.windows[&window.unwrap().surface].content_scale()
+                    } else {
+                        1.0.into()
+                    };
+                    let relative = SurfaceTransform { origin, scale }.local(point);
                     if let Some((surface, offset)) = under_from_surface_tree(
                         surface,
-                        point - origin,
+                        relative,
                         (0, 0),
                         WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE,
                     ) {
                         return ControlFlow::Break(Some(SurfaceHit {
                             surface,
-                            origin: origin + offset.to_f64(),
+                            origin: origin + offset.to_f64().upscale(scale),
                             window: window.cloned(),
+                            scale,
                         }));
                     }
                 }
@@ -670,6 +717,16 @@ impl State {
                 .and_then(|layer| layer.location)
                 .map(|location| location.to_f64()),
         }
+    }
+
+    pub(super) fn scene_owner_transform(&self, owner: &SceneOwner) -> Option<SurfaceTransform> {
+        Some(SurfaceTransform {
+            origin: self.scene_owner_origin(owner)?,
+            scale: match owner {
+                SceneOwner::Window(id) => self.windows.get(&id.surface)?.content_scale(),
+                SceneOwner::Layer(_) => 1.0.into(),
+            },
+        })
     }
 
     pub(super) fn scene_owner_surface(&self, owner: &SceneOwner) -> Option<&WlSurface> {

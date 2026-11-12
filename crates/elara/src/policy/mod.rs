@@ -791,7 +791,7 @@ fn pointer_press(
         0x111 => {
             let window = server.window(&target).unwrap();
             let point = point - window.displayed_location().unwrap();
-            let size = window.geometry().unwrap().size;
+            let size = window.displayed_size().unwrap();
             if let Some(slot) = window.tiled_geometry() {
                 let Some(area) = layout.area(server.output_work_area().unwrap()) else {
                     return false;
@@ -814,17 +814,12 @@ fn pointer_press(
                     },
                 );
             }
-            Some(
-                match (
-                    point.x < f64::from(size.w) / 2.,
-                    point.y < f64::from(size.h) / 2.,
-                ) {
-                    (true, true) => ResizeEdge::TopLeft,
-                    (false, true) => ResizeEdge::TopRight,
-                    (true, false) => ResizeEdge::BottomLeft,
-                    (false, false) => ResizeEdge::BottomRight,
-                },
-            )
+            Some(match (point.x < size.w / 2., point.y < size.h / 2.) {
+                (true, true) => ResizeEdge::TopLeft,
+                (false, true) => ResizeEdge::TopRight,
+                (true, false) => ResizeEdge::BottomLeft,
+                (false, false) => ResizeEdge::BottomRight,
+            })
         }
         _ => return false,
     };

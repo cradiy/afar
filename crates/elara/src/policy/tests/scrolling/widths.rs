@@ -29,6 +29,85 @@ fn join(policy: &mut DesktopPolicy, server: &mut WaylandServer, window: &Native)
 }
 
 #[test]
+fn super_f_animates_width_and_position_together_across_commits_and_rapid_reversal() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, unpadded_settings()).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (100, 80));
+    let b = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&a, &b]);
+    server.enable_motion();
+    for (presses, target, committed, initial) in [(1, 1000, 1000, 496.), (3, 496, 496, 1000.)] {
+        for _ in 0..presses {
+            chord(&mut server, &mut policy, &[125, 33]);
+        }
+        client.sync(&mut server);
+        assert_eq!(slot(&server, &b).size.w, target);
+        assert_eq!(
+            server.window(&b.id).unwrap().displayed_size().unwrap().w,
+            initial
+        );
+        let start = Instant::now();
+        assert!(server.advance_motion(start + Duration::from_millis(80)));
+        let width = server.window(&b.id).unwrap().displayed_size().unwrap().w;
+        let x = server
+            .window(&b.id)
+            .unwrap()
+            .displayed_location()
+            .unwrap()
+            .x;
+        assert!(width > 496. && width < 1000.);
+        assert!(
+            (x + width - 1000.).abs() < 0.01,
+            "width and viewport translation ran on different timelines"
+        );
+        client.commit(&mut server, &b.surface, (committed, 600));
+        assert!(server.window_pending(&b.id).is_none());
+        assert_eq!(
+            server.window(&b.id).unwrap().displayed_size().unwrap().w,
+            width,
+            "committing the new client buffer snapped the displayed width"
+        );
+        let states = &client.probe.toplevel_states[&b.top.id().protocol_id()];
+        assert!(!states.contains(&(xdg_toplevel::State::Fullscreen as u32)));
+        assert!(!states.contains(&(xdg_toplevel::State::Maximized as u32)));
+        let configurations = client.probe.sizes.len();
+        for frame in 5..30 {
+            server.advance_motion(start + Duration::from_millis(frame * 20));
+        }
+        assert!(!server.advance_motion(start + Duration::from_secs(1)));
+        client.sync(&mut server);
+        assert_eq!(
+            client.probe.sizes.len(),
+            configurations,
+            "size animation sent per-frame configures"
+        );
+        assert_eq!(
+            server.window(&b.id).unwrap().displayed_size().unwrap().w,
+            f64::from(target)
+        );
+    }
+    chord(&mut server, &mut policy, &[125, 33]);
+    client.sync(&mut server);
+    let end = Instant::now() + Duration::from_secs(2);
+    assert!(!server.advance_motion(end));
+    assert!(server.window_pending(&b.id).is_some());
+    assert_eq!(
+        server.window(&b.id).unwrap().displayed_size().unwrap().w,
+        1000.
+    );
+    client.commit(&mut server, &b.surface, (1000, 600));
+    assert!(server.window_pending(&b.id).is_none());
+    assert_eq!(
+        server.window(&b.id).unwrap().displayed_size().unwrap().w,
+        1000.
+    );
+    assert!(!server.advance_motion(end + Duration::from_millis(20)));
+}
+
+#[test]
 fn repeated_width_commands_share_the_column_and_advance_before_client_commits() {
     let mut server = WaylandServer::new().unwrap();
     let mut policy = DesktopPolicy::new(&mut server, unpadded_settings()).unwrap();

@@ -22,6 +22,121 @@ fn server() -> WaylandServer {
 }
 
 #[test]
+fn resize_motion_keeps_pixels_and_pointer_touch_coordinates_continuous_across_new_buffers() {
+    let mut server = server();
+    server.state.set_touch_available(true);
+    let mut client = TestClient::connect(&mut server);
+    let native = Native::new(&client);
+    let image = client.buffer(41, 40, wl_shm::Format::Xrgb8888);
+    let pixels: Vec<_> = (0..1640)
+        .map(|pixel| {
+            if pixel % 41 < 20 {
+                0xffff0000
+            } else {
+                0xff0000ff
+            }
+        })
+        .collect();
+    write_pixels(&image.file, 0, &pixels);
+    native.map(&mut client, &mut server, &image);
+    let id = native.id(&server, &client);
+    let child = client.create_surface();
+    let sub = client.subsurface(&child, &native.surface);
+    sub.set_position(10, 25);
+    let child_image = solid(&client, (2, 4), 0xffffff00);
+    child_image.attach(&child);
+    child.commit();
+    native.surface.commit();
+    client.sync(&mut server);
+    server.place_window(&id, (10, 10).into());
+    server.set_keyboard_focus(Some(&id));
+    let (_pointer, pointer_log) = pointer::bind(&mut client, &mut server);
+    let (_touch, touch_log) = touch::bind(&mut client, &mut server);
+    let mut canvas = Canvas::new((300, 120), (0, 0), 1.5);
+    canvas.draw(&server);
+    server.enable_motion();
+    let target = server.window(&id).unwrap().mapping().unwrap();
+    server
+        .arrange_windows(|_| {
+            vec![WindowPlacement::Floating {
+                target,
+                location: (10, 10).into(),
+                size: Some((82, 40).into()),
+            }]
+        })
+        .unwrap();
+    client.sync(&mut server);
+    let start = Instant::now();
+    assert!(server.advance_motion(start + Duration::from_millis(70)));
+    let width = server.window(&id).unwrap().displayed_size().unwrap().w;
+    assert!(width > 41. && width < 82.);
+    let (before, _) = canvas.draw(&server);
+    for (fraction, color) in [(0.25, 0xffff0000), (0.75, 0xff0000ff)] {
+        let x = ((10. + width * fraction) * 1.5) as usize;
+        assert_eq!(before[30 * 300 + x], color);
+        let hit = server
+            .window_under((10. + width * fraction, 20.).into())
+            .unwrap();
+        assert!((hit.position.x - 41. * fraction).abs() < 0.001);
+    }
+    let sample = (10. + width * 0.75, 20.);
+    server.pointer_motion(sample.into(), InputTime::now());
+    touch::down(&mut server, 0, sample.0, sample.1);
+    server.state.touch_frame();
+    client.sync(&mut server);
+    assert!(pointer::take(&pointer_log).iter().any(|event| matches!(event, pointer::Event::Enter(_, x, y, _) if (*x-30.75).abs()<0.01 && (*y-10.).abs()<0.01)));
+    assert!(touch::take(&touch_log).iter().any(|event| matches!(event, touch::Event::Down(_, 0, x, y, _) if (*x-30.75).abs()<0.01 && (*y-10.).abs()<0.01)));
+    let resized = client.buffer(82, 40, wl_shm::Format::Xrgb8888);
+    let pixels: Vec<_> = (0..3280)
+        .map(|pixel| {
+            if pixel % 82 < 40 {
+                0xffff0000
+            } else {
+                0xff0000ff
+            }
+        })
+        .collect();
+    write_pixels(&resized.file, 0, &pixels);
+    let serial = *native.events.lock().unwrap().serials.last().unwrap();
+    native.xdg.ack_configure(serial);
+    sub.set_position(20, 25);
+    let child_resized = solid(&client, (4, 4), 0xffffff00);
+    child_resized.attach(&child);
+    child.commit();
+    resized.attach(&native.surface);
+    native.surface.commit();
+    client.sync(&mut server);
+    assert_eq!(
+        server.window(&id).unwrap().displayed_size().unwrap().w,
+        width
+    );
+    let (after, _) = canvas.draw(&server);
+    assert_eq!(
+        after, before,
+        "the client buffer swap changed the animated outline or normalized content"
+    );
+    server.pointer_motion(sample.into(), InputTime::now());
+    server.state.touch_motion(
+        Some(0).into(),
+        (10. + width * 0.5, 20.).into(),
+        InputTime::now(),
+    );
+    server.state.touch_frame();
+    client.sync(&mut server);
+    assert!(pointer::take(&pointer_log).iter().any(|event| matches!(event, pointer::Event::Motion(x, y) if (*x-61.5).abs()<0.01 && (*y-10.).abs()<0.01)));
+    assert!(touch::take(&touch_log).iter().any(|event| matches!(event, touch::Event::Motion(0, x, y) if (*x-41.).abs()<0.01 && (*y-10.).abs()<0.01)));
+    let marker = server
+        .window_under((10. + 21. * width / 82., 36.).into())
+        .unwrap();
+    assert_eq!(marker.surface, client.server_surface(&server, &child).id());
+    assert!((marker.position.x - 1.).abs() < 0.001 && (marker.position.y - 1.).abs() < 0.001);
+    touch::up(&mut server, 0);
+    assert!(!server.advance_motion(start + Duration::from_secs(1)));
+    canvas.draw(&server);
+    assert!(!canvas.draw(&server).1);
+}
+
+#[test]
 fn placement_motion_keeps_pixels_rounding_focus_ring_and_input_on_the_same_snapshot() {
     let mut server = server();
     let mut client = TestClient::connect(&mut server);

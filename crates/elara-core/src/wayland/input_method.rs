@@ -147,7 +147,7 @@ impl State {
             }
         }
         let parent = popup.native.get_parent()?;
-        let origin = self.surface_origin(&parent.surface)?;
+        let transform = self.surface_transform(&parent.surface)?;
         let bounds = self.output.as_ref()?.configuration.bounds();
         let tree =
             smithay::desktop::utils::bbox_from_surface_tree(popup.native.wl_surface(), (0, 0));
@@ -155,13 +155,21 @@ impl State {
             return None;
         }
         let cursor = popup.native.text_input_rectangle();
-        let x = (origin.x + f64::from(cursor.loc.x)).clamp(
+        let top = transform.global(cursor.loc.to_f64());
+        let bottom = transform.global(
+            (
+                f64::from(cursor.loc.x),
+                f64::from(cursor.loc.y) + f64::from(cursor.size.h),
+            )
+                .into(),
+        );
+        let x = top.x.clamp(
             bounds.loc.x,
             (bounds.loc.x + bounds.size.w - f64::from(tree.size.w)).max(bounds.loc.x),
         );
-        let mut y = origin.y + f64::from(cursor.loc.y) + f64::from(cursor.size.h);
+        let mut y = bottom.y;
         if y + f64::from(tree.size.h) > bounds.loc.y + bounds.size.h {
-            y = origin.y + f64::from(cursor.loc.y) - f64::from(tree.size.h);
+            y = top.y - f64::from(tree.size.h);
         }
         y = y.clamp(
             bounds.loc.y,
@@ -226,10 +234,10 @@ impl State {
             let popup = self.input_method.popup.as_ref().unwrap();
             let parent = popup.native.get_parent().unwrap();
             let cursor = popup.native.text_input_rectangle();
+            let transform = self.surface_transform(&parent.surface).unwrap();
             let rectangle = Rectangle::new(
-                (self.surface_origin(&parent.surface).unwrap() + cursor.loc.to_f64() - location)
-                    .to_i32_round(),
-                cursor.size,
+                (transform.global(cursor.loc.to_f64()) - location).to_i32_round(),
+                cursor.size.to_f64().upscale(transform.scale).to_i32_round(),
             );
             let popup = self.input_method.popup.as_mut().unwrap();
             if popup.sent_rectangle != Some(rectangle) {

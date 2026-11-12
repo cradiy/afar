@@ -103,6 +103,57 @@ fn server() -> WaylandServer {
 }
 
 #[test]
+fn confinement_uses_client_coordinates_inside_a_resizing_scene() {
+    let mut server = server();
+    let mut app = App::new(&mut server, 0);
+    server.set_keyboard_focus(Some(&app.id));
+    server.enable_motion();
+    let target = server.window(&app.id).unwrap().mapping().unwrap();
+    server
+        .arrange_windows(|_| {
+            vec![WindowPlacement::Floating {
+                target,
+                location: (0, 0).into(),
+                size: Some((24, 10).into()),
+            }]
+        })
+        .unwrap();
+    server.advance_motion(Instant::now() + Duration::from_millis(70));
+    let scale = server.window(&app.id).unwrap().displayed_size().unwrap().w / 12.;
+    motion(&mut server, 2. * scale, 2.);
+    let region = app
+        .client
+        .probe
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_region(&app.client.queue.handle(), ());
+    region.add(1, 1, 6, 6);
+    let log = Transitions::default();
+    let _constraint = manager(&mut app.client, &mut server).confine_pointer(
+        &app.native.surface,
+        &app.pointer,
+        Some(&region),
+        zwp_pointer_constraints_v1::Lifetime::Persistent,
+        &app.client.queue.handle(),
+        log.clone(),
+    );
+    app.client.sync(&mut server);
+    assert_eq!(*log.lock().unwrap(), [Transition::Confined]);
+    motion(&mut server, 70., 2.);
+    let cursor = server.cursor_position().unwrap();
+    assert!(cursor.x > 7. && cursor.x < 7. * scale);
+    let hit = server.window_under(cursor).unwrap();
+    assert!(hit.position.x >= 1. && hit.position.x < 7.);
+    app.client.sync(&mut server);
+    assert_eq!(
+        *log.lock().unwrap(),
+        [Transition::Confined],
+        "moving within a scaled surface repeatedly replaced its constraint"
+    );
+}
+
+#[test]
 fn locked_pointer_requires_active_window_keeps_relative_motion_and_warps_only_a_committed_hint_on_destroy()
  {
     let mut server = server();

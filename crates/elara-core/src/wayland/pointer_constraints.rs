@@ -57,7 +57,7 @@ impl Constraints {
 struct Active {
     surface: WlSurface,
     window: WindowId,
-    origin: Point<f64, Logical>,
+    transform: super::scene::SurfaceTransform,
     region: Region,
     locked: bool,
 }
@@ -189,13 +189,17 @@ impl State {
             Some((
                 focus.clone()?,
                 hit.window,
-                self.surface_origin(focus.as_ref()?)?,
+                self.surface_transform(focus.as_ref()?)?,
             ))
         });
         if let Some(mut active) = self.pointer_constraints.active.take() {
-            let valid = eligible.as_ref().is_some_and(|(surface, window, origin)| {
-                *surface == active.surface && *window == active.window && *origin == active.origin
-            });
+            let valid = eligible
+                .as_ref()
+                .is_some_and(|(surface, window, transform)| {
+                    *surface == active.surface
+                        && *window == active.window
+                        && *transform == active.transform
+                });
             if valid && self.pointer_constraints.dirty {
                 let (locked, region) = self
                     .constraint_region(&active.surface)
@@ -203,7 +207,7 @@ impl State {
                 active.locked = locked;
                 active.region = region;
             }
-            let keep = valid && active.region.contains(position - active.origin);
+            let keep = valid && active.region.contains(active.transform.local(position));
             self.pointer_constraints.active = Some(active);
             if !keep {
                 self.deactivate_constraint();
@@ -213,7 +217,7 @@ impl State {
         if activate
             && self.pointer_constraints.active.is_none()
             && self.pointer_constraints.blocked.is_none()
-            && let Some((surface, window, origin)) = eligible
+            && let Some((surface, window, transform)) = eligible
         {
             let geometry = self
                 .pointer_constraints
@@ -223,14 +227,14 @@ impl State {
                 .map(|pending| (pending.locked, pending.region))
                 .or_else(|| self.constraint_region(&surface));
             if let Some((locked, region)) = geometry {
-                if region.contains(position - origin) {
+                if region.contains(transform.local(position)) {
                     with_pointer_constraint(&surface, &pointer, |constraint| {
                         constraint.unwrap().activate()
                     });
                     self.pointer_constraints.active = Some(Active {
                         surface,
                         window,
-                        origin,
+                        transform,
                         region,
                         locked,
                     });
@@ -257,12 +261,10 @@ impl State {
         }
         let output = self.output.as_ref().unwrap().configuration;
         let clamp = |point| output.clamp_input(point);
-        Some(clamp(
-            active.region.confine(
-                self.pointer.current_location() - active.origin,
-                clamp(requested) - active.origin,
-            ) + active.origin,
-        ))
+        Some(clamp(active.transform.global(active.region.confine(
+            active.transform.local(self.pointer.current_location()),
+            active.transform.local(clamp(requested)),
+        ))))
     }
 
     pub(super) fn apply_constraint_hint(&mut self) {
@@ -276,10 +278,10 @@ impl State {
         {
             return;
         }
-        let Some(origin) = self.surface_origin(&surface) else {
+        let Some(transform) = self.surface_transform(&surface) else {
             return;
         };
-        let position = origin + hint;
+        let position = transform.global(hint);
         if self
             .output
             .as_ref()

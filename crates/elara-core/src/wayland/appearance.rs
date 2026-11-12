@@ -49,12 +49,7 @@ impl Window {
             && !self
                 .x11()
                 .is_some_and(|surface| surface.is_override_redirect()))
-        .then(|| {
-            Rectangle::new(
-                self.visual_location(),
-                self.geometry().unwrap().size.to_f64(),
-            )
-        })
+        .then(|| Rectangle::new(self.visual_location(), self.displayed_size().unwrap()))
     }
 }
 
@@ -150,6 +145,7 @@ struct SurfaceAppearance {
     ring_id: Id,
     original: Option<CommitCounter>,
     shape: Option<Shape>,
+    resize: Option<Scale<f64>>,
     initialized: bool,
     damage: DamageBag<i32, Physical>,
 }
@@ -160,6 +156,7 @@ impl Default for SurfaceAppearance {
             ring_id: Id::new(),
             original: None,
             shape: None,
+            resize: None,
             initialized: false,
             damage: DamageBag::default(),
         }
@@ -172,6 +169,26 @@ pub struct RoundedSurface<R: AppearanceRenderer> {
     programs: Option<R::Programs>,
     shape: Option<Shape>,
     damage: DamageSnapshot<i32, Physical>,
+    resize: Scale<f64>,
+    location: Point<f64, Physical>,
+}
+
+fn resized_geometry<R: AppearanceRenderer>(
+    surface: &WaylandSurfaceRenderElement<R>,
+    location: Point<f64, Physical>,
+    scale: Scale<f64>,
+    resize: Scale<f64>,
+) -> Rectangle<i32, Physical> {
+    let size = surface
+        .view()
+        .dst
+        .to_f64()
+        .to_physical((scale.x * resize.x, scale.y * resize.y));
+    let origin = location.to_i32_round();
+    Rectangle::new(
+        origin,
+        ((location + size.to_point()).to_i32_round() - origin).to_size(),
+    )
 }
 
 impl<R: AppearanceRenderer> RoundedSurface<R> {
@@ -181,6 +198,8 @@ impl<R: AppearanceRenderer> RoundedSurface<R> {
         shape: Option<Shape>,
         states: &SurfaceData,
         scale: Scale<f64>,
+        resize: Scale<f64>,
+        location: Point<f64, Physical>,
     ) -> Self {
         states
             .data_map
@@ -190,23 +209,30 @@ impl<R: AppearanceRenderer> RoundedSurface<R> {
             .get::<RefCell<SurfaceAppearance>>()
             .unwrap()
             .borrow_mut();
-        let geometry = surface.geometry(scale);
+        let geometry = resized_geometry(&surface, location, scale, resize);
         let relative = shape.map(|shape| shape.relative(geometry.loc));
         let original = surface.current_commit();
-        if !cache.initialized || cache.shape != relative {
+        if !cache.initialized || cache.shape != relative || cache.resize != Some(resize) {
             cache.damage.add([Rectangle::from_size(geometry.size)]);
         } else if cache.original != Some(original) {
             let damage = surface.damage_since(scale, cache.original);
-            cache.damage.add(damage.iter().copied());
+            cache.damage.add(
+                damage
+                    .iter()
+                    .map(|rect| rect.to_f64().upscale(resize).to_i32_up()),
+            );
         }
         cache.original = Some(original);
         cache.shape = relative;
+        cache.resize = Some(resize);
         cache.initialized = true;
         Self {
             surface,
             programs,
             shape,
             damage: cache.damage.snapshot(),
+            resize,
+            location,
         }
     }
 }
@@ -222,7 +248,7 @@ impl<R: AppearanceRenderer> Element for RoundedSurface<R> {
         self.surface.src()
     }
     fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
-        self.surface.geometry(scale)
+        resized_geometry(&self.surface, self.location, scale, self.resize)
     }
     fn transform(&self) -> Transform {
         self.surface.transform()
@@ -244,7 +270,12 @@ impl<R: AppearanceRenderer> Element for RoundedSurface<R> {
     }
     fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
         let Some(shape) = self.shape else {
-            return self.surface.opaque_regions(scale);
+            return self
+                .surface
+                .opaque_regions(scale)
+                .iter()
+                .map(|region| region.to_f64().upscale(self.resize).to_i32_down())
+                .collect();
         };
         let shape = shape.relative(self.geometry(scale).loc);
         let r = (shape.radius * shape.scale.x).ceil() as i32 + 1;
@@ -263,7 +294,11 @@ impl<R: AppearanceRenderer> Element for RoundedSurface<R> {
         self.surface
             .opaque_regions(scale)
             .iter()
-            .flat_map(|region| safe.iter().filter_map(|safe| region.intersection(*safe)))
+            .map(|region| region.to_f64().upscale(self.resize).to_i32_down())
+            .flat_map(|region| {
+                safe.iter()
+                    .filter_map(move |safe| region.intersection(*safe))
+            })
             .filter(|rect| !rect.is_empty())
             .collect()
     }
@@ -299,7 +334,7 @@ where
         }
     }
     fn underlying_storage(&self, renderer: &mut R) -> Option<UnderlyingStorage<'_>> {
-        if self.shape.is_none() {
+        if self.shape.is_none() && self.resize == Scale::from(1.) {
             self.surface.underlying_storage(renderer)
         } else {
             None
