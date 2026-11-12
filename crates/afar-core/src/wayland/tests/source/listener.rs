@@ -245,3 +245,77 @@ fn listener_survives_disable_enable_and_update_then_cleans_up_on_source_removal(
     drop(bind(&path));
     assert!(!path.exists());
 }
+
+#[derive(Clone, Default)]
+struct DesktopGlobals(Arc<Mutex<Vec<String>>>);
+
+impl Dispatch<wl_registry::WlRegistry, DesktopGlobals> for Probe {
+    fn event(
+        _: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        globals: &DesktopGlobals,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        use wayland_protocols_misc::{
+            zwp_input_method_v2::client::zwp_input_method_manager_v2::ZwpInputMethodManagerV2,
+            zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
+        };
+        use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::ZwlrLayerShellV1;
+        let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        else {
+            return;
+        };
+        match interface.as_str() {
+            "zwlr_layer_shell_v1" => {
+                let _: ZwlrLayerShellV1 = registry.bind(name, version, qh, ());
+            }
+            "zwp_input_method_manager_v2" => {
+                let _: ZwpInputMethodManagerV2 = registry.bind(name, version, qh, ());
+            }
+            "zwp_virtual_keyboard_manager_v1" => {
+                let _: ZwpVirtualKeyboardManagerV1 = registry.bind(name, version, qh, ());
+            }
+            _ => return,
+        }
+        globals.0.lock().unwrap().push(interface);
+    }
+}
+
+#[test]
+fn desktop_and_input_method_globals_bind_through_the_public_listener_after_reconnection() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("wayland-test");
+    let mut event_loop = EventLoop::<usize>::try_new().unwrap();
+    let source = Dispatcher::new(bind(&path), |_, _, calls| {
+        *calls += 1;
+        Ok(PostAction::Continue)
+    });
+    event_loop.handle().register_dispatcher(source).unwrap();
+    let mut calls = 0;
+    for _ in 0..2 {
+        let mut client = SocketClient::connect(&path);
+        let globals = DesktopGlobals::default();
+        client
+            .connection
+            .display()
+            .get_registry(&client.queue.handle(), globals.clone());
+        client.sync(&mut event_loop, &mut calls);
+        client.sync(&mut event_loop, &mut calls);
+        let mut names = globals.0.lock().unwrap().clone();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "zwlr_layer_shell_v1",
+                "zwp_input_method_manager_v2",
+                "zwp_virtual_keyboard_manager_v1"
+            ]
+        );
+    }
+}

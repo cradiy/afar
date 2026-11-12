@@ -9,7 +9,6 @@ mod cursor;
 mod direct;
 mod launch;
 mod policy;
-mod services;
 mod session;
 mod startup;
 
@@ -49,14 +48,6 @@ struct Arguments {
     /// Absolute automation socket path (otherwise created under XDG_RUNTIME_DIR)
     #[arg(long)]
     control_socket: Option<PathBuf>,
-
-    /// Input method executable, connected through a private WAYLAND_SOCKET
-    #[arg(long)]
-    input_method: Option<PathBuf>,
-
-    /// Desktop shell executable, authorized through a private WAYLAND_SOCKET
-    #[arg(long)]
-    shell: Option<PathBuf>,
 
     /// Start an authenticated local XWayland server for X11 applications
     #[arg(long)]
@@ -108,8 +99,6 @@ fn run(arguments: Arguments) -> Result<()> {
     let control = control::Startup::bind(arguments.control_socket)?;
     let options = startup::SessionOptions {
         socket,
-        input_method: arguments.input_method,
-        shell: arguments.shell,
         xwayland: arguments.xwayland,
         configuration,
         control,

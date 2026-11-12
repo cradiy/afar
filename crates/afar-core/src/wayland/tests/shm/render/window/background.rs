@@ -606,7 +606,7 @@ fn layer_blur_is_hidden_by_session_lock_and_retired_on_shell_disconnect() {
     below.map(&mut client, &mut server, &background);
     server.place_window(&below.id(&server, &client), (0, 0).into());
     let sharp = canvas.draw(&server).0;
-    let mut shell = super::layer::Shell::new(&mut server, ClientRole::Shell);
+    let mut shell = super::layer::Shell::new(&mut server);
     let panel = shell.layer(
         Layer::Overlay,
         (64, 40),

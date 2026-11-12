@@ -440,6 +440,9 @@ impl Session {
         }
         drop(graphics);
         self.activate_input(server);
+        if server.output_configuration().is_some() {
+            self.launcher.as_source_mut().ready()?;
+        }
         self.update(server, true, true)
     }
 }

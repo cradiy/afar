@@ -114,7 +114,6 @@ struct Control {
     manager: Manager,
     device: Device,
     log: Log,
-    name: u32,
 }
 
 fn bind(client: &mut TestClient, server: &mut WaylandServer) -> Global {
@@ -130,7 +129,7 @@ fn bind(client: &mut TestClient, server: &mut WaylandServer) -> Global {
 impl Control {
     fn new(server: &mut WaylandServer) -> Self {
         let (server_socket, socket) = UnixStream::pair().unwrap();
-        let mut client = TestClient::from_sockets(server, server_socket, socket, ClientRole::Shell);
+        let mut client = TestClient::from_sockets(server, server_socket, socket);
         let global = bind(&mut client, server);
         let global = global.lock().unwrap();
         let manager = global.manager.clone().unwrap();
@@ -146,7 +145,6 @@ impl Control {
             manager,
             device,
             log,
-            name: global.name.unwrap(),
         }
     }
 
@@ -180,31 +178,6 @@ fn reply(log: &SourceLog, mime: &str, reader: &mut UnixStream, bytes: &[u8]) {
     let mut received = Vec::new();
     reader.read_to_end(&mut received).unwrap();
     assert_eq!(received, bytes);
-}
-
-#[test]
-fn data_control_is_shell_only_and_global_id_knowledge_cannot_grant_access() {
-    let mut server = server();
-    let mut control = Control::new(&mut server);
-    let log = control.log.lock().unwrap();
-    assert!(log.clipboard.is_none() && log.primary.is_none());
-    assert_eq!((log.clipboard_updates, log.primary_updates), (1, 1));
-    drop(log);
-    for role in [ClientRole::Application, ClientRole::InputMethod] {
-        let (server_socket, socket) = UnixStream::pair().unwrap();
-        let mut other = TestClient::from_sockets(&mut server, server_socket, socket, role);
-        assert!(bind(&mut other, &mut server).lock().unwrap().name.is_none());
-        let registry = other
-            .connection
-            .display()
-            .get_registry(&other.queue.handle(), ());
-        let _: Manager = registry.bind(control.name, 1, &other.queue.handle(), ());
-        other.connection.flush().unwrap();
-        server.dispatch().unwrap();
-        assert!(other.data.upgrade().is_none());
-        assert!(other.queue.blocking_dispatch(&mut other.probe).is_err());
-        control.client.sync(&mut server);
-    }
 }
 
 #[test]

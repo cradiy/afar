@@ -3,9 +3,7 @@ use crate::wayland::{
     WindowMode,
     tests::toplevel_management::{Event, Watcher, events, snapshot},
 };
-use wayland_protocols_wlr::foreign_toplevel::v1::client::{
-    zwlr_foreign_toplevel_handle_v1 as handle, zwlr_foreign_toplevel_manager_v1 as manager,
-};
+use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_handle_v1 as handle;
 
 fn server() -> WaylandServer {
     let mut server = WaylandServer::new().unwrap();
@@ -77,8 +75,8 @@ fn shell_controls_share_core_activation_and_publish_modes_only_after_acknowledge
     assert!(server.activate_window(&first_id));
     watcher.sync(&mut server);
     assert!(snapshot(&handles[1]).states.is_empty());
-    let mut version1 = Watcher::with_role(&mut server, ClientRole::Shell, 1);
-    let mut version2 = Watcher::with_role(&mut server, ClientRole::Shell, 2);
+    let mut version1 = Watcher::with_version(&mut server, 1);
+    let mut version2 = Watcher::with_version(&mut server, 2);
     handles[0].set_maximized();
     handles[0].set_maximized();
     watcher.sync(&mut server);
@@ -384,7 +382,7 @@ fn shell_requests_respect_inactive_input_lock_exclusive_focus_and_grabbed_modes(
     watcher.sync(&mut server);
     assert!(!server.window(&id).unwrap().is_changing_mode());
     server.pointer_button(0x110, ButtonState::Released, InputTime::now());
-    let mut shell = super::layer::Shell::new(&mut server, ClientRole::Shell);
+    let mut shell = super::layer::Shell::new(&mut server);
     let panel = shell.layer(
         layer_shell::Layer::Overlay,
         (0, 2),
@@ -410,27 +408,8 @@ fn shell_requests_respect_inactive_input_lock_exclusive_focus_and_grabbed_modes(
 }
 
 #[test]
-fn ordinary_clients_cannot_bind_management_and_invalid_rectangles_isolate_the_offender() {
+fn invalid_rectangles_isolate_the_offender() {
     let mut server = server();
-    let watcher = Watcher::new(&mut server);
-    let name = watcher.log.lock().unwrap().name.unwrap();
-    for role in [ClientRole::Application, ClientRole::InputMethod] {
-        let mut other = Watcher::with_role(&mut server, role, 3);
-        assert!(other.log.lock().unwrap().manager.is_none());
-        let _: manager::ZwlrForeignToplevelManagerV1 =
-            other
-                .registry
-                .bind(name, 3, &other.client.queue.handle(), other.log.clone());
-        other.client.connection.flush().unwrap();
-        server.dispatch().unwrap();
-        assert!(
-            other
-                .client
-                .queue
-                .roundtrip(&mut other.client.probe)
-                .is_err()
-        );
-    }
     let mut app = TestClient::connect(&mut server);
     let native = Native::new(&app);
     let image = app.buffer(4, 2, wl_shm::Format::Xrgb8888);

@@ -22,8 +22,6 @@ struct Globals {
     text: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
     method: Option<zwp_input_method_manager_v2::ZwpInputMethodManagerV2>,
     keyboard: Option<zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1>,
-    method_name: Option<u32>,
-    keyboard_name: Option<u32>,
 }
 type SharedGlobals = Arc<Mutex<Globals>>;
 impl Dispatch<wl_registry::WlRegistry, SharedGlobals> for Probe {
@@ -49,12 +47,10 @@ impl Dispatch<wl_registry::WlRegistry, SharedGlobals> for Probe {
                 }
                 "zwp_input_method_manager_v2" => {
                     assert_eq!(version, 1);
-                    globals.method_name = Some(name);
                     globals.method = Some(registry.bind(name, 1, qh, ()));
                 }
                 "zwp_virtual_keyboard_manager_v1" => {
                     assert_eq!(version, 1);
-                    globals.keyboard_name = Some(name);
                     globals.keyboard = Some(registry.bind(name, 1, qh, ()));
                 }
                 _ => (),
@@ -304,7 +300,7 @@ struct Ime {
 }
 impl Ime {
     fn new(server: &mut WaylandServer) -> Self {
-        let mut client = TestClient::connect_input_method(server);
+        let mut client = TestClient::connect(server);
         let globals = globals(&mut client, server);
         let log = Log::default();
         let method = globals
@@ -425,7 +421,7 @@ fn layer_text_input_routes_commits_and_candidate_geometry_then_retires_them_on_u
     };
     let mut server = server();
     let mut ime = Ime::new(&mut server);
-    let mut shell = super::layer::Shell::new(&mut server, ClientRole::Shell);
+    let mut shell = super::layer::Shell::new(&mut server);
     let panel = shell.layer(
         zwlr_layer_shell_v1::Layer::Top,
         (12, 8),
@@ -1337,13 +1333,13 @@ fn persistent_candidate_surface_tracks_new_parents_and_never_reuses_old_frame_ow
 }
 
 #[test]
-fn only_authorized_connections_can_bind_input_method_and_virtual_keyboard_globals() {
+fn public_clients_can_bind_input_method_and_virtual_keyboard_but_only_one_method_is_active() {
     let mut server = server();
     let mut app = TestClient::connect(&mut server);
     let ordinary = globals(&mut app, &mut server);
     assert!(ordinary.lock().unwrap().text.is_some());
-    assert!(ordinary.lock().unwrap().method.is_none());
-    assert!(ordinary.lock().unwrap().keyboard.is_none());
+    assert!(ordinary.lock().unwrap().method.is_some());
+    assert!(ordinary.lock().unwrap().keyboard.is_some());
     let mut ime = Ime::new(&mut server);
     let second_log = Log::default();
     let globals = globals(&mut ime.client, &mut server);
@@ -1554,38 +1550,6 @@ fn replacing_grabs_and_destroying_inert_grabs_cannot_unset_the_active_input_meth
                 .any(|event| matches!(event, Event::Key(30, 1, _))),
             "inert={inert}"
         );
-    }
-}
-
-#[test]
-fn hidden_privileged_globals_cannot_be_bound_by_guessing_their_names() {
-    for keyboard in [false, true] {
-        let mut server = server();
-        let mut ime = Ime::new(&mut server);
-        let names = globals(&mut ime.client, &mut server);
-        let mut a = TestClient::connect(&mut server);
-        let registry = a.connection.display().get_registry(&a.queue.handle(), ());
-        if keyboard {
-            let _: zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1 = registry.bind(
-                names.lock().unwrap().keyboard_name.unwrap(),
-                1,
-                &a.queue.handle(),
-                (),
-            );
-        } else {
-            let _: zwp_input_method_manager_v2::ZwpInputMethodManagerV2 = registry.bind(
-                names.lock().unwrap().method_name.unwrap(),
-                1,
-                &a.queue.handle(),
-                (),
-            );
-        }
-        a.connection.flush().unwrap();
-        server.dispatch().unwrap();
-        assert!(a.queue.blocking_dispatch(&mut a.probe).is_err());
-        assert!(a.data.upgrade().is_none());
-        ime.sync(&mut server);
-        assert!(server.state.seat.input_method().has_instance());
     }
 }
 

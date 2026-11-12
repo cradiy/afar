@@ -240,7 +240,7 @@ fn installed_mirix_composes_chinese_over_an_isolated_authorized_connection() {
         }
     });
     let (server_socket, socket) = UnixStream::pair().unwrap();
-    server.insert_input_method_client(server_socket).unwrap();
+    server.insert_client(server_socket).unwrap();
     rustix::io::fcntl_setfd(&socket, rustix::io::FdFlags::empty()).unwrap();
     let log_path = directory.path().join("mirix.log");
     let output = File::create(&log_path).unwrap();

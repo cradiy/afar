@@ -62,22 +62,6 @@ impl Session {
             self.handle.remove(token);
             drop(devices);
         }
-        if let Some(token) = self.input_method_token.take() {
-            self.handle.remove(token);
-        }
-        if let Some(mut service) = self.input_method.take()
-            && let Err(error) = service.stop()
-        {
-            errors.push(error.into());
-        }
-        if let Some(token) = self.shell_token.take() {
-            self.handle.remove(token);
-        }
-        if let Some(mut service) = self.shell.take()
-            && let Err(error) = service.stop()
-        {
-            errors.push(error.into());
-        }
         if let Some(token) = self.wayland_token.take() {
             self.handle.remove(token);
         }

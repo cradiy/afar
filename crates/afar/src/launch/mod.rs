@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     ffi::{CString, OsString},
     io,
     os::{
@@ -68,6 +68,9 @@ pub(crate) struct Launcher {
     results: Channel<Completed>,
     pending: HashMap<u64, Option<Responder>>,
     next: u64,
+    startup: VecDeque<Arc<[String]>>,
+    session_ready: bool,
+    waiting_for_xwayland: bool,
     stopping: Arc<AtomicBool>,
     // Detaching on shutdown keeps a slow exec off the compositor's exit path.
     // A child returned after its receiver closes is reaped by this worker.
@@ -113,17 +116,45 @@ impl Launcher {
             results,
             pending: HashMap::new(),
             next: 0,
+            startup: VecDeque::new(),
+            session_ready: false,
+            waiting_for_xwayland: false,
             stopping,
             _worker: worker,
         })
     }
 
-    pub fn set_xwayland(&mut self, value: Option<(String, PathBuf)>) {
+    pub fn startup(&mut self, programs: Vec<Arc<[String]>>, wait_for_xwayland: bool) {
+        self.startup = programs.into();
+        self.waiting_for_xwayland = wait_for_xwayland;
+    }
+
+    pub fn ready(&mut self) -> io::Result<()> {
+        self.session_ready = true;
+        self.pump_startup()
+    }
+
+    pub fn set_xwayland(&mut self, value: Option<(String, PathBuf)>) -> io::Result<()> {
         Arc::make_mut(&mut self.environment).xwayland = value;
+        self.waiting_for_xwayland = false;
+        self.pump_startup()
+    }
+
+    fn pump_startup(&mut self) -> io::Result<()> {
+        if self.session_ready && !self.waiting_for_xwayland {
+            while self.pending.len() < REQUEST_LIMIT {
+                let Some(argv) = self.startup.pop_front() else {
+                    break;
+                };
+                self.queue(argv)
+                    .map_err(|error| io::Error::other(error.message))?;
+            }
+        }
+        Ok(())
     }
 
     fn queue(&mut self, argv: Arc<[String]>) -> Result<u64, Failure> {
-        if self.pending.len() == REQUEST_LIMIT {
+        if self.pending.len() >= REQUEST_LIMIT {
             return Err(Failure::new(
                 "resource_limit",
                 "Application launch queue is full",
@@ -319,6 +350,7 @@ impl EventSource for Launcher {
         if let Some(error) = error {
             return Err(error);
         }
+        self.pump_startup()?;
         Ok(action)
     }
     fn register(&mut self, poll: &mut Poll, factory: &mut TokenFactory) -> calloop::Result<()> {

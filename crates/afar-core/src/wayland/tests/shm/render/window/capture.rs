@@ -120,9 +120,9 @@ struct Capturer {
     globals: Global,
 }
 impl Capturer {
-    fn new(server: &mut WaylandServer, role: ClientRole) -> Self {
+    fn new(server: &mut WaylandServer) -> Self {
         let (a, b) = UnixStream::pair().unwrap();
-        let mut client = TestClient::from_sockets(server, a, b, role);
+        let mut client = TestClient::from_sockets(server, a, b);
         let globals = Global::default();
         client
             .connection
@@ -179,14 +179,9 @@ fn bytes(buffer: &TestBuffer) -> Vec<u8> {
     bytes
 }
 #[test]
-fn capture_authority_is_shell_only_and_frames_survive_parent_resource_destruction() {
+fn public_capture_frames_survive_parent_resource_destruction() {
     let mut server = server();
-    for role in [ClientRole::Application, ClientRole::InputMethod] {
-        let peer = Capturer::new(&mut server, role);
-        let g = peer.globals.lock().unwrap();
-        assert!(g.manager.is_none() && g.source.is_none());
-    }
-    let mut peer = Capturer::new(&mut server, ClientRole::Shell);
+    let mut peer = Capturer::new(&mut server);
     let (source, session, log) = peer.session(&mut server);
     let (_frame, buffer) = peer.frame(&mut server, &session, &log, (4, 4));
     source.destroy();
@@ -213,7 +208,7 @@ fn capture_authority_is_shell_only_and_frames_survive_parent_resource_destructio
 fn revocation_stops_orphaned_inflight_captures_even_after_the_backend_resumes() {
     for reason in 0..5 {
         let mut server = server();
-        let mut peer = Capturer::new(&mut server, ClientRole::Shell);
+        let mut peer = Capturer::new(&mut server);
         let (source, session, log) = peer.session(&mut server);
         let (_frame, buffer) = peer.frame(&mut server, &session, &log, (4, 4));
         let request = server.take_output_captures().pop().unwrap();
@@ -269,7 +264,7 @@ fn revocation_stops_orphaned_inflight_captures_even_after_the_backend_resumes() 
 fn output_resize_rejects_old_buffers_and_aborted_requests_do_not_block_replacement_frames() {
     for inflight in [false, true] {
         let mut server = server();
-        let mut peer = Capturer::new(&mut server, ClientRole::Shell);
+        let mut peer = Capturer::new(&mut server);
         let (_source, session, log) = peer.session(&mut server);
         let (old, buffer) = peer.frame(&mut server, &session, &log, (4, 4));
         let request = inflight.then(|| server.take_output_captures().pop().unwrap());

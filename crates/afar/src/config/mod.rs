@@ -91,6 +91,7 @@ pub(crate) struct Padding {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Settings {
+    pub startup: std::sync::Arc<[std::sync::Arc<[String]>]>,
     pub animations: Animations,
     pub appearance: Appearance,
     pub bindings: BTreeMap<Chord, Action>,
@@ -172,6 +173,7 @@ impl Settings {
             .appearance(document.get("appearance").unwrap(), &mut appearance)
             .unwrap();
         let mut settings = Self {
+            startup: Default::default(),
             animations: reader
                 .animations(document.get("animations").unwrap(), Animations::default())
                 .unwrap(),
@@ -242,8 +244,16 @@ impl Settings {
             )
         })?;
         let reader = Reader { path, source };
-        reader.unique(&document)?;
+        let mut startup = Vec::new();
+        let mut sections = HashSet::new();
         for node in document.nodes() {
+            if node.name().value() == "spawn-at-startup" {
+                startup.push(reader.spawn(node)?);
+                continue;
+            }
+            if !sections.insert(node.name().value()) {
+                return reader.fail(node, "duplicate setting or section");
+            }
             reader.shape(node, 0, &[], true)?;
             let children = reader.children(node)?;
             match node.name().value() {
@@ -408,6 +418,7 @@ impl Settings {
                 _ => return reader.fail(node, "unknown configuration section"),
             }
         }
+        self.startup = startup.into();
         Ok(())
     }
 
@@ -696,23 +707,27 @@ impl Reader<'_> {
             .and_then(KdlValue::as_bool)
             .ok_or_else(|| self.error(node, format!("expected boolean property {name}")))
     }
+    fn spawn(&self, node: &KdlNode) -> Result<std::sync::Arc<[String]>, Error> {
+        self.shape(node, node.entries().len(), &[], false)?;
+        let argv: Vec<_> = node
+            .entries()
+            .iter()
+            .map(|entry| {
+                entry
+                    .value()
+                    .as_string()
+                    .map(String::from)
+                    .ok_or_else(|| self.error(node, "spawn arguments must be strings"))
+            })
+            .collect::<Result<_, _>>()?;
+        afar_control::validate_spawn(&argv).map_err(|message| self.error(node, message))?;
+        Ok(argv.into())
+    }
+
     fn action(&self, node: &KdlNode) -> Result<Action, Error> {
         let window = |operation| Ok(Action::Window(operation));
         match node.name().value() {
-            "app.spawn" => {
-                self.shape(node, node.entries().len(), &[], false)?;
-                let argv: Vec<_> =
-                    node.entries()
-                        .iter()
-                        .map(|entry| {
-                            entry.value().as_string().map(String::from).ok_or_else(|| {
-                                self.error(node, "app.spawn arguments must be strings")
-                            })
-                        })
-                        .collect::<Result<_, _>>()?;
-                afar_control::validate_spawn(&argv).map_err(|message| self.error(node, message))?;
-                Ok(Action::Spawn(argv.into()))
-            }
+            "app.spawn" => Ok(Action::Spawn(self.spawn(node)?)),
             "window.close"
             | "window.minimize"
             | "window.toggle_fullscreen"

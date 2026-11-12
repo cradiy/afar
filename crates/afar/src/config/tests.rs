@@ -154,3 +154,33 @@ fn overrides_unbind_and_kdl_property_precedence_compile_into_one_binding_map() {
         Settings::defaults()
     );
 }
+
+#[test]
+fn startup_accepts_repeated_literal_argument_vectors_and_rejects_invalid_commands() {
+    let settings = Settings::parse(
+        Path::new("startup.kdl"),
+        r#"
+spawn-at-startup "panel" "argument with spaces" "$HOME"
+spawn-at-startup "input-method" ""
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        &*settings.startup[0],
+        ["panel", "argument with spaces", "$HOME"]
+    );
+    assert_eq!(&*settings.startup[1], ["input-method", ""]);
+    for source in [
+        "spawn-at-startup",
+        "spawn-at-startup \"\"",
+        "spawn-at-startup 123",
+        "spawn-at-startup \"panel\" arg=\"value\"",
+        "spawn-at-startup \"panel\" {}",
+        "keyboard {}\nkeyboard {}",
+    ] {
+        assert!(
+            Settings::parse(Path::new("startup.kdl"), source).is_err(),
+            "{source}"
+        );
+    }
+}

@@ -61,7 +61,7 @@ fn panel_and_output_lifecycles_update_bounds_without_forcing_floating_size_or_fo
     server.place_window(&id, (20, 30).into());
     server.activate_window(&id);
     client.sync(&mut server);
-    let mut desktop = layer::Shell::new(&mut server, ClientRole::Shell);
+    let mut desktop = layer::Shell::new(&mut server);
     let panel = desktop.layer(
         shell::Layer::Top,
         (0, 3),

@@ -32,7 +32,7 @@ impl DataDevice {
         let control = DataControlState::new::<State, _>(
             display,
             Some(&primary),
-            super::ClientState::is_shell,
+            super::ClientState::is_native,
         );
         Self {
             state: DataDeviceState::new::<State>(display),

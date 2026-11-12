@@ -1,7 +1,7 @@
 use smithay::{
     backend::{input::InputTime, renderer::utils::with_renderer_surface_state},
     output::Output,
-    reexports::wayland_server::{Client, DisplayHandle, protocol::wl_output::WlOutput},
+    reexports::wayland_server::{DisplayHandle, protocol::wl_output::WlOutput},
     utils::{Logical, Point, Rectangle, Serial, Size},
     wayland::shell::{
         wlr_layer::{
@@ -14,8 +14,8 @@ use smithay::{
 };
 
 use super::{
-    ClientRole, ClientState, InputActivity, ObjectId, Resource, State, WaylandServer, WindowId,
-    WlSurface, scene::SceneOwner,
+    ClientState, InputActivity, ObjectId, Resource, State, WaylandServer, WindowId, WlSurface,
+    scene::SceneOwner,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -47,7 +47,7 @@ pub(super) struct Surface {
 impl Layers {
     pub fn new(display: &DisplayHandle) -> Self {
         Self {
-            shell: WlrLayerShellState::new_with_filter::<State, _>(display, ClientState::is_shell),
+            shell: WlrLayerShellState::new_with_filter::<State, _>(display, ClientState::is_native),
             surfaces: Vec::new(),
             work_area: None,
             restore: None,
@@ -71,15 +71,6 @@ impl Surface {
 }
 
 impl WaylandServer {
-    /// Only this owner-authorized connection can bind layer-shell v5. Ordinary
-    /// listener clients and input methods do not acquire desktop shell authority.
-    pub fn insert_shell_client(
-        &mut self,
-        stream: std::os::unix::net::UnixStream,
-    ) -> std::io::Result<Client> {
-        self.insert_connection(stream, ClientRole::Shell)
-    }
-
     /// Usable logical output area after committed, mapped layer reservations.
     /// Fullscreen continues to use the complete output.
     pub fn output_work_area(&self) -> Option<Rectangle<i32, Logical>> {

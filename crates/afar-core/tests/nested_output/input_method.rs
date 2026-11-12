@@ -221,7 +221,7 @@ pub(super) fn check(
         .output_configuration()
         .unwrap();
     let height = (f64::from(configuration.size.h) / configuration.scale).round() as i32;
-    let mut ime = Client::connect_role(dispatcher.as_source_mut().server_mut(), true);
+    let mut ime = Client::connect(dispatcher.as_source_mut().server_mut());
     let method = ime
         .probe
         .input_method

@@ -563,7 +563,7 @@ impl OutputHandler for State {
     ) {
         if output
             .client()
-            .is_some_and(|client| super::ClientState::is_shell(&client))
+            .is_some_and(|client| super::ClientState::is_native(&client))
         {
             self.refresh_managed_outputs();
         }

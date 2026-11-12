@@ -38,6 +38,9 @@ decisions as unresolved; the documents do not approve a public protocol.
 
 ## Architectural boundaries
 
+- Prefer existing Linux and Wayland protocols for external integration. Introduce
+  Afar-specific contracts only for concrete capabilities those interfaces cannot
+  express, after user confirmation.
 - Keep compositor mechanics, interaction policies, and the desktop shell
   separate. Do not make the compositor core depend on GPUI to composite client
   surfaces. GPUI may be used for the shell.

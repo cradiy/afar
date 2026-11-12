@@ -61,15 +61,13 @@ struct InputPopup {
 
 impl InputMethod {
     pub fn new(display: &DisplayHandle, physical_keymap: KeymapFile) -> Self {
-        let trusted = |client: &smithay::reexports::wayland_server::Client| {
-            client
-                .get_data::<ClientState>()
-                .is_some_and(|state| state.role == super::ClientRole::InputMethod)
-        };
         Self {
             _text: TextInputManagerState::new::<State>(display),
-            _method: InputMethodManagerState::new::<State, _>(display, trusted),
-            _virtual_keyboard: VirtualKeyboardManagerState::new::<State, _>(display, trusted),
+            _method: InputMethodManagerState::new::<State, _>(display, ClientState::is_native),
+            _virtual_keyboard: VirtualKeyboardManagerState::new::<State, _>(
+                display,
+                ClientState::is_native,
+            ),
             focus: None,
             had_instance: false,
             popup: None,

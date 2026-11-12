@@ -18,12 +18,7 @@ use smithay::backend::{
     session::Event as SeatEvent,
 };
 
-use crate::{
-    Result,
-    cursor::NativeCursor,
-    policy::DesktopPolicy,
-    services::{DesktopService, ServiceKind},
-};
+use crate::{Result, cursor::NativeCursor, policy::DesktopPolicy};
 mod bindings;
 mod device;
 mod input;
@@ -83,10 +78,6 @@ struct Session {
     failed_frame: Option<FailedFrame>,
     cursor: Option<NativeCursor>,
     cursor_timer: Option<RegistrationToken>,
-    input_method: Option<DesktopService>,
-    shell: Option<DesktopService>,
-    input_method_token: Option<RegistrationToken>,
-    shell_token: Option<RegistrationToken>,
     configuration: Dispatcher<'static, crate::config::reload::ReloadSource, Self>,
     policy: DesktopPolicy,
     bindings: VtBindings,
@@ -105,8 +96,6 @@ pub(super) fn run(
 ) -> Result<()> {
     let crate::startup::SessionOptions {
         socket,
-        input_method,
-        shell,
         xwayland,
         configuration,
         control,
@@ -140,32 +129,14 @@ pub(super) fn run(
     server.enable_pointer_constraints();
     server.enable_session_lock();
     server.enable_output_power();
+    let startup = settings.startup.to_vec();
     let policy = DesktopPolicy::new(&mut server, settings)?;
     let repeat_fd = policy.repeat_fd().try_clone_to_owned()?;
     let edge_scroll_fd = policy.edge_scroll_fd().try_clone_to_owned()?;
-    let mut source = WaylandSource::bind_absolute(server, socket.clone())?;
-    let input_method = input_method
-        .map(|executable| {
-            DesktopService::spawn(
-                source.server_mut(),
-                &executable,
-                ServiceKind::InputMethod,
-                &control_path,
-            )
-        })
-        .transpose()?;
-    let shell = shell
-        .map(|executable| {
-            DesktopService::spawn(
-                source.server_mut(),
-                &executable,
-                ServiceKind::Shell,
-                &control_path,
-            )
-        })
-        .transpose()?;
+    let source = WaylandSource::bind_absolute(server, socket.clone())?;
     let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP])?;
-    let launcher = crate::launch::Launcher::new(socket.clone(), control_path.clone())?;
+    let mut launcher = crate::launch::Launcher::new(socket.clone(), control_path.clone())?;
+    launcher.startup(startup, xwayland);
     let (seat, seat_source) = SeatSession::new()?;
     let devices = DrmDeviceSource::new(&seat.seat())?;
     if !devices.device_list().any(|(id, _)| id == target.dev_id()) {
@@ -206,10 +177,10 @@ pub(super) fn run(
                         session
                             .launcher
                             .as_source_mut()
-                            .set_xwayland(Some((display, xauthority)));
+                            .set_xwayland(Some((display, xauthority)))?;
                     }
                     XWaylandEvent::Exited { status, reason } => {
-                        session.launcher.as_source_mut().set_xwayland(None);
+                        session.launcher.as_source_mut().set_xwayland(None)?;
                         log::info!("XWayland exited: {status} ({reason:?})")
                     }
                 }
@@ -260,10 +231,6 @@ pub(super) fn run(
         failed_frame: None,
         cursor: Some(cursor),
         cursor_timer: None,
-        input_method: None,
-        shell: None,
-        shell_token: None,
-        input_method_token: None,
         policy,
         configuration,
         bindings,
@@ -276,40 +243,6 @@ pub(super) fn run(
     };
     let start = (|| -> Result<()> {
         session.wayland_token = Some(handle.register_dispatcher(session.wayland.clone())?);
-        if let Some((process, fd)) = input_method {
-            session.input_method = Some(process);
-            session.input_method_token = Some(
-                handle
-                    .insert_source(
-                        Generic::new(fd, Interest::READ, Mode::Level),
-                        |_, _, session| {
-                            let status = session.input_method.as_mut().unwrap().stop()?;
-                            session.input_method = None;
-                            session.input_method_token = None;
-                            log::info!("Input method exited: {}", status.unwrap());
-                            Ok(PostAction::Remove)
-                        },
-                    )
-                    .map_err(|error| error.error)?,
-            );
-        }
-        if let Some((process, fd)) = shell {
-            session.shell = Some(process);
-            session.shell_token = Some(
-                handle
-                    .insert_source(
-                        Generic::new(fd, Interest::READ, Mode::Level),
-                        |_, _, session| {
-                            let status = session.shell.as_mut().unwrap().stop()?;
-                            session.shell = None;
-                            session.shell_token = None;
-                            log::info!("Shell exited: {}", status.unwrap());
-                            Ok(PostAction::Remove)
-                        },
-                    )
-                    .map_err(|error| error.error)?,
-            );
-        }
         session.seat_token = Some(
             handle
                 .insert_source(seat_source, |event, _, session| {

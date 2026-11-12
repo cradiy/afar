@@ -23,10 +23,7 @@ use smithay::{
     reexports::winit::{cursor::Cursor, dpi::PhysicalSize, window::WindowAttributes},
 };
 
-use crate::{
-    Result,
-    services::{DesktopService, ServiceKind},
-};
+use crate::Result;
 
 struct Frame {
     _elements: Vec<SceneElement<GlesRenderer>>,
@@ -50,8 +47,6 @@ struct Session {
     signal: LoopSignal,
     in_flight: Option<RegistrationToken>,
     failed_frame: Option<FailedFrame>,
-    input_method: Option<DesktopService>,
-    shell: Option<DesktopService>,
     failure: Option<Box<dyn std::error::Error>>,
     paced_callbacks: Vec<FrameCallbacks>,
     closing: bool,
@@ -71,8 +66,6 @@ struct Session {
 pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
     let crate::startup::SessionOptions {
         socket,
-        input_method,
-        shell,
         xwayland,
         configuration,
         control,
@@ -87,33 +80,14 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
     server.enable_motion();
     let mut observations = crate::control::Observations::new(&mut server, control.publisher());
     server.enable_toplevel_drag();
+    let startup = settings.startup.to_vec();
     let policy = crate::policy::DesktopPolicy::new(&mut server, settings)?;
     let repeat_fd = policy.repeat_fd().try_clone_to_owned()?;
     let edge_scroll_fd = policy.edge_scroll_fd().try_clone_to_owned()?;
     let mut source = WaylandSource::bind_absolute(server, socket.clone())?;
-    let input_method = input_method
-        .map(|executable| {
-            DesktopService::spawn(
-                source.server_mut(),
-                &executable,
-                ServiceKind::InputMethod,
-                &control_path,
-            )
-        })
-        .transpose()?;
-    let shell = shell
-        .map(|executable| {
-            DesktopService::spawn(
-                source.server_mut(),
-                &executable,
-                ServiceKind::Shell,
-                &control_path,
-            )
-        })
-        .transpose()?;
-    // The service has its original signal mask; graphics workers inherit ours.
     let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP])?;
-    let launcher = crate::launch::Launcher::new(socket.clone(), control_path.clone())?;
+    let mut launcher = crate::launch::Launcher::new(socket.clone(), control_path.clone())?;
+    launcher.startup(startup, xwayland);
     let (mut output, events) = NestedOutput::new(
         WindowAttributes::default()
             .with_title("Afar")
@@ -176,38 +150,6 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
         afar_control::Backend::Nested,
         |request, reply, session: &mut Session| session.dispatch_control(request, reply),
     )?;
-    let input_method = if let Some((process, fd)) = input_method {
-        handle
-            .insert_source(
-                Generic::new(fd, Interest::READ, Mode::Level),
-                |_, _, session| {
-                    let status = session.input_method.as_mut().unwrap().stop()?;
-                    session.input_method = None;
-                    log::info!("Input method exited: {}", status.unwrap());
-                    Ok(PostAction::Remove)
-                },
-            )
-            .map_err(|error| error.error)?;
-        Some(process)
-    } else {
-        None
-    };
-    let shell = if let Some((process, fd)) = shell {
-        handle
-            .insert_source(
-                Generic::new(fd, Interest::READ, Mode::Level),
-                |_, _, session| {
-                    let status = session.shell.as_mut().unwrap().stop()?;
-                    session.shell = None;
-                    log::info!("Shell exited: {}", status.unwrap());
-                    Ok(PostAction::Remove)
-                },
-            )
-            .map_err(|error| error.error)?;
-        Some(process)
-    } else {
-        None
-    };
     let wayland = Dispatcher::new(source, |event, server, session: &mut Session| {
         if event.xwayland_update {
             while let Some(event) = server.take_xwayland_event() {
@@ -223,10 +165,10 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
                         session
                             .launcher
                             .as_source_mut()
-                            .set_xwayland(Some((display, xauthority)));
+                            .set_xwayland(Some((display, xauthority)))?;
                     }
                     XWaylandEvent::Exited { status, reason } => {
-                        session.launcher.as_source_mut().set_xwayland(None);
+                        session.launcher.as_source_mut().set_xwayland(None)?;
                         log::info!("XWayland exited: {status} ({reason:?})")
                     }
                 }
@@ -323,8 +265,6 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
         signal: event_loop.get_signal(),
         in_flight: None,
         failed_frame: None,
-        input_method,
-        shell,
         failure: None,
         paced_callbacks: Vec::new(),
         closing: false,
@@ -339,6 +279,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
         schedule: OutputSchedule::new(),
         output,
     };
+    session.launcher.as_source_mut().ready()?;
     session.redraw();
     println!("WAYLAND_DISPLAY={}", socket.display());
     println!("AFAR_CONTROL_SOCKET={}", control_path.display());
@@ -352,12 +293,6 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
     if let Err(error) = &retirement {
         log::error!("Nested frame cleanup: {error}");
     }
-    let service = session
-        .input_method
-        .as_mut()
-        .map(DesktopService::stop)
-        .transpose();
-    let shell = session.shell.as_mut().map(DesktopService::stop).transpose();
     let mut source = session.wayland.as_source_mut();
     let shutdown = source.server_mut().shutdown();
     let cleanup = source
@@ -369,8 +304,6 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
     }
     result?;
     retirement?;
-    service?;
-    shell?;
     shutdown?;
     cleanup?;
     Ok(())

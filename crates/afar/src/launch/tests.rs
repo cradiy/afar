@@ -132,9 +132,10 @@ with open(sys.argv[1],'w') as f:json.dump({'argv':sys.argv[2:],'wayland':os.gete
     argv[3] = next.to_str().unwrap().into();
     launcher
         .as_source_mut()
-        .set_xwayland(Some((":88".into(), directory.path().join("authority"))));
+        .set_xwayland(Some((":88".into(), directory.path().join("authority"))))
+        .unwrap();
     launcher.as_source_mut().queue(argv.into()).unwrap();
-    launcher.as_source_mut().set_xwayland(None);
+    launcher.as_source_mut().set_xwayland(None).unwrap();
     while state.count < 3 {
         loop_.dispatch(Duration::from_secs(2), &mut state).unwrap();
     }
@@ -191,5 +192,92 @@ fn outstanding_launches_are_bounded_and_completion_releases_capacity_after_exec_
     launcher.as_source_mut().queue(argv).unwrap();
     while count < REQUEST_LIMIT + 1 {
         loop_.dispatch(Duration::from_secs(2), &mut count).unwrap();
+    }
+}
+
+#[test]
+fn startup_waits_for_the_session_and_xwayland_drains_past_capacity_and_runs_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = Launcher::new(
+        directory.path().join("wayland"),
+        directory.path().join("control"),
+    )
+    .unwrap();
+    let mut server = WaylandServer::new().unwrap();
+    let observations =
+        crate::control::Observations::new(&mut server, afar_control::Publisher::new().unwrap());
+    let mut loop_ = EventLoop::<usize>::try_new().unwrap();
+    let handle = loop_.handle();
+    let watcher = handle.clone();
+    let launcher = Dispatcher::new(launcher, move |event: Completion, _, count: &mut usize| {
+        *count += 1;
+        complete(&watcher, event, &observations)
+    });
+    handle.register_dispatcher(launcher.clone()).unwrap();
+    let mut programs = vec![vec!["/afar/nonexistent-startup".into()].into()];
+    let count = REQUEST_LIMIT + 2;
+    for index in 0..count {
+        programs.push(
+            vec![
+                "/usr/bin/python3".into(),
+                "-c".into(),
+                "import os,sys;open(sys.argv[1],'a').write(os.environ['DISPLAY']+'\\n')".into(),
+                directory
+                    .path()
+                    .join(index.to_string())
+                    .to_str()
+                    .unwrap()
+                    .into(),
+            ]
+            .into(),
+        );
+    }
+    launcher.as_source_mut().startup(programs, true);
+    let mut completed = 0;
+    loop_
+        .dispatch(Duration::from_millis(20), &mut completed)
+        .unwrap();
+    assert_eq!(completed, 0, "startup ran before session readiness");
+    launcher
+        .as_source_mut()
+        .set_xwayland(Some((":88".into(), directory.path().join("authority"))))
+        .unwrap();
+    loop_
+        .dispatch(Duration::from_millis(20), &mut completed)
+        .unwrap();
+    assert_eq!(
+        completed, 0,
+        "XWayland readiness bypassed session readiness"
+    );
+    launcher.as_source_mut().ready().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while completed < count + 1
+        || (0..count).any(|index| {
+            fs::read_to_string(directory.path().join(index.to_string()))
+                .ok()
+                .as_deref()
+                != Some(":88\n")
+        })
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "startup queue stopped draining"
+        );
+        loop_
+            .dispatch(Duration::from_millis(20), &mut completed)
+            .unwrap();
+    }
+    // Output reactivation and later XWayland events must not relaunch startup jobs.
+    launcher.as_source_mut().ready().unwrap();
+    launcher.as_source_mut().set_xwayland(None).unwrap();
+    loop_
+        .dispatch(Duration::from_millis(20), &mut completed)
+        .unwrap();
+    assert_eq!(completed, count + 1);
+    for index in 0..count {
+        assert_eq!(
+            fs::read_to_string(directory.path().join(index.to_string())).unwrap(),
+            ":88\n"
+        );
     }
 }

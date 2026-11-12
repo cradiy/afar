@@ -53,7 +53,7 @@ fn keyboard_cycle_leaves_on_demand_shell_focus_without_overriding_an_exclusive_l
     let window = client.window(&mut server, (100, 80));
     policy.reconcile_windows(&mut server, true);
     let (server_socket, socket) = UnixStream::pair().unwrap();
-    let identity = server.insert_shell_client(server_socket).unwrap();
+    let identity = server.insert_client(server_socket).unwrap();
     let mut shell = Client::connected(&mut server, identity, socket);
     let log = Log::default();
     shell
@@ -118,7 +118,7 @@ fn pointer_top_edge_uses_the_physical_output_but_maximizes_inside_the_shell_work
     let window = client.window(&mut server, (100, 80));
     policy.reconcile_windows(&mut server, true);
     let (server_socket, socket) = UnixStream::pair().unwrap();
-    let identity = server.insert_shell_client(server_socket).unwrap();
+    let identity = server.insert_client(server_socket).unwrap();
     let mut shell = Client::connected(&mut server, identity, socket);
     let log = Log::default();
     shell
@@ -193,7 +193,7 @@ fn padding_is_applied_inside_the_shell_work_area_in_logical_units_for_both_tiled
         let window = client.window(&mut server, (100, 80));
         policy.reconcile_windows(&mut server, true);
         let (server_socket, socket) = UnixStream::pair().unwrap();
-        let identity = server.insert_shell_client(server_socket).unwrap();
+        let identity = server.insert_client(server_socket).unwrap();
         let mut shell = Client::connected(&mut server, identity, socket);
         let log = Log::default();
         shell

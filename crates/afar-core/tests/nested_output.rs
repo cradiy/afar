@@ -111,18 +111,8 @@ struct Client {
 
 impl Client {
     fn connect(server: &mut WaylandServer) -> Self {
-        Self::connect_role(server, false)
-    }
-
-    fn connect_role(server: &mut WaylandServer, input_method: bool) -> Self {
         let (server_socket, client_socket) = UnixStream::pair().unwrap();
-        let server_id = if input_method {
-            server.insert_input_method_client(server_socket)
-        } else {
-            server.insert_client(server_socket)
-        }
-        .unwrap()
-        .id();
+        let server_id = server.insert_client(server_socket).unwrap().id();
         let connection = Connection::from_socket(client_socket.try_clone().unwrap()).unwrap();
         let queue = connection.new_event_queue();
         connection.display().get_registry(&queue.handle(), ());

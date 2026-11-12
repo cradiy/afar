@@ -14,7 +14,7 @@ fn fullscreen_commit_hides_passive_top_input_and_callbacks_but_preserves_overlay
     server.state.set_touch_available(true);
     let (mut app, native, _image, id) = app(&mut server);
     let (_touch, touches) = touch::bind(&mut app, &mut server);
-    let mut shell = Shell::new(&mut server, ClientRole::Shell);
+    let mut shell = Shell::new(&mut server);
     let panel = shell.layer(
         shell::Layer::Top,
         (0, 2),
@@ -91,7 +91,7 @@ fn fullscreen_commit_hides_passive_top_input_and_callbacks_but_preserves_overlay
 fn fullscreen_keeps_exclusive_and_focused_on_demand_layers_visible_until_focus_returns() {
     let mut server = server();
     let (mut app, native, _image, id) = app(&mut server);
-    let mut shell = Shell::new(&mut server, ClientRole::Shell);
+    let mut shell = Shell::new(&mut server);
     let (_keys, keys) = keyboard::bind(&mut shell.client, &mut server);
     let panel = shell.layer(
         shell::Layer::Top,
@@ -144,7 +144,7 @@ fn fullscreen_keeps_exclusive_and_focused_on_demand_layers_visible_until_focus_r
 fn offscreen_and_minimized_fullscreen_columns_do_not_hide_top_layers() {
     let mut server = server();
     let (mut app, native, _image, id) = app(&mut server);
-    let mut shell = Shell::new(&mut server, ClientRole::Shell);
+    let mut shell = Shell::new(&mut server);
     let panel = shell.layer(
         shell::Layer::Top,
         (0, 2),
@@ -201,7 +201,7 @@ fn offscreen_and_minimized_fullscreen_columns_do_not_hide_top_layers() {
 fn fullscreen_closing_picture_fades_above_panel_without_retaining_input() {
     let mut server = server();
     let (mut app, native, _image, _id) = app(&mut server);
-    let mut shell = Shell::new(&mut server, ClientRole::Shell);
+    let mut shell = Shell::new(&mut server);
     let panel = shell.layer(
         shell::Layer::Top,
         (0, 2),

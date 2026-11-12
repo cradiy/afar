@@ -16,9 +16,6 @@ mod launch;
 #[path = "../src/policy/mod.rs"]
 #[allow(dead_code, unused_imports)]
 mod policy;
-#[path = "../src/services.rs"]
-#[allow(unused_imports)]
-mod services;
 #[path = "../src/startup.rs"]
 mod startup;
 
@@ -79,8 +76,6 @@ mod session {
             signal: event_loop.get_signal(),
             in_flight: None,
             failed_frame: None,
-            input_method: None,
-            shell: None,
             failure: None,
             paced_callbacks: Vec::new(),
             closing: false,

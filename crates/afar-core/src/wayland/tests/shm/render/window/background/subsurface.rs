@@ -85,7 +85,7 @@ fn subsurface_blur_samples_its_parent_obeys_synchronized_commits_and_restacking(
             .unwrap()
     );
     output(&mut server, (96, 64), 1.);
-    let mut shell = super::super::layer::Shell::new(&mut server, ClientRole::Shell);
+    let mut shell = super::super::layer::Shell::new(&mut server);
     let globals = bind(&mut shell.client, &mut server);
     let desktop = Native::on_surface(&shell.client, surface(&shell.client));
     let blue = scene::solid(&shell.client, (96, 64), 0xff0000ff);

@@ -1,6 +1,5 @@
 use super::*;
 use crate::wayland::tests::foreign_toplevel::{Event, Watcher, events, metadata};
-use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_list_v1;
 
 fn server() -> WaylandServer {
     let mut server = WaylandServer::new().unwrap();
@@ -184,33 +183,6 @@ fn subscribers_get_the_current_snapshot_and_independent_stop_destroy_and_reconne
 }
 
 #[test]
-fn only_authorized_shell_connections_can_discover_or_bind_the_list() {
-    let mut server = server();
-    let watcher = Watcher::new(&mut server);
-    let name = watcher.log.lock().unwrap().name.unwrap();
-    for role in [ClientRole::Application, ClientRole::InputMethod] {
-        let mut other = Watcher::with_role(&mut server, role);
-        assert!(other.log.lock().unwrap().manager.is_none());
-        let registry = other
-            .client
-            .connection
-            .display()
-            .get_registry(&other.client.queue.handle(), ());
-        let _: ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1 =
-            registry.bind(name, 1, &other.client.queue.handle(), other.log.clone());
-        other.client.connection.flush().unwrap();
-        server.dispatch().unwrap();
-        assert!(
-            other
-                .client
-                .queue
-                .roundtrip(&mut other.client.probe)
-                .is_err()
-        );
-    }
-}
-
-#[test]
 fn output_and_placement_changes_keep_window_identity_and_layer_surfaces_are_not_listed() {
     use wayland_protocols_wlr::layer_shell::v1::client::{
         zwlr_layer_shell_v1 as shell, zwlr_layer_surface_v1 as layer,
@@ -224,7 +196,7 @@ fn output_and_placement_changes_keep_window_identity_and_layer_surfaces_are_not_
     let mut watcher = Watcher::new(&mut server);
     let handle = watcher.handles()[0].clone();
     let initial = metadata(&handle);
-    let mut shell = super::layer::Shell::new(&mut server, ClientRole::Shell);
+    let mut shell = super::layer::Shell::new(&mut server);
     let panel = shell.layer(
         shell::Layer::Top,
         (0, 2),

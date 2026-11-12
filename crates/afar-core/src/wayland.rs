@@ -328,17 +328,6 @@ impl WaylandServer {
 
     /// Takes ownership of an already accepted client connection.
     pub fn insert_client(&mut self, stream: UnixStream) -> io::Result<Client> {
-        self.insert_connection(stream, ClientRole::Application)
-    }
-
-    /// Admits an owner-authorized input method connection. Only these connections
-    /// may bind input-method-v2 and virtual-keyboard-v1. The ordinary listener
-    /// never grants this authority; process names and credentials are not used.
-    pub fn insert_input_method_client(&mut self, stream: UnixStream) -> io::Result<Client> {
-        self.insert_connection(stream, ClientRole::InputMethod)
-    }
-
-    fn insert_connection(&mut self, stream: UnixStream, role: ClientRole) -> io::Result<Client> {
         if !self.accepting_clients {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -349,7 +338,6 @@ impl WaylandServer {
         let client = self.display.handle().insert_client(
             stream,
             Arc::new(ClientState {
-                role,
                 compositor: CompositorClientState::default(),
                 disconnected_clients: self.disconnected_clients.clone(),
             }),
@@ -597,24 +585,14 @@ struct State {
     placement_update: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ClientRole {
-    Application,
-    InputMethod,
-    Shell,
-}
-
 struct ClientState {
-    role: ClientRole,
     compositor: CompositorClientState,
     disconnected_clients: Arc<Mutex<Vec<ClientId>>>,
 }
 
 impl ClientState {
-    fn is_shell(client: &Client) -> bool {
-        client
-            .get_data::<Self>()
-            .is_some_and(|data| data.role == ClientRole::Shell)
+    fn is_native(client: &Client) -> bool {
+        client.get_data::<Self>().is_some()
     }
 }
 

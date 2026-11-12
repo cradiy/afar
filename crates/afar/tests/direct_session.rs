@@ -918,7 +918,11 @@ fn main() {
         std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     let config_path = directory.path().join("interaction.kdl");
-    std::fs::write(&config_path, include_str!("direct_session/bindings.kdl")).unwrap();
+    let mut config = include_str!("direct_session/bindings.kdl").to_owned();
+    config.push_str(&format!(
+        "\nspawn-at-startup {:?}\n",
+        shell.to_str().unwrap()
+    ));
     let vt_remapping = std::env::var("AFAR_NATIVE_VT_REMAP").as_deref() == Ok("1");
     let mut command = Command::new(executable);
     command.env(
@@ -927,8 +931,6 @@ fn main() {
     );
     command.arg("--config").arg(&config_path);
     command
-        .arg("--shell")
-        .arg(&shell)
         .env("AFAR_NATIVE_TEST_BINARY", std::env::current_exe().unwrap())
         .env("AFAR_NATIVE_SHELL_READY", &shell_ready)
         .env("XKB_DEFAULT_RULES", "evdev")
@@ -964,11 +966,13 @@ fn main() {
         && std::env::var("AFAR_NATIVE_GPU_STRESS").as_deref() != Ok("1")
         && std::env::var_os("AFAR_NATIVE_NESTED_RETIREMENT_TEST").is_none()
     {
-        command
-            .env("WAYLAND_DEBUG", "client")
-            .arg("--input-method")
-            .arg(executable);
+        command.env("WAYLAND_DEBUG", "client");
+        config.push_str(&format!(
+            "spawn-at-startup {:?}\n",
+            executable.to_str().unwrap()
+        ));
     }
+    std::fs::write(&config_path, config).unwrap();
     let mut child = ChildGuard(command.spawn().unwrap());
     let deadline = Instant::now() + Duration::from_secs(10);
     while !wayland_socket.exists() {
@@ -982,7 +986,7 @@ fn main() {
     while !shell_ready.exists()
         || !std::fs::read_to_string(&error_path)
             .unwrap()
-            .contains("Shell exited: exit status: 0")
+            .contains("exit_status: 0")
     {
         assert!(
             Instant::now() < deadline && child.0.try_wait().unwrap().is_none(),
@@ -992,7 +996,7 @@ fn main() {
         thread::sleep(Duration::from_millis(2));
     }
     println!(
-        "native session: trusted layer shell, FIFO refresh gates, timed single-pixel content, alpha blending and output capture pixels, cursor options, presentation timestamps and remapping passed"
+        "native session: public layer shell, FIFO refresh gates, timed single-pixel content, alpha blending and output capture pixels, cursor options, presentation timestamps and remapping passed"
     );
     let control_socket = afar_control::select_endpoint(
         None,
@@ -1025,10 +1029,10 @@ fn main() {
     queue.roundtrip(&mut state).unwrap();
     queue.roundtrip(&mut state).unwrap();
     assert!(
-        state.layers.manager.is_none()
-            && state.image_capture.manager.is_none()
-            && state.image_capture.sources.is_none(),
-        "the ordinary listener granted shell authority"
+        state.layers.manager.is_some()
+            && state.image_capture.manager.is_some()
+            && state.image_capture.sources.is_some(),
+        "desktop globals must be usable through the ordinary Wayland listener"
     );
     let _relative = state
         .relative_pointer

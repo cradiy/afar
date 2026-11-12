@@ -69,8 +69,10 @@ example constitutes approval of an external contract.
 - A layout proposal cannot grant focus, inject input, capture content, or change
   security state outside core authorization. Built-in in-process policies remain
   trusted code, not a sandbox.
-- Do not derive privilege from an app ID, window title, shell-like appearance,
-  or a same-user socket connection alone. Define trust establishment per service.
+- Native clients use the ordinary Wayland listener for desktop and input-method
+  protocols. Do not assign service identity from app IDs, window titles, or layer
+  namespaces. Enforce input-method ownership, session lock, and capture restrictions
+  in the core independently of how a process was started.
 - Session lock enforcement belongs to the compositor. Normal shell surfaces and
   ordinary window commands cannot bypass it. A lock-client crash must not unlock
   the session or expose normal desktop content. See the

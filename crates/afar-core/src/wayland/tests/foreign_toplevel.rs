@@ -126,11 +126,8 @@ pub(super) struct Watcher {
 }
 impl Watcher {
     pub fn new(server: &mut WaylandServer) -> Self {
-        Self::with_role(server, ClientRole::Shell)
-    }
-    pub fn with_role(server: &mut WaylandServer, role: ClientRole) -> Self {
         let (server_socket, socket) = UnixStream::pair().unwrap();
-        let mut client = TestClient::from_sockets(server, server_socket, socket, role);
+        let mut client = TestClient::from_sockets(server, server_socket, socket);
         let log = Self::bind(&client);
         client.sync(server);
         client.sync(server);

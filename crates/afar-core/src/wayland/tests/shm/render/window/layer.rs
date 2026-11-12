@@ -127,9 +127,9 @@ pub(super) struct Shell {
     globals: Registry,
 }
 impl Shell {
-    pub fn new(server: &mut WaylandServer, role: ClientRole) -> Self {
+    pub fn new(server: &mut WaylandServer) -> Self {
         let (server_socket, socket) = UnixStream::pair().unwrap();
-        let mut client = TestClient::from_sockets(server, server_socket, socket, role);
+        let mut client = TestClient::from_sockets(server, server_socket, socket);
         let globals = Registry::default();
         client
             .connection
@@ -230,37 +230,11 @@ fn app(server: &mut WaylandServer) -> (TestClient, Native, TestBuffer, WindowId)
 }
 
 #[test]
-fn only_owner_authorized_shell_connections_can_discover_or_bind_layer_shell() {
-    let mut server = server();
-    let shell = Shell::new(&mut server, ClientRole::Shell);
-    let name = shell.globals.lock().unwrap().name.unwrap();
-    for role in [ClientRole::Application, ClientRole::InputMethod] {
-        let mut other = Shell::new(&mut server, role);
-        assert!(other.globals.lock().unwrap().shell.is_none());
-        let registry = other
-            .client
-            .connection
-            .display()
-            .get_registry(&other.client.queue.handle(), ());
-        let _: shell::ZwlrLayerShellV1 = registry.bind(name, 5, &other.client.queue.handle(), ());
-        other.client.connection.flush().unwrap();
-        server.dispatch().unwrap();
-        assert!(
-            other
-                .client
-                .queue
-                .roundtrip(&mut other.client.probe)
-                .is_err()
-        );
-    }
-}
-
-#[test]
 fn layer_stack_input_regions_and_fractional_output_placement_agree_with_rendering() {
     let mut server = server();
     server.state.set_touch_available(true);
     let (_app, _native, _image, id) = app(&mut server);
-    let mut shell = Shell::new(&mut server, ClientRole::Shell);
+    let mut shell = Shell::new(&mut server);
     let bottom = shell.layer(
         shell::Layer::Bottom,
         (0, 0),
@@ -336,7 +310,7 @@ fn exclusive_keyboard_priority_restores_window_focus_and_on_demand_focus_remains
     let mut server = server();
     let (mut app, _native, _buffer, id) = app(&mut server);
     let (_keyboard, app_keys) = keyboard::bind(&mut app, &mut server);
-    let mut shell = Shell::new(&mut server, ClientRole::Shell);
+    let mut shell = Shell::new(&mut server);
     let (_keyboard, keys) = keyboard::bind(&mut shell.client, &mut server);
     let panel = shell.layer(
         shell::Layer::Top,
@@ -405,7 +379,7 @@ fn exclusive_keyboard_priority_restores_window_focus_and_on_demand_focus_remains
 #[test]
 fn unmapping_and_output_retirement_release_reservations_and_cannot_reuse_old_mapping_callbacks() {
     let mut server = server();
-    let mut shell = Shell::new(&mut server, ClientRole::Shell);
+    let mut shell = Shell::new(&mut server);
     let panel = shell.layer(
         shell::Layer::Top,
         (0, 2),
@@ -473,7 +447,7 @@ fn a_reconnected_shell_replaces_reservations_and_exclusive_focus_without_remappi
     let (_keyboard, keys) = keyboard::bind(&mut client, &mut server);
     server.set_keyboard_focus(Some(&id));
     for _ in 0..2 {
-        let mut shell = Shell::new(&mut server, ClientRole::Shell);
+        let mut shell = Shell::new(&mut server);
         let panel = shell.layer(
             shell::Layer::Overlay,
             (0, 2),
@@ -520,7 +494,7 @@ fn layer_popups_map_above_their_parent_and_retire_with_its_mapping() {
         let mut server = server();
         let (mut app_client, native, _buffer, app_id) = app(&mut server);
         let (_keyboard, keys) = keyboard::bind(&mut app_client, &mut server);
-        let mut shell = Shell::new(&mut server, ClientRole::Shell);
+        let mut shell = Shell::new(&mut server);
         let panel = shell.layer(
             shell::Layer::Top,
             (0, 2),
@@ -665,7 +639,7 @@ fn layer_popups_map_above_their_parent_and_retire_with_its_mapping() {
 fn layer_reservations_reconfigure_maximized_windows_while_fullscreen_uses_the_whole_output() {
     let mut server = server();
     let (mut app, native, _image, id) = app(&mut server);
-    let mut shell = Shell::new(&mut server, ClientRole::Shell);
+    let mut shell = Shell::new(&mut server);
     let panel = shell.layer(
         shell::Layer::Top,
         (0, 2),
@@ -722,7 +696,7 @@ fn layer_reservations_reconfigure_maximized_windows_while_fullscreen_uses_the_wh
 #[test]
 fn layer_margins_and_exclusive_edges_commit_together_and_large_sizes_remain_constrained() {
     let mut server = server();
-    let mut shell = Shell::new(&mut server, ClientRole::Shell);
+    let mut shell = Shell::new(&mut server);
     let panel = shell.layer(
         shell::Layer::Top,
         (4, 1),
@@ -783,7 +757,7 @@ fn layer_margins_and_exclusive_edges_commit_together_and_large_sizes_remain_cons
 fn session_lock_excludes_shell_layers_popups_and_input_even_when_the_shell_commits() {
     let mut server = server();
     server.enable_session_lock();
-    let mut shell = Shell::new(&mut server, ClientRole::Shell);
+    let mut shell = Shell::new(&mut server);
     let panel = shell.layer(
         shell::Layer::Overlay,
         (0, 0),

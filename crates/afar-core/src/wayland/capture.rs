@@ -64,11 +64,11 @@ impl Capture {
         Self {
             source: OutputCaptureSourceState::new_with_filter::<State, _>(
                 display,
-                ClientState::is_shell,
+                ClientState::is_native,
             ),
             copy: ImageCopyCaptureState::new_with_filter::<State, _>(
                 display,
-                ClientState::is_shell,
+                ClientState::is_native,
             ),
             sessions: Vec::new(),
             pending: Vec::new(),

@@ -48,11 +48,7 @@ impl WaylandServer {
         assert!(self.state.session_lock.manager.is_none());
         self.state.session_lock.manager = Some(SessionLockManagerState::new::<State, _>(
             &self.display.handle(),
-            |client| {
-                client
-                    .get_data::<super::ClientState>()
-                    .is_some_and(|data| data.role != super::ClientRole::InputMethod)
-            },
+            |client| client.get_data::<super::ClientState>().is_some(),
         ));
     }
 
