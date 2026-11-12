@@ -18,6 +18,7 @@ impl Target {
 
 pub(super) struct Preview {
     source: WindowMapping,
+    serial: smithay::utils::Serial,
     target: Target,
     location: Point<f64, Logical>,
     geometry: Option<Rectangle<i32, Logical>>,
@@ -37,10 +38,23 @@ impl Scrolling {
         movement: &WindowMove,
     ) -> Option<Target> {
         let area = layout.area(server.output_work_area()?)?.to_f64();
+        let output = server.output_configuration()?.bounds();
         let delta = movement.location - movement.start;
-        if !area.contains(movement.location) || delta.x.abs().max(delta.y.abs()) < 8. {
+        if !output.contains(movement.location)
+            || movement.location.y < area.loc.y
+            || movement.location.y >= area.loc.y + area.size.h
+            || delta.x.abs().max(delta.y.abs()) < 8.
+        {
             return None;
         }
+        // Horizontal padding remains a usable insertion edge while dragging.
+        let location = Point::from((
+            movement
+                .location
+                .x
+                .clamp(area.loc.x, area.loc.x + area.size.w),
+            movement.location.y,
+        ));
         let source = server.window(&movement.window)?;
         if source.mapping().as_ref() != Some(&movement.mapping())
             || source.parent().is_some()
@@ -50,11 +64,7 @@ impl Scrolling {
         {
             return None;
         }
-        if source
-            .tiled_geometry()?
-            .to_f64()
-            .contains(movement.location)
-        {
+        if source.tiled_geometry()?.to_f64().contains(location) {
             return None;
         }
         let (window, rect) = self
@@ -72,28 +82,20 @@ impl Scrolling {
             .filter_map(|window| window.tiled_geometry().map(|rect| (window, rect.to_f64())))
             .min_by(|(_, a), (_, b)| {
                 let distance = |rect: &Rectangle<f64, Logical>| {
-                    let dx = movement.location.x
-                        - movement
-                            .location
-                            .x
-                            .clamp(rect.loc.x, rect.loc.x + rect.size.w);
-                    let dy = movement.location.y
-                        - movement
-                            .location
-                            .y
-                            .clamp(rect.loc.y, rect.loc.y + rect.size.h);
+                    let dx = location.x - location.x.clamp(rect.loc.x, rect.loc.x + rect.size.w);
+                    let dy = location.y - location.y.clamp(rect.loc.y, rect.loc.y + rect.size.h);
                     dx * dx + dy * dy
                 };
                 distance(a).total_cmp(&distance(b))
             })?;
         let edge = (rect.size.w / 4.).min(48.);
         let anchor = window.mapping().unwrap();
-        Some(if movement.location.x < rect.loc.x + edge {
+        Some(if location.x < rect.loc.x + edge {
             Target::Column(anchor, elara_control::HorizontalDirection::Left)
-        } else if movement.location.x >= rect.loc.x + rect.size.w - edge {
+        } else if location.x >= rect.loc.x + rect.size.w - edge {
             Target::Column(anchor, elara_control::HorizontalDirection::Right)
         } else {
-            Target::Row(anchor, movement.location.y >= rect.loc.y + rect.size.h / 2.)
+            Target::Row(anchor, location.y >= rect.loc.y + rect.size.h / 2.)
         })
     }
 
@@ -192,6 +194,7 @@ impl Scrolling {
         if !force
             && let Some(previous) = &mut self.drop_preview
             && previous.source == source
+            && previous.serial == sample.serial
             && previous.target == target
         {
             previous.location = sample.location;
@@ -233,6 +236,7 @@ impl Scrolling {
         let changed = server.set_window_move_preview(geometry.map(|geometry| (&source, geometry)));
         self.drop_preview = Some(Preview {
             source,
+            serial: sample.serial,
             target,
             location: sample.location,
             geometry,
@@ -246,13 +250,33 @@ impl Scrolling {
         layout: Layout,
         movement: &WindowMove,
     ) -> Result<OperationOutcome, LayoutError> {
+        let pan = self.pan.take();
+        let result = self.apply_drop(server, layout, movement);
+        if !matches!(
+            result,
+            Ok(OperationOutcome::Applied | OperationOutcome::Accepted)
+        ) {
+            self.pan = pan;
+            self.restore_pan();
+        }
+        result
+    }
+
+    fn apply_drop(
+        &mut self,
+        server: &mut WaylandServer,
+        layout: Layout,
+        movement: &WindowMove,
+    ) -> Result<OperationOutcome, LayoutError> {
         self.admit(server, &movement.window)?;
         self.refresh(server);
         let target = self
             .drop_preview
             .take()
             .filter(|preview| {
-                preview.source == movement.mapping() && preview.location == movement.location
+                preview.source == movement.mapping()
+                    && preview.serial == movement.serial
+                    && preview.location == movement.location
             })
             .map(|preview| preview.target)
             .or_else(|| self.target_at(server, layout, movement));

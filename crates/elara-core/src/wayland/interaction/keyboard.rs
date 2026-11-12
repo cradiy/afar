@@ -182,6 +182,7 @@ impl State {
         self.start_interaction(
             Interaction {
                 input: Input::Keyboard,
+                serial,
                 window: target.clone(),
                 start: (0., 0.).into(),
                 initial,
@@ -191,7 +192,6 @@ impl State {
                 last_motion: None,
             },
             None,
-            serial,
         );
         true
     }

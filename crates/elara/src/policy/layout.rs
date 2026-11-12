@@ -69,6 +69,20 @@ pub(super) struct Arrangement {
 }
 
 impl Arrangement {
+    pub(super) fn update_edge_scroll(
+        &mut self,
+        server: &mut WaylandServer,
+        layout: Layout,
+        timer: &mut super::edge_scroll::EdgeScroll,
+    ) -> std::io::Result<bool> {
+        if layout.selected == LayoutKind::Scrolling {
+            self.scrolling.update_edge_scroll(server, layout, timer)
+        } else {
+            timer.step(None)?;
+            Ok(self.scrolling.restore_pan())
+        }
+    }
+
     pub(super) fn update_drop_preview(
         &mut self,
         server: &mut WaylandServer,

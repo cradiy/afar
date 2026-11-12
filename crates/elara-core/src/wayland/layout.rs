@@ -203,7 +203,7 @@ impl WaylandServer {
         &mut self,
         propose: impl FnOnce(&LayoutView<'_>) -> Vec<WindowPlacement>,
     ) -> Result<OperationOutcome, LayoutError> {
-        self.arrange(propose, None)
+        self.arrange(propose, None, None)
     }
 
     /// Apply a tiled resize proposal only while its original validated grab owns
@@ -216,13 +216,92 @@ impl WaylandServer {
         if !self.state.owns_layout_resize(resize) {
             return Err(OperationError::Busy.into());
         }
-        self.arrange(propose, Some(resize.target.id()))
+        self.arrange(propose, Some(resize.target.id()), None)
+    }
+
+    /// Translate accepted scrolling slots during the original pointer grab.
+    /// The moving root stays under the pointer; sizes, modes and membership do not change.
+    pub fn pan_scrolling_move(
+        &mut self,
+        movement: &super::WindowMove,
+        delta: i32,
+    ) -> Result<OperationOutcome, LayoutError> {
+        let live = self.window_pointer_move().ok_or(OperationError::Busy)?;
+        if live.serial != movement.serial || live.mapping() != movement.mapping() {
+            return Err(OperationError::StaleTarget.into());
+        }
+        if !self.window(&movement.window).is_some_and(|window| {
+            window.scrolling_origin().is_some()
+                && window.parent().is_none()
+                && window.mode() == super::WindowMode::Normal
+                && !window.is_changing_mode()
+                && !window.is_minimized()
+        }) {
+            return Err(OperationError::Unsupported.into());
+        }
+        if delta == 0 {
+            return Ok(OperationOutcome::Unchanged);
+        }
+        let shift = |point: Point<i32, Logical>| -> Result<Point<i32, Logical>, LayoutError> {
+            Ok((
+                point
+                    .x
+                    .checked_add(delta)
+                    .ok_or(OperationError::Unsupported)?,
+                point.y,
+            )
+                .into())
+        };
+        let mut placements = Vec::new();
+        for window in self.mapped_windows() {
+            if let Some(tiled) = window.tiled.filter(|tile| tile.mode_origin.is_some()) {
+                if window.is_changing_mode() {
+                    return Err(OperationError::Busy.into());
+                }
+                let location = shift(tiled.geometry.loc)?;
+                location
+                    .x
+                    .checked_add(tiled.geometry.size.w)
+                    .ok_or(OperationError::Unsupported)?;
+                let mode_origin = shift(tiled.mode_origin.unwrap())?;
+                mode_origin
+                    .x
+                    .checked_add(window.geometry().unwrap().size.w)
+                    .ok_or(OperationError::Unsupported)?;
+                placements.push(WindowPlacement::Scrolling {
+                    target: window.mapping().unwrap(),
+                    geometry: Rectangle::new(location, tiled.geometry.size),
+                    mode_origin,
+                });
+            } else if window.parent().is_some()
+                && !window.is_minimized()
+                && window.mode() == super::WindowMode::Normal
+                && !window.is_changing_mode()
+            {
+                let mut root = window;
+                while let Some(parent) = root.parent() {
+                    root = self.window(parent).unwrap();
+                }
+                if root.id() != &movement.window
+                    && root.scrolling_origin().is_some()
+                    && let Some(location) = window.location()
+                {
+                    placements.push(WindowPlacement::Floating {
+                        target: window.mapping().unwrap(),
+                        location: shift(location)?,
+                        size: None,
+                    });
+                }
+            }
+        }
+        self.arrange(|_| placements, None, Some(&movement.window))
     }
 
     fn arrange(
         &mut self,
         propose: impl FnOnce(&LayoutView<'_>) -> Vec<WindowPlacement>,
         resizing: Option<&WindowId>,
+        moving: Option<&WindowId>,
     ) -> Result<OperationOutcome, LayoutError> {
         let placements = propose(&LayoutView { server: self });
         if placements.is_empty() {
@@ -259,7 +338,10 @@ impl WaylandServer {
             {
                 return Err(OperationError::Unsupported.into());
             }
-            if self.state.window_geometry_busy(window.id()) && resizing != Some(window.id()) {
+            if self.state.window_geometry_busy(window.id())
+                && resizing != Some(window.id())
+                && moving != Some(window.id())
+            {
                 return Err(OperationError::Busy.into());
             }
             let constraint_floating = match placement {
@@ -380,7 +462,8 @@ impl WaylandServer {
             }
             // Scrolling moves constrained content with its column while retaining
             // the normal restore size. Other layouts keep output-anchored modes.
-            let size = size.filter(|_| window.mode() == super::WindowMode::Normal);
+            let size =
+                size.filter(|_| moving.is_none() && window.mode() == super::WindowMode::Normal);
             let location = if window.mode() == super::WindowMode::Normal {
                 location
             } else {
@@ -411,7 +494,7 @@ impl WaylandServer {
                 constraint_floating,
                 floating_override,
                 normal,
-                moved: window.location() != Some(location),
+                moved: moving != Some(window.id()) && window.location() != Some(location),
                 inserted: window.location().is_none(),
                 size_base,
             });

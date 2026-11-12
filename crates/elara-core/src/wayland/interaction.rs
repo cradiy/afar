@@ -37,6 +37,7 @@ enum Input {
 #[derive(Debug)]
 pub struct WindowMove {
     pub window: WindowId,
+    pub serial: Serial,
     /// Desktop logical position of the initiating physical button press.
     pub start: Point<f64, Logical>,
     /// Latest desktop logical pointer position, or its position at release.
@@ -55,6 +56,7 @@ impl WindowMove {
 
 pub(super) struct Interaction {
     input: Input,
+    serial: Serial,
     pub(super) window: WindowId,
     start: Point<f64, Logical>,
     initial: Rectangle<i32, Logical>,
@@ -125,6 +127,7 @@ impl super::WaylandServer {
         let start = self.state.pointer.grab_start_data()?;
         window.mapped.then(|| WindowMove {
             window: window.id.clone(),
+            serial: interaction.serial,
             mapping: window.mapping_order,
             start: start.location,
             location: interaction.last_motion.unwrap_or(start.location),
@@ -177,6 +180,7 @@ impl State {
         let window = self.window(&interaction.window).unwrap();
         self.move_drop = Some(WindowMove {
             window: window.id.clone(),
+            serial: interaction.serial,
             start,
             location,
             mapping: window.mapping_order,
@@ -244,6 +248,7 @@ impl State {
         let initial = Rectangle::new(window.location.unwrap(), window.geometry().unwrap().size);
         let interaction = Interaction {
             input: Input::Pointer,
+            serial: SERIAL_COUNTER.next_serial(),
             window: target.clone(),
             start: location,
             initial,
@@ -260,7 +265,6 @@ impl State {
                 button,
                 location,
             }),
-            SERIAL_COUNTER.next_serial(),
         );
         Ok(())
     }
@@ -340,6 +344,7 @@ impl State {
         self.start_interaction(
             Interaction {
                 input,
+                serial,
                 window: id,
                 start: location,
                 initial,
@@ -349,7 +354,6 @@ impl State {
                 last_motion: None,
             },
             pointer_start,
-            serial,
         );
     }
 
@@ -357,8 +361,8 @@ impl State {
         &mut self,
         mut interaction: Interaction,
         pointer_start: Option<GrabStartData<Self>>,
-        serial: Serial,
     ) {
+        let serial = interaction.serial;
         self.move_drop = None;
         self.clear_move_preview();
         let Interaction {
@@ -500,6 +504,7 @@ impl State {
         self.start_interaction(
             Interaction {
                 input: Input::Dnd(sequence),
+                serial: SERIAL_COUNTER.next_serial(),
                 window: id.clone(),
                 start: location,
                 initial: Rectangle::new(position, size),
@@ -509,7 +514,6 @@ impl State {
                 last_motion: None,
             },
             None,
-            SERIAL_COUNTER.next_serial(),
         );
         self.raise_window_branch(&id.surface);
         self.refresh_root_popups(&id.surface);

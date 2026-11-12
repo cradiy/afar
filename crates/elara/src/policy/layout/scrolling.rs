@@ -7,6 +7,7 @@ use super::*;
 
 mod columns;
 mod drop;
+mod pan;
 mod sizing;
 
 #[derive(Clone)]
@@ -54,6 +55,7 @@ pub(super) struct Scrolling {
     offset: i64,
     centered: Option<Centered>,
     drop_preview: Option<drop::Preview>,
+    pan: Option<pan::Pan>,
     focused: Option<WindowMapping>,
     configured_width: Option<f64>,
     columns: Vec<Column>,

@@ -3,6 +3,7 @@ use super::*;
 mod centering;
 mod columns;
 mod dropping;
+mod edge_scroll;
 mod floating;
 mod insertion;
 mod padding;

@@ -86,6 +86,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
     server.enable_toplevel_drag();
     let policy = crate::policy::DesktopPolicy::new(&mut server, settings)?;
     let repeat_fd = policy.repeat_fd().try_clone_to_owned()?;
+    let edge_scroll_fd = policy.edge_scroll_fd().try_clone_to_owned()?;
     let mut source = WaylandSource::bind_absolute(server, socket.clone())?;
     let input_method = input_method
         .map(|executable| {
@@ -241,28 +242,30 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
         Ok(PostAction::Continue)
     });
     let registration = handle.register_dispatcher(wayland.clone())?;
-    handle
-        .insert_source(
-            Generic::new(repeat_fd, Interest::READ, Mode::Level),
-            |_, _, session| {
-                if session.closing {
-                    return Ok(PostAction::Continue);
-                }
-                let source = session.wayland.clone();
-                let mut source = source.as_source_mut();
-                let server = source.server_mut();
-                let commands = session.policy.dispatch_shortcuts(server)?;
-                session.launch_shortcuts()?;
-                if commands {
-                    session.policy.recover_windows(server);
-                    session.apply_cursor(server);
-                    session.redraw();
-                }
-                server.flush()?;
-                Ok(PostAction::Continue)
-            },
-        )
-        .map_err(|error| error.error)?;
+    for fd in [repeat_fd, edge_scroll_fd] {
+        handle
+            .insert_source(
+                Generic::new(fd, Interest::READ, Mode::Level),
+                |_, _, session| {
+                    if session.closing {
+                        return Ok(PostAction::Continue);
+                    }
+                    let source = session.wayland.clone();
+                    let mut source = source.as_source_mut();
+                    let server = source.server_mut();
+                    let commands = session.policy.dispatch_shortcuts(server)?;
+                    session.launch_shortcuts()?;
+                    if commands {
+                        session.policy.recover_windows(server);
+                        session.apply_cursor(server);
+                        session.redraw();
+                    }
+                    server.flush()?;
+                    Ok(PostAction::Continue)
+                },
+            )
+            .map_err(|error| error.error)?;
+    }
     handle
         .insert_source(events, |event, _, session| session.host_event(event))
         .map_err(|error| error.error)?;

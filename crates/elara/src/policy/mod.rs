@@ -20,6 +20,7 @@ use crate::config::{Pointer, Settings};
 use crate::commands::{self, Command, Shortcut, Shortcuts};
 
 mod control;
+mod edge_scroll;
 pub(crate) use control::ControlEffect;
 mod layout;
 mod navigation;
@@ -33,6 +34,7 @@ pub(super) struct DesktopPolicy {
     last_mapping: u64,
     initial_rules: rules::InitialRules,
     shortcuts: Shortcuts,
+    edge_scroll: edge_scroll::EdgeScroll,
     bounds: Option<Rectangle<i32, Logical>>,
     recovery: Vec<WindowId>,
     switching: switching::Switching,
@@ -53,6 +55,7 @@ impl DesktopPolicy {
             last_mapping: 0,
             initial_rules: rules::InitialRules::default(),
             shortcuts: Shortcuts::install(server, settings.clone())?,
+            edge_scroll: edge_scroll::EdgeScroll::new()?,
             bounds: None,
             recovery: Vec::new(),
             switching: switching::Switching::default(),
@@ -135,6 +138,10 @@ impl DesktopPolicy {
     pub fn pointer_press(&self, server: &mut WaylandServer, button: u32, time: InputTime) -> bool {
         let settings = self.settings.borrow();
         pointer_press(server, button, time, &settings.pointer, settings.layout)
+    }
+
+    pub fn edge_scroll_fd(&self) -> BorrowedFd<'_> {
+        self.edge_scroll.fd()
     }
 
     pub fn repeat_fd(&self) -> BorrowedFd<'_> {
@@ -363,8 +370,10 @@ impl DesktopPolicy {
         progress == layout::Progress::Applied
     }
 
-    fn finish_pointer_move(&mut self, server: &mut WaylandServer) {
+    fn finish_pointer_move(&mut self, server: &mut WaylandServer) -> bool {
+        let mut completed = false;
         if let Some(drop) = server.take_window_move_drop() {
+            completed = true;
             let window = server.window(&drop.window).unwrap();
             if window.tiled_geometry().is_some() {
                 self.tile_drop = Some(drop);
@@ -373,7 +382,7 @@ impl DesktopPolicy {
             }
         }
         let Some(drop) = self.tile_drop.take() else {
-            return;
+            return completed;
         };
         let mapping = drop.mapping();
         let Some(window) = server.window(mapping.id()).filter(|window| {
@@ -381,19 +390,19 @@ impl DesktopPolicy {
                 && window.tiled_geometry().is_some()
                 && !window.is_minimized()
         }) else {
-            return;
+            return completed;
         };
         // A release can precede the client's acknowledged restore buffer.
         if window.is_changing_mode() {
             self.tile_drop = Some(drop);
-            return;
+            return completed;
         }
         if window.mode() != WindowMode::Normal
             || server.window_interacting()
             || server.pointer_grabbed()
             || server.touch_grabbed()
         {
-            return;
+            return completed;
         }
         let delta = drop.location - drop.start;
         if delta.x.abs().max(delta.y.abs()) >= 8. {
@@ -421,6 +430,7 @@ impl DesktopPolicy {
             }
         }
         self.layout_pending = true;
+        true
     }
 
     fn maximize_floating_drop(&mut self, server: &mut WaylandServer, drop: WindowMove) {
@@ -503,7 +513,8 @@ impl DesktopPolicy {
     }
 
     pub fn dispatch_shortcuts(&mut self, server: &mut WaylandServer) -> io::Result<bool> {
-        let mut changed = self.switching.refresh(server, &self.shortcuts);
+        let mut changed = self.finish_pointer_move(server);
+        changed |= self.switching.refresh(server, &self.shortcuts);
         changed |= self.update_layout_resize(server);
         changed |= self.apply_configuration(server)?;
         while let Some(invocation) = self.shortcuts.next(server)? {
@@ -676,6 +687,13 @@ impl DesktopPolicy {
         changed |= self.switching.refresh(server, &self.shortcuts);
         changed |= self.apply_configuration(server)?;
         changed |= self.reveal_focus(server);
+        let panned = self.layout.update_edge_scroll(
+            server,
+            self.settings.borrow().layout,
+            &mut self.edge_scroll,
+        )?;
+        self.layout_pending |= panned;
+        changed |= panned;
         changed |= self
             .layout
             .update_drop_preview(server, self.settings.borrow().layout, false);

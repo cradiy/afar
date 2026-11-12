@@ -329,7 +329,7 @@ impl WaylandServer {
     pub fn remove_output(&mut self) -> bool {
         self.state.move_drop = None;
         self.state
-            .cancel_keyboard_window_interaction(smithay::backend::input::InputTime::now());
+            .cancel_window_interaction(smithay::backend::input::InputTime::now());
         self.state.cancel_drag();
         self.state.dismiss_all_popups();
         let Some(output) = self.state.output.take() else {
