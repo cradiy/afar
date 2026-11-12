@@ -224,6 +224,11 @@ pub(super) fn check(
         .as_source_mut()
         .server_mut()
         .pointer_motion((1.5, 0.5).into(), smithay::backend::input::InputTime::now());
+    if !runtime.host_input {
+        // Host activity must not revoke the injected seat or dismiss its popup.
+        runtime.host_event(WinitEvent::Focus(false));
+        runtime.host_event(WinitEvent::PointerLeft);
+    }
     sync(loop_, runtime, client);
     assert_eq!(
         dispatcher.as_source_ref().server().pointer_focus(),

@@ -414,7 +414,38 @@ struct Runtime {
     wayland: Option<Dispatcher<'static, WaylandSource, Self>>,
     validate_dmabuf: bool,
     host_focused: bool,
+    // Automated seat checks inject their own input independently of the host.
+    host_input: bool,
     host_cursor_visible: bool,
+}
+
+impl Runtime {
+    fn host_event(&mut self, event: WinitEvent) {
+        if let Some(wayland) = &self.wayland {
+            let mut source = wayland.as_source_mut();
+            let server = source.server_mut();
+            match &event {
+                WinitEvent::Focus(active) if self.host_input => server.set_input_active(*active),
+                WinitEvent::CloseRequested => server.close_input(),
+                _ => (),
+            }
+            if self.host_input {
+                server.handle_keyboard_event(&event);
+                server.handle_pointer_event(&event, (0, 0).into(), self.output.geometry().scale);
+            }
+            server.handle_output_event(&event, (0, 0).into());
+        }
+        if let WinitEvent::Focus(focused) = event {
+            self.host_focused = focused;
+        }
+        self.output.handle_event(&event, &mut self.schedule);
+        if matches!(event, WinitEvent::Redraw) {
+            self.redraws += 1;
+        }
+        if matches!(event, WinitEvent::Resized { .. }) {
+            self.resize_events += 1;
+        }
+    }
 }
 
 // Enqueue a real client texture draw before injecting failure. The damage
@@ -593,43 +624,7 @@ fn main() {
     let mut event_loop = EventLoop::<Runtime>::try_new().unwrap();
     event_loop
         .handle()
-        .insert_source(events, |event, _, runtime| {
-            if let Some(wayland) = &runtime.wayland {
-                match &event {
-                    WinitEvent::Focus(active) => wayland
-                        .as_source_mut()
-                        .server_mut()
-                        .set_input_active(*active),
-                    WinitEvent::CloseRequested => {
-                        wayland.as_source_mut().server_mut().close_input()
-                    }
-                    _ => (),
-                }
-                wayland
-                    .as_source_mut()
-                    .server_mut()
-                    .handle_keyboard_event(&event);
-                wayland.as_source_mut().server_mut().handle_pointer_event(
-                    &event,
-                    (0, 0).into(),
-                    runtime.output.geometry().scale,
-                );
-                wayland
-                    .as_source_mut()
-                    .server_mut()
-                    .handle_output_event(&event, (0, 0).into());
-            }
-            if let WinitEvent::Focus(focused) = event {
-                runtime.host_focused = focused;
-            }
-            runtime.output.handle_event(&event, &mut runtime.schedule);
-            if matches!(event, WinitEvent::Redraw) {
-                runtime.redraws += 1;
-            }
-            if matches!(event, WinitEvent::Resized { .. }) {
-                runtime.resize_events += 1;
-            }
-        })
+        .insert_source(events, |event, _, runtime| runtime.host_event(event))
         .unwrap();
     let mut runtime = Runtime {
         output,
@@ -641,6 +636,15 @@ fn main() {
         wayland: None,
         validate_dmabuf: true,
         host_focused: false,
+        host_input: [
+            "AFAR_TEST_KEYBOARD_INPUT",
+            "AFAR_TEST_POINTER_INPUT",
+            "AFAR_TEST_POPUP_INPUT",
+            "AFAR_TEST_INTERACTION_INPUT",
+            "AFAR_TEST_DATA_DEVICE_INPUT",
+        ]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some()),
         host_cursor_visible: true,
     };
     event_loop.dispatch(Duration::ZERO, &mut runtime).unwrap();
