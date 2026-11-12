@@ -3,6 +3,8 @@ use crate::wayland::{WindowMode, WindowModeAction, tests::output_power::Controll
 use smithay::backend::winit::WinitEvent;
 use wayland_protocols_wlr::output_power_management::v1::client::zwlr_output_power_v1::Mode;
 
+mod viewport;
+
 fn configuration() -> OutputConfiguration {
     OutputConfiguration {
         size: (8, 4).into(),

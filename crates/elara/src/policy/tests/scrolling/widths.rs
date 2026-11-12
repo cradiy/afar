@@ -73,16 +73,15 @@ fn super_f_animates_width_and_position_together_across_commits_and_rapid_reversa
         let states = &client.probe.toplevel_states[&b.top.id().protocol_id()];
         assert!(!states.contains(&(xdg_toplevel::State::Fullscreen as u32)));
         assert!(!states.contains(&(xdg_toplevel::State::Maximized as u32)));
-        let configurations = client.probe.sizes.len();
+        let resizes = client.probe.resizes;
         for frame in 5..30 {
             server.advance_motion(start + Duration::from_millis(frame * 20));
         }
         assert!(!server.advance_motion(start + Duration::from_secs(1)));
         client.sync(&mut server);
         assert_eq!(
-            client.probe.sizes.len(),
-            configurations,
-            "size animation sent per-frame configures"
+            client.probe.resizes, resizes,
+            "size animation sent per-frame resize requests"
         );
         assert_eq!(
             server.window(&b.id).unwrap().displayed_size().unwrap().w,

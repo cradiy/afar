@@ -1033,6 +1033,7 @@ impl State {
         for id in windows {
             changed = true;
             self.refresh_root_popups(&id.surface);
+            self.refresh_window_suspension(&self.windows[&id.surface]);
             self.placed_x11(id);
             let surface = self.window(id).unwrap().surface().clone();
             self.refresh_output_tree(&surface);

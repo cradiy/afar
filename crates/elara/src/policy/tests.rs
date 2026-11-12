@@ -80,6 +80,8 @@ struct Probe {
     shortcuts: Option<manager::ZwpKeyboardShortcutsInhibitManagerV1>,
     inhibition: Vec<bool>,
     sizes: Vec<(i32, i32)>,
+    configured_sizes: HashMap<u32, (i32, i32)>,
+    resizes: usize,
     toplevel_states: HashMap<u32, Vec<u32>>,
 }
 
@@ -200,6 +202,13 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Probe {
         } = event
         {
             probe.sizes.push((width, height));
+            if probe
+                .configured_sizes
+                .insert(toplevel.id().protocol_id(), (width, height))
+                != Some((width, height))
+            {
+                probe.resizes += 1;
+            }
             probe.toplevel_states.insert(
                 toplevel.id().protocol_id(),
                 states

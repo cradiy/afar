@@ -111,5 +111,6 @@ impl State {
         self.suspend_popup_grab();
         self.cancel_pointer(InputTime::now());
         self.finish_motion();
+        self.refresh_window_suspensions();
     }
 }

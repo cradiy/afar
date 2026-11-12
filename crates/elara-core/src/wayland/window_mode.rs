@@ -370,7 +370,10 @@ impl State {
         let Some(native) = window.native().cloned() else {
             return;
         };
-        let suspension_changed = self.prepare_toplevel_suspension(&native, window.is_minimized());
+        let suspension_changed = self.prepare_toplevel_suspension(
+            &native,
+            window.is_minimized() || self.scrolling_window_offscreen(window),
+        );
         let hints_changed = self.prepare_toplevel_bounds(&native) || suspension_changed;
         let window = self.windows.get_mut(id).unwrap();
         // One geometry transition is in flight. Later intent coalesces until a

@@ -663,6 +663,7 @@ impl CompositorHandler for State {
         self.drag_icon_commit(surface);
         self.refresh_pointer(smithay::backend::input::InputTime::now());
         self.refresh_output_tree(surface);
+        self.refresh_surface_suspension(surface);
         if mapping_changed {
             self.refresh_foreign_toplevel(&surface.id());
         }
@@ -688,6 +689,7 @@ impl CompositorHandler for State {
 
     fn subsurface_destroyed(&mut self, surface: &WlSurface, parent: &WlSurface) {
         self.refresh_popup_parents(parent);
+        self.refresh_surface_suspension(parent);
         self.refresh_pointer(smithay::backend::input::InputTime::now());
         self.refresh_output_tree(parent);
         self.refresh_output_tree(surface);

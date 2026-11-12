@@ -258,6 +258,7 @@ impl State {
         self.clear_output_tree(&id.surface);
         self.output_update = true;
         self.sync_popup_grab();
+        self.refresh_surface_suspension(self.popups[&id.surface].native.wl_surface());
     }
 
     pub(super) fn dismiss_popup(&mut self, id: &PopupId) {

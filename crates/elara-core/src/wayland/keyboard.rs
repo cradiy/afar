@@ -511,6 +511,7 @@ impl State {
             .flatten()
         {
             self.refresh_managed_toplevel(&id.surface);
+            self.refresh_window_suspension(&self.windows[&id.surface]);
         }
         true
     }

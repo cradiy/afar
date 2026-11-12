@@ -309,6 +309,7 @@ impl WaylandServer {
             self.state.finish_visuals();
         }
         self.state.animations = settings;
+        self.state.refresh_window_suspensions();
         self.state.refresh_input_popup();
         self.state.refresh_pointer(InputTime::now());
     }
@@ -319,8 +320,9 @@ impl WaylandServer {
         self.state.motion_enabled = true;
     }
 
-    /// Advance the shared visual/input snapshot. Logical placement and protocol
-    /// configure state remain unchanged. Returns whether another frame is needed.
+    /// Advance the shared visual/input snapshot without changing logical placement
+    /// or requesting client resizes. Offscreen repaint hints follow visibility.
+    /// Returns whether another frame is needed.
     pub fn advance_motion(&mut self, now: Instant) -> bool {
         let mut changed = false;
         let mut active = false;
@@ -357,6 +359,7 @@ impl WaylandServer {
             }
         }
         if changed {
+            self.state.refresh_window_suspensions();
             self.state.refresh_input_popup();
             self.state.refresh_pointer(InputTime::now());
         }

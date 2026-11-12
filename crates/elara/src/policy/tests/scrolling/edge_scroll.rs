@@ -55,7 +55,7 @@ fn stationary_edge_scroll_keeps_the_drag_under_the_pointer_and_reaches_offscreen
     server.pointer_motion((999., 300.).into(), InputTime::now());
     policy.dispatch_shortcuts(&mut server).unwrap();
     client.sync(&mut server);
-    let configurations = client.probe.sizes.len();
+    let resizes = client.probe.resizes;
     let dragged = server.window(&windows[0].id).unwrap().location();
     let deadline = Instant::now() + Duration::from_secs(6);
     while slot(&server, &windows[4]).loc.x > 504 {
@@ -77,9 +77,8 @@ fn stationary_edge_scroll_keeps_the_drag_under_the_pointer_and_reaches_offscreen
     );
     client.sync(&mut server);
     assert_eq!(
-        client.probe.sizes.len(),
-        configurations,
-        "panning sent client resize configures"
+        client.probe.resizes, resizes,
+        "panning sent client resize requests"
     );
     server.pointer_button(0x110, ButtonState::Released, InputTime::now());
     policy.dispatch_shortcuts(&mut server).unwrap();

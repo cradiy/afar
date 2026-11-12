@@ -4,6 +4,49 @@ use wayland_client::protocol::wl_output;
 
 mod grab;
 
+#[test]
+fn a_popup_keeps_its_offscreen_scrolling_owner_awake_until_dismissal() {
+    let mut server = server();
+    let mut client = TestClient::connect(&mut server);
+    let log = Log::default();
+    let (parent, _image, id) = make_parent(&mut client, &mut server, &log, (0, 0));
+    let positioner = positioner(&client, (2, 1), (8, 0), false);
+    let popup = Pop::new(&client, &parent.xdg, &positioner, &log);
+    let image = solid(&client, (2, 1), 0xffffffff);
+    popup.map(&mut client, &mut server, &image);
+    let mapping = server.window(&id).unwrap().mapping().unwrap();
+    server
+        .arrange_windows(|_| {
+            vec![WindowPlacement::Scrolling {
+                target: mapping,
+                geometry: Rectangle::new((-8, 0).into(), (6, 3).into()),
+                mode_origin: (-8, 0).into(),
+            }]
+        })
+        .unwrap();
+    client.sync(&mut server);
+    let suspended = |native: &Native| {
+        mode::latest(native)
+            .2
+            .contains(&(xdg_toplevel::State::Suspended as u32))
+    };
+    assert!(!suspended(&parent));
+    let mut canvas = scene::Canvas::new((12, 6), (0, 0), 1.);
+    assert_eq!(canvas.draw(&server).0[13], 0xffffffff);
+    popup.role.destroy();
+    client.sync(&mut server);
+    assert!(suspended(&parent));
+    assert_eq!(canvas.draw(&server).0, [0xff000000; 72]);
+
+    let replacement = Pop::new(&client, &parent.xdg, &positioner, &log);
+    replacement.map(&mut client, &mut server, &image);
+    assert!(!suspended(&parent));
+    replacement.surface.attach(None, 0, 0);
+    replacement.surface.commit();
+    client.sync(&mut server);
+    assert!(suspended(&parent));
+}
+
 #[derive(Debug, PartialEq)]
 pub(super) enum Event {
     Configure(u32, i32, i32, i32, i32),
