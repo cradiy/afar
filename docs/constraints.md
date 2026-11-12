@@ -3,7 +3,7 @@
 ## Status and authority
 
 These constraints apply to the intended architecture and all implementation work.
-There is no running compositor or approved Elara wire protocol in the repository.
+There is no running compositor or approved Afar wire protocol in the repository.
 The [architecture](architecture.md) describes component responsibilities;
 [AGENTS.md](../AGENTS.md) governs agent work. Neither a roadmap entry nor an
 example constitutes approval of an external contract.
@@ -23,9 +23,9 @@ example constitutes approval of an external contract.
 
 ## Protocol and public-contract control
 
-- Obtain explicit user confirmation before introducing an Elara public protocol
+- Obtain explicit user confirmation before introducing an Afar public protocol
   or changing protocol definitions, versions, schemas, serialization, or contract
-  semantics specific to Elara. This applies to IPC, externally exposed custom
+  semantics specific to Afar. This applies to IPC, externally exposed custom
   commands/events, and custom Wayland extensions.
 - Existing Linux and Wayland protocol support and adaptation may proceed without
   separate confirmation within the project's scope. Advertise only implemented

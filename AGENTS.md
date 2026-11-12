@@ -1,4 +1,4 @@
-# Elara Agent Rules
+# Afar Agent Rules
 
 Read [architecture.md](docs/architecture.md) and
 [constraints.md](docs/constraints.md) before implementation. Treat their open
@@ -6,7 +6,7 @@ decisions as unresolved; the documents do not approve a public protocol.
 
 ## Scope and language
 
-- Elara targets Linux as a Wayland compositor, with XWayland support for X11
+- Afar targets Linux as a Wayland compositor, with XWayland support for X11
   applications. Do not add an X11 compositor backend or unrelated platform
   portability layers unless the user explicitly changes this scope.
 - Write project documentation, agent instructions, code comments, and commit
@@ -23,7 +23,7 @@ decisions as unresolved; the documents do not approve a public protocol.
 
 ## Dependency licensing
 
-- Elara-owned code is licensed under MIT. Dependencies must permit Elara's own
+- Afar-owned code is licensed under MIT. Dependencies must permit Afar's own
   code to remain under MIT in the intended linking and distribution model.
 - Before adding or updating a dependency, feature, or Git revision, review the
   resolved direct, transitive, build, and development dependencies. Run
@@ -54,9 +54,9 @@ decisions as unresolved; the documents do not approve a public protocol.
 
 ## Custom protocol changes require user confirmation
 
-- Do not introduce or change Elara-specific protocol definitions, versions,
+- Do not introduce or change Afar-specific protocol definitions, versions,
   request or event schemas, serialization, or externally observable custom
-  contract semantics without explicit user confirmation. This includes Elara IPC
+  contract semantics without explicit user confirmation. This includes Afar IPC
   and custom Wayland extensions.
 - Implementing or adapting existing Linux and Wayland protocols within the
   project's scope does not require separate confirmation. Advertise only the
@@ -119,9 +119,9 @@ decisions as unresolved; the documents do not approve a public protocol.
 - Build one bounded capability at a time with concrete acceptance criteria.
   Do not expand a narrow task into a complete desktop scaffold.
 - Commit each verified milestone and continue to the next bounded foundation
-  step without waiting for another instruction. Do not push Elara unless asked.
+  step without waiting for another instruction. Do not push Afar unless asked.
   Verified changes to the Smithay and Winit forks may be committed and pushed
-  automatically; pin Elara to their resulting Git commits.
+  automatically; pin Afar to their resulting Git commits.
 - Do not replace, restart, or deploy over the user's active compositor, shell,
   or input method without authorization. Prefer an isolated nested Wayland
   session for early runtime work and state its verification limits.

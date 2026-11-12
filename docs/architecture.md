@@ -2,11 +2,11 @@
 
 ## Status and purpose
 
-This document defines Elara's intended architecture. The Cargo workspace currently
-contains the `elara-core` lifecycle library, not a running compositor. Its verified
+This document defines Afar's intended architecture. The Cargo workspace currently
+contains the `afar-core` lifecycle library, not a running compositor. Its verified
 scope is described below; other components and gates remain planned work.
 
-Elara is a Linux Wayland compositor and window manager with XWayland support.
+Afar is a Linux Wayland compositor and window manager with XWayland support.
 It provides a keyboard-first interaction model and aims to offer a familiar,
 fully mouse-accessible desktop through its default shell. Layout choice must not
 determine the entire compositor architecture.
@@ -53,7 +53,7 @@ create one crate per row or to scaffold empty packages.
 ## Foundation and backend scope
 
 Use Smithay as the compositor foundation. It supplies backend, Wayland, and
-XWayland building blocks; Elara supplies desktop state and interaction policy.
+XWayland building blocks; Afar supplies desktop state and interaction policy.
 Its documented event-loop model supports a central mutable state driven by
 sequential callbacks. See the [Smithay documentation](https://smithay.github.io/smithay/smithay/).
 The lifecycle library pins Smithay 0.7.0 with default features disabled and only
@@ -61,20 +61,20 @@ The lifecycle library pins Smithay 0.7.0 with default features disabled and only
 
 ### Current lifecycle foundation
 
-The workspace has one member, `crates/elara-core`, with dependencies and lints
+The workspace has one member, `crates/afar-core`, with dependencies and lints
 managed in the root manifest. It provides `WaylandServer`, which owns an isolated
 Wayland display and dispatch state, accepts connected Unix streams, and exposes
 its poll descriptor for integration with the compositor event loop.
 
 Its protocol baseline is standard `wl_compositor` v5 and `wl_subcompositor` v1,
-plus backend-managed `wl_display` and `wl_registry`. It introduces no Elara wire
+plus backend-managed `wl_display` and `wl_registry`. It introduces no Afar wire
 protocol. Surface commits are handled by Smithay's protocol state; this layer does
 not render content or signal presentation.
 
-Per-client compositor state belongs to backend-managed client data. Elara indexes
+Per-client compositor state belongs to backend-managed client data. Afar indexes
 live surfaces by backend `ObjectId`, preserving client identity and object
 generation instead of using a reusable numerical protocol ID. Destruction removes
-the index entry. Smithay owns the surface tree and its parent cleanup; Elara does
+the index entry. Smithay owns the surface tree and its parent cleanup; Afar does
 not duplicate those relationships.
 
 Real Wayland connections over Unix socket pairs verify explicit destruction,
@@ -227,7 +227,7 @@ eventual choice.
 
 ## XWayland
 
-XWayland is a required application compatibility path. Elara must own the XWM
+XWayland is a required application compatibility path. Afar must own the XWM
 integration and translate X window lifecycle, activation, transient relationships,
 geometry, and state requests into the same core model used by native windows.
 Classify override-redirect windows and other auxiliary surfaces appropriately

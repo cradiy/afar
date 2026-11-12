@@ -3,6 +3,57 @@
 version = 4
 
 [[package]]
+name = "afar"
+version = "0.1.0"
+dependencies = [
+ "afar-control",
+ "afar-core",
+ "calloop",
+ "clap",
+ "env_logger",
+ "kdl",
+ "log",
+ "nix",
+ "rustix 1.1.6",
+ "smithay",
+ "tempfile",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
+ "xcursor",
+]
+
+[[package]]
+name = "afar-control"
+version = "0.1.0"
+dependencies = [
+ "calloop",
+ "clap",
+ "env_logger",
+ "getrandom",
+ "log",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "afar-core"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "log",
+ "rustix 1.1.6",
+ "smithay",
+ "tempfile",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-misc",
+ "wayland-protocols-wlr",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -381,57 +432,6 @@ checksum = "ecc8e1361066d91f5ffccff060a3c3be9c3ecde15be2959c1937595f7a82a9f8"
 dependencies = [
  "libc",
  "linux-raw-sys 0.9.4",
-]
-
-[[package]]
-name = "elara"
-version = "0.1.0"
-dependencies = [
- "calloop",
- "clap",
- "elara-control",
- "elara-core",
- "env_logger",
- "kdl",
- "log",
- "nix",
- "rustix 1.1.6",
- "smithay",
- "tempfile",
- "wayland-client",
- "wayland-protocols",
- "wayland-protocols-wlr",
- "xcursor",
-]
-
-[[package]]
-name = "elara-control"
-version = "0.1.0"
-dependencies = [
- "calloop",
- "clap",
- "env_logger",
- "getrandom",
- "log",
- "rustix 1.1.6",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "elara-core"
-version = "0.1.0"
-dependencies = [
- "getrandom",
- "log",
- "rustix 1.1.6",
- "smithay",
- "tempfile",
- "wayland-client",
- "wayland-protocols",
- "wayland-protocols-misc",
- "wayland-protocols-wlr",
 ]
 
 [[package]]

@@ -1,0 +1,663 @@
+use smithay::{
+    backend::renderer::{
+        ImportAll, Renderer, element::surface::WaylandSurfaceRenderElement,
+        utils::with_renderer_surface_state,
+    },
+    reexports::wayland_server::protocol::wl_seat,
+    utils::{Logical, Physical, Point, Rectangle, Scale, Serial, Size},
+    wayland::{
+        compositor::with_states,
+        shell::xdg::{
+            PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface, XdgShellHandler,
+            XdgShellState, XdgToplevelSurfaceData,
+        },
+    },
+};
+
+use super::{ObjectId, Resource, State, WaylandServer, WlSurface};
+
+/// Identifies one native role or X11 surface association, including the Wayland
+/// client and object generation. A replacement association gets a new identity.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WindowId {
+    pub(super) surface: ObjectId,
+    pub(super) role: WindowRole,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum WindowRole {
+    Native(ObjectId),
+    X11(u32),
+}
+
+#[derive(Debug)]
+pub(super) enum WindowProtocol {
+    Native(ToplevelSurface),
+    X11 {
+        surface: WlSurface,
+        window: Box<smithay::xwayland::X11Surface>,
+    },
+}
+
+/// Identifies one mapped lifetime, renewed when the same role maps again.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WindowMapping {
+    pub(super) id: WindowId,
+    pub(super) sequence: u64,
+}
+
+impl WindowMapping {
+    pub fn id(&self) -> &WindowId {
+        &self.id
+    }
+}
+
+/// One managed window. Protocol state and committed buffers remain
+/// owned by Smithay; this record owns mapping, placement, and parent membership.
+#[derive(Debug)]
+pub struct Window {
+    pub(super) id: WindowId,
+    pub(super) protocol: WindowProtocol,
+    pub(super) mapped: bool,
+    pub(super) mapping_order: u64,
+    pub(super) parent: Option<WindowId>,
+    pub(super) location: Option<Point<i32, Logical>>,
+    pub(super) motion: Option<super::motion::Motion>,
+    pub(super) visual: super::transition::Visual,
+    pub(super) resize: Option<super::interaction::Resize>,
+    pub(super) owner_resize: Option<super::owner_resize::OwnerResize>,
+    pub(super) mode: super::window_mode::ModeState,
+    pub(super) tiled: Option<super::layout::TiledPlacement>,
+    pub(super) constraint_floating: bool,
+    pub(super) floating_override: bool,
+    pub(super) floating: super::layout::FloatingState,
+    pub(super) layout_limits: Option<(Size<i32, Logical>, Size<i32, Logical>)>,
+    pub(super) foreign: Option<smithay::wayland::foreign_toplevel_list::ForeignToplevelHandle>,
+    pub(super) management: Option<super::toplevel_management::Managed>,
+    pub(super) visibility: super::minimize::Visibility,
+}
+
+impl Window {
+    pub(super) fn surface(&self) -> &WlSurface {
+        match &self.protocol {
+            WindowProtocol::Native(native) => native.wl_surface(),
+            WindowProtocol::X11 { surface, .. } => surface,
+        }
+    }
+    pub(super) fn native(&self) -> Option<&ToplevelSurface> {
+        match &self.protocol {
+            WindowProtocol::Native(native) => Some(native),
+            _ => None,
+        }
+    }
+    pub(super) fn x11(&self) -> Option<&smithay::xwayland::X11Surface> {
+        match &self.protocol {
+            WindowProtocol::X11 { window, .. } => Some(window),
+            _ => None,
+        }
+    }
+    pub fn x11_window_id(&self) -> Option<u32> {
+        self.x11().map(smithay::xwayland::X11Surface::window_id)
+    }
+
+    pub fn id(&self) -> &WindowId {
+        &self.id
+    }
+
+    pub fn surface_id(&self) -> &ObjectId {
+        &self.id.surface
+    }
+
+    pub fn is_mapped(&self) -> bool {
+        self.mapped
+    }
+
+    /// Server-local commit order for this mapping, renewed after each unmap.
+    /// Independent of role creation, client IDs, placement, focus and stacking.
+    pub fn mapping_order(&self) -> Option<u64> {
+        self.mapped.then_some(self.mapping_order)
+    }
+
+    pub fn mapping(&self) -> Option<WindowMapping> {
+        self.mapped.then(|| WindowMapping {
+            id: self.id.clone(),
+            sequence: self.mapping_order,
+        })
+    }
+
+    pub fn parent(&self) -> Option<&WindowId> {
+        self.parent.as_ref()
+    }
+
+    pub fn title(&self) -> Option<String> {
+        if let Some(window) = self.x11() {
+            return Some(window.title());
+        }
+        with_states(self.surface(), |states| {
+            states
+                .data_map
+                .get::<XdgToplevelSurfaceData>()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .title
+                .clone()
+        })
+    }
+
+    pub fn app_id(&self) -> Option<String> {
+        if let Some(window) = self.x11() {
+            return Some(window.class());
+        }
+        with_states(self.surface(), |states| {
+            states
+                .data_map
+                .get::<XdgToplevelSurfaceData>()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .app_id
+                .clone()
+        })
+    }
+
+    /// Committed client geometry hint, separate from buffer dimensions and core
+    /// scene placement. X11 has no xdg geometry hint. This rectangle has not
+    /// been clipped to surface bounds.
+    pub fn geometry_hint(&self) -> Option<Rectangle<i32, Logical>> {
+        self.native()?;
+        with_states(self.surface(), |states| {
+            states
+                .cached_state
+                .get::<SurfaceCachedState>()
+                .current()
+                .geometry
+        })
+    }
+}
+
+impl WaylandServer {
+    pub fn windows(&self) -> impl ExactSizeIterator<Item = &Window> {
+        self.state.windows.values()
+    }
+
+    /// Live mappings in commit order, including unplaced and minimized windows.
+    /// Unmapping removes membership; remapping appends a fresh entry. Placement,
+    /// focus, stacking, and output availability do not change this order.
+    pub fn mapped_windows(&self) -> impl DoubleEndedIterator<Item = &Window> + ExactSizeIterator {
+        self.state.mapped_order.iter().map(|id| {
+            self.state
+                .window(id)
+                .expect("mapped order contains live window identities")
+        })
+    }
+
+    pub fn window(&self, id: &WindowId) -> Option<&Window> {
+        self.state.window(id)
+    }
+
+    /// Suggests a floating logical content size. Zero lets a native client choose
+    /// that axis; X11 retains its current size on that axis. Constrained modes
+    /// and pending mode transitions reject owner resizing.
+    /// Before the first empty commit, the hint stays pending. Otherwise returns
+    /// the sent xdg configure serial. X11 configures have no Wayland serial and
+    /// return None. An acknowledgement does not change mapping or
+    /// content until the client commits. Stale identities cannot target a new role.
+    pub fn configure_window(&mut self, id: &WindowId, size: Size<i32, Logical>) -> Option<Serial> {
+        assert!(
+            size.w >= 0 && size.h >= 0,
+            "configure dimensions must be nonnegative"
+        );
+        if !self.window(id)?.accepts_floating_operation() {
+            return None;
+        }
+        self.configure_normal_window(id, size)
+    }
+
+    pub(super) fn configure_normal_window(
+        &mut self,
+        id: &WindowId,
+        size: Size<i32, Logical>,
+    ) -> Option<Serial> {
+        self.state.observe_window(id, super::WindowChange::Geometry);
+        if !self.state.layout_resizing(id) {
+            self.state.supersede_interaction(id);
+        }
+        let window = self.window(id).unwrap();
+        if let Some(x11) = window.x11().cloned() {
+            let mut rect = x11.last_configure();
+            rect.size = window.size_constraints().constrain(Size::from((
+                if size.w == 0 { rect.size.w } else { size.w },
+                if size.h == 0 { rect.size.h } else { size.h },
+            )));
+            let result = x11.configure(rect);
+            self.state.xwm_result(result);
+            return None;
+        }
+        let native = window.native().unwrap();
+        native.with_pending_state(|state| {
+            super::layout::set_tiled_states(state, window.tiled.is_some());
+            state.size = Some(size);
+        });
+        native
+            .is_initial_configure_sent()
+            .then(|| native.send_configure())
+    }
+
+    /// Sends the standard close request without unmapping or destroying the
+    /// client's window. The client decides whether and when to close it.
+    pub fn close_window(&mut self, id: &WindowId) -> bool {
+        self.state.close_window(id)
+    }
+
+    /// Imports only a currently mapped managed window. Raw surfaces and dismissed
+    /// popups do not enter this path. Returned elements retain their buffers.
+    pub fn window_render_elements<R>(
+        &self,
+        id: &WindowId,
+        renderer: &mut R,
+        location: Point<f64, Physical>,
+        scale: Scale<f64>,
+    ) -> Result<Vec<WaylandSurfaceRenderElement<R>>, R::Error>
+    where
+        R: Renderer + ImportAll,
+        R::TextureId: Clone + 'static,
+    {
+        match self
+            .window(id)
+            .filter(|window| window.mapped && !window.is_minimized())
+        {
+            Some(window) => {
+                self.surface_tree_render_elements(window.surface_id(), renderer, location, scale)
+            }
+            None => Ok(Vec::new()),
+        }
+    }
+}
+
+impl State {
+    pub(super) fn prepare_toplevel_bounds(&self, native: &ToplevelSurface) -> bool {
+        if native.xdg_toplevel().version() < 4 {
+            return false;
+        }
+        let bounds = self
+            .layers
+            .work_area
+            .map(|area| area.size)
+            .filter(|size| size.w > 0 && size.h > 0);
+        native.with_pending_state(|state| {
+            let changed = state.bounds != bounds;
+            state.bounds = bounds;
+            changed
+        })
+    }
+
+    pub(super) fn window(&self, id: &WindowId) -> Option<&Window> {
+        self.windows
+            .get(&id.surface)
+            .filter(|window| window.id == *id)
+    }
+
+    pub(super) fn close_window(&mut self, id: &WindowId) -> bool {
+        if self.session_lock.active() {
+            return false;
+        }
+        let Some(window) = self.window(id) else {
+            return false;
+        };
+        if let Some(x11) = window.x11().cloned() {
+            return self.xwm_result(x11.close()).is_some();
+        }
+        window.native().unwrap().send_close();
+        true
+    }
+
+    pub(super) fn remove_window(&mut self, surface: &ObjectId) {
+        self.close_window_visual(surface);
+        if self.windows.contains_key(surface) {
+            self.observe_surface(surface, super::WindowChange::Full);
+            self.observe_order();
+        }
+        let restore = self
+            .windows
+            .get(surface)
+            .and_then(|window| self.focused_parent(window));
+        self.retire_foreign_toplevel(surface);
+        if let Some(window) = self.windows.get(surface) {
+            let owner = window.id.clone();
+            self.activation.forget_target(&owner);
+            self.dismiss_root_popups(&owner.surface);
+        }
+        self.clear_output_tree(surface);
+        if self
+            .focused_window()
+            .is_some_and(|id| &id.surface == surface)
+        {
+            self.cancel_keyboard();
+        }
+        if let Some(window) = self.windows.remove(surface) {
+            if window.mapped {
+                self.mapped_order.retain(|id| id != &window.id);
+            }
+            self.dialog_focus_dirty = true;
+            self.placement_update = true;
+            self.stacking.retain(|id| id != &window.id);
+            self.reparent_children(&window.id, window.parent);
+        }
+        self.restore_parent_focus(restore);
+    }
+
+    fn reparent_children(&mut self, removed: &WindowId, parent: Option<WindowId>) {
+        self.dialog_focus_dirty = true;
+        let parent_surface = parent.as_ref().and_then(|id| {
+            self.windows
+                .get(&id.surface)
+                .filter(|window| window.id == *id && window.mapped)
+                .map(|window| window.surface().clone())
+        });
+        let parent = parent.filter(|_| parent_surface.is_some());
+        let mut changed = Vec::new();
+        for child in self
+            .windows
+            .values_mut()
+            .filter(|window| window.parent.as_ref() == Some(removed))
+        {
+            child.parent = parent.clone();
+            changed.push(child.id.surface.clone());
+            if child.native().is_none() {
+                continue;
+            }
+            with_states(child.surface(), |states| {
+                states
+                    .data_map
+                    .get::<XdgToplevelSurfaceData>()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .parent = parent_surface.clone();
+            });
+        }
+        for surface in changed {
+            self.refresh_minimized_branch(&surface);
+            self.refresh_managed_toplevel(&surface);
+        }
+    }
+
+    pub(super) fn commit_window(&mut self, surface: &WlSurface) -> bool {
+        let restore = self
+            .windows
+            .get(&surface.id())
+            .and_then(|window| self.focused_parent(window));
+        let Some(window) = self.windows.get_mut(&surface.id()) else {
+            return false;
+        };
+        let was_mapped = window.mapped;
+        if window.native().is_some() {
+            let limits = with_states(surface, |states| {
+                let mut cached = states.cached_state.get::<SurfaceCachedState>();
+                let current = cached.current();
+                (current.min_size, current.max_size)
+            });
+            if window.layout_limits.replace(limits) != Some(limits) && was_mapped {
+                self.placement_update = true;
+            }
+        }
+        window.mapped = match &window.protocol {
+            WindowProtocol::Native(native) => {
+                native.with_cached_state(|state| state.last_acked.is_some())
+            }
+            WindowProtocol::X11 { window, .. } => window.alive() && window.is_mapped(),
+        } && with_renderer_surface_state(surface, |state| state.buffer().is_some())
+            .unwrap_or(false);
+        if was_mapped != window.mapped {
+            if let Some(changes) = &mut self.observations {
+                changes
+                    .windows
+                    .insert(window.id.clone(), super::WindowChange::Full);
+                changes.order = true;
+            }
+            self.dialog_focus_dirty = true;
+            self.placement_update = true;
+            if window.mapped {
+                if window.x11().is_some() {
+                    window.floating.natural_size = window.geometry().map(|geometry| geometry.size);
+                }
+                self.mapping_sequence = self
+                    .mapping_sequence
+                    .checked_add(1)
+                    .expect("mapping sequence exhausted");
+                window.mapping_order = self.mapping_sequence;
+                self.mapped_order.push(window.id.clone());
+            } else {
+                self.mapped_order.retain(|id| id != &window.id);
+            }
+        }
+        // A null-buffer unmap is not the fresh initial commit of a remap.
+        if !was_mapped
+            && !window.mapped
+            && let Some(native) = window.native().cloned()
+            && !native.is_initial_configure_sent()
+        {
+            self.prepare_toplevel_bounds(&native);
+            self.refresh_window_suspension(&self.windows[&surface.id()]);
+            let serial = native.send_configure();
+            self.initial_mode_configure(surface, serial);
+        }
+        if was_mapped && !self.windows[&surface.id()].mapped {
+            self.close_window_visual(&surface.id());
+        }
+        let window = self.windows.get_mut(&surface.id()).unwrap();
+        if was_mapped && !window.mapped {
+            if let Some(native) = window.native()
+                && let Some(manager) = &mut self.data_device.toplevel_drag
+            {
+                manager.toplevel_unmapped(native);
+            }
+            window.location = None;
+            window.motion = None;
+            window.resize = None;
+            window.owner_resize = None;
+            window.mode = Default::default();
+            window.tiled = None;
+            window.constraint_floating = false;
+            window.floating_override = false;
+            window.floating = Default::default();
+            window.layout_limits = None;
+            window.visibility = Default::default();
+            let id = window.id.clone();
+            let parent = window.parent.take();
+            self.activation.forget_target(&id);
+            self.dismiss_root_popups(&id.surface);
+            self.stacking.retain(|entry| entry != &id);
+            self.reparent_children(&id, parent);
+            if self.focused_window() == Some(&id) {
+                self.cancel_keyboard();
+            }
+        }
+        if self
+            .windows
+            .get(&surface.id())
+            .is_some_and(|window| window.x11().is_some() && window.mapped != was_mapped)
+        {
+            self.refresh_x11_parents();
+        }
+        let changed = self.windows[&surface.id()].mapped != was_mapped;
+        if changed {
+            self.refresh_minimized_branch(&surface.id());
+        }
+        if changed && was_mapped {
+            self.restore_parent_focus(restore);
+        }
+        changed
+    }
+}
+
+impl XdgShellHandler for State {
+    fn xdg_shell_state(&mut self) -> &mut XdgShellState {
+        &mut self.xdg_shell
+    }
+
+    fn new_toplevel(&mut self, native: ToplevelSurface) {
+        let id = WindowId {
+            surface: native.wl_surface().id(),
+            role: WindowRole::Native(native.xdg_toplevel().id()),
+        };
+        self.windows.insert(
+            id.surface.clone(),
+            Window {
+                id,
+                protocol: WindowProtocol::Native(native),
+                mapped: false,
+                mapping_order: 0,
+                parent: None,
+                location: None,
+                motion: None,
+                visual: Default::default(),
+                resize: None,
+                owner_resize: None,
+                mode: Default::default(),
+                tiled: None,
+                constraint_floating: false,
+                floating_override: false,
+                floating: Default::default(),
+                layout_limits: None,
+                foreign: None,
+                management: None,
+                visibility: Default::default(),
+            },
+        );
+    }
+
+    fn toplevel_destroyed(&mut self, native: ToplevelSurface) {
+        let id = native.wl_surface().id();
+        if self
+            .windows
+            .get(&id)
+            .is_some_and(|window| window.id.role == WindowRole::Native(native.xdg_toplevel().id()))
+        {
+            self.remove_window(&id);
+            self.refresh_pointer(smithay::backend::input::InputTime::now());
+            self.output_update = true;
+        }
+    }
+
+    fn parent_changed(&mut self, native: ToplevelSurface) {
+        // The role object can outlive its wl_surface and is then inert here.
+        if !native.wl_surface().is_alive() {
+            return;
+        }
+        self.dialog_focus_dirty = true;
+        self.placement_update = true;
+        let parent = native.parent().and_then(|surface| {
+            self.windows
+                .get(&surface.id())
+                .filter(|window| window.mapped)
+                .map(|window| window.id.clone())
+        });
+        if parent.is_none() {
+            with_states(native.wl_surface(), |states| {
+                states
+                    .data_map
+                    .get::<XdgToplevelSurfaceData>()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .parent = None;
+            });
+        }
+        self.windows
+            .get_mut(&native.wl_surface().id())
+            .expect("native role is registered")
+            .parent = parent;
+        self.raise_window_branch(&native.wl_surface().id());
+        self.refresh_minimized_branch(&native.wl_surface().id());
+        self.refresh_pointer(smithay::backend::input::InputTime::now());
+        self.refresh_managed_toplevel(&native.wl_surface().id());
+    }
+
+    fn title_changed(&mut self, native: ToplevelSurface) {
+        self.refresh_foreign_toplevel(&native.wl_surface().id());
+    }
+
+    fn app_id_changed(&mut self, native: ToplevelSurface) {
+        self.refresh_foreign_toplevel(&native.wl_surface().id());
+    }
+
+    fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        self.begin_interaction(surface, seat, serial, None);
+    }
+
+    fn resize_request(
+        &mut self,
+        surface: ToplevelSurface,
+        seat: wl_seat::WlSeat,
+        serial: Serial,
+        edges: smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
+    ) {
+        self.begin_interaction(surface, seat, serial, Some(edges));
+    }
+
+    fn ack_configure(
+        &mut self,
+        surface: WlSurface,
+        configure: smithay::wayland::shell::xdg::Configure,
+    ) {
+        match configure {
+            smithay::wayland::shell::xdg::Configure::Popup(configure) => {
+                self.ack_popup(&surface, configure.serial)
+            }
+            configure => self.ack_resize(&surface, configure),
+        }
+    }
+
+    fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        self.add_popup(surface, positioner);
+    }
+
+    fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        self.begin_popup_grab(surface, seat, serial);
+    }
+
+    fn reposition_request(
+        &mut self,
+        surface: PopupSurface,
+        positioner: PositionerState,
+        token: u32,
+    ) {
+        self.reposition_popup(surface, positioner, token);
+    }
+
+    fn popup_destroyed(&mut self, surface: PopupSurface) {
+        self.remove_popup(&surface.wl_surface().id(), true);
+        self.refresh_pointer(smithay::backend::input::InputTime::now());
+    }
+
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        self.request_mode(surface, Some(true), None, true);
+    }
+    fn minimize_request(&mut self, surface: ToplevelSurface) {
+        log::info!(target: "afar::window", "Client minimize request surface={:?}", surface.wl_surface().id());
+        if let Some(window) = self
+            .windows
+            .get(&surface.wl_surface().id())
+            .filter(|window| window.native() == Some(&surface))
+        {
+            let id = window.id.clone();
+            let changed = self.set_window_minimized(&id, true);
+            log::info!(target: "afar::window", "Client minimize result window={id:?} changed={changed}");
+        }
+    }
+    fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        self.request_mode(surface, Some(false), None, true);
+    }
+    fn fullscreen_request(
+        &mut self,
+        surface: ToplevelSurface,
+        _output: Option<smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
+    ) {
+        self.request_mode(surface, None, Some(true), true);
+    }
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        self.request_mode(surface, None, Some(false), true);
+    }
+}

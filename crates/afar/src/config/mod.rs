@@ -1,0 +1,897 @@
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt,
+    fs::File,
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
+
+use afar_core::wayland::{Animations, Appearance, KeyboardWindowOperation, WindowModeAction};
+use kdl::{KdlDocument, KdlNode, KdlValue};
+use smithay::{
+    input::keyboard::ModifiersState,
+    utils::{Logical, Size},
+};
+
+use crate::commands::{Direction, Shortcut};
+
+mod chord;
+pub(crate) mod reload;
+#[cfg(test)]
+mod tests;
+pub(crate) use chord::{Chord, Modifiers};
+
+pub(crate) struct Startup {
+    pub selection: FileSelection,
+    pub settings: Settings,
+}
+
+pub const DEFAULT: &str = include_str!("default.kdl");
+const MAX_FILE_SIZE: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Action {
+    Spawn(std::sync::Arc<[String]>),
+    Window(Shortcut),
+    Cycle { previous: bool },
+    Switch { previous: bool },
+    ToggleInhibition,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Steps {
+    pub normal: i32,
+    pub fine: i32,
+    pub fast: i32,
+}
+impl Steps {
+    pub fn size(self, modifiers: &ModifiersState) -> i32 {
+        if modifiers.ctrl {
+            self.fine
+        } else if modifiers.shift {
+            self.fast
+        } else {
+            self.normal
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Pointer {
+    pub move_modifier: Modifiers,
+    pub resize_modifier: Modifiers,
+    pub top_edge_maximize: bool,
+    pub edge_threshold: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LayoutKind {
+    Floating,
+    MasterStack,
+    Scrolling,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Layout {
+    pub selected: LayoutKind,
+    pub master_ratio: f64,
+    pub gap: i32,
+    pub column_width: f64,
+    pub column_gap: i32,
+    pub padding: Padding,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Padding {
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub left: i32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Settings {
+    pub animations: Animations,
+    pub appearance: Appearance,
+    pub bindings: BTreeMap<Chord, Action>,
+    pub steps: Steps,
+    pub pointer: Pointer,
+    pub layout: Layout,
+    pub width_presets: Vec<f64>,
+    pub window_rules: BTreeMap<String, WindowRule>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub(crate) struct WindowRule {
+    pub open_floating: Option<bool>,
+    pub column_width: Option<f64>,
+    pub focus_on_open: Option<bool>,
+    pub floating_size: Option<Size<i32, Logical>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Error {
+    pub path: PathBuf,
+    pub line: usize,
+    pub column: usize,
+    pub message: String,
+}
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}:{}:{}: {}",
+            self.path.display(),
+            self.line,
+            self.column,
+            self.message
+        )
+    }
+}
+impl std::error::Error for Error {}
+
+fn error(path: &Path, source: &str, offset: usize, message: impl Into<String>) -> Error {
+    let before = &source[..offset.min(source.len())];
+    Error {
+        path: path.into(),
+        line: before.bytes().filter(|b| *b == b'\n').count() + 1,
+        column: before.rsplit('\n').next().unwrap().chars().count() + 1,
+        message: message.into(),
+    }
+}
+
+impl Settings {
+    pub fn defaults() -> Self {
+        let document = DEFAULT
+            .parse::<KdlDocument>()
+            .expect("built-in KDL must parse");
+        let reader = Reader {
+            path: Path::new("<built-in>"),
+            source: DEFAULT,
+        };
+        let section = |name| {
+            reader
+                .children(document.get(name).expect("built-in section must exist"))
+                .unwrap()
+        };
+        let operation = reader
+            .children(section("keyboard").get("operation").unwrap())
+            .unwrap();
+        let pointer = section("pointer");
+        let layout = section("layout");
+        let master_stack = reader
+            .children(layout.get("master-stack").unwrap())
+            .unwrap();
+        let scrolling = reader.children(layout.get("scrolling").unwrap()).unwrap();
+        let mut padding = Padding::default();
+        reader
+            .padding(layout.get("padding").unwrap(), &mut padding)
+            .unwrap();
+        let mut appearance = Appearance::default();
+        reader
+            .appearance(document.get("appearance").unwrap(), &mut appearance)
+            .unwrap();
+        let mut settings = Self {
+            animations: reader
+                .animations(document.get("animations").unwrap(), Animations::default())
+                .unwrap(),
+            window_rules: BTreeMap::new(),
+            width_presets: reader
+                .width_presets(scrolling.get("width-presets").unwrap())
+                .unwrap(),
+            appearance,
+            bindings: BTreeMap::new(),
+            steps: Steps {
+                normal: reader.positive(operation.get("step").unwrap()).unwrap(),
+                fine: reader
+                    .positive(operation.get("fine-step").unwrap())
+                    .unwrap(),
+                fast: reader
+                    .positive(operation.get("fast-step").unwrap())
+                    .unwrap(),
+            },
+            pointer: Pointer {
+                move_modifier: reader
+                    .modifier(pointer.get("move-modifier").unwrap())
+                    .unwrap(),
+                resize_modifier: reader
+                    .modifier(pointer.get("resize-modifier").unwrap())
+                    .unwrap(),
+                top_edge_maximize: reader
+                    .boolean(pointer.get("top-edge-maximize").unwrap())
+                    .unwrap(),
+                edge_threshold: reader
+                    .positive(pointer.get("edge-threshold").unwrap())
+                    .unwrap(),
+            },
+            layout: Layout {
+                selected: reader.layout_kind(layout.get("default").unwrap()).unwrap(),
+                master_ratio: reader
+                    .ratio(master_stack.get("master-ratio").unwrap())
+                    .unwrap(),
+                gap: reader
+                    .nonnegative(master_stack.get("gap").unwrap())
+                    .unwrap(),
+                column_width: reader
+                    .column_ratio(scrolling.get("column-width").unwrap())
+                    .unwrap(),
+                column_gap: reader.nonnegative(scrolling.get("gap").unwrap()).unwrap(),
+                padding,
+            },
+        };
+        settings
+            .bindings(&reader, section("bindings"))
+            .expect("built-in bindings must be valid");
+        settings
+    }
+
+    pub fn parse(path: &Path, source: &str) -> Result<Self, Error> {
+        let mut settings = Self::defaults();
+        settings.apply(path, source)?;
+        Ok(settings)
+    }
+
+    fn apply(&mut self, path: &Path, source: &str) -> Result<(), Error> {
+        let document = source.parse::<KdlDocument>().map_err(|err| {
+            let diagnostic = &err.diagnostics[0];
+            error(
+                path,
+                source,
+                diagnostic.span.offset(),
+                diagnostic.to_string(),
+            )
+        })?;
+        let reader = Reader { path, source };
+        reader.unique(&document)?;
+        for node in document.nodes() {
+            reader.shape(node, 0, &[], true)?;
+            let children = reader.children(node)?;
+            match node.name().value() {
+                "window-rules" => {
+                    for rule in children.nodes() {
+                        if rule.name().value() != "rule" {
+                            return reader.fail(rule, "expected a window rule");
+                        }
+                        reader.shape(rule, 0, &["app-id"], true)?;
+                        let app_id = rule
+                            .get("app-id")
+                            .and_then(KdlValue::as_string)
+                            .filter(|id| !id.is_empty())
+                            .ok_or_else(|| {
+                                reader.error(rule, "expected a nonempty app-id string")
+                            })?;
+                        let parameters = reader.children(rule)?;
+                        reader.unique(parameters)?;
+                        if parameters.nodes().is_empty() {
+                            return reader.fail(rule, "expected at least one window rule setting");
+                        }
+                        let mut value = WindowRule::default();
+                        for parameter in parameters.nodes() {
+                            match parameter.name().value() {
+                                "open-floating" => {
+                                    value.open_floating = Some(reader.boolean(parameter)?)
+                                }
+                                "focus-on-open" => {
+                                    value.focus_on_open = Some(reader.boolean(parameter)?)
+                                }
+                                "column-width" => {
+                                    value.column_width = Some(reader.column_ratio(parameter)?)
+                                }
+                                "floating-size" => {
+                                    reader.shape(parameter, 0, &["width", "height"], false)?;
+                                    let dimension = |name| {
+                                        parameter
+                                            .get(name)
+                                            .and_then(KdlValue::as_integer)
+                                            .and_then(|value| i32::try_from(value).ok())
+                                            .filter(|value| *value > 0)
+                                            .ok_or_else(|| {
+                                                reader.error(
+                                                    parameter,
+                                                    format!("expected a positive 32-bit {name}"),
+                                                )
+                                            })
+                                    };
+                                    value.floating_size =
+                                        Some((dimension("width")?, dimension("height")?).into());
+                                }
+                                _ => return reader.fail(parameter, "unknown window rule setting"),
+                            }
+                        }
+                        if value.open_floating == Some(true) && value.column_width.is_some() {
+                            return reader.fail(
+                                rule,
+                                "column-width cannot be combined with open-floating true",
+                            );
+                        }
+                        if self.window_rules.insert(app_id.into(), value).is_some() {
+                            return reader.fail(rule, "duplicate app-id rule");
+                        }
+                    }
+                }
+                "animations" => self.animations = reader.animations(node, self.animations)?,
+                "appearance" => reader.appearance(node, &mut self.appearance)?,
+                "bindings" => self.bindings(&reader, children)?,
+                "keyboard" => {
+                    reader.unique(children)?;
+                    for node in children.nodes() {
+                        if node.name().value() != "operation" {
+                            return reader.fail(node, "unknown keyboard node");
+                        }
+                        reader.shape(node, 0, &[], true)?;
+                        let children = reader.children(node)?;
+                        reader.unique(children)?;
+                        for node in children.nodes() {
+                            let value = reader.positive(node)?;
+                            match node.name().value() {
+                                "step" => self.steps.normal = value,
+                                "fine-step" => self.steps.fine = value,
+                                "fast-step" => self.steps.fast = value,
+                                _ => {
+                                    return reader.fail(node, "unknown keyboard operation setting");
+                                }
+                            }
+                        }
+                    }
+                }
+                "pointer" => {
+                    reader.unique(children)?;
+                    for node in children.nodes() {
+                        match node.name().value() {
+                            "move-modifier" => {
+                                self.pointer.move_modifier = reader.modifier(node)?
+                            }
+                            "resize-modifier" => {
+                                self.pointer.resize_modifier = reader.modifier(node)?
+                            }
+                            "top-edge-maximize" => {
+                                self.pointer.top_edge_maximize = reader.boolean(node)?
+                            }
+                            "edge-threshold" => {
+                                self.pointer.edge_threshold = reader.positive(node)?
+                            }
+                            _ => return reader.fail(node, "unknown pointer setting"),
+                        }
+                    }
+                }
+                "layout" => {
+                    reader.unique(children)?;
+                    for node in children.nodes() {
+                        match node.name().value() {
+                            "default" => self.layout.selected = reader.layout_kind(node)?,
+                            "padding" => reader.padding(node, &mut self.layout.padding)?,
+                            "scrolling" => {
+                                reader.shape(node, 0, &[], true)?;
+                                let parameters = reader.children(node)?;
+                                reader.unique(parameters)?;
+                                for parameter in parameters.nodes() {
+                                    match parameter.name().value() {
+                                        "column-width" => {
+                                            self.layout.column_width =
+                                                reader.column_ratio(parameter)?
+                                        }
+                                        "width-presets" => {
+                                            self.width_presets = reader.width_presets(parameter)?;
+                                        }
+                                        "gap" => {
+                                            self.layout.column_gap =
+                                                reader.nonnegative(parameter)?
+                                        }
+                                        _ => {
+                                            return reader
+                                                .fail(parameter, "unknown scrolling parameter");
+                                        }
+                                    }
+                                }
+                            }
+                            "master-stack" => {
+                                reader.shape(node, 0, &[], true)?;
+                                let parameters = reader.children(node)?;
+                                reader.unique(parameters)?;
+                                for node in parameters.nodes() {
+                                    match node.name().value() {
+                                        "master-ratio" => {
+                                            self.layout.master_ratio = reader.ratio(node)?
+                                        }
+                                        "gap" => self.layout.gap = reader.nonnegative(node)?,
+                                        _ => {
+                                            return reader
+                                                .fail(node, "unknown master-stack setting");
+                                        }
+                                    }
+                                }
+                            }
+                            _ => return reader.fail(node, "unknown layout setting"),
+                        }
+                    }
+                }
+                _ => return reader.fail(node, "unknown configuration section"),
+            }
+        }
+        Ok(())
+    }
+
+    fn bindings(&mut self, reader: &Reader<'_>, document: &KdlDocument) -> Result<(), Error> {
+        let mut seen = HashSet::new();
+        for node in document.nodes() {
+            let binding = node.name().value();
+            if !matches!(binding, "bind" | "unbind") {
+                return reader.fail(node, "expected bind or unbind");
+            }
+            reader.shape(node, 1, &[], binding == "bind")?;
+            let name = node
+                .get(0)
+                .and_then(KdlValue::as_string)
+                .ok_or_else(|| reader.error(node, "expected a chord string"))?;
+            let chord = Chord::parse(name).map_err(|message| reader.error(node, message))?;
+            if !seen.insert(chord) {
+                return reader.fail(node, "duplicate binding for the same chord");
+            }
+            if binding == "unbind" {
+                self.bindings.remove(&chord);
+                continue;
+            }
+            let children = reader.children(node)?;
+            if children.nodes().len() != 1 {
+                return reader.fail(node, "bind requires exactly one command");
+            }
+            let command = &children.nodes()[0];
+            let action = reader.action(command)?;
+            if matches!(action, Action::Switch { .. }) && !chord.modifiers.can_switch() {
+                return reader.fail(
+                    node,
+                    "focus.switch requires a held Ctrl, Alt, or Super modifier",
+                );
+            }
+            self.bindings.insert(chord, action);
+        }
+        Ok(())
+    }
+}
+
+struct Reader<'a> {
+    path: &'a Path,
+    source: &'a str,
+}
+impl Reader<'_> {
+    fn error(&self, node: &KdlNode, message: impl Into<String>) -> Error {
+        error(self.path, self.source, node.span().offset(), message)
+    }
+    fn fail<T>(&self, node: &KdlNode, message: impl Into<String>) -> Result<T, Error> {
+        Err(self.error(node, message))
+    }
+    fn unique(&self, document: &KdlDocument) -> Result<(), Error> {
+        let mut seen = HashSet::new();
+        for node in document.nodes() {
+            if !seen.insert(node.name().value()) {
+                return self.fail(node, "duplicate setting or section");
+            }
+        }
+        Ok(())
+    }
+    fn children<'a>(&self, node: &'a KdlNode) -> Result<&'a KdlDocument, Error> {
+        node.children()
+            .ok_or_else(|| self.error(node, "expected a child block"))
+    }
+    fn shape(
+        &self,
+        node: &KdlNode,
+        arguments: usize,
+        properties: &[&str],
+        children: bool,
+    ) -> Result<(), Error> {
+        if node.ty().is_some() || node.entries().iter().any(|entry| entry.ty().is_some()) {
+            return self.fail(node, "type annotations are not supported here");
+        }
+        if node
+            .entries()
+            .iter()
+            .filter(|entry| entry.name().is_none())
+            .count()
+            != arguments
+        {
+            return self.fail(node, format!("expected {arguments} positional arguments"));
+        }
+        for entry in node.entries() {
+            if let Some(name) = entry.name()
+                && !properties.contains(&name.value())
+            {
+                return self.fail(node, format!("unknown property {:?}", name.value()));
+            }
+        }
+        if children != node.children().is_some() {
+            return self.fail(
+                node,
+                if children {
+                    "expected a child block"
+                } else {
+                    "unexpected child block"
+                },
+            );
+        }
+        Ok(())
+    }
+    fn string<'a>(&self, node: &'a KdlNode) -> Result<&'a str, Error> {
+        self.shape(node, 1, &[], false)?;
+        node.get(0)
+            .and_then(KdlValue::as_string)
+            .ok_or_else(|| self.error(node, "expected a string"))
+    }
+    fn modifier(&self, node: &KdlNode) -> Result<Modifiers, Error> {
+        Modifiers::parse(self.string(node)?).map_err(|message| self.error(node, message))
+    }
+    fn positive(&self, node: &KdlNode) -> Result<i32, Error> {
+        self.shape(node, 1, &[], false)?;
+        let value = node
+            .get(0)
+            .and_then(KdlValue::as_integer)
+            .and_then(|value| i32::try_from(value).ok())
+            .filter(|value| *value > 0);
+        value.ok_or_else(|| self.error(node, "expected a positive 32-bit logical distance"))
+    }
+    fn boolean(&self, node: &KdlNode) -> Result<bool, Error> {
+        self.shape(node, 1, &[], false)?;
+        node.get(0)
+            .and_then(KdlValue::as_bool)
+            .ok_or_else(|| self.error(node, "expected #true or #false"))
+    }
+
+    fn nonnegative(&self, node: &KdlNode) -> Result<i32, Error> {
+        self.shape(node, 1, &[], false)?;
+        node.get(0)
+            .and_then(KdlValue::as_integer)
+            .and_then(|value| i32::try_from(value).ok())
+            .filter(|value| *value >= 0)
+            .ok_or_else(|| self.error(node, "expected a nonnegative 32-bit logical distance"))
+    }
+
+    fn layout_kind(&self, node: &KdlNode) -> Result<LayoutKind, Error> {
+        match self.string(node)? {
+            "floating" => Ok(LayoutKind::Floating),
+            "master-stack" => Ok(LayoutKind::MasterStack),
+            "scrolling" => Ok(LayoutKind::Scrolling),
+            _ => self.fail(node, "layout must be floating, scrolling or master-stack"),
+        }
+    }
+
+    fn padding(&self, node: &KdlNode, padding: &mut Padding) -> Result<(), Error> {
+        self.shape(node, 0, &[], true)?;
+        let children = self.children(node)?;
+        self.unique(children)?;
+        for node in children.nodes() {
+            let target = match node.name().value() {
+                "top" => &mut padding.top,
+                "right" => &mut padding.right,
+                "bottom" => &mut padding.bottom,
+                "left" => &mut padding.left,
+                _ => return self.fail(node, "unknown padding edge"),
+            };
+            *target = self.nonnegative(node)?;
+        }
+        Ok(())
+    }
+
+    fn animations(&self, node: &KdlNode, current: Animations) -> Result<Animations, Error> {
+        self.shape(node, 0, &[], true)?;
+        let children = self.children(node)?;
+        self.unique(children)?;
+        let mut enabled = current.enabled();
+        let mut speed = current.speed();
+        for node in children.nodes() {
+            match node.name().value() {
+                "enabled" => enabled = self.boolean(node)?,
+                "speed" => {
+                    self.shape(node, 1, &[], false)?;
+                    speed = node
+                        .get(0)
+                        .and_then(|value| {
+                            value
+                                .as_float()
+                                .or_else(|| value.as_integer().map(|value| value as f64))
+                        })
+                        .ok_or_else(|| self.error(node, "expected a numeric animation speed"))?;
+                    if Animations::new(enabled, speed).is_none() {
+                        return self.fail(
+                            node,
+                            "animation speed must be finite and between 0.1 and 10.0",
+                        );
+                    }
+                }
+                _ => return self.fail(node, "unknown animation setting"),
+            }
+        }
+        Ok(Animations::new(enabled, speed).unwrap())
+    }
+
+    fn appearance(&self, node: &KdlNode, appearance: &mut Appearance) -> Result<(), Error> {
+        self.shape(node, 0, &[], true)?;
+        let children = self.children(node)?;
+        self.unique(children)?;
+        for node in children.nodes() {
+            match node.name().value() {
+                "corner-radius" => appearance.corner_radius = self.nonnegative(node)? as u32,
+                "focus-ring" => {
+                    self.shape(node, 0, &[], true)?;
+                    let children = self.children(node)?;
+                    self.unique(children)?;
+                    for node in children.nodes() {
+                        match node.name().value() {
+                            "width" => appearance.focus_width = self.nonnegative(node)? as u32,
+                            "color" => appearance.focus_color = self.color(node)?,
+                            _ => return self.fail(node, "unknown focus-ring setting"),
+                        }
+                    }
+                }
+                _ => return self.fail(node, "unknown appearance setting"),
+            }
+        }
+        Ok(())
+    }
+
+    fn color(&self, node: &KdlNode) -> Result<[f32; 4], Error> {
+        let value = self.string(node)?;
+        let Some(hex) = value.strip_prefix('#').filter(|hex| {
+            matches!(hex.len(), 6 | 8) && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }) else {
+            return self.fail(node, "color must be #RRGGBB or #RRGGBBAA");
+        };
+        let mut color = [1.; 4];
+        for (index, value) in color.iter_mut().take(hex.len() / 2).enumerate() {
+            *value =
+                f32::from(u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).unwrap()) / 255.;
+        }
+        for index in 0..3 {
+            color[index] *= color[3];
+        }
+        Ok(color)
+    }
+
+    fn column_ratio(&self, node: &KdlNode) -> Result<f64, Error> {
+        self.shape(node, 1, &[], false)?;
+        node.get(0)
+            .and_then(KdlValue::as_float)
+            .filter(|value| value.is_finite() && *value > 0. && *value <= 1.)
+            .ok_or_else(|| {
+                self.error(
+                    node,
+                    "column-width must be a finite fraction greater than zero and at most 1.0",
+                )
+            })
+    }
+
+    fn width_presets(&self, node: &KdlNode) -> Result<Vec<f64>, Error> {
+        self.shape(node, node.entries().len(), &[], false)?;
+        if node.entries().is_empty() {
+            return self.fail(node, "width-presets requires at least one fraction");
+        }
+        let mut presets = Vec::with_capacity(node.entries().len());
+        for entry in node.entries() {
+            let Some(value) = entry
+                .value()
+                .as_float()
+                .filter(|value| value.is_finite() && *value > 0. && *value <= 1.)
+            else {
+                return self.fail(
+                    node,
+                    "width-presets must contain finite fractions greater than zero and at most 1.0",
+                );
+            };
+            if presets.last().is_some_and(|previous| *previous >= value) {
+                return self.fail(node, "width-presets must be strictly increasing");
+            }
+            presets.push(value);
+        }
+        Ok(presets)
+    }
+
+    fn ratio(&self, node: &KdlNode) -> Result<f64, Error> {
+        self.shape(node, 1, &[], false)?;
+        node.get(0)
+            .and_then(KdlValue::as_float)
+            .filter(|value| (0.1..=0.9).contains(value))
+            .ok_or_else(|| self.error(node, "expected a finite master ratio from 0.1 to 0.9"))
+    }
+    fn property_bool(&self, node: &KdlNode, name: &str) -> Result<bool, Error> {
+        node.get(name)
+            .and_then(KdlValue::as_bool)
+            .ok_or_else(|| self.error(node, format!("expected boolean property {name}")))
+    }
+    fn action(&self, node: &KdlNode) -> Result<Action, Error> {
+        let window = |operation| Ok(Action::Window(operation));
+        match node.name().value() {
+            "app.spawn" => {
+                self.shape(node, node.entries().len(), &[], false)?;
+                let argv: Vec<_> =
+                    node.entries()
+                        .iter()
+                        .map(|entry| {
+                            entry.value().as_string().map(String::from).ok_or_else(|| {
+                                self.error(node, "app.spawn arguments must be strings")
+                            })
+                        })
+                        .collect::<Result<_, _>>()?;
+                afar_control::validate_spawn(&argv).map_err(|message| self.error(node, message))?;
+                Ok(Action::Spawn(argv.into()))
+            }
+            "window.close"
+            | "window.minimize"
+            | "window.toggle_fullscreen"
+            | "window.toggle_maximized"
+            | "window.toggle_floating"
+            | "window.begin_move"
+            | "window.begin_resize"
+            | "layout.center_column"
+            | "layout.cycle_width"
+            | "layout.toggle_full_width"
+            | "pointer.release"
+            | "shortcuts.toggle_inhibition" => {
+                self.shape(node, 0, &[], false)?;
+                match node.name().value() {
+                    "window.close" => window(Shortcut::Close),
+                    "window.minimize" => window(Shortcut::Minimize),
+                    "layout.center_column" => window(Shortcut::CenterColumn),
+                    "layout.cycle_width" => window(Shortcut::CycleWidth),
+                    "layout.toggle_full_width" => window(Shortcut::ToggleFullWidth),
+                    "window.toggle_floating" => window(Shortcut::ToggleFloating),
+                    "window.toggle_fullscreen" => {
+                        window(Shortcut::Mode(WindowModeAction::ToggleFullscreen))
+                    }
+                    "window.toggle_maximized" => {
+                        window(Shortcut::Mode(WindowModeAction::ToggleMaximize))
+                    }
+                    "window.begin_move" => {
+                        window(Shortcut::KeyboardOperation(KeyboardWindowOperation::Move))
+                    }
+                    "window.begin_resize" => {
+                        window(Shortcut::KeyboardOperation(KeyboardWindowOperation::Resize))
+                    }
+                    "pointer.release" => window(Shortcut::ReleasePointer),
+                    _ => Ok(Action::ToggleInhibition),
+                }
+            }
+            "window.set_floating" => {
+                self.shape(node, 0, &["floating"], false)?;
+                window(Shortcut::SetFloating(self.property_bool(node, "floating")?))
+            }
+            "window.set_mode" => {
+                self.shape(node, 0, &["mode"], false)?;
+                window(Shortcut::Mode(
+                    match node.get("mode").and_then(KdlValue::as_string) {
+                        Some("normal") => WindowModeAction::Restore,
+                        Some("maximized") => WindowModeAction::SetMaximized(true),
+                        Some("fullscreen") => WindowModeAction::SetFullscreen(true),
+                        _ => {
+                            return self
+                                .fail(node, "mode must be normal, maximized, or fullscreen");
+                        }
+                    },
+                ))
+            }
+            "layout.join" | "layout.split" => {
+                self.shape(node, 0, &["direction"], false)?;
+                let direction = match node.get("direction").and_then(KdlValue::as_string) {
+                    Some("left") => afar_control::HorizontalDirection::Left,
+                    Some("right") => afar_control::HorizontalDirection::Right,
+                    _ => return self.fail(node, "direction must be left or right"),
+                };
+                window(if node.name().value() == "layout.join" {
+                    Shortcut::Join(direction)
+                } else {
+                    Shortcut::Split(direction)
+                })
+            }
+            "focus.direction" | "layout.move" => {
+                self.shape(node, 0, &["direction"], false)?;
+                let direction = match node.get("direction").and_then(KdlValue::as_string) {
+                    Some("left") => Direction::Left,
+                    Some("down") => Direction::Down,
+                    Some("up") => Direction::Up,
+                    Some("right") => Direction::Right,
+                    _ => return self.fail(node, "direction must be left, down, up, or right"),
+                };
+                window(if node.name().value() == "layout.move" {
+                    Shortcut::Reorder(direction)
+                } else {
+                    Shortcut::Focus(direction)
+                })
+            }
+            "focus.cycle" | "focus.switch" => {
+                self.shape(node, 0, &["previous"], false)?;
+                let previous = match node.get("previous") {
+                    None => false,
+                    Some(_) => self.property_bool(node, "previous")?,
+                };
+                Ok(if node.name().value() == "focus.cycle" {
+                    Action::Cycle { previous }
+                } else {
+                    Action::Switch { previous }
+                })
+            }
+            "window.move" | "window.resize" => {
+                self.shape(node, 0, &["dx", "dy"], false)?;
+                let number = |name| {
+                    node.get(name)
+                        .and_then(KdlValue::as_integer)
+                        .and_then(|n| i32::try_from(n).ok())
+                        .ok_or_else(|| self.error(node, format!("expected 32-bit property {name}")))
+                };
+                let delta = (number("dx")?, number("dy")?).into();
+                window(if node.name().value() == "window.move" {
+                    Shortcut::Move(delta)
+                } else {
+                    Shortcut::Resize(delta)
+                })
+            }
+            _ => self.fail(node, "unknown or unimplemented command"),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct FileSelection {
+    pub path: PathBuf,
+    explicit: bool,
+}
+impl FileSelection {
+    pub fn resolve(explicit: Option<PathBuf>) -> io::Result<Self> {
+        let is_explicit = explicit.is_some();
+        let path = if let Some(path) = explicit {
+            path
+        } else {
+            let root = std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config"))
+                })
+                .ok_or_else(|| {
+                    io::Error::other("XDG_CONFIG_HOME or HOME is required to locate config.kdl")
+                })?;
+            root.join("afar/config.kdl")
+        };
+        let path = if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+        Ok(Self {
+            path,
+            explicit: is_explicit,
+        })
+    }
+    pub fn check(&self) -> Result<(), Error> {
+        self.load_required().map(|_| ())
+    }
+    pub fn load_required(&self) -> Result<Settings, Error> {
+        self.load_file(true)
+            .map(|settings| settings.expect("successful required load has settings"))
+    }
+    pub fn load(&self) -> Result<Option<Settings>, Error> {
+        self.load_file(self.explicit)
+    }
+    fn load_file(&self, required: bool) -> Result<Option<Settings>, Error> {
+        let read = || -> io::Result<String> {
+            use rustix::fs::{Mode, OFlags, open};
+
+            // A FIFO replacement must not block before its file type can be checked.
+            let file = File::from(open(
+                &self.path,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+            )?);
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::other("configuration must be a regular file"));
+            }
+            let mut contents = String::new();
+            file.take(MAX_FILE_SIZE + 1).read_to_string(&mut contents)?;
+            if contents.len() as u64 > MAX_FILE_SIZE {
+                return Err(io::Error::other("configuration exceeds 1 MiB"));
+            }
+            Ok(contents)
+        };
+        match read() {
+            Ok(source) => Settings::parse(&self.path, &source).map(Some),
+            Err(err) if err.kind() == io::ErrorKind::NotFound && !required => Ok(None),
+            Err(err) => Err(error(&self.path, "", 0, err.to_string())),
+        }
+    }
+}

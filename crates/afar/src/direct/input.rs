@@ -1,0 +1,209 @@
+use afar_core::{
+    backend::{SeatInputEvent, SeatInputSource},
+    wayland::WaylandServer,
+};
+use calloop::Dispatcher;
+use smithay::backend::{
+    input::{InputEvent, InputTime, KeyboardKeyEvent},
+    session::Event as SeatEvent,
+};
+
+use super::{DeviceState, Session, bindings::KeyAction};
+use crate::Result;
+
+impl Session {
+    pub(super) fn seat_event(&mut self, event: SeatEvent) -> Result<()> {
+        self.wayland
+            .as_source_mut()
+            .server_mut()
+            .set_rendering_active(false);
+        self.wayland
+            .as_source_mut()
+            .server_mut()
+            .set_input_active(false);
+        self.active = false;
+        self.cancel_cursor_timer();
+        match event {
+            SeatEvent::PauseSession => {
+                self.bindings.reset(
+                    self.wayland
+                        .as_source_mut()
+                        .server_mut()
+                        .physical_keyboard_modifiers(),
+                );
+                if let Some((input, _)) = &self.input {
+                    input.as_source_mut().seat_event(event)?;
+                }
+                if let Some(device) = self
+                    .device
+                    .as_ref()
+                    .filter(|device| device.state == DeviceState::Connected)
+                {
+                    device
+                        .graphics
+                        .as_source_mut()
+                        .device_mut()
+                        .seat_event(event)?;
+                }
+            }
+            SeatEvent::ActivateSession => {
+                if let Some(device) = self
+                    .device
+                    .as_ref()
+                    .filter(|device| device.state == DeviceState::Connected)
+                {
+                    let wake = device
+                        .graphics
+                        .as_source_mut()
+                        .device_mut()
+                        .seat_event(event)?;
+                    if wake {
+                        self.queue_render();
+                    }
+                } else {
+                    self.attach_available()?;
+                }
+                if let Some((input, _)) = &self.input {
+                    input.as_source_mut().seat_event(event)?;
+                } else {
+                    let mut input = SeatInputSource::new(&self.seat)?;
+                    input.set_led_state(self.wayland.as_source_mut().server_mut().keyboard_leds());
+                    let input = Dispatcher::new(input, |event, leds, session: &mut Session| {
+                        if session.closing {
+                            return;
+                        }
+                        if let Err(error) = session.input_event(event, leds) {
+                            session.fail(error);
+                        }
+                    });
+                    let token = self.handle.register_dispatcher(input.clone())?;
+                    self.input = Some((input, token));
+                }
+                let source = self.wayland.clone();
+                let mut source = source.as_source_mut();
+                let server = source.server_mut();
+                self.activate_input(server);
+                self.update(server, true, true)?;
+            }
+        }
+        let mut source = self.wayland.as_source_mut();
+        let server = source.server_mut();
+        server.flush()?;
+        if let Some((input, _)) = &self.input {
+            input.as_source_mut().set_led_state(server.keyboard_leds());
+        }
+        Ok(())
+    }
+
+    pub(super) fn activate_input(&mut self, server: &mut WaylandServer) {
+        let was_active = self.active;
+        self.active = self.seat.is_active()
+            && self.device.as_ref().is_some_and(|device| {
+                device.state == DeviceState::Connected
+                    && device.output.is_some()
+                    && device.graphics.as_source_mut().device().kms().is_active()
+            });
+        server.set_input_active(self.active);
+        server.set_rendering_active(self.active);
+        if self.active && !was_active {
+            self.bindings.reset(server.physical_keyboard_modifiers());
+        }
+        if self.active {
+            if !self.pointer_initialized {
+                let output = server.output_configuration().unwrap();
+                let bounds = smithay::utils::Rectangle::new(
+                    output.location.to_f64(),
+                    output.size.to_f64().to_logical(output.scale),
+                );
+                server.pointer_motion(
+                    (
+                        bounds.loc.x + bounds.size.w / 2.,
+                        bounds.loc.y + bounds.size.h / 2.,
+                    )
+                        .into(),
+                    InputTime::now(),
+                );
+                self.pointer_initialized = true;
+            } else {
+                server.refresh_physical_pointer(InputTime::now());
+            }
+            self.policy.reconcile_windows(server, true);
+        }
+    }
+
+    pub(super) fn input_event(
+        &mut self,
+        event: SeatInputEvent,
+        leds: &mut smithay::input::keyboard::LedState,
+    ) -> Result<()> {
+        let event = match event {
+            SeatInputEvent::Input(event) => event,
+            SeatInputEvent::OpenFailed(error) => {
+                log::error!("{error}");
+                return Ok(());
+            }
+        };
+        if let InputEvent::Keyboard { event } = &event {
+            self.wayland
+                .as_source_mut()
+                .server_mut()
+                .notify_seat_activity();
+            match self.bindings.key(
+                u32::from(event.key_code()) - 8,
+                event.state(),
+                event.count(),
+            ) {
+                KeyAction::Switch(vt) => {
+                    if let Err(error) = self.seat.change_vt(vt) {
+                        log::warn!("Cannot switch VT: {error}");
+                    }
+                    return Ok(());
+                }
+                KeyAction::Consume => return Ok(()),
+                KeyAction::Forward => (),
+            }
+        }
+        if !self.active
+            && !matches!(
+                &event,
+                InputEvent::DeviceAdded { .. } | InputEvent::DeviceRemoved { .. }
+            )
+        {
+            return Ok(());
+        }
+        let source = self.wayland.clone();
+        let mut source = source.as_source_mut();
+        let server = source.server_mut();
+        server.handle_libinput_event(
+            &event,
+            |server, button, time| self.policy.pointer_press(server, button, time),
+            crate::policy::focus_touch,
+        );
+        let commands = self.policy.dispatch_shortcuts(server)?;
+        self.launch_shortcuts()?;
+        if commands
+            || matches!(
+                event,
+                InputEvent::PointerButton { .. }
+                    | InputEvent::TouchDown { .. }
+                    | InputEvent::TouchUp { .. }
+            )
+        {
+            self.policy.recover_windows(server);
+        }
+        if commands
+            || matches!(
+                event,
+                InputEvent::PointerMotion { .. }
+                    | InputEvent::PointerMotionAbsolute { .. }
+                    | InputEvent::PointerButton { .. }
+                    | InputEvent::TouchDown { .. }
+            )
+        {
+            self.redraw();
+        }
+        server.flush()?;
+        *leds = server.keyboard_leds();
+        Ok(())
+    }
+}

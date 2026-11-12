@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/elara-core", "crates/elara", "crates/elara-control"]
+members = ["crates/afar-core", "crates/afar", "crates/afar-control"]
 resolver = "3"
 
 [workspace.package]

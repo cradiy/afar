@@ -1,0 +1,571 @@
+use std::collections::{HashMap, HashSet};
+
+use smithay::{
+    backend::{renderer::utils::RendererSurfaceStateUserData, winit::WinitEvent},
+    output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
+    reexports::wayland_server::backend::{ClientId, GlobalId},
+    utils::{IsAlive, Logical, Physical, Point, Rectangle, Size, Transform},
+    wayland::{
+        compositor::{TraversalAction, get_parent, with_surface_tree_downward},
+        output::{OutputGlobal, OutputHandler},
+    },
+};
+
+use super::{CursorImage, ObjectId, Resource, State, WaylandServer, WlSurface};
+
+/// Client-visible geometry of the single output. Framebuffer orientation
+/// belongs to the renderer and is not a display transform.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OutputConfiguration {
+    pub size: Size<i32, Physical>,
+    pub refresh_millihertz: i32,
+    pub scale: f64,
+    pub location: Point<i32, Logical>,
+}
+
+impl OutputConfiguration {
+    fn mode(self) -> Mode {
+        Mode {
+            size: self.size,
+            refresh: self.refresh_millihertz,
+        }
+    }
+    pub(super) fn absolute_location(self, position: Point<f64, Physical>) -> Point<f64, Logical> {
+        self.clamp_input(position.to_logical(self.scale) + self.location.to_f64())
+    }
+
+    pub(super) fn clamp_input(self, point: Point<f64, Logical>) -> Point<f64, Logical> {
+        let bounds = self.bounds();
+        // Keep the half-open edge inside after translation and wl_fixed encoding.
+        let axis = |value: f64, low: f64, length: f64| {
+            value.clamp(low, (low + length - 1. / 256.).max(low))
+        };
+        (
+            axis(point.x, bounds.loc.x, bounds.size.w),
+            axis(point.y, bounds.loc.y, bounds.size.h),
+        )
+            .into()
+    }
+
+    /// Desktop logical bounds of the complete output, before shell reservations.
+    pub fn bounds(self) -> Rectangle<f64, Logical> {
+        Rectangle::new(
+            self.location.to_f64(),
+            self.size.to_f64().to_logical(self.scale),
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum OutputModeSet {
+    /// A virtual output whose current mode replaces its previous mode.
+    Dynamic,
+    /// Connector modes remain available when the selected mode changes.
+    Fixed {
+        modes: Vec<Mode>,
+        preferred: Option<Mode>,
+    },
+}
+
+/// Identity and mode policy for one published output instance.
+#[derive(Debug, Clone)]
+pub struct OutputDescription {
+    pub name: String,
+    pub description: String,
+    pub physical: PhysicalProperties,
+    pub modes: OutputModeSet,
+}
+
+impl OutputDescription {
+    pub fn nested() -> Self {
+        Self {
+            name: "afar-nested-0".into(),
+            description: "Afar nested output".into(),
+            physical: PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "Afar".into(),
+                model: "Nested".into(),
+                serial_number: String::new(),
+            },
+            modes: OutputModeSet::Dynamic,
+        }
+    }
+}
+
+pub(super) struct RetiredOutputGlobal {
+    global: GlobalId,
+    clients: HashSet<ClientId>,
+}
+
+pub(super) struct SceneOutput {
+    pub(super) output: Output,
+    global: OutputGlobal,
+    pub(super) configuration: OutputConfiguration,
+    trees: HashMap<ObjectId, HashMap<ObjectId, bool>>,
+    dynamic_mode: bool,
+}
+
+impl WaylandServer {
+    fn retire_output_global(&mut self, registration: OutputGlobal) {
+        let handle = self.display.handle();
+        registration.disable::<State>(&handle);
+        let global = registration.global();
+        let mut clients = HashSet::new();
+        handle.backend_handle().with_all_clients(|id| {
+            clients.insert(id);
+        });
+        if clients.is_empty() {
+            handle.remove_global::<State>(global);
+        } else {
+            // Registry removal has no acknowledgement. Retain the inert global
+            // until every connection that could still bind its advertisement
+            // has gone. The actual output has already been detached.
+            self.retired_output_globals
+                .push(RetiredOutputGlobal { global, clients });
+        }
+    }
+
+    pub(super) fn retire_output_clients(&mut self, disconnected: &[ClientId]) {
+        let handle = self.display.handle();
+        self.retired_output_globals.retain_mut(|output| {
+            for client in disconnected {
+                output.clients.remove(client);
+            }
+            if output.clients.is_empty() {
+                handle.remove_global::<State>(output.global.clone());
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    pub fn output_configuration(&self) -> Option<OutputConfiguration> {
+        self.state
+            .output
+            .as_ref()
+            .map(|output| output.configuration)
+    }
+
+    pub fn output_name(&self) -> Option<String> {
+        self.state
+            .output
+            .as_ref()
+            .map(|output| output.output.name())
+    }
+
+    /// Publish a new instance. Retire the existing global before replacing its
+    /// identity or capabilities. Shutdown is terminal.
+    pub fn publish_output(
+        &mut self,
+        description: OutputDescription,
+        configuration: OutputConfiguration,
+    ) -> bool {
+        validate_configuration(configuration);
+        if !self.accepting_clients {
+            return false;
+        }
+        assert!(
+            self.state.output.is_none(),
+            "retire the previous output before publishing its replacement"
+        );
+        self.state.pointer_bounds_dirty = self.state.pointer_present;
+        self.install_output(description, configuration);
+        true
+    }
+
+    fn install_output(
+        &mut self,
+        description: OutputDescription,
+        configuration: OutputConfiguration,
+    ) {
+        let output = Output::new_with_description(
+            description.name,
+            description.physical,
+            description.description,
+        );
+        let mode = configuration.mode();
+        let dynamic_mode = match description.modes {
+            OutputModeSet::Dynamic => {
+                output.set_preferred(mode);
+                true
+            }
+            OutputModeSet::Fixed { modes, preferred } => {
+                assert!(
+                    modes.contains(&mode),
+                    "current mode must be advertised by the connector"
+                );
+                assert!(
+                    modes
+                        .iter()
+                        .all(|mode| mode.size.w > 0 && mode.size.h > 0 && mode.refresh >= 0)
+                );
+                if let Some(preferred) = preferred {
+                    assert!(
+                        modes.contains(&preferred),
+                        "preferred mode must be advertised"
+                    );
+                    output.set_preferred(preferred);
+                }
+                for mode in modes {
+                    output.add_mode(mode);
+                }
+                false
+            }
+        };
+        output.change_current_state(
+            Some(mode),
+            Some(Transform::Normal),
+            Some(Scale::Fractional(configuration.scale)),
+            Some(configuration.location),
+        );
+        let global = output.create_global_with_handle::<State>(&self.display.handle());
+        self.state.output = Some(SceneOutput {
+            output,
+            global,
+            configuration,
+            trees: HashMap::new(),
+            dynamic_mode,
+        });
+        self.state.output_power.installed();
+        self.refresh_output_configuration();
+    }
+
+    /// Replaces a continuously connected output's advertised instance and
+    /// capabilities without resetting window modes, focus or popup ownership.
+    /// Actual output loss must use `remove_output` instead.
+    pub fn replace_output(
+        &mut self,
+        description: OutputDescription,
+        configuration: OutputConfiguration,
+    ) -> bool {
+        validate_configuration(configuration);
+        if self.state.output.is_none() || !self.accepting_clients {
+            return false;
+        }
+        self.state
+            .prepare_output_input(self.output_configuration().unwrap(), configuration);
+        let previous = self.state.output.take().unwrap();
+        self.state.output_power.retire_controls();
+        previous.output.leave_all();
+        self.retire_output_global(previous.global);
+        self.install_output(description, configuration);
+        true
+    }
+
+    /// Updates an existing output. A missing output or no-op emits no events.
+    /// The owner supplies a positive mode and finite positive isotropic scale.
+    /// Shutdown is terminal.
+    pub fn configure_output(&mut self, configuration: OutputConfiguration) -> bool {
+        validate_configuration(configuration);
+        if !self.accepting_clients {
+            return false;
+        }
+        let Some(previous) = self.output_configuration() else {
+            return false;
+        };
+        if previous == configuration {
+            return false;
+        }
+        self.state.prepare_output_input(previous, configuration);
+        self.state.finish_motion();
+        let output = self.state.output.as_mut().unwrap();
+        let mode = (previous.mode() != configuration.mode()).then(|| configuration.mode());
+        if let Some(mode) = mode {
+            if output.dynamic_mode {
+                output.output.delete_mode(previous.mode());
+                output.output.set_preferred(mode);
+            } else {
+                assert!(
+                    output.output.modes().contains(&mode),
+                    "selected mode must be advertised by the connector"
+                );
+            }
+        }
+        output.output.change_current_state(
+            mode,
+            None,
+            (previous.scale != configuration.scale)
+                .then_some(Scale::Fractional(configuration.scale)),
+            (previous.location != configuration.location).then_some(configuration.location),
+        );
+        output.configuration = configuration;
+        self.refresh_output_configuration();
+        true
+    }
+
+    fn refresh_output_configuration(&mut self) {
+        self.state.observe_output();
+        self.state.arrange_layers();
+        self.state.configure_lock_surface();
+        self.state.refresh_surface_scales();
+        self.state.reconfigure_window_modes();
+        self.state.refresh_all_popups();
+        self.state.refresh_input_popup();
+        // Reconfiguration affects every tree; ordinary input only revisits its affected tree.
+        let roots: Vec<_> = self
+            .state
+            .windows
+            .values()
+            .map(|window| window.surface().clone())
+            .collect();
+        for root in roots {
+            self.state.refresh_output_tree(&root);
+        }
+        self.state.cursor_output_dirty = true;
+        self.state.refresh_cursor_output();
+        self.state.refresh_drag_icon_output();
+        self.state
+            .refresh_pointer(smithay::backend::input::InputTime::now());
+        self.state.output_update = true;
+        self.state.placement_update = true;
+        self.state.refresh_managed_outputs();
+        self.state.refresh_window_suspensions();
+        self.state.refresh_output_captures();
+    }
+
+    /// Retires output membership and the global. Constrained windows return to
+    /// their saved floating placement; their pending restore size still needs a commit.
+    pub fn remove_output(&mut self) -> bool {
+        self.state.finish_motion();
+        self.state.move_drop = None;
+        self.state
+            .cancel_window_interaction(smithay::backend::input::InputTime::now());
+        self.state.cancel_drag();
+        self.state.dismiss_all_popups();
+        let Some(output) = self.state.output.take() else {
+            return false;
+        };
+        self.state.observe_output();
+        self.state.key_filter.cancel_press();
+        self.state.close_layers();
+        self.state.output_power.removed();
+        self.state.refresh_output_captures();
+        self.state.activation.clear();
+        self.state.input_serials.clear();
+        self.state.remove_window_modes_output();
+        self.state.refresh_window_suspensions();
+        self.state.refresh_managed_outputs();
+        self.state.refresh_input_popup();
+        output.output.leave_all();
+        self.retire_output_global(output.global);
+        self.state
+            .refresh_pointer(smithay::backend::input::InputTime::now());
+        self.state.output_update = true;
+        self.state.placement_update = true;
+        true
+    }
+
+    /// Zero size suspends rendering while retaining the last valid output mode.
+    /// Close removes the global. Later resize events cannot republish a removed
+    /// output; the owner must explicitly configure a replacement backend.
+    pub fn handle_output_event(&mut self, event: &WinitEvent, location: Point<i32, Logical>) {
+        match event {
+            WinitEvent::Resized { size, scale_factor } if self.state.output.is_some() => {
+                let active = size.w > 0 && size.h > 0;
+                self.set_rendering_active(active);
+                if active {
+                    self.configure_output(OutputConfiguration {
+                        size: *size,
+                        refresh_millihertz: self
+                            .state
+                            .output
+                            .as_ref()
+                            .unwrap()
+                            .configuration
+                            .refresh_millihertz,
+                        scale: *scale_factor,
+                        location,
+                    });
+                }
+            }
+            WinitEvent::CloseRequested => {
+                self.remove_output();
+            }
+            _ => (),
+        }
+    }
+}
+
+fn validate_configuration(configuration: OutputConfiguration) {
+    assert!(configuration.size.w > 0 && configuration.size.h > 0);
+    assert!(configuration.scale.is_finite() && configuration.scale > 0.0);
+    assert!(configuration.refresh_millihertz >= 0);
+}
+
+impl State {
+    pub(super) fn toplevel_output(&self, surface: &ObjectId) -> Option<Output> {
+        let output = self.output.as_ref()?;
+        output
+            .trees
+            .contains_key(surface)
+            .then(|| output.output.clone())
+    }
+
+    fn prepare_output_input(
+        &mut self,
+        previous: OutputConfiguration,
+        current: OutputConfiguration,
+    ) {
+        self.move_drop = None;
+        if previous.size != current.size
+            || previous.scale != current.scale
+            || previous.location != current.location
+        {
+            self.cancel_touch();
+            self.pointer_bounds_dirty = true;
+        }
+    }
+
+    pub(super) fn clear_output_tree(&mut self, root: &ObjectId) {
+        if let Some(output) = &mut self.output
+            && let Some(tree) = output.trees.remove(root)
+        {
+            for id in tree.keys() {
+                if let Some(surface) = self.surfaces.get(id) {
+                    output.output.leave(surface);
+                }
+            }
+            self.refresh_managed_toplevel(root);
+        }
+    }
+
+    pub(super) fn retire_output_surface(&mut self, surface: &WlSurface) {
+        let Some(output) = &mut self.output else {
+            return;
+        };
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        with_surface_tree_downward(
+            surface,
+            (),
+            |_, _, _| TraversalAction::DoChildren(()),
+            |surface, _, _| {
+                output.output.leave(surface);
+                if let Some(tree) = output.trees.get_mut(&root.id()) {
+                    tree.remove(&surface.id());
+                }
+            },
+            |_, _, _| true,
+        );
+        if root == *surface {
+            self.clear_output_tree(&root.id());
+        } else {
+            self.refresh_output_tree(&root);
+        }
+    }
+
+    pub(super) fn refresh_cursor_output(&mut self) {
+        if !std::mem::take(&mut self.cursor_output_dirty) {
+            return;
+        }
+        // Reconcile the stored surface even when an operation now hides it.
+        if let CursorImage::Surface { surface, .. } = &self.cursor
+            && let Some(surface) = self.surfaces.get(surface).cloned()
+        {
+            self.refresh_output_tree(&surface);
+        }
+    }
+
+    pub(super) fn refresh_output_tree(&mut self, surface: &WlSurface) {
+        if self.output.is_none() {
+            return;
+        }
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        let origin = self
+            .windows
+            .get(&root.id())
+            .filter(|window| window.mapped && !window.is_minimized() && window.location.is_some())
+            .map(|window| window.surface_origin())
+            .or_else(|| self.lock_surface_origin(&root))
+            .or_else(|| self.layer_origin(&root.id()))
+            .or_else(|| self.popup_root_origin(&root.id()))
+            .or_else(|| self.input_popup_origin(&root.id()))
+            .or_else(|| self.drag_icon_origin(&root.id()))
+            .or_else(|| match self.cursor_image() {
+                CursorImage::Surface { surface, hotspot }
+                    if *surface == root.id() && self.pointer_present =>
+                {
+                    Some(self.pointer.current_location() - *hotspot)
+                }
+                _ => None,
+            });
+        let output = self.output.as_mut().unwrap();
+        // Reuse the membership index. Marks reconcile detached children without
+        // allocating a new set or scanning unrelated windows on pointer motion.
+        let mut tree = output.trees.remove(&root.id()).unwrap_or_default();
+        let was_visible = !tree.is_empty();
+        tree.values_mut().for_each(|seen| *seen = false);
+        if let Some(origin) = origin {
+            let bounds = output.configuration.bounds();
+            with_surface_tree_downward(
+                &root,
+                origin,
+                |surface, states, origin| {
+                    if !surface.alive() {
+                        return TraversalAction::SkipChildren;
+                    }
+                    let view = states
+                        .data_map
+                        .get::<RendererSurfaceStateUserData>()
+                        .and_then(|data| data.lock().unwrap().view());
+                    match view {
+                        Some(view) => TraversalAction::DoChildren(*origin + view.offset.to_f64()),
+                        None => TraversalAction::SkipChildren,
+                    }
+                },
+                |surface, states, origin| {
+                    if !surface.alive() {
+                        return;
+                    }
+                    let Some(view) = states
+                        .data_map
+                        .get::<RendererSurfaceStateUserData>()
+                        .and_then(|data| data.lock().unwrap().view())
+                    else {
+                        return;
+                    };
+                    let area = Rectangle::new(*origin + view.offset.to_f64(), view.dst.to_f64());
+                    if bounds.overlaps(area) && tree.insert(surface.id(), true).is_none() {
+                        output.output.enter(surface);
+                    }
+                },
+                |_, _, _| true,
+            );
+        }
+        tree.retain(|id, seen| {
+            if !*seen && let Some(surface) = self.surfaces.get(id) {
+                output.output.leave(surface);
+            }
+            *seen
+        });
+        let visible = !tree.is_empty();
+        if visible {
+            output.trees.insert(root.id(), tree);
+        }
+        if visible != was_visible {
+            self.refresh_managed_toplevel(&root.id());
+        }
+    }
+}
+
+impl OutputHandler for State {
+    fn output_bound(
+        &mut self,
+        _: Output,
+        output: smithay::reexports::wayland_server::protocol::wl_output::WlOutput,
+    ) {
+        if output
+            .client()
+            .is_some_and(|client| super::ClientState::is_shell(&client))
+        {
+            self.refresh_managed_outputs();
+        }
+    }
+}

@@ -1,0 +1,876 @@
+use afar_core::wayland::{
+    KeyboardWindowOperation, LayoutError, OperationError, OperationOutcome, WaylandServer,
+    WindowId, WindowMode, WindowMove, WindowOperation, WindowPlacement,
+};
+use smithay::{
+    backend::input::InputTime,
+    reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
+    utils::{Logical, Point, Rectangle, Size},
+};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    io,
+    os::fd::BorrowedFd,
+    rc::Rc,
+};
+
+use crate::config::{Pointer, Settings};
+
+use crate::commands::{self, Command, Shortcut, Shortcuts};
+
+mod control;
+mod edge_scroll;
+pub(crate) use control::ControlEffect;
+mod layout;
+mod navigation;
+mod rules;
+mod switching;
+
+#[cfg(test)]
+mod tests;
+
+pub(super) struct DesktopPolicy {
+    last_mapping: u64,
+    initial_rules: rules::InitialRules,
+    shortcuts: Shortcuts,
+    edge_scroll: edge_scroll::EdgeScroll,
+    bounds: Option<Rectangle<i32, Logical>>,
+    recovery: Vec<WindowId>,
+    switching: switching::Switching,
+    settings: Rc<RefCell<Settings>>,
+    pending_settings: Option<Settings>,
+    configuration_revision: u64,
+    layout_pending: bool,
+    layout: layout::Arrangement,
+    tile_drop: Option<WindowMove>,
+    spawns: std::collections::VecDeque<std::sync::Arc<[String]>>,
+}
+
+impl DesktopPolicy {
+    pub fn new(server: &mut WaylandServer, settings: Settings) -> io::Result<Self> {
+        server.set_animations(settings.animations);
+        server.set_appearance(settings.appearance);
+        let settings = Rc::new(RefCell::new(settings));
+        Ok(Self {
+            last_mapping: 0,
+            initial_rules: rules::InitialRules::default(),
+            shortcuts: Shortcuts::install(server, settings.clone())?,
+            edge_scroll: edge_scroll::EdgeScroll::new()?,
+            bounds: None,
+            recovery: Vec::new(),
+            switching: switching::Switching::default(),
+            settings,
+            pending_settings: None,
+            configuration_revision: 1,
+            layout_pending: false,
+            layout: layout::Arrangement::default(),
+            tile_drop: None,
+            spawns: Default::default(),
+        })
+    }
+
+    pub fn configuration_revision(&self) -> u64 {
+        self.configuration_revision
+    }
+
+    pub fn configuration_deferred(&self) -> bool {
+        self.pending_settings.is_some()
+    }
+
+    pub fn discard_pending_configuration(&mut self) {
+        self.pending_settings = None;
+    }
+
+    pub fn offer_configuration(
+        &mut self,
+        server: &mut WaylandServer,
+        settings: Settings,
+    ) -> io::Result<bool> {
+        self.pending_settings = Some(settings);
+        self.apply_configuration(server)
+    }
+
+    fn apply_configuration(&mut self, server: &mut WaylandServer) -> io::Result<bool> {
+        if self.pending_settings.is_none()
+            || !server.input_active()
+            || server.session_locked()
+            || server.keyboard_handoff_pending()
+            || server.window_interacting()
+            || server.pointer_grabbed()
+            || server.touch_grabbed()
+            || self.switching.is_active()
+        {
+            return Ok(false);
+        }
+        let settings = self.pending_settings.take().unwrap();
+        if settings == *self.settings.borrow() {
+            return Ok(false);
+        }
+        // A completed pointer grab still has one drop decision belonging to
+        // its original settings before the replacement can affect new gestures.
+        self.finish_pointer_move(server);
+        if settings.layout != self.settings.borrow().layout {
+            let progress = self.layout.configure(server, settings.layout);
+            if progress != layout::Progress::Applied {
+                self.pending_settings = Some(settings);
+                return Ok(false);
+            }
+            for window in server
+                .mapped_windows()
+                .filter(|window| window.location().is_some())
+            {
+                if !self.recovery.contains(window.id()) {
+                    self.recovery.push(window.id().clone());
+                }
+            }
+        }
+        self.shortcuts.reconfigure(server)?;
+        server.set_animations(settings.animations);
+        server.set_appearance(settings.appearance);
+        *self.settings.borrow_mut() = settings;
+        self.configuration_revision = self
+            .configuration_revision
+            .checked_add(1)
+            .expect("configuration revision exhausted");
+        log::info!("Configuration reloaded");
+        Ok(true)
+    }
+
+    pub fn pointer_press(&self, server: &mut WaylandServer, button: u32, time: InputTime) -> bool {
+        let settings = self.settings.borrow();
+        pointer_press(server, button, time, &settings.pointer, settings.layout)
+    }
+
+    pub fn edge_scroll_fd(&self) -> BorrowedFd<'_> {
+        self.edge_scroll.fd()
+    }
+
+    pub fn repeat_fd(&self) -> BorrowedFd<'_> {
+        self.shortcuts.repeat_fd()
+    }
+
+    pub fn reconcile_windows(&mut self, server: &mut WaylandServer, active: bool) {
+        self.switching.prune(server);
+        self.switching.refresh(server, &self.shortcuts);
+        self.initial_rules.observe(server, &self.settings.borrow());
+        let Some(bounds) = server.output_work_area() else {
+            self.bounds = None;
+            self.recovery.clear();
+            return;
+        };
+        self.finish_pointer_move(server);
+        self.layout
+            .update_drop_preview(server, self.settings.borrow().layout, true);
+        let mut next_mapping = self.last_mapping;
+        let mut focus = Vec::new();
+        let mut initialized = Vec::new();
+        let mut widths = Vec::new();
+        let result = server.arrange_windows(|view| {
+            let mut placements = Vec::new();
+            let mut staged = HashMap::new();
+            let bounds = view.work_area().unwrap();
+            for window in view.windows().filter(|window| {
+                window.mapping_order().unwrap() > self.last_mapping || window.location().is_none()
+            }) {
+                next_mapping = next_mapping.max(window.mapping_order().unwrap());
+                let initial = self.initial_rules.placement(window);
+                if let Some(rule) = initial {
+                    initialized.push(window.mapping().unwrap());
+                    if self.settings.borrow().layout.selected
+                        == crate::config::LayoutKind::Scrolling
+                        && let Some(width) = rule.column_width
+                    {
+                        widths.push((window.mapping().unwrap(), width));
+                    }
+                }
+                if let Some(rule) = initial.filter(|rule| rule.open_floating == Some(true)) {
+                    let geometry = control::floating_geometry(window, bounds, rule.floating_size);
+                    staged.insert(
+                        window.id(),
+                        window.location_for_placement(geometry.loc).unwrap(),
+                    );
+                    placements.push(WindowPlacement::FloatingOverride {
+                        target: window.mapping().unwrap(),
+                        geometry: Some(geometry),
+                    });
+                } else if window.location().is_none() {
+                    let size = window.geometry().unwrap().size;
+                    let reference = window
+                        .parent()
+                        .and_then(|parent| view.window(parent))
+                        .and_then(|parent| {
+                            let location = parent
+                                .location()
+                                .or_else(|| staged.get(parent.id()).copied())?;
+                            Some(Rectangle::new(location, parent.geometry()?.size))
+                        })
+                        .unwrap_or(bounds);
+                    let requested = (
+                        i64::from(reference.loc.x)
+                            + (i64::from(reference.size.w) - i64::from(size.w)).div_euclid(2),
+                        i64::from(reference.loc.y)
+                            + (i64::from(reference.size.h) - i64::from(size.h)).div_euclid(2),
+                    )
+                        .into();
+                    let location = reachable_position(bounds, size, requested);
+                    staged.insert(
+                        window.id(),
+                        window.location_for_placement(location).unwrap(),
+                    );
+                    placements.push(WindowPlacement::Floating {
+                        target: window.mapping().unwrap(),
+                        location,
+                        size: None,
+                    });
+                }
+                if active && !window.is_minimized() && self.initial_rules.allows_focus(window) {
+                    focus.push(window.id().clone());
+                }
+            }
+            placements
+        });
+        if !accepted_layout(result) {
+            return;
+        }
+        self.initial_rules.placed(&initialized);
+        self.layout.initialize_widths(server, &widths);
+        if !self.reconcile_layout(server) {
+            return;
+        }
+        self.last_mapping = next_mapping;
+        for id in focus {
+            commands::execute(server, Command::Focus(id));
+        }
+        if self.bounds != Some(bounds) {
+            self.bounds = Some(bounds);
+            self.recovery.clear();
+            self.recovery.extend(
+                server
+                    .mapped_windows()
+                    .filter(|window| window.location().is_some())
+                    .map(|window| window.id().clone()),
+            );
+        } else {
+            self.recovery.retain(|id| {
+                server
+                    .window(id)
+                    .is_some_and(|window| window.is_mapped() && window.location().is_some())
+            });
+        }
+        for window in server.mapped_windows().filter(|window| {
+            window.has_floating_override()
+                && window.parent().is_none()
+                && window.location().is_some()
+        }) {
+            if !self.recovery.contains(window.id()) {
+                self.recovery.push(window.id().clone());
+            }
+        }
+        self.recover_windows(server);
+        if active && !server.has_keyboard_focus() {
+            let candidates: Vec<_> = server
+                .stacked_windows()
+                .filter(|window| !window.is_minimized() && self.initial_rules.allows_focus(window))
+                .map(|window| window.id().clone())
+                .collect();
+            for id in candidates {
+                commands::execute(server, Command::Focus(id));
+                if server.keyboard_focus().is_some() {
+                    break;
+                }
+            }
+        }
+        if active && let Some(target) = server.take_activation_request() {
+            commands::execute(server, Command::Focus(target));
+        }
+        self.reveal_focus(server);
+        self.switching.refresh(server, &self.shortcuts);
+    }
+
+    pub fn recover_windows(&mut self, server: &mut WaylandServer) {
+        self.finish_pointer_move(server);
+        if self.layout_pending {
+            self.reconcile_layout(server);
+        }
+        if let Some((target, _)) = server.keyboard_window_interaction()
+            && !self.recovery.contains(target)
+        {
+            self.recovery.push(target.clone());
+        }
+        if server.pointer_grabbed() || server.touch_grabbed() {
+            return;
+        }
+        self.normalize_keyboard_move(server);
+        if self.recovery.is_empty() || server.window_interacting() {
+            return;
+        }
+        let mut completed = HashSet::new();
+        let result = server.arrange_windows(|view| {
+            let Some(bounds) = view.work_area() else {
+                return Vec::new();
+            };
+            let mut placements = Vec::new();
+            for id in &self.recovery {
+                let Some(window) = view.window(id).filter(|window| window.location().is_some())
+                else {
+                    completed.insert(id.clone());
+                    continue;
+                };
+                if self.settings.borrow().layout.selected == crate::config::LayoutKind::Scrolling
+                    && window.parent().is_some()
+                {
+                    let mut parent = window.parent().and_then(|id| view.window(id));
+                    while let Some(ancestor) = parent
+                        && ancestor.parent().is_some()
+                    {
+                        parent = ancestor.parent().and_then(|id| view.window(id));
+                    }
+                    if parent.is_some_and(|parent| parent.tiled_geometry().is_some()) {
+                        completed.insert(id.clone());
+                        continue;
+                    }
+                }
+                if window.is_minimized()
+                    || window.tiled_geometry().is_some()
+                    || window.mode() != WindowMode::Normal
+                    || window.is_resizing()
+                    || window.is_changing_mode()
+                {
+                    continue;
+                }
+                let current = window.location().unwrap();
+                let requested = window.floating_recovery_location().unwrap();
+                let position = reachable_position(
+                    bounds,
+                    window.geometry().unwrap().size,
+                    (i64::from(requested.x), i64::from(requested.y)).into(),
+                );
+                if position != current {
+                    log::info!(target: "afar::layout", "Floating position recovery target={id:?} requested={requested:?} committed_size={:?} current={current:?} corrected={position:?}", window.geometry().unwrap().size);
+                    placements.push(WindowPlacement::RecoverFloating {
+                        target: window.mapping().unwrap(),
+                        location: position,
+                    });
+                }
+                completed.insert(id.clone());
+            }
+            placements
+        });
+        if accepted_layout(result) {
+            self.recovery.retain(|id| !completed.contains(id));
+        }
+    }
+
+    fn reconcile_layout(&mut self, server: &mut WaylandServer) -> bool {
+        let selected = self.settings.borrow().layout;
+        if selected.selected == crate::config::LayoutKind::Floating && !self.layout_pending {
+            return true;
+        }
+        let progress = self.layout.apply(server, selected);
+        self.layout_pending = progress != layout::Progress::Applied;
+        if progress != layout::Progress::Input {
+            for window in server
+                .mapped_windows()
+                .filter(|window| window.is_constraint_floating())
+            {
+                if !self.recovery.contains(window.id()) {
+                    self.recovery.push(window.id().clone());
+                }
+            }
+        }
+        progress != layout::Progress::Input
+    }
+
+    fn finish_pointer_move(&mut self, server: &mut WaylandServer) -> bool {
+        let mut completed = false;
+        if let Some(drop) = server.take_window_move_drop() {
+            completed = true;
+            let window = server.window(&drop.window).unwrap();
+            if window.tiled_geometry().is_some() {
+                self.tile_drop = Some(drop);
+            } else {
+                self.maximize_floating_drop(server, drop);
+            }
+        }
+        let Some(drop) = self.tile_drop.take() else {
+            return completed;
+        };
+        let mapping = drop.mapping();
+        let Some(window) = server.window(mapping.id()).filter(|window| {
+            window.mapping().as_ref() == Some(&mapping)
+                && window.tiled_geometry().is_some()
+                && !window.is_minimized()
+        }) else {
+            return completed;
+        };
+        // A release can precede the client's acknowledged restore buffer.
+        if window.is_changing_mode() {
+            self.tile_drop = Some(drop);
+            return completed;
+        }
+        if window.mode() != WindowMode::Normal
+            || server.window_interacting()
+            || server.pointer_grabbed()
+            || server.touch_grabbed()
+        {
+            return completed;
+        }
+        let delta = drop.location - drop.start;
+        if delta.x.abs().max(delta.y.abs()) >= 8. {
+            let selected = self.settings.borrow().layout;
+            if selected.selected == crate::config::LayoutKind::Scrolling {
+                let result = self.layout.drop_window(server, selected, &drop);
+                log::info!(target: "afar::layout", "Scrolling drop target={mapping:?} result={result:?}");
+            } else {
+                let target = server
+                    .mapped_windows()
+                    .find(|window| {
+                        window.id() != &drop.window
+                            && !window.is_minimized()
+                            && window.mode() == WindowMode::Normal
+                            && !window.is_changing_mode()
+                            && window
+                                .tiled_geometry()
+                                .is_some_and(|slot| slot.to_f64().contains(drop.location))
+                    })
+                    .map(|window| window.id().clone());
+                if let Some(target) = target {
+                    self.layout
+                        .swap(server, self.settings.borrow().layout, &drop.window, &target);
+                }
+            }
+        }
+        self.layout_pending = true;
+        true
+    }
+
+    fn maximize_floating_drop(&mut self, server: &mut WaylandServer, drop: WindowMove) {
+        if !self.settings.borrow().pointer.top_edge_maximize
+            || server.pointer_grabbed()
+            || server.touch_grabbed()
+            || server.window_interacting()
+        {
+            return;
+        }
+        let Some(output) = server.output_configuration() else {
+            return;
+        };
+        let bounds = output.bounds();
+        let delta = drop.location - drop.start;
+        if !bounds.contains(drop.location)
+            || drop.location.y
+                >= bounds.loc.y + f64::from(self.settings.borrow().pointer.edge_threshold)
+            || delta.x.abs().max(delta.y.abs()) < 8.
+        {
+            return;
+        }
+        if commands::execute(
+            server,
+            Command::Mode(
+                drop.window.clone(),
+                afar_core::wayland::WindowModeAction::SetMaximized(true),
+            ),
+        ) && !self.recovery.contains(&drop.window)
+        {
+            self.recovery.push(drop.window);
+        }
+    }
+
+    fn normalize_keyboard_move(&self, server: &mut WaylandServer) {
+        let Some((target, KeyboardWindowOperation::Move)) = server.keyboard_window_interaction()
+        else {
+            return;
+        };
+        let window = server.window(target).unwrap();
+        if window.mode() != WindowMode::Normal || window.is_changing_mode() {
+            return;
+        }
+        let Some(bounds) = server.output_work_area() else {
+            return;
+        };
+        let current = window.location().unwrap();
+        let position = reachable_position(
+            bounds,
+            window.geometry().unwrap().size,
+            (i64::from(current.x), i64::from(current.y)).into(),
+        );
+        if position != current {
+            commands::execute(
+                server,
+                Command::KeyboardInteractionStep {
+                    target: target.clone(),
+                    delta: movement_delta(current, position),
+                },
+            );
+        }
+    }
+
+    fn reveal_focus(&mut self, server: &mut WaylandServer) -> bool {
+        if self.settings.borrow().layout.selected != crate::config::LayoutKind::Scrolling
+            || server.output_work_area().is_none()
+            || !self.layout.focus_changed(server)
+        {
+            return false;
+        }
+        self.reconcile_layout(server)
+    }
+
+    fn update_layout_resize(&mut self, server: &mut WaylandServer) -> bool {
+        let changed = self
+            .layout
+            .update_resize(server, self.settings.borrow().layout);
+        self.layout_pending |= changed;
+        changed
+    }
+
+    pub fn dispatch_shortcuts(&mut self, server: &mut WaylandServer) -> io::Result<bool> {
+        let mut changed = self.finish_pointer_move(server);
+        changed |= self.switching.refresh(server, &self.shortcuts);
+        changed |= self.update_layout_resize(server);
+        changed |= self.apply_configuration(server)?;
+        while let Some(invocation) = self.shortcuts.next(server)? {
+            let (operation, target) = match invocation {
+                commands::Invocation::Spawn(argv) => {
+                    match Self::prepare_spawn(server, argv, false) {
+                        Ok(argv) if self.spawns.len() < crate::launch::REQUEST_LIMIT => {
+                            self.spawns.push_back(argv)
+                        }
+                        Ok(_) => log::warn!("Application launch queue is full"),
+                        Err(error) => log::warn!("Application launch rejected: {error:?}"),
+                    }
+                    continue;
+                }
+                commands::Invocation::Window {
+                    operation, target, ..
+                } => (operation, target),
+                commands::Invocation::Switch { origin, previous } => {
+                    changed |= self
+                        .switching
+                        .step(server, origin, previous, &self.shortcuts);
+                    continue;
+                }
+                commands::Invocation::CancelSwitch => {
+                    changed |= self.switching.cancel(server, &self.shortcuts);
+                    continue;
+                }
+                commands::Invocation::Cycle { origin, previous } => {
+                    changed |= self
+                        .cycle_focus(server, origin.as_ref(), previous)
+                        .is_ok_and(|outcome| outcome != OperationOutcome::Unchanged);
+                    continue;
+                }
+            };
+            match operation {
+                Shortcut::ToggleFloating | Shortcut::SetFloating(_) => {
+                    let enabled = match operation {
+                        Shortcut::SetFloating(enabled) => Some(enabled),
+                        _ => None,
+                    };
+                    changed |= self
+                        .request_floating(server, &target, enabled)
+                        .is_ok_and(|outcome| outcome != OperationOutcome::Unchanged);
+                }
+                Shortcut::KeyboardOperation(operation) => {
+                    let command = if operation == KeyboardWindowOperation::Resize
+                        && let Some(slot) = server
+                            .window(&target)
+                            .and_then(|window| window.tiled_geometry())
+                        && let Some(area) = server
+                            .output_work_area()
+                            .and_then(|area| self.settings.borrow().layout.area(area))
+                    {
+                        Command::KeyboardResize {
+                            target: target.clone(),
+                            edge: if self.settings.borrow().layout.selected
+                                == crate::config::LayoutKind::Scrolling
+                            {
+                                ResizeEdge::BottomRight
+                            } else {
+                                tiled_resize_edge(
+                                    area,
+                                    slot,
+                                    (f64::from(slot.size.w) / 2., f64::from(slot.size.h) / 2.)
+                                        .into(),
+                                )
+                            },
+                        }
+                    } else {
+                        Command::KeyboardInteraction {
+                            target: target.clone(),
+                            operation,
+                        }
+                    };
+                    if commands::execute(server, command) {
+                        changed = true;
+                        if !self.recovery.contains(&target) {
+                            self.recovery.push(target);
+                        }
+                    }
+                }
+                Shortcut::FinishKeyboardOperation => {
+                    changed |=
+                        commands::execute(server, Command::FinishKeyboardInteraction(target));
+                }
+                Shortcut::KeyboardStep(mut delta) => {
+                    let Some((id, operation)) = server.keyboard_window_interaction() else {
+                        continue;
+                    };
+                    if *id != target {
+                        continue;
+                    }
+                    if operation == KeyboardWindowOperation::Move
+                        && server.window(&target).unwrap().mode() == WindowMode::Normal
+                        && !server.window(&target).unwrap().is_changing_mode()
+                    {
+                        let window = server.window(&target).unwrap();
+                        let (Some(bounds), Some(current), Some(geometry)) =
+                            (self.bounds, window.location(), window.geometry())
+                        else {
+                            continue;
+                        };
+                        let requested = (
+                            i64::from(current.x) + i64::from(delta.x),
+                            i64::from(current.y) + i64::from(delta.y),
+                        )
+                            .into();
+                        let position = reachable_position(bounds, geometry.size, requested);
+                        delta = movement_delta(current, position);
+                    }
+                    changed |= commands::execute(
+                        server,
+                        Command::KeyboardInteractionStep { target, delta },
+                    );
+                }
+                Shortcut::Focus(direction) => {
+                    if let Some(target) = self.layout.focus_target(
+                        server,
+                        self.settings.borrow().layout,
+                        &target,
+                        direction,
+                    ) {
+                        changed |= commands::execute(server, Command::Focus(target));
+                    }
+                }
+                Shortcut::Reorder(_)
+                | Shortcut::Join(_)
+                | Shortcut::Split(_)
+                | Shortcut::ToggleFullWidth
+                | Shortcut::CycleWidth
+                | Shortcut::CenterColumn => {
+                    let operation = match operation {
+                        Shortcut::Reorder(direction) => layout::LayoutOperation::Move(direction),
+                        Shortcut::Join(direction) => layout::LayoutOperation::Join(direction),
+                        Shortcut::Split(direction) => layout::LayoutOperation::Split(direction),
+                        Shortcut::CenterColumn => layout::LayoutOperation::CenterColumn,
+                        Shortcut::CycleWidth => layout::LayoutOperation::CycleWidth,
+                        Shortcut::ToggleFullWidth => layout::LayoutOperation::ToggleFullWidth,
+                        _ => unreachable!(),
+                    };
+                    changed |= self
+                        .request_layout(server, &target, operation)
+                        .is_ok_and(|outcome| outcome != OperationOutcome::Unchanged);
+                }
+                Shortcut::ReleasePointer => {
+                    changed |= commands::execute(server, Command::ReleasePointer(target));
+                }
+                Shortcut::Resize(delta) => {
+                    changed |= self
+                        .request_window(server, &target, WindowOperation::Resize(delta))
+                        .is_ok_and(|outcome| outcome != OperationOutcome::Unchanged);
+                }
+                Shortcut::Mode(action) => {
+                    changed |= self
+                        .request_window(server, &target, WindowOperation::SetMode(action))
+                        .is_ok_and(|outcome| outcome != OperationOutcome::Unchanged);
+                }
+                Shortcut::Move(delta) => {
+                    changed |= self
+                        .move_relative(server, &target, delta)
+                        .is_ok_and(|outcome| outcome != OperationOutcome::Unchanged);
+                }
+                Shortcut::Close => changed |= commands::execute(server, Command::Close(target)),
+                Shortcut::Minimize => {
+                    changed |= commands::execute(server, Command::SetMinimized(target, true))
+                }
+            }
+        }
+        changed |= self.update_layout_resize(server);
+        changed |= self.switching.refresh(server, &self.shortcuts);
+        changed |= self.apply_configuration(server)?;
+        changed |= self.reveal_focus(server);
+        let panned = self.layout.update_edge_scroll(
+            server,
+            self.settings.borrow().layout,
+            &mut self.edge_scroll,
+        )?;
+        self.layout_pending |= panned;
+        changed |= panned;
+        changed |= self
+            .layout
+            .update_drop_preview(server, self.settings.borrow().layout, false);
+        Ok(changed)
+    }
+}
+
+impl DesktopPolicy {
+    pub fn take_spawn(&mut self) -> Option<std::sync::Arc<[String]>> {
+        self.spawns.pop_front()
+    }
+}
+
+fn accepted_layout(result: Result<OperationOutcome, LayoutError>) -> bool {
+    match result {
+        Ok(_) => true,
+        Err(LayoutError::Operation(OperationError::Locked | OperationError::Busy)) => false,
+        Err(error) => panic!("Invalid built-in floating layout proposal: {error}"),
+    }
+}
+
+fn movement_delta(
+    current: Point<i32, Logical>,
+    position: Point<i32, Logical>,
+) -> Point<i32, Logical> {
+    let difference = |a: i32, b: i32| {
+        (i64::from(a) - i64::from(b)).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    };
+    (
+        difference(position.x, current.x),
+        difference(position.y, current.y),
+    )
+        .into()
+}
+
+fn reachable_position(
+    bounds: Rectangle<i32, Logical>,
+    size: Size<i32, Logical>,
+    requested: Point<i64, Logical>,
+) -> Point<i32, Logical> {
+    let clamp = |minimum: i32, extent: i32, window: i32, wanted: i64| {
+        let minimum = i64::from(minimum);
+        let maximum =
+            (minimum + (i64::from(extent) - i64::from(window)).max(0)).min(i64::from(i32::MAX));
+        wanted.clamp(minimum, maximum) as i32
+    };
+    (
+        clamp(bounds.loc.x, bounds.size.w, size.w, requested.x),
+        clamp(bounds.loc.y, bounds.size.h, size.h, requested.y),
+    )
+        .into()
+}
+
+fn pointer_press(
+    server: &mut WaylandServer,
+    button: u32,
+    time: InputTime,
+    settings: &Pointer,
+    layout: crate::config::Layout,
+) -> bool {
+    log::info!(target: "afar::interaction", "Pointer press button={button:#x} position={:?} modifiers={:?} active={} grabbed={} inhibited={}",
+        server.cursor_position(), server.physical_keyboard_modifiers(), server.input_active(), server.pointer_grabbed(), server.keyboard_shortcuts_inhibited());
+    if let Some((target, _)) = server.keyboard_window_interaction() {
+        return commands::execute(server, Command::FinishKeyboardInteraction(target.clone()));
+    }
+    if server.pointer_grabbed() {
+        return false;
+    }
+    let Some(point) = server.cursor_position() else {
+        return false;
+    };
+    let Some(hit) = server.window_under(point) else {
+        log::info!(target: "afar::interaction", "Pointer press has no window hit");
+        return false;
+    };
+    log::info!(target: "afar::interaction", "Pointer hit window={:?} surface={:?} pointer_focus={:?}", hit.window, hit.surface, server.pointer_focus());
+    if server.pointer_focus() != Some(hit.surface) {
+        log::warn!(target: "afar::interaction", "Window operation rejected: hit surface differs from pointer focus");
+        return false;
+    }
+    let target = hit.window;
+    commands::execute(server, Command::Focus(target.clone()));
+    let mods = server.physical_keyboard_modifiers();
+    let modifier = match button {
+        0x110 => settings.move_modifier,
+        0x111 => settings.resize_modifier,
+        _ => return false,
+    };
+    if !modifier.matches(&mods) || server.keyboard_shortcuts_inhibited() {
+        log::info!(target: "afar::interaction", "Forwarding pointer press to client: modifier_matches={} inhibited={}", modifier.matches(&mods), server.keyboard_shortcuts_inhibited());
+        return false;
+    }
+    let edge = match button {
+        0x110 => None,
+        0x111 => {
+            let window = server.window(&target).unwrap();
+            let point = point - window.displayed_location().unwrap();
+            let size = window.displayed_size().unwrap();
+            if let Some(slot) = window.tiled_geometry() {
+                let Some(area) = layout.area(server.output_work_area().unwrap()) else {
+                    return false;
+                };
+                return commands::execute(
+                    server,
+                    Command::PointerInteraction {
+                        target,
+                        button,
+                        time,
+                        edge: Some(if layout.selected == crate::config::LayoutKind::Scrolling {
+                            if tiled_resize_edge(area, slot, point) as u32 & 1 != 0 {
+                                ResizeEdge::TopRight
+                            } else {
+                                ResizeEdge::BottomRight
+                            }
+                        } else {
+                            tiled_resize_edge(area, slot, point)
+                        }),
+                    },
+                );
+            }
+            Some(match (point.x < size.w / 2., point.y < size.h / 2.) {
+                (true, true) => ResizeEdge::TopLeft,
+                (false, true) => ResizeEdge::TopRight,
+                (true, false) => ResizeEdge::BottomLeft,
+                (false, false) => ResizeEdge::BottomRight,
+            })
+        }
+        _ => return false,
+    };
+    commands::execute(
+        server,
+        Command::PointerInteraction {
+            target,
+            button,
+            time,
+            edge,
+        },
+    )
+}
+
+pub(super) fn focus_touch(server: &mut WaylandServer, location: Point<f64, Logical>) {
+    if !server.pointer_grabbed()
+        && let Some(hit) = server.window_under(location)
+    {
+        commands::execute(server, Command::Focus(hit.window));
+    }
+}
+
+fn tiled_resize_edge(
+    area: Rectangle<i32, Logical>,
+    slot: Rectangle<i32, Logical>,
+    point: Point<f64, Logical>,
+) -> ResizeEdge {
+    let horizontal = if slot.loc.x == area.loc.x { 8 } else { 4 };
+    let vertical = if slot.size.h == area.size.h {
+        0
+    } else if slot.loc.y == area.loc.y {
+        2
+    } else if i64::from(slot.loc.y) + i64::from(slot.size.h)
+        == i64::from(area.loc.y) + i64::from(area.size.h)
+        || point.y < f64::from(slot.size.h) / 2.
+    {
+        1
+    } else {
+        2
+    };
+    ResizeEdge::try_from(horizontal | vertical).unwrap()
+}

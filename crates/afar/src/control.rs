@@ -1,0 +1,503 @@
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
+
+use afar_control::{
+    ACTIONS, Backend, Endpoint, Failure, Hello, Invocation, Publisher, Reply, Request, Responder,
+    Source, Value, json,
+};
+use afar_core::wayland::{OperationOutcome, WaylandServer, Window, WindowMode};
+use calloop::{LoopHandle, RegistrationToken};
+
+use crate::{config::reload::ReloadSource, policy::DesktopPolicy};
+
+pub(crate) struct Startup {
+    source: Source,
+    path: PathBuf,
+    session: String,
+}
+
+impl Startup {
+    pub fn bind(explicit: Option<PathBuf>) -> io::Result<Self> {
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+        let endpoint = Endpoint::bind(runtime.as_deref(), explicit.as_deref())?;
+        let path = endpoint.path().to_owned();
+        let session = endpoint.session().to_owned();
+        Ok(Self {
+            source: Source::new(endpoint)?,
+            path,
+            session,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn publisher(&self) -> Publisher {
+        self.source.publisher()
+    }
+
+    pub fn register<S: 'static>(
+        self,
+        handle: &LoopHandle<'static, S>,
+        backend: Backend,
+        mut request_handler: impl FnMut(Request, Responder, &mut S) -> io::Result<()> + 'static,
+    ) -> io::Result<RegistrationToken> {
+        let session = self.session;
+        let source = self.source;
+        handle
+            .insert_source(source, move |incoming, _, state| {
+                let afar_control::Incoming {
+                    request,
+                    mut responder,
+                } = incoming;
+                if request.method == "events.subscribe"
+                    && let Err(error) = responder.subscribe()
+                {
+                    return responder.respond(Err(error));
+                }
+                if request.method != "hello" {
+                    return request_handler(request, responder, state);
+                }
+                let reply = if !request.params.is_empty() {
+                    Err(Failure::new("invalid_params", "Method takes empty params"))
+                } else {
+                    Ok(json!(Hello {
+                        protocol: 1,
+                        session: session.clone(),
+                        backend,
+                        actions: ACTIONS.iter().map(|action| (*action).into()).collect()
+                    }))
+                };
+                responder.respond(reply)
+            })
+            .map_err(|error| error.error.into())
+    }
+}
+
+pub(crate) enum Processed {
+    Snapshot(Value),
+    Mutation(Result<OperationOutcome, Failure>),
+    Spawn(std::sync::Arc<[String]>),
+}
+
+pub(crate) enum Response {
+    Immediate(Value),
+    Spawn(std::sync::Arc<[String]>),
+}
+
+struct ConfigurationCandidate {
+    id: u64,
+    deferred_from: Option<u64>,
+    responder: Option<Responder>,
+}
+
+enum ConfigurationCompletion {
+    Applied,
+    Unchanged,
+    Rejected(Failure),
+    Superseded,
+}
+
+pub(crate) struct Observations {
+    revision: u64,
+    initialized: bool,
+    windows: std::collections::HashMap<afar_core::wayland::WindowId, (u64, Value)>,
+    order: Vec<u64>,
+    focused: Option<u64>,
+    output: Value,
+    active: bool,
+    locked: bool,
+    configuration: Value,
+    configuration_key: Option<(u64, Option<(u64, bool)>)>,
+    publisher: Publisher,
+    candidate: Option<ConfigurationCandidate>,
+    replies: Vec<(Responder, Reply)>,
+    finished: Vec<Value>,
+}
+
+impl Observations {
+    pub fn new(server: &mut WaylandServer, publisher: Publisher) -> Self {
+        server.enable_desktop_observations();
+        Self {
+            revision: 1,
+            initialized: false,
+            windows: Default::default(),
+            order: Vec::new(),
+            focused: None,
+            output: Value::Null,
+            active: false,
+            locked: false,
+            configuration: Value::Null,
+            configuration_key: None,
+            publisher,
+            candidate: None,
+            replies: Vec::new(),
+            finished: Vec::new(),
+        }
+    }
+
+    pub fn sync(
+        &mut self,
+        server: &mut WaylandServer,
+        policy: &DesktopPolicy,
+        reload: &ReloadSource,
+    ) -> io::Result<()> {
+        server.observe_desktop(|server, changes| -> io::Result<()> {
+            let emit = self.publisher.has_subscribers();
+            let mut events = Vec::new();
+            let mut changed = false;
+            let mut order_changed = changes.order;
+            for (id, kind) in &changes.windows {
+                if let Some(window) = server.window(id).filter(|window| window.is_mapped()) {
+                    let mapping = window.mapping_order().unwrap();
+                    if let Some((old_mapping, record)) = self.windows.get_mut(id) {
+                        if *old_mapping != mapping {
+                            order_changed = true;
+                            if emit { events.push(json!({"type":"window.remove","id":format!("w{old_mapping}")})); }
+                        }
+                        let mut record_changed = false;
+                        if *kind == afar_core::wayland::WindowChange::Full || *old_mapping != mapping {
+                            let current = window_record(server, window);
+                            record_changed = *record != current;
+                            *record = current;
+                            *old_mapping = mapping;
+                        } else {
+                            for (key, value) in geometry_record(server, window) {
+                                let object = record.as_object_mut().unwrap();
+                                if object.get(key) != Some(&value) {
+                                    object.insert(key.into(), value);
+                                    record_changed = true;
+                                }
+                            }
+                        }
+                        changed |= record_changed;
+                        if emit && record_changed { events.push(json!({"type":"window.upsert","window":record})); }
+                    } else {
+                        let record = window_record(server, window);
+                        if emit { events.push(json!({"type":"window.upsert","window":record})); }
+                        self.windows.insert(id.clone(), (mapping, record));
+                        changed = true;
+                        order_changed = true;
+                    }
+                } else if let Some((mapping, _)) = self.windows.remove(id) {
+                    if emit { events.push(json!({"type":"window.remove","id":format!("w{mapping}")})); }
+                    changed = true;
+                    order_changed = true;
+                }
+            }
+            if order_changed {
+                let unplaced = server.mapped_windows().filter(|window| window.location().is_none());
+                let order: Vec<_> = unplaced.chain(server.stacked_windows().rev()).map(|window| window.mapping_order().unwrap()).collect();
+                if self.order != order {
+                    changed = true;
+                    self.order = order;
+                    if emit { events.push(json!({"type":"order.changed","windows":self.order.iter().map(|mapping|format!("w{mapping}")).collect::<Vec<_>>()})); }
+                }
+            }
+            if changes.output {
+                let output = server.output_configuration().map(|output| json!({
+                    "name":server.output_name().expect("configured output has an identity"),
+                    "x":output.location.x,"y":output.location.y,"pixel_width":output.size.w,"pixel_height":output.size.h,"scale":output.scale
+                })).unwrap_or(Value::Null);
+                if self.output != output {
+                    changed = true;
+                    self.output = output;
+                    if emit { events.push(json!({"type":"output.changed","output":self.output})); }
+                }
+            }
+            let focused = server.keyboard_focus().and_then(|id| server.window(id)).and_then(Window::mapping_order);
+            if self.focused != focused {
+                changed = true;
+                self.focused = focused;
+                if emit { events.push(json!({"type":"focus.changed","focused_window":focused.map(|mapping|format!("w{mapping}"))})); }
+            }
+            if self.active != server.input_active() || self.locked != server.session_locked() {
+                changed = true;
+                self.active = server.input_active();
+                self.locked = server.session_locked();
+                if emit { events.push(json!({"type":"session.changed","active":self.active,"locked":self.locked})); }
+            }
+            self.finish_deferred_configuration(policy);
+            let pending = if reload.preparing() { Some((reload.generation(), true)) }
+                else if policy.configuration_deferred() { Some((reload.generation(), false)) } else { None };
+            let key = (policy.configuration_revision(), pending);
+            if self.configuration_key != Some(key) {
+                self.configuration_key = Some(key);
+                self.configuration = json!({"path":reload.path().to_string_lossy(),"revision":key.0.to_string(),
+                    "pending":pending.map(|(candidate, preparing)| json!({"candidate":candidate.to_string(),"phase":if preparing {"preparing"} else {"deferred"}}))});
+                changed = true;
+                if emit { events.push(json!({"type":"configuration.changed","configuration":self.configuration})); }
+            }
+            changed |= !self.finished.is_empty();
+            if emit { events.append(&mut self.finished); } else { self.finished.clear(); }
+            if self.initialized && changed {
+                self.revision = self.revision.checked_add(1).expect("state revision exhausted");
+                if emit { self.publisher.publish(&json!({"v":1,"event":"desktop.changed","data":{"revision":self.revision.to_string(),"changes":events}}))?; }
+            }
+            self.initialized = true;
+            Ok(())
+        })?;
+        if let Some(candidate) = &mut self.candidate
+            && candidate.deferred_from.is_some()
+            && let Some(responder) = candidate.responder.take()
+        {
+            self.replies.push((
+                responder,
+                Ok(configuration_result(
+                    candidate.id,
+                    "deferred",
+                    policy.configuration_revision(),
+                )),
+            ));
+        }
+        for (responder, reply) in self.replies.drain(..) {
+            responder.respond(reply)?;
+        }
+        Ok(())
+    }
+
+    pub fn configuration_request(
+        &mut self,
+        request: Request,
+        responder: Responder,
+        server: &mut WaylandServer,
+        policy: &mut DesktopPolicy,
+        reload: &mut ReloadSource,
+    ) -> io::Result<()> {
+        if !request.params.is_empty() {
+            return responder.respond(Err(Failure::new(
+                "invalid_params",
+                "Method takes empty params",
+            )));
+        }
+        if request.method == "config.check" {
+            return reload.check(responder);
+        }
+        let candidate = match reload.control_reload() {
+            Ok(candidate) => candidate,
+            Err(error) => return responder.respond(Err(error)),
+        };
+        self.configuration_requested(candidate, policy, Some(responder));
+        policy.discard_pending_configuration();
+        self.sync(server, policy, reload)
+    }
+
+    pub fn configuration_requested(
+        &mut self,
+        candidate: u64,
+        policy: &DesktopPolicy,
+        responder: Option<Responder>,
+    ) {
+        self.finish_deferred_configuration(policy);
+        if self.candidate.is_some() {
+            self.configuration_finished(
+                ConfigurationCompletion::Superseded,
+                policy.configuration_revision(),
+            );
+        }
+        self.candidate = Some(ConfigurationCandidate {
+            id: candidate,
+            deferred_from: None,
+            responder,
+        });
+    }
+
+    pub fn configuration_event(
+        &mut self,
+        event: crate::config::reload::Event,
+        server: &mut WaylandServer,
+        policy: &mut DesktopPolicy,
+    ) -> io::Result<()> {
+        use crate::config::reload::Event;
+        match event {
+            Event::Requested(candidate) => {
+                self.configuration_requested(candidate, policy, None);
+                policy.discard_pending_configuration();
+            }
+            Event::Prepared(candidate, prepared) => {
+                assert_eq!(
+                    self.candidate.as_ref().map(|candidate| candidate.id),
+                    Some(candidate)
+                );
+                let completion = match prepared {
+                    Ok(Some(settings)) => {
+                        let applied = policy.offer_configuration(server, settings)?;
+                        if policy.configuration_deferred() {
+                            self.candidate.as_mut().unwrap().deferred_from =
+                                Some(policy.configuration_revision());
+                            None
+                        } else {
+                            Some(if applied {
+                                ConfigurationCompletion::Applied
+                            } else {
+                                ConfigurationCompletion::Unchanged
+                            })
+                        }
+                    }
+                    Ok(None) => Some(ConfigurationCompletion::Unchanged),
+                    Err(error) => {
+                        log::warn!("Configuration reload rejected: {error}");
+                        Some(ConfigurationCompletion::Rejected(invalid_configuration(
+                            error,
+                        )))
+                    }
+                };
+                if let Some(completion) = completion {
+                    self.configuration_finished(completion, policy.configuration_revision());
+                }
+            }
+            Event::WatchFailed(error) => log::warn!(
+                "Automatic configuration watching stopped: {error}; SIGHUP still requests reload"
+            ),
+            Event::WorkerStopped(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    fn finish_deferred_configuration(&mut self, policy: &DesktopPolicy) {
+        if let Some(before) = self
+            .candidate
+            .as_ref()
+            .and_then(|candidate| candidate.deferred_from)
+            && !policy.configuration_deferred()
+        {
+            self.configuration_finished(
+                if policy.configuration_revision() != before {
+                    ConfigurationCompletion::Applied
+                } else {
+                    ConfigurationCompletion::Unchanged
+                },
+                policy.configuration_revision(),
+            );
+        }
+    }
+
+    fn configuration_finished(&mut self, completion: ConfigurationCompletion, revision: u64) {
+        let candidate = self
+            .candidate
+            .take()
+            .expect("completion has an admitted candidate");
+        let (outcome, error) = match &completion {
+            ConfigurationCompletion::Applied => ("applied", Value::Null),
+            ConfigurationCompletion::Unchanged => ("unchanged", Value::Null),
+            ConfigurationCompletion::Rejected(error) => ("rejected", json!(error)),
+            ConfigurationCompletion::Superseded => ("superseded", Value::Null),
+        };
+        self.finished.push(json!({"type":"configuration.finished","candidate":candidate.id.to_string(),"outcome":outcome,"error":error}));
+        if let Some(responder) = candidate.responder {
+            let reply = match completion {
+                ConfigurationCompletion::Applied | ConfigurationCompletion::Unchanged => {
+                    Ok(configuration_result(candidate.id, outcome, revision))
+                }
+                ConfigurationCompletion::Rejected(error) => Err(error),
+                ConfigurationCompletion::Superseded => Err(Failure::new(
+                    "superseded",
+                    "Configuration candidate was replaced by a newer request",
+                )),
+            };
+            self.replies.push((responder, reply));
+        }
+    }
+
+    pub fn begin(
+        &mut self,
+        request: Request,
+        server: &mut WaylandServer,
+        policy: &mut DesktopPolicy,
+        reload: &ReloadSource,
+    ) -> Result<Processed, Failure> {
+        let invocation = match request.method.as_str() {
+            "state.get" | "events.subscribe" => {
+                if !request.params.is_empty() {
+                    return Err(Failure::new("invalid_params", "Method takes empty params"));
+                }
+                None
+            }
+            "command.execute" => Some(Invocation::parse(request.params)?),
+            _ => return Err(Failure::new("unknown_method", "Unknown control method")),
+        };
+        self.sync(server, policy, reload)
+            .map_err(|error| Failure::new("internal_error", error.to_string()))?;
+        Ok(match invocation {
+            None => Processed::Snapshot(self.snapshot()),
+            Some(invocation) => match policy.execute_control(server, invocation) {
+                Ok(crate::policy::ControlEffect::Window(outcome)) => {
+                    Processed::Mutation(Ok(outcome))
+                }
+                Ok(crate::policy::ControlEffect::Spawn(argv)) => Processed::Spawn(argv),
+                Err(error) => Processed::Mutation(Err(error)),
+            },
+        })
+    }
+
+    pub fn finish(&self, result: Result<OperationOutcome, Failure>) -> Reply {
+        result.map(|outcome| json!({"outcome":match outcome { OperationOutcome::Applied=>"applied",OperationOutcome::Unchanged=>"unchanged",OperationOutcome::Accepted=>"accepted" },"revision":self.revision.to_string()}))
+    }
+
+    pub fn snapshot(&self) -> Value {
+        let by_mapping: std::collections::HashMap<_, _> = self
+            .windows
+            .values()
+            .map(|(mapping, record)| (*mapping, record))
+            .collect();
+        json!({"revision":self.revision.to_string(),"windows":self.order.iter().map(|mapping| by_mapping[mapping]).collect::<Vec<_>>(),
+            "focused_window":self.focused.map(|mapping|format!("w{mapping}")),"output":self.output,
+            "active":self.active,"locked":self.locked,"configuration":self.configuration})
+    }
+}
+
+fn handle(window: &Window) -> String {
+    format!(
+        "w{}",
+        window.mapping_order().expect("observed window is mapped")
+    )
+}
+
+fn mode(mode: WindowMode) -> &'static str {
+    match mode {
+        WindowMode::Normal => "normal",
+        WindowMode::Maximized => "maximized",
+        WindowMode::Fullscreen => "fullscreen",
+    }
+}
+
+fn geometry_record(server: &WaylandServer, window: &Window) -> [(&'static str, Value); 3] {
+    let geometry = window.location().zip(window.geometry()).map(|(location, geometry)| json!({"x":location.x,"y":location.y,"width":geometry.size.w,"height":geometry.size.h}));
+    let pending = server.window_pending(window.id()).map(|pending|json!({"mode":mode(pending.mode),"size":pending.size.map(|size|json!({"width":size.w,"height":size.h}))}));
+    [
+        ("geometry", json!(geometry)),
+        ("mode", json!(mode(window.mode()))),
+        ("pending", json!(pending)),
+    ]
+}
+
+fn window_record(server: &WaylandServer, window: &Window) -> Value {
+    let parent = window
+        .parent()
+        .and_then(|id| server.window(id))
+        .filter(|window| window.is_mapped())
+        .map(handle);
+    let mut record = json!({"id":handle(window),"backend":if window.x11_window_id().is_some(){"xwayland"}else{"wayland"},
+        "title":window.title(),"app_id":window.app_id(),"parent":parent,"minimized":window.is_minimized(),"minimized_requested":window.is_minimized_independently()});
+    for (key, value) in geometry_record(server, window) {
+        record.as_object_mut().unwrap().insert(key.into(), value);
+    }
+    record
+}
+
+pub(crate) fn invalid_configuration(error: crate::config::Error) -> Failure {
+    Failure {
+        code: "invalid_config".into(),
+        message: error.to_string(),
+        data: Some(
+            json!({"path":error.path.to_string_lossy(),"line":error.line,"column":error.column}),
+        ),
+    }
+}
+
+fn configuration_result(candidate: u64, outcome: &str, revision: u64) -> Value {
+    json!({"candidate":candidate.to_string(),"outcome":outcome,"configuration_revision":revision.to_string()})
+}

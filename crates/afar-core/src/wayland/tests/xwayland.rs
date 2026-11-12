@@ -1,0 +1,1414 @@
+use super::*;
+use smithay::reexports::{
+    calloop::{Dispatcher, EventLoop, PostAction},
+    x11rb::{
+        connection::Connection,
+        errors::ConnectError,
+        protocol::xproto::ConnectionExt,
+        rust_connection::{DefaultStream, RustConnection},
+    },
+};
+use std::{
+    io::{Read, Write},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    process::Stdio,
+    sync::mpsc,
+};
+
+pub(super) fn options(
+    executable: &std::path::Path,
+    runtime: &std::path::Path,
+    timeout: Duration,
+) -> XWaylandOptions {
+    XWaylandOptions {
+        executable: executable.into(),
+        runtime_directory: runtime.into(),
+        startup_timeout: timeout,
+        stderr: Stdio::null(),
+    }
+}
+pub(super) fn next_event(
+    loop_: &mut EventLoop<Vec<WaylandEvent>>,
+    source: &Dispatcher<'static, WaylandSource, Vec<WaylandEvent>>,
+    notifications: &mut Vec<WaylandEvent>,
+) -> XWaylandEvent {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(event) = source.as_source_mut().server_mut().take_xwayland_event() {
+            return event;
+        }
+        loop_
+            .dispatch(
+                deadline
+                    .checked_duration_since(Instant::now())
+                    .expect("XWayland lifecycle event timed out"),
+                notifications,
+            )
+            .unwrap();
+    }
+}
+pub(super) fn attach(
+    server: WaylandServer,
+) -> (
+    EventLoop<'static, Vec<WaylandEvent>>,
+    Dispatcher<'static, WaylandSource, Vec<WaylandEvent>>,
+) {
+    let loop_ = EventLoop::try_new().unwrap();
+    let source = Dispatcher::new(
+        WaylandSource::new(server).unwrap(),
+        |event, _, events: &mut Vec<_>| {
+            events.push(event);
+            Ok(PostAction::Continue)
+        },
+    );
+    loop_.handle().register_dispatcher(source.clone()).unwrap();
+    (loop_, source)
+}
+
+#[test]
+fn startup_failure_timeout_and_restart_retire_owned_endpoints_without_polling() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = WaylandServer::new().unwrap();
+    let mut client = TestClient::connect(&mut server);
+    assert_eq!(
+        server
+            .start_xwayland(options(
+                &directory.path().join("absent"),
+                directory.path(),
+                Duration::from_secs(1)
+            ))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(server.xwayland_status(), XWaylandStatus::Stopped);
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+    let script = directory.path().join("wait");
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(&script)
+        .unwrap()
+        .write_all(b"#!/bin/sh\nexec /usr/bin/sleep 20\n")
+        .unwrap();
+    let (mut loop_, source) = attach(server);
+    let mut notifications = Vec::new();
+    for (executable, timeout, timed_out) in [
+        (
+            PathBuf::from("/usr/bin/false"),
+            Duration::from_secs(2),
+            false,
+        ),
+        (script.clone(), Duration::from_millis(30), true),
+        (
+            PathBuf::from("/usr/bin/false"),
+            Duration::from_secs(2),
+            false,
+        ),
+    ] {
+        source
+            .as_source_mut()
+            .server_mut()
+            .start_xwayland(options(&executable, directory.path(), timeout))
+            .unwrap();
+        assert_eq!(
+            source
+                .as_source_mut()
+                .server_mut()
+                .start_xwayland(options(&executable, directory.path(), timeout))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists,
+        );
+        client.sync_with(|| {
+            loop_
+                .dispatch(Duration::from_millis(10), &mut notifications)
+                .unwrap()
+        });
+        match next_event(&mut loop_, &source, &mut notifications) {
+            XWaylandEvent::Exited {
+                reason: XWaylandExit::StartupTimeout,
+                ..
+            } if timed_out => (),
+            XWaylandEvent::Exited {
+                reason: XWaylandExit::StartupFailed(_),
+                ..
+            } if !timed_out => (),
+            event => panic!("incorrect failed-start event: {event:?}"),
+        }
+        assert_eq!(
+            source.as_source_ref().server().xwayland_status(),
+            XWaylandStatus::Stopped
+        );
+        assert_eq!(
+            fs::read_dir(directory.path()).unwrap().count(),
+            1,
+            "only the fixture script remains"
+        );
+        client.sync_with(|| {
+            loop_
+                .dispatch(Duration::from_millis(10), &mut notifications)
+                .unwrap()
+        });
+    }
+    assert!(notifications.iter().any(|event| event.xwayland_update));
+    notifications.clear();
+    loop_.dispatch(Duration::ZERO, &mut notifications).unwrap();
+    assert!(
+        notifications.is_empty(),
+        "retired startup descriptors must not spin the loop"
+    );
+}
+
+pub(super) fn cookie(path: &std::path::Path) -> Vec<u8> {
+    let mut file = fs::File::open(path).unwrap();
+    let mut number = [0; 2];
+    file.read_exact(&mut number).unwrap();
+    assert_eq!(u16::from_be_bytes(number), u16::MAX);
+    let mut fields = Vec::new();
+    for _ in 0..4 {
+        file.read_exact(&mut number).unwrap();
+        let mut field = vec![0; usize::from(u16::from_be_bytes(number))];
+        file.read_exact(&mut field).unwrap();
+        fields.push(field);
+    }
+    assert_eq!(fields[2], b"MIT-MAGIC-COOKIE-1");
+    assert_eq!(fields[3].len(), 16);
+    fields.pop().unwrap()
+}
+fn query(
+    loop_: &mut EventLoop<Vec<WaylandEvent>>,
+    notifications: &mut Vec<WaylandEvent>,
+    socket: UnixStream,
+    auth: Vec<u8>,
+) -> (bool, UnixStream) {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let transport = socket.try_clone().unwrap();
+    let thread = std::thread::spawn(move || {
+        let stream = DefaultStream::from_unix_stream(transport).unwrap().0;
+        let name = if auth.is_empty() {
+            Vec::new()
+        } else {
+            b"MIT-MAGIC-COOKIE-1".to_vec()
+        };
+        let connection = RustConnection::connect_to_stream_with_auth_info(stream, 0, name, auth);
+        let accepted = match connection {
+            Ok(connection) => {
+                connection.get_input_focus().unwrap().reply().unwrap();
+                true
+            }
+            Err(ConnectError::SetupFailed(_)) => false,
+            Err(error) => panic!("X11 setup failed: {error}"),
+        };
+        tx.send(accepted).unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let result = loop {
+        match rx.try_recv() {
+            Ok(result) => break result,
+            Err(mpsc::TryRecvError::Empty) => (),
+            Err(error) => panic!("X11 query failed: {error}"),
+        }
+        if Instant::now() >= deadline {
+            socket.shutdown(std::net::Shutdown::Both).unwrap();
+            thread.join().unwrap();
+            panic!("X11 query timed out");
+        }
+        loop_
+            .dispatch(Duration::from_millis(10), notifications)
+            .unwrap();
+    };
+    thread.join().unwrap();
+    (result, socket)
+}
+
+#[test]
+#[ignore = "requires AFAR_XWAYLAND_EXECUTABLE; run with --test-threads=1"]
+fn installed_xwayland_authentication_exit_and_shutdown_preserve_native_clients() {
+    let executable = PathBuf::from(std::env::var_os("AFAR_XWAYLAND_EXECUTABLE").unwrap());
+    let directory = tempfile::tempdir().unwrap();
+    let log_path = directory.path().join("server.log");
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            refresh_millihertz: 0,
+            size: (160, 90).into(),
+            scale: 1.,
+            location: (0, 0).into(),
+        },
+    );
+    let mut client = TestClient::connect(&mut server);
+    let (mut loop_, source) = attach(server);
+    let mut notifications = Vec::new();
+    enum Termination {
+        Stop,
+        Crash,
+        Disconnect,
+    }
+    for termination in [
+        Termination::Stop,
+        Termination::Crash,
+        Termination::Disconnect,
+    ] {
+        let mut config = options(&executable, directory.path(), Duration::from_secs(5));
+        config.stderr = Stdio::from(fs::File::create(&log_path).unwrap());
+        source
+            .as_source_mut()
+            .server_mut()
+            .start_xwayland(config)
+            .unwrap();
+        let (display, authority) = match next_event(&mut loop_, &source, &mut notifications) {
+            XWaylandEvent::Ready {
+                display,
+                xauthority,
+            } => (display, xauthority),
+            event => panic!(
+                "XWayland did not start: {event:?}; {}",
+                fs::read_to_string(&log_path).unwrap()
+            ),
+        };
+        let number: u16 = display.strip_prefix(':').unwrap().parse().unwrap();
+        let socket_path = format!("/tmp/.X11-unix/X{number}");
+        let lock_path = format!("/tmp/.X{number}-lock");
+        assert_eq!(
+            fs::metadata(&authority).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(authority.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert!(
+            !query(
+                &mut loop_,
+                &mut notifications,
+                UnixStream::connect(&socket_path).unwrap(),
+                Vec::new()
+            )
+            .0
+        );
+        assert!(
+            !query(
+                &mut loop_,
+                &mut notifications,
+                UnixStream::connect(&socket_path).unwrap(),
+                vec![0; 16]
+            )
+            .0
+        );
+        assert!(
+            query(
+                &mut loop_,
+                &mut notifications,
+                UnixStream::connect(&socket_path).unwrap(),
+                cookie(&authority)
+            )
+            .0
+        );
+        client.sync_with(|| {
+            loop_
+                .dispatch(Duration::from_millis(10), &mut notifications)
+                .unwrap()
+        });
+        match termination {
+            Termination::Stop => {
+                assert!(source.as_source_mut().server_mut().stop_xwayland().unwrap());
+            }
+            Termination::Crash => {
+                let guard = source.as_source_ref();
+                let session = guard.server().xwayland.session.as_ref().unwrap();
+                rustix::process::pidfd_send_signal(&session._pidfd, rustix::process::Signal::KILL)
+                    .unwrap();
+            }
+            Termination::Disconnect => {
+                let mut guard = source.as_source_mut();
+                let server = guard.server_mut();
+                let backend = server.display.handle().backend_handle();
+                let mut clients = Vec::new();
+                backend.with_all_clients(|id| clients.push(id));
+                let client = clients
+                    .into_iter()
+                    .find(|id| {
+                        backend
+                            .get_client_data(id.clone())
+                            .unwrap()
+                            .downcast_ref::<smithay::xwayland::XWaylandClientData>()
+                            .is_some()
+                    })
+                    .unwrap();
+                backend.kill_client(
+                    client,
+                    smithay::reexports::wayland_server::backend::DisconnectReason::ConnectionClosed,
+                );
+                server.flush().unwrap();
+            }
+        }
+        match next_event(&mut loop_, &source, &mut notifications) {
+            XWaylandEvent::Exited {
+                reason: XWaylandExit::Requested,
+                ..
+            } if matches!(termination, Termination::Stop) => (),
+            XWaylandEvent::Exited {
+                reason:
+                    XWaylandExit::Unexpected
+                    | XWaylandExit::ConnectionClosed
+                    | XWaylandExit::WindowManagerFailed(_),
+                ..
+            } if !matches!(termination, Termination::Stop) => (),
+            event => panic!("incorrect exit: {event:?}"),
+        }
+        assert!(!authority.exists());
+        assert!(!std::path::Path::new(&socket_path).exists());
+        assert!(!std::path::Path::new(&lock_path).exists());
+        client.sync_with(|| {
+            loop_
+                .dispatch(Duration::from_millis(10), &mut notifications)
+                .unwrap()
+        });
+    }
+    source
+        .as_source_mut()
+        .server_mut()
+        .start_xwayland(options(
+            &executable,
+            directory.path(),
+            Duration::from_secs(5),
+        ))
+        .unwrap();
+    let authority = match next_event(&mut loop_, &source, &mut notifications) {
+        XWaylandEvent::Ready { xauthority, .. } => xauthority,
+        event => panic!("not ready: {event:?}"),
+    };
+    source.as_source_mut().server_mut().shutdown().unwrap();
+    assert!(matches!(
+        next_event(&mut loop_, &source, &mut notifications),
+        XWaylandEvent::Exited {
+            reason: XWaylandExit::Requested,
+            ..
+        }
+    ));
+    assert!(!authority.exists());
+}
+
+#[test]
+#[ignore = "requires AFAR_XWAYLAND_EXECUTABLE; run with --test-threads=1"]
+fn dropping_a_running_server_reaps_before_retiring_process_resources() {
+    let executable = PathBuf::from(std::env::var_os("AFAR_XWAYLAND_EXECUTABLE").unwrap());
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            refresh_millihertz: 0,
+            size: (160, 90).into(),
+            scale: 1.,
+            location: (0, 0).into(),
+        },
+    );
+    server
+        .start_xwayland(options(
+            &executable,
+            directory.path(),
+            Duration::from_secs(5),
+        ))
+        .unwrap();
+    let (mut loop_, source) = attach(server);
+    let (display, authority) = match next_event(&mut loop_, &source, &mut Vec::new()) {
+        XWaylandEvent::Ready {
+            display,
+            xauthority,
+        } => (display, xauthority),
+        event => panic!("not ready: {event:?}"),
+    };
+    let number = display.strip_prefix(':').unwrap();
+    let (accepted, client_socket) = query(
+        &mut loop_,
+        &mut Vec::new(),
+        UnixStream::connect(format!("/tmp/.X11-unix/X{number}")).unwrap(),
+        cookie(&authority),
+    );
+    assert!(accepted);
+
+    let pid = source
+        .as_source_ref()
+        .server()
+        .xwayland
+        .session
+        .as_ref()
+        .unwrap()
+        ._pidfd
+        .try_clone()
+        .unwrap();
+    drop(loop_);
+    drop(source);
+    // An ordinary X client remains connected throughout server teardown.
+    let mut exited = [rustix::event::PollFd::new(
+        &pid,
+        rustix::event::PollFlags::IN,
+    )];
+    assert_eq!(
+        rustix::event::poll(
+            &mut exited,
+            Some(&rustix::event::Timespec {
+                tv_sec: 5,
+                tv_nsec: 0
+            })
+        )
+        .unwrap(),
+        1
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while authority.exists() || std::path::Path::new(&format!("/tmp/.X{number}-lock")).exists() {
+        assert!(
+            Instant::now() < deadline,
+            "reaper retained owned endpoints: auth={}, lock={}",
+            authority.exists(),
+            std::path::Path::new(&format!("/tmp/.X{number}-lock")).exists()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!std::path::Path::new(&format!("/tmp/.X11-unix/X{number}")).exists());
+    drop(client_socket);
+}
+
+#[track_caller]
+pub(super) fn until(
+    loop_: &mut EventLoop<Vec<WaylandEvent>>,
+    source: &Dispatcher<'static, WaylandSource, Vec<WaylandEvent>>,
+    mut condition: impl FnMut(&mut WaylandServer) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if condition(source.as_source_mut().server_mut()) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "X11 window transition timed out");
+        loop_
+            .dispatch(Duration::from_millis(5), &mut Vec::new())
+            .unwrap();
+    }
+}
+
+fn scene_pixel(
+    server: &mut WaylandServer,
+    renderer: &mut smithay::backend::renderer::pixman::PixmanRenderer,
+) -> u32 {
+    use crate::composition::{OutputCompositor, OutputGeometry};
+    use smithay::backend::{
+        allocator::Fourcc,
+        renderer::{Bind, Color32F, ExportMem, Offscreen},
+    };
+    // Pace the complete scene, including the client cursor and transients.
+    let size = server.output_configuration().unwrap().size;
+    let buffer_size = (size.w, size.h).into();
+    let elements = server
+        .scene_render_elements(renderer, (0, 0).into(), 1.0.into())
+        .unwrap();
+    let mut image = renderer
+        .create_buffer(Fourcc::Argb8888, buffer_size)
+        .unwrap();
+    let mut framebuffer = renderer.bind(&mut image).unwrap();
+    let mut output = OutputCompositor::new(OutputGeometry {
+        size,
+        scale: 1.0.into(),
+        transform: Transform::Normal,
+    });
+    let result = output
+        .render(
+            renderer,
+            &mut framebuffer,
+            0,
+            &elements,
+            Color32F::new(0., 0., 0., 1.),
+        )
+        .unwrap();
+    result.sync.wait().unwrap();
+    let callbacks = server.capture_scene_frame_callbacks(&result.states);
+    for callbacks in callbacks {
+        server.send_frame_callbacks(
+            callbacks,
+            Duration::from_micros(smithay::backend::input::InputTime::now().micros()),
+        );
+    }
+    server.flush().unwrap();
+    let mapping = renderer
+        .copy_framebuffer(
+            &framebuffer,
+            smithay::utils::Rectangle::from_size(buffer_size),
+            Fourcc::Argb8888,
+        )
+        .unwrap();
+    let bytes = renderer.map_texture(&mapping).unwrap();
+    // The pointer is at (20, 20); its asynchronous cursor must not cover the probe.
+    let sample = (50, 30);
+    let offset = ((sample.1 * size.w + sample.0) * 4) as usize;
+    u32::from_ne_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+#[test]
+#[ignore = "requires AFAR_XWAYLAND_EXECUTABLE; run with --test-threads=1"]
+fn installed_x11_windows_share_scene_and_retire_each_surface_association() {
+    use super::foreign_toplevel::{Event as ListEvent, Watcher, events, metadata};
+    use super::toplevel_management::{
+        Event as ManagementEvent, Watcher as ManagementWatcher, events as management_events,
+        snapshot,
+    };
+    use smithay::reexports::x11rb::{
+        properties::WmSizeHints,
+        protocol::{
+            Event,
+            xproto::{AtomEnum, CreateWindowAux, EventMask, PropMode, WindowClass},
+        },
+        wrapper::ConnectionExt as _,
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            refresh_millihertz: 0,
+            size: (320, 240).into(),
+            scale: 1.,
+            location: (0, 0).into(),
+        },
+    );
+    let mut native = TestClient::connect(&mut server);
+    let mut watcher = Watcher::new(&mut server);
+    let mut management = ManagementWatcher::new(&mut server);
+    server
+        .start_xwayland(options(
+            &PathBuf::from(std::env::var_os("AFAR_XWAYLAND_EXECUTABLE").unwrap()),
+            directory.path(),
+            Duration::from_secs(5),
+        ))
+        .unwrap();
+    let (mut loop_, source) = attach(server);
+    let sync_client = |client: &mut TestClient, loop_: &mut EventLoop<Vec<WaylandEvent>>| {
+        client.sync_with(|| {
+            loop_
+                .dispatch(Duration::from_millis(5), &mut Vec::new())
+                .unwrap()
+        });
+    };
+    let (display, authority) = match next_event(&mut loop_, &source, &mut Vec::new()) {
+        XWaylandEvent::Ready {
+            display,
+            xauthority,
+        } => (display, xauthority),
+        event => panic!("not ready: {event:?}"),
+    };
+    let authentication = cookie(&authority);
+    let (stages_tx, stages) = mpsc::channel();
+    let (proceed, next) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let socket = UnixStream::connect(format!(
+            "/tmp/.X11-unix/X{}",
+            display.trim_start_matches(':')
+        ))
+        .unwrap();
+        let stream = DefaultStream::from_unix_stream(socket).unwrap().0;
+        let connection = RustConnection::connect_to_stream_with_auth_info(
+            stream,
+            0,
+            b"MIT-MAGIC-COOKIE-1".to_vec(),
+            authentication,
+        )
+        .unwrap();
+        let screen = &connection.setup().roots[0];
+        let window = connection.generate_id().unwrap();
+        connection
+            .create_window(
+                screen.root_depth,
+                window,
+                screen.root,
+                0,
+                0,
+                73,
+                43,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new()
+                    .background_pixel(0x2244aa)
+                    .event_mask(EventMask::STRUCTURE_NOTIFY | EventMask::EXPOSURE),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        let atom = |name: &[u8]| {
+            connection
+                .intern_atom(false, name)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .atom
+        };
+        let wm_protocols = atom(b"WM_PROTOCOLS");
+        let wm_delete = atom(b"WM_DELETE_WINDOW");
+        connection
+            .change_property32(
+                PropMode::REPLACE,
+                window,
+                wm_protocols,
+                AtomEnum::ATOM,
+                &[wm_delete],
+            )
+            .unwrap();
+        connection
+            .change_property8(
+                PropMode::REPLACE,
+                window,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                b"test\0AfarX11\0",
+            )
+            .unwrap();
+        connection
+            .change_property8(
+                PropMode::REPLACE,
+                window,
+                atom(b"_NET_WM_NAME"),
+                atom(b"UTF8_STRING"),
+                b"X11 lifecycle",
+            )
+            .unwrap();
+        WmSizeHints {
+            min_size: Some((40, 30)),
+            max_size: Some((160, 100)),
+            base_size: Some((0, 0)),
+            size_increment: Some((10, 5)),
+            ..Default::default()
+        }
+        .set_normal_hints(&connection, window)
+        .unwrap();
+        smithay::reexports::x11rb::properties::WmHints {
+            initial_state: Some(smithay::reexports::x11rb::properties::WmHintsState::Iconic),
+            ..Default::default()
+        }
+        .set(&connection, window)
+        .unwrap();
+        connection
+            .change_property32(
+                PropMode::REPLACE,
+                window,
+                atom(b"_NET_WM_STATE"),
+                AtomEnum::ATOM,
+                &[
+                    atom(b"_NET_WM_STATE_FULLSCREEN"),
+                    atom(b"_NET_WM_STATE_MAXIMIZED_HORZ"),
+                    atom(b"_NET_WM_STATE_MAXIMIZED_VERT"),
+                ],
+            )
+            .unwrap();
+        let child = connection.generate_id().unwrap();
+        connection
+            .create_window(
+                screen.root_depth,
+                child,
+                screen.root,
+                180,
+                150,
+                30,
+                20,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new().background_pixel(0xaa0011),
+            )
+            .unwrap();
+        connection
+            .change_property32(
+                PropMode::REPLACE,
+                child,
+                AtomEnum::WM_TRANSIENT_FOR,
+                AtomEnum::WINDOW,
+                &[window],
+            )
+            .unwrap();
+        connection.map_window(child).unwrap();
+        connection.flush().unwrap();
+        stages_tx.send(child).unwrap();
+        next.recv().unwrap();
+        connection.map_window(window).unwrap();
+        let auxiliary = connection.generate_id().unwrap();
+        connection
+            .create_window(
+                screen.root_depth,
+                auxiliary,
+                screen.root,
+                0,
+                0,
+                20,
+                20,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new()
+                    .override_redirect(1)
+                    .background_pixel(0xffffff),
+            )
+            .unwrap();
+        connection.map_window(auxiliary).unwrap();
+        connection.flush().unwrap();
+        stages_tx.send(window).unwrap();
+        stages_tx.send(child).unwrap();
+        stages_tx.send(auxiliary).unwrap();
+        next.recv().unwrap();
+        let wm_state = connection
+            .get_property(false, window, atom(b"WM_STATE"), atom(b"WM_STATE"), 0, 2)
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert_eq!(
+            wm_state.value32().unwrap().next(),
+            Some(1),
+            "unsupported iconic hints must not change the accepted NormalState"
+        );
+        connection
+            .change_window_attributes(
+                window,
+                &smithay::reexports::x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
+                    .background_pixel(0x11aa33),
+            )
+            .unwrap();
+        connection.clear_area(false, window, 0, 0, 0, 0).unwrap();
+        connection.flush().unwrap();
+        stages_tx.send(window).unwrap();
+        next.recv().unwrap();
+        connection
+            .change_property8(
+                PropMode::REPLACE,
+                window,
+                atom(b"_NET_WM_NAME"),
+                atom(b"UTF8_STRING"),
+                b"Updated\0X11 title",
+            )
+            .unwrap();
+        connection
+            .change_property8(
+                PropMode::REPLACE,
+                window,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                b"test\0UpdatedX11\0",
+            )
+            .unwrap();
+        WmSizeHints {
+            min_size: Some((40, 30)),
+            max_size: Some((160, 100)),
+            base_size: Some((0, 0)),
+            size_increment: Some((10, 5)),
+            aspect: Some((
+                smithay::reexports::x11rb::properties::AspectRatio::new(2, 1),
+                smithay::reexports::x11rb::properties::AspectRatio::new(2, 1),
+            )),
+            ..Default::default()
+        }
+        .set_normal_hints(&connection, window)
+        .unwrap();
+        connection
+            .configure_window(
+                window,
+                &smithay::reexports::x11rb::protocol::xproto::ConfigureWindowAux::new()
+                    .width(43)
+                    .height(90),
+            )
+            .unwrap();
+        connection.flush().unwrap();
+        stages_tx.send(window).unwrap();
+        next.recv().unwrap();
+        connection.unmap_window(window).unwrap();
+        connection.get_input_focus().unwrap().reply().unwrap();
+        stages_tx.send(window).unwrap();
+        next.recv().unwrap();
+        connection.map_window(window).unwrap();
+        connection.flush().unwrap();
+        stages_tx.send(window).unwrap();
+        next.recv().unwrap();
+        // Check exactly the EWMH operations implemented by this milestone.
+        let supported = connection
+            .get_property(
+                false,
+                screen.root,
+                atom(b"_NET_SUPPORTED"),
+                AtomEnum::ATOM,
+                0,
+                128,
+            )
+            .unwrap()
+            .reply()
+            .unwrap();
+        let mut advertised: Vec<_> = supported.value32().unwrap().collect();
+        advertised.sort_unstable();
+        let mut expected: Vec<_> = [
+            b"_NET_SUPPORTING_WM_CHECK".as_slice(),
+            b"_NET_WM_NAME",
+            b"_NET_CLIENT_LIST",
+            b"_NET_CLIENT_LIST_STACKING",
+            b"_NET_ACTIVE_WINDOW",
+            b"_NET_WM_STATE",
+            b"_NET_WM_STATE_FOCUSED",
+        ]
+        .into_iter()
+        .map(atom)
+        .collect();
+        expected.sort_unstable();
+        assert_eq!(advertised, expected);
+        loop {
+            if let Event::ClientMessage(message) = connection.wait_for_event().unwrap()
+                && message.type_ == wm_protocols
+                && message.data.as_data32()[0] == wm_delete
+            {
+                break;
+            }
+        }
+        connection.destroy_window(window).unwrap();
+        connection.get_input_focus().unwrap().reply().unwrap();
+        stages_tx.send(window).unwrap();
+        next.recv().unwrap();
+        connection
+            .create_window(
+                screen.root_depth,
+                window,
+                screen.root,
+                0,
+                0,
+                60,
+                40,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new().background_pixel(0xaa22cc),
+            )
+            .unwrap();
+        connection.map_window(window).unwrap();
+        connection.flush().unwrap();
+        stages_tx.send(window).unwrap();
+        next.recv().unwrap();
+        // This replacement has no WM_DELETE_WINDOW: closing it must terminate
+        // this X client and retire all of its windows, including auxiliaries.
+        while connection.wait_for_event().is_ok() {}
+        stages_tx.send(window).unwrap();
+    });
+    let receive = |loop_: &mut EventLoop<Vec<WaylandEvent>>| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match stages.try_recv() {
+                Ok(window) => return window,
+                Err(mpsc::TryRecvError::Empty) => (),
+                Err(error) => panic!("X11 worker failed: {error}"),
+            }
+            assert!(Instant::now() < deadline);
+            loop_
+                .dispatch(Duration::from_millis(5), &mut Vec::new())
+                .unwrap();
+        }
+    };
+    let early_child = receive(&mut loop_);
+    until(&mut loop_, &source, |server| {
+        server
+            .windows()
+            .any(|window| window.x11_window_id() == Some(early_child) && window.is_mapped())
+    });
+    sync_client(&mut management.client, &mut loop_);
+    assert_eq!(management.handles().len(), 1);
+    assert!(snapshot(&management.handles()[0]).parent.is_none());
+    proceed.send(()).unwrap();
+    let xid = receive(&mut loop_);
+    let child_xid = receive(&mut loop_);
+    let auxiliary = receive(&mut loop_);
+    until(&mut loop_, &source, |server| {
+        server
+            .windows()
+            .any(|window| window.x11_window_id() == Some(xid) && window.is_mapped())
+    });
+    until(&mut loop_, &source, |server| {
+        server.windows().any(|window| {
+            window.x11_window_id() == Some(child_xid)
+                && window.is_mapped()
+                && window.parent().is_some()
+        })
+    });
+    let id = {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        let id = server
+            .windows()
+            .find(|window| window.x11_window_id() == Some(xid))
+            .unwrap()
+            .id()
+            .clone();
+        assert_eq!(
+            server.window(&id).unwrap().title().as_deref(),
+            Some("X11 lifecycle")
+        );
+        assert_eq!(
+            server.window(&id).unwrap().app_id().as_deref(),
+            Some("AfarX11")
+        );
+        assert!(server.place_window(&id, (12, 16).into()));
+        let child = server
+            .windows()
+            .find(|window| window.x11_window_id() == Some(child_xid))
+            .unwrap()
+            .id()
+            .clone();
+        assert_eq!(server.window(&child).unwrap().parent(), Some(&id));
+        assert!(server.place_window(&child, (120, 80).into()));
+        assert!(
+            server
+                .windows()
+                .all(|window| window.x11_window_id() != Some(auxiliary))
+        );
+        server.pointer_motion((20., 20.).into(), smithay::backend::input::InputTime::now());
+        assert_eq!(server.pointer_focus(), Some(id.surface.clone()));
+        assert!(server.set_keyboard_focus(Some(&id)));
+        assert!(server.set_keyboard_focus(None));
+        id
+    };
+    until(&mut loop_, &source, |server| {
+        server.window(&id).unwrap().geometry().unwrap().size == (70, 40).into()
+    });
+    until(&mut loop_, &source, |server| {
+        matches!(server.cursor_image(), CursorImage::Surface { surface, .. }
+            if server.surface_content(surface).is_some())
+    });
+    let mut renderer = smithay::backend::renderer::pixman::PixmanRenderer::new().unwrap();
+    until(&mut loop_, &source, |server| {
+        scene_pixel(server, &mut renderer) == 0xff2244aa
+    });
+    sync_client(&mut watcher.client, &mut loop_);
+    sync_client(&mut management.client, &mut loop_);
+    assert_eq!(management.handles().len(), 2);
+    let managed = management
+        .handles()
+        .into_iter()
+        .find(|handle| snapshot(handle).title == "X11 lifecycle")
+        .unwrap();
+    assert_eq!(snapshot(&managed).app_id, "AfarX11");
+    let managed_child = management
+        .handles()
+        .into_iter()
+        .find(|handle| handle != &managed)
+        .unwrap();
+    assert_eq!(snapshot(&managed_child).parent, Some(managed.id()));
+    assert_eq!(watcher.handles().len(), 2);
+    let main_handle = watcher
+        .handles()
+        .into_iter()
+        .find(|handle| metadata(handle).title == "X11 lifecycle")
+        .unwrap();
+    let initial = metadata(&main_handle);
+    assert_eq!(initial.app_id, "AfarX11");
+    let initial_constraints = source
+        .as_source_ref()
+        .server()
+        .window(&id)
+        .unwrap()
+        .size_constraints();
+    {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        let target = server.window(&id).unwrap().mapping().unwrap();
+        assert_eq!(
+            server.arrange_windows(|_| vec![WindowPlacement::Tiled {
+                target,
+                geometry: smithay::utils::Rectangle::new((12, 16).into(), (140, 80).into()),
+            }]),
+            Ok(OperationOutcome::Accepted)
+        );
+        assert!(!server.resize_window(&id, (10, 5).into()));
+        assert!(!server.place_window(&id, (20, 20).into()));
+    }
+    until(&mut loop_, &source, |server| {
+        let _ = scene_pixel(server, &mut renderer);
+        server.window(&id).unwrap().geometry().unwrap().size == (140, 80).into()
+    });
+    {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        let target = server.window(&id).unwrap().mapping().unwrap();
+        assert_eq!(
+            server.arrange_windows(|_| vec![WindowPlacement::RestoreFloating { target }]),
+            Ok(OperationOutcome::Accepted)
+        );
+    }
+    until(&mut loop_, &source, |server| {
+        let _ = scene_pixel(server, &mut renderer);
+        server.window(&id).unwrap().geometry().unwrap().size == (70, 40).into()
+    });
+    let child_handle = watcher
+        .handles()
+        .into_iter()
+        .find(|handle| metadata(handle).identifier != initial.identifier)
+        .unwrap();
+    proceed.send(()).unwrap();
+    receive(&mut loop_);
+    until(&mut loop_, &source, |server| {
+        scene_pixel(server, &mut renderer) == 0xff11aa33
+    });
+    sync_client(&mut watcher.client, &mut loop_);
+    assert_eq!(metadata(&main_handle), initial);
+    assert_eq!(events(&main_handle).lock().unwrap().events.len(), 4);
+    native.sync_with(|| {
+        loop_
+            .dispatch(Duration::from_millis(5), &mut Vec::new())
+            .unwrap()
+    });
+    proceed.send(()).unwrap();
+    receive(&mut loop_);
+    until(&mut loop_, &source, |server| {
+        let _ = scene_pixel(server, &mut renderer);
+        let size = server.window(&id).unwrap().geometry().unwrap().size;
+        size.w == 2 * size.h
+            && size.w % 10 == 0
+            && size.h % 5 == 0
+            && (40..=160).contains(&size.w)
+            && (30..=100).contains(&size.h)
+            && server.window(&id).unwrap().title().as_deref() == Some("Updated\0X11 title")
+            && server.window(&id).unwrap().app_id().as_deref() == Some("UpdatedX11")
+    });
+    sync_client(&mut watcher.client, &mut loop_);
+    sync_client(&mut management.client, &mut loop_);
+    assert_eq!(snapshot(&managed).title, "Updated\u{fffd}X11 title");
+    assert_eq!(snapshot(&managed).app_id, "UpdatedX11");
+    assert_eq!(metadata(&main_handle).identifier, initial.identifier);
+    assert_eq!(metadata(&main_handle).title, "Updated\u{fffd}X11 title");
+    assert_eq!(metadata(&main_handle).app_id, "UpdatedX11");
+    assert_eq!(
+        initial_constraints.constrain((143, 81).into()),
+        (140, 80).into()
+    );
+    assert!(
+        source
+            .as_source_mut()
+            .server_mut()
+            .set_window_size(&id, (143, 81).into())
+    );
+    until(&mut loop_, &source, |server| {
+        server.window(&id).unwrap().geometry().unwrap().size == (140, 70).into()
+    });
+    proceed.send(()).unwrap();
+    receive(&mut loop_);
+    until(&mut loop_, &source, |server| server.window(&id).is_none());
+    sync_client(&mut watcher.client, &mut loop_);
+    sync_client(&mut management.client, &mut loop_);
+    assert_eq!(
+        management_events(&managed).lock().unwrap().events.last(),
+        Some(&ManagementEvent::Closed)
+    );
+    assert_eq!(
+        events(&main_handle).lock().unwrap().events.last(),
+        Some(&ListEvent::Closed)
+    );
+    proceed.send(()).unwrap();
+    receive(&mut loop_);
+    until(&mut loop_, &source, |server| {
+        server
+            .windows()
+            .any(|window| window.x11_window_id() == Some(xid) && window.is_mapped())
+    });
+    let replacement = source
+        .as_source_ref()
+        .server()
+        .windows()
+        .find(|window| window.x11_window_id() == Some(xid))
+        .unwrap()
+        .id()
+        .clone();
+    assert_ne!(id, replacement);
+    sync_client(&mut watcher.client, &mut loop_);
+    sync_client(&mut management.client, &mut loop_);
+    assert_eq!(management.handles().len(), 3);
+    let remapped_managed = management.handles()[2].clone();
+    let seat = management.client.probe.seat.as_ref().unwrap().clone();
+    managed.close();
+    managed.activate(&seat);
+    sync_client(&mut management.client, &mut loop_);
+    assert!(
+        source
+            .as_source_ref()
+            .server()
+            .window(&replacement)
+            .unwrap()
+            .is_mapped()
+    );
+    assert!(
+        source
+            .as_source_mut()
+            .server_mut()
+            .place_window(&replacement, (12, 16).into())
+    );
+    remapped_managed.activate(&seat);
+    sync_client(&mut management.client, &mut loop_);
+    assert_eq!(
+        source.as_source_ref().server().keyboard_focus(),
+        Some(&replacement)
+    );
+    assert_eq!(watcher.handles().len(), 3);
+    let remapped_handle = watcher.handles()[2].clone();
+    let remapped = metadata(&remapped_handle);
+    assert_ne!(remapped.identifier, initial.identifier);
+    assert_eq!(remapped.title, "Updated\u{fffd}X11 title");
+    assert_eq!(remapped.app_id, "UpdatedX11");
+    assert!(
+        !source
+            .as_source_mut()
+            .server_mut()
+            .place_window(&id, (0, 0).into())
+    );
+    proceed.send(()).unwrap();
+    remapped_managed.close();
+    sync_client(&mut management.client, &mut loop_);
+    receive(&mut loop_);
+    until(&mut loop_, &source, |server| {
+        server.window(&replacement).is_none()
+    });
+    sync_client(&mut watcher.client, &mut loop_);
+    assert_eq!(
+        events(&remapped_handle).lock().unwrap().events.last(),
+        Some(&ListEvent::Closed)
+    );
+    proceed.send(()).unwrap();
+    receive(&mut loop_);
+    until(&mut loop_, &source, |server| {
+        server
+            .windows()
+            .any(|window| window.x11_window_id() == Some(xid) && window.is_mapped())
+    });
+    let reused = source
+        .as_source_ref()
+        .server()
+        .windows()
+        .find(|window| window.x11_window_id() == Some(xid))
+        .unwrap()
+        .id()
+        .clone();
+    assert_ne!(replacement, reused);
+    sync_client(&mut watcher.client, &mut loop_);
+    sync_client(&mut management.client, &mut loop_);
+    assert_eq!(management.handles().len(), 4);
+    assert_eq!(
+        management_events(&remapped_managed)
+            .lock()
+            .unwrap()
+            .events
+            .last(),
+        Some(&ManagementEvent::Closed)
+    );
+    assert_eq!(watcher.handles().len(), 4);
+    let reused_handle = watcher.handles()[3].clone();
+    assert_ne!(metadata(&reused_handle).identifier, remapped.identifier);
+    assert_ne!(metadata(&reused_handle).identifier, initial.identifier);
+    assert!(
+        source
+            .as_source_ref()
+            .server()
+            .windows()
+            .find(|window| window.x11_window_id() == Some(child_xid))
+            .unwrap()
+            .parent()
+            .is_none(),
+        "a transient must not attach to a recycled XID"
+    );
+    management.handles()[3].close();
+    sync_client(&mut management.client, &mut loop_);
+    proceed.send(()).unwrap();
+    receive(&mut loop_);
+    until(&mut loop_, &source, |server| {
+        server
+            .windows()
+            .all(|window| window.x11_window_id().is_none())
+    });
+    worker.join().unwrap();
+    sync_client(&mut watcher.client, &mut loop_);
+    sync_client(&mut management.client, &mut loop_);
+    for handle in management.handles() {
+        assert_eq!(
+            management_events(&handle).lock().unwrap().events.last(),
+            Some(&ManagementEvent::Closed)
+        );
+    }
+    for handle in [&child_handle, &reused_handle] {
+        assert_eq!(
+            events(handle).lock().unwrap().events.last(),
+            Some(&ListEvent::Closed)
+        );
+    }
+    native.sync_with(|| {
+        loop_
+            .dispatch(Duration::from_millis(5), &mut Vec::new())
+            .unwrap()
+    });
+    source.as_source_mut().server_mut().stop_xwayland().unwrap();
+    assert!(matches!(
+        next_event(&mut loop_, &source, &mut Vec::new()),
+        XWaylandEvent::Exited { .. }
+    ));
+    assert!(!authority.exists());
+}
+
+// This owner-selected child speaks Wayland directly over WAYLAND_SOCKET. It
+// exercises adversarial requests on the actual privileged process connection,
+// without manufacturing client data or granting ordinary clients that role.
+const SHELL_CLIENT: &str = r#"#!/usr/bin/python3
+import os, socket, struct, pathlib, time
+sock = socket.socket(fileno=int(os.environ['WAYLAND_SOCKET']))
+case = '$CASE'
+report = pathlib.Path('$REPORT')
+def write_report(value):
+    temporary = report.with_suffix('.tmp')
+    temporary.write_text(value)
+    temporary.replace(report)
+def send(obj, opcode, payload=b''):
+    sock.sendall(struct.pack('<II', obj, ((8+len(payload)) << 16) | opcode) + payload)
+def ints(obj, opcode, *values):
+    send(obj, opcode, struct.pack('<'+'I'*len(values), *values))
+def read(n):
+    data = b''
+    while len(data) < n:
+        chunk = sock.recv(n-len(data))
+        if not chunk: raise RuntimeError('server closed the connection')
+        data += chunk
+    return data
+def event():
+    obj, word = struct.unpack('<II', read(8))
+    return obj, word & 65535, read((word >> 16)-8)
+ints(1, 1, 2)
+ints(1, 0, 3)
+globals = {}
+while True:
+    obj, op, data = event()
+    if obj == 2 and op == 0:
+        name, length = struct.unpack_from('<II', data)
+        interface = data[8:8+length-1].decode()
+        globals[interface] = name
+    if obj == 3: break
+def bind(interface, version, obj):
+    text = interface.encode() + b'\0'
+    text += bytes((-len(text)) % 4)
+    send(2, 0, struct.pack('<II', globals[interface], len(interface)+1) + text + struct.pack('<II', version, obj))
+bind('wl_compositor', 5, 4)
+bind('xwayland_shell_v1', 1, 5)
+if case == 'denied':
+    write_report(str(globals['xwayland_shell_v1']))
+    while not report.with_suffix('.release').exists(): time.sleep(.005)
+ints(4, 0, 6)
+ints(5, 1, 7, 6)
+# Distinguish protocol rejection from failure to start or parse this fixture.
+write_report('sent')
+if case == 'zero':
+    ints(7, 0, 0, 0)
+elif case == 'duplicate':
+    ints(7, 0, 1, 0)
+    ints(4, 0, 9)
+    ints(5, 1, 10, 9)
+    ints(10, 0, 1, 0)
+elif case == 'role':
+    ints(5, 1, 9, 6)
+else:
+    ints(7, 0, 1, 0)
+    if case == 'destroy': ints(7, 1)
+    ints(6, 6)
+    if case == 'reassign': ints(7, 0, 2, 0)
+    else: ints(6, 6)
+ints(1, 0, 8)
+while True:
+    obj, op, data = event()
+    if obj == 1 and op == 0: raise RuntimeError('protocol rejected a valid fixture')
+    if obj == 8: break
+write_report('accepted')
+"#;
+
+use wayland_protocols::xwayland::shell::v1::client::xwayland_shell_v1::XwaylandShellV1;
+delegate_noop!(Probe: XwaylandShellV1);
+
+#[test]
+fn privileged_shell_checks_serial_lifetimes_and_denies_ordinary_bindings() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = WaylandServer::new().unwrap();
+    let mut survivor = TestClient::connect(&mut server);
+    let (mut loop_, source) = attach(server);
+    for (case, valid) in [
+        ("zero", false),
+        ("duplicate", false),
+        ("role", false),
+        ("reassign", false),
+        ("commits", true),
+        ("destroy", true),
+        ("denied", true),
+    ] {
+        let script = directory.path().join(format!("{case}.py"));
+        let report = directory.path().join(format!("{case}.result"));
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&script)
+            .unwrap()
+            .write_all(
+                SHELL_CLIENT
+                    .replace("$CASE", case)
+                    .replace("$REPORT", report.to_str().unwrap())
+                    .as_bytes(),
+            )
+            .unwrap();
+        source
+            .as_source_mut()
+            .server_mut()
+            .start_xwayland(options(&script, directory.path(), Duration::from_secs(5)))
+            .unwrap();
+        if case == "denied" {
+            until(&mut loop_, &source, |_| report.exists());
+            let name: u32 = fs::read_to_string(&report).unwrap().parse().unwrap();
+            let mut intruder = TestClient::connect(source.as_source_mut().server_mut());
+            assert!(
+                !intruder.probe.xwayland_shell_seen,
+                "ordinary registry must hide the XWayland global"
+            );
+            let registry = intruder
+                .connection
+                .display()
+                .get_registry(&intruder.queue.handle(), ());
+            let _forbidden: XwaylandShellV1 = registry.bind(name, 1, &intruder.queue.handle(), ());
+            intruder.connection.flush().unwrap();
+            until(&mut loop_, &source, |_| intruder.data.upgrade().is_none());
+            assert!(intruder.queue.roundtrip(&mut intruder.probe).is_err());
+            survivor.sync_with(|| {
+                loop_
+                    .dispatch(Duration::from_millis(5), &mut Vec::new())
+                    .unwrap()
+            });
+            fs::write(report.with_extension("release"), b"release").unwrap();
+        }
+        let (status, reason) = match next_event(&mut loop_, &source, &mut Vec::new()) {
+            XWaylandEvent::Exited { status, reason } => (status, reason),
+            event => panic!("fixture must exit during startup: {event:?}"),
+        };
+        let result = fs::read_to_string(&report).unwrap();
+        assert!(!matches!(reason, XWaylandExit::StartupTimeout));
+        if valid {
+            // A sync reply proves acceptance; socket cleanup may kill the child
+            // while its interpreter is still completing process exit.
+            assert_eq!(result, "accepted", "valid {case}: {status}");
+        } else {
+            assert!(
+                !status.success(),
+                "invalid {case} was not rejected: {status}; {result}"
+            );
+            assert_eq!(result, "sent");
+        }
+        assert!(source.as_source_ref().server().surfaces().next().is_none());
+        survivor.sync_with(|| {
+            loop_
+                .dispatch(Duration::from_millis(5), &mut Vec::new())
+                .unwrap()
+        });
+    }
+}

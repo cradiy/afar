@@ -1,0 +1,740 @@
+use std::{
+    collections::HashMap,
+    fmt, io,
+    os::{
+        fd::{AsFd, BorrowedFd},
+        unix::net::UnixStream,
+    },
+    sync::{Arc, Mutex},
+};
+
+use smithay::{
+    backend::renderer::utils::{
+        Buffer, DamageSnapshot, SurfaceView, on_commit_buffer_handler, with_renderer_surface_state,
+    },
+    delegate_dispatch2,
+    input::{
+        SeatState,
+        keyboard::{Error as KeyboardError, KeyboardHandle, XkbConfig},
+        pointer::PointerHandle,
+    },
+    reexports::{
+        calloop::generic::Generic,
+        wayland_protocols::xdg::shell::server::xdg_toplevel::WmCapabilities,
+        wayland_server::{
+            Client, Display, ListeningSocket, Resource,
+            backend::{
+                ClientData, ClientId, DisconnectReason, InitError as DisplayInitError, ObjectId,
+            },
+            protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface},
+        },
+    },
+    utils::{Buffer as BufferCoord, Transform},
+    wayland::{
+        alpha_modifier::AlphaModifierState,
+        buffer::BufferHandler,
+        compositor::{CompositorClientState, CompositorHandler, CompositorState},
+        cursor_shape::CursorShapeManagerState,
+        keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState,
+        shell::xdg::XdgShellState,
+        shm::{ShmHandler, ShmState},
+        single_pixel_buffer::SinglePixelBufferState,
+        xdg_foreign::{XdgForeignHandler, XdgForeignState},
+    },
+};
+
+mod activation;
+pub mod background;
+mod capture;
+mod commit_timing;
+mod data_device;
+mod decoration;
+mod dialog;
+mod dmabuf;
+mod fifo;
+mod foreign_toplevel;
+mod frame;
+mod idle;
+mod input_activity;
+mod input_method;
+mod interaction;
+mod keyboard;
+mod layer;
+mod layout;
+mod minimize;
+mod motion;
+mod observation;
+mod operation;
+mod output;
+mod output_power;
+mod owner_resize;
+mod physical_input;
+mod pointer;
+mod pointer_constraints;
+mod pointer_gestures;
+mod popup;
+mod presentation;
+mod render;
+mod scaling;
+mod scene;
+mod session_lock;
+mod shortcut_inhibit;
+mod size_constraints;
+mod source;
+mod suspension;
+mod syncobj;
+mod toplevel_management;
+mod touch;
+mod transition;
+mod transport;
+mod window;
+mod window_mode;
+mod xwayland;
+mod xwm;
+
+pub(crate) use capture::CaptureRequest;
+pub use dmabuf::DmabufCapabilities;
+pub(crate) use fifo::SceneFifo;
+pub use frame::FrameCallbacks;
+pub use idle::SceneVisibility;
+pub use interaction::{KeyboardWindowOperation, WindowLayoutResize, WindowMove};
+pub use keyboard::{KeyboardAction, KeyboardPress};
+pub use layout::{LayoutError, LayoutView, WindowPlacement};
+pub use motion::Animations;
+pub use observation::{DesktopChanges, WindowChange};
+pub use operation::{OperationError, OperationOutcome, WindowOperation};
+pub use output::{OutputConfiguration, OutputDescription, OutputModeSet};
+pub use pointer::CursorImage;
+pub use popup::{Popup, PopupId};
+pub use presentation::ScenePresentation;
+pub use scene::{SceneElement, WindowHit};
+pub mod appearance;
+pub use appearance::{Appearance, AppearanceRenderer};
+pub(crate) use session_lock::LockFrame;
+pub use size_constraints::WindowSizeConstraints;
+pub use source::{WaylandEvent, WaylandSource};
+pub use syncobj::ExplicitSyncCapabilities;
+pub use window::{Window, WindowId, WindowMapping};
+pub use window_mode::{WindowMode, WindowModeAction, WindowPending};
+pub use xwayland::{XWaylandEvent, XWaylandExit, XWaylandOptions, XWaylandStatus};
+
+/// A coherent metadata snapshot that holds its committed buffer for a consumer.
+/// Pixel storage remains shared; this does not copy the image.
+#[derive(Debug, Clone)]
+pub struct SurfaceContent {
+    pub buffer: Buffer,
+    pub view: SurfaceView,
+    pub buffer_scale: i32,
+    pub buffer_transform: Transform,
+    /// Buffer-coordinate history, independent of geometry changes. A history miss
+    /// requires full damage; its counter is not a general surface revision.
+    pub damage: DamageSnapshot<i32, BufferCoord>,
+}
+
+/// Owns Wayland connections and live surface identities on the compositor thread.
+pub struct WaylandServer {
+    transport: transport::Transport,
+    listener: Option<Generic<ListeningSocket>>,
+    display: Display<State>,
+    state: State,
+    disconnected_clients: Arc<Mutex<Vec<ClientId>>>,
+    retired_output_globals: Vec<output::RetiredOutputGlobal>,
+    accepting_clients: bool,
+    xwayland: xwayland::Integration,
+}
+
+#[derive(Debug)]
+pub enum InitError {
+    Display(DisplayInitError),
+    Io(io::Error),
+    Keyboard(KeyboardError),
+}
+
+impl fmt::Display for InitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Display(error) => write!(f, "failed to initialize Wayland display: {error}"),
+            Self::Io(error) => write!(f, "failed to initialize Wayland transport: {error}"),
+            Self::Keyboard(error) => write!(f, "failed to initialize keyboard: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for InitError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(match self {
+            Self::Display(error) => error,
+            Self::Io(error) => error,
+            Self::Keyboard(error) => error,
+        })
+    }
+}
+
+impl WaylandServer {
+    /// Registers compositor v6, subcompositor v1, SHM v2 with the two required
+    /// formats, and stable xdg-shell v7. Toplevels support maximize and fullscreen;
+    /// popups require an eligible parent and an output. Explicit popup grabs
+    /// require an authorized seat input serial and parent chain. Seat v9 (afar-seat0) has
+    /// keyboard and pointer, with repeat rate 25 Hz and delay 600 ms. The physical
+    /// keymap uses libxkbcommon defaults and the standard XKB_DEFAULT_* environment.
+    /// xdg-output manager v3 is registered; wl_output v4 is published when the
+    /// owner publishes an output.
+    /// Text-input v3, input-method v2 and virtual-keyboard v1 managers use
+    /// interface version 1. Only explicitly authorized connections can bind
+    /// the input-method and virtual-keyboard managers.
+    /// The data-device manager v3 provides client clipboard and pointer/touch drag-and-drop.
+    /// Primary-selection manager v1 provides an independent native client selection.
+    /// Viewporter v1 and fractional-scale manager v1 share committed surface geometry.
+    /// Cursor-shape manager v2 selects named pointer images.
+    /// Ext-idle-notifier v2 tracks physical seat activity with one shared timer.
+    /// Virtual keyboard replay does not reset input-idle timeouts.
+    /// Xdg-activation v1 grants single-use native activation from delivered input,
+    /// expiring ten seconds after that input. Seat/output loss revokes these grants.
+    pub fn new() -> Result<Self, InitError> {
+        Self::with_keyboard(XkbConfig::default())
+    }
+
+    /// Construct the same server with an explicitly selected physical keymap.
+    /// Empty fields use libxkbcommon's standard environment defaults. An invalid
+    /// configuration fails initialization without substituting another layout.
+    pub fn with_keyboard(keymap: XkbConfig<'_>) -> Result<Self, InitError> {
+        let display = Display::new().map_err(InitError::Display)?;
+        let syncobj = syncobj::SyncobjIntegration::new().map_err(InitError::Io)?;
+        let transport = transport::Transport::new(display.as_fd(), syncobj.poll.as_fd())
+            .map_err(InitError::Io)?;
+        let idle = idle::Idle::new(&display.handle()).map_err(InitError::Io)?;
+        transport.watch(idle.timer.as_fd()).map_err(InitError::Io)?;
+        let commit_timing = commit_timing::Timing::new().map_err(InitError::Io)?;
+        transport
+            .watch(commit_timing.timer.as_fd())
+            .map_err(InitError::Io)?;
+        let mut seats = SeatState::new();
+        let mut seat = seats.new_wl_seat(&display.handle(), "afar-seat0");
+        let pointer = seat.add_pointer();
+        let keyboard = seat
+            .add_keyboard(keymap, 600, 25)
+            .map_err(InitError::Keyboard)?;
+        let state = State {
+            appearance: Appearance::default(),
+            compositor: CompositorState::new_v6::<State>(&display.handle()),
+            shm: ShmState::new::<State>(&display.handle(), []),
+            _single_pixel: SinglePixelBufferState::new::<State>(&display.handle()),
+            _alpha_modifier: AlphaModifierState::new::<State>(&display.handle()),
+            rendering_active: true,
+            motion_enabled: false,
+            animations: Animations::default(),
+            closing: Vec::new(),
+            xwayland_shell: None,
+            xwm: None,
+            x11_keys: None,
+            x11_ids: HashMap::new(),
+            xwm_setup: None,
+            xwm_error: None,
+            _decorations: smithay::wayland::shell::xdg::decoration::XdgDecorationState::new::<State>(
+                &display.handle(),
+            ),
+            xdg_shell: XdgShellState::new_with_capabilities::<State>(
+                &display.handle(),
+                [
+                    WmCapabilities::Maximize,
+                    WmCapabilities::Fullscreen,
+                    WmCapabilities::Minimize,
+                ],
+            ),
+            foreign_toplevels: foreign_toplevel::Toplevels::new(&display.handle())
+                .map_err(InitError::Io)?,
+            xdg_foreign: XdgForeignState::new::<State>(&display.handle()),
+            _dialogs: smithay::wayland::shell::xdg::dialog::XdgDialogState::new::<State>(
+                &display.handle(),
+            ),
+            dialog_focus_dirty: false,
+            management: toplevel_management::Management::new(&display.handle()),
+            _output_manager: smithay::wayland::output::OutputManagerState::new_with_xdg_output::<
+                State,
+            >(&display.handle()),
+            _cursor_shape: CursorShapeManagerState::new::<State>(&display.handle()),
+            relative_pointer: None,
+            pointer_constraints: pointer_constraints::Constraints::default(),
+            pointer_gestures: pointer_gestures::Gestures::default(),
+            touch: touch::Touch::default(),
+            presentation: None,
+            session_lock: session_lock::Lock::default(),
+            layers: layer::Layers::new(&display.handle()),
+            background: None,
+            _viewporter: smithay::wayland::viewporter::ViewporterState::new::<State>(
+                &display.handle(),
+            ),
+            _fractional_scale: smithay::wayland::fractional_scale::FractionalScaleManagerState::new::<
+                State,
+            >(&display.handle()),
+            output: None,
+            output_power: output_power::Power::default(),
+            cursor_output_dirty: false,
+            surfaces: HashMap::new(),
+            windows: HashMap::new(),
+            mapping_sequence: 0,
+            mapped_order: Vec::new(),
+            observations: None,
+            popups: HashMap::new(),
+            popup_order: HashMap::new(),
+            popup_grab: None,
+            keyboard_trigger: None,
+            pointer_trigger: None,
+            key_filter: keyboard::KeyFilter::default(),
+            shortcuts_inhibit: KeyboardShortcutsInhibitState::new::<State>(&display.handle()),
+            input_method: input_method::InputMethod::new(&display.handle(), keyboard.keymap_file()),
+            data_device: data_device::DataDevice::new(&display.handle()),
+            activation: activation::Activation::new(&display.handle()),
+            input_serials: input_activity::InputSerials::default(),
+            idle,
+            capture: None,
+            commit_timing,
+            fifo: fifo::Fifo::default(),
+            dmabuf: dmabuf::DmabufIntegration::default(),
+            syncobj,
+            seat,
+            stacking: Vec::new(),
+            seats,
+            physical_leds: keyboard.led_state(),
+            keyboard,
+            pointer,
+            input_activity: InputActivity::Enabled,
+            pointer_present: false,
+            pointer_bounds_dirty: false,
+            cursor: CursorImage::Named(smithay::input::pointer::CursorIcon::Default),
+            interaction: None,
+            move_drop: None,
+            move_preview: None,
+            layout_resize_finished: None,
+            keyboard_focus: None,
+            output_update: false,
+            placement_update: false,
+        };
+        Ok(Self {
+            transport,
+            listener: None,
+            display,
+            state,
+            disconnected_clients: Arc::new(Mutex::new(Vec::new())),
+            retired_output_globals: Vec::new(),
+            accepting_clients: true,
+            xwayland: xwayland::Integration::new(),
+        })
+    }
+
+    /// Takes ownership of an already accepted client connection.
+    pub fn insert_client(&mut self, stream: UnixStream) -> io::Result<Client> {
+        self.insert_connection(stream, ClientRole::Application)
+    }
+
+    /// Admits an owner-authorized input method connection. Only these connections
+    /// may bind input-method-v2 and virtual-keyboard-v1. The ordinary listener
+    /// never grants this authority; process names and credentials are not used.
+    pub fn insert_input_method_client(&mut self, stream: UnixStream) -> io::Result<Client> {
+        self.insert_connection(stream, ClientRole::InputMethod)
+    }
+
+    fn insert_connection(&mut self, stream: UnixStream, role: ClientRole) -> io::Result<Client> {
+        if !self.accepting_clients {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Wayland server has shut down",
+            ));
+        }
+        let socket = stream.try_clone()?;
+        let client = self.display.handle().insert_client(
+            stream,
+            Arc::new(ClientState {
+                role,
+                compositor: CompositorClientState::default(),
+                disconnected_clients: self.disconnected_clients.clone(),
+            }),
+        )?;
+        self.transport.insert(client.id(), socket);
+        Ok(client)
+    }
+
+    /// Dispatches readable requests and disconnects, then flushes outgoing events.
+    pub fn dispatch(&mut self) -> io::Result<usize> {
+        let dispatched = self.display.dispatch_clients(&mut self.state)?;
+        self.flush()?;
+        Ok(dispatched)
+    }
+
+    /// Consumes a coalesced output update after effective commits or surface
+    /// removal. Frame-callback-only commits also need a scheduling opportunity;
+    /// the damage tracker may still skip drawing. WaylandSource consumes this
+    /// flag when delivering its event to the compositor owner.
+    pub fn take_output_update(&mut self) -> bool {
+        std::mem::take(&mut self.state.output_update)
+    }
+
+    /// Consumes coalesced owner placement/focus work. Mapping, removal, output
+    /// bounds, validated activation and completed interactions require this work.
+    /// Ordinary pixel and cursor commits do not. Imports may apply blocked commits during an owner
+    /// callback, after WaylandSource captured its event.
+    pub fn take_placement_update(&mut self) -> bool {
+        std::mem::take(&mut self.state.placement_update)
+    }
+
+    /// Flushes outgoing events and retires clients disconnected outside dispatch.
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.retire_disconnected_clients()?;
+        self.drive_xwayland()?;
+        self.state.refresh_session_lock();
+        self.state.refresh_layer_focus();
+        if std::mem::take(&mut self.state.dialog_focus_dirty) {
+            self.state.refresh_dialog_focus();
+        }
+        self.state.refresh_input_method();
+        self.state.refresh_drag();
+        self.state.apply_constraint_hint();
+        if self.state.input_method.pointer_dirty {
+            self.state
+                .refresh_pointer(smithay::backend::input::InputTime::now());
+        }
+        self.state.refresh_cursor_output();
+        self.state.refresh_output_captures();
+        self.refresh_idle_inhibition();
+        self.state.idle.refresh()?;
+        self.transport
+            .flush(&mut self.display.handle().backend_handle())?;
+        self.retire_disconnected_clients()
+    }
+
+    /// Stops accepting clients and runs resource destructors before display
+    /// teardown, without dispatching queued requests. Existing consumer buffer
+    /// holds remain valid. Repeated shutdown is harmless; it cannot be resumed.
+    pub fn shutdown(&mut self) -> io::Result<()> {
+        self.accepting_clients = false;
+        self.close_input();
+        self.stop_xwayland()?;
+        self.remove_output();
+        self.disable_dmabuf();
+        // Generic unregisters the descriptor before the socket removes its paths.
+        self.listener.take();
+        let backend = self.display.handle().backend_handle();
+        let mut clients = Vec::new();
+        backend.with_all_clients(|id| clients.push(id));
+        for id in clients {
+            backend.kill_client(id, DisconnectReason::ConnectionClosed);
+        }
+        self.retire_disconnected_clients()?;
+        self.refresh_idle_inhibition();
+        self.state.idle.refresh()
+    }
+
+    fn retire_disconnected_clients(&mut self) -> io::Result<()> {
+        let mut disconnected = std::mem::take(&mut *self.disconnected_clients.lock().unwrap());
+        if let Some(id) = self.retire_xwayland_connection() {
+            disconnected.push(id);
+        }
+        if !disconnected.is_empty() {
+            self.state
+                .dmabuf
+                .retire_disconnected(&self.display.handle());
+        }
+        for id in &disconnected {
+            self.transport.retire(id)?;
+        }
+        if let Some(id) = disconnected.first().cloned() {
+            // Single-client dispatch drains all backend destructors even when no
+            // socket is readable. A killed client returns BrokenPipe; an already
+            // retired identity returns InvalidInput. Both complete that cleanup.
+            match self
+                .display
+                .backend()
+                .dispatch_single_client(&mut self.state, id)
+            {
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::InvalidInput
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if !disconnected.is_empty() {
+            self.retire_output_clients(&disconnected);
+        }
+        self.resolve_acquires()?;
+        self.resolve_timed_commits()?;
+        self.resolve_fifos();
+        Ok(())
+    }
+
+    /// Resolves a backend identity, including its client and object generation.
+    pub fn surface(&self, id: &ObjectId) -> Option<&WlSurface> {
+        self.state.surfaces.get(id)
+    }
+
+    pub fn surfaces(&self) -> impl ExactSizeIterator<Item = &WlSurface> {
+        self.state.surfaces.values()
+    }
+
+    /// Reads effective content and geometry together, holding the buffer for use.
+    ///
+    /// The hold survives content replacement and surface destruction. The last
+    /// holder releases the buffer; pending and synchronized cached attachments
+    /// are not exposed before they take effect. This does not copy pixel data.
+    pub fn surface_content(&self, id: &ObjectId) -> Option<SurfaceContent> {
+        with_renderer_surface_state(self.surface(id)?, |state| {
+            Some(SurfaceContent {
+                buffer: state.buffer()?.clone(),
+                view: state.view().expect("committed buffers have a surface view"),
+                buffer_scale: state.buffer_scale(),
+                buffer_transform: state.buffer_transform(),
+                damage: state.damage(),
+            })
+        })
+        .flatten()
+    }
+}
+
+impl Drop for WaylandServer {
+    fn drop(&mut self) {
+        // Backend dispatch runs destructors even if its final I/O fails. Call
+        // shutdown explicitly when its I/O error must be reported to the owner.
+        let _ = self.shutdown();
+    }
+}
+
+impl AsFd for WaylandServer {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.transport.as_fd()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum InputActivity {
+    Enabled,
+    Suspended,
+    Closed,
+}
+
+struct State {
+    appearance: Appearance,
+    compositor: CompositorState,
+    shm: ShmState,
+    _single_pixel: SinglePixelBufferState,
+    _alpha_modifier: AlphaModifierState,
+    rendering_active: bool,
+    motion_enabled: bool,
+    animations: Animations,
+    closing: Vec<transition::Closing>,
+    xdg_shell: XdgShellState,
+    _decorations: smithay::wayland::shell::xdg::decoration::XdgDecorationState,
+    foreign_toplevels: foreign_toplevel::Toplevels,
+    xdg_foreign: XdgForeignState,
+    _dialogs: smithay::wayland::shell::xdg::dialog::XdgDialogState,
+    dialog_focus_dirty: bool,
+    management: toplevel_management::Management,
+    xwayland_shell: Option<smithay::wayland::xwayland_shell::XWaylandShellState>,
+    xwm: Option<smithay::xwayland::X11Wm>,
+    x11_keys: Option<keyboard::PendingKeys>,
+    x11_ids: HashMap<u32, std::sync::Weak<()>>,
+    xwm_setup: Option<Result<smithay::xwayland::xwm::PreparedX11Wm, String>>,
+    xwm_error: Option<String>,
+    surfaces: HashMap<ObjectId, WlSurface>,
+    windows: HashMap<ObjectId, Window>,
+    mapping_sequence: u64,
+    mapped_order: Vec<WindowId>,
+    observations: Option<DesktopChanges>,
+    popups: HashMap<ObjectId, Popup>,
+    popup_order: HashMap<ObjectId, Vec<PopupId>>,
+    popup_grab: Option<popup::PopupGrab>,
+    keyboard_trigger: Option<input_activity::Trigger>,
+    pointer_trigger: Option<input_activity::Trigger>,
+    key_filter: keyboard::KeyFilter,
+    shortcuts_inhibit: KeyboardShortcutsInhibitState,
+    input_method: input_method::InputMethod,
+    data_device: data_device::DataDevice,
+    activation: activation::Activation,
+    input_serials: input_activity::InputSerials,
+    idle: idle::Idle,
+    capture: Option<capture::Capture>,
+    commit_timing: commit_timing::Timing,
+    fifo: fifo::Fifo,
+    dmabuf: dmabuf::DmabufIntegration,
+    syncobj: syncobj::SyncobjIntegration,
+    seat: smithay::input::Seat<Self>,
+    // Back to front; only mapped windows with an accepted placement.
+    stacking: Vec<WindowId>,
+    seats: SeatState<Self>,
+    keyboard: KeyboardHandle<Self>,
+    physical_leds: smithay::input::keyboard::LedState,
+    relative_pointer: Option<smithay::wayland::relative_pointer::RelativePointerManagerState>,
+    pointer_constraints: pointer_constraints::Constraints,
+    pointer_gestures: pointer_gestures::Gestures,
+    touch: touch::Touch,
+    presentation: Option<smithay::wayland::presentation::PresentationState>,
+    session_lock: session_lock::Lock,
+    layers: layer::Layers,
+    background: Option<background::Background>,
+    pointer: PointerHandle<Self>,
+    input_activity: InputActivity,
+    pointer_present: bool,
+    pointer_bounds_dirty: bool,
+    cursor: CursorImage,
+    interaction: Option<interaction::Interaction>,
+    move_drop: Option<WindowMove>,
+    move_preview: Option<interaction::MovePreview>,
+    layout_resize_finished: Option<WindowLayoutResize>,
+    _output_manager: smithay::wayland::output::OutputManagerState,
+    _cursor_shape: CursorShapeManagerState,
+    output: Option<output::SceneOutput>,
+    output_power: output_power::Power,
+    _viewporter: smithay::wayland::viewporter::ViewporterState,
+    _fractional_scale: smithay::wayland::fractional_scale::FractionalScaleManagerState,
+    cursor_output_dirty: bool,
+    keyboard_focus: Option<scene::SceneOwner>,
+    output_update: bool,
+    placement_update: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClientRole {
+    Application,
+    InputMethod,
+    Shell,
+}
+
+struct ClientState {
+    role: ClientRole,
+    compositor: CompositorClientState,
+    disconnected_clients: Arc<Mutex<Vec<ClientId>>>,
+}
+
+impl ClientState {
+    fn is_shell(client: &Client) -> bool {
+        client
+            .get_data::<Self>()
+            .is_some_and(|data| data.role == ClientRole::Shell)
+    }
+}
+
+impl ClientData for ClientState {
+    fn disconnected(&self, id: ClientId, _reason: DisconnectReason) {
+        self.disconnected_clients.lock().unwrap().push(id);
+    }
+}
+
+impl CompositorHandler for State {
+    fn compositor_state(&mut self) -> &mut CompositorState {
+        &mut self.compositor
+    }
+
+    fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        xwayland::compositor_state(client)
+    }
+
+    fn new_surface(&mut self, surface: &WlSurface) {
+        self.surfaces.insert(surface.id(), surface.clone());
+        self.refresh_surface_scale(surface);
+        smithay::wayland::compositor::add_pre_commit_hook::<Self, _>(
+            surface,
+            dmabuf::block_unverified_buffer,
+        );
+        smithay::wayland::compositor::add_pre_commit_hook::<Self, _>(
+            surface,
+            syncobj::block_acquire,
+        );
+        smithay::wayland::compositor::add_pre_commit_hook::<Self, _>(
+            surface,
+            commit_timing::block_timestamp,
+        );
+        smithay::wayland::compositor::add_pre_commit_hook::<Self, _>(surface, fifo::track);
+    }
+
+    fn commit(&mut self, surface: &WlSurface) {
+        on_commit_buffer_handler::<Self>(surface);
+        self.commit_fifo(surface);
+        self.commit_layer(surface);
+        self.pointer_constraints.surface_committed(&surface.id());
+        let mapping_changed = self.commit_window(surface);
+        self.commit_resize(surface);
+        self.commit_mode(surface);
+        self.commit_owner_resize(surface);
+        self.observe_committed_geometry(surface);
+        self.commit_popup(surface);
+        self.refresh_input_popup();
+        self.cursor_commit(surface);
+        self.drag_icon_commit(surface);
+        self.refresh_pointer(smithay::backend::input::InputTime::now());
+        self.refresh_output_tree(surface);
+        self.refresh_surface_suspension(surface);
+        if mapping_changed {
+            self.refresh_foreign_toplevel(&surface.id());
+        }
+        self.output_update = true;
+    }
+
+    fn destroyed(&mut self, surface: &WlSurface) {
+        self.idle.forget_inhibiting_surface(&surface.id());
+        self.syncobj.retire_surface(surface);
+        self.commit_timing.retire_surface(surface);
+        self.fifo.retire_surface(&surface.id());
+        self.retire_output_surface(surface);
+        self.surfaces.remove(&surface.id());
+        self.remove_layer(&surface.id());
+        self.remove_window(&surface.id());
+        self.remove_popup(&surface.id(), false);
+        self.retire_input_popup(surface);
+        self.retire_cursor(&surface.id());
+        self.refresh_popup_parents(surface);
+        self.refresh_pointer(smithay::backend::input::InputTime::now());
+        self.output_update = true;
+    }
+
+    fn subsurface_destroyed(&mut self, surface: &WlSurface, parent: &WlSurface) {
+        self.refresh_popup_parents(parent);
+        self.refresh_surface_suspension(parent);
+        self.refresh_pointer(smithay::backend::input::InputTime::now());
+        self.refresh_output_tree(parent);
+        self.refresh_output_tree(surface);
+        self.output_update = true;
+    }
+}
+
+impl ShmHandler for State {
+    fn shm_state(&self) -> &ShmState {
+        &self.shm
+    }
+}
+
+impl BufferHandler for State {
+    fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
+}
+
+impl XdgForeignHandler for State {
+    fn xdg_foreign_state(&mut self) -> &mut XdgForeignState {
+        &mut self.xdg_foreign
+    }
+}
+
+fn post_no_memory(
+    display: &smithay::reexports::wayland_server::DisplayHandle,
+    client: &Client,
+    message: String,
+) {
+    let backend = display.backend_handle();
+    let mut display_object = None;
+    backend
+        .with_all_objects_for(client.id(), |object| {
+            if object.protocol_id() == 1 {
+                display_object = Some(object);
+            }
+        })
+        .expect("resource error is reported while dispatching a live client");
+    backend.post_error(
+        display_object.expect("live client has wl_display"),
+        2, // wl_display.error.no_memory; wl_display is owned by the backend.
+        std::ffi::CString::new(message).unwrap(),
+    );
+}
+
+delegate_dispatch2!(State);
+
+#[cfg(test)]
+mod tests;
