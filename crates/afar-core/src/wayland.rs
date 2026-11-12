@@ -44,6 +44,7 @@ use smithay::{
 };
 
 mod activation;
+mod app_menu;
 pub mod background;
 mod capture;
 mod commit_timing;
@@ -92,6 +93,7 @@ mod window_mode;
 mod xwayland;
 mod xwm;
 
+pub use app_menu::AppMenuAddress;
 pub(crate) use capture::CaptureRequest;
 pub use dmabuf::DmabufCapabilities;
 pub(crate) use fifo::SceneFifo;
@@ -190,6 +192,7 @@ impl WaylandServer {
     /// Virtual keyboard replay does not reset input-idle timeouts.
     /// Xdg-activation v1 grants single-use native activation from delivered input,
     /// expiring ten seconds after that input. Seat/output loss revokes these grants.
+    /// KDE AppMenu manager v2 associates native surfaces with session-bus menu addresses.
     pub fn new() -> Result<Self, InitError> {
         Self::with_keyboard(XkbConfig::default())
     }
@@ -310,6 +313,7 @@ impl WaylandServer {
             output_update: false,
             placement_update: false,
         };
+        app_menu::register(&display.handle());
         Ok(Self {
             transport,
             listener: None,

@@ -1,0 +1,20 @@
+[package]
+name = "afar-protocols"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+client = ["dep:wayland-client"]
+server = ["dep:wayland-server"]
+
+[dependencies]
+wayland-backend.workspace = true
+wayland-scanner.workspace = true
+wayland-client = { workspace = true, optional = true }
+wayland-server = { workspace = true, optional = true }
+
+# wayland-scanner generates FFI; handwritten compositor crates forbid unsafe code.
+[lints.rust]
+unsafe_code = "allow"

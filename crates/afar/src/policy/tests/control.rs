@@ -54,7 +54,7 @@ fn snapshots_preserve_mapped_identity_order_parent_visibility_and_remapping() {
         json!({
             "id":child_handle,"backend":"wayland","title":"Child","app_id":"snapshot.test",
             "parent":parent_handle,"geometry":{"x":30,"y":40,"width":80,"height":60},
-            "mode":"normal","minimized":false,"minimized_requested":false,"pending":null
+            "mode":"normal","minimized":false,"minimized_requested":false,"pending":null,"app_menu":null
         })
     );
     assert_eq!(

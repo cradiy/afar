@@ -482,6 +482,13 @@ fn window_record(server: &WaylandServer, window: &Window) -> Value {
         .map(handle);
     let mut record = json!({"id":handle(window),"backend":if window.x11_window_id().is_some(){"xwayland"}else{"wayland"},
         "title":window.title(),"app_id":window.app_id(),"parent":parent,"minimized":window.is_minimized(),"minimized_requested":window.is_minimized_independently()});
+    record.as_object_mut().unwrap().insert(
+        "app_menu".into(),
+        window
+            .app_menu()
+            .map(|menu| json!({"service_name":menu.service_name,"object_path":menu.object_path}))
+            .unwrap_or(Value::Null),
+    );
     for (key, value) in geometry_record(server, window) {
         record.as_object_mut().unwrap().insert(key.into(), value);
     }

@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "afar-control",
  "afar-core",
+ "afar-protocols",
  "calloop",
  "clap",
  "env_logger",
@@ -42,6 +43,7 @@ dependencies = [
 name = "afar-core"
 version = "0.1.0"
 dependencies = [
+ "afar-protocols",
  "getrandom",
  "log",
  "rustix 1.1.6",
@@ -51,6 +53,16 @@ dependencies = [
  "wayland-protocols",
  "wayland-protocols-misc",
  "wayland-protocols-wlr",
+]
+
+[[package]]
+name = "afar-protocols"
+version = "0.1.0"
+dependencies = [
+ "wayland-backend",
+ "wayland-client",
+ "wayland-scanner",
+ "wayland-server",
 ]
 
 [[package]]

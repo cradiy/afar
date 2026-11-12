@@ -19,6 +19,7 @@ name = "kms_output"
 required-features = ["kms-runtime-tests"]
 
 [dependencies]
+afar-protocols = { workspace = true, features = ["server"] }
 smithay.workspace = true
 rustix.workspace = true
 getrandom.workspace = true
@@ -26,6 +27,7 @@ tempfile.workspace = true
 log.workspace = true
 
 [dev-dependencies]
+afar-protocols = { workspace = true, features = ["client"] }
 wayland-client.workspace = true
 wayland-protocols.workspace = true
 wayland-protocols-misc.workspace = true

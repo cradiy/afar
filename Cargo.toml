@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/afar-core", "crates/afar", "crates/afar-control"]
+members = ["crates/afar-core", "crates/afar", "crates/afar-control", "crates/afar-protocols"]
 resolver = "3"
 
 [workspace.package]
@@ -9,6 +9,7 @@ publish = false
 license = "MIT"
 
 [workspace.dependencies]
+afar-protocols = { path = "crates/afar-protocols", default-features = false }
 clap = { version = "4.6.7", features = ["derive"] }
 calloop = { version = "0.14.5", features = ["signals"] }
 smithay = { git = "https://github.com/cradiy/smithay.git", rev = "8471b60d76efd22b05ebefe3d9ad47ee6c66ac51", default-features = false, features = ["wayland_frontend", "renderer_pixman", "backend_winit_wayland", "backend_drm", "backend_gbm", "backend_udev", "backend_session_libseat", "backend_libinput", "desktop", "xwayland"] }
@@ -22,6 +23,9 @@ getrandom = "0.4.3"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.154"
 wayland-client = "0.31.15"
+wayland-backend = "0.3.17"
+wayland-scanner = "0.31.11"
+wayland-server = "0.31.14"
 wayland-protocols = { version = "0.32.13", features = ["client"] }
 wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }

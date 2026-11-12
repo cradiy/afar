@@ -42,6 +42,7 @@ use wayland_protocols::{
 use super::*;
 
 mod admission;
+mod app_menu;
 mod configuration;
 mod control;
 mod control_reload;
@@ -68,6 +69,9 @@ mod top_edge;
 
 #[derive(Default)]
 struct Probe {
+    app_menus: Option<
+        afar_protocols::appmenu::client::org_kde_kwin_appmenu_manager::OrgKdeKwinAppmenuManager,
+    >,
     closed: usize,
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
@@ -101,6 +105,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
         } = event
         {
             match interface.as_str() {
+                "org_kde_kwin_appmenu_manager" => {
+                    probe.app_menus = Some(registry.bind(name, version.min(2), queue, ()))
+                }
                 "wl_compositor" => {
                     probe.compositor = Some(registry.bind(name, version.min(5), queue, ()))
                 }
