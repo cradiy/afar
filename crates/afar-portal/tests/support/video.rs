@@ -20,7 +20,7 @@ struct State {
 }
 pub struct Receiver {
     _listener: pw::stream::StreamListener<Rc<RefCell<State>>>,
-    _stream: pw::stream::StreamRc,
+    stream: pw::stream::StreamRc,
     loop_: pw::loop_::LoopRc,
     state: Rc<RefCell<State>>,
 }
@@ -30,6 +30,25 @@ impl Receiver {
         let loop_ = pw::loop_::LoopRc::new(None).unwrap();
         let context = pw::context::ContextRc::new(&loop_, None).unwrap();
         let core = context.connect_fd_rc(remote, None).unwrap();
+        // The private daemon has no session manager; observe and link its exact port IDs.
+        let observer = context.connect_rc(None).unwrap();
+        let registry = observer.get_registry_rc().unwrap();
+        let ports = Rc::new(RefCell::new(Vec::new()));
+        let added = ports.clone();
+        let removed = ports.clone();
+        let _ports_listener = registry
+            .add_listener_local()
+            .global(move |object| {
+                if object.type_ == pw::types::ObjectType::Port
+                    && let Some(props) = &object.props
+                {
+                    let owner: u32 = props.get("node.id").unwrap().parse().unwrap();
+                    let direction = props.get("port.direction").unwrap().to_owned();
+                    added.borrow_mut().push((object.id, owner, direction));
+                }
+            })
+            .global_remove(move |id| removed.borrow_mut().retain(|(port, _, _)| *port != id))
+            .register();
         let stream = pw::stream::StreamRc::new(
             core,
             "Afar portal test receiver",
@@ -122,35 +141,35 @@ impl Receiver {
             .unwrap();
         let receiver = Self {
             _listener: listener,
-            _stream: stream,
+            stream,
             loop_,
             state,
         };
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             receiver.dispatch();
-            let outputs = Command::new("pw-link").arg("-o").output().unwrap();
-            let inputs = Command::new("pw-link").arg("-i").output().unwrap();
-            let outputs = String::from_utf8(outputs.stdout).unwrap();
-            let inputs = String::from_utf8(inputs.stdout).unwrap();
-            if let (Some(output), Some(input)) = (
-                outputs
-                    .lines()
-                    .find(|line| line.starts_with("afar-screencast:")),
-                inputs
-                    .lines()
-                    .find(|line| line.starts_with("afar-portal-test-receiver:")),
-            ) {
+            let ports = ports.borrow();
+            let output = ports
+                .iter()
+                .find(|(_, owner, direction)| *owner == node && direction == "out");
+            let input = ports.iter().find(|(_, owner, direction)| {
+                *owner == receiver.stream.node_id() && direction == "in"
+            });
+            if let (Some((output, _, _)), Some((input, _, _))) = (output, input) {
                 assert!(
                     Command::new("pw-link")
-                        .args([output, input])
+                        .args([output.to_string(), input.to_string()])
                         .status()
                         .unwrap()
                         .success()
                 );
                 break;
             }
-            assert!(Instant::now() < deadline, "receiver ports did not appear");
+            assert!(
+                Instant::now() < deadline,
+                "receiver ports did not appear: target={node}, receiver={}, ports={ports:?}",
+                receiver.stream.node_id()
+            );
         }
         receiver
     }
@@ -172,11 +191,14 @@ impl Receiver {
             self.dispatch();
             if let Some(frame) = self.state.borrow_mut().latest.take()
                 && frame.size == size
+                && frame.pixels == pixels
             {
-                assert_eq!(frame.pixels, pixels);
                 return;
             }
-            assert!(Instant::now() < deadline, "no video frame at {size:?}");
+            assert!(
+                Instant::now() < deadline,
+                "no matching video frame at {size:?}"
+            );
         }
     }
 }

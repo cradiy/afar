@@ -78,11 +78,19 @@ impl Access {
     ) -> (u32, Dict) {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let choices = Choices::try_from(options["choices"].try_clone().unwrap()).unwrap();
-        let source = choices[0]
-            .2
-            .iter()
-            .find(|(_, label)| label.contains("Selected window"))
-            .unwrap_or(&choices[0].2[0]);
+        let selected: Vec<(String, String)> = if choices[0].2.is_empty() {
+            choices
+                .iter()
+                .map(|(id, _, _, _)| (id.clone(), "true".to_owned()))
+                .collect()
+        } else {
+            let source = choices[0]
+                .2
+                .iter()
+                .find(|(_, label)| label.contains("Selected window"))
+                .unwrap_or(&choices[0].2[0]);
+            vec![("source".to_owned(), source.0.clone())]
+        };
         let response = self.response.load(Ordering::SeqCst);
         if response == 2 || response == 3 {
             let (cancel, cancelled) = async_channel::bounded(1);
@@ -107,12 +115,12 @@ impl Access {
                 .unwrap();
             return (1, Dict::new());
         }
+        if response == 4 {
+            return (2, Dict::new());
+        }
         (
             response,
-            HashMap::from([(
-                "choices".into(),
-                value(vec![("source".to_owned(), source.0.clone())]),
-            )]),
+            HashMap::from([("choices".into(), value(selected))]),
         )
     }
 }
@@ -188,7 +196,12 @@ async fn request(
     assert_eq!(returned.as_str(), path);
     response.next().await.unwrap().body().deserialize().unwrap()
 }
-async fn selected_session(portal: &Proxy<'_>, token: &str, types: u32) -> OwnedObjectPath {
+async fn selected_session(
+    portal: &Proxy<'_>,
+    token: &str,
+    types: u32,
+    multiple: bool,
+) -> OwnedObjectPath {
     let (code, result) = request(
         portal,
         "CreateSession",
@@ -208,6 +221,7 @@ async fn selected_session(portal: &Proxy<'_>, token: &str, types: u32) -> OwnedO
         Some(&session),
         HashMap::from([
             ("types".into(), value(types)),
+            ("multiple".into(), value(multiple)),
             ("cursor_mode".into(), value(1u32)),
         ]),
         &format!("{token}_select"),
@@ -369,7 +383,7 @@ fn portal_selects_window_and_streams_pixels() {
         )
         .await
         .unwrap();
-        let session = selected_session(&portal, "share", 2).await;
+        let session = selected_session(&portal, "share", 2, false).await;
         let (code, result) =
             request(&portal, "Start", Some(&session), Dict::new(), "share_start").await;
         assert_eq!(code, 0, "see backend.log");
@@ -410,7 +424,7 @@ fn portal_selects_window_and_streams_pixels() {
         .unwrap();
         session_proxy.call::<_, _, ()>("Close", &()).await.unwrap();
         wait_node_removed(node);
-        let monitor = selected_session(&portal, "monitor", 1).await;
+        let monitor = selected_session(&portal, "monitor", 1, false).await;
         let (code, result) = request(
             &portal,
             "Start",
@@ -440,8 +454,88 @@ fn portal_selects_window_and_streams_pixels() {
         .unwrap();
         monitor.call::<_, _, ()>("Close", &()).await.unwrap();
         wait_node_removed(streams[0].0);
+        let simultaneous = selected_session(&portal, "simultaneous", 3, true).await;
+        let (code, result) = request(
+            &portal,
+            "Start",
+            Some(&simultaneous),
+            Dict::new(),
+            "simultaneous_start",
+        )
+        .await;
+        assert_eq!(code, 0);
+        let streams = Vec::<(u32, Dict)>::try_from(result["streams"].try_clone().unwrap()).unwrap();
+        assert_eq!(streams.len(), 2);
+        let mut receivers = Vec::new();
+        for (node, data) in &streams {
+            let remote: zbus::zvariant::OwnedFd = portal
+                .call("OpenPipeWireRemote", &(&simultaneous, Dict::new()))
+                .await
+                .unwrap();
+            let receiver = support::video::Receiver::new(remote.into(), *node);
+            match u32::try_from(&data["source_type"]).unwrap() {
+                1 => receiver.expect((8, 6), &expected),
+                2 => receiver.expect((4, 2), &support::Window::pixels()),
+                _ => unreachable!(),
+            }
+            receivers.push(receiver);
+        }
+        let independent = selected_session(&portal, "independent", 1, false).await;
+        let (code, result) = request(
+            &portal,
+            "Start",
+            Some(&independent),
+            Dict::new(),
+            "independent_start",
+        )
+        .await;
+        assert_eq!(code, 0);
+        let independent_streams =
+            Vec::<(u32, Dict)>::try_from(result["streams"].try_clone().unwrap()).unwrap();
+        let independent_node = independent_streams[0].0;
+        let remote: zbus::zvariant::OwnedFd = portal
+            .call("OpenPipeWireRemote", &(&independent, Dict::new()))
+            .await
+            .unwrap();
+        let independent_receiver = support::video::Receiver::new(remote.into(), independent_node);
+        independent_receiver.expect((8, 6), &expected);
+        let simultaneous_proxy = Proxy::new(
+            &client,
+            "org.freedesktop.portal.Desktop",
+            simultaneous.as_str(),
+            "org.freedesktop.portal.Session",
+        )
+        .await
+        .unwrap();
+        simultaneous_proxy
+            .call::<_, _, ()>("Close", &())
+            .await
+            .unwrap();
+        for (node, _) in &streams {
+            wait_node_removed(*node);
+        }
+        drop(receivers);
+        let changed = [0xff445566u32.to_ne_bytes(); 8].concat();
+        window.paint((4, 2), &changed);
+        let mut changed_output = expected.clone();
+        changed_output[..16].copy_from_slice(&changed[..16]);
+        changed_output[32..48].copy_from_slice(&changed[16..]);
+        independent_receiver.expect((8, 6), &changed_output);
+        window.paint((4, 2), &support::Window::pixels());
+        independent_receiver.expect((8, 6), &expected);
+        drop(independent_receiver);
+        let independent = Proxy::new(
+            &client,
+            "org.freedesktop.portal.Desktop",
+            independent.as_str(),
+            "org.freedesktop.portal.Session",
+        )
+        .await
+        .unwrap();
+        independent.call::<_, _, ()>("Close", &()).await.unwrap();
+        wait_node_removed(independent_node);
         response.store(1, Ordering::SeqCst);
-        let cancelled = selected_session(&portal, "deny", 2).await;
+        let cancelled = selected_session(&portal, "deny", 2, false).await;
         let (code, result) = request(
             &portal,
             "Start",
@@ -452,9 +546,9 @@ fn portal_selects_window_and_streams_pixels() {
         .await;
         assert_eq!(code, 1);
         assert!(!result.contains_key("streams"));
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
         response.store(2, Ordering::SeqCst);
-        let waiting = selected_session(&portal, "waiting", 2).await;
+        let waiting = selected_session(&portal, "waiting", 2, false).await;
         let handle: OwnedObjectPath = portal
             .call(
                 "Start",
@@ -477,9 +571,24 @@ fn portal_selects_window_and_streams_pixels() {
         .unwrap();
         pending.call::<_, _, ()>("Close", &()).await.unwrap();
         closing.recv().await.unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+        response.store(4, Ordering::SeqCst);
+        let failed = selected_session(&portal, "selector_failure", 1, false).await;
+        let (code, result) = request(
+            &portal,
+            "Start",
+            Some(&failed),
+            Dict::new(),
+            "selector_failure_start",
+        )
+        .await;
+        assert_eq!(
+            code, 2,
+            "selector failure must not be reported as user cancellation"
+        );
+        assert!(!result.contains_key("streams"));
         response.store(3, Ordering::SeqCst);
-        let waiting_close = selected_session(&portal, "waiting_close", 2).await;
+        let waiting_close = selected_session(&portal, "waiting_close", 2, false).await;
         let _: OwnedObjectPath = portal
             .call("Start", &(&waiting_close, "", Dict::new()))
             .await
@@ -498,7 +607,7 @@ fn portal_selects_window_and_streams_pixels() {
         closing.recv().await.unwrap();
 
         response.store(0, Ordering::SeqCst);
-        let removal = selected_session(&portal, "removal", 2).await;
+        let removal = selected_session(&portal, "removal", 2, false).await;
         let (code, result) = request(
             &portal,
             "Start",
@@ -524,7 +633,7 @@ fn portal_selects_window_and_streams_pixels() {
             .await
             .expect("source removal closes the public portal session");
         wait_node_removed(streams[0].0);
-        let loss = selected_session(&portal, "pipewire_loss", 1).await;
+        let loss = selected_session(&portal, "pipewire_loss", 1, false).await;
         let (code, _) = request(
             &portal,
             "Start",

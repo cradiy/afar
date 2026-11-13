@@ -122,8 +122,20 @@ pub(crate) async fn select(
         }
         Outcome::Reply(result) => result?,
     };
-    if response != 0 {
-        return Ok(None);
+    match response {
+        0 => (),
+        1 => return Ok(None),
+        2 => {
+            return Err(format!(
+                "Access provider {destination} could not complete source selection"
+            )
+            .into());
+        }
+        response => {
+            return Err(
+                format!("Access portal returned an invalid response code: {response}").into(),
+            );
+        }
     }
     let choices = Vec::<(String, String)>::try_from(
         result
