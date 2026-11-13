@@ -87,6 +87,7 @@ struct Events {
     wire: Mutex<Vec<Event>>,
     serial: AtomicUsize,
     keymap: Mutex<Vec<u8>>,
+    repeats: Mutex<Vec<(i32, i32)>>,
 }
 type Log = Arc<Events>;
 fn take(log: &Log) -> Vec<Event> {
@@ -207,7 +208,7 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, L
                 *log.keymap.lock().unwrap() = bytes;
             }
             zwp_input_method_keyboard_grab_v2::Event::RepeatInfo { rate, delay } => {
-                assert_eq!((rate, delay), (25, 600))
+                log.repeats.lock().unwrap().push((rate, delay));
             }
             zwp_input_method_keyboard_grab_v2::Event::Key {
                 serial, key, state, ..
@@ -1867,4 +1868,83 @@ fn an_input_method_replayed_release_can_authorize_a_popup_and_is_consumed_with_i
         a.sync(&mut server);
         assert!(server.state.popup_grab.is_none());
     }
+}
+
+#[test]
+fn keyboard_configuration_updates_clients_and_existing_input_method_grabs_without_key_events() {
+    use smithay::input::keyboard::{KeymapFile, xkb};
+    let mut server = server();
+    let mut ime = Ime::new(&mut server);
+    let mut client = TestClient::connect(&mut server);
+    let (_native, _image, id, text, _log) = app(&mut client, &mut server, (1, 2));
+    let (_keyboard, keys) = keyboard::bind(&mut client, &mut server);
+    server.set_keyboard_focus(Some(&id));
+    enable(&text);
+    client.sync(&mut server);
+    ime.sync(&mut server);
+    let grab = ime.grab(&mut server);
+    assert_eq!(*ime.log.repeats.lock().unwrap(), [(25, 600)]);
+    ime.keymap(&mut server);
+    ime.keyboard.key(1, 30, 1);
+    ime.sync(&mut server);
+    assert!(
+        !server.keyboard_configuration_ready(),
+        "virtual replay holds its original map"
+    );
+    ime.keyboard.key(2, 30, 0);
+    ime.sync(&mut server);
+    keyboard::key(&mut server, 42, KeyState::Pressed, 3);
+    assert!(
+        !server.keyboard_configuration_ready(),
+        "physical modifiers hold their original map"
+    );
+    keyboard::key(&mut server, 42, KeyState::Released, 4);
+    assert!(server.keyboard_configuration_ready());
+    ime.sync(&mut server);
+    client.sync(&mut server);
+    take(&ime.log);
+    keyboard::take(&keys);
+    let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let compiled = xkb::Keymap::new_from_names(
+        &context,
+        "evdev",
+        "pc105",
+        "us",
+        "dvorak",
+        Some(String::new()),
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
+    .unwrap();
+    let keymap = KeymapFile::new(&compiled);
+    assert!(server.configure_keyboard(keymap.clone(), 35, 250));
+    client.sync(&mut server);
+    ime.sync(&mut server);
+    let events = keyboard::take(&keys);
+    assert!(events.iter().any(|event| matches!(event, keyboard::Event::Keymap(map) if *map == compiled.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1))));
+    assert!(events.contains(&keyboard::Event::Repeat(35, 250)));
+    let wire = ime.log.keymap.lock().unwrap();
+    assert_eq!(
+        std::ffi::CStr::from_bytes_with_nul(&wire)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        compiled.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)
+    );
+    drop(wire);
+    assert_eq!(*ime.log.repeats.lock().unwrap(), [(25, 600), (35, 250)]);
+    assert!(
+        !take(&ime.log)
+            .iter()
+            .any(|event| matches!(event, Event::Key(..)))
+    );
+    assert!(!server.configure_keyboard(keymap.clone(), 35, 250));
+    assert!(server.configure_keyboard(keymap, 0, 0));
+    ime.sync(&mut server);
+    grab.release();
+    ime.sync(&mut server);
+    let _next_grab = ime.grab(&mut server);
+    assert_eq!(
+        *ime.log.repeats.lock().unwrap(),
+        [(25, 600), (35, 250), (0, 0), (0, 0)]
+    );
 }

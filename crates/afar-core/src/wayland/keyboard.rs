@@ -1,3 +1,5 @@
+mod configuration;
+
 use smithay::{
     backend::{
         input::{Event, InputEvent, InputTime, KeyState, KeyboardKeyEvent},

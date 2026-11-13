@@ -15,7 +15,7 @@ use super::*;
 
 #[derive(Default)]
 pub(in super::super) struct VirtualKeys {
-    pub(super) forwarded: Vec<Keycode>,
+    pub(in super::super) forwarded: Vec<Keycode>,
     modifiers: Option<[u32; 4]>,
 }
 

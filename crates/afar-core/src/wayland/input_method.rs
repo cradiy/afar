@@ -34,7 +34,7 @@ pub(super) struct InputMethod {
     pub devices: HashMap<VirtualKeyboardDevice, VirtualKeys>,
     pub physical_modifiers: ModifiersState,
     pub virtual_state: bool,
-    suspended_grab: Option<smithay::wayland::input_method::InputMethodKeyboardGrab>,
+    pub(super) suspended_grab: Option<smithay::wayland::input_method::InputMethodKeyboardGrab>,
     pub pointer_dirty: bool,
 }
 
