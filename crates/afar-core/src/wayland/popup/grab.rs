@@ -186,25 +186,33 @@ impl State {
                 return;
             }
             if matches!(&grab.owner, SceneOwner::Layer(id) if !self.layer_accepts_keyboard(id)) {
+                // Layer reconciliation may already have restored an application
+                // after the parent dropped keyboard interactivity.
+                let restore = self
+                    .popup_keyboard_restore(grab.restore.clone())
+                    .or_else(|| self.popup_keyboard_restore(self.keyboard_focus.clone()));
+                grab.restore = restore.clone();
                 self.popup_grab = Some(grab);
-                return;
-            }
-            self.change_scene_focus(Some(grab.owner.clone()));
-            let mut id = top;
-            let surface = loop {
-                let popup = &self.popups[&id.surface];
-                if popup.mapped {
-                    break popup.native.wl_surface().clone();
-                }
-                match &popup.parent {
-                    Some(Parent::Popup(parent)) => id = parent.clone(),
-                    _ => {
-                        break self.scene_owner_surface(&grab.owner).unwrap().clone();
+                self.change_scene_focus(restore.clone());
+                restore.and_then(|owner| self.scene_owner_surface(&owner).cloned())
+            } else {
+                self.change_scene_focus(Some(grab.owner.clone()));
+                let mut id = top;
+                let surface = loop {
+                    let popup = &self.popups[&id.surface];
+                    if popup.mapped {
+                        break popup.native.wl_surface().clone();
                     }
-                }
-            };
-            self.popup_grab = Some(grab);
-            Some(surface)
+                    match &popup.parent {
+                        Some(Parent::Popup(parent)) => id = parent.clone(),
+                        _ => {
+                            break self.scene_owner_surface(&grab.owner).unwrap().clone();
+                        }
+                    }
+                };
+                self.popup_grab = Some(grab);
+                Some(surface)
+            }
         } else {
             self.placement_update = true;
             if !self.eligible_scene_owner(&grab.owner)
@@ -212,17 +220,14 @@ impl State {
             {
                 self.cancel_keyboard();
             }
-            let restore = grab.restore.filter(|id| {
-                self.input_activity == InputActivity::Enabled
-                    && self.eligible_scene_owner(id)
-                    && match id {
-                        SceneOwner::Layer(id) => self.layer_accepts_keyboard(id),
-                        SceneOwner::Window(_) => true,
-                    }
-            });
+            let restore = self.popup_keyboard_restore(grab.restore);
             self.change_scene_focus(restore.clone());
             restore.and_then(|id| self.scene_owner_surface(&id).cloned())
         };
+        // Restoring an X11 owner must finish its XWM focus handshake first.
+        if self.x11_keys.is_some() {
+            return;
+        }
         let keyboard = self.keyboard.clone();
         if keyboard.current_focus() != target {
             self.keyboard_trigger = None;
@@ -230,5 +235,16 @@ impl State {
             self.selection_focus(&self.seat.clone(), target.as_ref());
             keyboard.set_focus(self, target, SERIAL_COUNTER.next_serial());
         }
+    }
+
+    fn popup_keyboard_restore(&self, owner: Option<SceneOwner>) -> Option<SceneOwner> {
+        owner.filter(|owner| {
+            self.input_activity == InputActivity::Enabled
+                && self.eligible_scene_owner(owner)
+                && match owner {
+                    SceneOwner::Layer(id) => self.layer_accepts_keyboard(id),
+                    SceneOwner::Window(_) => true,
+                }
+        })
     }
 }

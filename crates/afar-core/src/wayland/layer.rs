@@ -228,6 +228,7 @@ impl State {
             self.clear_output_tree(&root.id());
         }
         self.arrange_layers();
+        self.sync_popup_grab();
     }
 
     pub(super) fn remove_layer(&mut self, root: &ObjectId) {

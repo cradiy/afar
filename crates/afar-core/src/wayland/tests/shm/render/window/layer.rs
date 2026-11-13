@@ -10,6 +10,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 };
 
 mod fullscreen;
+mod popup_focus;
 
 #[derive(Default)]
 struct Globals {
