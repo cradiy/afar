@@ -35,6 +35,7 @@ use smithay::{
         buffer::BufferHandler,
         compositor::{CompositorClientState, CompositorHandler, CompositorState},
         cursor_shape::CursorShapeManagerState,
+        fixes::FixesState,
         keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState,
         shell::xdg::XdgShellState,
         shm::{ShmHandler, ShmState},
@@ -189,6 +190,7 @@ impl WaylandServer {
     /// keymap uses libxkbcommon defaults and the standard XKB_DEFAULT_* environment.
     /// xdg-output manager v3 is registered; wl_output v4 is published when the
     /// owner publishes an output.
+    /// Wl-fixes v1 allows explicit registry destruction without disconnecting.
     /// Text-input v3, input-method v2 and virtual-keyboard v1 managers use
     /// interface version 1. Only explicitly authorized connections can bind
     /// the input-method and virtual-keyboard managers.
@@ -230,6 +232,7 @@ impl WaylandServer {
         let state = State {
             appearance: Appearance::default(),
             compositor: CompositorState::new_v6::<State>(&display.handle()),
+            _fixes: FixesState::new::<State>(&display.handle()),
             shm: ShmState::new::<State>(&display.handle(), []),
             _single_pixel: SinglePixelBufferState::new::<State>(&display.handle()),
             _alpha_modifier: AlphaModifierState::new::<State>(&display.handle()),
@@ -523,6 +526,7 @@ enum InputActivity {
 }
 
 struct State {
+    _fixes: FixesState,
     appearance: Appearance,
     compositor: CompositorState,
     shm: ShmState,
