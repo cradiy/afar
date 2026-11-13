@@ -219,3 +219,32 @@ output "afar-nested-0" { scale 2; }
         );
     }
 }
+
+#[test]
+fn keyboard_configuration_rejects_invalid_mappings_and_ambiguous_fields_with_locations() {
+    for source in [
+        "keyboard { repeat-rate -1; }",
+        "keyboard { repeat-delay 2147483648; }",
+        "keyboard { repeat-rate 1.5; }",
+        "keyboard { repeat-delay \"250\"; }",
+        "keyboard { repeat-rate 25; repeat-rate 35; }",
+        "keyboard { xkb {}; xkb {}; }",
+        "keyboard { xkb { layout \"afar-layout-does-not-exist\"; } }",
+        "keyboard { xkb { layout \"us\"; layout \"ru\"; } }",
+        "keyboard { xkb { layout #true; } }",
+        "keyboard { xkb { unknown \"us\"; } }",
+        r#"keyboard { xkb { layout "us\u{0}"; } }"#,
+    ] {
+        let error = Settings::parse(Path::new("keyboard.kdl"), &format!("\n{source}")).unwrap_err();
+        assert_eq!(error.path, Path::new("keyboard.kdl"));
+        assert!(error.line >= 2 && error.column > 0, "{error}");
+    }
+    let settings = Settings::parse(
+        Path::new("keyboard.kdl"),
+        "keyboard { repeat-rate 0; repeat-delay 0; operation { step 8; } }",
+    )
+    .unwrap();
+    assert_eq!(settings.keyboard.repeat_rate, 0);
+    assert_eq!(settings.keyboard.repeat_delay, 0);
+    assert_eq!(settings.steps.normal, 8);
+}

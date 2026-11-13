@@ -293,6 +293,7 @@ impl Session {
         let server = source.server_mut();
         server.set_input_active(false);
         self.bindings.reset(server.physical_keyboard_modifiers());
+        self.policy.set_keyboard_owner_busy(false);
         server.set_rendering_active(false);
         server.remove_output();
         server.disable_output_capture();

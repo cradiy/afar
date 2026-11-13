@@ -31,6 +31,7 @@ impl Session {
                         .server_mut()
                         .physical_keyboard_modifiers(),
                 );
+                self.policy.set_keyboard_owner_busy(false);
                 if let Some((input, _)) = &self.input {
                     input.as_source_mut().seat_event(event)?;
                 }
@@ -107,6 +108,7 @@ impl Session {
         server.set_rendering_active(self.active);
         if self.active && !was_active {
             self.bindings.reset(server.physical_keyboard_modifiers());
+            self.policy.set_keyboard_owner_busy(false);
         }
         if self.active {
             if !self.pointer_initialized {
@@ -143,23 +145,27 @@ impl Session {
                 return Ok(());
             }
         };
+        let mut consumed = false;
         if let InputEvent::Keyboard { event } = &event {
             self.wayland
                 .as_source_mut()
                 .server_mut()
                 .notify_seat_activity();
-            match self.bindings.key(
+            let action = self.bindings.key(
                 u32::from(event.key_code()) - 8,
                 event.state(),
                 event.count(),
-            ) {
+            );
+            self.policy
+                .set_keyboard_owner_busy(self.bindings.keys_held());
+            match action {
                 KeyAction::Switch(vt) => {
                     if let Err(error) = self.seat.change_vt(vt) {
                         log::warn!("Cannot switch VT: {error}");
                     }
                     return Ok(());
                 }
-                KeyAction::Consume => return Ok(()),
+                KeyAction::Consume => consumed = true,
                 KeyAction::Forward => (),
             }
         }
@@ -174,12 +180,18 @@ impl Session {
         let source = self.wayland.clone();
         let mut source = source.as_source_mut();
         let server = source.server_mut();
-        server.handle_libinput_event(
-            &event,
-            |server, button, time| self.policy.pointer_press(server, button, time),
-            crate::policy::focus_touch,
-        );
+        if !consumed {
+            server.handle_libinput_event(
+                &event,
+                |server, button, time| self.policy.pointer_press(server, button, time),
+                crate::policy::focus_touch,
+            );
+        }
         let commands = self.policy.dispatch_shortcuts(server)?;
+        self.bindings.refresh(
+            server.physical_keyboard_keymap(),
+            server.physical_keyboard_modifiers(),
+        )?;
         self.launch_shortcuts()?;
         if commands
             || matches!(

@@ -51,6 +51,8 @@ bindings {
     bind "Super+Escape" { shortcuts.toggle_inhibition; }
 }
 keyboard {
+    repeat-delay 600
+    repeat-rate 25
     operation {
         step 16
         fine-step 1

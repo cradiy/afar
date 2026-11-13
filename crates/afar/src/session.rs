@@ -261,6 +261,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
                 source.server_mut(),
                 &mut session.policy,
             )?;
+            source.server_mut().flush()?;
             Ok(())
         },
     );

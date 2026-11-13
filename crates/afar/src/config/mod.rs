@@ -18,6 +18,8 @@ use smithay::{
 use crate::commands::{Direction, Shortcut};
 
 mod chord;
+mod keyboard;
+pub(crate) use keyboard::Keyboard;
 pub(crate) mod reload;
 #[cfg(test)]
 mod tests;
@@ -99,6 +101,7 @@ pub(crate) struct Settings {
     pub appearance: Appearance,
     pub bindings: BTreeMap<Chord, Action>,
     pub steps: Steps,
+    pub keyboard: Keyboard,
     pub pointer: Pointer,
     pub layout: Layout,
     pub width_presets: Vec<f64>,
@@ -187,6 +190,15 @@ impl Settings {
                 .unwrap(),
             appearance,
             bindings: BTreeMap::new(),
+            keyboard: Keyboard {
+                keymap: None,
+                repeat_delay: reader
+                    .repeat_value(section("keyboard").get("repeat-delay").unwrap())
+                    .unwrap(),
+                repeat_rate: reader
+                    .repeat_value(section("keyboard").get("repeat-rate").unwrap())
+                    .unwrap(),
+            },
             steps: Steps {
                 normal: reader.positive(operation.get("step").unwrap()).unwrap(),
                 fine: reader
@@ -360,8 +372,21 @@ impl Settings {
                 "keyboard" => {
                     reader.unique(children)?;
                     for node in children.nodes() {
-                        if node.name().value() != "operation" {
-                            return reader.fail(node, "unknown keyboard node");
+                        match node.name().value() {
+                            "xkb" => {
+                                self.keyboard.keymap = Some(reader.keymap(node)?);
+                                continue;
+                            }
+                            "repeat-delay" => {
+                                self.keyboard.repeat_delay = reader.repeat_value(node)?;
+                                continue;
+                            }
+                            "repeat-rate" => {
+                                self.keyboard.repeat_rate = reader.repeat_value(node)?;
+                                continue;
+                            }
+                            "operation" => (),
+                            _ => return reader.fail(node, "unknown keyboard node"),
                         }
                         reader.shape(node, 0, &[], true)?;
                         let children = reader.children(node)?;

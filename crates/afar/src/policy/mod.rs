@@ -40,6 +40,8 @@ pub(super) struct DesktopPolicy {
     switching: switching::Switching,
     settings: Rc<RefCell<Settings>>,
     pending_settings: Option<Settings>,
+    default_keymap: smithay::input::keyboard::KeymapFile,
+    keyboard_owner_busy: bool,
     configuration_revision: u64,
     configuration_rejection: RefCell<Option<afar_core::wayland::OutputScaleError>>,
     layout_pending: bool,
@@ -79,6 +81,16 @@ impl DesktopPolicy {
             .flush(server, &self.settings.borrow(), publisher)
     }
     pub fn new(server: &mut WaylandServer, settings: Settings) -> io::Result<Self> {
+        let default_keymap = server.physical_keyboard_keymap();
+        server.configure_keyboard(
+            settings
+                .keyboard
+                .keymap
+                .clone()
+                .unwrap_or_else(|| default_keymap.clone()),
+            settings.keyboard.repeat_rate,
+            settings.keyboard.repeat_delay,
+        );
         server.set_animations(settings.animations);
         server.set_appearance(settings.appearance);
         let settings = Rc::new(RefCell::new(settings));
@@ -92,6 +104,8 @@ impl DesktopPolicy {
             switching: switching::Switching::default(),
             settings,
             pending_settings: None,
+            default_keymap,
+            keyboard_owner_busy: false,
             configuration_revision: 1,
             configuration_rejection: RefCell::new(None),
             layout_pending: false,
@@ -142,6 +156,10 @@ impl DesktopPolicy {
         self.apply_configuration(server)
     }
 
+    pub fn set_keyboard_owner_busy(&mut self, busy: bool) {
+        self.keyboard_owner_busy = busy;
+    }
+
     fn apply_configuration(&mut self, server: &mut WaylandServer) -> io::Result<bool> {
         if self.pending_settings.is_none()
             || !server.input_active()
@@ -151,6 +169,11 @@ impl DesktopPolicy {
             || server.pointer_grabbed()
             || server.touch_grabbed()
             || self.switching.is_active()
+        {
+            return Ok(false);
+        }
+        if self.pending_settings.as_ref().unwrap().keyboard != self.settings.borrow().keyboard
+            && (self.keyboard_owner_busy || !server.keyboard_configuration_ready())
         {
             return Ok(false);
         }
@@ -189,6 +212,15 @@ impl DesktopPolicy {
             .configure_output_scale(output_scale)
             .expect("scale was validated against the unchanged output");
         self.shortcuts.reconfigure(server)?;
+        server.configure_keyboard(
+            settings
+                .keyboard
+                .keymap
+                .clone()
+                .unwrap_or_else(|| self.default_keymap.clone()),
+            settings.keyboard.repeat_rate,
+            settings.keyboard.repeat_delay,
+        );
         server.set_animations(settings.animations);
         server.set_appearance(settings.appearance);
         *self.settings.borrow_mut() = settings;

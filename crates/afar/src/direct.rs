@@ -122,7 +122,6 @@ pub(super) fn run(
     server.enable_motion();
     let mut observations = crate::control::Observations::new(&mut server, control.publisher());
     server.enable_toplevel_drag();
-    let bindings = VtBindings::new(server.physical_keyboard_keymap())?;
     server.set_rendering_active(false);
     server.set_input_active(false);
     server.enable_relative_pointer();
@@ -132,6 +131,7 @@ pub(super) fn run(
     server.enable_output_power();
     let startup = settings.startup.to_vec();
     let policy = DesktopPolicy::new(&mut server, settings)?;
+    let bindings = VtBindings::new(server.physical_keyboard_keymap())?;
     let repeat_fd = policy.repeat_fd().try_clone_to_owned()?;
     let edge_scroll_fd = policy.edge_scroll_fd().try_clone_to_owned()?;
     let source = WaylandSource::bind_absolute(server, socket.clone())?;
@@ -211,6 +211,15 @@ pub(super) fn run(
                 source.server_mut(),
                 &mut session.policy,
             )?;
+            let server = source.server_mut();
+            session.bindings.refresh(
+                server.physical_keyboard_keymap(),
+                server.physical_keyboard_modifiers(),
+            )?;
+            if let Some((input, _)) = &session.input {
+                input.as_source_mut().set_led_state(server.keyboard_leds());
+            }
+            server.flush()?;
             Ok(())
         },
     );
@@ -567,6 +576,10 @@ impl Session {
             self.policy.reconcile_windows(server, self.active);
         }
         let commands = self.policy.dispatch_shortcuts(server)?;
+        self.bindings.refresh(
+            server.physical_keyboard_keymap(),
+            server.physical_keyboard_modifiers(),
+        )?;
         self.launch_shortcuts()?;
         if commands {
             self.policy.recover_windows(server);

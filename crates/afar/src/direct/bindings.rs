@@ -2,13 +2,14 @@ use std::{collections::HashSet, fs::File, io, os::unix::fs::FileExt};
 
 use smithay::{
     backend::input::KeyState,
-    input::keyboard::{KeymapFile, ModifiersState, xkb},
+    input::keyboard::{KeymapFile, KeymapFileId, ModifiersState, xkb},
 };
 
 // VT admission follows physical XKB state before client focus handoffs or IME
 // routing. It must remain available while an X11 client delays focus acknowledgement.
 pub(super) struct VtBindings {
     state: xkb::State,
+    keymap_id: KeymapFileId,
     held: HashSet<xkb::Keycode>,
     consumed: HashSet<xkb::Keycode>,
 }
@@ -21,6 +22,7 @@ pub(super) enum KeyAction {
 
 impl VtBindings {
     pub fn new(keymap: KeymapFile) -> io::Result<Self> {
+        let keymap_id = keymap.id();
         let mut descriptor = None;
         keymap.with_fd(true, |fd, size| {
             descriptor = Some((fd.try_clone_to_owned(), size))
@@ -39,9 +41,29 @@ impl VtBindings {
         .ok_or_else(|| io::Error::other("cannot instantiate the physical VT keymap"))?;
         Ok(Self {
             state: xkb::State::new(&keymap),
+            keymap_id,
             held: HashSet::new(),
             consumed: HashSet::new(),
         })
+    }
+
+    pub fn keys_held(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    pub fn refresh(&mut self, keymap: KeymapFile, modifiers: ModifiersState) -> io::Result<()> {
+        if self.keymap_id == keymap.id() {
+            return Ok(());
+        }
+        assert!(
+            self.held.is_empty(),
+            "keyboard configuration waits for physical releases"
+        );
+        let mut replacement = Self::new(keymap)?;
+        replacement.consumed = std::mem::take(&mut self.consumed);
+        replacement.reset(modifiers);
+        *self = replacement;
+        Ok(())
     }
 
     /// Clear physical holds at a seat/output boundary, preserving the core's
@@ -214,5 +236,69 @@ mod tests {
                 KeyAction::Consume
             ));
         }
+    }
+    #[test]
+    fn keyboard_reload_refreshes_vt_symbols_and_preserves_consumed_releases_from_a_paused_seat() {
+        use afar_core::wayland::WaylandServer;
+        use smithay::input::keyboard::XkbConfig;
+        let mut server = WaylandServer::with_keyboard(XkbConfig {
+            rules: "evdev",
+            model: "pc105",
+            layout: "us",
+            variant: "",
+            options: Some(String::new()),
+        })
+        .unwrap();
+        let original = server.physical_keyboard_keymap();
+        let mut bindings = VtBindings::new(original.clone()).unwrap();
+        bindings.key(29, KeyState::Pressed, 1);
+        bindings.key(56, KeyState::Pressed, 1);
+        assert!(matches!(
+            bindings.key(59, KeyState::Pressed, 1),
+            KeyAction::Switch(1)
+        ));
+        assert!(bindings.keys_held());
+        bindings.reset(server.physical_keyboard_modifiers());
+        assert!(!bindings.keys_held());
+        let settings = crate::config::Settings::parse(
+            std::path::Path::new("vt.kdl"),
+            r#"
+        keyboard { xkb { rules "evdev"; model "pc105"; layout "us"; options "srvrkeys:none"; } }
+    "#,
+        )
+        .unwrap();
+        server.configure_keyboard(settings.keyboard.keymap.unwrap(), 25, 600);
+        bindings
+            .refresh(
+                server.physical_keyboard_keymap(),
+                server.physical_keyboard_modifiers(),
+            )
+            .unwrap();
+        assert!(matches!(
+            bindings.key(59, KeyState::Released, 0),
+            KeyAction::Consume
+        ));
+        bindings.key(29, KeyState::Pressed, 1);
+        bindings.key(56, KeyState::Pressed, 1);
+        assert!(matches!(
+            bindings.key(59, KeyState::Pressed, 1),
+            KeyAction::Forward
+        ));
+        bindings.key(59, KeyState::Released, 0);
+        bindings.key(56, KeyState::Released, 0);
+        bindings.key(29, KeyState::Released, 0);
+        server.configure_keyboard(original, 25, 600);
+        bindings
+            .refresh(
+                server.physical_keyboard_keymap(),
+                server.physical_keyboard_modifiers(),
+            )
+            .unwrap();
+        bindings.key(29, KeyState::Pressed, 1);
+        bindings.key(56, KeyState::Pressed, 1);
+        assert!(matches!(
+            bindings.key(59, KeyState::Pressed, 1),
+            KeyAction::Switch(1)
+        ));
     }
 }

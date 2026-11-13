@@ -678,3 +678,84 @@ fn scale_ipc_is_blocked_by_a_real_wayland_session_lock() {
         1.
     );
 }
+
+#[test]
+fn keyboard_reload_rejects_bad_xkb_atomically_and_waits_for_a_held_modifier() {
+    let mut harness = Harness::new();
+    let original = harness.owner.server.physical_keyboard_keymap().id();
+    let revision = harness.owner.policy.configuration_revision();
+    let mut writer = harness.writer(
+        r#"keyboard { xkb { layout "afar-layout-does-not-exist"; } operation { fine-step 7; } }"#,
+    );
+    harness.run(|socket| {
+        let mut client = ControlClient::connect(&socket).unwrap();
+        for method in ["config.check", "config.reload"] {
+            assert!(matches!(client.call(method, json!({})), Err(ClientError::Server(error)) if error.code == "invalid_config" && error.data.as_ref().unwrap()["line"].as_u64().unwrap() > 0));
+        }
+    });
+    assert_eq!(harness.owner.policy.configuration_revision(), revision);
+    assert_eq!(harness.owner.policy.settings.borrow().steps.fine, 1);
+    assert_eq!(
+        harness.owner.server.physical_keyboard_keymap().id(),
+        original
+    );
+    writer.set_len(0).unwrap();
+    writer.seek(SeekFrom::Start(0)).unwrap();
+    writer
+        .write_all(
+            br#"keyboard {
+        xkb { rules "evdev"; model "pc105"; layout "us"; variant "dvorak"; options ""; }
+        operation { fine-step 9; }
+    }
+    layout { default "floating"; }
+    "#,
+        )
+        .unwrap();
+    super::switching::key(
+        &mut harness.owner.server,
+        &mut harness.owner.policy,
+        42,
+        KeyState::Pressed,
+    );
+    let (mut client, candidate) = harness.run(|socket| {
+        let mut client = ControlClient::connect(&socket).unwrap();
+        client.subscribe().unwrap();
+        let reply = reload(&mut client).0.unwrap();
+        assert_eq!(reply["outcome"], "deferred");
+        (client, reply["candidate"].clone())
+    });
+    assert_eq!(
+        harness.owner.server.physical_keyboard_keymap().id(),
+        original
+    );
+    assert_eq!(harness.owner.policy.settings.borrow().steps.fine, 1);
+    super::switching::key(
+        &mut harness.owner.server,
+        &mut harness.owner.policy,
+        42,
+        KeyState::Released,
+    );
+    harness.sync();
+    harness.run(move |_| {
+        let mut changes = Vec::new();
+        client
+            .call_with_events("state.get", json!({}), |event| {
+                changes.extend(event.changes);
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            changes
+                .iter()
+                .any(|change| change["type"] == "configuration.finished"
+                    && change["candidate"] == candidate
+                    && change["outcome"] == "applied")
+        );
+    });
+    assert_ne!(
+        harness.owner.server.physical_keyboard_keymap().id(),
+        original
+    );
+    assert_eq!(harness.owner.policy.settings.borrow().steps.fine, 9);
+    assert!(!harness.owner.policy.configuration_deferred());
+}
