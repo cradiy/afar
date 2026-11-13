@@ -290,6 +290,17 @@ impl<R: AppearanceRenderer> RoundedSurface<R> {
     }
 }
 
+fn inward_opaque_region(rect: Rectangle<f64, Physical>) -> Option<Rectangle<i32, Physical>> {
+    let origin = rect.loc.to_i32_ceil::<i32>();
+    let end = (rect.loc + rect.size).to_i32_floor::<i32>();
+    // A nonempty fractional rectangle can contain no complete physical pixels.
+    // Do not construct Smithay's integer rectangle until both extents are positive.
+    if end.x <= origin.x || end.y <= origin.y {
+        return None;
+    }
+    Some(Rectangle::new(origin, (end - origin).to_size()))
+}
+
 impl<R: AppearanceRenderer> Element for RoundedSurface<R> {
     fn id(&self) -> &Id {
         self.surface.id()
@@ -330,13 +341,15 @@ impl<R: AppearanceRenderer> Element for RoundedSurface<R> {
                 .surface
                 .opaque_regions(scale)
                 .iter()
-                .map(|region| region.to_f64().upscale(self.resize).to_i32_down())
+                .filter_map(|region| inward_opaque_region(region.to_f64().upscale(self.resize)))
                 .collect();
         };
         let shape = shape.relative(self.geometry(scale).loc);
         let r = (shape.radius * shape.scale.x).ceil() as i32 + 1;
         let ry = (shape.radius * shape.scale.y).ceil() as i32 + 1;
-        let rect = shape.rect.to_i32_down::<i32>();
+        let Some(rect) = inward_opaque_region(shape.rect) else {
+            return OpaqueRegions::default();
+        };
         let safe = [
             Rectangle::new(
                 (rect.loc.x + r, rect.loc.y).into(),
@@ -350,7 +363,7 @@ impl<R: AppearanceRenderer> Element for RoundedSurface<R> {
         self.surface
             .opaque_regions(scale)
             .iter()
-            .map(|region| region.to_f64().upscale(self.resize).to_i32_down())
+            .filter_map(|region| inward_opaque_region(region.to_f64().upscale(self.resize)))
             .flat_map(|region| {
                 safe.iter()
                     .filter_map(move |safe| region.intersection(*safe))
@@ -572,5 +585,23 @@ impl<R: AppearanceRenderer> RenderElement<R> for RingElement<R> {
                 alpha: 1.,
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod rounding_tests {
+    use super::*;
+
+    #[test]
+    fn subpixel_opaque_regions_do_not_claim_pixels_or_create_negative_sizes() {
+        let thin = Rectangle::new((0.2, 0.2).into(), (504.8, 0.5).into());
+        assert_eq!(inward_opaque_region(thin), None);
+        let narrow = Rectangle::new((-0.8, -1.8).into(), (0.5, 504.8).into());
+        assert_eq!(inward_opaque_region(narrow), None);
+        let normal = Rectangle::new((-0.8, 0.2).into(), (504.8, 10.8).into());
+        assert_eq!(
+            inward_opaque_region(normal),
+            Some(Rectangle::new((0, 1).into(), (504, 10).into()))
+        );
     }
 }
