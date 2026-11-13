@@ -114,7 +114,8 @@ pub(crate) async fn select(
                 "org.freedesktop.impl.portal.Request",
             )
             .await?;
-            if let Err(error) = request.call::<_, _, ()>("Close", &()).await {
+            // Session retirement must not wait for the selector to acknowledge cancellation.
+            if let Err(error) = request.call_noreply("Close", &()).await {
                 log::debug!("Access dialog cancellation: {error}");
             }
             return Ok(None);

@@ -1,3 +1,5 @@
+pub mod video;
+
 use afar_core::{
     backend::{DeviceRenderer, OutputCapture},
     wayland::{OutputConfiguration, OutputDescription, WaylandServer},
@@ -191,8 +193,11 @@ delegate_noop!(Probe: ignore wl_buffer::WlBuffer);
 
 pub struct Window {
     _connection: Connection,
-    _queue: EventQueue<Probe>,
-    _file: File,
+    queue: EventQueue<Probe>,
+    state: Probe,
+    surface: wl_surface::WlSurface,
+    buffer: wl_buffer::WlBuffer,
+    file: File,
 }
 impl Window {
     pub fn new(path: &Path) -> Self {
@@ -236,9 +241,44 @@ impl Window {
         queue.roundtrip(&mut state).unwrap();
         Self {
             _connection: connection,
-            _queue: queue,
-            _file: file,
+            queue,
+            state,
+            surface,
+            buffer,
+            file,
         }
+    }
+    pub fn paint(&mut self, size: (i32, i32), pixels: &[u8]) {
+        let bytes = size.0 * size.1 * 4;
+        assert_eq!(pixels.len(), bytes as usize);
+        let mut file = File::from(
+            rustix::fs::memfd_create(c"afar-portal-test", rustix::fs::MemfdFlags::CLOEXEC).unwrap(),
+        );
+        file.set_len(bytes as u64).unwrap();
+        file.write_all(pixels).unwrap();
+        let pool = self.state.shm.as_ref().unwrap().create_pool(
+            file.as_fd(),
+            bytes,
+            &self.queue.handle(),
+            (),
+        );
+        let buffer = pool.create_buffer(
+            0,
+            size.0,
+            size.1,
+            size.0 * 4,
+            wl_shm::Format::Argb8888,
+            &self.queue.handle(),
+            (),
+        );
+        pool.destroy();
+        self.surface.attach(Some(&buffer), 0, 0);
+        self.surface.damage_buffer(0, 0, size.0, size.1);
+        self.surface.commit();
+        self.queue.roundtrip(&mut self.state).unwrap();
+        self.buffer.destroy();
+        self.buffer = buffer;
+        self.file = file;
     }
     pub fn pixels() -> Vec<u8> {
         [

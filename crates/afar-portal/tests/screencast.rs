@@ -47,14 +47,19 @@ struct Access {
     response: Arc<AtomicU32>,
     entered: async_channel::Sender<()>,
     closed: async_channel::Sender<()>,
+    close_reply: async_channel::Receiver<()>,
 }
 struct Dialog {
     cancel: async_channel::Sender<()>,
+    reply: Option<async_channel::Receiver<()>>,
 }
 #[zbus::interface(name = "org.freedesktop.impl.portal.Request")]
 impl Dialog {
-    fn close(&self) {
+    async fn close(&self) {
         self.cancel.close();
+        if let Some(reply) = &self.reply {
+            reply.recv().await.unwrap();
+        }
     }
 }
 #[zbus::interface(name = "org.freedesktop.impl.portal.Access")]
@@ -79,21 +84,27 @@ impl Access {
             .find(|(_, label)| label.contains("Selected window"))
             .unwrap_or(&choices[0].2[0]);
         let response = self.response.load(Ordering::SeqCst);
-        if response == 2 {
+        if response == 2 || response == 3 {
             let (cancel, cancelled) = async_channel::bounded(1);
             connection
                 .object_server()
-                .at(&handle, Dialog { cancel })
+                .at(
+                    &handle,
+                    Dialog {
+                        cancel,
+                        reply: (response == 3).then(|| self.close_reply.clone()),
+                    },
+                )
                 .await
                 .unwrap();
             self.entered.send(()).await.unwrap();
             assert!(cancelled.recv().await.is_err());
+            self.closed.send(()).await.unwrap();
             connection
                 .object_server()
                 .remove::<Dialog, _>(&handle)
                 .await
                 .unwrap();
-            self.closed.send(()).await.unwrap();
             return (1, Dict::new());
         }
         (
@@ -282,7 +293,7 @@ async fn consume(
 }
 
 // Requires an isolated D-Bus/PipeWire session and a real GLES render node.
-// Catches wrong source selection, broken video negotiation, and leaked streams.
+// Catches incorrect source pixels, resize renegotiation, blocked cancellation, and leaked streams.
 #[test]
 #[ignore = "requires private desktop portal and PipeWire daemons, GStreamer, and AFAR_TEST_RENDER_NODE"]
 fn portal_selects_window_and_streams_pixels() {
@@ -291,7 +302,7 @@ fn portal_selects_window_and_streams_pixels() {
     }
     let root = std::env::var_os("AFAR_PORTAL_TEST_ROOT").expect("private test root is required");
     let root = Path::new(&root);
-    let _pipewire = process(&mut Command::new("pipewire"), &root.join("pipewire.log"));
+    let mut pipewire = process(&mut Command::new("pipewire"), &root.join("pipewire.log"));
     let deadline = Instant::now() + Duration::from_secs(3);
     while !root.join("runtime/pipewire-0").exists() {
         assert!(
@@ -302,10 +313,11 @@ fn portal_selects_window_and_streams_pixels() {
     }
     let socket = root.join("wayland");
     let _server = support::Server::new(&socket);
-    let window = support::Window::new(&socket);
+    let mut window = support::Window::new(&socket);
     block_on(async {
         let (entered, entering) = async_channel::bounded(1);
         let (closed, closing) = async_channel::bounded(1);
+        let (close_reply, close_gate) = async_channel::bounded(1);
         let calls = Arc::new(AtomicU32::new(0));
         let response = Arc::new(AtomicU32::new(0));
         let access = zbus::connection::Builder::session()
@@ -319,13 +331,19 @@ fn portal_selects_window_and_streams_pixels() {
                     response: response.clone(),
                     entered,
                     closed,
+                    close_reply: close_gate,
                 },
             )
             .unwrap()
             .build()
             .await
             .unwrap();
-        let client = Connection::session().await.unwrap();
+        let client = zbus::connection::Builder::session()
+            .unwrap()
+            .method_timeout(Duration::from_secs(3))
+            .build()
+            .await
+            .unwrap();
         let _backend = process(
             Command::new(env!("CARGO_BIN_EXE_afar-portal"))
                 .env("RUST_LOG", "warn,afar_portal=debug")
@@ -364,6 +382,24 @@ fn portal_selects_window_and_streams_pixels() {
             consume(&portal, &session, node, root, "window", 3).await,
             support::Window::pixels().repeat(3)
         );
+        let remote: zbus::zvariant::OwnedFd = portal
+            .call("OpenPipeWireRemote", &(&session, Dict::new()))
+            .await
+            .unwrap();
+        let receiver = support::video::Receiver::new(remote.into(), node);
+        receiver.expect((4, 2), &support::Window::pixels());
+        for (size, color) in [
+            ((7, 5), 0xff123456u32),
+            ((2, 3), 0xffabcdef),
+            ((6, 4), 0xff654321),
+        ] {
+            let pixels = vec![color.to_ne_bytes(); (size.0 * size.1) as usize].concat();
+            window.paint(size, &pixels);
+            receiver.expect((size.0 as u32, size.1 as u32), &pixels);
+        }
+        window.paint((4, 2), &support::Window::pixels());
+        receiver.expect((4, 2), &support::Window::pixels());
+        drop(receiver);
         let session_proxy = Proxy::new(
             &client,
             "org.freedesktop.portal.Desktop",
@@ -442,6 +478,7 @@ fn portal_selects_window_and_streams_pixels() {
         pending.call::<_, _, ()>("Close", &()).await.unwrap();
         closing.recv().await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 4);
+        response.store(3, Ordering::SeqCst);
         let waiting_close = selected_session(&portal, "waiting_close", 2).await;
         let _: OwnedObjectPath = portal
             .call("Start", &(&waiting_close, "", Dict::new()))
@@ -457,6 +494,7 @@ fn portal_selects_window_and_streams_pixels() {
         .await
         .unwrap();
         waiting_close.call::<_, _, ()>("Close", &()).await.unwrap();
+        close_reply.send(()).await.unwrap();
         closing.recv().await.unwrap();
 
         response.store(0, Ordering::SeqCst);
@@ -486,6 +524,31 @@ fn portal_selects_window_and_streams_pixels() {
             .await
             .expect("source removal closes the public portal session");
         wait_node_removed(streams[0].0);
+        let loss = selected_session(&portal, "pipewire_loss", 1).await;
+        let (code, _) = request(
+            &portal,
+            "Start",
+            Some(&loss),
+            Dict::new(),
+            "pipewire_loss_start",
+        )
+        .await;
+        assert_eq!(code, 0);
+        let loss = Proxy::new(
+            &client,
+            "org.freedesktop.portal.Desktop",
+            loss.as_str(),
+            "org.freedesktop.portal.Session",
+        )
+        .await
+        .unwrap();
+        let mut closed = loss.receive_signal("Closed").await.unwrap();
+        pipewire.0.kill().unwrap();
+        pipewire.0.wait().unwrap();
+        closed
+            .next()
+            .await
+            .expect("PipeWire loss closes the public portal session");
         drop(access);
     });
 }
