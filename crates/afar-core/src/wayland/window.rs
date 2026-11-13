@@ -75,6 +75,7 @@ pub struct Window {
     pub(super) foreign: Option<smithay::wayland::foreign_toplevel_list::ForeignToplevelHandle>,
     pub(super) management: Option<super::toplevel_management::Managed>,
     pub(super) visibility: super::minimize::Visibility,
+    pub(super) icon: Option<std::sync::Arc<super::WindowIcon>>,
 }
 
 impl Window {
@@ -524,6 +525,7 @@ impl XdgShellHandler for State {
                 foreign: None,
                 management: None,
                 visibility: Default::default(),
+                icon: None,
             },
         );
     }
@@ -535,6 +537,7 @@ impl XdgShellHandler for State {
             .get(&id)
             .is_some_and(|window| window.id.role == WindowRole::Native(native.xdg_toplevel().id()))
         {
+            self.clear_icon(native.wl_surface());
             self.remove_window(&id);
             self.refresh_pointer(smithay::backend::input::InputTime::now());
             self.output_update = true;

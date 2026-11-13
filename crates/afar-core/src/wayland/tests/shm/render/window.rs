@@ -39,6 +39,7 @@ mod screencopy;
 mod session_lock;
 mod shortcut_inhibit;
 mod suspension;
+mod toplevel_icon;
 mod toplevel_management;
 mod touch;
 mod transitions;

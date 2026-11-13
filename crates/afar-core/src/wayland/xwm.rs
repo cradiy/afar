@@ -260,6 +260,7 @@ impl XWaylandShellHandler for State {
                 foreign: None,
                 management: None,
                 visibility: Default::default(),
+                icon: None,
             },
         );
         // Either channel may arrive first. If this is the X11 notification after

@@ -12,7 +12,7 @@ license = "MIT"
 afar-protocols = { path = "crates/afar-protocols", default-features = false }
 clap = { version = "4.6.7", features = ["derive"] }
 calloop = { version = "0.14.5", features = ["signals"] }
-smithay = { git = "https://github.com/cradiy/smithay.git", rev = "4ef19e2a5ebcc29387c7ae450398891e90db22ff", default-features = false, features = ["wayland_frontend", "renderer_pixman", "backend_winit_wayland", "backend_drm", "backend_gbm", "backend_udev", "backend_session_libseat", "backend_libinput", "desktop", "xwayland"] }
+smithay = { git = "https://github.com/cradiy/smithay.git", rev = "b899aac326dd0be00027aadf965a61920499e0d6", default-features = false, features = ["wayland_frontend", "renderer_pixman", "backend_winit_wayland", "backend_drm", "backend_gbm", "backend_udev", "backend_session_libseat", "backend_libinput", "desktop", "xwayland"] }
 rustix = { version = "1.1.6", features = ["event", "fs", "net", "process", "time"] }
 xcursor = "0.3.11"
 kdl = { version = "6.7.1", default-features = false, features = ["span"] }

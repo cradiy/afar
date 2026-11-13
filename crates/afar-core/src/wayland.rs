@@ -87,6 +87,7 @@ mod size_constraints;
 mod source;
 mod suspension;
 mod syncobj;
+mod toplevel_icon;
 mod toplevel_management;
 mod touch;
 mod transition;
@@ -121,6 +122,7 @@ pub(crate) use session_lock::LockFrame;
 pub use size_constraints::WindowSizeConstraints;
 pub use source::{WaylandEvent, WaylandSource};
 pub use syncobj::ExplicitSyncCapabilities;
+pub use toplevel_icon::{IconImage, WindowIcon};
 pub use window::{Window, WindowId, WindowMapping};
 pub use window_mode::{WindowMode, WindowModeAction, WindowPending};
 pub use xwayland::{XWaylandEvent, XWaylandExit, XWaylandOptions, XWaylandStatus};
@@ -198,6 +200,7 @@ impl WaylandServer {
     /// Xdg-activation v1 grants single-use native activation from delivered input,
     /// expiring ten seconds after that input. Seat/output loss revokes these grants.
     /// KDE AppMenu manager v2 associates native surfaces with session-bus menu addresses.
+    /// Xdg-toplevel-icon v1 snapshots names and SHM pixels at assignment and applies them on commit.
     pub fn new() -> Result<Self, InitError> {
         Self::with_keyboard(XkbConfig::default())
     }
@@ -211,6 +214,7 @@ impl WaylandServer {
         let transport = transport::Transport::new(display.as_fd(), syncobj.poll.as_fd())
             .map_err(InitError::Io)?;
         let idle = idle::Idle::new(&display.handle()).map_err(InitError::Io)?;
+        let icons = toplevel_icon::Icons::new(&display.handle()).map_err(InitError::Io)?;
         transport.watch(idle.timer.as_fd()).map_err(InitError::Io)?;
         let commit_timing = commit_timing::Timing::new().map_err(InitError::Io)?;
         transport
@@ -297,6 +301,7 @@ impl WaylandServer {
             activation: activation::Activation::new(&display.handle()),
             input_serials: input_activity::InputSerials::default(),
             idle,
+            icons,
             capture: None,
             capture_dmabuf: None,
             screencopy: None,
@@ -457,6 +462,7 @@ impl WaylandServer {
             }
         }
         if !disconnected.is_empty() {
+            self.state.icons.retire(&disconnected);
             self.retire_output_clients(&disconnected);
         }
         self.resolve_acquires()?;
@@ -555,6 +561,7 @@ struct State {
     activation: activation::Activation,
     input_serials: input_activity::InputSerials,
     idle: idle::Idle,
+    icons: toplevel_icon::Icons,
     capture: Option<capture::Capture>,
     capture_dmabuf: Option<capture::CaptureDmabufCapabilities>,
     screencopy: Option<screencopy::Screencopy>,
@@ -648,6 +655,7 @@ impl CompositorHandler for State {
         self.commit_layer(surface);
         self.pointer_constraints.surface_committed(&surface.id());
         let mapping_changed = self.commit_window(surface);
+        self.commit_icon(surface);
         self.commit_resize(surface);
         self.commit_mode(surface);
         self.commit_owner_resize(surface);
