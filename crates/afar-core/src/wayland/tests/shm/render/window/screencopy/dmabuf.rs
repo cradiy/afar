@@ -14,7 +14,10 @@ use smithay::{
 };
 use std::{fs::OpenOptions, os::fd::OwnedFd};
 use wayland_protocols::ext::{
-    image_capture_source::v1::client::ext_output_image_capture_source_manager_v1 as sources,
+    image_capture_source::v1::client::{
+        ext_foreign_toplevel_image_capture_source_manager_v1 as toplevel_sources,
+        ext_output_image_capture_source_manager_v1 as sources,
+    },
     image_copy_capture::v1::client::{
         ext_image_copy_capture_frame_v1 as image, ext_image_copy_capture_manager_v1 as images,
         ext_image_copy_capture_session_v1 as session,
@@ -29,6 +32,7 @@ struct ExtGlobals {
     sources: Option<sources::ExtOutputImageCaptureSourceManagerV1>,
     manager: Option<images::ExtImageCopyCaptureManagerV1>,
     output: Option<wl_output::WlOutput>,
+    toplevel: Option<toplevel_sources::ExtForeignToplevelImageCaptureSourceManagerV1>,
 }
 type ExtGlobal = Arc<Mutex<ExtGlobals>>;
 #[derive(Default)]
@@ -61,6 +65,9 @@ impl Dispatch<wl_registry::WlRegistry, ExtGlobal> for Probe {
                 }
                 "ext_image_copy_capture_manager_v1" => {
                     globals.manager = Some(registry.bind(name, 1, queue, ()))
+                }
+                "ext_foreign_toplevel_image_capture_source_manager_v1" => {
+                    globals.toplevel = Some(registry.bind(name, 1, queue, ()))
                 }
                 "wl_output" => globals.output = Some(registry.bind(name, 4, queue, ())),
                 _ => (),
@@ -448,4 +455,269 @@ fn native_image_copy_dma_advertises_constraints_and_completes_after_parent_destr
         read(renderer, &mut dma),
         [0xff000000u32.to_ne_bytes(); 48].concat()
     );
+}
+
+#[test]
+#[ignore = "requires AFAR_TEST_RENDER_NODE; isolated window and output pixels through real GLES SHM and DMA-BUF captures"]
+fn native_toplevel_capture_isolates_cropped_subsurface_pixels_from_overlapping_windows_in_shm_and_dma()
+ {
+    use crate::wayland::tests::foreign_toplevel::Watcher;
+    use std::os::unix::fs::FileExt;
+    let (mut graphics, mut allocator) = allocator();
+    let renderer = graphics.renderer();
+    let mut server = server();
+    server.enable_output_capture();
+    let node = graphics_node(renderer);
+    server
+        .enable_dmabuf(crate::wayland::DmabufCapabilities::from_renderer(renderer, node).unwrap());
+    let capabilities = crate::wayland::CaptureDmabufCapabilities::from_renderer(renderer).unwrap();
+    let modifier = capabilities.format.modifier;
+    server.enable_capture_dmabuf(capabilities);
+    let mut app = TestClient::connect(&mut server);
+    let window = Native::new(&app);
+    let red = app.buffer(6, 4, wl_shm::Format::Argb8888);
+    write_pixels(&red.file, 0, &[0xffff0000; 24]);
+    window.xdg.set_window_geometry(1, 1, 4, 2);
+    window.map(&mut app, &mut server, &red);
+    let id = window.id(&server, &app);
+    server.place_window(&id, (31, 21).into());
+    let child = app.create_surface();
+    let sub = app.subsurface(&child, &window.surface);
+    sub.set_position(1, 1);
+    let blue = app.buffer(2, 2, wl_shm::Format::Argb8888);
+    write_pixels(&blue.file, 0, &[0xff0000ff; 4]);
+    blue.attach(&child);
+    child.commit();
+    window.surface.commit();
+    app.sync(&mut server);
+    let cover = Native::new(&app);
+    let white = app.buffer(8, 6, wl_shm::Format::Argb8888);
+    write_pixels(&white.file, 0, &[0xffffffff; 48]);
+    cover.map(&mut app, &mut server, &white);
+    let cover_id = cover.id(&server, &app);
+    server.place_window(&cover_id, (30, 20).into());
+    // A minimized window is absent from the output but retains its own capture content.
+    assert!(server.set_window_minimized(&id, true));
+    let mut peer = TestClient::connect(&mut server);
+    let globals = ExtGlobal::default();
+    peer.connection
+        .display()
+        .get_registry(&peer.queue.handle(), globals.clone());
+    let handles = Watcher::bind(&peer);
+    peer.sync(&mut server);
+    peer.sync(&mut server);
+    let globals = globals.lock().unwrap();
+    let source = globals.toplevel.as_ref().unwrap().create_source(
+        &handles.lock().unwrap().handles[0],
+        &peer.queue.handle(),
+        (),
+    );
+    let output = globals.sources.as_ref().unwrap().create_source(
+        globals.output.as_ref().unwrap(),
+        &peer.queue.handle(),
+        (),
+    );
+    let log = ExtLog::default();
+    let first = globals.manager.as_ref().unwrap().create_session(
+        &source,
+        images::Options::empty(),
+        &peer.queue.handle(),
+        log.clone(),
+    );
+    let second = globals.manager.as_ref().unwrap().create_session(
+        &source,
+        images::Options::PaintCursors,
+        &peer.queue.handle(),
+        log.clone(),
+    );
+    let output_session = globals.manager.as_ref().unwrap().create_session(
+        &output,
+        images::Options::empty(),
+        &peer.queue.handle(),
+        log.clone(),
+    );
+    drop(globals);
+    peer.sync(&mut server);
+    let shm = peer.buffer(4, 2, wl_shm::Format::Argb8888);
+    let output_shm = peer.buffer(8, 6, wl_shm::Format::Argb8888);
+    let mut dma = allocate(&mut allocator, (4, 2), modifier);
+    let dma_buffer = client_buffer(&mut peer, &mut server, renderer, &dma);
+    for (session, buffer, width, height) in [
+        (&first, &shm.proxy, 4, 2),
+        (&second, &dma_buffer, 4, 2),
+        (&output_session, &output_shm.proxy, 8, 6),
+    ] {
+        let frame = session.create_frame(&peer.queue.handle(), log.clone());
+        frame.attach_buffer(buffer);
+        frame.damage_buffer(0, 0, width, height);
+        frame.capture();
+    }
+    peer.sync(&mut server);
+    source.destroy();
+    first.destroy();
+    second.destroy();
+    peer.sync(&mut server);
+    let (mut capture, sync) = prepare(&mut server, renderer);
+    sync.wait().unwrap();
+    capture.gpu_ready();
+    assert!(
+        capture
+            .completed(&mut server, renderer, Duration::from_secs(10))
+            .is_none()
+    );
+    peer.sync(&mut server);
+    let expected = [
+        0xff0000ffu32,
+        0xff0000ff,
+        0xffff0000,
+        0xffff0000,
+        0xff0000ff,
+        0xff0000ff,
+        0xffff0000,
+        0xffff0000,
+    ]
+    .map(u32::to_ne_bytes)
+    .concat();
+    let mut actual = [0; 32];
+    shm.file.read_exact_at(&mut actual, 0).unwrap();
+    assert_eq!(actual.as_slice(), expected);
+    assert_eq!(read(renderer, &mut dma), expected);
+    let mut actual_output = [0; 192];
+    output_shm
+        .file
+        .read_exact_at(&mut actual_output, 0)
+        .unwrap();
+    assert_eq!(
+        actual_output.as_slice(),
+        [0xffffffffu32.to_ne_bytes(); 48].concat()
+    );
+    let log = log.lock().unwrap();
+    assert_eq!((log.ready, log.failed), (3, 0));
+}
+
+#[test]
+#[ignore = "requires AFAR_TEST_RENDER_NODE; real GLES pixels with named and client cursors on a translated output"]
+fn native_toplevel_capture_places_named_and_client_cursors_in_window_coordinates() {
+    use crate::wayland::{SceneElement, tests::foreign_toplevel::Watcher};
+    use smithay::backend::renderer::element::{
+        Kind,
+        memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
+    };
+    use std::os::unix::fs::FileExt;
+    let (mut graphics, _allocator) = allocator();
+    let renderer = graphics.renderer();
+    for client_cursor in [false, true] {
+        let mut server = server();
+        server.enable_output_capture();
+        let mut app = TestClient::connect(&mut server);
+        let window = Native::new(&app);
+        let red = app.buffer(6, 4, wl_shm::Format::Argb8888);
+        write_pixels(&red.file, 0, &[0xffff0000; 24]);
+        window.xdg.set_window_geometry(1, 1, 4, 2);
+        window.map(&mut app, &mut server, &red);
+        let id = window.id(&server, &app);
+        server.place_window(&id, (31, 21).into());
+        let (pointer, _) = super::super::pointer::bind(&mut app, &mut server);
+        server.pointer_motion((32., 22.).into(), smithay::backend::input::InputTime::now());
+        app.sync(&mut server);
+        let yellow = 0xffffff00u32.to_ne_bytes();
+        let memory = MemoryRenderBuffer::from_slice(
+            &yellow,
+            Fourcc::Argb8888,
+            (1, 1),
+            1,
+            Transform::Normal,
+            None,
+        );
+        let named = SceneElement::Cursor(
+            MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                (2., 2.),
+                &memory,
+                None,
+                None,
+                None,
+                Kind::Cursor,
+            )
+            .unwrap(),
+        );
+        let surface = app.create_surface();
+        let cursor_image = app.buffer(1, 1, wl_shm::Format::Argb8888);
+        if client_cursor {
+            write_pixels(&cursor_image.file, 0, &[0xffffff00]);
+            pointer.set_cursor(
+                server.state.pointer.last_enter().unwrap().into(),
+                Some(&surface),
+                0,
+                0,
+            );
+            cursor_image.attach(&surface);
+            surface.commit();
+            app.sync(&mut server);
+        }
+        let mut peer = TestClient::connect(&mut server);
+        let globals = ExtGlobal::default();
+        peer.connection
+            .display()
+            .get_registry(&peer.queue.handle(), globals.clone());
+        let handles = Watcher::bind(&peer);
+        peer.sync(&mut server);
+        peer.sync(&mut server);
+        let globals = globals.lock().unwrap();
+        let source = globals.toplevel.as_ref().unwrap().create_source(
+            &handles.lock().unwrap().handles[0],
+            &peer.queue.handle(),
+            (),
+        );
+        let log = ExtLog::default();
+        let mut buffers = Vec::new();
+        for options in [images::Options::empty(), images::Options::PaintCursors] {
+            let session = globals.manager.as_ref().unwrap().create_session(
+                &source,
+                options,
+                &peer.queue.handle(),
+                log.clone(),
+            );
+            let buffer = peer.buffer(4, 2, wl_shm::Format::Argb8888);
+            let frame = session.create_frame(&peer.queue.handle(), log.clone());
+            frame.attach_buffer(&buffer.proxy);
+            frame.damage_buffer(0, 0, 4, 2);
+            frame.capture();
+            buffers.push(buffer);
+        }
+        drop(globals);
+        peer.sync(&mut server);
+        let mut sync = SyncPoint::signaled();
+        let mut capture = OutputCapture::prepare(
+            &mut server,
+            renderer,
+            Color32F::new(0., 0., 0., 1.),
+            (!client_cursor).then_some(&named),
+            &mut sync,
+        )
+        .unwrap();
+        sync.wait().unwrap();
+        capture.gpu_ready();
+        assert!(
+            capture
+                .completed(&mut server, renderer, Duration::from_secs(10))
+                .is_none()
+        );
+        peer.sync(&mut server);
+        for (index, buffer) in buffers.iter().enumerate() {
+            let mut actual = [0; 32];
+            buffer.file.read_exact_at(&mut actual, 0).unwrap();
+            let mut expected = [0xffff0000u32; 8];
+            if index == 1 {
+                expected[5] = 0xffffff00;
+            }
+            assert_eq!(
+                actual.as_slice(),
+                expected.map(u32::to_ne_bytes).concat(),
+                "client cursor={client_cursor}, paint={index}"
+            );
+        }
+        let log = log.lock().unwrap();
+        assert_eq!((log.ready, log.failed), (2, 0));
+    }
 }

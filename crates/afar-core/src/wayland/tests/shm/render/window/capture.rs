@@ -2,6 +2,7 @@ use super::*;
 use std::{os::unix::fs::FileExt, time::Duration};
 use wayland_protocols::ext::{
     image_capture_source::v1::client::{
+        ext_foreign_toplevel_image_capture_source_manager_v1 as toplevel_sources,
         ext_image_capture_source_v1 as source,
         ext_output_image_capture_source_manager_v1 as sources,
     },
@@ -11,11 +12,14 @@ use wayland_protocols::ext::{
     },
 };
 
+mod toplevel;
+
 #[derive(Default)]
 struct Globals {
     source: Option<sources::ExtOutputImageCaptureSourceManagerV1>,
     manager: Option<manager::ExtImageCopyCaptureManagerV1>,
     output: Option<wayland_client::protocol::wl_output::WlOutput>,
+    toplevel: Option<toplevel_sources::ExtForeignToplevelImageCaptureSourceManagerV1>,
 }
 type Global = Arc<Mutex<Globals>>;
 #[derive(Default)]
@@ -48,6 +52,9 @@ impl Dispatch<wl_registry::WlRegistry, Global> for Probe {
                 "ext_image_copy_capture_manager_v1" => {
                     global.manager = Some(r.bind(name, 1, q, ()))
                 }
+                "ext_foreign_toplevel_image_capture_source_manager_v1" => {
+                    global.toplevel = Some(r.bind(name, 1, q, ()))
+                }
                 "wl_output" => global.output = Some(r.bind(name, 4, q, ())),
                 _ => (),
             }
@@ -55,6 +62,7 @@ impl Dispatch<wl_registry::WlRegistry, Global> for Probe {
     }
 }
 delegate_noop!(Probe: sources::ExtOutputImageCaptureSourceManagerV1);
+delegate_noop!(Probe: toplevel_sources::ExtForeignToplevelImageCaptureSourceManagerV1);
 delegate_noop!(Probe: manager::ExtImageCopyCaptureManagerV1);
 delegate_noop!(Probe: source::ExtImageCaptureSourceV1);
 impl Dispatch<session::ExtImageCopyCaptureSessionV1, Log> for Probe {

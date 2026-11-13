@@ -5,6 +5,7 @@ use smithay::{
         allocator::{Fourcc, dmabuf::Dmabuf},
         renderer::{
             Bind, Color32F, ExportMem, Offscreen, Renderer,
+            element::utils::{Relocate, RelocateRenderElement},
             gles::{Capability, GlesMapping, GlesRenderer, GlesTexture},
             sync::SyncPoint,
         },
@@ -15,7 +16,7 @@ use smithay::{
 
 use crate::{
     composition::{OutputCompositor, OutputGeometry},
-    wayland::{CaptureRequest, SceneElement, WaylandServer},
+    wayland::{CaptureRequest, OutputConfiguration, SceneElement, WaylandServer, WindowMapping},
 };
 
 mod dmabuf;
@@ -29,16 +30,22 @@ pub(super) fn enable_dma(renderer: &mut GlesRenderer, server: &mut WaylandServer
 
 struct Image {
     cursor: bool,
+    window: Option<WindowMapping>,
     target: GlesTexture,
     elements: Vec<SceneElement<GlesRenderer>>,
     mapping: Option<GlesMapping>,
+}
+
+struct CaptureScene {
+    configuration: OutputConfiguration,
+    window: Option<WindowMapping>,
+    cursor: bool,
 }
 
 pub struct OutputCapture {
     requests: Vec<Copy>,
     images: Vec<Image>,
     failure: Option<String>,
-    configuration: crate::wayland::OutputConfiguration,
 }
 
 struct Copy {
@@ -85,7 +92,6 @@ impl OutputCapture {
         if requests.is_empty() {
             return None;
         }
-        let configuration = requests[0].configuration();
         server.check_capture_renderer(renderer.context_id().erased());
         let mut capture = Self {
             requests: requests
@@ -98,17 +104,31 @@ impl OutputCapture {
                 .collect(),
             images: Vec::new(),
             failure: None,
-            configuration,
         };
-        for paint_cursor in [false, true] {
-            if !capture
-                .requests
+        for index in 0..capture.requests.len() {
+            let request = &capture.requests[index].request;
+            let paint_cursor = request.paint_cursor();
+            let window = request.window().cloned();
+            let configuration = request.configuration();
+            if capture
+                .images
                 .iter()
-                .any(|copy| copy.request.paint_cursor() == paint_cursor)
+                .any(|image| image.cursor == paint_cursor && image.window == window)
             {
                 continue;
             }
-            let result = capture.render_image(server, renderer, clear, paint_cursor, cursor, sync);
+            let result = capture.render_image(
+                server,
+                renderer,
+                clear,
+                CaptureScene {
+                    configuration,
+                    window,
+                    cursor: paint_cursor,
+                },
+                cursor,
+                sync,
+            );
             if let Err(error) = result {
                 capture.failure = Some(error);
                 break;
@@ -125,7 +145,10 @@ impl OutputCapture {
                 let image = capture
                     .images
                     .iter()
-                    .find(|image| image.cursor == copy.request.paint_cursor())
+                    .find(|image| {
+                        image.cursor == copy.request.paint_cursor()
+                            && image.window.as_ref() == copy.request.window()
+                    })
                     .unwrap();
                 if let Err(error) =
                     dmabuf::copy(renderer, dma, &image.target, copy.request.region(), sync)
@@ -142,19 +165,36 @@ impl OutputCapture {
         server: &WaylandServer,
         renderer: &mut GlesRenderer,
         clear: Color32F,
-        paint_cursor: bool,
+        scene: CaptureScene,
         cursor: Option<&SceneElement<GlesRenderer>>,
         sync: &mut SyncPoint,
     ) -> Result<(), String> {
-        let configuration = self.configuration;
-        let elements = server
-            .scene_render_elements_with_cursor(
+        let CaptureScene {
+            configuration,
+            window,
+            cursor: paint_cursor,
+        } = scene;
+        let elements = if let Some(window) = &window {
+            server.window_capture_elements(renderer, window, configuration, paint_cursor)
+        } else {
+            server.scene_render_elements_with_cursor(
                 renderer,
                 configuration.location,
                 configuration.scale.into(),
                 paint_cursor,
             )
-            .map_err(|error| error.to_string())?;
+        }
+        .map_err(|error| error.to_string())?;
+        let cursor_offset = if let Some(window) = &window {
+            server.window_capture_cursor_offset(window, configuration)
+        } else {
+            Some((0, 0).into())
+        };
+        let clear = if window.is_some() {
+            Color32F::TRANSPARENT
+        } else {
+            clear
+        };
         let target = renderer
             .create_buffer(
                 Fourcc::Argb8888,
@@ -163,6 +203,7 @@ impl OutputCapture {
             .map_err(|error| error.to_string())?;
         self.images.push(Image {
             cursor: paint_cursor,
+            window,
             target,
             elements,
             mapping: None,
@@ -176,9 +217,19 @@ impl OutputCapture {
             scale: configuration.scale.into(),
             transform: Transform::Normal,
         });
-        let mut elements: Vec<_> = image.elements.iter().collect();
-        if paint_cursor && let Some(cursor) = cursor {
-            elements.insert(0, cursor);
+        let mut elements: Vec<_> = image
+            .elements
+            .iter()
+            .map(|element| RelocateRenderElement::from_element(element, (0, 0), Relocate::Relative))
+            .collect();
+        if paint_cursor
+            && let Some(cursor) = cursor
+            && let Some(offset) = cursor_offset
+        {
+            elements.insert(
+                0,
+                RelocateRenderElement::from_element(cursor, offset, Relocate::Relative),
+            );
         }
         match composition.render(renderer, &mut target, 0, &elements, clear) {
             Ok(rendered) => *sync = rendered.sync,
@@ -193,11 +244,11 @@ impl OutputCapture {
                 return Err(error.to_string());
             }
         }
-        if self
-            .requests
-            .iter()
-            .any(|copy| copy.dma.is_none() && copy.request.paint_cursor() == paint_cursor)
-        {
+        if self.requests.iter().any(|copy| {
+            copy.dma.is_none()
+                && copy.request.paint_cursor() == paint_cursor
+                && copy.request.window() == image.window.as_ref()
+        }) {
             image.mapping = Some(
                 renderer
                     .copy_framebuffer(
@@ -240,6 +291,7 @@ impl OutputCapture {
                 let mapping = image.mapping.as_ref()?;
                 Some((
                     image.cursor,
+                    image.window.as_ref(),
                     Transform::Normal,
                     renderer
                         .map_texture(mapping)
@@ -262,9 +314,11 @@ impl OutputCapture {
                 server.complete_output_capture_gpu(request, stamp);
                 continue;
             }
-            let (_, transform, pixels) = mappings
+            let (_, _, transform, pixels) = mappings
                 .iter()
-                .find(|(cursor, _, _)| *cursor == request.paint_cursor())
+                .find(|(cursor, window, _, _)| {
+                    *cursor == request.paint_cursor() && *window == request.window()
+                })
                 .unwrap();
             match pixels {
                 Ok(pixels) => {
