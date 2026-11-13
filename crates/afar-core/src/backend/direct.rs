@@ -206,6 +206,17 @@ impl DirectOutput {
             matches!(self.phase, Phase::Idle),
             "one admitted scene owns the output"
         );
+        if let Some(configuration) = server.output_configuration() {
+            assert_eq!(
+                configuration.size, self.geometry.size,
+                "scanout dimensions change through output reconfiguration"
+            );
+            let scale = configuration.scale.into();
+            if self.geometry.scale != scale {
+                self.geometry.scale = scale;
+                self.output.configure_composition(self.geometry);
+            }
+        }
         let mut target = match self.output.acquire(kms) {
             Ok(target) => target,
             Err(error) => {

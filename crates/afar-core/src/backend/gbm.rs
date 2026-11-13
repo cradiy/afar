@@ -316,6 +316,11 @@ impl GbmOutput {
         })
     }
 
+    pub(super) fn configure_composition(&mut self, geometry: OutputGeometry) {
+        self.composition.configure(geometry);
+        self.swapchain.reset_buffer_ages();
+    }
+
     pub fn invalidate(&mut self) {
         self.composition.invalidate();
         self.swapchain.reset_buffer_ages();

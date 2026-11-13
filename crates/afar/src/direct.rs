@@ -118,6 +118,7 @@ pub(super) fn run(
     let cursor = NativeCursor::load()?;
     let mut server = WaylandServer::new()?;
     server.initialize_background_effects();
+    server.enable_output_management();
     server.enable_motion();
     let mut observations = crate::control::Observations::new(&mut server, control.publisher());
     server.enable_toplevel_drag();
@@ -468,14 +469,14 @@ impl Session {
             self.observations
                 .begin(request, server, &mut self.policy, &configuration)?
         };
-        let result = match processed {
+        match processed {
             crate::control::Processed::Snapshot(snapshot) => {
                 return Ok(crate::control::Response::Immediate(snapshot));
             }
             crate::control::Processed::Spawn(argv) => {
                 return Ok(crate::control::Response::Spawn(argv));
             }
-            crate::control::Processed::Mutation(result) => result,
+            crate::control::Processed::Mutation(_) | crate::control::Processed::OutputScale(_) => {}
         };
         let output = server.take_output_update();
         if let Err(error) = self.update(server, false, output) {
@@ -490,9 +491,12 @@ impl Session {
             self.fail(error.into());
             return Err(afar_control::Failure::new("internal_error", message));
         }
-        self.observations
-            .finish(result)
-            .map(crate::control::Response::Immediate)
+        match processed {
+            crate::control::Processed::Mutation(result) => self.observations.finish(result),
+            crate::control::Processed::OutputScale(reply) => reply,
+            _ => unreachable!("non-mutating requests returned before settling output state"),
+        }
+        .map(crate::control::Response::Immediate)
     }
 
     fn close(&mut self) {

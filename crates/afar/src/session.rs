@@ -77,6 +77,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
     } = configuration;
     let mut server = WaylandServer::new()?;
     server.initialize_background_effects();
+    server.enable_output_management();
     server.enable_motion();
     let mut observations = crate::control::Observations::new(&mut server, control.publisher());
     server.enable_toplevel_drag();
@@ -111,6 +112,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
             location: (0, 0).into(),
         },
     );
+    policy.configure_output_scale(source.server_mut())?;
     match output.dmabuf_capabilities() {
         Ok(capabilities) => {
             source.server_mut().enable_dmabuf(capabilities);
@@ -382,14 +384,14 @@ impl Session {
             self.observations
                 .begin(request, server, &mut self.policy, &configuration)?
         };
-        let result = match processed {
+        match processed {
             crate::control::Processed::Snapshot(snapshot) => {
                 return Ok(crate::control::Response::Immediate(snapshot));
             }
             crate::control::Processed::Spawn(argv) => {
                 return Ok(crate::control::Response::Spawn(argv));
             }
-            crate::control::Processed::Mutation(result) => result,
+            crate::control::Processed::Mutation(_) | crate::control::Processed::OutputScale(_) => {}
         };
         let settle = (|| -> Result<()> {
             if server.take_placement_update() {
@@ -417,9 +419,12 @@ impl Session {
             self.fail(error.into());
             return Err(afar_control::Failure::new("internal_error", message));
         }
-        self.observations
-            .finish(result)
-            .map(crate::control::Response::Immediate)
+        match processed {
+            crate::control::Processed::Mutation(result) => self.observations.finish(result),
+            crate::control::Processed::OutputScale(reply) => reply,
+            _ => unreachable!("non-mutating requests returned before settling output state"),
+        }
+        .map(crate::control::Response::Immediate)
     }
 
     fn redraw(&mut self) {
@@ -478,7 +483,9 @@ impl Session {
                 }
                 _ => false,
             };
-            let geometry = self.output.geometry();
+            let scale = server
+                .output_configuration()
+                .map_or(self.output.host_scale(), |output| output.scale);
             server.handle_keyboard_event(&event);
             let commands = match self.policy.dispatch_shortcuts(server) {
                 Ok(changed) => changed,
@@ -492,7 +499,7 @@ impl Session {
                 return;
             }
             if !consumed {
-                server.handle_pointer_event(&event, (0, 0).into(), geometry.scale);
+                server.handle_pointer_event(&event, (0, 0).into(), scale.into());
             }
             server.handle_output_event(&event, (0, 0).into());
             if commands
@@ -547,7 +554,12 @@ impl Session {
         let source = self.wayland.clone();
         let mut source = source.as_source_mut();
         let server = source.server_mut();
-        let scale = self.output.geometry().scale;
+        let scale = server
+            .output_configuration()
+            .expect("nested renderer has a published output")
+            .scale;
+        self.output.set_scale(Some(scale));
+        let scale = scale.into();
         let animating = server.advance_motion(std::time::Instant::now());
         if animating {
             let _ = self.schedule.request_update();

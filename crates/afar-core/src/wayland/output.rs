@@ -104,6 +104,7 @@ pub(super) struct SceneOutput {
     pub(super) configuration: OutputConfiguration,
     trees: HashMap<ObjectId, HashMap<ObjectId, bool>>,
     dynamic_mode: bool,
+    pub(super) scaling: super::output_scale::Scaling,
 }
 
 impl WaylandServer {
@@ -171,7 +172,11 @@ impl WaylandServer {
             "retire the previous output before publishing its replacement"
         );
         self.state.pointer_bounds_dirty = self.state.pointer_present;
-        self.install_output(description, configuration);
+        self.install_output(
+            description,
+            configuration,
+            super::output_scale::Scaling::new(configuration.scale),
+        );
         true
     }
 
@@ -179,6 +184,7 @@ impl WaylandServer {
         &mut self,
         description: OutputDescription,
         configuration: OutputConfiguration,
+        scaling: super::output_scale::Scaling,
     ) {
         let output = Output::new_with_description(
             description.name,
@@ -227,9 +233,10 @@ impl WaylandServer {
             configuration,
             trees: HashMap::new(),
             dynamic_mode,
+            scaling,
         });
         self.state.output_power.installed();
-        self.refresh_output_configuration();
+        self.state.refresh_output_configuration();
     }
 
     /// Replaces a continuously connected output's advertised instance and
@@ -238,91 +245,43 @@ impl WaylandServer {
     pub fn replace_output(
         &mut self,
         description: OutputDescription,
-        configuration: OutputConfiguration,
+        mut configuration: OutputConfiguration,
     ) -> bool {
         validate_configuration(configuration);
         if self.state.output.is_none() || !self.accepting_clients {
             return false;
         }
+        let previous_output = self.state.output.as_ref().unwrap();
+        let mut scaling = if previous_output.output.name() == description.name {
+            previous_output.scaling
+        } else {
+            super::output_scale::Scaling::new(configuration.scale)
+        };
+        scaling.natural = configuration.scale;
+        configuration.scale = scaling.value();
         self.state
             .prepare_output_input(self.output_configuration().unwrap(), configuration);
         let previous = self.state.output.take().unwrap();
         self.state.output_power.retire_controls();
         previous.output.leave_all();
         self.retire_output_global(previous.global);
-        self.install_output(description, configuration);
+        self.install_output(description, configuration, scaling);
         true
     }
 
     /// Updates an existing output. A missing output or no-op emits no events.
     /// The owner supplies a positive mode and finite positive isotropic scale.
     /// Shutdown is terminal.
-    pub fn configure_output(&mut self, configuration: OutputConfiguration) -> bool {
+    pub fn configure_output(&mut self, mut configuration: OutputConfiguration) -> bool {
         validate_configuration(configuration);
         if !self.accepting_clients {
             return false;
         }
-        let Some(previous) = self.output_configuration() else {
-            return false;
-        };
-        if previous == configuration {
-            return false;
+        if let Some(output) = &mut self.state.output {
+            output.scaling.natural = configuration.scale;
+            configuration.scale = output.scaling.value();
         }
-        self.state.prepare_output_input(previous, configuration);
-        self.state.finish_motion();
-        let output = self.state.output.as_mut().unwrap();
-        let mode = (previous.mode() != configuration.mode()).then(|| configuration.mode());
-        if let Some(mode) = mode {
-            if output.dynamic_mode {
-                output.output.delete_mode(previous.mode());
-                output.output.set_preferred(mode);
-            } else {
-                assert!(
-                    output.output.modes().contains(&mode),
-                    "selected mode must be advertised by the connector"
-                );
-            }
-        }
-        output.output.change_current_state(
-            mode,
-            None,
-            (previous.scale != configuration.scale)
-                .then_some(Scale::Fractional(configuration.scale)),
-            (previous.location != configuration.location).then_some(configuration.location),
-        );
-        output.configuration = configuration;
-        self.refresh_output_configuration();
-        true
-    }
-
-    fn refresh_output_configuration(&mut self) {
-        self.state.observe_output();
-        self.state.arrange_layers();
-        self.state.configure_lock_surface();
-        self.state.refresh_surface_scales();
-        self.state.reconfigure_window_modes();
-        self.state.refresh_all_popups();
-        self.state.refresh_input_popup();
-        // Reconfiguration affects every tree; ordinary input only revisits its affected tree.
-        let roots: Vec<_> = self
-            .state
-            .windows
-            .values()
-            .map(|window| window.surface().clone())
-            .collect();
-        for root in roots {
-            self.state.refresh_output_tree(&root);
-        }
-        self.state.cursor_output_dirty = true;
-        self.state.refresh_cursor_output();
-        self.state.refresh_drag_icon_output();
-        self.state
-            .refresh_pointer(smithay::backend::input::InputTime::now());
-        self.state.output_update = true;
-        self.state.placement_update = true;
-        self.state.refresh_managed_outputs();
-        self.state.refresh_window_suspensions();
-        self.state.refresh_output_captures();
+        self.state.configure_output_effective(configuration)
     }
 
     /// Retires output membership and the global. Constrained windows return to
@@ -354,6 +313,7 @@ impl WaylandServer {
             .refresh_pointer(smithay::backend::input::InputTime::now());
         self.state.output_update = true;
         self.state.placement_update = true;
+        self.state.refresh_output_management();
         true
     }
 
@@ -567,5 +527,73 @@ impl OutputHandler for State {
         {
             self.refresh_managed_outputs();
         }
+    }
+}
+
+impl State {
+    pub(super) fn configure_output_effective(
+        &mut self,
+        configuration: OutputConfiguration,
+    ) -> bool {
+        let Some(previous) = self.output.as_ref().map(|output| output.configuration) else {
+            return false;
+        };
+        if previous == configuration {
+            return false;
+        }
+        self.prepare_output_input(previous, configuration);
+        self.finish_motion();
+        let output = self.output.as_mut().unwrap();
+        let mode = (previous.mode() != configuration.mode()).then(|| configuration.mode());
+        if let Some(mode) = mode {
+            if output.dynamic_mode {
+                output.output.delete_mode(previous.mode());
+                output.output.set_preferred(mode);
+            } else {
+                assert!(
+                    output.output.modes().contains(&mode),
+                    "selected mode must be advertised by the connector"
+                );
+            }
+        }
+        output.output.change_current_state(
+            mode,
+            None,
+            (previous.scale != configuration.scale)
+                .then_some(Scale::Fractional(configuration.scale)),
+            (previous.location != configuration.location).then_some(configuration.location),
+        );
+        output.configuration = configuration;
+        self.refresh_output_configuration();
+        true
+    }
+
+    pub(super) fn refresh_output_configuration(&mut self) {
+        self.observe_output();
+        self.arrange_layers();
+        self.configure_lock_surface();
+        self.refresh_surface_scales();
+        self.reconfigure_window_modes();
+        self.refresh_all_popups();
+        self.refresh_input_popup();
+        // Reconfiguration affects every tree; ordinary input only revisits its affected tree.
+        let roots: Vec<_> = self
+            .windows
+            .values()
+            .map(|window| window.surface().clone())
+            .collect();
+        for root in roots {
+            self.refresh_output_tree(&root);
+        }
+        self.cursor_output_dirty = true;
+        self.refresh_cursor_output();
+        self.refresh_drag_icon_output();
+        self.refresh_pointer(smithay::backend::input::InputTime::now());
+        self.output_update = true;
+        self.placement_update = true;
+        self.refresh_managed_outputs();
+        self.refresh_window_suspensions();
+        self.refresh_output_captures();
+        self.refresh_output_management();
     }
 }

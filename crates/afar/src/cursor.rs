@@ -17,7 +17,7 @@ use smithay::{
         },
     },
     input::pointer::CursorIcon,
-    utils::Transform,
+    utils::{Logical, Point, Transform},
 };
 
 use crate::Result;
@@ -189,7 +189,15 @@ impl NativeCursor {
             )
         };
         let frame = &frames[index];
-        let location = (position.x - frame.hotspot.0, position.y - frame.hotspot.1);
+        let scale = server
+            .output_configuration()
+            .expect("visible cursor belongs to a configured output")
+            .scale;
+        let location = Point::<f64, Logical>::from((
+            position.x - frame.hotspot.0,
+            position.y - frame.hotspot.1,
+        ))
+        .to_physical(scale);
         Ok((
             Some(MemoryRenderBufferRenderElement::from_buffer(
                 renderer,

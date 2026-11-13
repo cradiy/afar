@@ -6,7 +6,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use afar_core::wayland::{Animations, Appearance, KeyboardWindowOperation, WindowModeAction};
+use afar_core::wayland::{
+    Animations, Appearance, KeyboardWindowOperation, OutputScale, WindowModeAction,
+};
 use kdl::{KdlDocument, KdlNode, KdlValue};
 use smithay::{
     input::keyboard::ModifiersState,
@@ -92,6 +94,7 @@ pub(crate) struct Padding {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Settings {
     pub startup: std::sync::Arc<[std::sync::Arc<[String]>]>,
+    pub output_scales: BTreeMap<String, OutputScale>,
     pub animations: Animations,
     pub appearance: Appearance,
     pub bindings: BTreeMap<Chord, Action>,
@@ -174,6 +177,7 @@ impl Settings {
             .unwrap();
         let mut settings = Self {
             startup: Default::default(),
+            output_scales: BTreeMap::new(),
             animations: reader
                 .animations(document.get("animations").unwrap(), Animations::default())
                 .unwrap(),
@@ -245,8 +249,39 @@ impl Settings {
         })?;
         let reader = Reader { path, source };
         let mut startup = Vec::new();
+        let mut output_scales = BTreeMap::new();
         let mut sections = HashSet::new();
         for node in document.nodes() {
+            if node.name().value() == "output" {
+                reader.shape(node, 1, &[], true)?;
+                let name = node
+                    .get(0)
+                    .and_then(KdlValue::as_string)
+                    .filter(|name| !name.is_empty() && !name.contains('\0'))
+                    .ok_or_else(|| {
+                        reader.error(node, "expected a nonempty output name without NUL")
+                    })?;
+                let children = reader.children(node)?;
+                if children.nodes().len() != 1 || children.nodes()[0].name().value() != "scale" {
+                    return reader.fail(node, "output requires exactly one scale setting");
+                }
+                let scale_node = &children.nodes()[0];
+                reader.shape(scale_node, 1, &[], false)?;
+                let value = scale_node
+                    .get(0)
+                    .and_then(|value| {
+                        value
+                            .as_float()
+                            .or_else(|| value.as_integer().map(|value| value as f64))
+                    })
+                    .ok_or_else(|| reader.error(scale_node, "scale must be a number"))?;
+                let scale = OutputScale::new(value)
+                    .map_err(|error| reader.error(scale_node, error.to_string()))?;
+                if output_scales.insert(name.to_owned(), scale).is_some() {
+                    return reader.fail(node, "duplicate output name");
+                }
+                continue;
+            }
             if node.name().value() == "spawn-at-startup" {
                 startup.push(reader.spawn(node)?);
                 continue;
@@ -419,6 +454,7 @@ impl Settings {
             }
         }
         self.startup = startup.into();
+        self.output_scales = output_scales;
         Ok(())
     }
 

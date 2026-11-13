@@ -56,6 +56,7 @@ pub struct NestedOutput {
     graphics: WinitGraphicsBackend<GlesRenderer>,
     composition: OutputCompositor,
     rendered_geometry: OutputGeometry,
+    scale_override: Option<f64>,
 }
 
 /// A submitted frame is not proof of host presentation. The caller keeps its
@@ -119,6 +120,7 @@ impl NestedOutput {
                 graphics,
                 composition: OutputCompositor::new(geometry),
                 rendered_geometry: geometry,
+                scale_override: None,
             },
             events,
         ))
@@ -144,9 +146,26 @@ impl NestedOutput {
         self.graphics.window()
     }
 
-    /// Reads the host's current physical target and logical-to-physical scale.
+    /// Current physical target with the compositor's selected logical scale.
     pub fn geometry(&self) -> OutputGeometry {
-        output_geometry(&self.graphics)
+        let mut geometry = output_geometry(&self.graphics);
+        if let Some(scale) = self.scale_override {
+            geometry.scale = scale.into();
+        }
+        geometry
+    }
+
+    /// Host density is the default when the owner has no explicit scale.
+    pub fn host_scale(&self) -> f64 {
+        self.graphics.scale_factor()
+    }
+
+    /// The owner validates scale before changing client-visible output state.
+    /// Composition history is replaced on the next admitted frame, preserving
+    /// any scene still retained by an outstanding GPU completion.
+    pub fn set_scale(&mut self, scale: Option<f64>) {
+        assert!(scale.is_none_or(|scale| scale.is_finite() && scale > 0.));
+        self.scale_override = scale;
     }
 
     /// Requires a full repaint after target contents are discarded.
@@ -183,7 +202,7 @@ impl NestedOutput {
                 let resumed = schedule.resume();
                 let geometry = OutputGeometry {
                     size: *size,
-                    scale: (*scale_factor).into(),
+                    scale: self.scale_override.unwrap_or(*scale_factor).into(),
                     ..self.rendered_geometry
                 };
                 if geometry != self.rendered_geometry {

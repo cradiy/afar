@@ -80,6 +80,7 @@ impl Startup {
 pub(crate) enum Processed {
     Snapshot(Value),
     Mutation(Result<OperationOutcome, Failure>),
+    OutputScale(Reply),
     Spawn(std::sync::Arc<[String]>),
 }
 
@@ -91,6 +92,7 @@ pub(crate) enum Response {
 struct ConfigurationCandidate {
     id: u64,
     deferred_from: Option<u64>,
+    path: Option<PathBuf>,
     responder: Option<Responder>,
 }
 
@@ -302,6 +304,7 @@ impl Observations {
         self.candidate = Some(ConfigurationCandidate {
             id: candidate,
             deferred_from: None,
+            path: None,
             responder,
         });
     }
@@ -318,15 +321,27 @@ impl Observations {
                 self.configuration_requested(candidate, policy, None);
                 policy.discard_pending_configuration();
             }
-            Event::Prepared(candidate, prepared) => {
+            Event::Prepared {
+                candidate,
+                path,
+                result: prepared,
+            } => {
+                self.candidate
+                    .as_mut()
+                    .expect("prepared candidate was admitted")
+                    .path = Some(path);
                 assert_eq!(
                     self.candidate.as_ref().map(|candidate| candidate.id),
                     Some(candidate)
                 );
-                let completion = match prepared {
+                let completion = match *prepared {
                     Ok(Some(settings)) => {
                         let applied = policy.offer_configuration(server, settings)?;
-                        if policy.configuration_deferred() {
+                        if let Some(error) = policy.take_configuration_rejection() {
+                            Some(ConfigurationCompletion::Rejected(
+                                self.output_configuration_error(error),
+                            ))
+                        } else if policy.configuration_deferred() {
                             self.candidate.as_mut().unwrap().deferred_from =
                                 Some(policy.configuration_revision());
                             None
@@ -358,6 +373,20 @@ impl Observations {
         Ok(())
     }
 
+    fn output_configuration_error(&self, error: afar_core::wayland::OutputScaleError) -> Failure {
+        let path = self
+            .candidate
+            .as_ref()
+            .and_then(|candidate| candidate.path.as_ref())
+            .expect("output validation follows configuration preparation");
+        invalid_configuration(crate::config::Error {
+            path: path.clone(),
+            line: 1,
+            column: 1,
+            message: error.to_string(),
+        })
+    }
+
     fn finish_deferred_configuration(&mut self, policy: &DesktopPolicy) {
         if let Some(before) = self
             .candidate
@@ -366,7 +395,9 @@ impl Observations {
             && !policy.configuration_deferred()
         {
             self.configuration_finished(
-                if policy.configuration_revision() != before {
+                if let Some(error) = policy.take_configuration_rejection() {
+                    ConfigurationCompletion::Rejected(self.output_configuration_error(error))
+                } else if policy.configuration_revision() != before {
                     ConfigurationCompletion::Applied
                 } else {
                     ConfigurationCompletion::Unchanged
@@ -410,6 +441,11 @@ impl Observations {
         policy: &mut DesktopPolicy,
         reload: &ReloadSource,
     ) -> Result<Processed, Failure> {
+        if request.method == "output.set_scale" {
+            self.sync(server, policy, reload)
+                .map_err(|error| Failure::new("internal_error", error.to_string()))?;
+            return Ok(Processed::OutputScale(set_output_scale(server, request)));
+        }
         let invocation = match request.method.as_str() {
             "state.get" | "events.subscribe" => {
                 if !request.params.is_empty() {
@@ -508,4 +544,37 @@ pub(crate) fn invalid_configuration(error: crate::config::Error) -> Failure {
 
 fn configuration_result(candidate: u64, outcome: &str, revision: u64) -> Value {
     json!({"candidate":candidate.to_string(),"outcome":outcome,"configuration_revision":revision.to_string()})
+}
+
+fn set_output_scale(server: &mut WaylandServer, request: Request) -> Reply {
+    let invalid = |message| Failure::new("invalid_params", message);
+    if request.params.len() != 2 {
+        return Err(invalid("Expected only name and scale"));
+    }
+    let name = request
+        .params
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty() && !name.contains('\0'))
+        .ok_or_else(|| invalid("Output name must be a nonempty string without NUL"))?;
+    let value = request
+        .params
+        .get("scale")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| invalid("Scale must be a number"))?;
+    let scale = afar_core::wayland::OutputScale::new(value)
+        .map_err(|error| Failure::new("invalid_params", error.to_string()))?;
+    let scale = server.set_output_scale(name, scale).map_err(|error| {
+        use afar_core::wayland::OutputScaleError::*;
+        Failure::new(
+            match error {
+                NotFound => "not_found",
+                Locked => "locked",
+                Inactive => "inactive",
+                Invalid | TooLarge => "invalid_params",
+            },
+            error.to_string(),
+        )
+    })?;
+    Ok(json!({"name":name,"scale":scale}))
 }

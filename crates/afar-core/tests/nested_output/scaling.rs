@@ -171,7 +171,12 @@ pub(super) fn check(
         dispatcher
             .as_source_mut()
             .server_mut()
-            .configure_output(OutputConfiguration { scale, ..previous });
+            .set_output_scale(
+                "afar-nested-0",
+                afar_core::wayland::OutputScale::new(scale).unwrap(),
+            )
+            .unwrap();
+        runtime.output.set_scale(Some(scale));
         sync(loop_, runtime, &mut client);
         assert_eq!(std::mem::take(&mut client.probe.scaling.events), [wire]);
         let side_i32 = side as i32;
@@ -256,6 +261,23 @@ pub(super) fn check(
         surface.commit();
         sync(loop_, runtime, &mut client);
         pixels(runtime, dispatcher, scale, side, 0xff0000ff);
+        let elements = dispatcher
+            .as_source_ref()
+            .server()
+            .scene_render_elements(runtime.output.renderer(), (17, 19).into(), scale.into())
+            .unwrap();
+        let frame = render_scene(runtime, &elements, Color32F::new(0., 0., 0., 1.));
+        assert!(
+            frame.submitted,
+            "scale change must repaint the physical target"
+        );
+        let elements = retire_scene(loop_, runtime, frame.sync, elements);
+        drop(settle_output(
+            loop_,
+            runtime,
+            elements,
+            Color32F::new(0., 0., 0., 1.),
+        ));
         buffer.destroy();
     }
     fractional.destroy();
@@ -268,11 +290,17 @@ pub(super) fn check(
         .as_source_mut()
         .server_mut()
         .configure_output(previous);
-    dispatcher
-        .as_source_mut()
-        .server_mut()
-        .place_window(restore, old_location);
+    {
+        let mut source = dispatcher.as_source_mut();
+        let server = source.server_mut();
+        server
+            .configure_output_scale(Some(afar_core::wayland::OutputScale::new(1.).unwrap()))
+            .unwrap();
+        server.configure_output_scale(None).unwrap();
+        server.place_window(restore, old_location);
+    }
+    runtime.output.set_scale(None);
     println!(
-        "passed: 1.25/1.5/1.75 native fractional-scale events, cropped GLES pixels, viewport-only commits, physical bounds and logical pointer coordinates"
+        "passed: 1.25/1.5/1.75 runtime output scales, fractional-scale events, cropped GLES pixels and damage settling, viewport-only commits, physical bounds and logical pointer coordinates"
     );
 }

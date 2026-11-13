@@ -1,0 +1,630 @@
+use super::{
+    ClientState, ObjectId, OutputConfiguration, OutputScale, Resource, State, WaylandServer,
+};
+use smithay::{
+    output::{Mode, WeakOutput},
+    reexports::{
+        wayland_protocols_wlr::output_management::v1::server::{
+            zwlr_output_configuration_head_v1 as head_config,
+            zwlr_output_configuration_v1 as config, zwlr_output_head_v1 as head,
+            zwlr_output_manager_v1 as manager, zwlr_output_mode_v1 as mode,
+        },
+        wayland_server::{
+            Client, DataInit, DisplayHandle, New, WEnum,
+            backend::{ClientId, GlobalId},
+            protocol::wl_output,
+        },
+    },
+    utils::SERIAL_COUNTER,
+    wayland::{Dispatch2, GlobalDispatch2},
+};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, Weak},
+};
+
+#[derive(Clone, PartialEq)]
+struct Snapshot {
+    identity: WeakOutput,
+    name: String,
+    description: String,
+    physical: (i32, i32),
+    modes: Vec<Mode>,
+    preferred: Option<Mode>,
+    configuration: OutputConfiguration,
+}
+impl Snapshot {
+    fn read(state: &State) -> Option<Self> {
+        let output = state.output.as_ref()?;
+        let physical = output.output.physical_properties().size;
+        Some(Self {
+            identity: output.output.downgrade(),
+            name: output.output.name(),
+            description: output.output.description(),
+            physical: (physical.w, physical.h),
+            modes: output.output.modes(),
+            preferred: output.output.preferred_mode(),
+            configuration: output.configuration,
+        })
+    }
+}
+struct AdvertisedHead {
+    resource: head::ZwlrOutputHeadV1,
+    identity: WeakOutput,
+    modes: Vec<(Mode, bool, mode::ZwlrOutputModeV1)>,
+}
+struct Peer {
+    manager: manager::ZwlrOutputManagerV1,
+    head: Option<AdvertisedHead>,
+}
+pub(super) struct Management {
+    _global: GlobalId,
+    display: DisplayHandle,
+    serial: u32,
+    current: Option<Snapshot>,
+    peers: HashMap<ObjectId, Peer>,
+}
+
+pub(super) struct Manager;
+pub(super) struct Head {
+    identity: WeakOutput,
+}
+pub(super) struct OutputMode {
+    identity: WeakOutput,
+    value: Mode,
+}
+pub(super) struct Configuration {
+    transaction: Arc<Mutex<Transaction>>,
+}
+struct Transaction {
+    serial: u32,
+    identity: Option<WeakOutput>,
+    used: bool,
+    selected: Option<Selected>,
+    children: Vec<head_config::ZwlrOutputConfigurationHeadV1>,
+}
+struct Selected {
+    identity: WeakOutput,
+    enabled: bool,
+    properties: Arc<Mutex<Properties>>,
+}
+#[derive(Default)]
+struct Properties {
+    mode: Option<ModeRequest>,
+    position: Option<(i32, i32)>,
+    transform: Option<wl_output::Transform>,
+    scale: Option<f64>,
+}
+enum ModeRequest {
+    Advertised(Mode),
+    Custom(i32, i32, i32),
+}
+pub(super) struct ConfigurationHead {
+    transaction: Weak<Mutex<Transaction>>,
+    configuration: config::ZwlrOutputConfigurationV1,
+    properties: Arc<Mutex<Properties>>,
+    identity: WeakOutput,
+}
+
+fn destroy<R: Resource>(resource: &R) {
+    if let Some(handle) = resource.handle().upgrade() {
+        let _ = handle.destroy_object::<State>(&resource.id());
+    }
+}
+impl AdvertisedHead {
+    fn finish(self) {
+        for (_, _, mode) in self.modes {
+            mode.finished();
+            destroy(&mode);
+        }
+        self.resource.finished();
+        destroy(&self.resource);
+    }
+    fn update(&mut self, current: &Snapshot, previous: Option<&Snapshot>, display: &DisplayHandle) {
+        self.modes.retain(|(value, preferred, resource)| {
+            if current.modes.contains(value) && *preferred == (current.preferred == Some(*value)) {
+                true
+            } else {
+                resource.finished();
+                destroy(resource);
+                false
+            }
+        });
+        let Some(client) = self.resource.client() else {
+            return;
+        };
+        for value in &current.modes {
+            if self.modes.iter().any(|(mode, _, _)| mode == value) {
+                continue;
+            }
+            let Ok(resource) = client.create_resource::<mode::ZwlrOutputModeV1, _, State>(
+                display,
+                1,
+                OutputMode {
+                    identity: self.identity.clone(),
+                    value: *value,
+                },
+            ) else {
+                return;
+            };
+            self.resource.mode(&resource);
+            resource.size(value.size.w, value.size.h);
+            if value.refresh > 0 {
+                resource.refresh(value.refresh);
+            }
+            let preferred = current.preferred == Some(*value);
+            if preferred {
+                resource.preferred();
+            }
+            self.modes.push((*value, preferred, resource));
+        }
+        if previous.is_none() {
+            self.resource.enabled(1);
+            self.resource.transform(wl_output::Transform::Normal);
+        }
+        if previous.is_none_or(|old| {
+            old.configuration.size != current.configuration.size
+                || old.configuration.refresh_millihertz != current.configuration.refresh_millihertz
+                || old.preferred != current.preferred
+        }) {
+            let (_, _, mode) = self
+                .modes
+                .iter()
+                .find(|(mode, _, _)| {
+                    mode.size == current.configuration.size
+                        && mode.refresh == current.configuration.refresh_millihertz
+                })
+                .expect("current output mode was advertised");
+            self.resource.current_mode(mode);
+        }
+        if previous.is_none_or(|old| old.configuration.location != current.configuration.location) {
+            self.resource.position(
+                current.configuration.location.x,
+                current.configuration.location.y,
+            );
+        }
+        if previous.is_none_or(|old| old.configuration.scale != current.configuration.scale) {
+            self.resource.scale(current.configuration.scale);
+        }
+    }
+}
+impl Peer {
+    fn update(
+        &mut self,
+        current: Option<&Snapshot>,
+        previous: Option<&Snapshot>,
+        display: &DisplayHandle,
+    ) {
+        if self
+            .head
+            .as_ref()
+            .is_some_and(|head| current.is_none_or(|current| current.identity != head.identity))
+        {
+            self.head.take().unwrap().finish();
+        }
+        let Some(current) = current else { return };
+        let fresh = self.head.is_none();
+        if fresh {
+            let Some(client) = self.manager.client() else {
+                return;
+            };
+            let Ok(resource) = client.create_resource::<head::ZwlrOutputHeadV1, _, State>(
+                display,
+                1,
+                Head {
+                    identity: current.identity.clone(),
+                },
+            ) else {
+                return;
+            };
+            self.manager.head(&resource);
+            resource.name(current.name.clone());
+            resource.description(current.description.clone());
+            if current.physical.0 > 0 && current.physical.1 > 0 {
+                resource.physical_size(current.physical.0, current.physical.1);
+            }
+            self.head = Some(AdvertisedHead {
+                resource,
+                identity: current.identity.clone(),
+                modes: Vec::new(),
+            });
+        }
+        self.head
+            .as_mut()
+            .unwrap()
+            .update(current, if fresh { None } else { previous }, display);
+    }
+    fn finish(self) {
+        if let Some(head) = self.head {
+            head.finish();
+        }
+    }
+}
+
+impl WaylandServer {
+    /// Standard output-management v1 exposes the active head and tests/applies
+    /// scale changes. Changes to other output properties are rejected atomically.
+    pub fn enable_output_management(&mut self) {
+        assert!(self.state.output_management.is_none());
+        let display = self.display.handle();
+        self.state.output_management = Some(Management {
+            _global: display.create_global::<State, manager::ZwlrOutputManagerV1, _>(1, Manager),
+            display,
+            serial: SERIAL_COUNTER.next_serial().into(),
+            current: None,
+            peers: HashMap::new(),
+        });
+        self.state.refresh_output_management();
+    }
+}
+impl State {
+    pub(super) fn refresh_output_management(&mut self) {
+        if self.output_management.is_none() {
+            return;
+        }
+        let current = Snapshot::read(self);
+        let management = self.output_management.as_mut().unwrap();
+        if management.current == current {
+            return;
+        }
+        management.serial = SERIAL_COUNTER.next_serial().into();
+        for peer in management.peers.values_mut() {
+            peer.update(
+                current.as_ref(),
+                management.current.as_ref(),
+                &management.display,
+            );
+            peer.manager.done(management.serial);
+        }
+        management.current = current;
+    }
+}
+
+impl GlobalDispatch2<manager::ZwlrOutputManagerV1, State> for Manager {
+    fn can_view(&self, client: &Client) -> bool {
+        ClientState::is_native(client)
+    }
+    fn bind(
+        &self,
+        state: &mut State,
+        _: &DisplayHandle,
+        _: &Client,
+        resource: New<manager::ZwlrOutputManagerV1>,
+        data: &mut DataInit<'_, State>,
+    ) {
+        let resource = data.init(resource, Manager);
+        let management = state.output_management.as_mut().unwrap();
+        let mut peer = Peer {
+            manager: resource.clone(),
+            head: None,
+        };
+        peer.update(management.current.as_ref(), None, &management.display);
+        resource.done(management.serial);
+        management.peers.insert(resource.id(), peer);
+    }
+}
+impl Dispatch2<manager::ZwlrOutputManagerV1, State> for Manager {
+    fn request(
+        &self,
+        state: &mut State,
+        _: &Client,
+        resource: &manager::ZwlrOutputManagerV1,
+        request: manager::Request,
+        _: &DisplayHandle,
+        data: &mut DataInit<'_, State>,
+    ) {
+        match request {
+            manager::Request::CreateConfiguration { id, serial } => {
+                let identity = state
+                    .output
+                    .as_ref()
+                    .map(|output| output.output.downgrade());
+                data.init(
+                    id,
+                    Configuration {
+                        transaction: Arc::new(Mutex::new(Transaction {
+                            serial,
+                            identity,
+                            used: false,
+                            selected: None,
+                            children: Vec::new(),
+                        })),
+                    },
+                );
+            }
+            manager::Request::Stop => {
+                if let Some(peer) = state
+                    .output_management
+                    .as_mut()
+                    .unwrap()
+                    .peers
+                    .remove(&resource.id())
+                {
+                    peer.finish();
+                }
+                resource.finished();
+            }
+            _ => unreachable!(),
+        }
+    }
+    fn destroyed(&self, state: &mut State, _: ClientId, resource: &manager::ZwlrOutputManagerV1) {
+        if let Some(peer) = state
+            .output_management
+            .as_mut()
+            .unwrap()
+            .peers
+            .remove(&resource.id())
+        {
+            peer.finish();
+        }
+    }
+}
+impl Dispatch2<head::ZwlrOutputHeadV1, State> for Head {
+    fn request(
+        &self,
+        _: &mut State,
+        _: &Client,
+        _: &head::ZwlrOutputHeadV1,
+        _: head::Request,
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, State>,
+    ) {
+        unreachable!("head v1 has no requests")
+    }
+}
+impl Dispatch2<mode::ZwlrOutputModeV1, State> for OutputMode {
+    fn request(
+        &self,
+        _: &mut State,
+        _: &Client,
+        _: &mode::ZwlrOutputModeV1,
+        _: mode::Request,
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, State>,
+    ) {
+        unreachable!("mode v1 has no requests")
+    }
+}
+impl Dispatch2<config::ZwlrOutputConfigurationV1, State> for Configuration {
+    fn request(
+        &self,
+        state: &mut State,
+        _: &Client,
+        resource: &config::ZwlrOutputConfigurationV1,
+        request: config::Request,
+        _: &DisplayHandle,
+        data: &mut DataInit<'_, State>,
+    ) {
+        if matches!(request, config::Request::Destroy) {
+            return;
+        }
+        let mut transaction = self.transaction.lock().unwrap();
+        if transaction.used && !matches!(request, config::Request::EnableHead { .. }) {
+            resource.post_error(
+                config::Error::AlreadyUsed,
+                "configuration was already applied or tested",
+            );
+            return;
+        }
+        match request {
+            config::Request::EnableHead { id, head } => {
+                let properties = Arc::new(Mutex::new(Properties::default()));
+                let identity = head
+                    .data::<Head>()
+                    .expect("head belongs to this protocol")
+                    .identity
+                    .clone();
+                let child = data.init(
+                    id,
+                    ConfigurationHead {
+                        transaction: Arc::downgrade(&self.transaction),
+                        configuration: resource.clone(),
+                        properties: properties.clone(),
+                        identity: identity.clone(),
+                    },
+                );
+                transaction.children.push(child);
+                if transaction.used {
+                    resource.post_error(
+                        config::Error::AlreadyUsed,
+                        "configuration was already applied or tested",
+                    );
+                    return;
+                }
+
+                if transaction.selected.is_some() {
+                    resource.post_error(
+                        config::Error::AlreadyConfiguredHead,
+                        "head was already configured",
+                    );
+                    return;
+                }
+                transaction.selected = Some(Selected {
+                    identity,
+                    enabled: true,
+                    properties,
+                });
+            }
+            config::Request::DisableHead { head } => {
+                if transaction.selected.is_some() {
+                    resource.post_error(
+                        config::Error::AlreadyConfiguredHead,
+                        "head was already configured",
+                    );
+                    return;
+                }
+                transaction.selected = Some(Selected {
+                    identity: head.data::<Head>().unwrap().identity.clone(),
+                    enabled: false,
+                    properties: Arc::new(Mutex::new(Properties::default())),
+                });
+            }
+            config::Request::Apply | config::Request::Test => {
+                transaction.used = true;
+                let current = state.output_management.as_ref().unwrap();
+                let identity = state
+                    .output
+                    .as_ref()
+                    .map(|output| output.output.downgrade());
+                if current.serial != transaction.serial || identity != transaction.identity {
+                    resource.cancelled();
+                    return;
+                }
+                if identity.is_some() && transaction.selected.is_none() {
+                    resource.post_error(
+                        config::Error::UnconfiguredHead,
+                        "the output head was omitted",
+                    );
+                    return;
+                }
+                let Some(selected) = &transaction.selected else {
+                    resource.succeeded();
+                    return;
+                };
+                if Some(&selected.identity) != identity.as_ref() {
+                    resource.cancelled();
+                    return;
+                }
+                if !selected.enabled {
+                    resource.failed();
+                    return;
+                }
+                let output = state.output.as_ref().unwrap();
+                let properties = selected.properties.lock().unwrap();
+                let configuration = output.configuration;
+                let mode_ok = match properties.mode {
+                    None => true,
+                    Some(ModeRequest::Advertised(mode)) => {
+                        mode.size == configuration.size
+                            && mode.refresh == configuration.refresh_millihertz
+                    }
+                    Some(ModeRequest::Custom(w, h, refresh)) => {
+                        w == configuration.size.w
+                            && h == configuration.size.h
+                            && (refresh == 0 || refresh == configuration.refresh_millihertz)
+                    }
+                };
+                if !mode_ok
+                    || properties.position.is_some_and(|position| {
+                        position != (configuration.location.x, configuration.location.y)
+                    })
+                    || properties
+                        .transform
+                        .is_some_and(|transform| transform != wl_output::Transform::Normal)
+                {
+                    resource.failed();
+                    return;
+                }
+                let Some(value) = properties.scale else {
+                    resource.succeeded();
+                    return;
+                };
+                let Ok(scale) = OutputScale::new(value) else {
+                    resource.failed();
+                    return;
+                };
+                let name = output.output.name();
+                if state.check_output_scale(&name, scale).is_err() {
+                    resource.failed();
+                    return;
+                }
+                if matches!(request, config::Request::Apply)
+                    && state.set_output_scale(&name, scale).is_err()
+                {
+                    unreachable!("scale validation and application are synchronous");
+                }
+                resource.succeeded();
+            }
+            _ => unreachable!(),
+        }
+    }
+    fn destroyed(&self, _: &mut State, _: ClientId, _: &config::ZwlrOutputConfigurationV1) {
+        for child in self.transaction.lock().unwrap().children.drain(..) {
+            destroy(&child);
+        }
+    }
+}
+impl Dispatch2<head_config::ZwlrOutputConfigurationHeadV1, State> for ConfigurationHead {
+    fn request(
+        &self,
+        _: &mut State,
+        _: &Client,
+        resource: &head_config::ZwlrOutputConfigurationHeadV1,
+        request: head_config::Request,
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, State>,
+    ) {
+        let Some(transaction) = self.transaction.upgrade() else {
+            return;
+        };
+        let transaction = transaction.lock().unwrap();
+        if transaction.used {
+            self.configuration.post_error(
+                config::Error::AlreadyUsed,
+                "configuration was already applied or tested",
+            );
+            return;
+        }
+        let mut properties = self.properties.lock().unwrap();
+        let already_set = match &request {
+            head_config::Request::SetMode { .. } | head_config::Request::SetCustomMode { .. } => {
+                properties.mode.is_some()
+            }
+            head_config::Request::SetPosition { .. } => properties.position.is_some(),
+            head_config::Request::SetTransform { .. } => properties.transform.is_some(),
+            head_config::Request::SetScale { .. } => properties.scale.is_some(),
+            _ => unreachable!(),
+        };
+        if already_set {
+            resource.post_error(
+                head_config::Error::AlreadySet,
+                "head property was already set",
+            );
+            return;
+        }
+        match request {
+            head_config::Request::SetMode { mode } => {
+                let mode = mode.data::<OutputMode>().unwrap();
+                if mode.identity != self.identity {
+                    resource.post_error(
+                        head_config::Error::InvalidMode,
+                        "mode does not belong to this head",
+                    );
+                    return;
+                }
+                properties.mode = Some(ModeRequest::Advertised(mode.value));
+            }
+            head_config::Request::SetCustomMode {
+                width,
+                height,
+                refresh,
+            } => {
+                if width <= 0 || height <= 0 || refresh < 0 {
+                    resource
+                        .post_error(head_config::Error::InvalidCustomMode, "invalid custom mode");
+                    return;
+                }
+                properties.mode = Some(ModeRequest::Custom(width, height, refresh));
+            }
+            head_config::Request::SetPosition { x, y } => properties.position = Some((x, y)),
+            head_config::Request::SetTransform { transform } => {
+                let WEnum::Value(transform) = transform else {
+                    resource.post_error(
+                        head_config::Error::InvalidTransform,
+                        "invalid output transform",
+                    );
+                    return;
+                };
+                properties.transform = Some(transform);
+            }
+            head_config::Request::SetScale { scale } => {
+                if scale <= 0. {
+                    resource.post_error(head_config::Error::InvalidScale, "scale must be positive");
+                    return;
+                }
+                properties.scale = Some(scale);
+            }
+            _ => unreachable!(),
+        }
+    }
+}

@@ -439,6 +439,7 @@ impl Session {
             }
         }
         drop(graphics);
+        self.policy.configure_output_scale(server)?;
         self.activate_input(server);
         if server.output_configuration().is_some() {
             self.launcher.as_source_mut().ready()?;

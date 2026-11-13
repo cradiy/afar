@@ -43,6 +43,7 @@ use wayland_protocols::{
 use super::*;
 
 mod foreign_toplevel;
+mod output_management;
 mod toplevel_management;
 
 struct TestClient {

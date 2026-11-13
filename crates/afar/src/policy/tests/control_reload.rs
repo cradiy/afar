@@ -93,6 +93,14 @@ impl Harness {
                         &reload.as_source_ref(),
                     )? {
                         crate::control::Processed::Snapshot(snapshot) => Ok(snapshot),
+                        crate::control::Processed::OutputScale(reply) => {
+                            owner.policy.reconcile_windows(&mut owner.server, true);
+                            owner
+                                .observations
+                                .sync(&mut owner.server, &owner.policy, &reload.as_source_ref())
+                                .unwrap();
+                            reply
+                        }
                         _ => panic!("unexpected window command"),
                     }
                 })();
@@ -484,5 +492,189 @@ fn saved_animation_settings_retime_live_windows_and_invalid_speed_preserves_the_
             .owner
             .server
             .advance_motion(Instant::now() + Duration::from_secs(10))
+    );
+}
+
+#[test]
+fn scale_ipc_and_reload_share_output_state_and_preserve_only_unchanged_overrides() {
+    let mut harness = Harness::new();
+    output(&mut harness.owner.server, (1200, 900), 1.25);
+    let mut writer = harness.writer("output \"afar-nested-0\" { scale 1.5; }");
+    harness.run(|socket| {
+        let mut client = ControlClient::connect(&socket).unwrap();
+        assert_eq!(reload(&mut client).0.unwrap()["outcome"], "applied");
+        let reply = client.call("output.set_scale", json!({"name":"afar-nested-0","scale":1.999})).unwrap();
+        assert_eq!(reply, json!({"name":"afar-nested-0","scale":2.}));
+        let snapshot = client.call("state.get", json!({})).unwrap();
+        assert_eq!(snapshot["output"]["scale"], 2.);
+        for (params, code) in [
+            (json!({"name":"unknown","scale":1.}), "not_found"),
+            (json!({"name":"afar-nested-0","scale":0.}), "invalid_params"),
+            (json!({"name":"afar-nested-0","scale":0.001}), "invalid_params"),
+            (json!({"name":"afar-nested-0","scale":1000.}), "invalid_params"),
+            (json!({"name":"afar-nested-0","scale":"1.5"}), "invalid_params"),
+            (json!({"name":"afar-nested-0","scale":1.5,"target":"focused"}), "invalid_params"),
+        ] {
+            assert!(matches!(client.call("output.set_scale", params), Err(ClientError::Server(error)) if error.code == code));
+        }
+    });
+    // A host scale notification changes the natural fallback, never the runtime override.
+    output(&mut harness.owner.server, (1200, 900), 1.75);
+    for (contents, expected) in [
+        (
+            "output \"afar-nested-0\" { scale 1.5; }\nkeyboard { operation { fine-step 7; } }",
+            2.,
+        ),
+        ("output \"afar-nested-0\" { scale 1.25; }", 1.25),
+        ("", 1.75),
+    ] {
+        writer.set_len(0).unwrap();
+        writer.seek(SeekFrom::Start(0)).unwrap();
+        write!(writer, "{contents}\nlayout {{ default \"floating\"; }}\n").unwrap();
+        harness.run(|socket| {
+            let mut client = ControlClient::connect(&socket).unwrap();
+            assert_eq!(reload(&mut client).0.unwrap()["outcome"], "applied");
+        });
+        assert_eq!(
+            harness.owner.server.output_configuration().unwrap().scale,
+            expected
+        );
+    }
+    // Output removal retires the override, even if the next output has the same name.
+    harness.run(|socket| {
+        let mut client = ControlClient::connect(&socket).unwrap();
+        client
+            .call(
+                "output.set_scale",
+                json!({"name":"afar-nested-0","scale":2.}),
+            )
+            .unwrap();
+    });
+    harness.owner.server.remove_output();
+    output(&mut harness.owner.server, (1200, 900), 1.);
+    harness
+        .owner
+        .policy
+        .configure_output_scale(&mut harness.owner.server)
+        .unwrap();
+    assert_eq!(
+        harness.owner.server.output_configuration().unwrap().scale,
+        1.
+    );
+}
+
+#[test]
+fn invalid_scale_reload_is_atomic_and_deferred_validation_reports_the_selected_path() {
+    let mut harness = Harness::new();
+    output(&mut harness.owner.server, (1200, 900), 1.);
+    let revision = harness.owner.policy.configuration_revision();
+    let mut writer = harness.writer(
+        "output \"afar-nested-0\" { scale 1000; }\nkeyboard { operation { fine-step 7; } }",
+    );
+    let path = harness.path.clone();
+    harness.run(move |socket| {
+        let mut client = ControlClient::connect(&socket).unwrap();
+        let (reply, _) = reload(&mut client);
+        let Err(ClientError::Server(error)) = reply else {
+            panic!("invalid output scale accepted")
+        };
+        assert_eq!(error.code, "invalid_config");
+        assert_eq!(
+            error.data.unwrap(),
+            json!({"path":path,"line":1,"column":1})
+        );
+    });
+    assert_eq!(harness.owner.policy.configuration_revision(), revision);
+    assert_eq!(harness.owner.policy.settings.borrow().steps.fine, 1);
+    assert_eq!(
+        harness.owner.server.output_configuration().unwrap().scale,
+        1.
+    );
+    writer.set_len(0).unwrap();
+    writer.seek(SeekFrom::Start(0)).unwrap();
+    writer
+        .write_all(b"output \"afar-nested-0\" { scale 2; }\nlayout { default \"floating\"; }")
+        .unwrap();
+    harness.owner.server.set_input_active(false);
+    let (mut client, candidate) = harness.run(|socket| {
+        let mut client = ControlClient::connect(&socket).unwrap();
+        client.subscribe().unwrap();
+        let denied = client.call_with_events(
+            "output.set_scale",
+            json!({"name":"afar-nested-0","scale":1.5}),
+            |_| Ok(()),
+        );
+        assert!(
+            matches!(&denied, Err(ClientError::Server(error)) if error.code == "inactive"),
+            "{denied:?}"
+        );
+        let reply = reload(&mut client).0.unwrap();
+        assert_eq!(reply["outcome"], "deferred");
+        (client, reply["candidate"].clone())
+    });
+    // The candidate was valid when read; the output shrinks before it can apply.
+    output(&mut harness.owner.server, (1, 1), 1.);
+    harness.owner.server.set_input_active(true);
+    harness
+        .owner
+        .policy
+        .dispatch_shortcuts(&mut harness.owner.server)
+        .unwrap();
+    harness
+        .owner
+        .policy
+        .reconcile_windows(&mut harness.owner.server, true);
+    harness.sync();
+    harness.run(move |_| {
+        let mut changes = Vec::new();
+        client
+            .call_with_events("state.get", json!({}), |event| {
+                changes.extend(event.changes);
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            changes
+                .iter()
+                .any(|change| change["type"] == "configuration.finished"
+                    && change["candidate"] == candidate
+                    && change["outcome"] == "rejected"
+                    && change["error"]["code"] == "invalid_config")
+        );
+    });
+    assert_eq!(harness.owner.policy.configuration_revision(), revision);
+    assert_eq!(
+        harness.owner.server.output_configuration().unwrap().scale,
+        1.
+    );
+}
+
+#[test]
+fn scale_ipc_is_blocked_by_a_real_wayland_session_lock() {
+    let mut harness = Harness::new();
+    harness.owner.server.enable_session_lock();
+    output(&mut harness.owner.server, (800, 600), 1.);
+    let mut wayland = Client::new(&mut harness.owner.server);
+    let global = super::spawn::LockGlobal::default();
+    let _registry = wayland
+        .connection
+        .display()
+        .get_registry(&wayland.queue.handle(), global.clone());
+    wayland.sync(&mut harness.owner.server);
+    let _lock = global
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .lock(&wayland.queue.handle(), ());
+    wayland.sync(&mut harness.owner.server);
+    assert!(harness.owner.server.session_locked());
+    harness.run(|socket| {
+        let mut client = ControlClient::connect(&socket).unwrap();
+        assert!(matches!(client.call("output.set_scale", json!({"name":"afar-nested-0","scale":1.5})), Err(ClientError::Server(error)) if error.code == "locked"));
+    });
+    assert_eq!(
+        harness.owner.server.output_configuration().unwrap().scale,
+        1.
     );
 }

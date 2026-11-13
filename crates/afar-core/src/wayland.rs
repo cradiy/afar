@@ -67,7 +67,9 @@ mod motion;
 mod observation;
 mod operation;
 mod output;
+mod output_management;
 mod output_power;
+mod output_scale;
 mod owner_resize;
 mod physical_input;
 mod pointer;
@@ -106,6 +108,7 @@ pub use motion::Animations;
 pub use observation::{DesktopChanges, WindowChange};
 pub use operation::{OperationError, OperationOutcome, WindowOperation};
 pub use output::{OutputConfiguration, OutputDescription, OutputModeSet};
+pub use output_scale::{OutputScale, OutputScaleError};
 pub use pointer::CursorImage;
 pub use popup::{Popup, PopupId};
 pub use presentation::ScenePresentation;
@@ -272,6 +275,7 @@ impl WaylandServer {
             >(&display.handle()),
             output: None,
             output_power: output_power::Power::default(),
+            output_management: None,
             cursor_output_dirty: false,
             surfaces: HashMap::new(),
             windows: HashMap::new(),
@@ -577,6 +581,7 @@ struct State {
     _cursor_shape: CursorShapeManagerState,
     output: Option<output::SceneOutput>,
     output_power: output_power::Power,
+    output_management: Option<output_management::Management>,
     _viewporter: smithay::wayland::viewporter::ViewporterState,
     _fractional_scale: smithay::wayland::fractional_scale::FractionalScaleManagerState,
     cursor_output_dirty: bool,

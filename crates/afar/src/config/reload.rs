@@ -36,7 +36,11 @@ enum Prepared {
 
 pub(crate) enum Event {
     Requested(u64),
-    Prepared(u64, Preparation),
+    Prepared {
+        candidate: u64,
+        path: PathBuf,
+        result: Box<Preparation>,
+    },
     WatchFailed(io::Error),
     WorkerStopped(io::Error),
 }
@@ -345,6 +349,7 @@ impl EventSource for ReloadSource {
         let mut closed = false;
         let preparing = &mut self.preparing;
         let checks = &mut self.checks;
+        let path = self.selection.path.clone();
         let reloading = &mut self.reloading;
         self.results
             .as_mut()
@@ -354,7 +359,14 @@ impl EventSource for ReloadSource {
                     if prepared == generation =>
                 {
                     *preparing = false;
-                    if let Err(error) = callback(Event::Prepared(prepared, settings), &mut ()) {
+                    if let Err(error) = callback(
+                        Event::Prepared {
+                            candidate: prepared,
+                            path: path.clone(),
+                            result: Box::new(settings),
+                        },
+                        &mut (),
+                    ) {
                         result = Err(error);
                     }
                 }
@@ -362,9 +374,14 @@ impl EventSource for ReloadSource {
                     assert!(reloading.remove(&prepared));
                     if prepared == generation {
                         *preparing = false;
-                        if let Err(error) =
-                            callback(Event::Prepared(prepared, settings.map(Some)), &mut ())
-                        {
+                        if let Err(error) = callback(
+                            Event::Prepared {
+                                candidate: prepared,
+                                path: path.clone(),
+                                result: Box::new(settings.map(Some)),
+                            },
+                            &mut (),
+                        ) {
                             result = Err(error);
                         }
                     }

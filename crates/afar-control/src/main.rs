@@ -29,6 +29,10 @@ enum Command {
         #[command(subcommand)]
         operation: ConfigCommand,
     },
+    Output {
+        #[command(subcommand)]
+        operation: OutputCommand,
+    },
     Shortcuts {
         #[command(subcommand)]
         operation: ShortcutCommand,
@@ -46,6 +50,16 @@ enum Command {
 enum ConfigCommand {
     Check,
     Reload,
+}
+
+#[derive(Subcommand)]
+enum OutputCommand {
+    Scale {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        scale: f64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -92,6 +106,17 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Command::Config {
             operation: ConfigCommand::Reload,
         } => println!("{}", client.call("config.reload", serde_json::json!({}))?),
+        Command::Output {
+            operation: OutputCommand::Scale { name, scale },
+        } => {
+            println!(
+                "{}",
+                client.call(
+                    "output.set_scale",
+                    afar_control::json!({"name":name,"scale":scale})
+                )?
+            );
+        }
         Command::Shortcuts {
             operation: ShortcutCommand::Check { trigger },
         } => {

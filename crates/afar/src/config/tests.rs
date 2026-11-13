@@ -184,3 +184,38 @@ spawn-at-startup "input-method" ""
         );
     }
 }
+
+#[test]
+fn output_rules_are_exact_repeated_and_reject_ambiguous_or_unrepresentable_scales() {
+    let settings = Settings::parse(
+        Path::new("outputs.kdl"),
+        r#"
+output "drm-226-0-eDP-1" { scale 1.499; }
+output "afar-nested-0" { scale 2; }
+"#,
+    )
+    .unwrap();
+    assert_eq!(settings.output_scales["drm-226-0-eDP-1"].value(), 1.5);
+    assert_eq!(settings.output_scales["afar-nested-0"].value(), 2.);
+    for source in [
+        "output \"a\" { scale 1; }\noutput \"a\" { scale 2; }",
+        "output \"\" { scale 1; }",
+        "output 1 { scale 1; }",
+        "output \"a\" {}",
+        "output \"a\" { scale 1; scale 2; }",
+        "output \"a\" { scale 1; position 0 0; }",
+        "output \"a\" { scale #nan; }",
+        "output \"a\" { scale #inf; }",
+        "output \"a\" { scale 0; }",
+        "output \"a\" { scale -1; }",
+        "output \"a\" { scale 0.001; }",
+        "output \"a\" { scale 1e20; }",
+        "output \"a\" { scale \"1.5\"; }",
+        "output \"a\" { scale 1 extra=2; }",
+    ] {
+        assert!(
+            Settings::parse(Path::new("outputs.kdl"), source).is_err(),
+            "{source}"
+        );
+    }
+}

@@ -41,6 +41,7 @@ pub(super) struct DesktopPolicy {
     settings: Rc<RefCell<Settings>>,
     pending_settings: Option<Settings>,
     configuration_revision: u64,
+    configuration_rejection: RefCell<Option<afar_core::wayland::OutputScaleError>>,
     layout_pending: bool,
     layout: layout::Arrangement,
     tile_drop: Option<WindowMove>,
@@ -81,7 +82,7 @@ impl DesktopPolicy {
         server.set_animations(settings.animations);
         server.set_appearance(settings.appearance);
         let settings = Rc::new(RefCell::new(settings));
-        Ok(Self {
+        let policy = Self {
             last_mapping: 0,
             initial_rules: rules::InitialRules::default(),
             shortcuts: Shortcuts::install(server, settings.clone())?,
@@ -92,11 +93,30 @@ impl DesktopPolicy {
             settings,
             pending_settings: None,
             configuration_revision: 1,
+            configuration_rejection: RefCell::new(None),
             layout_pending: false,
             layout: layout::Arrangement::default(),
             tile_drop: None,
             spawns: Default::default(),
-        })
+        };
+        policy
+            .configure_output_scale(server)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        Ok(policy)
+    }
+
+    pub fn configure_output_scale(
+        &self,
+        server: &mut WaylandServer,
+    ) -> Result<bool, afar_core::wayland::OutputScaleError> {
+        let scale = server
+            .output_name()
+            .and_then(|name| self.settings.borrow().output_scales.get(&name).copied());
+        server.configure_output_scale(scale)
+    }
+
+    pub fn take_configuration_rejection(&self) -> Option<afar_core::wayland::OutputScaleError> {
+        self.configuration_rejection.borrow_mut().take()
     }
 
     pub fn configuration_revision(&self) -> u64 {
@@ -109,6 +129,7 @@ impl DesktopPolicy {
 
     pub fn discard_pending_configuration(&mut self) {
         self.pending_settings = None;
+        self.configuration_rejection.borrow_mut().take();
     }
 
     pub fn offer_configuration(
@@ -116,6 +137,7 @@ impl DesktopPolicy {
         server: &mut WaylandServer,
         settings: Settings,
     ) -> io::Result<bool> {
+        self.configuration_rejection.borrow_mut().take();
         self.pending_settings = Some(settings);
         self.apply_configuration(server)
     }
@@ -136,6 +158,15 @@ impl DesktopPolicy {
         if settings == *self.settings.borrow() {
             return Ok(false);
         }
+        let output_scale = server
+            .output_name()
+            .and_then(|name| settings.output_scales.get(&name).copied());
+        if let Err(error) = server.validate_configured_output_scale(output_scale) {
+            let message = format!("Output scale configuration rejected: {error}");
+            log::warn!("{message}");
+            *self.configuration_rejection.borrow_mut() = Some(error);
+            return Ok(false);
+        }
         // A completed pointer grab still has one drop decision belonging to
         // its original settings before the replacement can affect new gestures.
         self.finish_pointer_move(server);
@@ -154,6 +185,9 @@ impl DesktopPolicy {
                 }
             }
         }
+        server
+            .configure_output_scale(output_scale)
+            .expect("scale was validated against the unchanged output");
         self.shortcuts.reconfigure(server)?;
         server.set_animations(settings.animations);
         server.set_appearance(settings.appearance);
