@@ -75,6 +75,7 @@ mod physical_input;
 mod pointer;
 mod pointer_constraints;
 mod pointer_gestures;
+mod pointer_warp;
 mod popup;
 mod presentation;
 mod render;
@@ -266,6 +267,7 @@ impl WaylandServer {
             >(&display.handle()),
             _cursor_shape: CursorShapeManagerState::new::<State>(&display.handle()),
             relative_pointer: None,
+            pointer_warp: None,
             pointer_constraints: pointer_constraints::Constraints::default(),
             pointer_gestures: pointer_gestures::Gestures::default(),
             touch: touch::Touch::default(),
@@ -576,6 +578,7 @@ struct State {
     keyboard: KeyboardHandle<Self>,
     physical_leds: smithay::input::keyboard::LedState,
     relative_pointer: Option<smithay::wayland::relative_pointer::RelativePointerManagerState>,
+    pointer_warp: Option<smithay::wayland::pointer_warp::PointerWarpManager>,
     pointer_constraints: pointer_constraints::Constraints,
     pointer_gestures: pointer_gestures::Gestures,
     touch: touch::Touch,

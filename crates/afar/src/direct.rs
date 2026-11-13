@@ -127,6 +127,7 @@ pub(super) fn run(
     server.enable_relative_pointer();
     server.enable_pointer_gestures();
     server.enable_pointer_constraints();
+    server.enable_pointer_warp();
     server.enable_session_lock();
     server.enable_output_power();
     let startup = settings.startup.to_vec();

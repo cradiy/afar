@@ -11,6 +11,7 @@ mod constraints;
 mod gestures;
 mod relative;
 mod shape;
+mod warp;
 mod x11;
 
 #[derive(Debug, PartialEq)]

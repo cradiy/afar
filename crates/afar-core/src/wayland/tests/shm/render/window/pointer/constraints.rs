@@ -35,7 +35,7 @@ delegate_noop!(Probe: Manager);
 delegate_noop!(Probe: ignore zwp_locked_pointer_v1::ZwpLockedPointerV1);
 delegate_noop!(Probe: ignore zwp_confined_pointer_v1::ZwpConfinedPointerV1);
 
-fn manager(client: &mut TestClient, server: &mut WaylandServer) -> Manager {
+pub(super) fn manager(client: &mut TestClient, server: &mut WaylandServer) -> Manager {
     let managers = Managers::default();
     client
         .connection
