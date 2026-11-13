@@ -1,6 +1,11 @@
 use std::time::Duration;
 
 use smithay::{
+    backend::{
+        allocator::{Format, dmabuf::Dmabuf},
+        drm::DrmNode,
+        renderer::ErasedContextId,
+    },
     output::{Output, WeakOutput},
     reexports::wayland_server::{DisplayHandle, protocol::wl_shm},
     utils::{IsAlive, Physical, Rectangle, Size, Transform},
@@ -10,14 +15,22 @@ use smithay::{
             OutputCaptureSourceState,
         },
         image_copy_capture::{
-            BufferConstraints, CaptureFailureReason, Frame, FrameRef, ImageCopyCaptureHandler,
-            ImageCopyCaptureState, Session, SessionRef,
+            BufferConstraints, CaptureFailureReason, DmabufConstraints, Frame, FrameRef,
+            ImageCopyCaptureHandler, ImageCopyCaptureState, Session, SessionRef,
         },
         shm::{BufferCopyError, BufferData, copy_buffer_contents},
     },
 };
 
 use super::{ClientState, OutputConfiguration, State, WaylandServer};
+
+/// Verified writable capture format on one renderer's allocation device.
+#[derive(Clone)]
+pub struct CaptureDmabufCapabilities {
+    pub(crate) context: ErasedContextId,
+    pub(crate) node: DrmNode,
+    pub(crate) format: Format,
+}
 
 pub(super) struct Capture {
     source: OutputCaptureSourceState,
@@ -44,6 +57,19 @@ pub(crate) enum CaptureRequest {
 }
 
 impl CaptureRequest {
+    pub fn dmabuf(&self) -> Option<Dmabuf> {
+        let buffer = match self {
+            Self::Image(request) => request.frame.buffer(),
+            Self::Screencopy(request) => request.buffer().clone(),
+        };
+        smithay::wayland::dmabuf::get_dmabuf(&buffer).ok().cloned()
+    }
+    pub fn region(&self) -> Rectangle<i32, Physical> {
+        match self {
+            Self::Image(request) => Rectangle::from_size(request.configuration.size),
+            Self::Screencopy(request) => request.region(),
+        }
+    }
     pub fn configuration(&self) -> OutputConfiguration {
         match self {
             Self::Image(request) => request.configuration,
@@ -74,11 +100,17 @@ fn source_output(source: &ImageCaptureSource) -> Option<Output> {
     source.user_data().get::<WeakOutput>()?.upgrade()
 }
 
-fn constraints(configuration: OutputConfiguration) -> BufferConstraints {
+fn constraints(
+    configuration: OutputConfiguration,
+    dma: Option<&CaptureDmabufCapabilities>,
+) -> BufferConstraints {
     BufferConstraints {
         size: (configuration.size.w, configuration.size.h).into(),
         shm: vec![wl_shm::Format::Argb8888],
-        dma: None,
+        dma: dma.map(|dma| DmabufConstraints {
+            node: dma.node,
+            formats: vec![(dma.format.code, vec![dma.format.modifier])],
+        }),
     }
 }
 
@@ -104,6 +136,36 @@ impl Capture {
 }
 
 impl WaylandServer {
+    pub(crate) fn check_capture_renderer(&self, context: ErasedContextId) {
+        if let Some(capabilities) = &self.state.capture_dmabuf {
+            assert_eq!(
+                capabilities.context, context,
+                "capture must use its advertised renderer"
+            );
+        }
+    }
+    /// The owner retires the previous producer before installing a replacement.
+    pub fn enable_capture_dmabuf(&mut self, capabilities: CaptureDmabufCapabilities) {
+        assert!(
+            self.state
+                .capture_dmabuf
+                .as_ref()
+                .is_none_or(|previous| previous.context == capabilities.context
+                    && previous.format == capabilities.format),
+            "capture capabilities change only after retiring the previous producer"
+        );
+        self.state.capture_dmabuf = Some(capabilities);
+        if let Some(capture) = &self.state.capture {
+            for session in &capture.sessions {
+                if let Some(configuration) = self.state.capture_configuration() {
+                    session.update_constraints(constraints(
+                        configuration,
+                        self.state.capture_dmabuf.as_ref(),
+                    ));
+                }
+            }
+        }
+    }
     /// Install standard output image capture v1 for native connections.
     /// The owner must provide a GPU readback producer and monotonic output presentation.
     pub fn enable_output_capture(&mut self) {
@@ -121,6 +183,7 @@ impl WaylandServer {
 
     /// Stop current sessions when the readback producer becomes unavailable.
     pub fn disable_output_capture(&mut self) {
+        self.state.capture_dmabuf = None;
         self.disable_screencopy();
         if let Some(capture) = &mut self.state.capture {
             capture.supported = false;
@@ -183,27 +246,9 @@ impl WaylandServer {
         transform: Transform,
         stamp: Duration,
     ) -> Result<(), BufferCopyError> {
-        if request.frame.has_failed() {
+        let Some(request) = self.validate_image_capture(request) else {
             return Ok(());
-        }
-        let valid = self
-            .state
-            .capture
-            .as_ref()
-            .is_some_and(|capture| capture.epoch == request.epoch && capture.active)
-            && self
-                .state
-                .output
-                .as_ref()
-                .is_some_and(|output| output.output == request.output);
-        if !valid {
-            request.frame.fail(CaptureFailureReason::Stopped);
-            return Ok(());
-        }
-        if self.output_configuration().unwrap().size != request.configuration.size {
-            request.frame.fail(CaptureFailureReason::BufferConstraints);
-            return Ok(());
-        }
+        };
         let size = request.configuration.size;
         let layout = BufferData {
             offset: 0,
@@ -227,6 +272,48 @@ impl WaylandServer {
             stamp,
         );
         Ok(())
+    }
+
+    fn validate_image_capture(&self, request: ImageRequest) -> Option<ImageRequest> {
+        if request.frame.has_failed() {
+            return None;
+        }
+        let valid = self
+            .state
+            .capture
+            .as_ref()
+            .is_some_and(|capture| capture.epoch == request.epoch && capture.active)
+            && self
+                .state
+                .output
+                .as_ref()
+                .is_some_and(|output| output.output == request.output);
+        if !valid {
+            request.frame.fail(CaptureFailureReason::Stopped);
+            return None;
+        }
+        if self.output_configuration().unwrap().size != request.configuration.size {
+            request.frame.fail(CaptureFailureReason::BufferConstraints);
+            return None;
+        }
+        Some(request)
+    }
+
+    pub(crate) fn complete_output_capture_gpu(&mut self, request: CaptureRequest, stamp: Duration) {
+        match request {
+            CaptureRequest::Image(request) => {
+                if let Some(request) = self.validate_image_capture(request) {
+                    request.frame.success(
+                        Transform::Normal,
+                        Some(vec![Rectangle::from_size(
+                            (request.configuration.size.w, request.configuration.size.h).into(),
+                        )]),
+                        stamp,
+                    );
+                }
+            }
+            CaptureRequest::Screencopy(request) => request.success(stamp),
+        }
     }
 }
 
@@ -309,7 +396,10 @@ impl State {
             capture.size = Some(configuration.size);
             for session in &capture.sessions {
                 if session.alive() && source_output(&session.source()).as_ref() == output {
-                    session.update_constraints(constraints(configuration));
+                    session.update_constraints(constraints(
+                        configuration,
+                        self.capture_dmabuf.as_ref(),
+                    ));
                 }
             }
         }
@@ -332,7 +422,7 @@ impl ImageCopyCaptureHandler for State {
     fn capture_constraints(&mut self, source: &ImageCaptureSource) -> Option<BufferConstraints> {
         let configuration = self.capture_configuration()?;
         (source_output(source).as_ref() == self.output.as_ref().map(|output| &output.output))
-            .then(|| constraints(configuration))
+            .then(|| constraints(configuration, self.capture_dmabuf.as_ref()))
     }
     fn new_session(&mut self, session: Session) {
         self.capture.as_mut().unwrap().sessions.push(session);
@@ -340,6 +430,12 @@ impl ImageCopyCaptureHandler for State {
     fn frame(&mut self, session: &SessionRef, frame: Frame) {
         self.refresh_output_captures();
         if frame.has_failed() {
+            return;
+        }
+        if smithay::wayland::dmabuf::get_dmabuf(&frame.buffer())
+            .is_ok_and(|dma| !dma.flags().is_empty())
+        {
+            frame.fail(CaptureFailureReason::BufferConstraints);
             return;
         }
         let Some(configuration) = self.capture_configuration() else {

@@ -97,6 +97,7 @@ mod xwayland;
 mod xwm;
 
 pub use app_menu::AppMenuAddress;
+pub use capture::CaptureDmabufCapabilities;
 pub(crate) use capture::CaptureRequest;
 pub use dmabuf::DmabufCapabilities;
 pub(crate) use fifo::SceneFifo;
@@ -297,6 +298,7 @@ impl WaylandServer {
             input_serials: input_activity::InputSerials::default(),
             idle,
             capture: None,
+            capture_dmabuf: None,
             screencopy: None,
             commit_timing,
             fifo: fifo::Fifo::default(),
@@ -554,6 +556,7 @@ struct State {
     input_serials: input_activity::InputSerials,
     idle: idle::Idle,
     capture: Option<capture::Capture>,
+    capture_dmabuf: Option<capture::CaptureDmabufCapabilities>,
     screencopy: Option<screencopy::Screencopy>,
     commit_timing: commit_timing::Timing,
     fifo: fifo::Fifo,

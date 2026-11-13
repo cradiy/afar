@@ -4,7 +4,10 @@ use std::{
 };
 
 use smithay::{
-    backend::renderer::{Color32F, damage::OutputDamageTracker, element::Element},
+    backend::{
+        allocator::{Buffer as _, Fourcc, Modifier},
+        renderer::{Color32F, damage::OutputDamageTracker, element::Element},
+    },
     output::Output,
     reexports::{
         wayland_protocols_wlr::screencopy::v1::server::{
@@ -41,6 +44,7 @@ struct Specification {
     configuration: OutputConfiguration,
     region: Rectangle<i32, Physical>,
     cursor: bool,
+    dmabuf: bool,
 }
 
 enum Phase {
@@ -127,6 +131,12 @@ fn fail(frame: &ZwlrScreencopyFrameV1) {
 }
 
 impl Request {
+    pub fn buffer(&self) -> &WlBuffer {
+        &self.buffer
+    }
+    pub fn region(&self) -> Rectangle<i32, Physical> {
+        self.specification.region
+    }
     pub fn configuration(&self) -> OutputConfiguration {
         self.specification.configuration
     }
@@ -174,6 +184,15 @@ impl Request {
             self.fail();
             return Err(error);
         }
+        self.success(stamp);
+        Ok(())
+    }
+
+    pub fn success(self, stamp: Duration) {
+        if self.failed() {
+            return;
+        }
+        let region = self.specification.region;
         let data = self.frame.data::<FrameData>().unwrap();
         *data.phase.lock().unwrap() = Phase::Done;
         *data.manager.lock().unwrap() = Some((
@@ -191,7 +210,6 @@ impl Request {
             stamp.as_secs() as u32,
             stamp.subsec_nanos(),
         );
-        Ok(())
     }
 }
 
@@ -372,6 +390,11 @@ impl State {
                 configuration,
                 region,
                 cursor,
+                dmabuf: self
+                    .capture_dmabuf
+                    .as_ref()
+                    .is_some_and(|capabilities| capabilities.format.modifier == Modifier::Linear)
+                    && manager.version() >= 3,
             })
         })();
         let frame = init.init(
@@ -394,6 +417,13 @@ impl State {
             spec.region.size.w as u32 * 4,
         );
         if frame.version() >= 3 {
+            if spec.dmabuf {
+                frame.linux_dmabuf(
+                    Fourcc::Argb8888 as u32,
+                    spec.region.size.w as u32,
+                    spec.region.size.h as u32,
+                );
+            }
             frame.buffer_done();
         }
         self.screencopy
@@ -495,17 +525,26 @@ impl Dispatch<ZwlrScreencopyFrameV1, FrameData> for State {
             return;
         }
         let spec = data.specification.as_ref().unwrap();
-        let valid = with_buffer_contents(&buffer, |_, _, layout| {
-            layout.format == wl_shm::Format::Argb8888
-                && layout.width == spec.region.size.w
-                && layout.height == spec.region.size.h
-                && layout.stride == spec.region.size.w * 4
-        })
-        .unwrap_or(false);
+        let valid = if let Ok(dma) = smithay::wayland::dmabuf::get_dmabuf(&buffer) {
+            spec.dmabuf
+                && dma.format().code == Fourcc::Argb8888
+                && dma.format().modifier == Modifier::Linear
+                && dma.size().w == spec.region.size.w
+                && dma.size().h == spec.region.size.h
+                && dma.flags().is_empty()
+        } else {
+            with_buffer_contents(&buffer, |_, _, layout| {
+                layout.format == wl_shm::Format::Argb8888
+                    && layout.width == spec.region.size.w
+                    && layout.height == spec.region.size.h
+                    && layout.stride == spec.region.size.w * 4
+            })
+            .unwrap_or(false)
+        };
         if !valid {
             resource.post_error(
                 frame::Error::InvalidBuffer,
-                "screencopy requires the advertised SHM format, dimensions and stride",
+                "screencopy requires an advertised format and matching buffer dimensions and layout",
             );
             return;
         }

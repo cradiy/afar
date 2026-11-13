@@ -2,7 +2,7 @@ use std::{io, mem::ManuallyDrop, process::Stdio, time::Duration};
 
 use afar_core::{
     backend::{
-        CaptureReadback, FrameCompletion, NestedOutput, NestedRenderError, OutputSchedule,
+        FrameCompletion, NestedOutput, NestedRenderError, OutputCapture, OutputSchedule,
         UnexportableFrame,
     },
     wayland::{
@@ -33,7 +33,7 @@ struct Frame {
     visibility: Option<SceneVisibility>,
     submitted: bool,
     animating: bool,
-    capture: Option<CaptureReadback>,
+    capture: Option<OutputCapture>,
 }
 
 enum FailedFrame {
@@ -642,7 +642,7 @@ impl Session {
         };
         let callbacks = server.capture_scene_frame_callbacks(&frame.states);
         let visibility = server.capture_scene_visibility(&frame.states);
-        let capture = CaptureReadback::prepare(
+        let capture = OutputCapture::prepare(
             server,
             self.output.renderer(),
             clear,
@@ -728,7 +728,7 @@ impl Session {
                     self.output.renderer(),
                     Duration::from_micros(InputTime::now().micros()),
                 ) {
-                    log::warn!("Screencopy readback failed: {error}");
+                    log::warn!("Screencopy failed: {error}");
                 }
                 let result = server.flush();
                 drop(source);

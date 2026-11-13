@@ -4,6 +4,8 @@ use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_frame_v1 as frame, zwlr_screencopy_manager_v1 as manager,
 };
 
+mod dmabuf;
+
 struct Globals {
     version: u32,
     manager: Option<manager::ZwlrScreencopyManagerV1>,
@@ -12,6 +14,7 @@ struct Globals {
 type Global = Arc<Mutex<Globals>>;
 #[derive(Debug, Default)]
 struct Events {
+    dma: Option<(u32, u32, u32)>,
     layout: Option<(u32, u32, u32)>,
     order: Vec<&'static str>,
     damage: Vec<(u32, u32, u32, u32)>,
@@ -93,7 +96,15 @@ impl Dispatch<frame::ZwlrScreencopyFrameV1, Log> for Probe {
                 log.damage.push((x, y, width, height));
                 log.order.push("damage");
             }
-            event => panic!("unadvertised screencopy buffer event: {event:?}"),
+            frame::Event::LinuxDmabuf {
+                format,
+                width,
+                height,
+            } => {
+                log.dma = Some((format, width, height));
+                log.order.push("linux_dmabuf");
+            }
+            event => panic!("unexpected screencopy event: {event:?}"),
         }
     }
 }

@@ -106,6 +106,7 @@ impl DirectDevice {
         }
         super::capture::probe(self.renderer())?;
         server.enable_output_capture();
+        super::capture::enable_dma(self.renderer(), server);
         Ok(())
     }
 

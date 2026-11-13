@@ -7,7 +7,7 @@ use smithay::backend::renderer::{
     sync::SyncPoint,
 };
 
-use super::capture::CaptureReadback;
+use super::capture::OutputCapture;
 
 use super::{
     DeviceRenderer, FrameCompletion, GbmFrame, GbmOutput, GbmOutputError, KmsDevice, KmsError,
@@ -59,7 +59,7 @@ pub struct DirectFrame {
     presentation: Option<ScenePresentation>,
     lock: Option<LockFrame>,
     visibility: Option<SceneVisibility>,
-    capture: Option<CaptureReadback>,
+    capture: Option<OutputCapture>,
     fifo: Option<SceneFifo>,
     rendered: Result<bool, GbmOutputError>,
     animating: bool,
@@ -131,7 +131,7 @@ struct ReadyFrame {
     presentation: Option<ScenePresentation>,
     lock: Option<LockFrame>,
     visibility: Option<SceneVisibility>,
-    capture: Option<CaptureReadback>,
+    capture: Option<OutputCapture>,
     fifo: Option<SceneFifo>,
 }
 
@@ -144,7 +144,7 @@ enum Phase {
         presentation: Option<ScenePresentation>,
         lock: Option<LockFrame>,
         visibility: Option<SceneVisibility>,
-        capture: Option<CaptureReadback>,
+        capture: Option<OutputCapture>,
         fifo: Option<SceneFifo>,
     },
 }
@@ -263,7 +263,7 @@ impl DirectOutput {
         let capture = if rendered.is_ok()
             && let Some(sync) = &mut sync
         {
-            CaptureReadback::prepare(
+            OutputCapture::prepare(
                 server,
                 graphics.renderer(),
                 clear,
