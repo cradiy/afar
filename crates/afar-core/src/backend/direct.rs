@@ -241,6 +241,7 @@ impl DirectOutput {
         if let Some(cursor) = cursor {
             elements.insert(0, SceneElement::Cursor(cursor));
         }
+        server.update_capture_damage(&elements, clear);
         if server.output_capture_pending() {
             self.output.invalidate();
         }
@@ -452,7 +453,7 @@ impl DirectOutput {
             if let Some(capture) = capture {
                 match metadata.time {
                     smithay::backend::drm::DrmEventTime::Monotonic(stamp) if !stamp.is_zero() => {
-                        capture_error = capture.presented(server, graphics.renderer(), stamp);
+                        capture_error = capture.completed(server, graphics.renderer(), stamp);
                     }
                     _ => {
                         capture.unavailable();

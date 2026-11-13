@@ -80,6 +80,7 @@ mod presentation;
 mod render;
 mod scaling;
 mod scene;
+mod screencopy;
 mod session_lock;
 mod shortcut_inhibit;
 mod size_constraints;
@@ -296,6 +297,7 @@ impl WaylandServer {
             input_serials: input_activity::InputSerials::default(),
             idle,
             capture: None,
+            screencopy: None,
             commit_timing,
             fifo: fifo::Fifo::default(),
             dmabuf: dmabuf::DmabufIntegration::default(),
@@ -552,6 +554,7 @@ struct State {
     input_serials: input_activity::InputSerials,
     idle: idle::Idle,
     capture: Option<capture::Capture>,
+    screencopy: Option<screencopy::Screencopy>,
     commit_timing: commit_timing::Timing,
     fifo: fifo::Fifo,
     dmabuf: dmabuf::DmabufIntegration,

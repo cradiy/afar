@@ -2,7 +2,8 @@ use std::{io, mem::ManuallyDrop, process::Stdio, time::Duration};
 
 use afar_core::{
     backend::{
-        FrameCompletion, NestedOutput, NestedRenderError, OutputSchedule, UnexportableFrame,
+        CaptureReadback, FrameCompletion, NestedOutput, NestedRenderError, OutputSchedule,
+        UnexportableFrame,
     },
     wayland::{
         CursorImage, FrameCallbacks, OutputConfiguration, OutputDescription, SceneElement,
@@ -13,6 +14,7 @@ use calloop::{
     Dispatcher, EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction, RegistrationToken,
     generic::Generic,
     signals::{Signal, Signals},
+    timer::{TimeoutAction, Timer},
 };
 use smithay::{
     backend::{
@@ -31,6 +33,7 @@ struct Frame {
     visibility: Option<SceneVisibility>,
     submitted: bool,
     animating: bool,
+    capture: Option<CaptureReadback>,
 }
 
 enum FailedFrame {
@@ -54,6 +57,8 @@ struct Session {
     observations: crate::control::Observations,
     host_focused: bool,
     host_cursor: Option<CursorImage>,
+    capture_cursor: Option<crate::cursor::NativeCursor>,
+    capture_cursor_timer: Option<RegistrationToken>,
     configuration: Dispatcher<'static, crate::config::reload::ReloadSource, Self>,
     policy: crate::policy::DesktopPolicy,
     registration: RegistrationToken,
@@ -113,6 +118,20 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
         },
     );
     policy.configure_output_scale(source.server_mut())?;
+    let capture_cursor = match crate::cursor::NativeCursor::load() {
+        Ok(cursor) => match output.enable_screencopy(source.server_mut()) {
+            Ok(()) => Some(cursor),
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                log::warn!("Screencopy unavailable: {error}");
+                None
+            }
+            Err(error) => return Err(error.into()),
+        },
+        Err(error) => {
+            log::warn!("Screencopy cursor unavailable: {error}");
+            None
+        }
+    };
     match output.dmabuf_capabilities() {
         Ok(capabilities) => {
             source.server_mut().enable_dmabuf(capabilities);
@@ -280,6 +299,8 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
         observations,
         host_focused: false,
         host_cursor: None,
+        capture_cursor,
+        capture_cursor_timer: None,
         policy,
         configuration,
         registration,
@@ -436,6 +457,9 @@ impl Session {
 
     fn close(&mut self) {
         self.closing = true;
+        if let Some(timer) = self.capture_cursor_timer.take() {
+            self.handle.remove(timer);
+        }
         if let Some(token) = self.control_token.take() {
             self.handle.remove(token);
         }
@@ -552,6 +576,9 @@ impl Session {
     }
 
     fn draw(&mut self) -> Result<()> {
+        if let Some(timer) = self.capture_cursor_timer.take() {
+            self.handle.remove(timer);
+        }
         let source = self.wayland.clone();
         let mut source = source.as_source_mut();
         let server = source.server_mut();
@@ -566,12 +593,43 @@ impl Session {
             let _ = self.schedule.request_update();
         }
         server.flush()?;
-        let elements =
+        let mut elements =
             server.scene_render_elements(self.output.renderer(), (0, 0).into(), scale)?;
-        let frame = match self
-            .output
-            .render(&elements, Color32F::new(0.055, 0.06, 0.07, 1.))
-        {
+        let clear = Color32F::new(0.055, 0.06, 0.07, 1.);
+        let cursor = if server.screencopy_active() {
+            let (cursor, next) = self
+                .capture_cursor
+                .as_mut()
+                .unwrap()
+                .prepare(server, self.output.renderer())?;
+            if let Some(delay) = next {
+                self.capture_cursor_timer = Some(
+                    self.handle
+                        .insert_source(Timer::from_duration(delay), |_, _, session| {
+                            session.capture_cursor_timer = None;
+                            if !session.closing {
+                                session.redraw();
+                            }
+                            TimeoutAction::Drop
+                        })
+                        .map_err(|error| error.error)?,
+                );
+            }
+            cursor.map(SceneElement::Cursor)
+        } else {
+            None
+        };
+        if let Some(cursor) = &cursor {
+            let mut capture_elements: Vec<_> = elements.iter().collect();
+            capture_elements.insert(0, cursor);
+            server.update_capture_damage(&capture_elements, clear);
+        } else {
+            server.update_capture_damage(&elements, clear);
+        }
+        if server.output_capture_pending() {
+            self.output.invalidate();
+        }
+        let mut frame = match self.output.render(&elements, clear) {
             Ok(Some(frame)) => frame,
             Ok(None) => {
                 self.schedule.suspend();
@@ -584,6 +642,16 @@ impl Session {
         };
         let callbacks = server.capture_scene_frame_callbacks(&frame.states);
         let visibility = server.capture_scene_visibility(&frame.states);
+        let capture = CaptureReadback::prepare(
+            server,
+            self.output.renderer(),
+            clear,
+            cursor.as_ref(),
+            &mut frame.sync,
+        );
+        if let Some(cursor) = cursor {
+            elements.push(cursor);
+        }
         drop(source);
         self.retain_frame(
             frame.sync,
@@ -593,6 +661,7 @@ impl Session {
                 visibility,
                 submitted: frame.submitted,
                 animating,
+                capture,
             },
         )
     }
@@ -608,6 +677,7 @@ impl Session {
             visibility: None,
             submitted: false,
             animating: false,
+            capture: None,
         };
         if let Some(sync) = error.completion_sync() {
             self.retain_frame(sync.clone(), frame)?;
@@ -639,7 +709,7 @@ impl Session {
         Ok(())
     }
 
-    fn frame_ready(&mut self, frame: Frame, result: io::Result<()>) {
+    fn frame_ready(&mut self, mut frame: Frame, result: io::Result<()>) {
         assert!(
             self.in_flight.take().is_some(),
             "one admitted frame owns its completion source"
@@ -649,6 +719,24 @@ impl Session {
             return;
         }
         if !self.closing {
+            if let Some(mut capture) = frame.capture.take() {
+                capture.gpu_ready();
+                let mut source = self.wayland.as_source_mut();
+                let server = source.server_mut();
+                if let Some(error) = capture.completed(
+                    server,
+                    self.output.renderer(),
+                    Duration::from_micros(InputTime::now().micros()),
+                ) {
+                    log::warn!("Screencopy readback failed: {error}");
+                }
+                let result = server.flush();
+                drop(source);
+                if let Err(error) = result {
+                    self.fail(error.into());
+                    return;
+                }
+            }
             if let Some(visibility) = frame.visibility {
                 let result = {
                     let mut source = self.wayland.as_source_mut();

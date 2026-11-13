@@ -35,6 +35,7 @@ mod popup;
 mod presentation;
 mod scaling;
 mod scene;
+mod screencopy;
 mod session_lock;
 mod shortcut_inhibit;
 mod suspension;

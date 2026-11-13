@@ -1,0 +1,518 @@
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use smithay::{
+    backend::renderer::{Color32F, damage::OutputDamageTracker, element::Element},
+    output::Output,
+    reexports::{
+        wayland_protocols_wlr::screencopy::v1::server::{
+            zwlr_screencopy_frame_v1::{self as frame, ZwlrScreencopyFrameV1},
+            zwlr_screencopy_manager_v1::{self as manager, ZwlrScreencopyManagerV1},
+        },
+        wayland_server::{
+            Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, Weak,
+            backend::ClientId,
+            protocol::{wl_buffer::WlBuffer, wl_output::WlOutput, wl_shm},
+        },
+    },
+    utils::{Physical, Rectangle, Transform},
+    wayland::shm::{BufferCopyError, BufferData, copy_buffer_contents, with_buffer_contents},
+};
+
+use super::{ClientState, OutputConfiguration, State, WaylandServer};
+
+// Bound compositor-owned pending work independently for each native connection.
+const MAX_FRAMES_PER_CLIENT: usize = 64;
+
+type LastCopy = Arc<Mutex<Option<(Output, bool, u64)>>>;
+
+struct RequestedRegion {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+#[derive(Clone)]
+struct Specification {
+    output: Output,
+    configuration: OutputConfiguration,
+    region: Rectangle<i32, Physical>,
+    cursor: bool,
+}
+
+enum Phase {
+    Awaiting,
+    Queued { buffer: WlBuffer, damage: bool },
+    InFlight,
+    Done,
+}
+
+pub(super) struct FrameData {
+    specification: Option<Specification>,
+    manager: LastCopy,
+    phase: Mutex<Phase>,
+    used: Mutex<bool>,
+}
+
+pub(super) struct Screencopy {
+    managers: Vec<Weak<ZwlrScreencopyManagerV1>>,
+    frames: Vec<Weak<ZwlrScreencopyFrameV1>>,
+    supported: bool,
+    revision: u64,
+    damage: Option<(OutputConfiguration, Color32F, OutputDamageTracker)>,
+}
+
+impl Screencopy {
+    fn changed(&self, data: &FrameData) -> bool {
+        let spec = data.specification.as_ref().unwrap();
+        data.manager
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|(output, cursor, revision)| {
+                *output != spec.output || *cursor != spec.cursor || *revision != self.revision
+            })
+    }
+
+    pub fn ready(&self) -> bool {
+        self.frames.iter().filter_map(|frame| frame.upgrade().ok()).any(|frame| {
+            let data = frame.data::<FrameData>().unwrap();
+            matches!(*data.phase.lock().unwrap(), Phase::Queued { damage, .. } if !damage || self.changed(data))
+        })
+    }
+
+    pub fn take_requests(&mut self) -> Vec<Request> {
+        let mut requests = Vec::new();
+        for frame in self.frames.iter().filter_map(|frame| frame.upgrade().ok()) {
+            let data = frame.data::<FrameData>().unwrap();
+            let mut phase = data.phase.lock().unwrap();
+            if !matches!(*phase, Phase::Queued { damage, .. } if !damage || self.changed(data)) {
+                continue;
+            }
+            let Phase::Queued { buffer, damage } = std::mem::replace(&mut *phase, Phase::InFlight)
+            else {
+                unreachable!()
+            };
+            let specification = data.specification.clone().unwrap();
+            drop(phase);
+            requests.push(Request {
+                frame,
+                buffer,
+                specification,
+                revision: self.revision,
+                damage,
+            });
+        }
+        requests
+    }
+}
+
+pub(crate) struct Request {
+    frame: ZwlrScreencopyFrameV1,
+    buffer: WlBuffer,
+    specification: Specification,
+    revision: u64,
+    damage: bool,
+}
+
+fn fail(frame: &ZwlrScreencopyFrameV1) {
+    let mut phase = frame.data::<FrameData>().unwrap().phase.lock().unwrap();
+    if !matches!(*phase, Phase::Done) {
+        *phase = Phase::Done;
+        frame.failed();
+    }
+}
+
+impl Request {
+    pub fn configuration(&self) -> OutputConfiguration {
+        self.specification.configuration
+    }
+    pub fn paint_cursor(&self) -> bool {
+        self.specification.cursor
+    }
+    pub fn failed(&self) -> bool {
+        !self.frame.is_alive()
+            || !matches!(
+                *self
+                    .frame
+                    .data::<FrameData>()
+                    .unwrap()
+                    .phase
+                    .lock()
+                    .unwrap(),
+                Phase::InFlight
+            )
+    }
+    pub fn fail(self) {
+        fail(&self.frame);
+    }
+
+    pub fn complete(
+        self,
+        pixels: &[u8],
+        transform: Transform,
+        stamp: Duration,
+    ) -> Result<(), BufferCopyError> {
+        if self.failed() {
+            return Ok(());
+        }
+        // Both GLES producers render capture images in the output's normal orientation.
+        assert_eq!(transform, Transform::Normal);
+        let region = self.specification.region;
+        let width = self.specification.configuration.size.w;
+        let layout = BufferData {
+            offset: (region.loc.y * width + region.loc.x) * 4,
+            width: region.size.w,
+            height: region.size.h,
+            stride: width * 4,
+            format: wl_shm::Format::Argb8888,
+        };
+        if let Err(error) = copy_buffer_contents(&self.buffer, pixels, layout) {
+            self.fail();
+            return Err(error);
+        }
+        let data = self.frame.data::<FrameData>().unwrap();
+        *data.phase.lock().unwrap() = Phase::Done;
+        *data.manager.lock().unwrap() = Some((
+            self.specification.output.clone(),
+            self.specification.cursor,
+            self.revision,
+        ));
+        self.frame.flags(frame::Flags::empty());
+        if self.damage {
+            self.frame
+                .damage(0, 0, region.size.w as u32, region.size.h as u32);
+        }
+        self.frame.ready(
+            (stamp.as_secs() >> 32) as u32,
+            stamp.as_secs() as u32,
+            stamp.subsec_nanos(),
+        );
+        Ok(())
+    }
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        if !self.failed() {
+            fail(&self.frame);
+        }
+    }
+}
+
+impl WaylandServer {
+    /// Install wlr-screencopy v3 with SHM buffers. Requires a fenced ARGB8888 producer.
+    pub fn enable_screencopy(&mut self) {
+        if !self.accepting_clients {
+            return;
+        }
+        if let Some(copy) = &mut self.state.screencopy {
+            copy.supported = true;
+        } else {
+            self.display
+                .handle()
+                .create_global::<State, ZwlrScreencopyManagerV1, _>(3, ());
+            self.state.screencopy = Some(Screencopy {
+                managers: Vec::new(),
+                frames: Vec::new(),
+                supported: true,
+                revision: 0,
+                damage: None,
+            });
+        }
+    }
+
+    pub fn disable_screencopy(&mut self) {
+        if let Some(copy) = &mut self.state.screencopy {
+            copy.supported = false;
+        }
+        self.state.refresh_screencopy();
+    }
+
+    pub fn screencopy_active(&self) -> bool {
+        self.state.screencopy.as_ref().is_some_and(|copy| {
+            copy.supported && (!copy.managers.is_empty() || !copy.frames.is_empty())
+        })
+    }
+
+    /// Observe scene changes independently of capture-triggered framebuffer repaints.
+    pub fn update_capture_damage<E: Element>(&mut self, elements: &[E], clear: Color32F) {
+        self.state.refresh_screencopy();
+        if !self.screencopy_active() {
+            return;
+        }
+        let Some(configuration) = self.state.readback_configuration() else {
+            return;
+        };
+        let Some(copy) = &mut self.state.screencopy else {
+            return;
+        };
+        if !copy
+            .damage
+            .as_ref()
+            .is_some_and(|(previous, color, _)| *previous == configuration && *color == clear)
+        {
+            copy.damage = Some((
+                configuration,
+                clear,
+                OutputDamageTracker::new(
+                    configuration.size,
+                    configuration.scale,
+                    Transform::Normal,
+                ),
+            ));
+        }
+        let (_, _, tracker) = copy.damage.as_mut().unwrap();
+        if tracker
+            .damage_output(1, elements)
+            .expect("capture tracker has an explicit mode")
+            .0
+            .is_some()
+        {
+            copy.revision = copy
+                .revision
+                .checked_add(1)
+                .expect("screencopy revision exhausted");
+        }
+    }
+}
+
+impl State {
+    pub(super) fn refresh_screencopy(&mut self) {
+        let configuration = self.readback_configuration();
+        let output = self.output.as_ref().map(|output| &output.output);
+        let Some(copy) = &mut self.screencopy else {
+            return;
+        };
+        copy.managers.retain(|manager| manager.upgrade().is_ok());
+        copy.frames.retain(|frame| {
+            let Ok(frame) = frame.upgrade() else {
+                return false;
+            };
+            let data = frame.data::<FrameData>().unwrap();
+            let spec = data.specification.as_ref().unwrap();
+            if !copy.supported
+                || configuration != Some(spec.configuration)
+                || output != Some(&spec.output)
+            {
+                fail(&frame);
+            }
+            !matches!(*data.phase.lock().unwrap(), Phase::Done)
+        });
+        if configuration.is_none()
+            || !copy.supported
+            || (copy.managers.is_empty() && copy.frames.is_empty())
+        {
+            copy.damage = None;
+        }
+    }
+
+    fn screencopy_frame(
+        &mut self,
+        manager: &ZwlrScreencopyManagerV1,
+        output: WlOutput,
+        cursor: bool,
+        region: Option<RequestedRegion>,
+        id: New<ZwlrScreencopyFrameV1>,
+        init: &mut DataInit<'_, Self>,
+    ) {
+        self.refresh_screencopy();
+        let client = manager.client().unwrap();
+        let specification = (|| {
+            let copy = self.screencopy.as_ref().unwrap();
+            if !copy.supported
+                || copy
+                    .frames
+                    .iter()
+                    .filter_map(|frame| frame.upgrade().ok())
+                    .filter(|frame| {
+                        frame
+                            .client()
+                            .as_ref()
+                            .is_some_and(|owner| owner.id() == client.id())
+                    })
+                    .count()
+                    >= MAX_FRAMES_PER_CLIENT
+            {
+                return None;
+            }
+            let configuration = self.readback_configuration()?;
+            let output = Output::from_resource(&output)?;
+            if self.output.as_ref()?.output != output {
+                return None;
+            }
+            let region = match region {
+                Some(region) if region.width > 0 && region.height > 0 => {
+                    let scale = configuration.scale;
+                    // Widen before adding untrusted coordinates and clip before converting to i32.
+                    let axis = |start: i32, length: i32, bound: i32| {
+                        let low = (f64::from(start) * scale)
+                            .round()
+                            .clamp(0., f64::from(bound)) as i32;
+                        let high = ((i64::from(start) + i64::from(length)) as f64 * scale)
+                            .round()
+                            .clamp(0., f64::from(bound)) as i32;
+                        (low, high - low)
+                    };
+                    let (x, w) = axis(region.x, region.width, configuration.size.w);
+                    let (y, h) = axis(region.y, region.height, configuration.size.h);
+                    if w <= 0 || h <= 0 {
+                        return None;
+                    }
+                    Rectangle::new((x, y).into(), (w, h).into())
+                }
+                Some(_) => return None,
+                None => Rectangle::from_size(configuration.size),
+            };
+            Some(Specification {
+                output,
+                configuration,
+                region,
+                cursor,
+            })
+        })();
+        let frame = init.init(
+            id,
+            FrameData {
+                specification,
+                manager: manager.data::<LastCopy>().unwrap().clone(),
+                phase: Mutex::new(Phase::Awaiting),
+                used: Mutex::new(false),
+            },
+        );
+        let Some(spec) = frame.data::<FrameData>().unwrap().specification.as_ref() else {
+            fail(&frame);
+            return;
+        };
+        frame.buffer(
+            wl_shm::Format::Argb8888,
+            spec.region.size.w as u32,
+            spec.region.size.h as u32,
+            spec.region.size.w as u32 * 4,
+        );
+        if frame.version() >= 3 {
+            frame.buffer_done();
+        }
+        self.screencopy
+            .as_mut()
+            .unwrap()
+            .frames
+            .push(frame.downgrade());
+    }
+}
+
+impl GlobalDispatch<ZwlrScreencopyManagerV1, ()> for State {
+    fn bind(
+        state: &mut Self,
+        _: &DisplayHandle,
+        _: &Client,
+        resource: New<ZwlrScreencopyManagerV1>,
+        _: &(),
+        init: &mut DataInit<'_, Self>,
+    ) {
+        let manager = init.init(resource, LastCopy::default());
+        state
+            .screencopy
+            .as_mut()
+            .unwrap()
+            .managers
+            .push(manager.downgrade());
+    }
+    fn can_view(client: Client, _: &()) -> bool {
+        ClientState::is_native(&client)
+    }
+}
+impl Dispatch<ZwlrScreencopyManagerV1, LastCopy> for State {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        resource: &ZwlrScreencopyManagerV1,
+        request: manager::Request,
+        _: &LastCopy,
+        _: &DisplayHandle,
+        init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            manager::Request::CaptureOutput {
+                frame,
+                overlay_cursor,
+                output,
+            } => state.screencopy_frame(resource, output, overlay_cursor != 0, None, frame, init),
+            manager::Request::CaptureOutputRegion {
+                frame,
+                overlay_cursor,
+                output,
+                x,
+                y,
+                width,
+                height,
+            } => state.screencopy_frame(
+                resource,
+                output,
+                overlay_cursor != 0,
+                Some(RequestedRegion {
+                    x,
+                    y,
+                    width,
+                    height,
+                }),
+                frame,
+                init,
+            ),
+            _ => (),
+        }
+    }
+}
+impl Dispatch<ZwlrScreencopyFrameV1, FrameData> for State {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        resource: &ZwlrScreencopyFrameV1,
+        request: frame::Request,
+        data: &FrameData,
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, Self>,
+    ) {
+        let (buffer, damage) = match request {
+            frame::Request::Copy { buffer } => (buffer, false),
+            frame::Request::CopyWithDamage { buffer } => (buffer, true),
+            _ => return,
+        };
+        let mut used = data.used.lock().unwrap();
+        if *used {
+            resource.post_error(
+                frame::Error::AlreadyUsed,
+                "screencopy frame has already received a copy request",
+            );
+            return;
+        }
+        *used = true;
+        drop(used);
+        if matches!(*data.phase.lock().unwrap(), Phase::Done) {
+            return;
+        }
+        let spec = data.specification.as_ref().unwrap();
+        let valid = with_buffer_contents(&buffer, |_, _, layout| {
+            layout.format == wl_shm::Format::Argb8888
+                && layout.width == spec.region.size.w
+                && layout.height == spec.region.size.h
+                && layout.stride == spec.region.size.w * 4
+        })
+        .unwrap_or(false);
+        if !valid {
+            resource.post_error(
+                frame::Error::InvalidBuffer,
+                "screencopy requires the advertised SHM format, dimensions and stride",
+            );
+            return;
+        }
+        *data.phase.lock().unwrap() = Phase::Queued { buffer, damage };
+        state.output_update = true;
+    }
+    fn destroyed(_: &mut Self, _: ClientId, _: &ZwlrScreencopyFrameV1, data: &FrameData) {
+        *data.phase.lock().unwrap() = Phase::Done;
+    }
+}

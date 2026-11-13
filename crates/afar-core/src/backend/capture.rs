@@ -25,7 +25,7 @@ struct Image {
     mapping: Option<GlesMapping>,
 }
 
-pub(super) struct CaptureReadback {
+pub struct CaptureReadback {
     requests: Vec<CaptureRequest>,
     images: Vec<Image>,
     failure: Option<String>,
@@ -70,7 +70,7 @@ impl CaptureReadback {
         if requests.is_empty() {
             return None;
         }
-        let configuration = requests[0].configuration;
+        let configuration = requests[0].configuration();
         let mut capture = Self {
             requests,
             images: Vec::new(),
@@ -81,7 +81,7 @@ impl CaptureReadback {
             if !capture
                 .requests
                 .iter()
-                .any(|request| request.paint_cursor == paint_cursor)
+                .any(|request| request.paint_cursor() == paint_cursor)
             {
                 continue;
             }
@@ -170,8 +170,9 @@ impl CaptureReadback {
         }
     }
 
-    /// Called after both GPU completion and this scene's actual page flip.
-    pub fn presented(
+    /// Requires GPU completion. Image-copy capture additionally requires the
+    /// scene's actual presentation timestamp; screencopy accepts readback time.
+    pub fn completed(
         self,
         server: &mut WaylandServer,
         renderer: &mut GlesRenderer,
@@ -204,7 +205,7 @@ impl CaptureReadback {
             }
             let (_, transform, pixels) = mappings
                 .iter()
-                .find(|(cursor, _, _)| *cursor == request.paint_cursor)
+                .find(|(cursor, _, _)| *cursor == request.paint_cursor())
                 .unwrap();
             match pixels {
                 Ok(pixels) => {

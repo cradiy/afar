@@ -10,6 +10,9 @@ mod config;
 #[path = "../src/control.rs"]
 #[allow(dead_code)]
 mod control;
+#[path = "../src/cursor.rs"]
+#[allow(dead_code)]
+mod cursor;
 #[path = "../src/global_shortcuts.rs"]
 mod global_shortcuts;
 #[path = "../src/launch/mod.rs"]
@@ -87,6 +90,8 @@ mod session {
             observations,
             host_focused: false,
             host_cursor: None,
+            capture_cursor: None,
+            capture_cursor_timer: None,
             policy,
             configuration,
             registration,
@@ -210,6 +215,7 @@ mod session {
                     visibility: None,
                     submitted: true,
                     animating: false,
+                    capture: None,
                 },
             )
             .unwrap();

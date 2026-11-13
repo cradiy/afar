@@ -23,14 +23,14 @@ pub(super) struct Capture {
     source: OutputCaptureSourceState,
     copy: ImageCopyCaptureState,
     sessions: Vec<Session>,
-    pending: Vec<CaptureRequest>,
+    pending: Vec<ImageRequest>,
     epoch: u64,
     active: bool,
     supported: bool,
     size: Option<Size<i32, Physical>>,
 }
 
-pub(crate) struct CaptureRequest {
+pub(crate) struct ImageRequest {
     pub configuration: OutputConfiguration,
     pub paint_cursor: bool,
     output: Output,
@@ -38,12 +38,35 @@ pub(crate) struct CaptureRequest {
     frame: Frame,
 }
 
+pub(crate) enum CaptureRequest {
+    Image(ImageRequest),
+    Screencopy(super::screencopy::Request),
+}
+
 impl CaptureRequest {
+    pub fn configuration(&self) -> OutputConfiguration {
+        match self {
+            Self::Image(request) => request.configuration,
+            Self::Screencopy(request) => request.configuration(),
+        }
+    }
+    pub fn paint_cursor(&self) -> bool {
+        match self {
+            Self::Image(request) => request.paint_cursor,
+            Self::Screencopy(request) => request.paint_cursor(),
+        }
+    }
     pub fn failed(&self) -> bool {
-        self.frame.has_failed()
+        match self {
+            Self::Image(request) => request.frame.has_failed(),
+            Self::Screencopy(request) => request.failed(),
+        }
     }
     pub fn fail(self, reason: CaptureFailureReason) {
-        self.frame.fail(reason);
+        match self {
+            Self::Image(request) => request.frame.fail(reason),
+            Self::Screencopy(request) => request.fail(),
+        }
     }
 }
 
@@ -81,12 +104,13 @@ impl Capture {
 }
 
 impl WaylandServer {
-    /// Install standard output image capture v1 for trusted shell connections.
+    /// Install standard output image capture v1 for native connections.
     /// The owner must provide a GPU readback producer and monotonic output presentation.
     pub fn enable_output_capture(&mut self) {
         if !self.accepting_clients {
             return;
         }
+        self.enable_screencopy();
         if let Some(capture) = &mut self.state.capture {
             capture.supported = true;
         } else {
@@ -97,6 +121,7 @@ impl WaylandServer {
 
     /// Stop current sessions when the readback producer becomes unavailable.
     pub fn disable_output_capture(&mut self) {
+        self.disable_screencopy();
         if let Some(capture) = &mut self.state.capture {
             capture.supported = false;
         }
@@ -108,14 +133,31 @@ impl WaylandServer {
             .capture
             .as_ref()
             .is_some_and(|capture| !capture.pending.is_empty())
+            || self
+                .state
+                .screencopy
+                .as_ref()
+                .is_some_and(|copy| copy.ready())
     }
 
     pub(crate) fn take_output_captures(&mut self) -> Vec<CaptureRequest> {
         self.state.refresh_output_captures();
-        self.state
+        let mut requests: Vec<_> = self
+            .state
             .capture
             .as_mut()
             .map_or_else(Vec::new, |capture| std::mem::take(&mut capture.pending))
+            .into_iter()
+            .map(CaptureRequest::Image)
+            .collect();
+        if let Some(copy) = &mut self.state.screencopy {
+            requests.extend(
+                copy.take_requests()
+                    .into_iter()
+                    .map(CaptureRequest::Screencopy),
+            );
+        }
+        requests
     }
 
     pub(crate) fn complete_output_capture(
@@ -125,7 +167,23 @@ impl WaylandServer {
         transform: Transform,
         stamp: Duration,
     ) -> Result<(), BufferCopyError> {
-        if request.failed() {
+        let request = match request {
+            CaptureRequest::Screencopy(request) => {
+                return request.complete(pixels, transform, stamp);
+            }
+            CaptureRequest::Image(request) => request,
+        };
+        self.complete_image_capture(request, pixels, transform, stamp)
+    }
+
+    fn complete_image_capture(
+        &mut self,
+        request: ImageRequest,
+        pixels: &[u8],
+        transform: Transform,
+        stamp: Duration,
+    ) -> Result<(), BufferCopyError> {
+        if request.frame.has_failed() {
             return Ok(());
         }
         let valid = self
@@ -139,11 +197,11 @@ impl WaylandServer {
                 .as_ref()
                 .is_some_and(|output| output.output == request.output);
         if !valid {
-            request.fail(CaptureFailureReason::Stopped);
+            request.frame.fail(CaptureFailureReason::Stopped);
             return Ok(());
         }
         if self.output_configuration().unwrap().size != request.configuration.size {
-            request.fail(CaptureFailureReason::BufferConstraints);
+            request.frame.fail(CaptureFailureReason::BufferConstraints);
             return Ok(());
         }
         let size = request.configuration.size;
@@ -160,7 +218,7 @@ impl WaylandServer {
             } else {
                 CaptureFailureReason::Unknown
             };
-            request.fail(reason);
+            request.frame.fail(reason);
             return Err(error);
         }
         request.frame.success(
@@ -173,14 +231,7 @@ impl WaylandServer {
 }
 
 impl State {
-    fn capture_configuration(&self) -> Option<OutputConfiguration> {
-        if !self
-            .capture
-            .as_ref()
-            .is_some_and(|capture| capture.supported)
-        {
-            return None;
-        }
+    pub(super) fn readback_configuration(&self) -> Option<OutputConfiguration> {
         if self.session_lock.active() || !self.rendering_active || !self.output_power.enabled() {
             return None;
         }
@@ -194,7 +245,19 @@ impl State {
         Some(configuration)
     }
 
+    fn capture_configuration(&self) -> Option<OutputConfiguration> {
+        if !self
+            .capture
+            .as_ref()
+            .is_some_and(|capture| capture.supported)
+        {
+            return None;
+        }
+        self.readback_configuration()
+    }
+
     pub(super) fn refresh_output_captures(&mut self) {
+        self.refresh_screencopy();
         if self.capture.is_none() {
             return;
         }
@@ -223,7 +286,7 @@ impl State {
             capture.active = false;
             capture.size = None;
             for request in capture.pending.drain(..) {
-                request.fail(CaptureFailureReason::Stopped);
+                request.frame.fail(CaptureFailureReason::Stopped);
             }
             for session in capture.sessions.drain(..) {
                 session.stop();
@@ -231,11 +294,13 @@ impl State {
             return;
         };
         capture.active = true;
-        capture.pending.retain(|request| !request.failed());
+        capture
+            .pending
+            .retain(|request| !request.frame.has_failed());
         for request in capture.pending.extract_if(.., |request| {
             request.configuration.size != configuration.size
         }) {
-            request.fail(CaptureFailureReason::BufferConstraints);
+            request.frame.fail(CaptureFailureReason::BufferConstraints);
         }
         for request in &mut capture.pending {
             request.configuration = configuration;
@@ -287,7 +352,7 @@ impl ImageCopyCaptureHandler for State {
             return;
         }
         let capture = self.capture.as_mut().unwrap();
-        capture.pending.push(CaptureRequest {
+        capture.pending.push(ImageRequest {
             configuration,
             paint_cursor: session.draw_cursor(),
             output,

@@ -31,6 +31,7 @@ mod scheduling;
 mod seat;
 mod seat_input;
 
+pub use capture::CaptureReadback;
 pub use completion::{FrameCompletion, UnexportableFrame};
 pub use device::{DeviceAllocator, DeviceRenderer, DeviceRendererError};
 pub use devices::{DrmDeviceEvent, DrmDeviceOpenError, DrmDeviceProbes, DrmDeviceSource};
@@ -115,6 +116,16 @@ impl NestedRenderError {
 }
 
 impl NestedOutput {
+    /// Nested capture completes at GPU readback, independently of host presentation.
+    pub fn enable_screencopy(
+        &mut self,
+        server: &mut crate::wayland::WaylandServer,
+    ) -> std::io::Result<()> {
+        capture::probe(self.renderer())?;
+        server.enable_screencopy();
+        Ok(())
+    }
+
     pub fn new(attributes: WindowAttributes) -> Result<(Self, WinitEventLoop), winit::Error> {
         let (graphics, events) = winit::init_from_attributes::<GlesRenderer>(attributes)?;
         let geometry = output_geometry(&graphics);
