@@ -20,6 +20,13 @@ fn run(path: &Path, touchpad: bool) {
         .expect("input device must be accessible to this isolated context");
     let mut pointer = Pointer::new(&device, &InputConfiguration::default()).unwrap();
     assert_eq!(pointer.touchpad, touchpad);
+    if device.config_scroll_has_natural_scroll() {
+        assert_eq!(
+            device.config_scroll_natural_scroll_enabled(),
+            touchpad,
+            "touchpad content follows fingers; a mouse keeps traditional wheel direction"
+        );
+    }
     let speed = if device.config_accel_is_available() {
         Some(AccelSpeed::new(0.35).unwrap())
     } else {
@@ -27,7 +34,7 @@ fn run(path: &Path, touchpad: bool) {
     };
     let natural = device
         .config_scroll_has_natural_scroll()
-        .then(|| !device.config_scroll_default_natural_scroll_enabled());
+        .then_some(!touchpad);
     let left = device
         .config_left_handed_is_available()
         .then(|| !device.config_left_handed_default());
@@ -92,7 +99,7 @@ fn run(path: &Path, touchpad: bool) {
         );
     }
     configuration.devices.insert(
-        name,
+        name.clone(),
         DeviceParameters {
             accel_speed: Some(AccelSpeed::new(-0.4).unwrap()),
             ..Default::default()
@@ -108,6 +115,13 @@ fn run(path: &Path, touchpad: bool) {
             natural,
             "unspecified device fields inherit their class"
         );
+        configuration.devices.get_mut(&name).unwrap().natural_scroll = Some(touchpad);
+        pointer.configure(&configuration);
+        assert_eq!(
+            device.config_scroll_natural_scroll_enabled(),
+            touchpad,
+            "a named device overrides its class scroll direction"
+        );
     }
     pointer.configure(&InputConfiguration::default());
     if speed.is_some() {
@@ -119,7 +133,8 @@ fn run(path: &Path, touchpad: bool) {
     if natural.is_some() {
         assert_eq!(
             device.config_scroll_natural_scroll_enabled(),
-            device.config_scroll_default_natural_scroll_enabled()
+            touchpad,
+            "removing overrides restores the device-class default"
         );
     }
     if left.is_some() {
@@ -158,7 +173,7 @@ fn run(path: &Path, touchpad: bool) {
     if natural.is_some() {
         assert_eq!(
             Some(replacement.config_scroll_natural_scroll_enabled()),
-            natural
+            Some(touchpad)
         );
     }
     if tap.is_some() {

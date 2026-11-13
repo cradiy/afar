@@ -157,7 +157,7 @@ impl Pointer {
             "natural-scroll",
             requested.natural_scroll,
             device.config_scroll_has_natural_scroll(),
-            device.config_scroll_default_natural_scroll_enabled(),
+            self.touchpad,
             device.config_scroll_natural_scroll_enabled(),
             config_scroll_set_natural_scroll_enabled
         );
