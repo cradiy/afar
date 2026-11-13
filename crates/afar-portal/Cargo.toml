@@ -1,0 +1,27 @@
+[package]
+name = "afar-portal"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+async-channel.workspace = true
+async-lock.workspace = true
+clap.workspace = true
+env_logger.workspace = true
+futures-lite.workspace = true
+log.workspace = true
+pipewire.workspace = true
+rustix.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+zbus.workspace = true
+
+[dev-dependencies]
+afar-core = { path = "../afar-core" }
+smithay.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/afar-core", "crates/afar", "crates/afar-control", "crates/afar-protocols"]
+members = ["crates/afar-core", "crates/afar", "crates/afar-control", "crates/afar-protocols", "crates/afar-portal"]
 resolver = "3"
 
 [workspace.package]
@@ -30,10 +30,11 @@ wayland-client = "0.31.15"
 wayland-backend = "0.3.17"
 wayland-scanner = "0.31.11"
 wayland-server = "0.31.14"
-wayland-protocols = { version = "0.32.13", features = ["client"] }
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
 wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 tempfile = "3.27.0"
+pipewire = { version = "0.10.1", features = ["v0_3_65"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
