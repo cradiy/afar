@@ -706,3 +706,79 @@ fn portal_selects_window_and_streams_pixels() {
         drop(access);
     });
 }
+
+// A peer that accepts Wayland connections but never replies must not hold a
+// cancelled portal session or its discovery worker alive until the handshake timeout.
+#[test]
+#[ignore = "requires dbus-run-session and xdg-desktop-portal"]
+fn cancelling_discovery_closes_the_wayland_connection() {
+    if support::isolated("cancelling_discovery_closes_the_wayland_connection") {
+        return;
+    }
+    use std::{io::Read, os::unix::net::UnixListener};
+    let root = std::env::var_os("AFAR_PORTAL_TEST_ROOT").unwrap();
+    let root = Path::new(&root);
+    let path = root.join("unresponsive-wayland");
+    let listener = UnixListener::bind(&path).unwrap();
+    block_on(async {
+        let client = zbus::connection::Builder::session()
+            .unwrap()
+            .method_timeout(Duration::from_secs(1))
+            .build()
+            .await
+            .unwrap();
+        let _backend = process(
+            Command::new(env!("CARGO_BIN_EXE_afar-portal"))
+                .arg("--wayland-socket")
+                .arg(&path),
+            &root.join("backend.log"),
+        );
+        wait_bus(
+            &client,
+            "org.freedesktop.impl.portal.desktop.afar.screencast",
+        )
+        .await;
+        let _frontend = process(
+            Command::new("/usr/libexec/xdg-desktop-portal").arg("--verbose"),
+            &root.join("frontend.log"),
+        );
+        wait_bus(&client, "org.freedesktop.portal.Desktop").await;
+        let portal = Proxy::new(
+            &client,
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.ScreenCast",
+        )
+        .await
+        .unwrap();
+        let session = selected_session(&portal, "discovery_cancel", 1, false).await;
+        let _: OwnedObjectPath = portal
+            .call("Start", &(&session, "", Dict::new()))
+            .await
+            .unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut bytes = [0; 1024];
+        assert!(
+            peer.read(&mut bytes).unwrap() > 0,
+            "Wayland discovery must be in progress before cancellation"
+        );
+        let session = Proxy::new(
+            &client,
+            "org.freedesktop.portal.Desktop",
+            session.as_str(),
+            "org.freedesktop.portal.Session",
+        )
+        .await
+        .unwrap();
+        session
+            .call::<_, _, ()>("Close", &())
+            .await
+            .expect("cancellation must not wait for compositor replies");
+        while peer
+            .read(&mut bytes)
+            .expect("cancelled discovery must release its Wayland connection")
+            != 0
+        {}
+    });
+}

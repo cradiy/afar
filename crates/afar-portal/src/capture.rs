@@ -120,7 +120,7 @@ pub(crate) fn socket() -> io::Result<PathBuf> {
 }
 
 impl Capture {
-    pub(crate) fn connect(path: &Path, stop: Option<BorrowedFd<'_>>) -> super::Result<Self> {
+    pub(crate) fn connect(path: &Path, stop: BorrowedFd<'_>) -> super::Result<Self> {
         let connection = Connection::from_socket(UnixStream::connect(path)?)?;
         let queue = connection.new_event_queue();
         connection.display().get_registry(&queue.handle(), ());
@@ -217,7 +217,7 @@ impl Capture {
             (),
         ));
         self._source = Some(source);
-        self.roundtrip(Some(stop))?;
+        self.roundtrip(stop)?;
         self.size()?;
         Ok(())
     }
@@ -333,7 +333,7 @@ impl Capture {
         }
         self.dispatch_pending()
     }
-    fn roundtrip(&mut self, stop: Option<BorrowedFd<'_>>) -> super::Result<()> {
+    fn roundtrip(&mut self, stop: BorrowedFd<'_>) -> super::Result<()> {
         let done = Arc::new(AtomicBool::new(false));
         self.connection
             .display()
@@ -349,17 +349,17 @@ impl Capture {
                 continue;
             };
             let fd = read.connection_fd();
-            let mut fds = vec![PollFd::new(&fd, PollFlags::IN)];
-            if let Some(stop) = &stop {
-                fds.push(PollFd::new(stop, PollFlags::IN));
-            }
+            let mut fds = [
+                PollFd::new(&fd, PollFlags::IN),
+                PollFd::new(&stop, PollFlags::IN),
+            ];
             let timeout = deadline
                 .checked_duration_since(Instant::now())
                 .ok_or("Wayland capture handshake timed out")?;
             if poll(&mut fds, Some(&Timespec::try_from(timeout)?))? == 0 {
                 return Err("Wayland capture handshake timed out".into());
             }
-            if fds.get(1).is_some_and(|fd| !fd.revents().is_empty()) {
+            if !fds[1].revents().is_empty() {
                 return Err("Capture request cancelled".into());
             }
             read.read()?;

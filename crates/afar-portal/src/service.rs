@@ -346,17 +346,6 @@ impl Backend {
             return Err("Sources must be selected before ScreenCast.Start".into());
         };
         *phase = Phase::Starting;
-        let sources: Vec<_> = crate::discover(self.path.clone())
-            .await?
-            .into_iter()
-            .filter(|source| match &source.target {
-                SourceTarget::Monitor(_) => selection.types & 1 != 0,
-                SourceTarget::Window(_) => selection.types & 2 != 0,
-            })
-            .collect();
-        if sources.is_empty() {
-            return Err("No matching screen capture sources are available".into());
-        }
         let cancel = || {
             future::or(
                 async {
@@ -367,6 +356,28 @@ impl Backend {
                 },
             )
         };
+        let discovery = future::or(
+            async { Some(crate::discover(self.path.clone()).await) },
+            async {
+                cancel().await;
+                None
+            },
+        )
+        .await;
+        let Some(sources) = discovery else {
+            *phase = Phase::Closed;
+            return Ok((1, Dict::new()));
+        };
+        let sources: Vec<_> = sources?
+            .into_iter()
+            .filter(|source| match &source.target {
+                SourceTarget::Monitor(_) => selection.types & 1 != 0,
+                SourceTarget::Window(_) => selection.types & 2 != 0,
+            })
+            .collect();
+        if sources.is_empty() {
+            return Err("No matching screen capture sources are available".into());
+        }
         if request_cancelled.is_closed() || session.cancelled.is_closed() {
             *phase = Phase::Closed;
             return Ok((1, Dict::new()));

@@ -15,16 +15,19 @@ use crate::{
 };
 
 pub async fn discover(path: PathBuf) -> Result<Vec<Source>> {
+    let (stop, control) = UnixStream::pair()?;
     let (send, receive) = async_channel::bounded(1);
     thread::Builder::new()
         .name("afar-capture-sources".into())
         .spawn(move || {
-            let result = Capture::connect(&path, None)
+            let result = Capture::connect(&path, control.as_fd())
                 .map(|capture| capture.sources())
                 .map_err(|error| error.to_string());
             let _ = send.send_blocking(result);
         })?;
-    receive.recv().await?.map_err(Into::into)
+    let sources = receive.recv().await?;
+    drop(stop);
+    sources.map_err(Into::into)
 }
 
 pub struct PendingStream {
@@ -80,7 +83,7 @@ fn run(
     stop: UnixStream,
     ready: &async_channel::Sender<std::result::Result<u32, String>>,
 ) -> Result<()> {
-    let mut capture = Capture::connect(path, Some(stop.as_fd()))?;
+    let mut capture = Capture::connect(path, stop.as_fd())?;
     capture.select(&target, cursor, stop.as_fd())?;
     let video = Video::new(capture.size()?)?;
     let deadline = Instant::now() + Duration::from_secs(5);
