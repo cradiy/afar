@@ -499,6 +499,23 @@ fn portal_selects_window_and_streams_pixels() {
             .unwrap();
         let independent_receiver = support::video::Receiver::new(remote.into(), independent_node);
         independent_receiver.expect((8, 6), &expected);
+        let published = independent_receiver.published_nodes();
+        let over_limit = selected_session(&portal, "over_limit", 3, true).await;
+        let (code, result) = request(
+            &portal,
+            "Start",
+            Some(&over_limit),
+            Dict::new(),
+            "over_limit_start",
+        )
+        .await;
+        assert_eq!(code, 2);
+        assert!(!result.contains_key("streams"));
+        assert_eq!(
+            independent_receiver.published_nodes(),
+            published,
+            "over-limit selection must not publish a partial stream"
+        );
         let simultaneous_proxy = Proxy::new(
             &client,
             "org.freedesktop.portal.Desktop",
@@ -515,6 +532,34 @@ fn portal_selects_window_and_streams_pixels() {
             wait_node_removed(*node);
         }
         drop(receivers);
+        let recovered = selected_session(&portal, "released_capacity", 3, true).await;
+        let (code, result) = request(
+            &portal,
+            "Start",
+            Some(&recovered),
+            Dict::new(),
+            "released_capacity_start",
+        )
+        .await;
+        assert_eq!(
+            code, 0,
+            "released capacity must admit a new multi-source session"
+        );
+        let recovered_streams =
+            Vec::<(u32, Dict)>::try_from(result["streams"].try_clone().unwrap()).unwrap();
+        assert_eq!(recovered_streams.len(), 2);
+        let recovered = Proxy::new(
+            &client,
+            "org.freedesktop.portal.Desktop",
+            recovered.as_str(),
+            "org.freedesktop.portal.Session",
+        )
+        .await
+        .unwrap();
+        recovered.call::<_, _, ()>("Close", &()).await.unwrap();
+        for (node, _) in &recovered_streams {
+            wait_node_removed(*node);
+        }
         let changed = [0xff445566u32.to_ne_bytes(); 8].concat();
         window.paint((4, 2), &changed);
         let mut changed_output = expected.clone();
@@ -546,7 +591,7 @@ fn portal_selects_window_and_streams_pixels() {
         .await;
         assert_eq!(code, 1);
         assert!(!result.contains_key("streams"));
-        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        assert_eq!(calls.load(Ordering::SeqCst), 7);
         response.store(2, Ordering::SeqCst);
         let waiting = selected_session(&portal, "waiting", 2, false).await;
         let handle: OwnedObjectPath = portal
@@ -571,7 +616,7 @@ fn portal_selects_window_and_streams_pixels() {
         .unwrap();
         pending.call::<_, _, ()>("Close", &()).await.unwrap();
         closing.recv().await.unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 6);
+        assert_eq!(calls.load(Ordering::SeqCst), 8);
         response.store(4, Ordering::SeqCst);
         let failed = selected_session(&portal, "selector_failure", 1, false).await;
         let (code, result) = request(

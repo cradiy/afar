@@ -386,16 +386,19 @@ impl Backend {
             *phase = Phase::Closed;
             return Ok((1, Dict::new()));
         };
-        let mut running = Vec::new();
+        // Reserve the whole selection before any worker can publish a node.
         let mut permits = Vec::new();
-        let mut streams = Vec::<(u32, Dict)>::new();
-        let mut ends = Vec::new();
-        for index in selected {
+        for _ in &selected {
             permits.push(
                 self.streams
                     .try_acquire_arc()
                     .ok_or("The four-stream capture limit has been reached")?,
             );
+        }
+        let mut running = Vec::new();
+        let mut streams = Vec::<(u32, Dict)>::new();
+        let mut ends = Vec::new();
+        for index in selected {
             let source = &sources[index];
             let pending =
                 RunningStream::start(self.path.clone(), source.target.clone(), selection.cursor)?;

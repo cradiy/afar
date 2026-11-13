@@ -1,6 +1,6 @@
 use pipewire::{self as pw, properties::properties, spa};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     io::Cursor,
     os::fd::OwnedFd,
     process::Command,
@@ -19,6 +19,10 @@ struct State {
     error: Option<String>,
 }
 pub struct Receiver {
+    _registry_listener: pw::registry::Listener,
+    _registry: pw::registry::RegistryRc,
+    observer: pw::core::CoreRc,
+    nodes: Rc<Cell<usize>>,
     _listener: pw::stream::StreamListener<Rc<RefCell<State>>>,
     stream: pw::stream::StreamRc,
     loop_: pw::loop_::LoopRc,
@@ -34,11 +38,22 @@ impl Receiver {
         let observer = context.connect_rc(None).unwrap();
         let registry = observer.get_registry_rc().unwrap();
         let ports = Rc::new(RefCell::new(Vec::new()));
+        let nodes = Rc::new(Cell::new(0));
+        let published = nodes.clone();
         let added = ports.clone();
         let removed = ports.clone();
-        let _ports_listener = registry
+        let registry_listener = registry
             .add_listener_local()
             .global(move |object| {
+                if object.type_ == pw::types::ObjectType::Node
+                    && object
+                        .props
+                        .as_ref()
+                        .and_then(|props| props.get("node.name"))
+                        == Some("afar-screencast")
+                {
+                    published.set(published.get() + 1);
+                }
                 if object.type_ == pw::types::ObjectType::Port
                     && let Some(props) = &object.props
                 {
@@ -140,6 +155,10 @@ impl Receiver {
             )
             .unwrap();
         let receiver = Self {
+            _registry_listener: registry_listener,
+            _registry: registry,
+            observer,
+            nodes,
             _listener: listener,
             stream,
             loop_,
@@ -172,6 +191,29 @@ impl Receiver {
             );
         }
         receiver
+    }
+    pub fn published_nodes(&self) -> usize {
+        let pending = self.observer.sync(0).unwrap();
+        let done = Rc::new(Cell::new(false));
+        let reply = done.clone();
+        let _listener = self
+            .observer
+            .add_listener_local()
+            .done(move |id, seq| {
+                if id == pw::core::PW_ID_CORE && seq == pending {
+                    reply.set(true);
+                }
+            })
+            .register();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !done.get() {
+            self.dispatch();
+            assert!(
+                Instant::now() < deadline,
+                "PipeWire registry sync timed out"
+            );
+        }
+        self.nodes.get()
     }
     fn dispatch(&self) {
         assert!(
