@@ -1,5 +1,5 @@
 use afar_core::{
-    backend::{SeatInputEvent, SeatInputSource},
+    backend::{SeatInputEvent, SeatInputSource, SeatInputState},
     wayland::WaylandServer,
 };
 use calloop::Dispatcher;
@@ -68,12 +68,13 @@ impl Session {
                     input.as_source_mut().seat_event(event)?;
                 } else {
                     let mut input = SeatInputSource::new(&self.seat)?;
+                    input.set_configuration(self.policy.input_configuration());
                     input.set_led_state(self.wayland.as_source_mut().server_mut().keyboard_leds());
-                    let input = Dispatcher::new(input, |event, leds, session: &mut Session| {
+                    let input = Dispatcher::new(input, |event, state, session: &mut Session| {
                         if session.closing {
                             return;
                         }
-                        if let Err(error) = session.input_event(event, leds) {
+                        if let Err(error) = session.input_event(event, state) {
                             session.fail(error);
                         }
                     });
@@ -136,7 +137,7 @@ impl Session {
     pub(super) fn input_event(
         &mut self,
         event: SeatInputEvent,
-        leds: &mut smithay::input::keyboard::LedState,
+        state: &mut SeatInputState,
     ) -> Result<()> {
         let event = match event {
             SeatInputEvent::Input(event) => event,
@@ -215,7 +216,8 @@ impl Session {
             self.redraw();
         }
         server.flush()?;
-        *leds = server.keyboard_leds();
+        state.leds = server.keyboard_leds();
+        state.configuration = self.policy.input_configuration();
         Ok(())
     }
 }

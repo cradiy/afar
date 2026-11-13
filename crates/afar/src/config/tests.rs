@@ -248,3 +248,49 @@ fn keyboard_configuration_rejects_invalid_mappings_and_ambiguous_fields_with_loc
     assert_eq!(settings.keyboard.repeat_delay, 0);
     assert_eq!(settings.steps.normal, 8);
 }
+
+#[test]
+fn input_configuration_accepts_device_classes_and_rejects_ambiguous_or_invalid_settings() {
+    let source = r#"input {
+        mouse { accel-speed -0.5; accel-profile "flat"; left-handed #true; }
+        touchpad { natural-scroll #true; tap #false; tap-drag #false; disable-while-typing #true; }
+        device "Afar isolated touchpad" { natural-scroll #false; }
+        device "Other mouse" { accel-speed 1; }
+    }"#;
+    let settings = Settings::parse(Path::new("input.kdl"), source).unwrap();
+    assert_eq!(settings.input.devices.len(), 2);
+    assert_eq!(
+        settings.input.mouse.accel_profile,
+        Some(afar_core::backend::AccelerationProfile::Flat)
+    );
+    assert_eq!(settings.input.touchpad.tap, Some(false));
+    assert_eq!(
+        settings.input.devices["Afar isolated touchpad"].natural_scroll,
+        Some(false)
+    );
+    for source in [
+        "input { mouse { accel-speed #nan; } }",
+        "input { mouse { accel-speed #inf; } }",
+        "input { mouse { accel-speed 1.01; } }",
+        "input { mouse { accel-speed -1.01; } }",
+        "input { mouse { accel-speed \"fast\"; } }",
+        "input { mouse { accel-profile \"custom\"; } }",
+        "input { mouse { natural-scroll true; } }",
+        "input { touchpad { tap 1; } }",
+        "input { mouse { tap #true; } }",
+        "input { touchpad { unknown #true; } }",
+        "input { mouse {}; mouse {}; }",
+        "input { touchpad {}; touchpad {}; }",
+        "input { device \"x\" {}; device \"x\" {}; }",
+        "input { device \"\" {}; }",
+        "input { device 1 {}; }",
+        "input { unknown {}; }",
+        "input {}\ninput {}",
+        "input { mouse { left-handed #true; left-handed #false; } }",
+        r#"input { device "bad\u{0}name" {}; }"#,
+    ] {
+        let error = Settings::parse(Path::new("input.kdl"), &format!("\n{source}")).unwrap_err();
+        assert_eq!(error.path, Path::new("input.kdl"));
+        assert!(error.line >= 2 && error.column > 0, "{error}");
+    }
+}

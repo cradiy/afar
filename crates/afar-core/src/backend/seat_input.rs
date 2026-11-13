@@ -5,6 +5,7 @@ use std::{
     os::fd::{AsFd, AsRawFd, OwnedFd, RawFd},
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
 };
 
 use rustix::{
@@ -26,6 +27,15 @@ use smithay::{
 };
 
 use super::{SeatError, SeatSession};
+
+mod configuration;
+pub use configuration::{AccelSpeed, AccelerationProfile, DeviceParameters, InputConfiguration};
+
+#[derive(Default)]
+pub struct SeatInputState {
+    pub leds: LedState,
+    pub configuration: Arc<InputConfiguration>,
+}
 
 #[derive(Debug)]
 pub struct SeatInputOpenError {
@@ -136,7 +146,7 @@ struct Keyboard {
 /// A seat-authorized udev input context. The owner cancels Wayland input first,
 /// then calls seat_event synchronously before SeatSource acknowledges disable.
 /// Suspension closes evdev descriptors even if consumers retain device events.
-/// Event metadata carries desired hardware indicators back from input routing.
+/// Event metadata returns hardware indicators and device configuration from routing.
 pub struct SeatInputSource {
     backend: LibinputInputBackend,
     seat: SeatSession,
@@ -145,7 +155,9 @@ pub struct SeatInputSource {
     removed: Vec<input::Device>,
     control: Option<Token>,
     keyboards: Vec<Keyboard>,
-    leds: LedState,
+    state: SeatInputState,
+    configuration: Arc<InputConfiguration>,
+    pointers: Vec<configuration::Pointer>,
 }
 
 impl SeatInputSource {
@@ -172,23 +184,38 @@ impl SeatInputSource {
             removed: Vec::new(),
             control: None,
             keyboards: Vec::new(),
-            leds: LedState::default(),
+            state: SeatInputState::default(),
+            configuration: Arc::default(),
+            pointers: Vec::new(),
         })
     }
 
     /// Set the desired physical indicators outside input dispatch. Inactive
     /// contexts retain them for devices admitted after the seat resumes.
-    /// During dispatch, update the event's LedState metadata instead.
+    /// During dispatch, update the event's SeatInputState metadata instead.
     pub fn set_led_state(&mut self, leds: LedState) {
-        self.leds = leds;
+        self.state.leds = leds;
         self.sync_leds();
+    }
+
+    pub fn set_configuration(&mut self, configuration: Arc<InputConfiguration>) {
+        self.state.configuration = configuration;
+        self.sync_configuration();
+    }
+
+    fn sync_configuration(&mut self) {
+        configuration::synchronize(
+            &mut self.configuration,
+            &self.state.configuration,
+            &mut self.pointers,
+        );
     }
 
     fn sync_leds(&mut self) {
         if self.activity != Activity::Active {
             return;
         }
-        let leds = self.leds.into();
+        let leds = self.state.leds.into();
         for keyboard in &mut self.keyboards {
             if keyboard.applied != Some(leds) {
                 keyboard.device.led_update(leds);
@@ -199,6 +226,7 @@ impl SeatInputSource {
 
     fn suspend_context(&mut self) {
         self.keyboards.clear();
+        self.pointers.clear();
         let mut context = self.backend.context().clone();
         context.suspend();
         // Old input must not leak through an immediate pause/resume. Keep only
@@ -250,7 +278,7 @@ impl Drop for SeatInputSource {
 
 impl EventSource for SeatInputSource {
     type Event = SeatInputEvent;
-    type Metadata = LedState;
+    type Metadata = SeatInputState;
     type Ret = ();
     type Error = io::Error;
     const NEEDS_EXTRA_LIFECYCLE_EVENTS: bool = true;
@@ -269,50 +297,49 @@ impl EventSource for SeatInputSource {
         mut callback: F,
     ) -> io::Result<PostAction>
     where
-        F: FnMut(SeatInputEvent, &mut LedState),
+        F: FnMut(SeatInputEvent, &mut SeatInputState),
     {
         for device in self.removed.drain(..) {
             callback(
                 SeatInputEvent::Input(InputEvent::DeviceRemoved { device }),
-                &mut self.leds,
+                &mut self.state,
             );
         }
         for error in self.errors.borrow_mut().drain(..) {
-            callback(SeatInputEvent::OpenFailed(error), &mut self.leds);
+            callback(SeatInputEvent::OpenFailed(error), &mut self.state);
         }
+        self.sync_configuration();
         if Some(token) == self.control {
             self.sync_leds();
             return Ok(PostAction::Continue);
         }
         let active = self.activity == Activity::Active;
         let keyboards = &mut self.keyboards;
-        let leds = &mut self.leds;
+        let state = &mut self.state;
+        let configuration = &mut self.configuration;
+        let pointers = &mut self.pointers;
         match self.backend.process_events(readiness, token, |event, _| {
             match &event {
                 InputEvent::DeviceAdded { device } if active => {
-                    if device.config_tap_finger_count() > 0 {
-                        let mut touchpad = device.clone();
-                        if let Err(error) = touchpad.config_tap_set_enabled(true) {
-                            log::warn!("Cannot enable tap-to-click on {}: {error:?}", touchpad.name());
-                        }
-                        if let Err(error) = touchpad.config_tap_set_drag_enabled(true) {
-                            log::warn!("Cannot enable tap-and-drag on {}: {error:?}", touchpad.name());
-                        }
-                        log::info!(target: "afar::interaction", "Touchpad configured name={:?} tap={} tap_drag={} drag_lock={} click_method={:?} disable_while_typing={}",
-                            touchpad.name(), touchpad.config_tap_enabled(), touchpad.config_tap_drag_enabled(),
-                            touchpad.config_tap_drag_lock_enabled(), touchpad.config_click_method(), touchpad.config_dwt_enabled());
+                    if let Some(pointer) = configuration::Pointer::new(device, configuration) {
+                        pointers.push(pointer);
                     }
                     if device.has_capability(input::DeviceCapability::Keyboard) {
-                        keyboards.push(Keyboard { device: device.clone(), applied: None });
+                        keyboards.push(Keyboard {
+                            device: device.clone(),
+                            applied: None,
+                        });
                     }
                 }
                 InputEvent::DeviceRemoved { device } => {
-                    keyboards.retain(|keyboard| &keyboard.device != device)
+                    keyboards.retain(|keyboard| &keyboard.device != device);
+                    pointers.retain(|pointer| !pointer.matches(device));
                 }
                 _ => (),
             }
             if active || matches!(event, InputEvent::DeviceRemoved { .. }) {
-                callback(SeatInputEvent::Input(event), leds);
+                callback(SeatInputEvent::Input(event), state);
+                configuration::synchronize(configuration, &state.configuration, pointers);
             }
         }) {
             Ok(action) => {

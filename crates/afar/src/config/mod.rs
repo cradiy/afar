@@ -18,6 +18,7 @@ use smithay::{
 use crate::commands::{Direction, Shortcut};
 
 mod chord;
+mod input;
 mod keyboard;
 pub(crate) use keyboard::Keyboard;
 pub(crate) mod reload;
@@ -102,6 +103,7 @@ pub(crate) struct Settings {
     pub bindings: BTreeMap<Chord, Action>,
     pub steps: Steps,
     pub keyboard: Keyboard,
+    pub input: std::sync::Arc<afar_core::backend::InputConfiguration>,
     pub pointer: Pointer,
     pub layout: Layout,
     pub width_presets: Vec<f64>,
@@ -190,6 +192,7 @@ impl Settings {
                 .unwrap(),
             appearance,
             bindings: BTreeMap::new(),
+            input: Default::default(),
             keyboard: Keyboard {
                 keymap: None,
                 repeat_delay: reader
@@ -404,6 +407,7 @@ impl Settings {
                         }
                     }
                 }
+                "input" => self.input = reader.input(node)?,
                 "pointer" => {
                     reader.unique(children)?;
                     for node in children.nodes() {

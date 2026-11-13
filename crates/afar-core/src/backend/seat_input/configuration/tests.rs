@@ -1,0 +1,185 @@
+use super::*;
+use rustix::fs::{Mode, OFlags, open};
+use smithay::reexports::input::{Libinput, LibinputInterface};
+use std::{os::fd::OwnedFd, path::Path};
+
+struct Interface;
+impl LibinputInterface for Interface {
+    fn open_restricted(&mut self, path: &Path, flags: i32) -> Result<OwnedFd, i32> {
+        open(path, OFlags::from_bits_retain(flags as u32), Mode::empty())
+            .map_err(|error| -error.raw_os_error())
+    }
+    fn close_restricted(&mut self, fd: OwnedFd) {
+        drop(fd);
+    }
+}
+fn run(path: &Path, touchpad: bool) {
+    let mut context = Libinput::new_from_path(Interface);
+    let device = context
+        .path_add_device(path.to_str().unwrap())
+        .expect("input device must be accessible to this isolated context");
+    let mut pointer = Pointer::new(&device, &InputConfiguration::default()).unwrap();
+    assert_eq!(pointer.touchpad, touchpad);
+    let speed = if device.config_accel_is_available() {
+        Some(AccelSpeed::new(0.35).unwrap())
+    } else {
+        None
+    };
+    let natural = device
+        .config_scroll_has_natural_scroll()
+        .then(|| !device.config_scroll_default_natural_scroll_enabled());
+    let left = device
+        .config_left_handed_is_available()
+        .then(|| !device.config_left_handed_default());
+    let tap = (device.config_tap_finger_count() > 0).then_some(false);
+    let dwt = device
+        .config_dwt_is_available()
+        .then(|| !device.config_dwt_default_enabled());
+    let profile = device
+        .config_accel_profiles()
+        .contains(&AccelProfile::Flat)
+        .then_some(AccelerationProfile::Flat);
+    let requested = DeviceParameters {
+        accel_speed: speed,
+        accel_profile: profile,
+        natural_scroll: natural,
+        left_handed: left,
+        tap,
+        tap_drag: tap,
+        disable_while_typing: dwt,
+    };
+    let mut configuration = InputConfiguration::default();
+    if touchpad {
+        configuration.touchpad = requested;
+    } else {
+        configuration.mouse = requested;
+    }
+    pointer.configure(&configuration);
+    if speed.is_some() {
+        assert_eq!(device.config_accel_speed(), 0.35);
+    }
+    if natural.is_some() {
+        assert_eq!(Some(device.config_scroll_natural_scroll_enabled()), natural);
+    }
+    if left.is_some() {
+        assert_eq!(Some(device.config_left_handed()), left);
+    }
+    if tap.is_some() {
+        assert!(!device.config_tap_enabled());
+        assert!(!device.config_tap_drag_enabled());
+    }
+    if profile.is_some() {
+        assert_eq!(device.config_accel_profile(), Some(AccelProfile::Flat));
+    }
+    if dwt.is_some() {
+        assert_eq!(Some(device.config_dwt_enabled()), dwt);
+    }
+
+    let name = device.name().into_owned();
+    configuration.devices.insert(
+        format!("{name} [unmatched]"),
+        DeviceParameters {
+            accel_speed: Some(AccelSpeed::new(-0.4).unwrap()),
+            ..Default::default()
+        },
+    );
+    pointer.configure(&configuration);
+    if speed.is_some() {
+        assert_eq!(
+            device.config_accel_speed(),
+            0.35,
+            "device names match exactly"
+        );
+    }
+    configuration.devices.insert(
+        name,
+        DeviceParameters {
+            accel_speed: Some(AccelSpeed::new(-0.4).unwrap()),
+            ..Default::default()
+        },
+    );
+    pointer.configure(&configuration);
+    if speed.is_some() {
+        assert_eq!(device.config_accel_speed(), -0.4);
+    }
+    if natural.is_some() {
+        assert_eq!(
+            Some(device.config_scroll_natural_scroll_enabled()),
+            natural,
+            "unspecified device fields inherit their class"
+        );
+    }
+    pointer.configure(&InputConfiguration::default());
+    if speed.is_some() {
+        assert_eq!(
+            device.config_accel_speed(),
+            device.config_accel_default_speed()
+        );
+    }
+    if natural.is_some() {
+        assert_eq!(
+            device.config_scroll_natural_scroll_enabled(),
+            device.config_scroll_default_natural_scroll_enabled()
+        );
+    }
+    if left.is_some() {
+        assert_eq!(
+            device.config_left_handed(),
+            device.config_left_handed_default()
+        );
+    }
+    if profile.is_some() {
+        assert_eq!(
+            device.config_accel_profile(),
+            device.config_accel_default_profile()
+        );
+    }
+    if dwt.is_some() {
+        assert_eq!(
+            device.config_dwt_enabled(),
+            device.config_dwt_default_enabled()
+        );
+    }
+    if tap.is_some() {
+        assert!(device.config_tap_enabled());
+        assert!(device.config_tap_drag_enabled());
+    }
+    context.path_remove_device(device);
+    drop(pointer);
+    let replacement = context.path_add_device(path.to_str().unwrap()).unwrap();
+    let _configured = Pointer::new(&replacement, &configuration).unwrap();
+    if speed.is_some() {
+        assert_eq!(
+            replacement.config_accel_speed(),
+            -0.4,
+            "new device instances receive the retained named configuration"
+        );
+    }
+    if natural.is_some() {
+        assert_eq!(
+            Some(replacement.config_scroll_natural_scroll_enabled()),
+            natural
+        );
+    }
+    if tap.is_some() {
+        assert!(!replacement.config_tap_enabled());
+    }
+    context.path_remove_device(replacement);
+}
+
+#[test]
+#[ignore = "requires AFAR_TEST_MOUSE_DEVICE; uses a separate libinput context without injecting events"]
+fn native_mouse_configuration_applies_overrides_and_restores_defaults() {
+    run(
+        Path::new(&std::env::var_os("AFAR_TEST_MOUSE_DEVICE").unwrap()),
+        false,
+    );
+}
+#[test]
+#[ignore = "requires AFAR_TEST_TOUCHPAD_DEVICE; uses a separate libinput context without injecting events"]
+fn native_touchpad_configuration_applies_overrides_and_restores_defaults() {
+    run(
+        Path::new(&std::env::var_os("AFAR_TEST_TOUCHPAD_DEVICE").unwrap()),
+        true,
+    );
+}

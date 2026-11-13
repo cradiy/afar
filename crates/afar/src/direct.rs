@@ -217,7 +217,9 @@ pub(super) fn run(
                 server.physical_keyboard_modifiers(),
             )?;
             if let Some((input, _)) = &session.input {
-                input.as_source_mut().set_led_state(server.keyboard_leds());
+                let mut input = input.as_source_mut();
+                input.set_configuration(session.policy.input_configuration());
+                input.set_led_state(server.keyboard_leds());
             }
             server.flush()?;
             Ok(())
@@ -589,7 +591,9 @@ impl Session {
         }
         server.flush()?;
         if let Some((input, _)) = &self.input {
-            input.as_source_mut().set_led_state(server.keyboard_leds());
+            let mut input = input.as_source_mut();
+            input.set_configuration(self.policy.input_configuration());
+            input.set_led_state(server.keyboard_leds());
         }
         Ok(())
     }

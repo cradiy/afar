@@ -51,6 +51,10 @@ pub(super) struct DesktopPolicy {
 }
 
 impl DesktopPolicy {
+    pub fn input_configuration(&self) -> std::sync::Arc<afar_core::backend::InputConfiguration> {
+        self.settings.borrow().input.clone()
+    }
+
     pub fn shortcut_settings(&self) -> Rc<RefCell<Settings>> {
         self.settings.clone()
     }

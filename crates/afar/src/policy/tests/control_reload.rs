@@ -759,3 +759,85 @@ fn keyboard_reload_rejects_bad_xkb_atomically_and_waits_for_a_held_modifier() {
     assert_eq!(harness.owner.policy.settings.borrow().steps.fine, 9);
     assert!(!harness.owner.policy.configuration_deferred());
 }
+
+#[test]
+fn input_configuration_reload_is_atomic_deferred_by_pointer_holds_and_retained_without_devices() {
+    let mut harness = Harness::new();
+    output(&mut harness.owner.server, (800, 600), 1.);
+    let mut wayland = Client::new(&mut harness.owner.server);
+    let window = wayland.window(&mut harness.owner.server, (100, 80));
+    harness
+        .owner
+        .policy
+        .reconcile_windows(&mut harness.owner.server, true);
+    harness
+        .owner
+        .server
+        .place_window(&window.id, (100, 100).into());
+    harness
+        .owner
+        .server
+        .pointer_motion((110., 110.).into(), InputTime::now());
+    harness
+        .owner
+        .server
+        .pointer_button(272, ButtonState::Pressed, InputTime::now());
+    assert!(harness.owner.server.pointer_grabbed());
+    let mut writer = harness.writer(
+        r#"input {
+        mouse { left-handed #true; }
+        touchpad { natural-scroll #true; }
+        device "Afar isolated touchpad" { tap #false; }
+    }"#,
+    );
+    let (mut client, candidate) = harness.run(|socket| {
+        let mut client = ControlClient::connect(&socket).unwrap();
+        client.subscribe().unwrap();
+        let reply = reload(&mut client).0.unwrap();
+        assert_eq!(reply["outcome"], "deferred");
+        (client, reply["candidate"].clone())
+    });
+    assert_eq!(
+        harness.owner.policy.input_configuration().mouse.left_handed,
+        None
+    );
+    harness
+        .owner
+        .server
+        .pointer_button(272, ButtonState::Released, InputTime::now());
+    harness
+        .owner
+        .policy
+        .dispatch_shortcuts(&mut harness.owner.server)
+        .unwrap();
+    harness.sync();
+    let active = harness.owner.policy.input_configuration();
+    assert_eq!(active.mouse.left_handed, Some(true));
+    assert_eq!(active.touchpad.natural_scroll, Some(true));
+    assert_eq!(active.devices["Afar isolated touchpad"].tap, Some(false));
+    let revision = harness.owner.policy.configuration_revision();
+    writer.set_len(0).unwrap();
+    writer.seek(SeekFrom::Start(0)).unwrap();
+    writer
+        .write_all(b"input { mouse { accel-speed 2; } }\nkeyboard { operation { fine-step 9; } }")
+        .unwrap();
+    harness.run(move |_| {
+        let mut changes = Vec::new();
+        client
+            .call_with_events("config.reload", json!({}), |event| {
+                changes.extend(event.changes);
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(
+            changes
+                .iter()
+                .any(|change| change["type"] == "configuration.finished"
+                    && change["candidate"] == candidate
+                    && change["outcome"] == "applied")
+        );
+    });
+    assert_eq!(harness.owner.policy.configuration_revision(), revision);
+    assert_eq!(harness.owner.policy.settings.borrow().steps.fine, 1);
+    assert_eq!(harness.owner.policy.input_configuration(), active);
+}
