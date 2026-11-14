@@ -94,6 +94,7 @@ mod toplevel_management;
 mod touch;
 mod transition;
 mod transport;
+mod virtual_pointer;
 mod window;
 mod window_mode;
 mod xwayland;
@@ -152,6 +153,7 @@ pub struct WaylandServer {
     retired_output_globals: Vec<output::RetiredOutputGlobal>,
     accepting_clients: bool,
     xwayland: xwayland::Integration,
+    virtual_pointer_filter: Option<virtual_pointer::Filter>,
 }
 
 #[derive(Debug)]
@@ -270,6 +272,7 @@ impl WaylandServer {
             >(&display.handle()),
             _cursor_shape: CursorShapeManagerState::new::<State>(&display.handle()),
             relative_pointer: None,
+            virtual_pointers: virtual_pointer::Pointers::default(),
             pointer_warp: None,
             pointer_constraints: pointer_constraints::Constraints::default(),
             pointer_gestures: pointer_gestures::Gestures::default(),
@@ -342,6 +345,7 @@ impl WaylandServer {
             retired_output_globals: Vec::new(),
             accepting_clients: true,
             xwayland: xwayland::Integration::new(),
+            virtual_pointer_filter: None,
         })
     }
 
@@ -390,27 +394,33 @@ impl WaylandServer {
 
     /// Flushes outgoing events and retires clients disconnected outside dispatch.
     pub fn flush(&mut self) -> io::Result<()> {
-        self.retire_disconnected_clients()?;
-        self.drive_xwayland()?;
-        self.state.refresh_session_lock();
-        self.state.refresh_layer_focus();
-        if std::mem::take(&mut self.state.dialog_focus_dirty) {
-            self.state.refresh_dialog_focus();
+        loop {
+            self.retire_disconnected_clients()?;
+            self.dispatch_virtual_pointers();
+            self.drive_xwayland()?;
+            self.state.refresh_session_lock();
+            self.state.refresh_layer_focus();
+            if std::mem::take(&mut self.state.dialog_focus_dirty) {
+                self.state.refresh_dialog_focus();
+            }
+            self.state.refresh_input_method();
+            self.state.refresh_drag();
+            self.state.apply_constraint_hint();
+            if self.state.input_method.pointer_dirty {
+                self.state
+                    .refresh_pointer(smithay::backend::input::InputTime::now());
+            }
+            self.state.refresh_cursor_output();
+            self.state.refresh_output_captures();
+            self.refresh_idle_inhibition();
+            self.state.idle.refresh()?;
+            self.transport
+                .flush(&mut self.display.handle().backend_handle())?;
+            self.retire_disconnected_clients()?;
+            if !self.state.virtual_pointers.pending() {
+                return Ok(());
+            }
         }
-        self.state.refresh_input_method();
-        self.state.refresh_drag();
-        self.state.apply_constraint_hint();
-        if self.state.input_method.pointer_dirty {
-            self.state
-                .refresh_pointer(smithay::backend::input::InputTime::now());
-        }
-        self.state.refresh_cursor_output();
-        self.state.refresh_output_captures();
-        self.refresh_idle_inhibition();
-        self.state.idle.refresh()?;
-        self.transport
-            .flush(&mut self.display.handle().backend_handle())?;
-        self.retire_disconnected_clients()
     }
 
     /// Stops accepting clients and runs resource destructors before display
@@ -431,6 +441,7 @@ impl WaylandServer {
             backend.kill_client(id, DisconnectReason::ConnectionClosed);
         }
         self.retire_disconnected_clients()?;
+        self.dispatch_virtual_pointers();
         self.refresh_idle_inhibition();
         self.state.idle.refresh()
     }
@@ -581,6 +592,7 @@ struct State {
     seats: SeatState<Self>,
     keyboard: KeyboardHandle<Self>,
     physical_leds: smithay::input::keyboard::LedState,
+    virtual_pointers: virtual_pointer::Pointers,
     relative_pointer: Option<smithay::wayland::relative_pointer::RelativePointerManagerState>,
     pointer_warp: Option<smithay::wayland::pointer_warp::PointerWarpManager>,
     pointer_constraints: pointer_constraints::Constraints,

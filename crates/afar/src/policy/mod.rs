@@ -98,6 +98,11 @@ impl DesktopPolicy {
         server.set_animations(settings.animations);
         server.set_appearance(settings.appearance);
         let settings = Rc::new(RefCell::new(settings));
+        let pointer_settings = settings.clone();
+        server.enable_virtual_pointer(move |server, button, time| {
+            let settings = pointer_settings.borrow();
+            pointer_press(server, button, time, &settings.pointer, settings.layout)
+        });
         let policy = Self {
             last_mapping: 0,
             initial_rules: rules::InitialRules::default(),

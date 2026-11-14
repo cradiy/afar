@@ -645,11 +645,7 @@ impl State {
             }
         }
         match input {
-            Input::Pointer => {
-                self.pointer
-                    .clone()
-                    .release_buttons(self, SERIAL_COUNTER.next_serial(), time)
-            }
+            Input::Pointer => self.release_pointer_buttons(time),
             // These contacts already received cancel. Keep suppressing them
             // until the full physical sequence ends.
             Input::Touch(_) => self.finish_interaction(),
@@ -682,11 +678,7 @@ impl State {
             .is_some_and(|interaction| interaction.restore.is_some())
         {
             if self.pointer_interacting() {
-                self.pointer.clone().release_buttons(
-                    self,
-                    SERIAL_COUNTER.next_serial(),
-                    InputTime::now(),
-                );
+                self.release_pointer_buttons(InputTime::now());
             } else {
                 self.finish_interaction();
             }
@@ -829,11 +821,7 @@ impl State {
             if !self.pointer_interacting() {
                 self.finish_interaction();
             } else {
-                self.pointer.clone().release_buttons(
-                    self,
-                    SERIAL_COUNTER.next_serial(),
-                    InputTime::now(),
-                );
+                self.release_pointer_buttons(InputTime::now());
             }
         }
         let window = self.windows.get_mut(&id.surface).unwrap();

@@ -102,6 +102,9 @@ impl WaylandServer {
         if self.state.input_activity != InputActivity::Enabled || !self.state.pointer_present {
             return;
         }
+        if !self.state.virtual_pointers.button(button, state) {
+            return;
+        }
         if state == ButtonState::Released && !self.state.pointer.is_button_pressed(button) {
             return;
         }
@@ -112,8 +115,7 @@ impl WaylandServer {
             && self.state.popup_grab.is_some()
             && self.state.pointer.current_focus().is_none()
         {
-            let pointer = self.state.pointer.clone();
-            pointer.release_buttons(&mut self.state, SERIAL_COUNTER.next_serial(), time);
+            self.state.release_pointer_buttons(time);
             self.state.dismiss_popup_grab();
             self.state.refresh_pointer(time);
             return;
@@ -170,9 +172,9 @@ impl WaylandServer {
                 state,
             },
         );
-        pointer.frame(&mut self.state);
+        self.state.pointer_frame();
         if interactive && self.state.interaction.is_none() {
-            pointer.release_buttons(&mut self.state, SERIAL_COUNTER.next_serial(), time);
+            self.state.release_pointer_buttons(time);
         }
         if !pointer.is_grabbed() {
             self.state.placement_update |= grabbed;
@@ -188,7 +190,7 @@ impl WaylandServer {
         self.state.refresh_pointer(frame.time);
         let pointer = self.state.pointer.clone();
         pointer.axis(&mut self.state, frame);
-        pointer.frame(&mut self.state);
+        self.state.pointer_frame();
     }
 
     /// Winit positions are host physical pixels. The nested output's scale and
@@ -244,6 +246,17 @@ pub(super) fn axis_frame<B: InputBackend>(event: &B::PointerAxisEvent) -> AxisFr
 }
 
 impl State {
+    fn pointer_frame(&mut self) {
+        if self.virtual_pointers.current.is_none() {
+            self.pointer.clone().frame(self);
+        }
+    }
+    pub(super) fn release_pointer_buttons(&mut self, time: InputTime) {
+        self.virtual_pointers.clear_buttons();
+        self.pointer
+            .clone()
+            .release_buttons(self, SERIAL_COUNTER.next_serial(), time);
+    }
     pub(super) fn cursor_image(&self) -> &CursorImage {
         self.interaction_cursor().unwrap_or(&self.cursor)
     }
@@ -326,7 +339,7 @@ impl State {
         }
         let pointer = self.pointer.clone();
         if !self.interaction_valid() {
-            pointer.release_buttons(self, SERIAL_COUNTER.next_serial(), time);
+            self.release_pointer_buttons(time);
         }
         let mut old = pointer.current_focus();
         if old
@@ -335,7 +348,7 @@ impl State {
         {
             self.pointer_trigger = None;
             self.cancel_gesture(time);
-            pointer.release_buttons(self, SERIAL_COUNTER.next_serial(), time);
+            self.release_pointer_buttons(time);
             pointer.motion(
                 self,
                 None,
@@ -382,7 +395,7 @@ impl State {
                     time,
                 },
             );
-            pointer.frame(self);
+            self.pointer_frame();
         }
         if moved && matches!(self.cursor_image(), CursorImage::Surface { .. }) {
             self.output_update = true;
@@ -400,7 +413,7 @@ impl State {
         }
         let pointer = self.pointer.clone();
         self.pointer_present = false;
-        pointer.release_buttons(self, SERIAL_COUNTER.next_serial(), time);
+        self.release_pointer_buttons(time);
         pointer.motion(
             self,
             None,

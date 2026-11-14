@@ -11,6 +11,7 @@ mod constraints;
 mod gestures;
 mod relative;
 mod shape;
+mod virtual_pointer;
 mod warp;
 mod x11;
 

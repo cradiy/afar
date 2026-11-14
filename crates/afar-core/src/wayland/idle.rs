@@ -146,7 +146,8 @@ impl WaylandServer {
 
 impl State {
     pub(super) fn notify_activity(&mut self) {
-        if self.input_activity == InputActivity::Enabled {
+        if self.input_activity == InputActivity::Enabled && self.virtual_pointers.current.is_none()
+        {
             self.idle.activity();
         }
     }

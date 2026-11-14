@@ -113,7 +113,7 @@ impl State {
             },
         );
         pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
-        pointer.release_buttons(self, SERIAL_COUNTER.next_serial(), time);
+        self.release_pointer_buttons(time);
     }
 
     pub(in super::super) fn refresh_drag(&mut self) {
