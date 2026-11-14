@@ -137,7 +137,7 @@ pub(super) fn block_timestamp(state: &mut State, display: &DisplayHandle, surfac
     {
         super::post_no_memory(
             display,
-            &client,
+            client.id(),
             "surface commit timer queue is full".into(),
         );
         return;

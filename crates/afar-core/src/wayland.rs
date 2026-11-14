@@ -83,6 +83,7 @@ mod render;
 mod scaling;
 mod scene;
 mod screencopy;
+mod security_context;
 mod session_lock;
 mod shortcut_inhibit;
 mod size_constraints;
@@ -228,6 +229,11 @@ impl WaylandServer {
         transport
             .watch(commit_timing.timer.as_fd())
             .map_err(InitError::Io)?;
+        let security_context =
+            security_context::Contexts::new(&display.handle()).map_err(InitError::Io)?;
+        transport
+            .watch(security_context.as_fd())
+            .map_err(InitError::Io)?;
         let mut seats = SeatState::new();
         let mut seat = seats.new_wl_seat(&display.handle(), "afar-seat0");
         let pointer = seat.add_pointer();
@@ -279,6 +285,7 @@ impl WaylandServer {
             _cursor_shape: CursorShapeManagerState::new::<State>(&display.handle()),
             relative_pointer: None,
             virtual_pointers: virtual_pointer::Pointers::default(),
+            security_context,
             pointer_warp: None,
             pointer_constraints: pointer_constraints::Constraints::default(),
             pointer_gestures: pointer_gestures::Gestures::default(),
@@ -357,6 +364,14 @@ impl WaylandServer {
 
     /// Takes ownership of an already accepted client connection.
     pub fn insert_client(&mut self, stream: UnixStream) -> io::Result<Client> {
+        self.insert_client_in_context(stream, None)
+    }
+
+    fn insert_client_in_context(
+        &mut self,
+        stream: UnixStream,
+        security_context: Option<Arc<smithay::wayland::security_context::SecurityContext>>,
+    ) -> io::Result<Client> {
         if !self.accepting_clients {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -368,6 +383,7 @@ impl WaylandServer {
             stream,
             Arc::new(ClientState {
                 compositor: CompositorClientState::default(),
+                security_context,
                 disconnected_clients: self.disconnected_clients.clone(),
             }),
         )?;
@@ -377,6 +393,7 @@ impl WaylandServer {
 
     /// Dispatches readable requests and disconnects, then flushes outgoing events.
     pub fn dispatch(&mut self) -> io::Result<usize> {
+        self.accept_security_context_clients()?;
         let dispatched = self.display.dispatch_clients(&mut self.state)?;
         self.flush()?;
         Ok(dispatched)
@@ -440,6 +457,7 @@ impl WaylandServer {
         self.disable_dmabuf();
         // Generic unregisters the descriptor before the socket removes its paths.
         self.listener.take();
+        self.state.security_context.stop(&self.transport)?;
         let backend = self.display.handle().backend_handle();
         let mut clients = Vec::new();
         backend.with_all_clients(|id| clients.push(id));
@@ -615,6 +633,7 @@ struct State {
     keyboard: KeyboardHandle<Self>,
     physical_leds: smithay::input::keyboard::LedState,
     virtual_pointers: virtual_pointer::Pointers,
+    security_context: security_context::Contexts,
     relative_pointer: Option<smithay::wayland::relative_pointer::RelativePointerManagerState>,
     pointer_warp: Option<smithay::wayland::pointer_warp::PointerWarpManager>,
     pointer_constraints: pointer_constraints::Constraints,
@@ -647,11 +666,17 @@ struct State {
 }
 
 struct ClientState {
+    security_context: Option<Arc<smithay::wayland::security_context::SecurityContext>>,
     compositor: CompositorClientState,
     disconnected_clients: Arc<Mutex<Vec<ClientId>>>,
 }
 
 impl ClientState {
+    fn is_unrestricted(client: &Client) -> bool {
+        client
+            .get_data::<Self>()
+            .is_some_and(|data| data.security_context.is_none())
+    }
     fn is_native(client: &Client) -> bool {
         client.get_data::<Self>().is_some()
     }
@@ -759,13 +784,13 @@ impl XdgForeignHandler for State {
 
 fn post_no_memory(
     display: &smithay::reexports::wayland_server::DisplayHandle,
-    client: &Client,
+    client: ClientId,
     message: String,
 ) {
     let backend = display.backend_handle();
     let mut display_object = None;
     backend
-        .with_all_objects_for(client.id(), |object| {
+        .with_all_objects_for(client, |object| {
             if object.protocol_id() == 1 {
                 display_object = Some(object);
             }

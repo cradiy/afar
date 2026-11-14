@@ -37,6 +37,7 @@ mod presentation;
 mod scaling;
 mod scene;
 mod screencopy;
+mod security_context;
 mod session_lock;
 mod shortcut_inhibit;
 mod suspension;

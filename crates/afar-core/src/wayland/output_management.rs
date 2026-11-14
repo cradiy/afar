@@ -282,7 +282,7 @@ impl State {
 
 impl GlobalDispatch2<manager::ZwlrOutputManagerV1, State> for Manager {
     fn can_view(&self, client: &Client) -> bool {
-        ClientState::is_native(client)
+        ClientState::is_unrestricted(client)
     }
     fn bind(
         &self,

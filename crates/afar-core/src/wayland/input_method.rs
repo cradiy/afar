@@ -63,10 +63,13 @@ impl InputMethod {
     pub fn new(display: &DisplayHandle, physical_keymap: KeymapFile) -> Self {
         Self {
             _text: TextInputManagerState::new::<State>(display),
-            _method: InputMethodManagerState::new::<State, _>(display, ClientState::is_native),
+            _method: InputMethodManagerState::new::<State, _>(
+                display,
+                ClientState::is_unrestricted,
+            ),
             _virtual_keyboard: VirtualKeyboardManagerState::new::<State, _>(
                 display,
-                ClientState::is_native,
+                ClientState::is_unrestricted,
             ),
             focus: None,
             had_instance: false,

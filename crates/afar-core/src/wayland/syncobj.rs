@@ -251,7 +251,7 @@ pub(super) fn block_acquire(
     {
         super::post_no_memory(
             dh,
-            &surface.client().unwrap(),
+            surface.client().unwrap().id(),
             format!("cannot wait for explicit-sync acquire: {error}"),
         );
     }

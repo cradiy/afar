@@ -159,15 +159,15 @@ impl Capture {
         Self {
             source: OutputCaptureSourceState::new_with_filter::<State, _>(
                 display,
-                ClientState::is_native,
+                ClientState::is_unrestricted,
             ),
             toplevel: ToplevelCaptureSourceState::new_with_filter::<State, _>(
                 display,
-                ClientState::is_native,
+                ClientState::is_unrestricted,
             ),
             copy: ImageCopyCaptureState::new_with_filter::<State, _>(
                 display,
-                ClientState::is_native,
+                ClientState::is_unrestricted,
             ),
             sessions: Vec::new(),
             pending: Vec::new(),

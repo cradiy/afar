@@ -284,7 +284,7 @@ impl XdgToplevelIconHandler for State {
                         .upgrade()
                         .expect("live icon request has a display"),
                 );
-                super::post_no_memory(&display, &toplevel.client().unwrap(), message.into());
+                super::post_no_memory(&display, toplevel.client().unwrap().id(), message.into());
             }
             Err(IconError::Pixels(message)) => {
                 source

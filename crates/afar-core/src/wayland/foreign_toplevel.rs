@@ -17,7 +17,7 @@ impl Toplevels {
         Ok(Self {
             list: ForeignToplevelListState::new_with_filter::<State>(
                 display,
-                ClientState::is_native,
+                ClientState::is_unrestricted,
             ),
             generation: u64::from_ne_bytes(generation),
         })

@@ -42,7 +42,7 @@ impl Pointers {
             matches!(event, InputEvent::DeviceRemoved { .. })
                 || self.devices[&device(event)].owner != *owner
         });
-        super::post_no_memory(self.display.as_ref().unwrap(), owner, message.into());
+        super::post_no_memory(self.display.as_ref().unwrap(), owner.id(), message.into());
     }
     pub fn clear_buttons(&mut self) {
         self.physical_buttons.clear();
@@ -170,7 +170,7 @@ impl WaylandServer {
         assert!(self.state.virtual_pointers.manager.is_none());
         self.state.virtual_pointers.manager = Some(VirtualPointerManagerState::new::<State, _>(
             &self.display.handle(),
-            ClientState::is_native,
+            ClientState::is_unrestricted,
         ));
         self.state.virtual_pointers.display = Some(self.display.handle());
         self.virtual_pointer_filter = Some(Box::new(filter));

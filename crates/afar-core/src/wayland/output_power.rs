@@ -135,6 +135,9 @@ impl WaylandServer {
 }
 
 impl GlobalDispatch2<manager::ZwlrOutputPowerManagerV1, State> for Manager {
+    fn can_view(&self, client: &Client) -> bool {
+        super::ClientState::is_unrestricted(client)
+    }
     fn bind(
         &self,
         _: &mut State,

@@ -452,7 +452,7 @@ impl GlobalDispatch<ZwlrScreencopyManagerV1, ()> for State {
             .push(manager.downgrade());
     }
     fn can_view(client: Client, _: &()) -> bool {
-        ClientState::is_native(&client)
+        ClientState::is_unrestricted(&client)
     }
 }
 impl Dispatch<ZwlrScreencopyManagerV1, LastCopy> for State {

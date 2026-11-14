@@ -200,7 +200,7 @@ impl Dispatch2<notifier::ExtIdleNotifierV1, State> for Manager {
         {
             super::post_no_memory(
                 display,
-                client,
+                client.id(),
                 "seat idle notification capacity exceeded".into(),
             );
             return;

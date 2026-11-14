@@ -26,13 +26,14 @@ pub(super) struct DataDevice {
 
 impl DataDevice {
     pub fn new(display: &DisplayHandle) -> Self {
-        let primary = PrimarySelectionState::new_with_filter::<State, _>(display, |client| {
-            client.get_data::<super::ClientState>().is_some()
-        });
+        let primary = PrimarySelectionState::new_with_filter::<State, _>(
+            display,
+            super::ClientState::is_native,
+        );
         let control = DataControlState::new::<State, _>(
             display,
             Some(&primary),
-            super::ClientState::is_native,
+            super::ClientState::is_unrestricted,
         );
         Self {
             state: DataDeviceState::new::<State>(display),

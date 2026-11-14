@@ -86,6 +86,40 @@ struct Probe {
     xwayland_shell_seen: bool,
 }
 
+fn roundtrip(
+    connection: &Connection,
+    queue: &mut EventQueue<Probe>,
+    probe: &mut Probe,
+    mut dispatch: impl FnMut(),
+) {
+    let done = Arc::new(AtomicBool::new(false));
+    connection.display().sync(&queue.handle(), done.clone());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !done.load(Ordering::Relaxed) {
+        connection.flush().unwrap();
+        dispatch();
+        queue.dispatch_pending(probe).unwrap();
+        if done.load(Ordering::Relaxed) {
+            break;
+        }
+        let Some(read) = queue.prepare_read() else {
+            continue;
+        };
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .expect("Wayland roundtrip timed out");
+        let fd = read.connection_fd();
+        let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+        assert_ne!(
+            poll(&mut fds, Some(&Timespec::try_from(remaining).unwrap())).unwrap(),
+            0,
+            "Wayland roundtrip timed out"
+        );
+        read.read().unwrap();
+        queue.dispatch_pending(probe).unwrap();
+    }
+}
+
 impl TestClient {
     fn connect(server: &mut WaylandServer) -> Self {
         let mut client = Self::attach(server);
@@ -135,34 +169,12 @@ impl TestClient {
     }
 
     fn sync_with(&mut self, mut dispatch: impl FnMut()) {
-        let done = Arc::new(AtomicBool::new(false));
-        self.connection
-            .display()
-            .sync(&self.queue.handle(), done.clone());
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !done.load(Ordering::Relaxed) {
-            self.connection.flush().unwrap();
-            dispatch();
-            self.queue.dispatch_pending(&mut self.probe).unwrap();
-            if done.load(Ordering::Relaxed) {
-                break;
-            }
-            let Some(read) = self.queue.prepare_read() else {
-                continue;
-            };
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .expect("Wayland roundtrip timed out");
-            let fd = read.connection_fd();
-            let mut fds = [PollFd::new(&fd, PollFlags::IN)];
-            assert_ne!(
-                poll(&mut fds, Some(&Timespec::try_from(remaining).unwrap())).unwrap(),
-                0,
-                "Wayland roundtrip timed out"
-            );
-            read.read().unwrap();
-            self.queue.dispatch_pending(&mut self.probe).unwrap();
-        }
+        roundtrip(
+            &self.connection,
+            &mut self.queue,
+            &mut self.probe,
+            &mut dispatch,
+        );
     }
 
     fn create_surface(&self) -> wl_surface::WlSurface {

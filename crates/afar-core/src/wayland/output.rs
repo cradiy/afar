@@ -523,7 +523,7 @@ impl OutputHandler for State {
     ) {
         if output
             .client()
-            .is_some_and(|client| super::ClientState::is_native(&client))
+            .is_some_and(|client| super::ClientState::is_unrestricted(&client))
         {
             self.refresh_managed_outputs();
         }
