@@ -119,6 +119,7 @@ pub use pointer::CursorImage;
 pub use popup::{Popup, PopupId};
 pub use presentation::ScenePresentation;
 pub use scene::{SceneElement, WindowHit};
+pub use smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1::Type as ContentType;
 pub mod appearance;
 pub use appearance::{Appearance, AppearanceRenderer};
 pub(crate) use session_lock::LockFrame;
@@ -135,6 +136,8 @@ pub use xwayland::{XWaylandEvent, XWaylandExit, XWaylandOptions, XWaylandStatus}
 #[derive(Debug, Clone)]
 pub struct SurfaceContent {
     pub buffer: Buffer,
+    /// Committed client hint, with the same surface transaction as this content.
+    pub content_type: ContentType,
     pub view: SurfaceView,
     pub buffer_scale: i32,
     pub buffer_transform: Transform,
@@ -238,6 +241,9 @@ impl WaylandServer {
             shm: ShmState::new::<State>(&display.handle(), []),
             _single_pixel: SinglePixelBufferState::new::<State>(&display.handle()),
             _alpha_modifier: AlphaModifierState::new::<State>(&display.handle()),
+            _content_type: smithay::wayland::content_type::ContentTypeState::new::<State>(
+                &display.handle(),
+            ),
             rendering_active: true,
             motion_enabled: false,
             animations: Animations::default(),
@@ -502,9 +508,24 @@ impl WaylandServer {
     /// holder releases the buffer; pending and synchronized cached attachments
     /// are not exposed before they take effect. This does not copy pixel data.
     pub fn surface_content(&self, id: &ObjectId) -> Option<SurfaceContent> {
-        with_renderer_surface_state(self.surface(id)?, |state| {
+        let surface = self.surface(id)?;
+        let content_type = smithay::wayland::compositor::with_states(surface, |states| {
+            use smithay::wayland::content_type::ContentTypeSurfaceCachedState;
+
+            if states.cached_state.has::<ContentTypeSurfaceCachedState>() {
+                *states
+                    .cached_state
+                    .get::<ContentTypeSurfaceCachedState>()
+                    .current()
+                    .content_type()
+            } else {
+                ContentType::None
+            }
+        });
+        with_renderer_surface_state(surface, |state| {
             Some(SurfaceContent {
                 buffer: state.buffer()?.clone(),
+                content_type,
                 view: state.view().expect("committed buffers have a surface view"),
                 buffer_scale: state.buffer_scale(),
                 buffer_transform: state.buffer_transform(),
@@ -543,6 +564,7 @@ struct State {
     shm: ShmState,
     _single_pixel: SinglePixelBufferState,
     _alpha_modifier: AlphaModifierState,
+    _content_type: smithay::wayland::content_type::ContentTypeState,
     rendering_active: bool,
     motion_enabled: bool,
     animations: Animations,

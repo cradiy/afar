@@ -10,6 +10,7 @@ mod appearance;
 mod background;
 mod bounds;
 mod capture;
+mod content_type;
 mod data_device;
 mod decoration;
 mod dialog;

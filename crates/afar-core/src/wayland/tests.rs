@@ -26,6 +26,7 @@ use wayland_protocols::{
     wp::{
         alpha_modifier::v1::client::{wp_alpha_modifier_surface_v1, wp_alpha_modifier_v1},
         commit_timing::v1::client::{wp_commit_timer_v1, wp_commit_timing_manager_v1},
+        content_type::v1::client::{wp_content_type_manager_v1, wp_content_type_v1},
         cursor_shape::v1::client::wp_cursor_shape_manager_v1,
         fifo::v1::client::{wp_fifo_manager_v1, wp_fifo_v1},
         fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1},
@@ -64,6 +65,7 @@ struct Probe {
     shm: Option<wl_shm::WlShm>,
     single_pixel: Option<wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1>,
     alpha_modifier: Option<wp_alpha_modifier_v1::WpAlphaModifierV1>,
+    content_type: Option<wp_content_type_manager_v1::WpContentTypeManagerV1>,
     commit_timing: Option<wp_commit_timing_manager_v1::WpCommitTimingManagerV1>,
     fifo: Option<wp_fifo_manager_v1::WpFifoManagerV1>,
     formats: Vec<wl_shm::Format>,
@@ -247,6 +249,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                 "wp_alpha_modifier_v1" => {
                     assert_eq!(version, 1);
                     state.alpha_modifier = Some(registry.bind(name, 1, qh, ()));
+                }
+                "wp_content_type_manager_v1" => {
+                    assert_eq!(version, 1);
+                    state.content_type = Some(registry.bind(name, 1, qh, ()));
                 }
                 "wp_commit_timing_manager_v1" => {
                     assert_eq!(version, 1);
@@ -561,6 +567,8 @@ delegate_noop!(Probe: wp_viewporter::WpViewporter);
 delegate_noop!(Probe: wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1);
 delegate_noop!(Probe: wp_alpha_modifier_v1::WpAlphaModifierV1);
 delegate_noop!(Probe: wp_alpha_modifier_surface_v1::WpAlphaModifierSurfaceV1);
+delegate_noop!(Probe: wp_content_type_manager_v1::WpContentTypeManagerV1);
+delegate_noop!(Probe: wp_content_type_v1::WpContentTypeV1);
 delegate_noop!(Probe: wp_commit_timing_manager_v1::WpCommitTimingManagerV1);
 delegate_noop!(Probe: wp_commit_timer_v1::WpCommitTimerV1);
 delegate_noop!(Probe: xdg_wm_dialog_v1::XdgWmDialogV1);
