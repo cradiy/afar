@@ -269,7 +269,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
         .map_err(|error| error.error)?;
     let configuration = Dispatcher::new(
         crate::config::reload::ReloadSource::new(selection)?,
-        |event, _, session: &mut Session| {
+        |event, validation, session: &mut Session| {
             if session.closing {
                 return Ok(());
             }
@@ -277,6 +277,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
             let mut source = source.as_source_mut();
             session.observations.configuration_event(
                 event,
+                validation,
                 source.server_mut(),
                 &mut session.policy,
             )?;
@@ -368,7 +369,10 @@ impl Session {
         ) {
             return self.policy.shortcut_request(request, responder);
         }
-        if matches!(request.method.as_str(), "config.check" | "config.reload") {
+        if matches!(
+            request.method.as_str(),
+            "config.check" | "config.reload" | "config.apply" | "config.get"
+        ) {
             let wayland = self.wayland.clone();
             let mut wayland = wayland.as_source_mut();
             let configuration = self.configuration.clone();

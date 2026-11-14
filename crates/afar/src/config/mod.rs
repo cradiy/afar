@@ -18,6 +18,7 @@ use smithay::{
 use crate::commands::{Direction, Shortcut};
 
 mod chord;
+mod document;
 mod input;
 mod keyboard;
 pub(crate) use keyboard::Keyboard;
@@ -94,8 +95,9 @@ pub(crate) struct Padding {
     pub left: i32,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(crate) struct Settings {
+    source: std::sync::Arc<str>,
     pub startup: std::sync::Arc<[std::sync::Arc<[String]>]>,
     pub output_scales: BTreeMap<String, OutputScale>,
     pub animations: Animations,
@@ -181,6 +183,7 @@ impl Settings {
             .appearance(document.get("appearance").unwrap(), &mut appearance)
             .unwrap();
         let mut settings = Self {
+            source: DEFAULT.into(),
             startup: Default::default(),
             output_scales: BTreeMap::new(),
             animations: reader
@@ -249,6 +252,7 @@ impl Settings {
     pub fn parse(path: &Path, source: &str) -> Result<Self, Error> {
         let mut settings = Self::defaults();
         settings.apply(path, source)?;
+        settings.source = source.into();
         Ok(settings)
     }
 
@@ -948,27 +952,27 @@ impl FileSelection {
     pub fn load(&self) -> Result<Option<Settings>, Error> {
         self.load_file(self.explicit)
     }
-    fn load_file(&self, required: bool) -> Result<Option<Settings>, Error> {
-        let read = || -> io::Result<String> {
-            use rustix::fs::{Mode, OFlags, open};
+    pub(super) fn read_source(&self) -> io::Result<String> {
+        use rustix::fs::{Mode, OFlags, open};
 
-            // A FIFO replacement must not block before its file type can be checked.
-            let file = File::from(open(
-                &self.path,
-                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
-                Mode::empty(),
-            )?);
-            if !file.metadata()?.is_file() {
-                return Err(io::Error::other("configuration must be a regular file"));
-            }
-            let mut contents = String::new();
-            file.take(MAX_FILE_SIZE + 1).read_to_string(&mut contents)?;
-            if contents.len() as u64 > MAX_FILE_SIZE {
-                return Err(io::Error::other("configuration exceeds 1 MiB"));
-            }
-            Ok(contents)
-        };
-        match read() {
+        // A FIFO replacement must not block before its file type can be checked.
+        let file = File::from(open(
+            &self.path,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )?);
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("configuration must be a regular file"));
+        }
+        let mut contents = String::new();
+        file.take(MAX_FILE_SIZE + 1).read_to_string(&mut contents)?;
+        if contents.len() as u64 > MAX_FILE_SIZE {
+            return Err(io::Error::other("configuration exceeds 1 MiB"));
+        }
+        Ok(contents)
+    }
+    fn load_file(&self, required: bool) -> Result<Option<Settings>, Error> {
+        match self.read_source() {
             Ok(source) => Settings::parse(&self.path, &source).map(Some),
             Err(err) if err.kind() == io::ErrorKind::NotFound && !required => Ok(None),
             Err(err) => Err(error(&self.path, "", 0, err.to_string())),

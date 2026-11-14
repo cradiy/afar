@@ -13,6 +13,8 @@ use std::{
     thread,
 };
 
+mod configuration_api;
+
 struct Owner {
     server: WaylandServer,
     policy: DesktopPolicy,
@@ -46,10 +48,13 @@ impl Harness {
         let loop_ = EventLoop::<Owner>::try_new().unwrap();
         let reload = Dispatcher::new(
             ReloadSource::new(FileSelection::resolve(Some(path.clone())).unwrap()).unwrap(),
-            |event, _, owner: &mut Owner| {
-                owner
-                    .observations
-                    .configuration_event(event, &mut owner.server, &mut owner.policy)
+            |event, validation, owner: &mut Owner| {
+                owner.observations.configuration_event(
+                    event,
+                    validation,
+                    &mut owner.server,
+                    &mut owner.policy,
+                )
             },
         );
         loop_.handle().register_dispatcher(reload.clone()).unwrap();
@@ -71,7 +76,10 @@ impl Harness {
                     request,
                     mut responder,
                 } = incoming;
-                if matches!(request.method.as_str(), "config.check" | "config.reload") {
+                if matches!(
+                    request.method.as_str(),
+                    "config.check" | "config.reload" | "config.apply" | "config.get"
+                ) {
                     let reload = owner.reload.clone();
                     return owner.observations.configuration_request(
                         request,

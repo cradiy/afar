@@ -595,10 +595,13 @@ fn deferred_configuration_completions_survive_supersession_and_activation_before
     let mut loop_ = EventLoop::<Owner>::try_new().unwrap();
     let reload = Dispatcher::new(
         ReloadSource::new(FileSelection::resolve(Some(path.clone())).unwrap()).unwrap(),
-        |event: Event, _, owner: &mut Owner| {
-            owner
-                .observations
-                .configuration_event(event, &mut owner.server, &mut owner.policy)
+        |event: Event, validation, owner: &mut Owner| {
+            owner.observations.configuration_event(
+                event,
+                validation,
+                &mut owner.server,
+                &mut owner.policy,
+            )
         },
     );
     let mut owner = Owner {

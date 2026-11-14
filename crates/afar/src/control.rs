@@ -270,16 +270,59 @@ impl Observations {
         policy: &mut DesktopPolicy,
         reload: &mut ReloadSource,
     ) -> io::Result<()> {
-        if !request.params.is_empty() {
-            return responder.respond(Err(Failure::new(
-                "invalid_params",
-                "Method takes empty params",
-            )));
+        if request.method == "config.get" {
+            if request.params.len() != 1 {
+                return responder
+                    .respond(Err(Failure::new("invalid_params", "Expected only source")));
+            }
+            let runtime = match request.params.get("source").and_then(Value::as_str) {
+                Some("file") => None,
+                Some("runtime") => Some((
+                    policy.shortcut_settings().borrow().clone(),
+                    server
+                        .output_name()
+                        .zip(server.output_configuration())
+                        .map(|(name, output)| (name, output.scale)),
+                )),
+                _ => {
+                    return responder.respond(Err(Failure::new(
+                        "invalid_params",
+                        "source must be file or runtime",
+                    )));
+                }
+            };
+            return reload.get(responder, policy.configuration_revision(), runtime);
         }
-        if request.method == "config.check" {
-            return reload.check(responder);
-        }
-        let candidate = match reload.control_reload() {
+        let candidate = if request.method == "config.apply" {
+            if request.params.len() != 2 {
+                return responder.respond(Err(Failure::new(
+                    "invalid_params",
+                    "Expected only kdl and persist",
+                )));
+            }
+            let (Some(source), Some(persist)) = (
+                request.params.get("kdl").and_then(Value::as_str),
+                request.params.get("persist").and_then(Value::as_bool),
+            ) else {
+                return responder.respond(Err(Failure::new(
+                    "invalid_params",
+                    "kdl must be a string and persist must be a boolean",
+                )));
+            };
+            reload.apply(source.into(), persist)
+        } else {
+            if !request.params.is_empty() {
+                return responder.respond(Err(Failure::new(
+                    "invalid_params",
+                    "Method takes empty params",
+                )));
+            }
+            if request.method == "config.check" {
+                return reload.check(responder);
+            }
+            reload.control_reload()
+        };
+        let candidate = match candidate {
             Ok(candidate) => candidate,
             Err(error) => return responder.respond(Err(error)),
         };
@@ -312,11 +355,18 @@ impl Observations {
     pub fn configuration_event(
         &mut self,
         event: crate::config::reload::Event,
+        validation: &mut Option<afar_core::wayland::OutputScaleError>,
         server: &mut WaylandServer,
         policy: &mut DesktopPolicy,
     ) -> io::Result<()> {
         use crate::config::reload::Event;
         match event {
+            Event::Validate(settings) => {
+                let scale = server
+                    .output_name()
+                    .and_then(|name| settings.output_scales.get(&name).copied());
+                *validation = server.validate_configured_output_scale(scale).err();
+            }
             Event::Requested(candidate) => {
                 self.configuration_requested(candidate, policy, None);
                 policy.discard_pending_configuration();

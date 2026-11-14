@@ -5,7 +5,7 @@ use std::{
 };
 
 use afar_control::{Action, Client, Invocation, select_endpoint};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
 #[command(
@@ -50,6 +50,24 @@ enum Command {
 enum ConfigCommand {
     Check,
     Reload,
+    Get {
+        #[arg(long, value_enum)]
+        source: ConfigSource,
+    },
+    Apply {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long, required_unless_present = "runtime", conflicts_with = "runtime")]
+        persist: bool,
+        #[arg(long)]
+        runtime: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ConfigSource {
+    File,
+    Runtime,
 }
 
 #[derive(Subcommand)]
@@ -106,6 +124,15 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Command::Config {
             operation: ConfigCommand::Reload,
         } => println!("{}", client.call("config.reload", serde_json::json!({}))?),
+        Command::Config {
+            operation: ConfigCommand::Get { source },
+        } => println!("{}", client.call("config.get", serde_json::json!({"source":match source {ConfigSource::File => "file", ConfigSource::Runtime => "runtime"}}))?),
+        Command::Config {
+            operation: ConfigCommand::Apply { file, persist, runtime: _ },
+        } => {
+            let source = std::fs::read_to_string(file)?;
+            println!("{}", client.call("config.apply", serde_json::json!({"kdl":source,"persist":persist}))?);
+        }
         Command::Output {
             operation: OutputCommand::Scale { name, scale },
         } => {
@@ -169,6 +196,31 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn applying_configuration_requires_an_explicit_storage_choice() {
+        let base = ["afar-ctl", "config", "apply", "--file", "config.kdl"];
+        assert!(Arguments::try_parse_from(base).is_err());
+        assert!(
+            Arguments::try_parse_from(base.into_iter().chain(["--runtime", "--persist"])).is_err()
+        );
+        for mode in ["--runtime", "--persist"] {
+            let arguments = Arguments::try_parse_from(base.into_iter().chain([mode])).unwrap();
+            let Command::Config {
+                operation:
+                    ConfigCommand::Apply {
+                        persist, runtime, ..
+                    },
+            } = arguments.command
+            else {
+                panic!("expected configuration apply");
+            };
+            assert_eq!(
+                (persist, runtime),
+                (mode == "--persist", mode == "--runtime")
+            );
+        }
+    }
 
     #[test]
     fn spawn_cli_passes_program_options_and_whitespace_as_literal_arguments() {

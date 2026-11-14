@@ -38,6 +38,7 @@ fn install(
                     panic!("watch stopped: {error}")
                 }
                 Event::Requested(_) => state.requests += 1,
+                Event::Validate(_) => (),
             }
             Ok(())
         },

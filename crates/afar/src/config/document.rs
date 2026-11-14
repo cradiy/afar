@@ -1,0 +1,106 @@
+use std::{fs, io, io::Write, os::unix::fs::PermissionsExt, path::PathBuf};
+
+use super::{FileSelection, KdlDocument, KdlNode, Settings};
+
+// Source formatting is metadata, not a change to applied settings.
+impl PartialEq for Settings {
+    fn eq(&self, other: &Self) -> bool {
+        self.startup == other.startup
+            && self.output_scales == other.output_scales
+            && self.animations == other.animations
+            && self.appearance == other.appearance
+            && self.bindings == other.bindings
+            && self.steps == other.steps
+            && self.keyboard == other.keyboard
+            && self.input == other.input
+            && self.pointer == other.pointer
+            && self.layout == other.layout
+            && self.width_presets == other.width_presets
+            && self.window_rules == other.window_rules
+    }
+}
+
+impl Settings {
+    pub fn document(&self, output: Option<(String, f64)>) -> String {
+        let Some((name, scale)) = output else {
+            return self.source.to_string();
+        };
+        let mut document = self.source.parse::<KdlDocument>().expect("validated KDL");
+        let mut node = KdlNode::new("output");
+        node.push(name.clone());
+        let mut children = KdlDocument::new();
+        let mut value = KdlNode::new("scale");
+        value.push(scale);
+        children.nodes_mut().push(value);
+        node.set_children(children);
+        if let Some(existing) = document.nodes_mut().iter_mut().find(|node| {
+            node.name().value() == "output"
+                && node.get(0).and_then(super::KdlValue::as_string) == Some(&name)
+        }) {
+            *existing = node;
+        } else {
+            document.nodes_mut().push(node);
+        }
+        document.autoformat();
+        document.to_string()
+    }
+
+    pub(super) fn source(&self) -> &str {
+        &self.source
+    }
+
+    pub fn update_source(&mut self, other: &Self) {
+        self.source = other.source.clone();
+    }
+}
+
+struct TemporaryFile(Option<PathBuf>);
+impl Drop for TemporaryFile {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0
+            && let Err(error) = fs::remove_file(path)
+        {
+            log::warn!(
+                "Cannot remove temporary configuration {}: {error}",
+                path.display()
+            );
+        }
+    }
+}
+
+impl FileSelection {
+    pub(super) fn save(&self, candidate: u64, source: &str) -> io::Result<()> {
+        let path = match fs::symlink_metadata(&self.path) {
+            Ok(metadata) if metadata.is_symlink() => fs::canonicalize(&self.path)?,
+            Ok(_) => self.path.clone(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => self.path.clone(),
+            Err(error) => return Err(error),
+        };
+        let permissions = match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => Some(metadata.permissions()),
+            Ok(_) => return Err(io::Error::other("configuration must be a regular file")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let directory = path
+            .parent()
+            .expect("absolute configuration path has a parent");
+        fs::create_dir_all(directory)?;
+        let name = path.file_name().expect("configuration has a file name");
+        let mut temporary_name = name.to_os_string();
+        temporary_name.push(format!(".afar-{}-{candidate}", std::process::id()));
+        let mut temporary = TemporaryFile(None);
+        let temporary_path = directory.join(temporary_name);
+        let mut file = fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(&temporary_path)?;
+        temporary.0 = Some(temporary_path.clone());
+        file.set_permissions(permissions.unwrap_or_else(|| fs::Permissions::from_mode(0o600)))?;
+        file.write_all(source.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&temporary_path, &path)?;
+        temporary.0 = None;
+        Ok(())
+    }
+}

@@ -26,12 +26,22 @@ enum Work {
     Watch(u64),
     Reload(u64),
     Check(u64),
+    Apply(u64, String, bool),
+    Save(u64, Settings),
+    VerifySave(u64, Settings),
+    Read(u64, Option<RuntimeDocument>),
 }
+
+type RuntimeDocument = (Settings, Option<(String, f64)>);
 enum Prepared {
     Reload(u64, Preparation),
     ControlReload(u64, Result<Settings, Error>),
     Retired(u64),
     Checked(u64, Result<(), Error>),
+    Apply(u64, Result<Settings, Error>, bool),
+    Saved(u64, Result<Option<Settings>, Error>),
+    Verified(u64, Preparation),
+    Read(u64, Result<String, Error>),
 }
 
 pub(crate) enum Event {
@@ -41,6 +51,7 @@ pub(crate) enum Event {
         path: PathBuf,
         result: Box<Preparation>,
     },
+    Validate(Box<Settings>),
     WatchFailed(io::Error),
     WorkerStopped(io::Error),
 }
@@ -60,6 +71,8 @@ pub(crate) struct ReloadSource {
     results: Option<Channel<Prepared>>,
     checks: HashMap<u64, Responder>,
     next_check: u64,
+    reads: HashMap<u64, (Responder, u64)>,
+    suspended: Option<u64>,
     reloading: HashSet<u64>,
     request: Arc<(Mutex<Request>, Condvar)>,
     worker: Option<JoinHandle<()>>,
@@ -119,6 +132,41 @@ impl ReloadSource {
                             }
                         }
                         Work::Check(id) => Prepared::Checked(id, file.check()),
+                        Work::Apply(generation, source, persist) => Prepared::Apply(
+                            generation,
+                            Settings::parse(&file.path, &source),
+                            persist,
+                        ),
+                        Work::Save(generation, settings) => {
+                            let result = if work.0.lock().unwrap().generation != generation {
+                                Ok(None)
+                            } else {
+                                file.save(generation, settings.source())
+                                    .map(|()| Some(settings))
+                                    .map_err(|error| {
+                                        super::error(&file.path, "", 0, error.to_string())
+                                    })
+                            };
+                            Prepared::Saved(generation, result)
+                        }
+                        Work::VerifySave(generation, settings) => {
+                            let result = file
+                                .read_source()
+                                .map(|source| (source == settings.source()).then_some(settings))
+                                .map_err(|error| {
+                                    super::error(&file.path, "", 0, error.to_string())
+                                });
+                            Prepared::Verified(generation, result)
+                        }
+                        Work::Read(id, runtime) => {
+                            let result = match runtime {
+                                Some((settings, output)) => Ok(settings.document(output)),
+                                None => file.read_source().map_err(|error| {
+                                    super::error(&file.path, "", 0, error.to_string())
+                                }),
+                            };
+                            Prepared::Read(id, result)
+                        }
                     };
                     if sender.send(result).is_err() {
                         return;
@@ -130,6 +178,8 @@ impl ReloadSource {
             results: Some(receiver),
             checks: HashMap::new(),
             next_check: 0,
+            reads: HashMap::new(),
+            suspended: None,
             reloading: HashSet::new(),
             request,
             worker: Some(worker),
@@ -166,7 +216,7 @@ impl ReloadSource {
     }
 
     pub fn control_reload(&mut self) -> Result<u64, Failure> {
-        self.control_capacity()?;
+        self.mutation_capacity()?;
         let candidate = self.advance();
         self.reloading.insert(candidate);
         let (lock, wake) = &*self.request;
@@ -178,8 +228,59 @@ impl ReloadSource {
         Ok(candidate)
     }
 
+    fn mutation_capacity(&self) -> Result<(), Failure> {
+        self.control_capacity()?;
+        if self.suspended.is_some() {
+            return Err(Failure::new(
+                "resource_limit",
+                "A configuration file commit is in progress",
+            ));
+        }
+        Ok(())
+    }
+
+    fn enqueue(&self, job: Work) {
+        let (lock, wake) = &*self.request;
+        lock.lock().unwrap().controls.push_back(job);
+        wake.notify_one();
+    }
+
+    pub fn apply(&mut self, source: String, persist: bool) -> Result<u64, Failure> {
+        self.mutation_capacity()?;
+        let candidate = self.advance();
+        self.reloading.insert(candidate);
+        let (lock, wake) = &*self.request;
+        let mut request = lock.lock().unwrap();
+        request.generation = candidate;
+        request.latest = None;
+        request
+            .controls
+            .push_back(Work::Apply(candidate, source, persist));
+        wake.notify_one();
+        Ok(candidate)
+    }
+
+    pub fn get(
+        &mut self,
+        responder: Responder,
+        revision: u64,
+        runtime: Option<RuntimeDocument>,
+    ) -> io::Result<()> {
+        if let Err(error) = self.control_capacity() {
+            return responder.respond(Err(error));
+        }
+        self.next_check = self
+            .next_check
+            .checked_add(1)
+            .expect("configuration query counter exhausted");
+        let id = self.next_check;
+        self.reads.insert(id, (responder, revision));
+        self.enqueue(Work::Read(id, runtime));
+        Ok(())
+    }
+
     fn control_capacity(&self) -> Result<(), Failure> {
-        if self.checks.len() + self.reloading.len() == CONTROL_WORK_LIMIT {
+        if self.checks.len() + self.reads.len() + self.reloading.len() == CONTROL_WORK_LIMIT {
             return Err(Failure::new(
                 "resource_limit",
                 "Configuration preparation limit reached",
@@ -214,6 +315,30 @@ impl ReloadSource {
 
     pub fn preparing(&self) -> bool {
         self.preparing
+    }
+
+    fn complete<F>(
+        &mut self,
+        generation: u64,
+        result: Preparation,
+        callback: &mut F,
+    ) -> io::Result<()>
+    where
+        F: FnMut(Event, &mut Option<afar_core::wayland::OutputScaleError>) -> io::Result<()>,
+    {
+        assert!(self.reloading.remove(&generation));
+        if generation == self.generation {
+            self.preparing = false;
+            callback(
+                Event::Prepared {
+                    candidate: generation,
+                    path: self.selection.path.clone(),
+                    result: Box::new(result),
+                },
+                &mut None,
+            )?;
+        }
+        Ok(())
     }
 
     fn rearm(&mut self, changed_watch: bool, invalidated: bool) -> io::Result<()> {
@@ -267,7 +392,7 @@ fn add_watch(fd: &OwnedFd, path: &PathBuf) -> io::Result<i32> {
 
 impl EventSource for ReloadSource {
     type Event = Event;
-    type Metadata = ();
+    type Metadata = Option<afar_core::wayland::OutputScaleError>;
     type Ret = io::Result<()>;
     type Error = io::Error;
 
@@ -278,7 +403,7 @@ impl EventSource for ReloadSource {
         mut callback: F,
     ) -> io::Result<PostAction>
     where
-        F: FnMut(Event, &mut ()) -> io::Result<()>,
+        F: FnMut(Event, &mut Self::Metadata) -> io::Result<()>,
     {
         let mut changed = false;
         let mut invalidated = false;
@@ -301,10 +426,12 @@ impl EventSource for ReloadSource {
                             break;
                         }
                     };
-                    if event.events().contains(ReadFlags::QUEUE_OVERFLOW) {
+                    if event.events().contains(ReadFlags::QUEUE_OVERFLOW)
+                        && self.suspended.is_none()
+                    {
                         changed = true;
                     }
-                    if event.wd() == watch {
+                    if event.wd() == watch && self.suspended.is_none() {
                         if event.events().intersects(
                             ReadFlags::DELETE_SELF | ReadFlags::MOVE_SELF | ReadFlags::IGNORED,
                         ) {
@@ -333,7 +460,7 @@ impl EventSource for ReloadSource {
         }
         if changed {
             let generation = self.reload();
-            callback(Event::Requested(generation), &mut ())?;
+            callback(Event::Requested(generation), &mut None)?;
             if let Err(error) = self.rearm(changed_watch, invalidated) {
                 watch_error = Some(error);
             }
@@ -341,75 +468,138 @@ impl EventSource for ReloadSource {
         let mut action = PostAction::Continue;
         if let Some(error) = watch_error {
             self.watching = false;
-            callback(Event::WatchFailed(error), &mut ())?;
+            callback(Event::WatchFailed(error), &mut None)?;
             action = PostAction::Reregister;
         }
-        let generation = self.generation;
-        let mut result = Ok(());
-        let mut closed = false;
-        let preparing = &mut self.preparing;
-        let checks = &mut self.checks;
-        let path = self.selection.path.clone();
-        let reloading = &mut self.reloading;
+        let mut ready = Vec::new();
         self.results
             .as_mut()
             .unwrap()
-            .process_events(readiness, token, |event, _| match event {
-                channel::Event::Msg(Prepared::Reload(prepared, settings))
-                    if prepared == generation =>
-                {
-                    *preparing = false;
-                    if let Err(error) = callback(
-                        Event::Prepared {
-                            candidate: prepared,
-                            path: path.clone(),
-                            result: Box::new(settings),
-                        },
-                        &mut (),
-                    ) {
-                        result = Err(error);
-                    }
-                }
-                channel::Event::Msg(Prepared::ControlReload(prepared, settings)) => {
-                    assert!(reloading.remove(&prepared));
-                    if prepared == generation {
-                        *preparing = false;
-                        if let Err(error) = callback(
+            .process_events(readiness, token, |event, _| ready.push(event))
+            .map_err(io::Error::other)?;
+        let mut closed = false;
+        for event in ready {
+            match event {
+                channel::Event::Msg(Prepared::Reload(generation, settings)) => {
+                    if generation == self.generation {
+                        self.preparing = false;
+                        callback(
                             Event::Prepared {
-                                candidate: prepared,
-                                path: path.clone(),
-                                result: Box::new(settings.map(Some)),
+                                candidate: generation,
+                                path: self.selection.path.clone(),
+                                result: Box::new(settings),
                             },
-                            &mut (),
-                        ) {
-                            result = Err(error);
-                        }
+                            &mut None,
+                        )?;
                     }
                 }
-                channel::Event::Msg(Prepared::Retired(prepared)) => {
-                    assert!(reloading.remove(&prepared));
+                channel::Event::Msg(Prepared::ControlReload(generation, settings)) => {
+                    self.complete(generation, settings.map(Some), &mut callback)?;
                 }
-                channel::Event::Msg(Prepared::Checked(id, checked)) => {
-                    if let Err(error) = checks.remove(&id).unwrap().respond(
-                        checked
+                channel::Event::Msg(Prepared::Apply(generation, settings, persist)) => {
+                    if generation != self.generation {
+                        assert!(self.reloading.remove(&generation));
+                        continue;
+                    }
+                    match settings {
+                        Ok(settings) if persist => {
+                            let mut rejection = None;
+                            callback(Event::Validate(Box::new(settings.clone())), &mut rejection)?;
+                            if let Some(error) = rejection {
+                                self.complete(
+                                    generation,
+                                    Err(super::error(
+                                        &self.selection.path,
+                                        "",
+                                        0,
+                                        error.to_string(),
+                                    )),
+                                    &mut callback,
+                                )?;
+                            } else {
+                                let detach = if self.watching {
+                                    inotify::remove_watch(self.watcher.get_ref(), self.watch)
+                                } else {
+                                    Ok(())
+                                };
+                                match detach {
+                                    Ok(()) => {
+                                        self.suspended = Some(generation);
+                                        self.enqueue(Work::Save(generation, settings));
+                                    }
+                                    Err(error) => self.complete(
+                                        generation,
+                                        Err(super::error(
+                                            &self.selection.path,
+                                            "",
+                                            0,
+                                            error.to_string(),
+                                        )),
+                                        &mut callback,
+                                    )?,
+                                }
+                            }
+                        }
+                        result => self.complete(generation, result.map(Some), &mut callback)?,
+                    }
+                }
+                channel::Event::Msg(Prepared::Saved(generation, result)) => {
+                    assert_eq!(self.suspended.take(), Some(generation));
+                    if self.watching
+                        && let Err(error) = self.rearm(true, true)
+                    {
+                        self.watching = false;
+                        callback(Event::WatchFailed(error), &mut None)?;
+                        action = PostAction::Reregister;
+                    }
+                    if generation != self.generation {
+                        self.complete(generation, result, &mut callback)?;
+                        // A signal-triggered read may have completed while the watch
+                        // was detached. Sample the selected file again after rearming.
+                        let candidate = self.reload();
+                        callback(Event::Requested(candidate), &mut None)?;
+                        continue;
+                    }
+                    match result {
+                        Ok(Some(settings)) => {
+                            // Re-read after restoring the watch to close the save/watch gap.
+                            self.enqueue(Work::VerifySave(generation, settings));
+                        }
+                        result => self.complete(generation, result, &mut callback)?,
+                    }
+                }
+                channel::Event::Msg(Prepared::Verified(generation, Ok(None)))
+                    if generation == self.generation =>
+                {
+                    assert!(self.reloading.remove(&generation));
+                    let candidate = self.reload();
+                    callback(Event::Requested(candidate), &mut None)?;
+                }
+                channel::Event::Msg(Prepared::Verified(generation, result)) => {
+                    self.complete(generation, result, &mut callback)?;
+                }
+                channel::Event::Msg(Prepared::Retired(generation)) => {
+                    assert!(self.reloading.remove(&generation));
+                }
+                channel::Event::Msg(Prepared::Checked(id, result)) => {
+                    self.checks.remove(&id).unwrap().respond(
+                        result
                             .map(|()| json!({"valid":true}))
                             .map_err(crate::control::invalid_configuration),
-                    ) {
-                        result = Err(error);
-                    }
+                    )?;
                 }
-                channel::Event::Closed => {
-                    closed = true;
+                channel::Event::Msg(Prepared::Read(id, result)) => {
+                    let (responder, revision) = self.reads.remove(&id).unwrap();
+                    responder.respond(result.map(|source| json!({"path":self.selection.path.to_string_lossy(),"kdl":source,"configuration_revision":revision.to_string()})).map_err(crate::control::invalid_configuration))?;
                 }
-                _ => (),
-            })
-            .map_err(io::Error::other)?;
-        result?;
+                channel::Event::Closed => closed = true,
+            }
+        }
         if closed {
             self.preparing = false;
             callback(
                 Event::WorkerStopped(io::Error::other("configuration preparation worker stopped")),
-                &mut (),
+                &mut None,
             )?;
             return Ok(PostAction::Remove);
         }

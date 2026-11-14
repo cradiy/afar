@@ -188,6 +188,7 @@ impl DesktopPolicy {
         }
         let settings = self.pending_settings.take().unwrap();
         if settings == *self.settings.borrow() {
+            self.settings.borrow_mut().update_source(&settings);
             return Ok(false);
         }
         let output_scale = server
