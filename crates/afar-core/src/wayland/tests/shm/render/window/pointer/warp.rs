@@ -351,7 +351,13 @@ fn warp_uses_viewport_subsurface_and_animated_coordinates() {
     let position = server.cursor_position().unwrap();
     assert!((position.x - (-8. + 4.5 * scale)).abs() < 0.001);
     assert_eq!(position.y, 3.);
-    assert_eq!(take(&events), [Event::Motion(2.5, 2.), Event::Frame]);
+    let received = take(&events);
+    let [Event::Motion(x, y), Event::Frame] = received.as_slice() else {
+        panic!("expected one framed motion, received {received:?}");
+    };
+    // The animated transform round trip can cross one 24.8 fixed-point step.
+    assert!((*x - 2.5).abs() <= 1. / 256.);
+    assert_eq!(*y, 2.);
     manager.warp_pointer(&child, &pointer, 4., 2., serial);
     client.sync(&mut server);
     assert_eq!(server.cursor_position(), Some(position));
