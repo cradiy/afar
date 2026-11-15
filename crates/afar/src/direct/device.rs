@@ -438,6 +438,11 @@ impl Session {
                     *description = current;
                 }
             }
+            if selected.output.is_some()
+                && let Err(error) = device.enable_gamma_control(server)
+            {
+                log::warn!("Output gamma control unavailable: {error}");
+            }
         }
         drop(graphics);
         self.policy.configure_output_scale(server)?;

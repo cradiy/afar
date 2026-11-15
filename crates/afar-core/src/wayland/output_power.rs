@@ -209,7 +209,10 @@ impl Dispatch2<control::ZwlrOutputPowerV1, State> for Control {
                 };
                 state.output_power.enabled = enabled;
                 if !enabled {
+                    state.suspend_gamma();
                     state.finish_motion();
+                } else {
+                    state.resume_gamma();
                 }
                 state.output_power.pending = true;
                 state.refresh_window_suspensions();

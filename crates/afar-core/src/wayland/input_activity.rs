@@ -84,8 +84,11 @@ impl WaylandServer {
         }
         self.state.input_activity = activity;
         if !active {
+            self.state.suspend_gamma();
             self.state.idle.clear_visibility();
             self.state.cancel_input();
+        } else {
+            self.state.resume_gamma();
         }
     }
 
@@ -96,6 +99,7 @@ impl WaylandServer {
             return;
         }
         self.state.input_activity = InputActivity::Closed;
+        self.state.suspend_gamma();
         self.state.idle.clear_visibility();
         self.state.cancel_input();
     }

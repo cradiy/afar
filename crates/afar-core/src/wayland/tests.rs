@@ -46,6 +46,7 @@ use super::*;
 
 mod fixes;
 mod foreign_toplevel;
+mod gamma;
 mod output_management;
 mod toplevel_management;
 

@@ -25,6 +25,7 @@ mod devices;
 mod direct;
 mod direct_device;
 mod discovery;
+mod gamma;
 mod gbm;
 mod kms;
 mod scheduling;
@@ -42,6 +43,7 @@ pub use discovery::{
     DrmConnectorChange, DrmOutputError, DrmOutputEvent, DrmOutputSnapshot, DrmOutputSource,
     DrmProbe, DrmProbeKind,
 };
+pub use gamma::GammaDevice;
 pub use gbm::{GbmFrame, GbmOutput, GbmOutputError, GbmRendered};
 pub use kms::{
     KmsDevice, KmsError, KmsEvent, KmsFramebuffer, KmsOutputId, KmsOutputInfo, KmsSource,

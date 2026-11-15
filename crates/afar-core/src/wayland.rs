@@ -58,6 +58,7 @@ mod export_dmabuf;
 mod fifo;
 mod foreign_toplevel;
 mod frame;
+mod gamma;
 mod idle;
 mod input_activity;
 mod input_method;
@@ -336,6 +337,7 @@ impl WaylandServer {
             input_serials: input_activity::InputSerials::default(),
             idle,
             icons,
+            gamma: gamma::Gamma::default(),
             capture: None,
             capture_dmabuf: None,
             export_dmabuf: None,
@@ -450,6 +452,8 @@ impl WaylandServer {
             }
             self.state.refresh_cursor_output();
             self.state.refresh_output_captures();
+            self.resolve_gamma()?;
+            self.state.refresh_gamma();
             self.refresh_idle_inhibition();
             self.state.idle.refresh()?;
             self.transport
@@ -637,6 +641,7 @@ struct State {
     input_serials: input_activity::InputSerials,
     idle: idle::Idle,
     icons: toplevel_icon::Icons,
+    gamma: gamma::Gamma,
     capture: Option<capture::Capture>,
     capture_dmabuf: Option<capture::CaptureDmabufCapabilities>,
     export_dmabuf: Option<export_dmabuf::Exports>,

@@ -92,6 +92,23 @@ impl DirectDeviceSource {
 }
 
 impl DirectDevice {
+    /// Install hardware gamma for the selected CRTC without emulating unsupported devices.
+    pub fn enable_gamma_control(&self, server: &mut WaylandServer) -> io::Result<bool> {
+        let (id, _) = self
+            .output
+            .as_ref()
+            .ok_or_else(|| io::Error::other("gamma requires a configured output"))?;
+        let output = self
+            .kms
+            .output(id)
+            .ok_or_else(|| io::Error::other("gamma output has been retired"))?;
+        let Some(device) = super::GammaDevice::new(self.kms.device_fd(), output.crtc)? else {
+            return Ok(false);
+        };
+        server.enable_gamma_control(device)?;
+        Ok(true)
+    }
+
     pub fn renderer(&mut self) -> &mut GlesRenderer {
         self.graphics.renderer()
     }

@@ -261,6 +261,7 @@ impl WaylandServer {
         configuration.scale = scaling.value();
         self.state
             .prepare_output_input(self.output_configuration().unwrap(), configuration);
+        self.state.retire_gamma();
         let previous = self.state.output.take().unwrap();
         self.state.output_power.retire_controls();
         previous.output.leave_all();
@@ -287,6 +288,7 @@ impl WaylandServer {
     /// Retires output membership and the global. Constrained windows return to
     /// their saved floating placement; their pending restore size still needs a commit.
     pub fn remove_output(&mut self) -> bool {
+        self.state.retire_gamma();
         self.state.finish_motion();
         self.state.move_drop = None;
         self.state

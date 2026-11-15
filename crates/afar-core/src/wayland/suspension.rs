@@ -16,7 +16,10 @@ impl WaylandServer {
         }
         self.state.rendering_active = active;
         if !active {
+            self.state.suspend_gamma();
             self.state.finish_motion();
+        } else {
+            self.state.resume_gamma();
         }
         self.state.refresh_window_suspensions();
         self.state.refresh_output_captures();
