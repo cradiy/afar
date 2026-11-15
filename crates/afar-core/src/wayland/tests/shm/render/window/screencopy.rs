@@ -4,7 +4,7 @@ use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_frame_v1 as frame, zwlr_screencopy_manager_v1 as manager,
 };
 
-mod dmabuf;
+pub(super) mod dmabuf;
 
 struct Globals {
     version: u32,

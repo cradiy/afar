@@ -104,7 +104,7 @@ mod xwm;
 
 pub use app_menu::AppMenuAddress;
 pub use capture::CaptureDmabufCapabilities;
-pub(crate) use capture::CaptureRequest;
+pub(crate) use capture::{CaptureContent, CaptureRequest};
 pub use dmabuf::DmabufCapabilities;
 pub(crate) use fifo::SceneFifo;
 pub use frame::FrameCallbacks;

@@ -24,6 +24,7 @@ use smithay::{
 
 use super::{ClientState, OutputConfiguration, State, WaylandServer, WindowMapping};
 
+mod cursor;
 mod window;
 
 /// Verified writable capture format on one renderer's allocation device.
@@ -39,6 +40,7 @@ pub(super) struct Capture {
     toplevel: ToplevelCaptureSourceState,
     copy: ImageCopyCaptureState,
     sessions: Vec<CaptureSession>,
+    cursors: cursor::Cursors,
     pending: Vec<ImageRequest>,
     epoch: u64,
     active: bool,
@@ -88,19 +90,41 @@ pub(crate) struct ImageRequest {
 pub(crate) enum CaptureRequest {
     Image(ImageRequest),
     Screencopy(super::screencopy::Request),
+    Cursor(cursor::Request),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum CaptureContent {
+    Scene {
+        window: Option<WindowMapping>,
+        cursor: bool,
+    },
+    Cursor,
 }
 
 impl CaptureRequest {
+    pub fn content(&self) -> CaptureContent {
+        if matches!(self, Self::Cursor(_)) {
+            CaptureContent::Cursor
+        } else {
+            CaptureContent::Scene {
+                window: self.window().cloned(),
+                cursor: self.paint_cursor(),
+            }
+        }
+    }
+
     pub fn window(&self) -> Option<&WindowMapping> {
         match self {
             Self::Image(request) => request.target.as_ref(),
-            Self::Screencopy(_) => None,
+            Self::Screencopy(_) | Self::Cursor(_) => None,
         }
     }
     pub fn dmabuf(&self) -> Option<Dmabuf> {
         let buffer = match self {
             Self::Image(request) => request.frame.buffer(),
             Self::Screencopy(request) => request.buffer().clone(),
+            Self::Cursor(request) => request.frame.buffer(),
         };
         smithay::wayland::dmabuf::get_dmabuf(&buffer).ok().cloned()
     }
@@ -108,30 +132,35 @@ impl CaptureRequest {
         match self {
             Self::Image(request) => Rectangle::from_size(request.configuration.size),
             Self::Screencopy(request) => request.region(),
+            Self::Cursor(request) => Rectangle::from_size(request.configuration.size),
         }
     }
     pub fn configuration(&self) -> OutputConfiguration {
         match self {
             Self::Image(request) => request.configuration,
             Self::Screencopy(request) => request.configuration(),
+            Self::Cursor(request) => request.configuration,
         }
     }
     pub fn paint_cursor(&self) -> bool {
         match self {
             Self::Image(request) => request.paint_cursor,
             Self::Screencopy(request) => request.paint_cursor(),
+            Self::Cursor(_) => false,
         }
     }
     pub fn failed(&self) -> bool {
         match self {
             Self::Image(request) => request.frame.has_failed(),
             Self::Screencopy(request) => request.failed(),
+            Self::Cursor(request) => request.frame.has_failed(),
         }
     }
     pub fn fail(self, reason: CaptureFailureReason) {
         match self {
             Self::Image(request) => request.frame.fail(reason),
             Self::Screencopy(request) => request.fail(),
+            Self::Cursor(request) => request.frame.fail(reason),
         }
     }
 }
@@ -170,6 +199,7 @@ impl Capture {
                 ClientState::is_unrestricted,
             ),
             sessions: Vec::new(),
+            cursors: cursor::Cursors::default(),
             pending: Vec::new(),
             epoch: 0,
             active: false,
@@ -210,6 +240,10 @@ impl WaylandServer {
                 }
             }
         }
+        if let Some(capture) = &mut self.state.capture {
+            capture.cursors.invalidate_constraints();
+        }
+        self.state.refresh_cursor_captures();
     }
     /// Install standard output and foreign-toplevel image capture v1 for native connections.
     /// The owner must provide a GPU readback producer and monotonic output presentation.
@@ -237,15 +271,13 @@ impl WaylandServer {
     }
 
     pub fn output_capture_pending(&self) -> bool {
-        self.state
-            .capture
+        self.state.capture.as_ref().is_some_and(|capture| {
+            !capture.pending.is_empty() || capture.cursors.ready(&self.state)
+        }) || self
+            .state
+            .screencopy
             .as_ref()
-            .is_some_and(|capture| !capture.pending.is_empty())
-            || self
-                .state
-                .screencopy
-                .as_ref()
-                .is_some_and(|copy| copy.ready())
+            .is_some_and(|copy| copy.ready())
     }
 
     pub(crate) fn take_output_captures(&mut self) -> Vec<CaptureRequest> {
@@ -258,6 +290,20 @@ impl WaylandServer {
             .into_iter()
             .map(CaptureRequest::Image)
             .collect();
+        if let Some(mut cursors) = self
+            .state
+            .capture
+            .as_mut()
+            .map(|capture| std::mem::take(&mut capture.cursors))
+        {
+            requests.extend(
+                cursors
+                    .take_ready(&self.state)
+                    .into_iter()
+                    .map(CaptureRequest::Cursor),
+            );
+            self.state.capture.as_mut().unwrap().cursors = cursors;
+        }
         if let Some(copy) = &mut self.state.screencopy {
             requests.extend(
                 copy.take_requests()
@@ -280,6 +326,9 @@ impl WaylandServer {
                 return request.complete(pixels, transform, stamp);
             }
             CaptureRequest::Image(request) => request,
+            CaptureRequest::Cursor(request) => {
+                return self.complete_cursor_capture(request, Some(pixels), stamp);
+            }
         };
         self.complete_image_capture(request, pixels, transform, stamp)
     }
@@ -366,6 +415,10 @@ impl WaylandServer {
                 }
             }
             CaptureRequest::Screencopy(request) => request.success(stamp),
+            CaptureRequest::Cursor(request) => {
+                self.complete_cursor_capture(request, None, stamp)
+                    .expect("GPU cursor capture does not copy SHM contents");
+            }
         }
     }
 }
@@ -411,13 +464,16 @@ impl State {
 
     pub(super) fn refresh_output_captures(&mut self) {
         self.refresh_screencopy();
+        if let Some(capture) = &mut self.capture {
+            capture.copy.cleanup();
+        }
+        self.refresh_cursor_captures();
         let configuration = self.capture_configuration();
         let output = self.output.as_ref().map(|output| &output.output);
         let windows = &self.windows;
         let Some(capture) = &mut self.capture else {
             return;
         };
-        capture.copy.cleanup();
         // Independent frame resources outlive their parent session objects.
         capture.sessions.retain(|session| {
             capture
@@ -576,11 +632,19 @@ impl ImageCopyCaptureHandler for State {
         });
         self.output_update = true;
     }
+    fn new_cursor_session(&mut self, session: smithay::wayland::image_copy_capture::CursorSession) {
+        self.new_cursor_capture(session);
+    }
+    fn cursor_frame(
+        &mut self,
+        session: &smithay::wayland::image_copy_capture::CursorSessionRef,
+        frame: Frame,
+    ) {
+        self.request_cursor_capture(session, frame);
+    }
     fn frame_aborted(&mut self, frame: FrameRef) {
-        self.capture
-            .as_mut()
-            .unwrap()
-            .pending
-            .retain(|request| request.frame != frame);
+        let capture = self.capture.as_mut().unwrap();
+        capture.pending.retain(|request| request.frame != frame);
+        capture.cursors.abort(&frame);
     }
 }

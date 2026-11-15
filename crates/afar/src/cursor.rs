@@ -189,13 +189,13 @@ impl NativeCursor {
             )
         };
         let frame = &frames[index];
-        let scale = server
+        let configuration = server
             .output_configuration()
-            .expect("visible cursor belongs to a configured output")
-            .scale;
+            .expect("visible cursor belongs to a configured output");
+        let scale = configuration.scale;
         let location = Point::<f64, Logical>::from((
-            position.x - frame.hotspot.0,
-            position.y - frame.hotspot.1,
+            position.x - frame.hotspot.0 - f64::from(configuration.location.x),
+            position.y - frame.hotspot.1 - f64::from(configuration.location.y),
         ))
         .to_physical(scale);
         Ok((

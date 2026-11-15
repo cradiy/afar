@@ -36,8 +36,9 @@ impl Session {
             .as_mut()
             .unwrap()
             .prepare(server, device.renderer())?;
-        let Some(frame) = device.render(server, Color32F::new(0.055, 0.06, 0.07, 1.), cursor)?
-        else {
+        let frame = device.render(server, Color32F::new(0.055, 0.06, 0.07, 1.), cursor)?;
+        server.flush()?;
+        let Some(frame) = frame else {
             return Ok(());
         };
         let completion = match frame.completion() {
@@ -94,7 +95,6 @@ impl Session {
                     .map_err(|error| error.error)?,
             );
         }
-        server.flush()?;
         Ok(())
     }
 }

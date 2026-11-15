@@ -12,6 +12,7 @@ use wayland_protocols::ext::{
     },
 };
 
+mod cursor;
 mod toplevel;
 
 #[derive(Default)]

@@ -16,7 +16,7 @@ use smithay::{
 
 use crate::{
     composition::{OutputCompositor, OutputGeometry},
-    wayland::{CaptureRequest, OutputConfiguration, SceneElement, WaylandServer, WindowMapping},
+    wayland::{CaptureContent, CaptureRequest, OutputConfiguration, SceneElement, WaylandServer},
 };
 
 mod dmabuf;
@@ -29,8 +29,7 @@ pub(super) fn enable_dma(renderer: &mut GlesRenderer, server: &mut WaylandServer
 }
 
 struct Image {
-    cursor: bool,
-    window: Option<WindowMapping>,
+    content: CaptureContent,
     target: GlesTexture,
     elements: Vec<SceneElement<GlesRenderer>>,
     mapping: Option<GlesMapping>,
@@ -38,8 +37,16 @@ struct Image {
 
 struct CaptureScene {
     configuration: OutputConfiguration,
-    window: Option<WindowMapping>,
-    cursor: bool,
+    content: CaptureContent,
+}
+/// Cursor pixels imported at a fixed physical origin for one composed frame.
+pub struct CursorCapture {
+    elements: Vec<SceneElement<GlesRenderer>>,
+    bounds: Rectangle<i32, smithay::utils::Physical>,
+}
+struct CursorScene<'a> {
+    named: Option<&'a SceneElement<GlesRenderer>>,
+    image: Option<CursorCapture>,
 }
 
 pub struct OutputCapture {
@@ -81,17 +88,57 @@ pub(super) fn probe(renderer: &mut GlesRenderer) -> io::Result<()> {
 }
 
 impl OutputCapture {
+    /// Import an isolated cursor image before deciding whether the output needs repainting.
+    pub fn prepare_cursor(
+        server: &mut WaylandServer,
+        renderer: &mut GlesRenderer,
+        named: Option<&SceneElement<GlesRenderer>>,
+    ) -> Result<Option<CursorCapture>, smithay::backend::renderer::gles::GlesError> {
+        if !server.has_cursor_captures() {
+            return Ok(None);
+        }
+        let mut elements = server.cursor_capture_elements(renderer)?;
+        let configuration = server
+            .output_configuration()
+            .expect("capture has an active output");
+        let hotspot =
+            if let crate::wayland::CursorImage::Surface { hotspot, .. } = server.cursor_image() {
+                hotspot.to_physical(configuration.scale).to_i32_round()
+            } else if let Some(SceneElement::Cursor(cursor)) = named {
+                let position = server
+                    .cursor_position()
+                    .expect("a rendered cursor has a pointer position");
+                let hotspot = ((position - configuration.location.to_f64())
+                    .to_physical(configuration.scale)
+                    - cursor.location())
+                .to_i32_round();
+                elements.push(SceneElement::Cursor(cursor.relocated((0., 0.))));
+                hotspot
+            } else {
+                (0, 0).into()
+            };
+        server.update_capture_cursor(elements.iter(), hotspot);
+        Ok(server
+            .capture_cursor_bounds()
+            .map(|bounds| CursorCapture { elements, bounds }))
+    }
+
     pub fn prepare(
         server: &mut WaylandServer,
         renderer: &mut GlesRenderer,
         clear: Color32F,
         cursor: Option<&SceneElement<GlesRenderer>>,
+        cursor_image: Option<CursorCapture>,
         sync: &mut SyncPoint,
     ) -> Option<Self> {
         let requests = server.take_output_captures();
         if requests.is_empty() {
             return None;
         }
+        let mut cursor_scene = CursorScene {
+            named: cursor,
+            image: cursor_image,
+        };
         server.check_capture_renderer(renderer.context_id().erased());
         let mut capture = Self {
             requests: requests
@@ -106,15 +153,13 @@ impl OutputCapture {
             failure: None,
         };
         for index in 0..capture.requests.len() {
+            if capture.failure.is_some() {
+                break;
+            }
             let request = &capture.requests[index].request;
-            let paint_cursor = request.paint_cursor();
-            let window = request.window().cloned();
+            let content = request.content();
             let configuration = request.configuration();
-            if capture
-                .images
-                .iter()
-                .any(|image| image.cursor == paint_cursor && image.window == window)
-            {
+            if capture.images.iter().any(|image| image.content == content) {
                 continue;
             }
             let result = capture.render_image(
@@ -123,10 +168,9 @@ impl OutputCapture {
                 clear,
                 CaptureScene {
                     configuration,
-                    window,
-                    cursor: paint_cursor,
+                    content,
                 },
-                cursor,
+                &mut cursor_scene,
                 sync,
             );
             if let Err(error) = result {
@@ -145,10 +189,7 @@ impl OutputCapture {
                 let image = capture
                     .images
                     .iter()
-                    .find(|image| {
-                        image.cursor == copy.request.paint_cursor()
-                            && image.window.as_ref() == copy.request.window()
-                    })
+                    .find(|image| image.content == copy.request.content())
                     .unwrap();
                 if let Err(error) =
                     dmabuf::copy(renderer, dma, &image.target, copy.request.region(), sync)
@@ -166,31 +207,49 @@ impl OutputCapture {
         renderer: &mut GlesRenderer,
         clear: Color32F,
         scene: CaptureScene,
-        cursor: Option<&SceneElement<GlesRenderer>>,
+        cursor_scene: &mut CursorScene<'_>,
         sync: &mut SyncPoint,
     ) -> Result<(), String> {
         let CaptureScene {
             configuration,
-            window,
-            cursor: paint_cursor,
+            content,
         } = scene;
-        let elements = if let Some(window) = &window {
-            server.window_capture_elements(renderer, window, configuration, paint_cursor)
-        } else {
-            server.scene_render_elements_with_cursor(
-                renderer,
-                configuration.location,
-                configuration.scale.into(),
-                paint_cursor,
+        let (window, paint_cursor) = match &content {
+            CaptureContent::Scene { window, cursor } => (window.as_ref(), *cursor),
+            CaptureContent::Cursor => (None, false),
+        };
+        let cursor_only = matches!(content, CaptureContent::Cursor);
+        let elements = if cursor_only {
+            std::mem::take(
+                &mut cursor_scene
+                    .image
+                    .as_mut()
+                    .expect("cursor requests use the frame's imported cursor image")
+                    .elements,
             )
-        }
-        .map_err(|error| error.to_string())?;
-        let cursor_offset = if let Some(window) = &window {
+        } else if let Some(window) = window {
+            server
+                .window_capture_elements(renderer, window, configuration, paint_cursor)
+                .map_err(|error| error.to_string())?
+        } else {
+            server
+                .scene_render_elements_with_cursor(
+                    renderer,
+                    configuration.location,
+                    configuration.scale.into(),
+                    paint_cursor,
+                )
+                .map_err(|error| error.to_string())?
+        };
+        let cursor_offset = if cursor_only {
+            let bounds = cursor_scene.image.as_ref().unwrap().bounds;
+            Some((-bounds.loc.x, -bounds.loc.y).into())
+        } else if let Some(window) = window {
             server.window_capture_cursor_offset(window, configuration)
         } else {
             Some((0, 0).into())
         };
-        let clear = if window.is_some() {
+        let clear = if window.is_some() || cursor_only {
             Color32F::TRANSPARENT
         } else {
             clear
@@ -202,8 +261,7 @@ impl OutputCapture {
             )
             .map_err(|error| error.to_string())?;
         self.images.push(Image {
-            cursor: paint_cursor,
-            window,
+            content,
             target,
             elements,
             mapping: None,
@@ -220,10 +278,20 @@ impl OutputCapture {
         let mut elements: Vec<_> = image
             .elements
             .iter()
-            .map(|element| RelocateRenderElement::from_element(element, (0, 0), Relocate::Relative))
+            .map(|element| {
+                RelocateRenderElement::from_element(
+                    element,
+                    if cursor_only {
+                        cursor_offset.unwrap()
+                    } else {
+                        (0, 0).into()
+                    },
+                    Relocate::Relative,
+                )
+            })
             .collect();
         if paint_cursor
-            && let Some(cursor) = cursor
+            && let Some(cursor) = cursor_scene.named
             && let Some(offset) = cursor_offset
         {
             elements.insert(
@@ -244,11 +312,11 @@ impl OutputCapture {
                 return Err(error.to_string());
             }
         }
-        if self.requests.iter().any(|copy| {
-            copy.dma.is_none()
-                && copy.request.paint_cursor() == paint_cursor
-                && copy.request.window() == image.window.as_ref()
-        }) {
+        if self
+            .requests
+            .iter()
+            .any(|copy| copy.dma.is_none() && copy.request.content() == image.content)
+        {
             image.mapping = Some(
                 renderer
                     .copy_framebuffer(
@@ -290,8 +358,7 @@ impl OutputCapture {
             .filter_map(|image| {
                 let mapping = image.mapping.as_ref()?;
                 Some((
-                    image.cursor,
-                    image.window.as_ref(),
+                    &image.content,
                     Transform::Normal,
                     renderer
                         .map_texture(mapping)
@@ -314,11 +381,9 @@ impl OutputCapture {
                 server.complete_output_capture_gpu(request, stamp);
                 continue;
             }
-            let (_, _, transform, pixels) = mappings
+            let (_, transform, pixels) = mappings
                 .iter()
-                .find(|(cursor, window, _, _)| {
-                    *cursor == request.paint_cursor() && *window == request.window()
-                })
+                .find(|(content, _, _)| **content == request.content())
                 .unwrap();
             match pixels {
                 Ok(pixels) => {

@@ -241,6 +241,20 @@ impl DirectOutput {
         if let Some(cursor) = cursor {
             elements.insert(0, SceneElement::Cursor(cursor));
         }
+        let cursor_image = match OutputCapture::prepare_cursor(
+            server,
+            graphics.renderer(),
+            elements
+                .first()
+                .filter(|element| matches!(element, SceneElement::Cursor(_))),
+        ) {
+            Ok(image) => image,
+            Err(error) => {
+                self.schedule.close();
+                self.finish();
+                return Err(DirectOutputError::Scene(error));
+            }
+        };
         server.update_capture_damage(&elements, clear);
         if server.output_capture_pending() {
             self.output.invalidate();
@@ -270,6 +284,7 @@ impl DirectOutput {
                 elements
                     .first()
                     .filter(|element| matches!(element, SceneElement::Cursor(_))),
+                cursor_image,
                 sync,
             )
         } else {

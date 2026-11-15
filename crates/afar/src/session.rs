@@ -596,11 +596,10 @@ impl Session {
         if animating {
             let _ = self.schedule.request_update();
         }
-        server.flush()?;
         let mut elements =
             server.scene_render_elements(self.output.renderer(), (0, 0).into(), scale)?;
         let clear = Color32F::new(0.055, 0.06, 0.07, 1.);
-        let cursor = if server.screencopy_active() {
+        let cursor = if server.capture_cursor_active() {
             let (cursor, next) = self
                 .capture_cursor
                 .as_mut()
@@ -623,6 +622,8 @@ impl Session {
         } else {
             None
         };
+        let cursor_image =
+            OutputCapture::prepare_cursor(server, self.output.renderer(), cursor.as_ref())?;
         if let Some(cursor) = &cursor {
             let mut capture_elements: Vec<_> = elements.iter().collect();
             capture_elements.insert(0, cursor);
@@ -630,6 +631,7 @@ impl Session {
         } else {
             server.update_capture_damage(&elements, clear);
         }
+        server.flush()?;
         if server.output_capture_pending() {
             self.output.invalidate();
         }
@@ -651,6 +653,7 @@ impl Session {
             self.output.renderer(),
             clear,
             cursor.as_ref(),
+            cursor_image,
             &mut frame.sync,
         );
         if let Some(cursor) = cursor {

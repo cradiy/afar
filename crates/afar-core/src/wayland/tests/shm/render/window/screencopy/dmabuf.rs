@@ -146,7 +146,7 @@ impl Dispatch<wl_registry::WlRegistry, DmaGlobal> for Probe {
 delegate_noop!(Probe: manager::ZwpLinuxDmabufV1);
 delegate_noop!(Probe: params::ZwpLinuxBufferParamsV1);
 
-fn client_buffer(
+pub(in super::super) fn client_buffer(
     client: &mut TestClient,
     server: &mut WaylandServer,
     renderer: &mut GlesRenderer,
@@ -193,7 +193,7 @@ fn client_buffer(
     proxy
 }
 
-fn allocator() -> (DeviceRenderer, GbmAllocator<File>) {
+pub(in super::super) fn allocator() -> (DeviceRenderer, GbmAllocator<File>) {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -205,7 +205,11 @@ fn allocator() -> (DeviceRenderer, GbmAllocator<File>) {
     (graphics, allocator)
 }
 
-fn allocate(allocator: &mut GbmAllocator<File>, size: (i32, i32), modifier: Modifier) -> Dmabuf {
+pub(in super::super) fn allocate(
+    allocator: &mut GbmAllocator<File>,
+    size: (i32, i32),
+    modifier: Modifier,
+) -> Dmabuf {
     allocator
         .create_buffer(size.0 as u32, size.1 as u32, Fourcc::Argb8888, &[modifier])
         .unwrap()
@@ -213,7 +217,7 @@ fn allocate(allocator: &mut GbmAllocator<File>, size: (i32, i32), modifier: Modi
         .unwrap()
 }
 
-fn read(renderer: &mut GlesRenderer, dma: &mut Dmabuf) -> Vec<u8> {
+pub(in super::super) fn read(renderer: &mut GlesRenderer, dma: &mut Dmabuf) -> Vec<u8> {
     let size = dma.size();
     let target = renderer.bind(dma).unwrap();
     let mapping = renderer
@@ -232,6 +236,7 @@ fn prepare(server: &mut WaylandServer, renderer: &mut GlesRenderer) -> (OutputCa
         server,
         renderer,
         Color32F::new(0., 0., 0., 1.),
+        None,
         None,
         &mut sync,
     )
@@ -362,7 +367,7 @@ fn native_screencopy_negotiates_dma_and_preserves_shm_on_non_linear_backends() {
     assert!(!log.lock().unwrap().order.contains(&"ready"));
 }
 
-fn graphics_node(renderer: &GlesRenderer) -> smithay::backend::drm::DrmNode {
+pub(in super::super) fn graphics_node(renderer: &GlesRenderer) -> smithay::backend::drm::DrmNode {
     smithay::backend::egl::EGLDevice::device_for_display(renderer.egl_context().display())
         .unwrap()
         .try_get_render_node()
@@ -693,6 +698,7 @@ fn native_toplevel_capture_places_named_and_client_cursors_in_window_coordinates
             renderer,
             Color32F::new(0., 0., 0., 1.),
             (!client_cursor).then_some(&named),
+            None,
             &mut sync,
         )
         .unwrap();
