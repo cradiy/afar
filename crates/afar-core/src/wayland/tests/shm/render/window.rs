@@ -20,6 +20,7 @@ mod idle_inhibit;
 mod input_activity;
 mod input_coordinates;
 mod input_method;
+mod input_timestamps;
 mod installed_client;
 mod interaction;
 mod keyboard;

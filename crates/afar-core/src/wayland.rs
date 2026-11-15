@@ -195,6 +195,8 @@ impl WaylandServer {
     /// require an authorized seat input serial and parent chain. Seat v9 (afar-seat0) has
     /// keyboard and pointer, with repeat rate 25 Hz and delay 600 ms. The physical
     /// keymap uses libxkbcommon defaults and the standard XKB_DEFAULT_* environment.
+    /// Input-timestamps manager v1 provides high-resolution timestamps for timed
+    /// events delivered to subscribed keyboard, pointer and touch resources.
     /// xdg-output manager v3 is registered; wl_output v4 is published when the
     /// owner publishes an output.
     /// Wl-fixes v1 allows explicit registry destruction without disconnecting.
@@ -249,6 +251,9 @@ impl WaylandServer {
             _single_pixel: SinglePixelBufferState::new::<State>(&display.handle()),
             _alpha_modifier: AlphaModifierState::new::<State>(&display.handle()),
             _content_type: smithay::wayland::content_type::ContentTypeState::new::<State>(
+                &display.handle(),
+            ),
+            _input_timestamps: smithay::wayland::input_timestamps::InputTimestampsState::new::<State>(
                 &display.handle(),
             ),
             rendering_active: true,
@@ -587,6 +592,7 @@ struct State {
     _single_pixel: SinglePixelBufferState,
     _alpha_modifier: AlphaModifierState,
     _content_type: smithay::wayland::content_type::ContentTypeState,
+    _input_timestamps: smithay::wayland::input_timestamps::InputTimestampsState,
     rendering_active: bool,
     motion_enabled: bool,
     animations: Animations,
