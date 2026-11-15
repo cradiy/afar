@@ -307,6 +307,7 @@ impl State {
     pub(super) fn refresh_pointer(&mut self, time: InputTime) {
         self.refresh_keyboard_interaction();
         self.refresh_touch();
+        self.refresh_tablets();
         self.input_method.pointer_dirty = false;
         self.refresh_constraints(false);
         if self.pointer_present {
@@ -442,26 +443,7 @@ impl State {
     }
 
     pub(super) fn change_cursor(&mut self, image: CursorImageStatus) {
-        let image = match image {
-            CursorImageStatus::Hidden => CursorImage::Hidden,
-            CursorImageStatus::Named(icon) => CursorImage::Named(icon),
-            CursorImageStatus::Surface(surface) => {
-                let hotspot = with_states(&surface, |states| {
-                    states
-                        .data_map
-                        .get::<CursorImageSurfaceData>()
-                        .unwrap()
-                        .lock()
-                        .unwrap()
-                        .hotspot
-                        .to_f64()
-                });
-                CursorImage::Surface {
-                    surface: surface.id(),
-                    hotspot,
-                }
-            }
-        };
+        let image = cursor_image(image);
         self.set_cursor_image(image);
     }
 
@@ -475,6 +457,9 @@ impl State {
                     .buffer_delta
                     .take()
             });
+            if let Some(delta) = delta {
+                self.tablets.offset_cursor(&surface.id(), delta);
+            }
             if let (
                 Some(delta),
                 CursorImage::Surface {
@@ -496,8 +481,25 @@ impl State {
     }
 }
 
-// Cursor-shape dispatch requires a tablet focus type. No tablet manager or
-// tablet devices are published.
-impl smithay::input::tablet::TabletSeatHandler for State {
-    type ToolFocus = WlSurface;
+pub(super) fn cursor_image(image: CursorImageStatus) -> CursorImage {
+    match image {
+        CursorImageStatus::Hidden => CursorImage::Hidden,
+        CursorImageStatus::Named(icon) => CursorImage::Named(icon),
+        CursorImageStatus::Surface(surface) => {
+            let hotspot = with_states(&surface, |states| {
+                states
+                    .data_map
+                    .get::<CursorImageSurfaceData>()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .hotspot
+                    .to_f64()
+            });
+            CursorImage::Surface {
+                surface: surface.id(),
+                hotspot,
+            }
+        }
+    }
 }

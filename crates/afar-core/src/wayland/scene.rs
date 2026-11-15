@@ -691,6 +691,17 @@ impl State {
                 decorate: false,
             })?;
         }
+        if cursor {
+            for (surface, origin) in self.tablets.surface_cursors() {
+                visit(SceneNode::Tree {
+                    surface: &self.surfaces[surface],
+                    origin,
+                    window: None,
+                    input: false,
+                    decorate: false,
+                })?;
+            }
+        }
         if self.session_lock.active() {
             if let Some(surface) = self.lock_surface() {
                 visit(SceneNode::Tree {

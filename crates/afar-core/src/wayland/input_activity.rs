@@ -28,7 +28,7 @@ struct DeliveredInput {
 /// retire authority; same-client popup transitions retain it. Timestamps keep
 /// repeated token requests from renewing an old input event.
 #[derive(Default)]
-pub(super) struct InputSerials([Option<DeliveredInput>; 6]);
+pub(super) struct InputSerials([Option<DeliveredInput>; 8]);
 
 impl InputSerials {
     pub fn clear(&mut self) {
@@ -112,6 +112,7 @@ impl State {
         self.cancel_window_interaction(InputTime::now());
         self.cancel_keyboard();
         self.cancel_touch();
+        self.cancel_tablets();
         self.suspend_popup_grab();
         self.cancel_pointer(InputTime::now());
         self.finish_motion();

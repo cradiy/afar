@@ -93,6 +93,7 @@ mod size_constraints;
 mod source;
 mod suspension;
 mod syncobj;
+mod tablet;
 mod toplevel_icon;
 mod toplevel_management;
 mod toplevel_tag;
@@ -304,6 +305,7 @@ impl WaylandServer {
             pointer_constraints: pointer_constraints::Constraints::default(),
             pointer_gestures: pointer_gestures::Gestures::default(),
             touch: touch::Touch::default(),
+            tablets: tablet::Tablets::new(&display.handle()),
             presentation: None,
             session_lock: session_lock::Lock::default(),
             layers: layer::Layers::new(&display.handle()),
@@ -663,6 +665,7 @@ struct State {
     pointer_constraints: pointer_constraints::Constraints,
     pointer_gestures: pointer_gestures::Gestures,
     touch: touch::Touch,
+    tablets: tablet::Tablets,
     presentation: Option<smithay::wayland::presentation::PresentationState>,
     session_lock: session_lock::Lock,
     layers: layer::Layers,
@@ -775,6 +778,7 @@ impl CompositorHandler for State {
         self.remove_popup(&surface.id(), false);
         self.retire_input_popup(surface);
         self.retire_cursor(&surface.id());
+        self.retire_tablet_cursor(&surface.id());
         self.refresh_popup_parents(surface);
         self.refresh_pointer(smithay::backend::input::InputTime::now());
         self.output_update = true;

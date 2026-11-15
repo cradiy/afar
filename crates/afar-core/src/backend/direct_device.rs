@@ -241,11 +241,7 @@ impl DirectDevice {
         &mut self,
         server: &mut WaylandServer,
         clear: Color32F,
-        cursor: Option<
-            smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement<
-                GlesRenderer,
-            >,
-        >,
+        cursor: super::CursorElements,
     ) -> Result<Option<DirectFrame>, DirectDeviceError> {
         let (_, output) = self.output.as_mut().ok_or(DirectDeviceError::NoOutput)?;
         output

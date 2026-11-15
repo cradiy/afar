@@ -9,7 +9,7 @@ fn present(
     let frame = source
         .as_source_mut()
         .device_mut()
-        .render(server, Color32F::new(1., 0., 0., 1.), None)
+        .render(server, Color32F::new(1., 0., 0., 1.), Default::default())
         .unwrap()
         .unwrap();
     let frame = scene::gpu_complete(event_loop, observed, frame);
@@ -42,7 +42,7 @@ pub(super) fn cycles(
     let frame = source
         .as_source_mut()
         .device_mut()
-        .render(server, Color32F::new(0., 0., 1., 1.), None)
+        .render(server, Color32F::new(0., 0., 1., 1.), Default::default())
         .unwrap()
         .unwrap();
     let frame = scene::gpu_complete(event_loop, observed, frame);
@@ -90,7 +90,7 @@ pub(super) fn cycles(
         source
             .as_source_mut()
             .device_mut()
-            .render(server, Color32F::new(1., 0., 0., 1.), None)
+            .render(server, Color32F::new(1., 0., 0., 1.), Default::default())
             .unwrap()
             .is_none()
     );
@@ -125,7 +125,7 @@ pub(super) fn cycles(
     let stale = source
         .as_source_mut()
         .device_mut()
-        .render(server, Color32F::new(0., 0., 1., 1.), None)
+        .render(server, Color32F::new(0., 0., 1., 1.), Default::default())
         .unwrap()
         .unwrap();
     assert!(
@@ -184,7 +184,7 @@ pub(super) fn cycles(
         source
             .as_source_mut()
             .device_mut()
-            .render(server, Color32F::new(1., 0., 0., 1.), None)
+            .render(server, Color32F::new(1., 0., 0., 1.), Default::default())
             .unwrap()
             .is_none()
     );

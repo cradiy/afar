@@ -21,6 +21,13 @@ use crate::{
     },
 };
 
+/// Named software cursors prepared for one direct-display frame.
+#[derive(Default)]
+pub struct CursorElements {
+    pub pointer: Option<MemoryRenderBufferRenderElement<GlesRenderer>>,
+    pub tablets: Vec<MemoryRenderBufferRenderElement<GlesRenderer>>,
+}
+
 #[derive(Debug)]
 pub enum DirectOutputError {
     Output(GbmOutputError),
@@ -197,7 +204,7 @@ impl DirectOutput {
         graphics: &mut DeviceRenderer,
         server: &mut WaylandServer,
         clear: Color32F,
-        cursor: Option<MemoryRenderBufferRenderElement<GlesRenderer>>,
+        cursor: CursorElements,
     ) -> Result<Option<DirectFrame>, DirectOutputError> {
         if !self.schedule.begin_frame() {
             return Ok(None);
@@ -238,16 +245,17 @@ impl DirectOutput {
                 return Err(DirectOutputError::Scene(error));
             }
         };
-        if let Some(cursor) = cursor {
+        let has_pointer = cursor.pointer.is_some();
+        let tablet_count = cursor.tablets.len();
+        elements.splice(0..0, cursor.tablets.into_iter().map(SceneElement::Cursor));
+        if let Some(cursor) = cursor.pointer {
             elements.insert(0, SceneElement::Cursor(cursor));
         }
-        let cursor_image = match OutputCapture::prepare_cursor(
-            server,
-            graphics.renderer(),
-            elements
-                .first()
-                .filter(|element| matches!(element, SceneElement::Cursor(_))),
-        ) {
+        let pointer = has_pointer.then(|| &elements[0]);
+        let tablet_start = usize::from(has_pointer);
+        let tablets = &elements[tablet_start..tablet_start + tablet_count];
+        let cursor_image = match OutputCapture::prepare_cursor(server, graphics.renderer(), pointer)
+        {
             Ok(image) => image,
             Err(error) => {
                 self.schedule.close();
@@ -281,9 +289,8 @@ impl DirectOutput {
                 server,
                 graphics.renderer(),
                 clear,
-                elements
-                    .first()
-                    .filter(|element| matches!(element, SceneElement::Cursor(_))),
+                pointer,
+                tablets,
                 cursor_image,
                 sync,
             )

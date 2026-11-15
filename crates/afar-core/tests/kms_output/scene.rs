@@ -261,7 +261,7 @@ fn draw(
             graphics,
             wayland.as_source_mut().server_mut(),
             Color32F::new(0., 0., 0., 1.),
-            None,
+            Default::default(),
         )
         .unwrap()
         .unwrap()

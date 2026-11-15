@@ -44,6 +44,7 @@ mod security_context;
 mod session_lock;
 mod shortcut_inhibit;
 mod suspension;
+mod tablet;
 mod toplevel_icon;
 mod toplevel_management;
 mod toplevel_tag;

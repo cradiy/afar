@@ -198,6 +198,7 @@ impl Session {
             || matches!(
                 event,
                 InputEvent::PointerButton { .. }
+                    | InputEvent::TabletToolTip { .. }
                     | InputEvent::TouchDown { .. }
                     | InputEvent::TouchUp { .. }
             )
@@ -207,9 +208,12 @@ impl Session {
         if commands
             || matches!(
                 event,
-                InputEvent::PointerMotion { .. }
+                InputEvent::TabletToolAxis { .. }
+                    | InputEvent::TabletToolProximity { .. }
+                    | InputEvent::PointerMotion { .. }
                     | InputEvent::PointerMotionAbsolute { .. }
                     | InputEvent::PointerButton { .. }
+                    | InputEvent::TabletToolTip { .. }
                     | InputEvent::TouchDown { .. }
             )
         {

@@ -3,11 +3,16 @@ use smithay::{
         input::{
             AbsolutePositionEvent, ButtonState, Event, GestureBeginEvent, GestureEndEvent,
             GesturePinchUpdateEvent, GestureSwipeUpdateEvent, InputEvent, InputTime, KeyState,
-            KeyboardKeyEvent, PointerButtonEvent, PointerMotionEvent,
+            KeyboardKeyEvent, PointerButtonEvent, PointerMotionEvent, ProximityState,
+            TabletToolButtonEvent, TabletToolEvent, TabletToolProximityEvent, TabletToolTipEvent,
+            TabletToolTipState,
         },
         libinput::LibinputInputBackend,
     },
-    input::pointer::RelativeMotionEvent,
+    input::{
+        pointer::RelativeMotionEvent,
+        tablet::{TabletDescriptor, tool::AxisFrame},
+    },
     reexports::input::{DeviceCapability, event::touch::TouchEventSlot},
     utils::{Logical, Point},
 };
@@ -31,6 +36,19 @@ impl WaylandServer {
         F: FnOnce(&mut Self, u32, InputTime) -> bool,
         T: FnOnce(&mut Self, Point<f64, Logical>),
     {
+        match event {
+            InputEvent::DeviceAdded { device }
+                if device.has_capability(DeviceCapability::TabletTool) =>
+            {
+                self.state.add_tablet(TabletDescriptor::from(device));
+            }
+            InputEvent::DeviceRemoved { device }
+                if device.has_capability(DeviceCapability::TabletTool) =>
+            {
+                self.state.remove_tablet(&TabletDescriptor::from(device))
+            }
+            _ => (),
+        }
         match event {
             InputEvent::DeviceAdded { device }
                 if device.has_capability(DeviceCapability::Touch) =>
@@ -65,6 +83,10 @@ impl WaylandServer {
                 | InputEvent::PointerMotionAbsolute { .. }
                 | InputEvent::PointerButton { .. }
                 | InputEvent::PointerAxis { .. }
+                | InputEvent::TabletToolAxis { .. }
+                | InputEvent::TabletToolProximity { .. }
+                | InputEvent::TabletToolTip { .. }
+                | InputEvent::TabletToolButton { .. }
                 | InputEvent::TouchDown { .. }
                 | InputEvent::TouchMotion { .. }
                 | InputEvent::TouchUp { .. }
@@ -147,6 +169,77 @@ impl WaylandServer {
                 }
                 self.pointer_axis(axis_frame::<LibinputInputBackend>(event))
             }
+            InputEvent::TabletToolProximity { event } => match event.state() {
+                ProximityState::In => {
+                    if let Some(output) = self.output_configuration() {
+                        let location = output.absolute_location(
+                            (
+                                event.x_transformed(output.size.w),
+                                event.y_transformed(output.size.h),
+                            )
+                                .into(),
+                        );
+                        self.state.tablet_proximity_in(
+                            &TabletDescriptor::from(&event.device()),
+                            &event.tool(),
+                            location,
+                            tablet_axes(event),
+                            event.time(),
+                        );
+                    }
+                }
+                ProximityState::Out => self.state.tablet_proximity_out(&event.tool(), event.time()),
+            },
+            InputEvent::TabletToolAxis { event } => {
+                if let Some(output) = self.output_configuration() {
+                    let location = output.absolute_location(
+                        (
+                            event.x_transformed(output.size.w),
+                            event.y_transformed(output.size.h),
+                        )
+                            .into(),
+                    );
+                    self.state.tablet_motion(
+                        &event.tool(),
+                        location,
+                        tablet_axes(event),
+                        event.time(),
+                    );
+                }
+            }
+            InputEvent::TabletToolTip { event } => {
+                if TabletToolTipEvent::<LibinputInputBackend>::tip_state(event)
+                    == TabletToolTipState::Down
+                    && let Some(output) = self.output_configuration()
+                {
+                    let location = output.absolute_location(
+                        (
+                            event.x_transformed(output.size.w),
+                            event.y_transformed(output.size.h),
+                        )
+                            .into(),
+                    );
+                    self.state.tablet_motion(
+                        &event.tool(),
+                        location,
+                        tablet_axes(event),
+                        event.time(),
+                    );
+                    before_touch(self, location);
+                }
+                self.state.tablet_tip(
+                    &event.tool(),
+                    TabletToolTipEvent::<LibinputInputBackend>::tip_state(event)
+                        == TabletToolTipState::Down,
+                    event.time(),
+                );
+            }
+            InputEvent::TabletToolButton { event } => self.state.tablet_button(
+                &event.tool(),
+                event.button(),
+                TabletToolButtonEvent::<LibinputInputBackend>::button_state(event),
+                event.time(),
+            ),
             InputEvent::TouchDown { event } => {
                 if let Some(output) = self.output_configuration() {
                     let location = output.absolute_location(
@@ -273,5 +366,18 @@ impl WaylandServer {
             return;
         };
         self.pointer_motion(output.clamp_input(location), time);
+    }
+}
+
+fn tablet_axes(event: &impl TabletToolEvent<LibinputInputBackend>) -> AxisFrame {
+    AxisFrame {
+        pressure: event.pressure_has_changed().then(|| event.pressure()),
+        distance: event.distance_has_changed().then(|| event.distance()),
+        tilt: event.tilt_has_changed().then(|| event.tilt()),
+        rotation: event.rotation_has_changed().then(|| event.rotation()),
+        slider: event.slider_has_changed().then(|| event.slider_position()),
+        wheel: event
+            .wheel_has_changed()
+            .then(|| (event.wheel_delta(), event.wheel_delta_discrete())),
     }
 }

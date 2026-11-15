@@ -618,7 +618,7 @@ impl Session {
                         .map_err(|error| error.error)?,
                 );
             }
-            cursor.map(SceneElement::Cursor)
+            cursor.pointer.map(SceneElement::Cursor)
         } else {
             None
         };
@@ -653,6 +653,7 @@ impl Session {
             self.output.renderer(),
             clear,
             cursor.as_ref(),
+            &[],
             cursor_image,
             &mut frame.sync,
         );

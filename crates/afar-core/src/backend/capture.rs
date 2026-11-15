@@ -46,6 +46,7 @@ pub struct CursorCapture {
 }
 struct CursorScene<'a> {
     named: Option<&'a SceneElement<GlesRenderer>>,
+    tablets: &'a [SceneElement<GlesRenderer>],
     image: Option<CursorCapture>,
 }
 
@@ -128,6 +129,7 @@ impl OutputCapture {
         renderer: &mut GlesRenderer,
         clear: Color32F,
         cursor: Option<&SceneElement<GlesRenderer>>,
+        tablets: &[SceneElement<GlesRenderer>],
         cursor_image: Option<CursorCapture>,
         sync: &mut SyncPoint,
     ) -> Option<Self> {
@@ -137,6 +139,7 @@ impl OutputCapture {
         }
         let mut cursor_scene = CursorScene {
             named: cursor,
+            tablets,
             image: cursor_image,
         };
         server.check_capture_renderer(renderer.context_id().erased());
@@ -237,6 +240,7 @@ impl OutputCapture {
             CaptureContent::Cursor => (None, false),
         };
         let cursor_only = matches!(content, CaptureContent::Cursor);
+        let whole_scene = window.is_none();
         let elements = if cursor_only {
             std::mem::take(
                 &mut cursor_scene
@@ -308,6 +312,14 @@ impl OutputCapture {
                 )
             })
             .collect();
+        if paint_cursor && whole_scene {
+            elements.splice(
+                0..0,
+                cursor_scene.tablets.iter().map(|cursor| {
+                    RelocateRenderElement::from_element(cursor, (0, 0), Relocate::Relative)
+                }),
+            );
+        }
         if paint_cursor
             && let Some(cursor) = cursor_scene.named
             && let Some(offset) = cursor_offset

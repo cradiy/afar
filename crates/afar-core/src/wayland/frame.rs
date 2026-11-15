@@ -216,8 +216,9 @@ pub(super) fn frame_owner(server: &WaylandServer, surface: &WlSurface) -> Option
                 owner = FrameOwner::Popup(popup.id().clone());
             }
             Some(CURSOR_IMAGE_ROLE) => {
-                if !server.state.pointer_present
-                    || !matches!(server.cursor_image(), CursorImage::Surface { surface, .. } if *surface == current.id())
+                if !(server.state.pointer_present
+                    && matches!(server.cursor_image(), CursorImage::Surface { surface, .. } if *surface == current.id()))
+                    && !server.state.tablets.owns_cursor(&current.id())
                 {
                     return None;
                 }

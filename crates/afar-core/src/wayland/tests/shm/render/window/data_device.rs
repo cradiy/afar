@@ -253,7 +253,7 @@ impl App {
         self.log.lock().unwrap().selection.clone().unwrap()
     }
 }
-fn server() -> WaylandServer {
+pub(super) fn server() -> WaylandServer {
     let mut server = WaylandServer::new().unwrap();
     server.publish_output(
         OutputDescription::nested(),

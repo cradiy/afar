@@ -4,10 +4,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use afar_core::wayland::{CursorImage, WaylandServer};
+use afar_core::{
+    backend::CursorElements,
+    wayland::{CursorImage, WaylandServer},
+};
 use smithay::{
     backend::{
         allocator::Fourcc,
+        input::TabletToolDescriptor,
         renderer::{
             element::{
                 Kind,
@@ -32,6 +36,7 @@ struct Frame {
 pub(super) struct NativeCursor {
     shapes: HashMap<CursorIcon, Vec<Frame>>,
     current: Option<(CursorIcon, Instant)>,
+    tablets: HashMap<TabletToolDescriptor, Option<(CursorIcon, Instant)>>,
 }
 
 impl NativeCursor {
@@ -138,6 +143,7 @@ impl NativeCursor {
         Ok(Self {
             shapes,
             current: None,
+            tablets: HashMap::new(),
         })
     }
 
@@ -152,26 +158,74 @@ impl NativeCursor {
         &mut self,
         server: &WaylandServer,
         renderer: &mut GlesRenderer,
+    ) -> Result<(CursorElements, Option<Duration>)> {
+        let mut elements = CursorElements::default();
+        let mut next = None;
+        let Some(configuration) = server.output_configuration() else {
+            self.current = None;
+            self.tablets.clear();
+            return Ok((elements, next));
+        };
+        if let (CursorImage::Named(icon), Some(position)) =
+            (server.cursor_image(), server.cursor_position())
+        {
+            let (element, wake) = Self::prepare_shape(
+                &self.shapes,
+                &mut self.current,
+                *icon,
+                position,
+                configuration,
+                renderer,
+            )?;
+            elements.pointer = Some(element);
+            next = wake;
+        } else {
+            self.current = None;
+        }
+        self.tablets.retain(|descriptor, _| {
+            server
+                .tablet_cursors()
+                .any(|(tool, _, _)| descriptor == tool)
+        });
+        for (descriptor, icon, position) in server.tablet_cursors() {
+            let current = self.tablets.entry(descriptor.clone()).or_default();
+            let (element, wake) = Self::prepare_shape(
+                &self.shapes,
+                current,
+                icon,
+                position,
+                configuration,
+                renderer,
+            )?;
+            elements.tablets.push(element);
+            if let Some(wake) = wake {
+                next = Some(next.map_or(wake, |old| old.min(wake)));
+            }
+        }
+        Ok((elements, next))
+    }
+
+    fn prepare_shape(
+        shapes: &HashMap<CursorIcon, Vec<Frame>>,
+        current: &mut Option<(CursorIcon, Instant)>,
+        icon: CursorIcon,
+        position: Point<f64, Logical>,
+        configuration: afar_core::wayland::OutputConfiguration,
+        renderer: &mut GlesRenderer,
     ) -> Result<(
-        Option<MemoryRenderBufferRenderElement<GlesRenderer>>,
+        MemoryRenderBufferRenderElement<GlesRenderer>,
         Option<Duration>,
     )> {
-        let (CursorImage::Named(icon), Some(position)) =
-            (server.cursor_image(), server.cursor_position())
-        else {
-            self.current = None;
-            return Ok((None, None));
-        };
         let now = Instant::now();
-        if !self.current.is_some_and(|(current, _)| current == *icon) {
-            self.current = Some((*icon, now));
+        if !current.is_some_and(|(current, _)| current == icon) {
+            *current = Some((icon, now));
         }
-        let frames = &self.shapes[icon];
+        let frames = &shapes[&icon];
         let (index, next) = if frames.len() == 1 {
             (0, None)
         } else {
             let cycle: Duration = frames.iter().map(|frame| frame.delay).sum();
-            let mut elapsed = (now - self.current.unwrap().1).as_nanos() % cycle.as_nanos();
+            let mut elapsed = (now - current.unwrap().1).as_nanos() % cycle.as_nanos();
             let index = frames
                 .iter()
                 .position(|frame| {
@@ -189,9 +243,7 @@ impl NativeCursor {
             )
         };
         let frame = &frames[index];
-        let configuration = server
-            .output_configuration()
-            .expect("visible cursor belongs to a configured output");
+
         let scale = configuration.scale;
         let location = Point::<f64, Logical>::from((
             position.x - frame.hotspot.0 - f64::from(configuration.location.x),
@@ -199,7 +251,7 @@ impl NativeCursor {
         ))
         .to_physical(scale);
         Ok((
-            Some(MemoryRenderBufferRenderElement::from_buffer(
+            MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
                 location,
                 &frame.buffer,
@@ -207,7 +259,7 @@ impl NativeCursor {
                 None,
                 None,
                 Kind::Cursor,
-            )?),
+            )?,
             next,
         ))
     }

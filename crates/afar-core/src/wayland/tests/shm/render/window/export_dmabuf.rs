@@ -223,6 +223,7 @@ fn prepare(
         renderer,
         Color32F::new(0., 0., 0., 1.),
         None,
+        &[],
         None,
         &mut sync,
     )

@@ -669,6 +669,7 @@ fn gpu_cursor_capture_isolates_theme_and_subsurface_images_and_keeps_transparenc
                 renderer,
                 Color32F::new(1., 0., 0., 1.),
                 (!client_cursor).then_some(&named),
+                &[],
                 cursor_image.take(),
                 &mut sync,
             )

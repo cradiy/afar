@@ -237,6 +237,7 @@ fn prepare(server: &mut WaylandServer, renderer: &mut GlesRenderer) -> (OutputCa
         renderer,
         Color32F::new(0., 0., 0., 1.),
         None,
+        &[],
         None,
         &mut sync,
     )
@@ -698,6 +699,7 @@ fn native_toplevel_capture_places_named_and_client_cursors_in_window_coordinates
             renderer,
             Color32F::new(0., 0., 0., 1.),
             (!client_cursor).then_some(&named),
+            &[],
             None,
             &mut sync,
         )

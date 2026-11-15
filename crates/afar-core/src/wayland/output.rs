@@ -450,6 +450,11 @@ impl State {
             .or_else(|| self.popup_root_origin(&root.id()))
             .or_else(|| self.input_popup_origin(&root.id()))
             .or_else(|| self.drag_icon_origin(&root.id()))
+            .or_else(|| {
+                self.tablets
+                    .surface_cursors()
+                    .find_map(|(surface, origin)| (*surface == root.id()).then_some(origin))
+            })
             .or_else(|| match self.cursor_image() {
                 CursorImage::Surface { surface, hotspot }
                     if *surface == root.id() && self.pointer_present =>
