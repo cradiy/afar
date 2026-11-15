@@ -54,6 +54,7 @@ mod data_device;
 mod decoration;
 mod dialog;
 mod dmabuf;
+mod export_dmabuf;
 mod fifo;
 mod foreign_toplevel;
 mod frame;
@@ -337,6 +338,7 @@ impl WaylandServer {
             icons,
             capture: None,
             capture_dmabuf: None,
+            export_dmabuf: None,
             screencopy: None,
             commit_timing,
             fifo: fifo::Fifo::default(),
@@ -637,6 +639,7 @@ struct State {
     icons: toplevel_icon::Icons,
     capture: Option<capture::Capture>,
     capture_dmabuf: Option<capture::CaptureDmabufCapabilities>,
+    export_dmabuf: Option<export_dmabuf::Exports>,
     screencopy: Option<screencopy::Screencopy>,
     commit_timing: commit_timing::Timing,
     fifo: fifo::Fifo,

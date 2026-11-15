@@ -282,6 +282,11 @@ impl WaylandServer {
     /// Whether capture needs compositor-rendered theme cursors, including in a nested session.
     pub fn capture_cursor_active(&self) -> bool {
         self.screencopy_active()
+            || self
+                .state
+                .export_dmabuf
+                .as_ref()
+                .is_some_and(|export| export.paint_cursor())
             || self.state.capture.as_ref().is_some_and(|capture| {
                 capture.cursors.active()
                     || capture

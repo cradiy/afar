@@ -143,18 +143,36 @@ impl OutputCapture {
         let mut capture = Self {
             requests: requests
                 .into_iter()
-                .map(|request| Copy {
-                    dma: request.dmabuf(),
-                    request,
-                    failure: None,
+                .map(|request| {
+                    let allocation = if let CaptureRequest::Export(export) = &request {
+                        export
+                            .allocate(server)
+                            .map(Some)
+                            .map_err(|error| error.to_string())
+                    } else {
+                        Ok(request.dmabuf())
+                    };
+                    let (dma, failure) = match allocation {
+                        Ok(dma) => (dma, None),
+                        Err(error) => (
+                            None,
+                            Some(format!("DMA-BUF export allocation failed: {error}")),
+                        ),
+                    };
+                    Copy {
+                        dma,
+                        request,
+                        failure,
+                    }
                 })
                 .collect(),
             images: Vec::new(),
             failure: None,
         };
         for index in 0..capture.requests.len() {
-            if capture.failure.is_some() {
-                break;
+            if capture.requests[index].failure.is_some() || capture.requests[index].request.failed()
+            {
+                continue;
             }
             let request = &capture.requests[index].request;
             let content = request.content();
@@ -312,11 +330,11 @@ impl OutputCapture {
                 return Err(error.to_string());
             }
         }
-        if self
-            .requests
-            .iter()
-            .any(|copy| copy.dma.is_none() && copy.request.content() == image.content)
-        {
+        if self.requests.iter().any(|copy| {
+            copy.dma.is_none()
+                && !matches!(copy.request, CaptureRequest::Export(_))
+                && copy.request.content() == image.content
+        }) {
             image.mapping = Some(
                 renderer
                     .copy_framebuffer(
@@ -377,6 +395,21 @@ impl OutputCapture {
                 failure.get_or_insert(error);
                 continue;
             }
+            let request = match request {
+                CaptureRequest::Export(export) => {
+                    if let Err(error) = server.complete_export_capture(
+                        export,
+                        copy.dma.as_ref().expect("successful exports own a DMA-BUF"),
+                        stamp,
+                    ) {
+                        failure.get_or_insert_with(|| {
+                            format!("DMA-BUF export delivery failed: {error}")
+                        });
+                    }
+                    continue;
+                }
+                request => request,
+            };
             if copy.dma.is_some() {
                 server.complete_output_capture_gpu(request, stamp);
                 continue;

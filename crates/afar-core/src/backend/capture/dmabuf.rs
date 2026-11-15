@@ -135,6 +135,7 @@ impl CaptureDmabufCapabilities {
                 context: renderer.context_id().erased(),
                 node,
                 format,
+                allocator: std::rc::Rc::new(std::cell::RefCell::new(allocator)),
             })
         };
         probe().map_err(|error| {

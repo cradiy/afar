@@ -33,6 +33,9 @@ pub struct CaptureDmabufCapabilities {
     pub(crate) context: ErasedContextId,
     pub(crate) node: DrmNode,
     pub(crate) format: Format,
+    pub(crate) allocator: std::rc::Rc<
+        std::cell::RefCell<smithay::backend::allocator::gbm::GbmAllocator<std::fs::File>>,
+    >,
 }
 
 pub(super) struct Capture {
@@ -91,6 +94,7 @@ pub(crate) enum CaptureRequest {
     Image(ImageRequest),
     Screencopy(super::screencopy::Request),
     Cursor(cursor::Request),
+    Export(super::export_dmabuf::Request),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -117,7 +121,7 @@ impl CaptureRequest {
     pub fn window(&self) -> Option<&WindowMapping> {
         match self {
             Self::Image(request) => request.target.as_ref(),
-            Self::Screencopy(_) | Self::Cursor(_) => None,
+            Self::Screencopy(_) | Self::Cursor(_) | Self::Export(_) => None,
         }
     }
     pub fn dmabuf(&self) -> Option<Dmabuf> {
@@ -125,6 +129,7 @@ impl CaptureRequest {
             Self::Image(request) => request.frame.buffer(),
             Self::Screencopy(request) => request.buffer().clone(),
             Self::Cursor(request) => request.frame.buffer(),
+            Self::Export(_) => return None,
         };
         smithay::wayland::dmabuf::get_dmabuf(&buffer).ok().cloned()
     }
@@ -133,6 +138,7 @@ impl CaptureRequest {
             Self::Image(request) => Rectangle::from_size(request.configuration.size),
             Self::Screencopy(request) => request.region(),
             Self::Cursor(request) => Rectangle::from_size(request.configuration.size),
+            Self::Export(request) => Rectangle::from_size(request.configuration().size),
         }
     }
     pub fn configuration(&self) -> OutputConfiguration {
@@ -140,6 +146,7 @@ impl CaptureRequest {
             Self::Image(request) => request.configuration,
             Self::Screencopy(request) => request.configuration(),
             Self::Cursor(request) => request.configuration,
+            Self::Export(request) => request.configuration(),
         }
     }
     pub fn paint_cursor(&self) -> bool {
@@ -147,6 +154,7 @@ impl CaptureRequest {
             Self::Image(request) => request.paint_cursor,
             Self::Screencopy(request) => request.paint_cursor(),
             Self::Cursor(_) => false,
+            Self::Export(request) => request.paint_cursor(),
         }
     }
     pub fn failed(&self) -> bool {
@@ -154,6 +162,7 @@ impl CaptureRequest {
             Self::Image(request) => request.frame.has_failed(),
             Self::Screencopy(request) => request.failed(),
             Self::Cursor(request) => request.frame.has_failed(),
+            Self::Export(request) => request.failed(),
         }
     }
     pub fn fail(self, reason: CaptureFailureReason) {
@@ -161,6 +170,7 @@ impl CaptureRequest {
             Self::Image(request) => request.frame.fail(reason),
             Self::Screencopy(request) => request.fail(),
             Self::Cursor(request) => request.frame.fail(reason),
+            Self::Export(request) => request.fail(reason),
         }
     }
 }
@@ -217,7 +227,9 @@ impl WaylandServer {
             );
         }
     }
-    /// The owner retires the previous producer before installing a replacement.
+    /// Install verified capture allocation capabilities and publish
+    /// wlr-export-dmabuf v1 for unrestricted native clients. The owner retires
+    /// the previous producer before installing a replacement.
     pub fn enable_capture_dmabuf(&mut self, capabilities: CaptureDmabufCapabilities) {
         assert!(
             self.state
@@ -228,6 +240,7 @@ impl WaylandServer {
             "capture capabilities change only after retiring the previous producer"
         );
         self.state.capture_dmabuf = Some(capabilities);
+        self.enable_export_dmabuf();
         if let Some(capture) = &self.state.capture {
             for session in &capture.sessions {
                 if let Some(configuration) =
@@ -278,6 +291,11 @@ impl WaylandServer {
             .screencopy
             .as_ref()
             .is_some_and(|copy| copy.ready())
+            || self
+                .state
+                .export_dmabuf
+                .as_ref()
+                .is_some_and(|export| export.ready())
     }
 
     pub(crate) fn take_output_captures(&mut self) -> Vec<CaptureRequest> {
@@ -311,6 +329,14 @@ impl WaylandServer {
                     .map(CaptureRequest::Screencopy),
             );
         }
+        if let Some(export) = &mut self.state.export_dmabuf {
+            requests.extend(
+                export
+                    .take_requests()
+                    .into_iter()
+                    .map(CaptureRequest::Export),
+            );
+        }
         requests
     }
 
@@ -328,6 +354,9 @@ impl WaylandServer {
             CaptureRequest::Image(request) => request,
             CaptureRequest::Cursor(request) => {
                 return self.complete_cursor_capture(request, Some(pixels), stamp);
+            }
+            CaptureRequest::Export(_) => {
+                unreachable!("export capture uses compositor-owned DMA-BUFs")
             }
         };
         self.complete_image_capture(request, pixels, transform, stamp)
@@ -419,6 +448,7 @@ impl WaylandServer {
                 self.complete_cursor_capture(request, None, stamp)
                     .expect("GPU cursor capture does not copy SHM contents");
             }
+            CaptureRequest::Export(_) => unreachable!("export capture completes with its DMA-BUF"),
         }
     }
 }
@@ -463,6 +493,7 @@ impl State {
     }
 
     pub(super) fn refresh_output_captures(&mut self) {
+        self.refresh_export_dmabuf();
         self.refresh_screencopy();
         if let Some(capture) = &mut self.capture {
             capture.copy.cleanup();

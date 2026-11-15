@@ -15,6 +15,7 @@ mod content_type;
 mod data_device;
 mod decoration;
 mod dialog;
+mod export_dmabuf;
 mod fifo;
 mod foreign_toplevel;
 mod idle_inhibit;
