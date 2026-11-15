@@ -92,6 +92,7 @@ mod suspension;
 mod syncobj;
 mod toplevel_icon;
 mod toplevel_management;
+mod toplevel_tag;
 mod touch;
 mod transition;
 mod transport;
@@ -275,6 +276,9 @@ impl WaylandServer {
                 .map_err(InitError::Io)?,
             xdg_foreign: XdgForeignState::new::<State>(&display.handle()),
             _dialogs: smithay::wayland::shell::xdg::dialog::XdgDialogState::new::<State>(
+                &display.handle(),
+            ),
+            _toplevel_tags: smithay::wayland::xdg_toplevel_tag::XdgToplevelTagManager::new::<State>(
                 &display.handle(),
             ),
             dialog_focus_dirty: false,
@@ -592,6 +596,7 @@ struct State {
     foreign_toplevels: foreign_toplevel::Toplevels,
     xdg_foreign: XdgForeignState,
     _dialogs: smithay::wayland::shell::xdg::dialog::XdgDialogState,
+    _toplevel_tags: smithay::wayland::xdg_toplevel_tag::XdgToplevelTagManager,
     dialog_focus_dirty: bool,
     management: toplevel_management::Management,
     xwayland_shell: Option<smithay::wayland::xwayland_shell::XWaylandShellState>,

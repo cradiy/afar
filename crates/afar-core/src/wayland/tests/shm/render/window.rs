@@ -43,6 +43,7 @@ mod shortcut_inhibit;
 mod suspension;
 mod toplevel_icon;
 mod toplevel_management;
+mod toplevel_tag;
 mod touch;
 mod transitions;
 mod xdg_foreign;
