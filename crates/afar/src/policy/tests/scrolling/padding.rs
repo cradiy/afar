@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn default_padding_survives_full_width_and_focus_changes_while_client_modes_ignore_it() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, half_width_settings()).unwrap();
     output(&mut server, (1000, 600), 1.);
     let mut client = Client::new(&mut server);
     let a = client.window(&mut server, (100, 80));
@@ -52,7 +52,7 @@ fn default_padding_survives_full_width_and_focus_changes_while_client_modes_igno
 #[test]
 fn padding_reload_updates_a_full_width_group_and_its_resize_edges_without_losing_focus() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, half_width_settings()).unwrap();
     output(&mut server, (1000, 600), 1.);
     let mut client = Client::new(&mut server);
     let a = client.window(&mut server, (100, 80));
@@ -65,7 +65,7 @@ fn padding_reload_updates_a_full_width_group_and_its_resize_edges_without_losing
     settle(&mut client, &mut server, &[&a, &b]);
     let next = Settings::parse(
         std::path::Path::new("padding.kdl"),
-        "layout { padding { top 12; right 20; bottom 24; left 28; } }",
+        "layout { scrolling { column-width 0.5; }; padding { top 12; right 20; bottom 24; left 28; } }",
     )
     .unwrap();
     assert!(policy.offer_configuration(&mut server, next).unwrap());

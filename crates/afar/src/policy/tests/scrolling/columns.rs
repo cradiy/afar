@@ -43,6 +43,43 @@ fn toggle_full_width(
 }
 
 #[test]
+fn initially_full_width_columns_shrink_on_the_first_toggle_and_keep_grouped_heights() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (320, 200));
+    let b = client.window(&mut server, (400, 300));
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&a, &b]);
+    for width in [488, 984, 488] {
+        chord(&mut server, &mut policy, &[125, 33]);
+        assert_eq!(slot(&server, &b).size.w, width);
+        assert_eq!(slot(&server, &a).size.w, 984);
+    }
+    // Reversals before a client commits must keep the narrower restore width.
+    toggle_full_width(&mut policy, &mut server, &b).unwrap();
+    toggle_full_width(&mut policy, &mut server, &b).unwrap();
+    settle(&mut client, &mut server, &[&a, &b]);
+    assert_eq!(slot(&server, &b).size.w, 488);
+    invoke(&mut policy, &mut server, &b, "layout.join", "left").unwrap();
+    settle(&mut client, &mut server, &[&a, &b]);
+    let heights = [slot(&server, &a).size.h, slot(&server, &b).size.h];
+    for width in [488, 984, 488] {
+        toggle_full_width(&mut policy, &mut server, &b).unwrap();
+        settle(&mut client, &mut server, &[&a, &b]);
+        assert_eq!(slot(&server, &a).size.w, width);
+        assert_eq!(slot(&server, &b).size.w, width);
+        assert_eq!(
+            [slot(&server, &a).size.h, slot(&server, &b).size.h],
+            heights
+        );
+        assert_eq!(server.keyboard_focus(), Some(&b.id));
+        assert_eq!(server.window(&b.id).unwrap().mode(), WindowMode::Normal);
+    }
+}
+
+#[test]
 fn super_f_and_ipc_toggle_column_width_without_changing_client_modes_or_neighbor_widths() {
     let mut server = WaylandServer::new().unwrap();
     let mut policy = DesktopPolicy::new(&mut server, unpadded_settings()).unwrap();

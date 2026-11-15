@@ -9,8 +9,14 @@ mod insertion;
 mod padding;
 mod widths;
 
-fn unpadded_settings() -> Settings {
+fn half_width_settings() -> Settings {
     let mut settings = Settings::defaults();
+    settings.layout.column_width = 0.5;
+    settings
+}
+
+fn unpadded_settings() -> Settings {
+    let mut settings = half_width_settings();
     settings.layout.padding = crate::config::Padding::default();
     settings
 }
@@ -217,7 +223,7 @@ fn shift_h_l_reorder_fullscreen_columns_and_normal_neighbors_without_changing_mo
 }
 
 #[test]
-fn default_columns_extend_beyond_the_screen_and_keyboard_and_ipc_focus_reveal_each_window() {
+fn configured_half_width_columns_keep_sizes_and_reveal_keyboard_and_ipc_focus() {
     let mut server = WaylandServer::new().unwrap();
     let mut policy = DesktopPolicy::new(&mut server, unpadded_settings()).unwrap();
     output(&mut server, (1000, 600), 1.);
@@ -296,7 +302,7 @@ fn default_columns_extend_beyond_the_screen_and_keyboard_and_ipc_focus_reveal_ea
     assert!(
         windows
             .iter()
-            .all(|window| slot(&server, window).size.w == 992)
+            .all(|window| slot(&server, window).size.w == 1000)
     );
     assert_eq!(
         server

@@ -335,15 +335,16 @@ impl Scrolling {
                     .map(|mapping| server.window(mapping.id()).unwrap())
                     .collect();
                 let current = self.sizes(&self.columns[column], &windows, layout, area.size)?[0].w;
-                let available = area.size.w.saturating_sub(layout.column_gap).max(1);
                 let start = width_presets.partition_point(|ratio| {
-                    ColumnWidth::Proportion(*ratio).resolve(available) <= current
+                    ColumnWidth::Proportion(*ratio).resolve(area.size.w, layout.column_gap)
+                        <= current
                 });
                 let next = width_presets[start..]
                     .iter()
                     .chain(&width_presets[..start])
                     .find(|ratio| {
-                        let width = ColumnWidth::Proportion(**ratio).resolve(available);
+                        let width = ColumnWidth::Proportion(**ratio)
+                            .resolve(area.size.w, layout.column_gap);
                         windows.iter().all(|window| {
                             window.size_constraints().constrain((width, 1).into()).w == width
                         })
@@ -354,12 +355,24 @@ impl Scrolling {
             }
             LayoutOperation::ToggleFullWidth => {
                 self.normal_column(server, column)?;
-                if !self.columns[column].full_width {
-                    let width = layout
-                        .area(server.output_work_area().unwrap())
-                        .ok_or(LayoutError::ConstraintConflict)?
-                        .size
-                        .w;
+                let area = layout
+                    .area(server.output_work_area().unwrap())
+                    .ok_or(LayoutError::ConstraintConflict)?;
+                let windows: Vec<_> = self
+                    .visible(server, column)
+                    .map(|mapping| server.window(mapping.id()).unwrap())
+                    .collect();
+                let current = self.sizes(&self.columns[column], &windows, layout, area.size)?[0].w;
+                if self.columns[column].full_width || current == area.size.w {
+                    let saved = self.columns[column]
+                        .width
+                        .unwrap_or(ColumnWidth::Proportion(layout.column_width));
+                    if saved.resolve(area.size.w, layout.column_gap) >= area.size.w {
+                        self.columns[column].width = Some(ColumnWidth::Proportion(0.5));
+                    }
+                    self.columns[column].full_width = false;
+                } else {
+                    let width = area.size.w;
                     if self.visible(server, column).any(|mapping| {
                         let window = server.window(mapping.id()).unwrap();
                         let height = window.tiled_geometry().unwrap().size.h;
@@ -371,8 +384,8 @@ impl Scrolling {
                     }) {
                         return Err(LayoutError::ConstraintConflict);
                     }
+                    self.columns[column].full_width = true;
                 }
-                self.columns[column].full_width = !self.columns[column].full_width;
             }
             LayoutOperation::Move(Direction::Left | Direction::Right) => {
                 let direction = match operation {

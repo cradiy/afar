@@ -207,7 +207,6 @@ fn preset_ratios_survive_output_changes_and_reload_only_changes_future_cycles() 
     let a = client.window(&mut server, (100, 80));
     policy.reconcile_windows(&mut server, true);
     settle(&mut client, &mut server, &[&a]);
-    chord(&mut server, &mut policy, &[125, 33]);
     cycle(&mut policy, &mut server, &a).unwrap();
     settle(&mut client, &mut server, &[&a]);
     assert_eq!(

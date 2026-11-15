@@ -27,10 +27,13 @@ enum ColumnWidth {
 }
 
 impl ColumnWidth {
-    fn resolve(self, available: i32) -> i32 {
+    fn resolve(self, area: i32, gap: i32) -> i32 {
         match self {
             Self::Fixed(width) => width,
-            Self::Proportion(ratio) => (f64::from(available) * ratio).round().max(1.) as i32,
+            Self::Proportion(1.) => area,
+            Self::Proportion(ratio) => (f64::from(area.saturating_sub(gap).max(1)) * ratio)
+                .round()
+                .max(1.) as i32,
         }
     }
 }

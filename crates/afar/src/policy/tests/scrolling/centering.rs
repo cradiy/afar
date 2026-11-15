@@ -21,7 +21,7 @@ fn center(
 #[test]
 fn first_and_last_columns_center_the_whole_strip_without_resizing_or_changing_focus() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, half_width_settings()).unwrap();
     output(&mut server, (1000, 600), 1.);
     let mut client = Client::new(&mut server);
     let a = client.window(&mut server, (100, 80));
@@ -91,7 +91,7 @@ fn first_and_last_columns_center_the_whole_strip_without_resizing_or_changing_fo
 #[test]
 fn row_navigation_preserves_centering_and_width_output_and_padding_changes_recenter_the_column() {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, half_width_settings()).unwrap();
     output(&mut server, (1000, 600), 1.);
     let mut client = Client::new(&mut server);
     let a = client.window(&mut server, (100, 80));
@@ -123,7 +123,7 @@ fn row_navigation_preserves_centering_and_width_output_and_padding_changes_recen
     assert_eq!(slot(&server, &c).loc.x, 430);
     let settings = Settings::parse(
         std::path::Path::new("center.kdl"),
-        "layout { padding { top 12; right 40; bottom 20; left 24; } }",
+        "layout { scrolling { column-width 0.5; }; padding { top 12; right 40; bottom 20; left 24; } }",
     )
     .unwrap();
     assert!(policy.offer_configuration(&mut server, settings).unwrap());

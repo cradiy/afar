@@ -87,7 +87,6 @@ fn super_v_uses_exact_app_rules_and_preserves_user_size_across_full_width_and_re
     settle(&mut client, &mut server, &[&a, &b]);
     server.activate_window(&a.id);
     policy.dispatch_shortcuts(&mut server).unwrap();
-    chord(&mut server, &mut policy, &[125, 33]);
     settle(&mut client, &mut server, &[&a, &b]);
     assert_eq!(slot(&server, &a).size.w, 984);
     chord(&mut server, &mut policy, &[125, 47]);

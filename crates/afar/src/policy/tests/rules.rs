@@ -84,7 +84,7 @@ fn initial_geometry_rules_match_exact_ids_obey_constraints_and_leave_manual_chan
     assert!(window.tiled_geometry().is_none());
     assert_eq!(window.geometry().unwrap().size, (640, 360).into());
     assert_eq!(window.location(), Some((180, 120).into()));
-    assert_eq!(tile_width(&server, &prefix), 488);
+    assert_eq!(tile_width(&server, &prefix), 984);
     assert_eq!(tile_width(&server, &tiled), 732);
     let states = &client.probe.toplevel_states[&floating.top.id().protocol_id()];
     assert!(!states.contains(&(xdg_toplevel::State::TiledLeft as u32)));
@@ -256,7 +256,7 @@ fn mapping_snapshots_survive_missing_outputs_and_reload_but_remapping_uses_the_n
     assert_eq!(tile_width(&server, &matched), 732);
     assert_eq!(
         tile_width(&server, &late),
-        488,
+        984,
         "late app-id must not retroactively match initial rules"
     );
     assert_eq!(server.keyboard_focus(), Some(&late.id));

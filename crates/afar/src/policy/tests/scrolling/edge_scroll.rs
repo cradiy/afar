@@ -34,7 +34,7 @@ fn tick(server: &mut WaylandServer, policy: &mut DesktopPolicy) {
 fn stationary_edge_scroll_keeps_the_drag_under_the_pointer_and_reaches_offscreen_columns_without_resizing()
  {
     let mut server = WaylandServer::new().unwrap();
-    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, half_width_settings()).unwrap();
     output(&mut server, (1000, 600), 1.);
     let mut client = Client::new(&mut server);
     let windows: Vec<_> = (0..5)

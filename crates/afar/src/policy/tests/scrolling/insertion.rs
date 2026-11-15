@@ -1,6 +1,52 @@
 use super::*;
 
 #[test]
+fn new_columns_fill_the_padded_work_area_without_changing_client_modes_or_squeezing_neighbors() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (320, 200));
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&a]);
+    assert_eq!(
+        slot(&server, &a),
+        Rectangle::new((8, 8).into(), (984, 584).into())
+    );
+    let b = client.window(&mut server, (400, 300));
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&a, &b]);
+    assert_eq!(
+        slot(&server, &b),
+        Rectangle::new((8, 8).into(), (984, 584).into())
+    );
+    assert_eq!(slot(&server, &a).size, (984, 584).into());
+    chord(&mut server, &mut policy, &[125, 35]);
+    assert_eq!(server.keyboard_focus(), Some(&a.id));
+    assert_eq!(slot(&server, &a).loc, (8, 8).into());
+    assert_eq!(slot(&server, &b).loc, (1000, 8).into());
+    let constrained = client.window(&mut server, (320, 200));
+    constrained.top.set_max_size(700, 0);
+    constrained.surface.commit();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    output(&mut server, (1200, 700), 1.);
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&a, &b, &constrained]);
+    assert_eq!(slot(&server, &constrained).size, (700, 684).into());
+    for window in [&a, &b] {
+        assert_eq!(slot(&server, window).size, (1184, 684).into());
+        assert_eq!(
+            server.window(&window.id).unwrap().mode(),
+            WindowMode::Normal
+        );
+        let states = &client.probe.toplevel_states[&window.top.id().protocol_id()];
+        assert!(!states.contains(&(xdg_toplevel::State::Fullscreen as u32)));
+        assert!(!states.contains(&(xdg_toplevel::State::Maximized as u32)));
+    }
+}
+
+#[test]
 fn new_windows_open_next_to_the_focused_column_in_mapping_order() {
     let mut server = WaylandServer::new().unwrap();
     let mut policy = DesktopPolicy::new(&mut server, unpadded_settings()).unwrap();

@@ -25,15 +25,16 @@ impl Scrolling {
         if lower > upper {
             return Err(LayoutError::ConstraintConflict);
         }
-        let available = area.w.saturating_sub(layout.column_gap).max(1);
-        let base = ColumnWidth::Proportion(layout.column_width).resolve(available);
+        let base = ColumnWidth::Proportion(layout.column_width).resolve(area.w, layout.column_gap);
         let desired = if column.full_width {
             area.w
         } else if self
             .configured_width
             .is_none_or(|configured| configured == layout.column_width)
         {
-            column.width.map_or(base, |width| width.resolve(available))
+            column
+                .width
+                .map_or(base, |width| width.resolve(area.w, layout.column_gap))
         } else {
             base
         };

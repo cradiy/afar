@@ -228,11 +228,7 @@ fn padding_is_applied_inside_the_shell_work_area_in_logical_units_for_both_tiled
         shell.sync(&mut server);
         shell.commit(&mut server, &surface, (1000, 32));
         policy.reconcile_windows(&mut server, true);
-        let width = if kind == crate::config::LayoutKind::Scrolling {
-            466
-        } else {
-            940
-        };
+        let width = 940;
         let padded = Rectangle::new((40, 42).into(), (width, 528).into());
         assert_eq!(
             server.window(&window.id).unwrap().tiled_geometry(),
