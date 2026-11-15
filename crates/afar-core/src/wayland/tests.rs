@@ -38,6 +38,7 @@ use wayland_protocols::{
         dialog::v1::client::{xdg_dialog_v1, xdg_wm_dialog_v1},
         foreign::zv2::client::{zxdg_exporter_v2, zxdg_importer_v2},
         shell::client::xdg_wm_base,
+        system_bell::v1::client::xdg_system_bell_v1,
     },
 };
 
@@ -72,6 +73,7 @@ struct Probe {
     viewporter: Option<wp_viewporter::WpViewporter>,
     fractional_scale: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     xdg: Option<xdg_wm_base::XdgWmBase>,
+    system_bell: Option<xdg_system_bell_v1::XdgSystemBellV1>,
     decorations: Option<wayland_protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     dialogs: Option<xdg_wm_dialog_v1::XdgWmDialogV1>,
     xdg_exporter: Option<zxdg_exporter_v2::ZxdgExporterV2>,
@@ -246,6 +248,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
         } = event
         {
             match interface.as_str() {
+                "xdg_system_bell_v1" => {
+                    assert_eq!(version, 1);
+                    state.system_bell = Some(registry.bind(name, 1, qh, ()));
+                }
                 "zxdg_decoration_manager_v1" => {
                     assert_eq!(version, 1);
                     state.decorations = Some(registry.bind(name, 1, qh, ()));
@@ -576,6 +582,7 @@ fn dropping_server_closes_client_connections_and_invalidates_resources() {
 }
 
 delegate_noop!(Probe: wp_viewporter::WpViewporter);
+delegate_noop!(Probe: xdg_system_bell_v1::XdgSystemBellV1);
 delegate_noop!(Probe: wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1);
 delegate_noop!(Probe: wp_alpha_modifier_v1::WpAlphaModifierV1);
 delegate_noop!(Probe: wp_alpha_modifier_surface_v1::WpAlphaModifierSurfaceV1);

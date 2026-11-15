@@ -237,6 +237,7 @@ impl SessionLockHandler for State {
         }
         self.cancel_input();
         self.dismiss_all_popups();
+        self.bell.clear();
         self.session_lock.session = Some(Session {
             owner: confirmation.ext_session_lock().clone(),
             confirmation: Some(confirmation),

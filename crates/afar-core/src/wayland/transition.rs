@@ -629,6 +629,7 @@ impl State {
     }
 
     pub(super) fn finish_visuals(&mut self) {
+        self.bell.clear();
         self.closing.clear();
         for window in self.windows.values_mut() {
             window.visual = Visual::default();

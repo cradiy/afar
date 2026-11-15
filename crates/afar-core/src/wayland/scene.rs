@@ -336,11 +336,18 @@ impl WaylandServer {
     {
         let mut elements = Vec::new();
         let style = self.state.appearance;
-        let programs = if style.corner_radius > 0 || style.focus_width > 0 {
-            Some(renderer.appearance_programs()?)
-        } else {
-            None
-        };
+        let programs =
+            if style.corner_radius > 0 || style.focus_width > 0 || self.state.bell.active() {
+                Some(renderer.appearance_programs()?)
+            } else {
+                None
+            };
+        if let Some(ring) =
+            self.state
+                .bell_element::<R>(None, programs.as_ref(), output_origin, scale)
+        {
+            elements.push(SceneElement::Ring(ring));
+        }
         let blur_programs = if self
             .state
             .background
@@ -369,6 +376,16 @@ impl WaylandServer {
                     decorate,
                     ..
                 } => {
+                    if decorate
+                        && let Some(ring) = self.state.bell_element::<R>(
+                            window,
+                            programs.as_ref(),
+                            output_origin,
+                            scale,
+                        )
+                    {
+                        elements.push(SceneElement::Ring(ring));
+                    }
                     let resize = if decorate {
                         self.window(window.unwrap()).unwrap().content_scale()
                     } else {

@@ -166,7 +166,7 @@ fn blur_regions_commit_atomically_and_copy_client_regions() {
     );
 }
 
-struct Canvas {
+pub(super) struct Canvas {
     device: DeviceRenderer,
     texture: GlesTexture,
     output: OutputCompositor,
@@ -174,7 +174,7 @@ struct Canvas {
     scale: f64,
 }
 impl Canvas {
-    fn new(size: (i32, i32), scale: f64, transform: Transform) -> Self {
+    pub(super) fn new(size: (i32, i32), scale: f64, transform: Transform) -> Self {
         let node = std::env::var_os("AFAR_BLUR_RENDER_NODE")
             .expect("set AFAR_BLUR_RENDER_NODE to an isolated render node");
         let file = File::options().read(true).write(true).open(node).unwrap();
@@ -222,7 +222,7 @@ impl Canvas {
         self.age = 1;
         result.damage.is_some()
     }
-    fn draw(&mut self, server: &WaylandServer) -> (Vec<u32>, bool) {
+    pub(super) fn draw(&mut self, server: &WaylandServer) -> (Vec<u32>, bool) {
         let changed = self.submit(server);
         let renderer = self.device.renderer();
         let size = self.texture.size();

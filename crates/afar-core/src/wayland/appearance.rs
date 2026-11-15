@@ -469,8 +469,8 @@ impl<R: AppearanceRenderer> RoundedSurface<R> {
 
 #[derive(Debug)]
 pub struct Ring {
-    id: Id,
-    commit: CommitCounter,
+    pub(super) id: Id,
+    pub(super) commit: CommitCounter,
     pub shape: Shape,
     pub width: f64,
     pub color: [f32; 4],

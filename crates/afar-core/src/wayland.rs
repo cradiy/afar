@@ -47,6 +47,7 @@ use smithay::{
 mod activation;
 mod app_menu;
 pub mod background;
+mod bell;
 mod capture;
 mod commit_timing;
 mod data_device;
@@ -213,6 +214,7 @@ impl WaylandServer {
     /// expiring ten seconds after that input. Seat/output loss revokes these grants.
     /// KDE AppMenu manager v2 associates native surfaces with session-bus menu addresses.
     /// Xdg-toplevel-icon v1 snapshots names and SHM pixels at assignment and applies them on commit.
+    /// Xdg-system-bell v1 provides a short visual border pulse without changing focus.
     pub fn new() -> Result<Self, InitError> {
         Self::with_keyboard(XkbConfig::default())
     }
@@ -256,6 +258,7 @@ impl WaylandServer {
             _input_timestamps: smithay::wayland::input_timestamps::InputTimestampsState::new::<State>(
                 &display.handle(),
             ),
+            bell: bell::Bell::new(&display.handle()),
             rendering_active: true,
             motion_enabled: false,
             animations: Animations::default(),
@@ -431,6 +434,7 @@ impl WaylandServer {
             self.dispatch_virtual_pointers();
             self.drive_xwayland()?;
             self.state.refresh_session_lock();
+            self.state.refresh_bell();
             self.state.refresh_layer_focus();
             if std::mem::take(&mut self.state.dialog_focus_dirty) {
                 self.state.refresh_dialog_focus();
@@ -593,6 +597,7 @@ struct State {
     _alpha_modifier: AlphaModifierState,
     _content_type: smithay::wayland::content_type::ContentTypeState,
     _input_timestamps: smithay::wayland::input_timestamps::InputTimestampsState,
+    bell: bell::Bell,
     rendering_active: bool,
     motion_enabled: bool,
     animations: Animations,

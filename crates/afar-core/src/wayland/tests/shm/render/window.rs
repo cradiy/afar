@@ -8,6 +8,7 @@ mod alpha_modifier;
 mod app_menu;
 mod appearance;
 mod background;
+mod bell;
 mod bounds;
 mod capture;
 mod content_type;

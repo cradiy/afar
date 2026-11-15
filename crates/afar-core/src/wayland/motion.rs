@@ -325,7 +325,7 @@ impl WaylandServer {
     /// Returns whether another frame is needed.
     pub fn advance_motion(&mut self, now: Instant) -> bool {
         let mut changed = false;
-        let mut active = false;
+        let mut active = self.state.advance_bell(now);
         let speed = self.state.animations.speed();
         let had_closing = !self.state.closing.is_empty();
         self.state
