@@ -237,6 +237,7 @@ fn sandbox_connections_keep_immutable_metadata_and_normal_windows_without_deskto
         "zwp_input_method_manager_v2",
         "zwlr_layer_shell_v1",
         "ext_data_control_manager_v1",
+        "zwlr_data_control_manager_v1",
         "ext_session_lock_manager_v1",
         "zwlr_screencopy_manager_v1",
     ] {

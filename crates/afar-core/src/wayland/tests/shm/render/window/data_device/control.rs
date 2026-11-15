@@ -15,14 +15,14 @@ type Global = Arc<Mutex<ControlGlobal>>;
 type Mimes = Arc<Mutex<Vec<String>>>;
 
 #[derive(Default)]
-struct ControlEvents {
-    clipboard: Option<Offer>,
-    primary: Option<Offer>,
+pub(super) struct ControlEvents {
+    pub clipboard: Option<Offer>,
+    pub primary: Option<Offer>,
     clipboard_updates: usize,
     primary_updates: usize,
     finished: usize,
 }
-type Log = Arc<Mutex<ControlEvents>>;
+pub(super) type Log = Arc<Mutex<ControlEvents>>;
 
 impl Dispatch<wl_registry::WlRegistry, Global> for Probe {
     fn event(
@@ -109,11 +109,11 @@ impl Dispatch<Source, SourceLog> for Probe {
     }
 }
 
-struct Control {
-    client: TestClient,
+pub(super) struct Control {
+    pub client: TestClient,
     manager: Manager,
-    device: Device,
-    log: Log,
+    pub device: Device,
+    pub log: Log,
 }
 
 fn bind(client: &mut TestClient, server: &mut WaylandServer) -> Global {
@@ -127,7 +127,7 @@ fn bind(client: &mut TestClient, server: &mut WaylandServer) -> Global {
 }
 
 impl Control {
-    fn new(server: &mut WaylandServer) -> Self {
+    pub fn new(server: &mut WaylandServer) -> Self {
         let (server_socket, socket) = UnixStream::pair().unwrap();
         let mut client = TestClient::from_sockets(server, server_socket, socket);
         let global = bind(&mut client, server);
@@ -148,7 +148,7 @@ impl Control {
         }
     }
 
-    fn source(&self, mimes: &[&str]) -> (Source, SourceLog) {
+    pub fn source(&self, mimes: &[&str]) -> (Source, SourceLog) {
         let log = SourceLog::default();
         let source = self
             .manager
@@ -160,7 +160,7 @@ impl Control {
     }
 }
 
-fn receive(offer: &Offer, mime: &str) -> UnixStream {
+pub(super) fn receive(offer: &Offer, mime: &str) -> UnixStream {
     let (reader, writer) = UnixStream::pair().unwrap();
     reader
         .set_read_timeout(Some(Duration::from_secs(2)))
@@ -169,7 +169,7 @@ fn receive(offer: &Offer, mime: &str) -> UnixStream {
     reader
 }
 
-fn reply(log: &SourceLog, mime: &str, reader: &mut UnixStream, bytes: &[u8]) {
+pub(super) fn reply(log: &SourceLog, mime: &str, reader: &mut UnixStream, bytes: &[u8]) {
     let (requested, fd) = log.lock().unwrap().sends.pop().unwrap();
     assert_eq!(requested, mime);
     let mut writer = File::from(fd);

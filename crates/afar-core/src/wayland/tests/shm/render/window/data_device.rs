@@ -13,6 +13,7 @@ mod primary;
 mod retarget;
 mod toplevel_drag;
 mod touch;
+mod wlr_control;
 
 #[derive(Default)]
 struct Registry {

@@ -7,6 +7,9 @@ use smithay::{
         data_device::{DataDeviceHandler, DataDeviceState, set_data_device_focus},
         ext_data_control::{DataControlHandler, DataControlState},
         primary_selection::{PrimarySelectionHandler, PrimarySelectionState, set_primary_focus},
+        wlr_data_control::{
+            DataControlHandler as WlrDataControlHandler, DataControlState as WlrDataControlState,
+        },
     },
 };
 
@@ -18,6 +21,7 @@ pub(super) struct DataDevice {
     state: DataDeviceState,
     primary: PrimarySelectionState,
     control: DataControlState,
+    wlr_control: WlrDataControlState,
     display: DisplayHandle,
     pub drag: Option<drag::Drag>,
     next_drag: u64,
@@ -35,10 +39,16 @@ impl DataDevice {
             Some(&primary),
             super::ClientState::is_unrestricted,
         );
+        let wlr_control = WlrDataControlState::new::<State, _>(
+            display,
+            Some(&primary),
+            super::ClientState::is_unrestricted,
+        );
         Self {
             state: DataDeviceState::new::<State>(display),
             primary,
             control,
+            wlr_control,
             display: display.clone(),
             drag: None,
             next_drag: 0,
@@ -63,6 +73,12 @@ impl SelectionHandler for State {
 impl DataControlHandler for State {
     fn data_control_state(&mut self) -> &mut DataControlState {
         &mut self.data_device.control
+    }
+}
+
+impl WlrDataControlHandler for State {
+    fn data_control_state(&mut self) -> &mut WlrDataControlState {
+        &mut self.data_device.wlr_control
     }
 }
 
