@@ -391,8 +391,8 @@ impl Session {
             self.active = false;
             server.remove_output();
         }
-        if !valid && selected.output.is_some() {
-            device.remove_output()?;
+        if !valid && let Some((id, _)) = &selected.output {
+            device.remove_output(id)?;
             selected.output = None;
         }
         if let Some(connector) = connected {
@@ -438,8 +438,8 @@ impl Session {
                     *description = current;
                 }
             }
-            if selected.output.is_some()
-                && let Err(error) = device.enable_gamma_control(server)
+            if let Some((id, _)) = &selected.output
+                && let Err(error) = device.enable_gamma_control(id, server)
             {
                 log::warn!("Output gamma control unavailable: {error}");
             }

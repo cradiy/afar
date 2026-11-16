@@ -14,8 +14,16 @@ impl Session {
         if !device.kms().is_active() {
             return false;
         }
+        let Some((id, _)) = self
+            .device
+            .as_ref()
+            .and_then(|device| device.output.as_ref())
+        else {
+            return false;
+        };
+        let id = id.clone();
         let redraw = if let Some(enabled) = server.output_power_request() {
-            match device.set_output_enabled(enabled) {
+            match device.set_output_enabled(&id, enabled) {
                 Ok(redraw) => {
                     if !enabled {
                         self.cancel_cursor_timer();
@@ -40,7 +48,7 @@ impl Session {
         } else {
             false
         };
-        device.confirm_lock_on_disabled_output(server);
+        device.confirm_lock_on_disabled_output(&id, server);
         redraw
     }
 }

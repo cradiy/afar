@@ -1,4 +1,4 @@
-use std::{fmt, io, time::Duration};
+use std::{collections::HashMap, fmt, io, time::Duration};
 
 use smithay::{
     backend::{
@@ -25,8 +25,6 @@ pub enum DirectDeviceError {
     Kms(KmsError),
     Renderer(DeviceRendererError),
     Output(DirectOutputError),
-    OutputConfigured,
-    NoOutput,
 }
 
 impl fmt::Display for DirectDeviceError {
@@ -35,8 +33,6 @@ impl fmt::Display for DirectDeviceError {
             Self::Kms(error) => error.fmt(f),
             Self::Renderer(error) => error.fmt(f),
             Self::Output(error) => error.fmt(f),
-            Self::OutputConfigured => f.write_str("direct device already has a selected output"),
-            Self::NoOutput => f.write_str("direct device has no selected output"),
         }
     }
 }
@@ -47,16 +43,15 @@ impl std::error::Error for DirectDeviceError {
             Self::Kms(error) => Some(error),
             Self::Renderer(error) => Some(error),
             Self::Output(error) => Some(error),
-            Self::OutputConfigured | Self::NoOutput => None,
         }
     }
 }
 
-/// One selected output at desktop origin. Output retirement precedes KMS
+/// Outputs sharing one DRM device and renderer. Output retirement precedes KMS
 /// restoration, then renderer destruction. The seat source outlives this owner
 /// and any asynchronous discovery or GPU work retaining its device lease.
 pub struct DirectDevice {
-    output: Option<(KmsOutputId, DirectOutput)>,
+    outputs: HashMap<KmsOutputId, DirectOutput>,
     kms: KmsDevice<GbmFrame>,
     graphics: DeviceRenderer,
 }
@@ -74,7 +69,7 @@ impl DirectDeviceSource {
         let (kms, notifier) = kms.into_parts();
         Ok(Self {
             device: DirectDevice {
-                output: None,
+                outputs: HashMap::new(),
                 kms,
                 graphics,
             },
@@ -92,12 +87,12 @@ impl DirectDeviceSource {
 }
 
 impl DirectDevice {
-    /// Install hardware gamma for the selected CRTC without emulating unsupported devices.
-    pub fn enable_gamma_control(&self, server: &mut WaylandServer) -> io::Result<bool> {
-        let (id, _) = self
-            .output
-            .as_ref()
-            .ok_or_else(|| io::Error::other("gamma requires a configured output"))?;
+    /// Install hardware gamma for this CRTC without emulating unsupported devices.
+    pub fn enable_gamma_control(
+        &self,
+        id: &KmsOutputId,
+        server: &mut WaylandServer,
+    ) -> io::Result<bool> {
         let output = self
             .kms
             .output(id)
@@ -151,9 +146,6 @@ impl DirectDevice {
         mode: Mode,
         geometry: OutputGeometry,
     ) -> Result<KmsOutputId, DirectDeviceError> {
-        if self.output.is_some() {
-            return Err(DirectDeviceError::OutputConfigured);
-        }
         let id = self
             .kms
             .create_output(snapshot, plan, connector, mode)
@@ -167,34 +159,42 @@ impl DirectDevice {
                 return Err(DirectDeviceError::Output(DirectOutputError::Output(error)));
             }
         };
-        self.output = Some((id.clone(), output));
+        self.outputs.insert(id.clone(), output);
         Ok(id)
     }
 
     /// Physical removal ends scanout ownership. Keep this device and any GPU
     /// completion alive until rendering finishes; do not restore vanished CRTCs.
     pub fn unplug(&mut self) {
-        if let Some((_, output)) = &mut self.output {
+        for output in self.outputs.values_mut() {
             output.close();
         }
         self.kms.pause();
     }
 
-    pub fn remove_output(&mut self) -> Result<(), DirectDeviceError> {
-        let Some((id, output)) = &mut self.output else {
-            return Ok(());
-        };
+    pub fn remove_output(&mut self, id: &KmsOutputId) -> Result<(), DirectDeviceError> {
+        let output = self
+            .outputs
+            .get_mut(id)
+            .ok_or(DirectDeviceError::Kms(KmsError::UnknownOutput))?;
         output.close();
         self.kms.remove_output(id).map_err(DirectDeviceError::Kms)?;
-        self.output = None;
+        self.outputs.remove(id);
         Ok(())
     }
 
-    /// Change rendering admission for the selected output. Disabling completes
+    /// Change rendering admission for this output. Disabling completes
     /// the KMS clear before releasing its displayed buffer. A pending page flip
     /// must be dispatched before retrying. Enabling requires a fresh repaint.
-    pub fn set_output_enabled(&mut self, enabled: bool) -> Result<bool, DirectDeviceError> {
-        let (_, output) = self.output.as_mut().ok_or(DirectDeviceError::NoOutput)?;
+    pub fn set_output_enabled(
+        &mut self,
+        id: &KmsOutputId,
+        enabled: bool,
+    ) -> Result<bool, DirectDeviceError> {
+        let output = self
+            .outputs
+            .get_mut(id)
+            .ok_or(DirectDeviceError::Kms(KmsError::UnknownOutput))?;
         output
             .set_enabled(&mut self.kms, enabled)
             .map_err(DirectDeviceError::Kms)
@@ -202,8 +202,8 @@ impl DirectDevice {
 
     /// Confirm an outstanding lock without waking an output whose scanout is
     /// already cleared and whose rendering admission remains disabled.
-    pub fn confirm_lock_on_disabled_output(&self, server: &mut WaylandServer) {
-        if let Some((_, output)) = &self.output {
+    pub fn confirm_lock_on_disabled_output(&self, id: &KmsOutputId, server: &mut WaylandServer) {
+        if let Some(output) = self.outputs.get(id) {
             output.confirm_lock_on_disabled_output(&self.kms, server);
         }
     }
@@ -213,7 +213,7 @@ impl DirectDevice {
     pub fn seat_event(&mut self, event: SeatEvent) -> Result<bool, DirectDeviceError> {
         match event {
             SeatEvent::PauseSession => {
-                if let Some((_, output)) = &mut self.output {
+                for output in self.outputs.values_mut() {
                     output.suspend();
                 }
                 self.kms.pause();
@@ -222,35 +222,40 @@ impl DirectDevice {
             SeatEvent::ActivateSession => {
                 self.kms.activate().map_err(DirectDeviceError::Kms)?;
                 self.kms.probe().request(DrmProbeKind::Refresh);
-                Ok(self
-                    .output
-                    .as_mut()
-                    .is_some_and(|(_, output)| output.resume()))
+                let mut redraw = false;
+                for output in self.outputs.values_mut() {
+                    redraw |= output.resume();
+                }
+                Ok(redraw)
             }
         }
     }
 
     #[must_use]
-    pub fn request_update(&mut self) -> bool {
-        self.output
-            .as_mut()
-            .is_some_and(|(_, output)| output.request_update())
+    pub fn request_update(&mut self, id: &KmsOutputId) -> bool {
+        self.outputs
+            .get_mut(id)
+            .is_some_and(DirectOutput::request_update)
     }
 
     pub fn render(
         &mut self,
+        id: &KmsOutputId,
         server: &mut WaylandServer,
         clear: Color32F,
         cursor: super::CursorElements,
     ) -> Result<Option<DirectFrame>, DirectDeviceError> {
-        let (_, output) = self.output.as_mut().ok_or(DirectDeviceError::NoOutput)?;
+        let output = self
+            .outputs
+            .get_mut(id)
+            .ok_or(DirectDeviceError::Kms(KmsError::UnknownOutput))?;
         output
             .render(&self.kms, &mut self.graphics, server, clear, cursor)
             .map_err(DirectDeviceError::Output)
     }
 
     pub fn gpu_ready(&mut self, frame: DirectFrame) -> Result<DirectProgress, DirectDeviceError> {
-        let Some((_, output)) = &mut self.output else {
+        let Some(output) = self.outputs.get_mut(frame.output_id()) else {
             // The output can disappear while its GPU completion is registered.
             return Ok(DirectProgress::default());
         };
@@ -266,12 +271,21 @@ impl DirectDevice {
         time: Duration,
     ) -> Result<DirectProgress, DirectDeviceError> {
         if let KmsEvent::Error(error) = event {
-            if let Some((_, output)) = &mut self.output {
+            for output in self.outputs.values_mut() {
                 output.close();
             }
             return Err(DirectDeviceError::Kms(error));
         }
-        let Some((_, output)) = &mut self.output else {
+        let crtc = match &event {
+            KmsEvent::Presented { output, .. } | KmsEvent::Discarded { output } => output.crtc(),
+            KmsEvent::Error(_) => unreachable!(),
+        };
+        // A retired output's completion can unblock its replacement on the same CRTC.
+        let Some(output) = self
+            .outputs
+            .iter_mut()
+            .find_map(|(id, output)| (id.crtc() == crtc).then_some(output))
+        else {
             return Ok(DirectProgress::default());
         };
         output

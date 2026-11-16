@@ -22,7 +22,11 @@ impl Session {
             return Ok(());
         }
         self.cancel_cursor_timer();
-        let graphics = self.device.as_ref().unwrap().graphics.clone();
+        let selected = self.device.as_ref().unwrap();
+        let Some((id, _)) = &selected.output else {
+            return Ok(());
+        };
+        let graphics = selected.graphics.clone();
         let mut graphics = graphics.as_source_mut();
         let device = graphics.device_mut();
         let source = self.wayland.clone();
@@ -36,7 +40,7 @@ impl Session {
             .as_mut()
             .unwrap()
             .prepare(server, device.renderer())?;
-        let frame = device.render(server, Color32F::new(0.055, 0.06, 0.07, 1.), cursor)?;
+        let frame = device.render(id, server, Color32F::new(0.055, 0.06, 0.07, 1.), cursor)?;
         server.flush()?;
         let Some(frame) = frame else {
             return Ok(());

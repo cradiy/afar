@@ -5,11 +5,17 @@ fn present(
     event_loop: &mut EventLoop<Observed>,
     observed: &mut Observed,
     server: &mut WaylandServer,
+    id: &afar_core::backend::KmsOutputId,
 ) {
     let frame = source
         .as_source_mut()
         .device_mut()
-        .render(server, Color32F::new(1., 0., 0., 1.), Default::default())
+        .render(
+            id,
+            server,
+            Color32F::new(1., 0., 0., 1.),
+            Default::default(),
+        )
         .unwrap()
         .unwrap();
     let frame = scene::gpu_complete(event_loop, observed, frame);
@@ -38,11 +44,16 @@ pub(super) fn cycles(
     let info = source.as_source_ref().device().kms().output(id).unwrap();
     // A kernel completion can be readable before dispatch. Keep its original
     // ownership instead of clearing scanout under an unacknowledged flip.
-    assert!(source.as_source_mut().device_mut().request_update());
+    assert!(source.as_source_mut().device_mut().request_update(id));
     let frame = source
         .as_source_mut()
         .device_mut()
-        .render(server, Color32F::new(0., 0., 1., 1.), Default::default())
+        .render(
+            id,
+            server,
+            Color32F::new(0., 0., 1., 1.),
+            Default::default(),
+        )
         .unwrap()
         .unwrap();
     let frame = scene::gpu_complete(event_loop, observed, frame);
@@ -55,7 +66,7 @@ pub(super) fn cycles(
         source
             .as_source_mut()
             .device_mut()
-            .set_output_enabled(false),
+            .set_output_enabled(id, false),
         Err(DirectDeviceError::Kms(KmsError::FramePending))
     ));
     assert!(control.get_crtc(info.crtc).unwrap().framebuffer().is_some());
@@ -70,7 +81,7 @@ pub(super) fn cycles(
         !source
             .as_source_mut()
             .device_mut()
-            .set_output_enabled(false)
+            .set_output_enabled(id, false)
             .unwrap()
     );
     assert_eq!(control.get_crtc(info.crtc).unwrap().framebuffer(), None);
@@ -82,15 +93,20 @@ pub(super) fn cycles(
         !source
             .as_source_mut()
             .device_mut()
-            .set_output_enabled(false)
+            .set_output_enabled(id, false)
             .unwrap()
     );
-    assert!(!source.as_source_mut().device_mut().request_update());
+    assert!(!source.as_source_mut().device_mut().request_update(id));
     assert!(
         source
             .as_source_mut()
             .device_mut()
-            .render(server, Color32F::new(1., 0., 0., 1.), Default::default())
+            .render(
+                id,
+                server,
+                Color32F::new(1., 0., 0., 1.),
+                Default::default()
+            )
             .unwrap()
             .is_none()
     );
@@ -108,38 +124,43 @@ pub(super) fn cycles(
             .unwrap()
     );
     assert_eq!(control.get_crtc(info.crtc).unwrap().framebuffer(), None);
-    assert!(!source.as_source_mut().device_mut().request_update());
+    assert!(!source.as_source_mut().device_mut().request_update(id));
     assert!(
         source
             .as_source_mut()
             .device_mut()
-            .set_output_enabled(true)
+            .set_output_enabled(id, true)
             .unwrap()
     );
-    present(source, event_loop, observed, server);
+    present(source, event_loop, observed, server, id);
     assert!(control.get_crtc(info.crtc).unwrap().framebuffer().is_some());
 
     // An admitted GPU frame belongs to the old enabled interval, even if power
     // has already been restored by the time its completion is dispatched.
-    assert!(source.as_source_mut().device_mut().request_update());
+    assert!(source.as_source_mut().device_mut().request_update(id));
     let stale = source
         .as_source_mut()
         .device_mut()
-        .render(server, Color32F::new(0., 0., 1., 1.), Default::default())
+        .render(
+            id,
+            server,
+            Color32F::new(0., 0., 1., 1.),
+            Default::default(),
+        )
         .unwrap()
         .unwrap();
     assert!(
         !source
             .as_source_mut()
             .device_mut()
-            .set_output_enabled(false)
+            .set_output_enabled(id, false)
             .unwrap()
     );
     assert!(
         !source
             .as_source_mut()
             .device_mut()
-            .set_output_enabled(true)
+            .set_output_enabled(id, true)
             .unwrap()
     );
     let stale = scene::gpu_complete(event_loop, observed, stale);
@@ -156,7 +177,7 @@ pub(super) fn cycles(
         observed.events.is_empty(),
         "a stale frame must not submit a KMS flip"
     );
-    present(source, event_loop, observed, server);
+    present(source, event_loop, observed, server, id);
     assert!(control.get_crtc(info.crtc).unwrap().framebuffer().is_some());
 
     // Enabling while the seat is inactive records intent; only activation can
@@ -165,7 +186,7 @@ pub(super) fn cycles(
         !source
             .as_source_mut()
             .device_mut()
-            .set_output_enabled(false)
+            .set_output_enabled(id, false)
             .unwrap()
     );
     source
@@ -177,14 +198,19 @@ pub(super) fn cycles(
         !source
             .as_source_mut()
             .device_mut()
-            .set_output_enabled(true)
+            .set_output_enabled(id, true)
             .unwrap()
     );
     assert!(
         source
             .as_source_mut()
             .device_mut()
-            .render(server, Color32F::new(1., 0., 0., 1.), Default::default())
+            .render(
+                id,
+                server,
+                Color32F::new(1., 0., 0., 1.),
+                Default::default()
+            )
             .unwrap()
             .is_none()
     );
@@ -196,6 +222,6 @@ pub(super) fn cycles(
             .seat_event(SeatEvent::ActivateSession)
             .unwrap()
     );
-    present(source, event_loop, observed, server);
+    present(source, event_loop, observed, server, id);
     assert!(control.get_crtc(info.crtc).unwrap().framebuffer().is_some());
 }

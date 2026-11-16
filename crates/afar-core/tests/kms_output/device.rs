@@ -9,6 +9,9 @@ use smithay::{
     utils::Transform,
 };
 
+#[path = "device/multi_output.rs"]
+mod multi_output;
+
 #[path = "device/power.rs"]
 mod power;
 
@@ -112,11 +115,11 @@ fn device_orders_output_power_master_handoff_failed_resume_and_late_frame_retire
     let mut server = WaylandServer::new().unwrap();
     let red = Color32F::new(1., 0., 0., 1.);
     let blue = Color32F::new(0., 0., 1., 1.);
-    assert!(source.as_source_mut().device_mut().request_update());
+    assert!(source.as_source_mut().device_mut().request_update(&id));
     let frame = source
         .as_source_mut()
         .device_mut()
-        .render(&mut server, red, Default::default())
+        .render(&id, &mut server, red, Default::default())
         .unwrap()
         .unwrap();
     source
@@ -124,12 +127,12 @@ fn device_orders_output_power_master_handoff_failed_resume_and_late_frame_retire
         .device_mut()
         .seat_event(SeatEvent::PauseSession)
         .unwrap();
-    assert!(!source.as_source_mut().device_mut().request_update());
+    assert!(!source.as_source_mut().device_mut().request_update(&id));
     assert!(
         source
             .as_source_mut()
             .device_mut()
-            .render(&mut server, red, Default::default())
+            .render(&id, &mut server, red, Default::default())
             .unwrap()
             .is_none()
     );
@@ -156,7 +159,7 @@ fn device_orders_output_power_master_handoff_failed_resume_and_late_frame_retire
         source
             .as_source_mut()
             .device_mut()
-            .render(&mut server, red, Default::default())
+            .render(&id, &mut server, red, Default::default())
             .unwrap()
             .is_none()
     );
@@ -171,7 +174,7 @@ fn device_orders_output_power_master_handoff_failed_resume_and_late_frame_retire
     let frame = source
         .as_source_mut()
         .device_mut()
-        .render(&mut server, red, Default::default())
+        .render(&id, &mut server, red, Default::default())
         .unwrap()
         .unwrap();
     let frame = scene::gpu_complete(&mut event_loop, &mut observed, frame);
@@ -200,11 +203,11 @@ fn device_orders_output_power_master_handoff_failed_resume_and_late_frame_retire
 
     // A real flip queued before seat loss must not acknowledge a resumed frame.
     event_loop.handle().remove(registration);
-    assert!(source.as_source_mut().device_mut().request_update());
+    assert!(source.as_source_mut().device_mut().request_update(&id));
     let frame = source
         .as_source_mut()
         .device_mut()
-        .render(&mut server, blue, Default::default())
+        .render(&id, &mut server, blue, Default::default())
         .unwrap()
         .unwrap();
     let frame = scene::gpu_complete(&mut event_loop, &mut observed, frame);
@@ -228,7 +231,7 @@ fn device_orders_output_power_master_handoff_failed_resume_and_late_frame_retire
     let frame = source
         .as_source_mut()
         .device_mut()
-        .render(&mut server, red, Default::default())
+        .render(&id, &mut server, red, Default::default())
         .unwrap()
         .unwrap();
     let frame = scene::gpu_complete(&mut event_loop, &mut observed, frame);
@@ -257,14 +260,18 @@ fn device_orders_output_power_master_handoff_failed_resume_and_late_frame_retire
         .kms_event(event, &mut server, Duration::ZERO)
         .unwrap();
 
-    assert!(source.as_source_mut().device_mut().request_update());
+    assert!(source.as_source_mut().device_mut().request_update(&id));
     let late = source
         .as_source_mut()
         .device_mut()
-        .render(&mut server, blue, Default::default())
+        .render(&id, &mut server, blue, Default::default())
         .unwrap()
         .unwrap();
-    source.as_source_mut().device_mut().remove_output().unwrap();
+    source
+        .as_source_mut()
+        .device_mut()
+        .remove_output(&id)
+        .unwrap();
     let replacement = source
         .as_source_mut()
         .device_mut()
@@ -281,11 +288,16 @@ fn device_orders_output_power_master_handoff_failed_resume_and_late_frame_retire
             .redraw
     );
     assert_eq!(control.get_crtc(crtc).unwrap().framebuffer(), None);
-    assert!(source.as_source_mut().device_mut().request_update());
+    assert!(
+        source
+            .as_source_mut()
+            .device_mut()
+            .request_update(&replacement)
+    );
     let frame = source
         .as_source_mut()
         .device_mut()
-        .render(&mut server, blue, Default::default())
+        .render(&replacement, &mut server, blue, Default::default())
         .unwrap()
         .unwrap();
     let frame = scene::gpu_complete(&mut event_loop, &mut observed, frame);

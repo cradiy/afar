@@ -72,6 +72,7 @@ pub struct DirectFrame {
     animating: bool,
     sync: Option<SyncPoint>,
     owner: Rc<()>,
+    output: KmsOutputId,
     activation: u64,
     power_epoch: u64,
 }
@@ -86,6 +87,11 @@ impl fmt::Debug for DirectFrame {
 }
 
 impl DirectFrame {
+    /// Identity of the output instance which admitted this frame.
+    pub fn output_id(&self) -> &KmsOutputId {
+        &self.output
+    }
+
     /// Register this one-shot source, then pass its result to gpu_ready.
     /// Registration failures must retain the source through GPU retirement.
     pub fn completion(self) -> Result<FrameCompletion<Self>, DirectFrameError> {
@@ -321,6 +327,7 @@ impl DirectOutput {
             animating,
             sync,
             owner: self.owner.clone(),
+            output: self.id.clone(),
             activation: kms.activation(),
             power_epoch: self.power_epoch,
         }))

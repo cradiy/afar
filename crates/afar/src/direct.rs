@@ -540,11 +540,13 @@ impl Session {
 
     fn redraw(&mut self) {
         if self.device.as_ref().is_some_and(|device| {
-            device
-                .graphics
-                .as_source_mut()
-                .device_mut()
-                .request_update()
+            device.output.as_ref().is_some_and(|(id, _)| {
+                device
+                    .graphics
+                    .as_source_mut()
+                    .device_mut()
+                    .request_update(id)
+            })
         }) {
             self.queue_render();
         }

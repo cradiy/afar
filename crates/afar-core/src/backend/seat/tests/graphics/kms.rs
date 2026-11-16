@@ -187,15 +187,16 @@ fn attachment_validates_device_identity_and_retires_graphics_before_returning_th
                 transform: Transform::Normal,
             };
             let mut graphics = state.graphics.as_ref().unwrap().as_source_mut();
-            graphics
+            let id = graphics
                 .device_mut()
                 .configure_output(snapshot, &plan, connector.handle, mode, geometry)
                 .unwrap();
             let mut server = WaylandServer::new().unwrap();
-            assert!(graphics.device_mut().request_update());
+            assert!(graphics.device_mut().request_update(&id));
             let frame = graphics
                 .device_mut()
                 .render(
+                    &id,
                     &mut server,
                     Color32F::new(1., 0., 0., 1.),
                     Default::default(),
