@@ -15,7 +15,9 @@ use smithay::{
     wayland::{seat::WaylandFocus, tablet_manager::TabletManagerState},
 };
 
-use super::{CursorImage, InputActivity, Resource, State, WaylandServer, WlSurface};
+use super::{
+    CursorImage, InputActivity, Resource, State, WaylandServer, WlSurface, input_activity::Trigger,
+};
 
 pub(super) struct Tablets {
     _manager: TabletManagerState,
@@ -34,6 +36,14 @@ struct Tool {
     focus_origin: Point<f64, Logical>,
     cursor: CursorImage,
     down: bool,
+    trigger: Option<Trigger>,
+    suppressed_tip: bool,
+    buttons: Vec<HeldButton>,
+}
+
+struct HeldButton {
+    code: u32,
+    forwarded: bool,
 }
 
 impl Tool {
@@ -172,11 +182,16 @@ impl State {
                 focus_origin: (0., 0.).into(),
                 cursor: CursorImage::Named(CursorIcon::Default),
                 down: false,
+                trigger: None,
+                suppressed_tip: false,
+                buttons: Vec::new(),
             });
             self.tablets.tools.len() - 1
         };
         self.leave_tablet_tool(index, time);
         let tool = &mut self.tablets.tools[index];
+        tool.suppressed_tip = false;
+        tool.buttons.clear();
         if !tool.tablets.contains(tablet) {
             tool.tablets.push(tablet.clone());
         }
@@ -197,7 +212,10 @@ impl State {
             .position(|tool| &tool.descriptor == descriptor)
         {
             self.leave_tablet_tool(index, time);
-            self.tablets.tools[index].physical = None;
+            let tool = &mut self.tablets.tools[index];
+            tool.physical = None;
+            tool.suppressed_tip = false;
+            tool.buttons.clear();
         }
     }
 
@@ -233,8 +251,18 @@ impl State {
         else {
             return;
         };
+        if self.tablets.tools[index].suppressed_tip {
+            self.tablets.tools[index].suppressed_tip = down;
+            return;
+        }
         let handle = self.tablets.tools[index].handle.clone();
         if handle.current_tablet().is_none() || self.tablets.tools[index].down == down {
+            return;
+        }
+        if down && self.popup_grab.is_some() && self.tablets.tools[index].focus.is_none() {
+            self.tablets.tools[index].suppressed_tip = true;
+            self.dismiss_popup_grab();
+            self.refresh_pointer(time);
             return;
         }
         self.tablets.tools[index].down = down;
@@ -258,17 +286,41 @@ impl State {
         state: ButtonState,
         time: InputTime,
     ) {
-        let Some(tool) = self
+        let Some(index) = self
             .tablets
             .tools
             .iter()
-            .find(|tool| &tool.descriptor == descriptor)
+            .position(|tool| &tool.descriptor == descriptor)
         else {
             return;
         };
+        let tool = &mut self.tablets.tools[index];
+        if state == ButtonState::Released {
+            let Some(held) = tool.buttons.iter().position(|held| held.code == button) else {
+                return;
+            };
+            if !tool.buttons.swap_remove(held).forwarded {
+                return;
+            }
+        }
         let handle = tool.handle.clone();
         if handle.current_tablet().is_none() {
             return;
+        }
+        if state == ButtonState::Pressed && self.popup_grab.is_some() && tool.focus.is_none() {
+            tool.buttons.push(HeldButton {
+                code: button,
+                forwarded: false,
+            });
+            self.dismiss_popup_grab();
+            self.refresh_pointer(time);
+            return;
+        }
+        if state == ButtonState::Pressed {
+            tool.buttons.push(HeldButton {
+                code: button,
+                forwarded: true,
+            });
         }
         handle.button(
             self,
@@ -280,6 +332,54 @@ impl State {
             },
         );
         handle.frame(self, time);
+    }
+
+    pub(super) fn tablet_popup_action(&self, serial: Serial) -> Option<&WlSurface> {
+        self.tablets.tools.iter().find_map(|tool| {
+            let trigger = tool.trigger.as_ref()?;
+            let surface = tool.focus.as_ref()?;
+            (trigger.matches(serial) && trigger.surface == surface.id()).then_some(surface)
+        })
+    }
+
+    pub(super) fn tablet_grab_conflicts(&self, surface: &super::ObjectId) -> bool {
+        self.tablets.tools.iter().any(|tool| {
+            tool.down
+                && tool
+                    .focus
+                    .as_ref()
+                    .is_some_and(|focus| !focus.id().same_client_as(surface))
+        })
+    }
+
+    pub(super) fn begin_tablet_popup_grab(&mut self) {
+        let time = InputTime::now();
+        for index in 0..self.tablets.tools.len() {
+            self.tablets.tools[index].trigger = None;
+            let handle = self.tablets.tools[index].handle.clone();
+            if handle.is_grabbed() {
+                let previous = self.tablets.tools[index].cursor_surface();
+                let location = self.tablets.tools[index].location;
+                let focus = self.touch_focus(location).map(|hit| {
+                    let origin = hit.transform().input_origin(location);
+                    (Target(hit.surface), origin)
+                });
+                let serial = SERIAL_COUNTER.next_serial();
+                // Replace pending focus from before the popup's modal boundary.
+                handle.motion(
+                    self,
+                    focus,
+                    &tool::MotionEvent {
+                        location,
+                        serial,
+                        time,
+                    },
+                );
+                handle.unset_grab(self, serial, time);
+                handle.frame(self, time);
+                self.refresh_tablet_cursor(previous, self.tablets.tools[index].cursor_surface());
+            }
+        }
     }
 
     fn update_tablet_tool(&mut self, index: usize, axis: Option<tool::AxisFrame>, time: InputTime) {
@@ -386,6 +486,10 @@ impl State {
             handle.frame(self, time);
         }
         let tool = &mut self.tablets.tools[index];
+        tool.trigger = None;
+        for button in &mut tool.buttons {
+            button.forwarded = false;
+        }
         tool.focus = None;
         tool.down = false;
         tool.cursor = CursorImage::Named(CursorIcon::Default);
@@ -431,7 +535,7 @@ impl Target {
         descriptor: &TabletToolDescriptor,
         index: usize,
         serial: Serial,
-    ) {
+    ) -> bool {
         let delivered = self.0.client().is_some_and(|client| {
             seat.tablet_seat()
                 .get_tool(descriptor)
@@ -440,6 +544,7 @@ impl Target {
         if delivered {
             data.input_serials.record(index, serial, self.0.id());
         }
+        delivered
     }
 }
 
@@ -493,6 +598,7 @@ impl TabletToolTarget<State> for Target {
     ) {
         let tool = data.tablets.tool_mut(descriptor);
         tool.focus = None;
+        tool.trigger = None;
         tool.cursor = CursorImage::Named(CursorIcon::Default);
         self.0.proximity_out(seat, data, descriptor);
     }
@@ -503,7 +609,13 @@ impl TabletToolTarget<State> for Target {
         descriptor: &TabletToolDescriptor,
         event: &tool::DownEvent,
     ) {
-        self.record_serial(seat, data, descriptor, 6, event.serial);
+        if self.record_serial(seat, data, descriptor, 6, event.serial) {
+            data.tablets.tool_mut(descriptor).trigger = Some(Trigger {
+                serial: event.serial,
+                release: None,
+                surface: self.0.id(),
+            });
+        }
         self.0.down(seat, data, descriptor, event);
     }
     fn up(
@@ -555,7 +667,20 @@ impl TabletToolTarget<State> for Target {
         descriptor: &TabletToolDescriptor,
         event: &tool::ButtonEvent,
     ) {
-        self.record_serial(seat, data, descriptor, 7, event.serial);
+        if self.record_serial(seat, data, descriptor, 7, event.serial) {
+            let tool = data.tablets.tool_mut(descriptor);
+            if event.state == ButtonState::Pressed {
+                tool.trigger = Some(Trigger {
+                    serial: event.serial,
+                    release: None,
+                    surface: self.0.id(),
+                });
+            } else if let Some(trigger) = &mut tool.trigger
+                && trigger.surface == self.0.id()
+            {
+                trigger.release = Some(event.serial);
+            }
+        }
         self.0.button(seat, data, descriptor, event);
     }
     fn frame(

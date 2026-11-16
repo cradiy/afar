@@ -78,6 +78,9 @@ impl State {
         let touch_action = self
             .touch_action(serial)
             .is_some_and(|(_, _, surface)| self.surface_owner(&surface).as_ref() == Some(&owner));
+        let tablet_action = self
+            .tablet_popup_action(serial)
+            .is_some_and(|surface| self.surface_owner(surface).as_ref() == Some(&owner));
         let keyboard_action = self.keyboard_trigger.as_ref().is_some_and(|trigger| {
             trigger.matches(serial)
                 && self.keyboard.current_focus().is_some_and(|surface| {
@@ -94,7 +97,8 @@ impl State {
             || self.input_activity != InputActivity::Enabled
             || !self.eligible_scene_owner(&owner)
             || self.interaction.is_some()
-            || !(pointer_action || touch_action || keyboard_action || inherited)
+            || !(pointer_action || touch_action || tablet_action || keyboard_action || inherited)
+            || self.tablet_grab_conflicts(&id.surface)
             || self
                 .popup_grab
                 .as_ref()
@@ -125,6 +129,7 @@ impl State {
         self.keyboard_trigger = None;
         self.pointer_trigger = None;
         self.popups.get_mut(&id.surface).unwrap().grab_serial = Some(serial);
+        self.begin_tablet_popup_grab();
         self.sync_popup_grab();
         self.refresh_pointer(InputTime::now());
     }

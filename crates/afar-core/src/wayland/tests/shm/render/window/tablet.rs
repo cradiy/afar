@@ -14,12 +14,12 @@ use wayland_protocols::wp::tablet::zv2::client::{
 };
 
 #[derive(Default)]
-struct Globals {
+pub(super) struct Globals {
     manager: Option<Manager>,
     tablets: Vec<Tablet>,
-    tools: Vec<Tool>,
+    pub tools: Vec<Tool>,
 }
-type Global = Arc<Mutex<Globals>>;
+pub(super) type Global = Arc<Mutex<Globals>>;
 type TabletLog = Arc<Mutex<Vec<tablet::Event>>>;
 type ToolLog = Arc<Mutex<Vec<tool::Event>>>;
 
@@ -89,7 +89,7 @@ impl Dispatch<Tool, ToolLog> for Probe {
     }
 }
 
-fn bind(client: &mut TestClient, server: &mut WaylandServer) -> Global {
+pub(super) fn bind(client: &mut TestClient, server: &mut WaylandServer) -> Global {
     let global = Global::default();
     client
         .connection
@@ -110,14 +110,14 @@ fn bind(client: &mut TestClient, server: &mut WaylandServer) -> Global {
     client.sync(server);
     global
 }
-fn tablet() -> TabletDescriptor {
+pub(super) fn tablet() -> TabletDescriptor {
     TabletDescriptor {
         name: "Test drawing tablet".into(),
         usb_id: Some((0x1234, 0x5678)),
         syspath: None,
     }
 }
-fn pen(eraser: bool) -> TabletToolDescriptor {
+pub(super) fn pen(eraser: bool) -> TabletToolDescriptor {
     TabletToolDescriptor {
         tool_type: if eraser {
             TabletToolType::Eraser
@@ -144,7 +144,7 @@ fn window(server: &mut WaylandServer, x: i32) -> (TestClient, Native, TestBuffer
     server.place_window(&native.id(server, &client), (x, 0).into());
     (client, native, buffer)
 }
-fn events(tool: &Tool) -> Vec<tool::Event> {
+pub(super) fn events(tool: &Tool) -> Vec<tool::Event> {
     std::mem::take(&mut *tool.data::<ToolLog>().unwrap().lock().unwrap())
 }
 fn proximity_serial(tool: &Tool) -> u32 {

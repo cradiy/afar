@@ -3,6 +3,7 @@ use smithay::backend::input::InputTime;
 use wayland_client::protocol::wl_output;
 
 mod grab;
+mod tablet;
 
 #[test]
 fn a_popup_keeps_its_offscreen_scrolling_owner_awake_until_dismissal() {
