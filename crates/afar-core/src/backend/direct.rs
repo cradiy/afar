@@ -65,6 +65,7 @@ pub struct DirectFrame {
     callbacks: Vec<FrameCallbacks>,
     presentation: Option<ScenePresentation>,
     lock: Option<LockFrame>,
+    power_output: Option<smithay::output::WeakOutput>,
     visibility: Option<SceneVisibility>,
     capture: Option<OutputCapture>,
     fifo: Option<SceneFifo>,
@@ -143,6 +144,7 @@ struct ReadyFrame {
     callbacks: Vec<FrameCallbacks>,
     presentation: Option<ScenePresentation>,
     lock: Option<LockFrame>,
+    power_output: Option<smithay::output::WeakOutput>,
     visibility: Option<SceneVisibility>,
     capture: Option<OutputCapture>,
     fifo: Option<SceneFifo>,
@@ -156,6 +158,7 @@ enum Phase {
         callbacks: Vec<FrameCallbacks>,
         presentation: Option<ScenePresentation>,
         lock: Option<LockFrame>,
+        power_output: Option<smithay::output::WeakOutput>,
         visibility: Option<SceneVisibility>,
         capture: Option<OutputCapture>,
         fifo: Option<SceneFifo>,
@@ -320,6 +323,7 @@ impl DirectOutput {
             callbacks,
             presentation,
             lock: server.capture_lock_frame(),
+            power_output: server.output_identity(),
             visibility,
             capture,
             fifo,
@@ -353,6 +357,7 @@ impl DirectOutput {
             callbacks,
             presentation,
             lock,
+            power_output,
             visibility,
             mut capture,
             fifo,
@@ -397,6 +402,7 @@ impl DirectOutput {
             callbacks,
             presentation,
             lock,
+            power_output,
             visibility,
             capture,
             fifo,
@@ -438,6 +444,7 @@ impl DirectOutput {
             callbacks,
             presentation,
             lock,
+            power_output,
             visibility,
             capture,
             fifo,
@@ -448,7 +455,9 @@ impl DirectOutput {
         let mut sent = 0;
         let mut capture_error = None;
         if let Some(metadata) = metadata.filter(|_| self.schedule.is_active()) {
-            server.set_output_powered(true);
+            if let Some(output) = power_output {
+                server.set_output_powered(&output, true);
+            }
             if let Some(lock) = lock {
                 server.present_lock_frame(lock);
             }
@@ -556,9 +565,10 @@ impl DirectOutput {
         &self,
         kms: &KmsDevice<GbmFrame>,
         server: &mut WaylandServer,
+        identity: &smithay::output::WeakOutput,
     ) {
         if !self.enabled && kms.is_active() && kms.output(&self.id).is_some() {
-            server.confirm_cleared_output_lock();
+            server.confirm_cleared_output_lock(identity);
         }
     }
 
@@ -602,6 +612,7 @@ impl DirectOutput {
                     callbacks: frame.callbacks,
                     presentation: frame.presentation,
                     lock: frame.lock,
+                    power_output: frame.power_output,
                     visibility: frame.visibility,
                     capture: frame.capture,
                     fifo: frame.fifo,

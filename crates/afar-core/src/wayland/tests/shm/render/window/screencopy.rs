@@ -367,8 +367,8 @@ fn screencopy_revokes_waiting_and_inflight_buffers_across_output_and_session_cha
                     server.set_rendering_active(true);
                 }
                 1 => {
-                    server.fail_output_power(false);
-                    server.fail_output_power(true);
+                    server.fail_output_power(&server.output_identity().unwrap(), false);
+                    server.fail_output_power(&server.output_identity().unwrap(), true);
                 }
                 2 => {
                     server.remove_output();

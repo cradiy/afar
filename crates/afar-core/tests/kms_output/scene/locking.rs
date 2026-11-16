@@ -73,9 +73,11 @@ pub(super) fn disabled_output(
         .unwrap()
         .lock(&client.queue.handle(), ());
     client.sync(event_loop, observed);
+    let identity = wayland.as_source_ref().server().output_identity().unwrap();
     output.confirm_lock_on_disabled_output(
         kms.as_source_ref().device(),
         wayland.as_source_mut().server_mut(),
+        &identity,
     );
     client.sync(event_loop, observed);
     assert_eq!(
@@ -88,9 +90,11 @@ pub(super) fn disabled_output(
             .unwrap()
     );
     assert_eq!(control.get_crtc(crtc).unwrap().framebuffer(), None);
+    let identity = wayland.as_source_ref().server().output_identity().unwrap();
     output.confirm_lock_on_disabled_output(
         kms.as_source_ref().device(),
         wayland.as_source_mut().server_mut(),
+        &identity,
     );
     client.sync(event_loop, observed);
     assert_eq!(client.state.locking.confirmed, 1);

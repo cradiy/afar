@@ -22,14 +22,17 @@ impl Session {
             return false;
         };
         let id = id.clone();
-        let redraw = if let Some(enabled) = server.output_power_request() {
+        let Some(output) = server.output_identity() else {
+            return false;
+        };
+        let redraw = if let Some(enabled) = server.output_power_request(&output) {
             match device.set_output_enabled(&id, enabled) {
                 Ok(redraw) => {
                     if !enabled {
                         self.cancel_cursor_timer();
-                        server.set_output_powered(false);
-                    } else if server.output_powered() {
-                        server.set_output_powered(true);
+                        server.set_output_powered(&output, false);
+                    } else if server.output_powered(&output) {
+                        server.set_output_powered(&output, true);
                     }
                     redraw
                 }
@@ -41,14 +44,14 @@ impl Session {
                     );
                     // A no-op succeeds. Failure leaves the opposite admission state
                     // intact, even when its first enabled frame is not displayed yet.
-                    server.fail_output_power(!enabled);
+                    server.fail_output_power(&output, !enabled);
                     false
                 }
             }
         } else {
             false
         };
-        device.confirm_lock_on_disabled_output(&id, server);
+        device.confirm_lock_on_disabled_output(&id, server, &output);
         redraw
     }
 }

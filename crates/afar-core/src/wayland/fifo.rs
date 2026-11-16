@@ -100,7 +100,7 @@ impl State {
 impl WaylandServer {
     fn fifo_displayable(&self, surface: &WlSurface) -> bool {
         self.state.rendering_active
-            && self.state.output_power.enabled()
+            && self.state.output_power_enabled()
             && self.state.output.is_some()
             && frame_owner(self, surface).is_some_and(|owner| owner != FrameOwner::Unmanaged)
     }

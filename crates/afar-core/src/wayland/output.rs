@@ -105,6 +105,7 @@ pub(super) struct SceneOutput {
     trees: HashMap<ObjectId, HashMap<ObjectId, bool>>,
     dynamic_mode: bool,
     pub(super) scaling: super::output_scale::Scaling,
+    pub(super) power: super::output_power::OutputPower,
 }
 
 impl WaylandServer {
@@ -149,6 +150,14 @@ impl WaylandServer {
             .map(|output| output.configuration)
     }
 
+    /// Identity of the published output instance; retired identities never target replacements.
+    pub fn output_identity(&self) -> Option<smithay::output::WeakOutput> {
+        self.state
+            .output
+            .as_ref()
+            .map(|output| output.output.downgrade())
+    }
+
     pub fn output_name(&self) -> Option<String> {
         self.state
             .output
@@ -176,6 +185,7 @@ impl WaylandServer {
             description,
             configuration,
             super::output_scale::Scaling::new(configuration.scale),
+            super::output_power::OutputPower::new(self.state.output_power.available()),
         );
         true
     }
@@ -185,6 +195,7 @@ impl WaylandServer {
         description: OutputDescription,
         configuration: OutputConfiguration,
         scaling: super::output_scale::Scaling,
+        power: super::output_power::OutputPower,
     ) {
         let output = Output::new_with_description(
             description.name,
@@ -235,8 +246,8 @@ impl WaylandServer {
             trees: HashMap::new(),
             dynamic_mode,
             scaling,
+            power,
         });
-        self.state.output_power.installed();
         self.state.refresh_output_configuration();
     }
 
@@ -264,10 +275,12 @@ impl WaylandServer {
             .prepare_output_input(self.output_configuration().unwrap(), configuration);
         self.state.retire_gamma();
         let previous = self.state.output.take().unwrap();
-        self.state.output_power.retire_controls();
         previous.output.leave_all();
         self.retire_output_global(previous.global);
-        self.install_output(description, configuration, scaling);
+        let power = previous
+            .power
+            .replacing(self.state.output_power.available());
+        self.install_output(description, configuration, scaling, power);
         true
     }
 
@@ -303,7 +316,6 @@ impl WaylandServer {
         self.state.observe_output();
         self.state.key_filter.cancel_press();
         self.state.close_layers();
-        self.state.output_power.removed();
         self.state.refresh_output_captures();
         self.state.activation.clear();
         self.state.input_serials.clear();

@@ -202,9 +202,14 @@ impl DirectDevice {
 
     /// Confirm an outstanding lock without waking an output whose scanout is
     /// already cleared and whose rendering admission remains disabled.
-    pub fn confirm_lock_on_disabled_output(&self, id: &KmsOutputId, server: &mut WaylandServer) {
+    pub fn confirm_lock_on_disabled_output(
+        &self,
+        id: &KmsOutputId,
+        server: &mut WaylandServer,
+        identity: &smithay::output::WeakOutput,
+    ) {
         if let Some(output) = self.outputs.get(id) {
-            output.confirm_lock_on_disabled_output(&self.kms, server);
+            output.confirm_lock_on_disabled_output(&self.kms, server, identity);
         }
     }
 

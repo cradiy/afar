@@ -230,8 +230,8 @@ fn revocation_stops_orphaned_inflight_captures_even_after_the_backend_resumes() 
                 server.set_rendering_active(true);
             }
             1 => {
-                server.fail_output_power(false);
-                server.fail_output_power(true);
+                server.fail_output_power(&server.output_identity().unwrap(), false);
+                server.fail_output_power(&server.output_identity().unwrap(), true);
             }
             2 => {
                 server.remove_output();

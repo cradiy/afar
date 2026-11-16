@@ -62,7 +62,9 @@ impl WaylandServer {
     }
 
     pub(in super::super) fn refresh_idle_inhibition(&mut self) {
-        let inhibited = self.output_powered()
+        let inhibited = self
+            .output_identity()
+            .is_some_and(|output| self.output_powered(&output))
             && self.state.input_activity == InputActivity::Enabled
             && self
                 .state

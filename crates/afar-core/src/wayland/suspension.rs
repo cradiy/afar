@@ -104,7 +104,7 @@ impl State {
             || self.session_lock.active()
             || self.output.is_none()
             || !self.rendering_active
-            || !self.output_power.enabled();
+            || !self.output_power_enabled();
         native.with_pending_state(|state| {
             if suspended {
                 state.states.set(xdg_toplevel::State::Suspended)

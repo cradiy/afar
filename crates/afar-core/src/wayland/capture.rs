@@ -455,7 +455,7 @@ impl WaylandServer {
 
 impl State {
     pub(super) fn readback_configuration(&self) -> Option<OutputConfiguration> {
-        if self.session_lock.active() || !self.rendering_active || !self.output_power.enabled() {
+        if self.session_lock.active() || !self.rendering_active || !self.output_power_enabled() {
             return None;
         }
         let configuration = self.output.as_ref()?.configuration;

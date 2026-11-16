@@ -94,7 +94,11 @@ fn power_admission_resumes_clients_before_presentation_and_failed_requests_resto
     server.publish_output(OutputDescription::nested(), configuration());
     let mut client = TestClient::connect(&mut server);
     let (native, _id, _image) = app(&mut client, &mut server);
-    assert!(!server.output_powered());
+    assert!(
+        !server
+            .output_identity()
+            .is_some_and(|output| server.output_powered(&output))
+    );
     assert_suspended(&native, false);
     let mut controller = Controller::new(&mut server);
     let (power, _log) = controller.control(&mut server, 0);
@@ -102,20 +106,29 @@ fn power_admission_resumes_clients_before_presentation_and_failed_requests_resto
     controller.client.sync(&mut server);
     client.sync(&mut server);
     assert_suspended(&native, true);
-    server.set_output_powered(false);
+    server.set_output_powered(&server.output_identity().unwrap(), false);
     power.set_mode(Mode::On);
     controller.client.sync(&mut server);
     client.sync(&mut server);
-    assert_eq!(server.output_power_request(), Some(true));
-    assert!(!server.output_powered());
+    assert_eq!(
+        server
+            .output_identity()
+            .and_then(|output| server.output_power_request(&output)),
+        Some(true)
+    );
+    assert!(
+        !server
+            .output_identity()
+            .is_some_and(|output| server.output_powered(&output))
+    );
     assert_suspended(&native, false);
-    server.set_output_powered(false);
+    server.set_output_powered(&server.output_identity().unwrap(), false);
     client.sync(&mut server);
     assert_suspended(&native, false);
-    server.fail_output_power(false);
+    server.fail_output_power(&server.output_identity().unwrap(), false);
     client.sync(&mut server);
     assert_suspended(&native, true);
-    server.fail_output_power(true);
+    server.fail_output_power(&server.output_identity().unwrap(), true);
     client.sync(&mut server);
     assert_suspended(&native, false);
 }

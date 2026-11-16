@@ -2,7 +2,7 @@ use super::*;
 use afar_core::{
     backend::{DirectDeviceError, DirectDeviceSource},
     composition::OutputGeometry,
-    wayland::WaylandServer,
+    wayland::{OutputConfiguration, OutputDescription, WaylandServer},
 };
 use smithay::{
     backend::{drm::DrmDeviceFd, renderer::Color32F, session::Event as SeatEvent},
@@ -113,6 +113,14 @@ fn device_orders_output_power_master_handoff_failed_resume_and_late_frame_retire
         .unwrap()
         .crtc;
     let mut server = WaylandServer::new().unwrap();
+    server.enable_output_power();
+    let configuration = OutputConfiguration {
+        size: geometry.size,
+        refresh_millihertz: 0,
+        scale: 1.,
+        location: (0, 0).into(),
+    };
+    server.publish_output(OutputDescription::nested(), configuration);
     let red = Color32F::new(1., 0., 0., 1.);
     let blue = Color32F::new(0., 0., 1., 1.);
     assert!(source.as_source_mut().device_mut().request_update(&id));
@@ -191,6 +199,54 @@ fn device_orders_output_power_master_handoff_failed_resume_and_late_frame_retire
         .kms_event(event, &mut server, Duration::ZERO)
         .unwrap();
     assert!(control.get_crtc(crtc).unwrap().framebuffer().is_some());
+
+    // A frame already rendering for a retired Wayland output still completes
+    // on this CRTC. It must not confirm power for a newly published instance.
+    assert!(source.as_source_mut().device_mut().request_update(&id));
+    let frame = source
+        .as_source_mut()
+        .device_mut()
+        .render(&id, &mut server, blue, Default::default())
+        .unwrap()
+        .unwrap();
+    server.remove_output();
+    server.publish_output(OutputDescription::nested(), configuration);
+    let current = server.output_identity().unwrap();
+    let frame = scene::gpu_complete(&mut event_loop, &mut observed, frame);
+    source
+        .as_source_mut()
+        .device_mut()
+        .gpu_ready(frame)
+        .unwrap();
+    let event = next_event(&mut event_loop, &mut observed);
+    source
+        .as_source_mut()
+        .device_mut()
+        .kms_event(event, &mut server, Duration::ZERO)
+        .unwrap();
+    assert!(!server.output_powered(&current));
+    assert_eq!(server.output_power_request(&current), Some(true));
+    assert!(source.as_source_mut().device_mut().request_update(&id));
+    let frame = source
+        .as_source_mut()
+        .device_mut()
+        .render(&id, &mut server, red, Default::default())
+        .unwrap()
+        .unwrap();
+    let frame = scene::gpu_complete(&mut event_loop, &mut observed, frame);
+    source
+        .as_source_mut()
+        .device_mut()
+        .gpu_ready(frame)
+        .unwrap();
+    let event = next_event(&mut event_loop, &mut observed);
+    source
+        .as_source_mut()
+        .device_mut()
+        .kms_event(event, &mut server, Duration::ZERO)
+        .unwrap();
+    assert!(server.output_powered(&current));
+    assert_eq!(server.output_power_request(&current), None);
 
     power::cycles(
         &source,

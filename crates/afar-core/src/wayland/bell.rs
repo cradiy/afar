@@ -51,7 +51,7 @@ impl State {
     ) -> Option<(Rectangle<f64, Logical>, u32)> {
         if self.session_lock.active()
             || !self.rendering_active
-            || !self.output_power.enabled()
+            || !self.output_power_enabled()
             || self.input_activity != InputActivity::Enabled
         {
             return None;

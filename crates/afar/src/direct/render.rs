@@ -32,7 +32,10 @@ impl Session {
         let source = self.wayland.clone();
         let mut source = source.as_source_mut();
         let server = source.server_mut();
-        if !server.output_power_enabled() {
+        let Some(output) = server.output_identity() else {
+            return Ok(());
+        };
+        if !server.output_power_enabled(&output) {
             return Ok(());
         }
         let (cursor, next) = self

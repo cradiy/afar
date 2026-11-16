@@ -316,16 +316,16 @@ fn powering_off_discards_visibility_until_a_fresh_scene_is_presented() {
     let _inhibitor = manager.create_inhibitor(&native.surface, &client.queue.handle(), ());
     client.sync(&mut server);
     let mut canvas = Canvas::new((8, 4), (0, 0), 1.);
-    server.set_output_powered(true);
+    server.set_output_powered(&server.output_identity().unwrap(), true);
     present(&mut server, &mut canvas);
     let mut observer = Observer::new(&mut server);
     let _normal = observer.watch(0, false, 0, 0);
     observer.sync(&mut server);
     assert!(observer.take().is_empty());
-    server.set_output_powered(false);
+    server.set_output_powered(&server.output_identity().unwrap(), false);
     observer.sync(&mut server);
     assert_eq!(observer.take(), [(0, Event::Idle)]);
-    server.set_output_powered(true);
+    server.set_output_powered(&server.output_identity().unwrap(), true);
     assert_eq!(
         activity(&mut server, &mut observer),
         [(0, Event::Resumed), (0, Event::Idle)]

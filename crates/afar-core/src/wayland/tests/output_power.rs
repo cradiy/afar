@@ -127,7 +127,7 @@ fn controllers_follow_backend_completion_and_outlive_manager_bindings() {
     let (second, second_log) = b.control(&mut server, 1);
     assert_eq!(take(&first_log), [Event::Mode(false)]);
     assert_eq!(take(&second_log), [Event::Mode(false)]);
-    server.set_output_powered(true);
+    server.set_output_powered(&server.output_identity().unwrap(), true);
     a.client.sync(&mut server);
     b.client.sync(&mut server);
     assert_eq!(take(&first_log), [Event::Mode(true)]);
@@ -142,35 +142,60 @@ fn controllers_follow_backend_completion_and_outlive_manager_bindings() {
     a.globals.lock().unwrap().outputs[0].release();
     first.set_mode(control::Mode::Off);
     a.client.sync(&mut server);
-    assert_eq!(server.output_power_request(), Some(false));
-    assert!(server.output_powered());
+    assert_eq!(
+        server
+            .output_identity()
+            .and_then(|output| server.output_power_request(&output)),
+        Some(false)
+    );
+    assert!(
+        server
+            .output_identity()
+            .is_some_and(|output| server.output_powered(&output))
+    );
     assert!(take(&first_log).is_empty());
     first.destroy();
     a.client.sync(&mut server);
-    server.set_output_powered(false);
+    server.set_output_powered(&server.output_identity().unwrap(), false);
     b.client.sync(&mut server);
     assert_eq!(take(&second_log), [Event::Mode(false)]);
-    assert_eq!(server.output_power_request(), None);
+    assert_eq!(
+        server
+            .output_identity()
+            .and_then(|output| server.output_power_request(&output)),
+        None
+    );
 
     second.set_mode(control::Mode::On);
     b.client.sync(&mut server);
-    server.set_output_powered(false);
+    server.set_output_powered(&server.output_identity().unwrap(), false);
     assert_eq!(
-        server.output_power_request(),
+        server
+            .output_identity()
+            .and_then(|output| server.output_power_request(&output)),
         Some(true),
         "an older clear cannot consume a later enable request"
     );
     server.set_input_active(false);
     b.client.sync(&mut server);
-    assert_eq!(server.output_power_request(), Some(true));
-    assert!(!server.output_powered());
+    assert_eq!(
+        server
+            .output_identity()
+            .and_then(|output| server.output_power_request(&output)),
+        Some(true)
+    );
+    assert!(
+        !server
+            .output_identity()
+            .is_some_and(|output| server.output_powered(&output))
+    );
     server.set_input_active(true);
-    server.set_output_powered(true);
+    server.set_output_powered(&server.output_identity().unwrap(), true);
     b.client.sync(&mut server);
     assert_eq!(take(&second_log), [Event::Mode(true)]);
     second.set_mode(control::Mode::On);
     b.client.sync(&mut server);
-    server.set_output_powered(true);
+    server.set_output_powered(&server.output_identity().unwrap(), true);
     b.client.sync(&mut server);
     assert!(
         take(&second_log).is_empty(),
@@ -179,12 +204,19 @@ fn controllers_follow_backend_completion_and_outlive_manager_bindings() {
 
     second.set_mode(control::Mode::Off);
     b.client.sync(&mut server);
-    server.set_output_powered(true);
+    server.set_output_powered(&server.output_identity().unwrap(), true);
     b.client.disconnect(&mut server);
-    assert_eq!(server.output_power_request(), Some(false));
-    server.set_output_powered(false);
+    assert_eq!(
+        server
+            .output_identity()
+            .and_then(|output| server.output_power_request(&output)),
+        Some(false)
+    );
+    server.set_output_powered(&server.output_identity().unwrap(), false);
     assert!(
-        !server.output_powered(),
+        !server
+            .output_identity()
+            .is_some_and(|output| server.output_powered(&output)),
         "accepted requests outlive their controlling resource"
     );
 }
@@ -192,7 +224,7 @@ fn controllers_follow_backend_completion_and_outlive_manager_bindings() {
 #[test]
 fn retired_controls_cannot_reach_replacement_outputs_or_retain_identity() {
     let mut server = server();
-    server.set_output_powered(true);
+    server.set_output_powered(&server.output_identity().unwrap(), true);
     let mut client = Controller::new(&mut server);
     let (old, old_log) = client.control(&mut server, 0);
     take(&old_log);
@@ -206,8 +238,13 @@ fn retired_controls_cannot_reach_replacement_outputs_or_retain_identity() {
     old.set_mode(control::Mode::Off);
     stale.set_mode(control::Mode::Off);
     client.client.sync(&mut server);
-    assert_eq!(server.output_power_request(), Some(true));
-    server.set_output_powered(true);
+    assert_eq!(
+        server
+            .output_identity()
+            .and_then(|output| server.output_power_request(&output)),
+        Some(true)
+    );
+    server.set_output_powered(&server.output_identity().unwrap(), true);
     let (current, current_log) = client.control(&mut server, 2);
     assert_eq!(take(&current_log), [Event::Mode(true)]);
     current.set_mode(control::Mode::Off);
@@ -215,13 +252,20 @@ fn retired_controls_cannot_reach_replacement_outputs_or_retain_identity() {
     server.remove_output();
     client.client.sync(&mut server);
     assert_eq!(take(&current_log), [Event::Failed]);
-    assert_eq!(server.output_power_request(), None);
+    assert_eq!(
+        server
+            .output_identity()
+            .and_then(|output| server.output_power_request(&output)),
+        None
+    );
     server.publish_output(OutputDescription::nested(), configuration());
     client.client.sync(&mut server);
     current.set_mode(control::Mode::Off);
     client.client.sync(&mut server);
     assert_eq!(
-        server.output_power_request(),
+        server
+            .output_identity()
+            .and_then(|output| server.output_power_request(&output)),
         Some(true),
         "a new connection starts enabled"
     );
@@ -230,20 +274,34 @@ fn retired_controls_cannot_reach_replacement_outputs_or_retain_identity() {
 #[test]
 fn backend_failures_invalidate_controls_and_bad_modes_isolate_the_offender() {
     let mut server = server();
-    server.set_output_powered(true);
+    server.set_output_powered(&server.output_identity().unwrap(), true);
     let mut client = Controller::new(&mut server);
     let (failed, failed_log) = client.control(&mut server, 0);
     take(&failed_log);
     failed.set_mode(control::Mode::Off);
     client.client.sync(&mut server);
-    server.fail_output_power(true);
+    server.fail_output_power(&server.output_identity().unwrap(), true);
     client.client.sync(&mut server);
     assert_eq!(take(&failed_log), [Event::Failed]);
-    assert!(server.output_powered());
-    assert_eq!(server.output_power_request(), None);
+    assert!(
+        server
+            .output_identity()
+            .is_some_and(|output| server.output_powered(&output))
+    );
+    assert_eq!(
+        server
+            .output_identity()
+            .and_then(|output| server.output_power_request(&output)),
+        None
+    );
     failed.set_mode(control::Mode::Off);
     client.client.sync(&mut server);
-    assert_eq!(server.output_power_request(), None);
+    assert_eq!(
+        server
+            .output_identity()
+            .and_then(|output| server.output_power_request(&output)),
+        None
+    );
     let mut bad = Controller::new(&mut server);
     let (invalid, _) = bad.control(&mut server, 0);
     invalid
@@ -266,7 +324,12 @@ fn backend_failures_invalidate_controls_and_bad_modes_isolate_the_offender() {
     assert_eq!(take(&log), [Event::Mode(true)]);
     healthy.set_mode(control::Mode::Off);
     client.client.sync(&mut server);
-    assert_eq!(server.output_power_request(), Some(false));
+    assert_eq!(
+        server
+            .output_identity()
+            .and_then(|output| server.output_power_request(&output)),
+        Some(false)
+    );
 }
 
 #[test]
@@ -277,16 +340,47 @@ fn a_failed_clear_keeps_admission_for_an_enabled_frame_that_is_not_displayed_yet
     assert_eq!(take(&log), [Event::Mode(false)]);
     control.set_mode(control::Mode::Off);
     client.client.sync(&mut server);
-    server.fail_output_power(true);
+    server.fail_output_power(&server.output_identity().unwrap(), true);
     client.client.sync(&mut server);
     assert_eq!(take(&log), [Event::Failed]);
-    assert!(!server.output_powered());
     assert!(
-        server.output_power_enabled(),
+        !server
+            .output_identity()
+            .is_some_and(|output| server.output_powered(&output))
+    );
+    assert!(
+        server.output_power_enabled(&server.output_identity().unwrap()),
         "failure must allow the pending enabled scene to finish and repaint"
     );
-    assert_eq!(server.output_power_request(), None);
-    server.set_output_powered(true);
+    assert_eq!(
+        server
+            .output_identity()
+            .and_then(|output| server.output_power_request(&output)),
+        None
+    );
+    server.set_output_powered(&server.output_identity().unwrap(), true);
     let (_replacement, log) = client.control(&mut server, 1);
     assert_eq!(take(&log), [Event::Mode(true)]);
+}
+
+#[test]
+fn retired_backend_acknowledgements_cannot_complete_or_fail_a_new_outputs_request() {
+    let mut server = server();
+    let retired = server.output_identity().unwrap();
+    server.remove_output();
+    server.publish_output(OutputDescription::nested(), configuration());
+    let current = server.output_identity().unwrap();
+    let mut client = Controller::new(&mut server);
+    let (_, log) = client.control(&mut server, 0);
+    assert_eq!(take(&log), [Event::Mode(false)]);
+    server.set_output_powered(&retired, true);
+    server.fail_output_power(&retired, false);
+    client.client.sync(&mut server);
+    assert!(take(&log).is_empty());
+    assert_eq!(server.output_power_request(&current), Some(true));
+    assert!(!server.output_powered(&current));
+    server.set_output_powered(&current, true);
+    client.client.sync(&mut server);
+    assert_eq!(take(&log), [Event::Mode(true)]);
+    assert_eq!(server.output_power_request(&current), None);
 }

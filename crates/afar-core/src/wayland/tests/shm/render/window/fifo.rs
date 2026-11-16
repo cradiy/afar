@@ -146,7 +146,7 @@ fn unavailable_and_hidden_surfaces_do_not_stall_their_fifo_queues() {
         client.sync(&mut server);
         match reason {
             0 => server.set_rendering_active(false),
-            1 => server.fail_output_power(false),
+            1 => server.fail_output_power(&server.output_identity().unwrap(), false),
             2 => {
                 server.remove_output();
             }

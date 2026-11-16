@@ -133,7 +133,7 @@ impl State {
     fn gamma_active(&self) -> bool {
         self.rendering_active
             && self.input_activity == InputActivity::Enabled
-            && self.output_power.enabled()
+            && self.output_power_enabled()
     }
 
     pub(super) fn suspend_gamma(&mut self) {

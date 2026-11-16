@@ -349,6 +349,7 @@ fn stale_protected_frames_cannot_confirm_a_reconfigured_or_replaced_output() {
         retired.upgrade().is_none(),
         "lock ownership must not retain a retired output"
     );
+    server.confirm_cleared_output_lock(&retired);
     locker.client.sync(&mut server);
     assert_eq!(locker.log.lock().unwrap().locked, 0);
     let surface = locker
@@ -450,24 +451,24 @@ fn cached_power_state_cannot_confirm_a_lock_without_an_active_backend_clear() {
         },
     );
     let (_client, _native, _image, id) = app(&mut server);
-    server.set_output_powered(true);
-    server.set_output_powered(false);
+    server.set_output_powered(&server.output_identity().unwrap(), true);
+    server.set_output_powered(&server.output_identity().unwrap(), false);
     let mut locker = Locker::new(&mut server);
     locker.map(&mut server);
     let mut canvas = Canvas::new((8, 4), (0, 0), 1.);
     assert_eq!(locker.log.lock().unwrap().locked, 0);
     assert_eq!(canvas.draw(&server).0, [0xff000000; 32]);
     server.set_input_active(false);
-    server.confirm_cleared_output_lock();
+    server.confirm_cleared_output_lock(&server.output_identity().unwrap());
     locker.client.sync(&mut server);
     assert_eq!(locker.log.lock().unwrap().locked, 0);
     server.set_input_active(true);
-    server.confirm_cleared_output_lock();
+    server.confirm_cleared_output_lock(&server.output_identity().unwrap());
     locker.client.sync(&mut server);
     assert_eq!(locker.log.lock().unwrap().locked, 1);
     assert!(!server.set_keyboard_focus(Some(&id)));
     assert_eq!(canvas.draw(&server).0, [0xff00ff00; 32]);
-    server.confirm_cleared_output_lock();
+    server.confirm_cleared_output_lock(&server.output_identity().unwrap());
     locker.client.sync(&mut server);
     assert_eq!(locker.log.lock().unwrap().locked, 1);
     locker.unlock(&mut server);

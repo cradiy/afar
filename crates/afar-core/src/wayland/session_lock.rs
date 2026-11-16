@@ -103,8 +103,14 @@ impl WaylandServer {
 
     /// The native owner has cleared scanout and disabled rendering admission.
     /// Cached protocol power state alone must never authorize confirmation.
-    pub(crate) fn confirm_cleared_output_lock(&mut self) {
-        if self.state.confirm_session_lock() {
+    pub(crate) fn confirm_cleared_output_lock(&mut self, identity: &WeakOutput) {
+        if self
+            .state
+            .output
+            .as_ref()
+            .is_some_and(|output| output.output == *identity)
+            && self.state.confirm_session_lock()
+        {
             self.state.refresh_session_lock();
         }
     }
