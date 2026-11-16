@@ -227,6 +227,7 @@ impl WaylandServer {
             Some(configuration.location),
         );
         let global = output.create_global_with_handle::<State>(&self.display.handle());
+        self.state.assign_mapped_windows_output(Some(&output));
         self.state.output = Some(SceneOutput {
             output,
             global,
@@ -298,6 +299,7 @@ impl WaylandServer {
         let Some(output) = self.state.output.take() else {
             return false;
         };
+        self.state.assign_mapped_windows_output(None);
         self.state.observe_output();
         self.state.key_filter.cancel_press();
         self.state.close_layers();
@@ -357,6 +359,19 @@ fn validate_configuration(configuration: OutputConfiguration) {
 }
 
 impl State {
+    fn assign_mapped_windows_output(&mut self, output: Option<&Output>) {
+        for window in self.windows.values_mut().filter(|window| window.mapped) {
+            if window.output.as_ref() != output {
+                window.output = output.cloned();
+                if let Some(changes) = &mut self.observations {
+                    changes
+                        .windows
+                        .insert(window.id.clone(), super::WindowChange::Full);
+                }
+            }
+        }
+    }
+
     pub(super) fn toplevel_output(&self, surface: &ObjectId) -> Option<Output> {
         let output = self.output.as_ref()?;
         output

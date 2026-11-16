@@ -1114,8 +1114,8 @@ fn main() {
     }
     assert_eq!(desktop["active"], true);
     assert_eq!(desktop["locked"], false);
-    assert!(desktop["output"]["name"].as_str().is_some());
-    assert!(desktop["output"]["pixel_width"].as_i64().unwrap() > 0);
+    assert!(desktop["outputs"][0]["name"].as_str().is_some());
+    assert!(desktop["outputs"][0]["pixel_width"].as_i64().unwrap() > 0);
     assert_eq!(
         control.call("state.get", afar_control::json!({})).unwrap(),
         desktop

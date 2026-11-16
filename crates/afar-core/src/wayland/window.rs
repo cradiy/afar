@@ -61,6 +61,7 @@ pub struct Window {
     pub(super) mapped: bool,
     pub(super) mapping_order: u64,
     pub(super) parent: Option<WindowId>,
+    pub(super) output: Option<smithay::output::Output>,
     pub(super) location: Option<Point<i32, Logical>>,
     pub(super) motion: Option<super::motion::Motion>,
     pub(super) visual: super::transition::Visual,
@@ -124,6 +125,11 @@ impl Window {
             id: self.id.clone(),
             sequence: self.mapping_order,
         })
+    }
+
+    /// Assigned output, including while minimized or not yet placed.
+    pub fn output_name(&self) -> Option<String> {
+        self.output.as_ref().map(smithay::output::Output::name)
     }
 
     pub fn parent(&self) -> Option<&WindowId> {
@@ -420,6 +426,7 @@ impl State {
             self.dialog_focus_dirty = true;
             self.placement_update = true;
             if window.mapped {
+                window.output = self.output.as_ref().map(|output| output.output.clone());
                 if window.x11().is_some() {
                     window.floating.natural_size = window.geometry().map(|geometry| geometry.size);
                 }
@@ -430,6 +437,7 @@ impl State {
                 window.mapping_order = self.mapping_sequence;
                 self.mapped_order.push(window.id.clone());
             } else {
+                window.output = None;
                 self.mapped_order.retain(|id| id != &window.id);
             }
         }
@@ -511,6 +519,7 @@ impl XdgShellHandler for State {
                 mapped: false,
                 mapping_order: 0,
                 parent: None,
+                output: None,
                 location: None,
                 motion: None,
                 visual: Default::default(),

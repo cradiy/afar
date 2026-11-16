@@ -96,7 +96,7 @@ pub(super) fn run(
             .iter()
             .all(|window| window["geometry"]["width"] == width)
     );
-    let output_width = desktop["output"]["pixel_width"].as_i64().unwrap();
+    let output_width = desktop["outputs"][0]["pixel_width"].as_i64().unwrap();
     assert!(entries[0]["geometry"]["x"].as_i64().unwrap() < -output_width);
     let handles: Vec<_> = entries.iter().map(|window| window["id"].clone()).collect();
     for (index, handle) in handles.iter().enumerate() {

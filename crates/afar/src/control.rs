@@ -109,7 +109,8 @@ pub(crate) struct Observations {
     windows: std::collections::HashMap<afar_core::wayland::WindowId, (u64, Value)>,
     order: Vec<u64>,
     focused: Option<u64>,
-    output: Value,
+    outputs: Vec<Value>,
+    focused_output: Option<String>,
     active: bool,
     locked: bool,
     configuration: Value,
@@ -129,7 +130,8 @@ impl Observations {
             windows: Default::default(),
             order: Vec::new(),
             focused: None,
-            output: Value::Null,
+            outputs: Vec::new(),
+            focused_output: None,
             active: false,
             locked: false,
             configuration: Value::Null,
@@ -201,14 +203,20 @@ impl Observations {
                 }
             }
             if changes.output {
-                let output = server.output_configuration().map(|output| json!({
+                let outputs = server.output_configuration().into_iter().map(|output| json!({
                     "name":server.output_name().expect("configured output has an identity"),
                     "x":output.location.x,"y":output.location.y,"pixel_width":output.size.w,"pixel_height":output.size.h,"scale":output.scale
-                })).unwrap_or(Value::Null);
-                if self.output != output {
+                })).collect::<Vec<_>>();
+                if self.outputs != outputs {
                     changed = true;
-                    self.output = output;
-                    if emit { events.push(json!({"type":"output.changed","output":self.output})); }
+                    self.outputs = outputs;
+                    if emit { events.push(json!({"type":"outputs.changed","outputs":self.outputs})); }
+                }
+                let focused_output = server.output_name();
+                if self.focused_output != focused_output {
+                    changed = true;
+                    self.focused_output = focused_output;
+                    if emit { events.push(json!({"type":"focused_output.changed","focused_output":self.focused_output})); }
                 }
             }
             let focused = server.keyboard_focus().and_then(|id| server.window(id)).and_then(Window::mapping_order);
@@ -531,7 +539,7 @@ impl Observations {
             .map(|(mapping, record)| (*mapping, record))
             .collect();
         json!({"revision":self.revision.to_string(),"windows":self.order.iter().map(|mapping| by_mapping[mapping]).collect::<Vec<_>>(),
-            "focused_window":self.focused.map(|mapping|format!("w{mapping}")),"output":self.output,
+            "focused_window":self.focused.map(|mapping|format!("w{mapping}")),"outputs":self.outputs,"focused_output":self.focused_output,
             "active":self.active,"locked":self.locked,"configuration":self.configuration})
     }
 }
@@ -568,7 +576,7 @@ fn window_record(server: &WaylandServer, window: &Window) -> Value {
         .filter(|window| window.is_mapped())
         .map(handle);
     let mut record = json!({"id":handle(window),"backend":if window.x11_window_id().is_some(){"xwayland"}else{"wayland"},
-        "title":window.title(),"app_id":window.app_id(),"parent":parent,"minimized":window.is_minimized(),"minimized_requested":window.is_minimized_independently()});
+        "title":window.title(),"app_id":window.app_id(),"parent":parent,"output":window.output_name(),"minimized":window.is_minimized(),"minimized_requested":window.is_minimized_independently()});
     record.as_object_mut().unwrap().insert(
         "app_menu".into(),
         window

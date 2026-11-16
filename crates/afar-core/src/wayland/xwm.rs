@@ -246,6 +246,7 @@ impl XWaylandShellHandler for State {
                 mapped: false,
                 mapping_order: 0,
                 parent: None,
+                output: None,
                 location: None,
                 motion: None,
                 visual: Default::default(),

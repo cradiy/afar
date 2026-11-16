@@ -51,7 +51,10 @@ pub(super) fn apply(snapshot: &mut Value, event: DesktopEvent) -> Vec<Value> {
                 reordered = true;
             }
             "focus.changed" => snapshot["focused_window"] = change["focused_window"].clone(),
-            "output.changed" => snapshot["output"] = change["output"].clone(),
+            "outputs.changed" => snapshot["outputs"] = change["outputs"].clone(),
+            "focused_output.changed" => {
+                snapshot["focused_output"] = change["focused_output"].clone()
+            }
             "session.changed" => {
                 snapshot["active"] = change["active"].clone();
                 snapshot["locked"] = change["locked"].clone();

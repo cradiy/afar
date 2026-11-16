@@ -28,7 +28,8 @@ fn snapshots_preserve_mapped_identity_order_parent_visibility_and_remapping() {
     let empty = read(&mut observations, &mut server, &policy, &reload);
     assert_eq!(empty["revision"], "1");
     assert_eq!(empty["windows"], json!([]));
-    assert!(empty["output"].is_null());
+    assert_eq!(empty["outputs"], json!([]));
+    assert!(empty["focused_output"].is_null());
     output(&mut server, (1200, 900), 1.5);
     let mut client = Client::new(&mut server);
     let parent = client.window(&mut server, (160, 120));
@@ -43,7 +44,7 @@ fn snapshots_preserve_mapped_identity_order_parent_visibility_and_remapping() {
     let before = read(&mut observations, &mut server, &policy, &reload);
     assert_eq!(before["revision"], "2");
     assert_eq!(
-        before["output"],
+        before["outputs"][0],
         json!({"name":"afar-nested-0","x":0,"y":0,"pixel_width":1200,"pixel_height":900,"scale":1.5})
     );
     let parent_handle = before["windows"][0]["id"].clone();
@@ -54,7 +55,7 @@ fn snapshots_preserve_mapped_identity_order_parent_visibility_and_remapping() {
         json!({
             "id":child_handle,"backend":"wayland","title":"Child","app_id":"snapshot.test",
             "parent":parent_handle,"geometry":{"x":30,"y":40,"width":80,"height":60},
-            "mode":"normal","minimized":false,"minimized_requested":false,"pending":null,"app_menu":null
+            "mode":"normal","minimized":false,"minimized_requested":false,"pending":null,"app_menu":null,"output":"afar-nested-0"
         })
     );
     assert_eq!(
@@ -89,7 +90,9 @@ fn snapshots_preserve_mapped_identity_order_parent_visibility_and_remapping() {
     server.remove_output();
     let removed = read(&mut observations, &mut server, &policy, &reload);
     assert_eq!(removed["windows"].as_array().unwrap().len(), 1);
-    assert!(removed["output"].is_null());
+    assert_eq!(removed["outputs"], json!([]));
+    assert!(removed["focused_output"].is_null());
+    assert!(removed["windows"][0]["output"].is_null());
 }
 
 #[test]
@@ -659,7 +662,7 @@ fn deferred_configuration_completions_survive_supersession_and_activation_before
             for change in client.next_event().unwrap().changes {
                 match change["type"].as_str().unwrap() {
                     "configuration.finished" => completions.push(change),
-                    "output.changed" => outputs.push(change["output"].clone()),
+                    "outputs.changed" => outputs.push(change["outputs"].clone()),
                     "session.changed" => {
                         resumed |= change["active"] == true && change["locked"] == false
                     }
@@ -701,8 +704,8 @@ fn deferred_configuration_completions_survive_supersession_and_activation_before
     assert_eq!(
         outputs,
         [
-            json!({"name":"afar-nested-0","x":0,"y":0,"pixel_width":800,"pixel_height":600,"scale":1.0}),
-            Value::Null
+            json!([{"name":"afar-nested-0","x":0,"y":0,"pixel_width":800,"pixel_height":600,"scale":1.0}]),
+            json!([])
         ]
     );
     worker.join().unwrap();

@@ -14,6 +14,7 @@ use std::{
 };
 
 mod configuration_api;
+mod output_observations;
 
 struct Owner {
     server: WaylandServer,
@@ -514,7 +515,7 @@ fn scale_ipc_and_reload_share_output_state_and_preserve_only_unchanged_overrides
         let reply = client.call("output.set_scale", json!({"name":"afar-nested-0","scale":1.999})).unwrap();
         assert_eq!(reply, json!({"name":"afar-nested-0","scale":2.}));
         let snapshot = client.call("state.get", json!({})).unwrap();
-        assert_eq!(snapshot["output"]["scale"], 2.);
+        assert_eq!(snapshot["outputs"][0]["scale"], 2.);
         for (params, code) in [
             (json!({"name":"unknown","scale":1.}), "not_found"),
             (json!({"name":"afar-nested-0","scale":0.}), "invalid_params"),
