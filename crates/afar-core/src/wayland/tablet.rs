@@ -19,11 +19,14 @@ use super::{
     CursorImage, InputActivity, Resource, State, WaylandServer, WlSurface, input_activity::Trigger,
 };
 
+mod pad;
+
 pub(super) struct Tablets {
     _manager: TabletManagerState,
     display: DisplayHandle,
     devices: Vec<TabletDescriptor>,
     tools: Vec<Tool>,
+    pads: pad::Pads,
 }
 
 struct Tool {
@@ -62,6 +65,7 @@ impl Tablets {
             display: display.clone(),
             devices: Vec::new(),
             tools: Vec::new(),
+            pads: pad::Pads::default(),
         }
     }
 
@@ -132,6 +136,7 @@ impl State {
     }
 
     pub(super) fn remove_tablet(&mut self, descriptor: &TabletDescriptor) {
+        self.remove_tablet_pads(descriptor);
         for index in (0..self.tablets.tools.len()).rev() {
             if self.tablets.tools[index].physical.as_ref() == Some(descriptor) {
                 self.leave_tablet_tool(index, InputTime::now());
@@ -343,13 +348,14 @@ impl State {
     }
 
     pub(super) fn tablet_grab_conflicts(&self, surface: &super::ObjectId) -> bool {
-        self.tablets.tools.iter().any(|tool| {
-            tool.down
-                && tool
-                    .focus
-                    .as_ref()
-                    .is_some_and(|focus| !focus.id().same_client_as(surface))
-        })
+        self.pad_grab_conflicts(surface)
+            || self.tablets.tools.iter().any(|tool| {
+                tool.down
+                    && tool
+                        .focus
+                        .as_ref()
+                        .is_some_and(|focus| !focus.id().same_client_as(surface))
+            })
     }
 
     pub(super) fn begin_tablet_popup_grab(&mut self) {
@@ -498,12 +504,14 @@ impl State {
     }
 
     pub(super) fn cancel_tablets(&mut self) {
+        self.cancel_pads();
         for index in 0..self.tablets.tools.len() {
             self.leave_tablet_tool(index, InputTime::now());
         }
     }
 
     pub(super) fn refresh_tablets(&mut self) {
+        self.refresh_pads();
         for index in 0..self.tablets.tools.len() {
             if self.output.is_none() || self.input_activity != InputActivity::Enabled {
                 if self.tablets.tools[index].handle.current_tablet().is_some() {
@@ -561,6 +569,14 @@ impl WaylandFocus for Target {
 
 impl TabletSeatHandler for State {
     type ToolFocus = Target;
+
+    #[cfg(test)]
+    fn tablet_pad_feedback(&mut self, identity: &TabletDescriptor, button: u32, description: &str) {
+        self.tablets
+            .pads
+            .feedback
+            .push((identity.clone(), button, description.to_owned()));
+    }
 
     fn tablet_tool_image(&mut self, descriptor: &TabletToolDescriptor, image: CursorImageStatus) {
         let image = super::pointer::cursor_image(image);

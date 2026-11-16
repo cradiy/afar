@@ -73,6 +73,15 @@ impl WaylandServer {
             }
             _ => (),
         }
+        match event {
+            InputEvent::DeviceAdded { device } => {
+                if let Err(error) = self.state.pad_device_added(device) {
+                    log::error!("Cannot publish tablet pad {:?}: {error}", device.name());
+                }
+            }
+            InputEvent::DeviceRemoved { device } => self.state.pad_device_removed(device),
+            _ => (),
+        }
         if self.state.input_activity != InputActivity::Enabled {
             return;
         }
@@ -83,6 +92,7 @@ impl WaylandServer {
                 | InputEvent::PointerMotionAbsolute { .. }
                 | InputEvent::PointerButton { .. }
                 | InputEvent::PointerAxis { .. }
+                | InputEvent::Special(_)
                 | InputEvent::TabletToolAxis { .. }
                 | InputEvent::TabletToolProximity { .. }
                 | InputEvent::TabletToolTip { .. }
@@ -169,6 +179,7 @@ impl WaylandServer {
                 }
                 self.pointer_axis(axis_frame::<LibinputInputBackend>(event))
             }
+            InputEvent::Special(event) => self.state.pad_event(event),
             InputEvent::TabletToolProximity { event } => match event.state() {
                 ProximityState::In => {
                     if let Some(output) = self.output_configuration() {

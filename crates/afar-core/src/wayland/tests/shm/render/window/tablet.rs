@@ -13,11 +13,15 @@ use wayland_protocols::wp::tablet::zv2::client::{
     zwp_tablet_v2::{self as tablet, ZwpTabletV2 as Tablet},
 };
 
+mod pad;
+
 #[derive(Default)]
 pub(super) struct Globals {
     manager: Option<Manager>,
     tablets: Vec<Tablet>,
     pub tools: Vec<Tool>,
+    pads: Vec<pad::Pad>,
+    seat: Option<Seat>,
 }
 pub(super) type Global = Arc<Mutex<Globals>>;
 type TabletLog = Arc<Mutex<Vec<tablet::Event>>>;
@@ -59,10 +63,11 @@ impl Dispatch<Seat, Global> for Probe {
         match event {
             seat::Event::TabletAdded { id } => global.lock().unwrap().tablets.push(id),
             seat::Event::ToolAdded { id } => global.lock().unwrap().tools.push(id),
+            seat::Event::PadAdded { id } => global.lock().unwrap().pads.push(id),
             _ => panic!("unexpected tablet seat event"),
         }
     }
-    event_created_child!(Probe, Seat, [0 => (Tablet, TabletLog::default()), 1 => (Tool, ToolLog::default())]);
+    event_created_child!(Probe, Seat, [0 => (Tablet, TabletLog::default()), 1 => (Tool, ToolLog::default()), 2 => (pad::Pad, pad::Log::default())]);
 }
 impl Dispatch<Tablet, TabletLog> for Probe {
     fn event(
@@ -96,7 +101,7 @@ pub(super) fn bind(client: &mut TestClient, server: &mut WaylandServer) -> Globa
         .display()
         .get_registry(&client.queue.handle(), global.clone());
     client.sync(server);
-    global
+    let seat = global
         .lock()
         .unwrap()
         .manager
@@ -107,6 +112,7 @@ pub(super) fn bind(client: &mut TestClient, server: &mut WaylandServer) -> Globa
             &client.queue.handle(),
             global.clone(),
         );
+    global.lock().unwrap().seat = Some(seat);
     client.sync(server);
     global
 }

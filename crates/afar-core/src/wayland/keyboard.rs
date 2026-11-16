@@ -621,5 +621,6 @@ impl SeatHandler for State {
             })
             .map(Resource::id);
         self.hide_input_popup();
+        self.refresh_pads_with_focus(focused);
     }
 }
