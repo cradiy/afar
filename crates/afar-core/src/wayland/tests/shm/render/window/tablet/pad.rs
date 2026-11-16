@@ -1,6 +1,10 @@
 use super::*;
+mod axis;
+use axis::{Ring, RingLog, Strip, StripLog};
 pub(super) use pad::ZwpTabletPadV2 as Pad;
-use smithay::wayland::tablet_manager::{TabletPadDescriptor, TabletPadGroupDescriptor};
+use smithay::wayland::tablet_manager::{
+    TabletPadControl, TabletPadDescriptor, TabletPadGroupDescriptor,
+};
 use wayland_protocols::wp::tablet::zv2::client::{
     zwp_tablet_pad_group_v2::{self as group, ZwpTabletPadGroupV2 as Group},
     zwp_tablet_pad_v2::{self as pad},
@@ -54,11 +58,21 @@ impl Dispatch<Group, GroupLog> for Probe {
         _: &QueueHandle<Self>,
     ) {
         let mut log = log.lock().unwrap();
-        if matches!(event, group::Event::ModeSwitch { .. }) {
-            log.order.as_ref().unwrap().lock().unwrap().push("mode");
+        match &event {
+            group::Event::ModeSwitch { .. } => {
+                log.order.as_ref().unwrap().lock().unwrap().push("mode")
+            }
+            group::Event::Ring { ring } => {
+                ring.data::<RingLog>().unwrap().lock().unwrap().order = log.order.clone()
+            }
+            group::Event::Strip { strip } => {
+                strip.data::<StripLog>().unwrap().lock().unwrap().order = log.order.clone()
+            }
+            _ => (),
         }
         log.events.push(event);
     }
+    event_created_child!(Probe, Group, [1 => (Ring, RingLog::default()), 2 => (Strip, StripLog::default())]);
 }
 
 fn identity() -> TabletDescriptor {
@@ -76,13 +90,19 @@ fn setup() -> WaylandServer {
             identity(),
             TabletPadDescriptor {
                 buttons: 4,
+                rings: 2,
+                strips: 2,
                 groups: vec![
                     TabletPadGroupDescriptor {
                         buttons: vec![0, 1],
+                        rings: vec![0],
+                        strips: vec![1],
                         modes: 2,
                     },
                     TabletPadGroupDescriptor {
                         buttons: vec![2],
+                        rings: vec![1],
+                        strips: vec![0],
                         modes: 1,
                     },
                 ],
@@ -341,7 +361,7 @@ fn pad_feedback_requires_the_current_binding_mode_serial_and_focus() {
     b.sync(&mut server);
     assert_eq!(
         server.state.take_pad_feedback(),
-        [(identity(), 0, "Draw".into())]
+        [(identity(), TabletPadControl::Button(0), "Draw".into())]
     );
     // A second binding must receive current modes without invalidating the first.
     let (_, late, lg) = bind(&mut a, &mut server);
@@ -351,8 +371,12 @@ fn pad_feedback_requires_the_current_binding_mode_serial_and_focus() {
     assert_eq!(
         server.state.take_pad_feedback(),
         [
-            (identity(), 0, "Still valid".into()),
-            (identity(), 0, "Late".into())
+            (
+                identity(),
+                TabletPadControl::Button(0),
+                "Still valid".into()
+            ),
+            (identity(), TabletPadControl::Button(0), "Late".into())
         ]
     );
     button(&mut server, 3, true, 1);
@@ -362,7 +386,7 @@ fn pad_feedback_requires_the_current_binding_mode_serial_and_focus() {
     a.sync(&mut server);
     assert_eq!(
         server.state.take_pad_feedback(),
-        [(identity(), 0, "New mode".into())]
+        [(identity(), TabletPadControl::Button(0), "New mode".into())]
     );
     focus(&mut server, &b, &nb);
     a.sync(&mut server);
@@ -373,7 +397,7 @@ fn pad_feedback_requires_the_current_binding_mode_serial_and_focus() {
     b.sync(&mut server);
     assert_eq!(
         server.state.take_pad_feedback(),
-        [(identity(), 0, "New focus".into())]
+        [(identity(), TabletPadControl::Button(0), "New focus".into())]
     );
 }
 
@@ -432,7 +456,11 @@ fn pad_groups_survive_parent_destruction_and_devices_can_be_republished() {
     client.sync(&mut server);
     assert_eq!(
         server.state.take_pad_feedback(),
-        [(identity(), 0, "After seat destroy".into())]
+        [(
+            identity(),
+            TabletPadControl::Button(0),
+            "After seat destroy".into()
+        )]
     );
     pad.destroy();
     client.sync(&mut server);
@@ -452,8 +480,12 @@ fn pad_groups_survive_parent_destruction_and_devices_can_be_republished() {
             identity(),
             TabletPadDescriptor {
                 buttons: 1,
+                rings: 0,
+                strips: 0,
                 groups: vec![TabletPadGroupDescriptor {
                     buttons: vec![0],
+                    rings: vec![],
+                    strips: vec![],
                     modes: 1,
                 }],
             },

@@ -571,11 +571,16 @@ impl TabletSeatHandler for State {
     type ToolFocus = Target;
 
     #[cfg(test)]
-    fn tablet_pad_feedback(&mut self, identity: &TabletDescriptor, button: u32, description: &str) {
+    fn tablet_pad_feedback(
+        &mut self,
+        identity: &TabletDescriptor,
+        control: smithay::input::tablet::TabletPadControl,
+        description: &str,
+    ) {
         self.tablets
             .pads
             .feedback
-            .push((identity.clone(), button, description.to_owned()));
+            .push((identity.clone(), control, description.to_owned()));
     }
 
     fn tablet_tool_image(&mut self, descriptor: &TabletToolDescriptor, image: CursorImageStatus) {

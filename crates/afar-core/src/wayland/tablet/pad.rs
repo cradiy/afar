@@ -7,22 +7,29 @@ use smithay::{
         Device, DeviceCapability,
         event::{
             EventTrait,
-            tablet_pad::{TabletPadEvent, TabletPadEventTrait},
+            tablet_pad::{RingAxisSource, StripAxisSource, TabletPadEvent, TabletPadEventTrait},
         },
     },
     wayland::tablet_manager::{
-        InvalidTabletPadDescriptor, TabletPadDescriptor, TabletPadGroupDescriptor, TabletPadHandle,
+        InvalidTabletPadDescriptor, TabletPadAxisSource, TabletPadDescriptor,
+        TabletPadGroupDescriptor, TabletPadHandle,
     },
 };
 
+#[cfg(test)]
+use smithay::input::tablet::TabletPadControl;
+
 use super::{InputActivity, Resource, State, WlSurface};
+
+mod axis;
+use axis::{Axis, AxisControl};
 
 #[derive(Default)]
 pub(super) struct Pads {
     tablets: Vec<(Device, TabletDescriptor)>,
     devices: Vec<Pad>,
     #[cfg(test)]
-    pub feedback: Vec<(TabletDescriptor, u32, String)>,
+    pub feedback: Vec<(TabletDescriptor, TabletPadControl, String)>,
 }
 
 struct Pad {
@@ -32,6 +39,8 @@ struct Pad {
     handle: TabletPadHandle,
     target: Option<WlSurface>,
     buttons: Vec<Button>,
+    rings: Vec<Axis>,
+    strips: Vec<Axis>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -44,7 +53,9 @@ enum Button {
 
 impl State {
     #[cfg(test)]
-    pub(in super::super) fn take_pad_feedback(&mut self) -> Vec<(TabletDescriptor, u32, String)> {
+    pub(in super::super) fn take_pad_feedback(
+        &mut self,
+    ) -> Vec<(TabletDescriptor, TabletPadControl, String)> {
         std::mem::take(&mut self.tablets.pads.feedback)
     }
 
@@ -74,6 +85,10 @@ impl State {
                 u32::try_from(device.tablet_pad_number_of_buttons()).map_err(io::Error::other)?;
             let group_count = u32::try_from(device.tablet_pad_number_of_mode_groups())
                 .map_err(io::Error::other)?;
+            let rings =
+                u32::try_from(device.tablet_pad_number_of_rings()).map_err(io::Error::other)?;
+            let strips =
+                u32::try_from(device.tablet_pad_number_of_strips()).map_err(io::Error::other)?;
             let mut groups = Vec::new();
             for index in 0..group_count {
                 let group = device
@@ -85,6 +100,10 @@ impl State {
                             group.has_button(*button) && !group.button_is_toggle(*button)
                         })
                         .collect(),
+                    rings: (0..rings).filter(|ring| group.has_ring(*ring)).collect(),
+                    strips: (0..strips)
+                        .filter(|strip| group.has_strip(*strip))
+                        .collect(),
                     modes: group.number_of_modes(),
                 });
             }
@@ -93,6 +112,8 @@ impl State {
                 identity,
                 TabletPadDescriptor {
                     buttons: count,
+                    rings,
+                    strips,
                     groups,
                 },
                 None,
@@ -150,6 +171,8 @@ impl State {
         tablet: Option<TabletDescriptor>,
     ) -> Result<(), InvalidTabletPadDescriptor> {
         let count = descriptor.buttons as usize;
+        let rings = descriptor.rings as usize;
+        let strips = descriptor.strips as usize;
         let enabled: Vec<_> = descriptor
             .groups
             .iter()
@@ -170,6 +193,8 @@ impl State {
             handle,
             target: None,
             buttons,
+            rings: vec![Axis::Idle; rings],
+            strips: vec![Axis::Idle; strips],
         });
         Ok(())
     }
@@ -198,24 +223,48 @@ impl State {
     }
 
     pub(in super::super) fn pad_event(&mut self, event: &TabletPadEvent) {
-        if let TabletPadEvent::Button(event) = event {
-            let device = event.device();
-            if let Some(index) = self
-                .tablets
-                .pads
-                .devices
-                .iter()
-                .position(|pad| pad.device.as_ref() == Some(&device))
-            {
-                self.pad_button_index(
+        let device = event.device();
+        let Some(index) = self
+            .tablets
+            .pads
+            .devices
+            .iter()
+            .position(|pad| pad.device.as_ref() == Some(&device))
+        else {
+            return;
+        };
+        match event {
+            TabletPadEvent::Button(event) => self.pad_button_index(
+                index,
+                event.button_number(),
+                event.button_state().into(),
+                event.mode_group().index() as usize,
+                event.mode(),
+                InputTime::from_micros(event.time_usec()),
+            ),
+            TabletPadEvent::Ring(event) => {
+                let position = event.position();
+                self.pad_axis_index(
                     index,
-                    event.button_number(),
-                    event.button_state().into(),
-                    event.mode_group().index() as usize,
-                    event.mode(),
+                    AxisControl::Ring(event.number()),
+                    (position != -1.0).then_some(position),
+                    (event.mode_group().index() as usize, event.mode()),
+                    event.source() == RingAxisSource::Finger,
                     InputTime::from_micros(event.time_usec()),
                 );
             }
+            TabletPadEvent::Strip(event) => {
+                let position = event.position();
+                self.pad_axis_index(
+                    index,
+                    AxisControl::Strip(event.number()),
+                    (position != -1.0).then_some(position),
+                    (event.mode_group().index() as usize, event.mode()),
+                    event.source() == StripAxisSource::Finger,
+                    InputTime::from_micros(event.time_usec()),
+                );
+            }
+            _ => (),
         }
     }
 
@@ -307,7 +356,7 @@ impl State {
                 self.clear_pad(index);
             }
             let pad = &self.tablets.pads.devices[index];
-            if pad.buttons.contains(&Button::Forwarded) {
+            if pad.busy() {
                 continue;
             }
             let target = focus
@@ -331,6 +380,7 @@ impl State {
                 *state = Button::Suppressed;
             }
         }
+        pad.stop_axes();
         pad.target = None;
         pad.handle.focus(None, InputTime::now());
     }
@@ -343,7 +393,7 @@ impl State {
 
     pub(in super::super) fn pad_grab_conflicts(&self, surface: &super::super::ObjectId) -> bool {
         self.tablets.pads.devices.iter().any(|pad| {
-            pad.buttons.contains(&Button::Forwarded)
+            pad.busy()
                 && pad
                     .target
                     .as_ref()
