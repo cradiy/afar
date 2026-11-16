@@ -296,8 +296,8 @@ impl XwmHandler for State {
             Some(surface),
             smithay::utils::SERIAL_COUNTER.next_serial(),
         );
-        for (key, state, time) in pending.events {
-            self.apply_keyboard_key(key, state, time);
+        for input in pending.events {
+            self.apply_keyboard_input(input);
         }
     }
     fn new_window(&mut self, _: XwmId, window: X11Surface) {

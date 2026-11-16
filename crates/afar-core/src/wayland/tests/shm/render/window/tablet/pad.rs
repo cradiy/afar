@@ -1,5 +1,6 @@
 use super::*;
 mod axis;
+mod key;
 use axis::{Ring, RingLog, Strip, StripLog};
 pub(super) use pad::ZwpTabletPadV2 as Pad;
 use smithay::wayland::tablet_manager::{

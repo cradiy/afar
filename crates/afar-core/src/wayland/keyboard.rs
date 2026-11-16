@@ -20,9 +20,17 @@ use super::{
     input_activity::Trigger, scene::SceneOwner,
 };
 
+#[derive(Clone, Copy)]
+pub(super) struct KeyInput {
+    pub source: KeyboardSource,
+    pub key: Keycode,
+    pub state: KeyState,
+    pub time: InputTime,
+}
+
 pub(super) struct PendingKeys {
     pub window: WindowId,
-    pub events: std::collections::VecDeque<(Keycode, KeyState, InputTime)>,
+    pub events: std::collections::VecDeque<KeyInput>,
 }
 
 /// Owner policy decisions for one physical press. The core owns paired release
@@ -259,6 +267,15 @@ impl State {
     }
 
     pub(super) fn keyboard_key(&mut self, key: Keycode, state: KeyState, time: InputTime) {
+        self.keyboard_input(KeyInput {
+            source: KeyboardSource::MAIN,
+            key,
+            state,
+            time,
+        });
+    }
+
+    pub(super) fn keyboard_input(&mut self, input: KeyInput) {
         if self.input_activity != InputActivity::Enabled {
             return;
         }
@@ -269,18 +286,24 @@ impl State {
                 self.cancel_keyboard();
                 self.xwm_error = Some("X11 keyboard handoff input queue is full".into());
             } else {
-                pending.events.push_back((key, state, time));
+                pending.events.push_back(input);
             }
             return;
         }
-        self.apply_keyboard_key(key, state, time);
+        self.apply_keyboard_input(input);
     }
 
-    pub(super) fn apply_keyboard_key(&mut self, key: Keycode, state: KeyState, time: InputTime) {
-        self.apply_key(key, state, time, true);
+    pub(super) fn apply_keyboard_input(&mut self, input: KeyInput) {
+        self.apply_key(input, true);
     }
 
-    fn apply_key(&mut self, key: Keycode, state: KeyState, time: InputTime, match_shortcut: bool) {
+    fn apply_key(&mut self, input: KeyInput, match_shortcut: bool) {
+        let KeyInput {
+            source,
+            key,
+            state,
+            time,
+        } = input;
         self.sync_input_method_grab();
         self.restore_physical_keyboard();
         self.refresh_keyboard_interaction();
@@ -293,7 +316,7 @@ impl State {
                 .as_ref()
                 .and_then(Resource::client)
                 .is_some_and(|client| client.get_data::<super::ClientState>().is_some());
-        let filtered = keyboard.input(self, key, state, serial, time, |data, modifiers, symbol| {
+        let filter = |data: &mut Self, modifiers: &ModifiersState, symbol: KeysymHandle<'_>| {
             let modifiers_changed = data.input_method.physical_modifiers != *modifiers;
             let operation = data
                 .keyboard_window_interaction()
@@ -403,7 +426,8 @@ impl State {
                 );
             }
             FilterResult::<(bool, bool)>::Forward
-        });
+        };
+        let filtered = keyboard.input_from_source(source, self, key, state, serial, time, filter);
         if let Some((cancel, modifiers_changed)) = filtered {
             if modifiers_changed {
                 // A consumed key still changes seat modifiers. Keep both the
@@ -435,8 +459,8 @@ impl State {
         if let Some(pending) = self.x11_keys.take() {
             // The Wayland seat has no target during a pending handoff. Retire
             // its events into physical state without sending them to a new client.
-            for (key, state, time) in pending.events {
-                self.apply_key(key, state, time, false);
+            for input in pending.events {
+                self.apply_key(input, false);
             }
         }
     }
@@ -561,6 +585,7 @@ impl State {
             self.discard_pending_keys();
         }
         self.restore_physical_keyboard();
+        self.release_pad_keys();
         // release_source bypasses filters, including for input-method grabs.
         // Retire consumed keys first so the grab cannot receive orphan releases.
         for key in std::mem::take(&mut self.key_filter.intercepted) {

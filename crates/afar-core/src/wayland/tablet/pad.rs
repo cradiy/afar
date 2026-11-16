@@ -1,8 +1,11 @@
 use std::io;
 
 use smithay::{
-    backend::input::{ButtonState, InputTime},
-    input::tablet::{TabletDescriptor, TabletSeatTrait},
+    backend::input::{ButtonState, InputTime, KeyState},
+    input::{
+        keyboard::{KeyboardSource, Keycode},
+        tablet::{TabletDescriptor, TabletSeatTrait},
+    },
     reexports::input::{
         Device, DeviceCapability,
         event::{
@@ -22,6 +25,7 @@ use smithay::input::tablet::TabletPadControl;
 use super::{InputActivity, Resource, State, WlSurface};
 
 mod axis;
+mod key;
 use axis::{Axis, AxisControl};
 
 #[derive(Default)]
@@ -37,6 +41,8 @@ struct Pad {
     device: Option<Device>,
     tablet: Option<TabletDescriptor>,
     handle: TabletPadHandle,
+    key_source: KeyboardSource,
+    keys: Vec<Keycode>,
     target: Option<WlSurface>,
     buttons: Vec<Button>,
     rings: Vec<Axis>,
@@ -191,6 +197,8 @@ impl State {
             device: None,
             tablet,
             handle,
+            key_source: KeyboardSource::new_auxiliary(),
+            keys: Vec::new(),
             target: None,
             buttons,
             rings: vec![Axis::Idle; rings],
@@ -207,6 +215,7 @@ impl State {
             .iter()
             .position(|pad| &pad.identity == identity)
         {
+            self.remove_pad_keys(index);
             self.clear_pad(index);
             self.tablets.pads.devices.swap_remove(index);
             self.seat.tablet_seat().remove_wp_pad(identity);
@@ -264,6 +273,12 @@ impl State {
                     InputTime::from_micros(event.time_usec()),
                 );
             }
+            TabletPadEvent::Key(event) => self.pad_key_index(
+                index,
+                Keycode::new(event.key() + 8),
+                event.key_state().into(),
+                InputTime::from_micros(event.time_usec()),
+            ),
             _ => (),
         }
     }

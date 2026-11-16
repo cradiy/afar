@@ -376,6 +376,41 @@ fn installed_x11_keyboard_models_handoffs_and_cancellation_preserve_native_input
             let mut source = source.as_source_mut();
             let server = source.server_mut();
             assert!(server.set_keyboard_focus(Some(&ids[i])));
+            if i == 2 {
+                let pad = smithay::input::tablet::TabletDescriptor {
+                    name: "Handoff tablet pad".into(),
+                    usb_id: None,
+                    syspath: None,
+                };
+                server
+                    .state
+                    .add_pad(
+                        pad.clone(),
+                        smithay::wayland::tablet_manager::TabletPadDescriptor {
+                            buttons: 0,
+                            rings: 0,
+                            strips: 0,
+                            groups: vec![
+                                smithay::wayland::tablet_manager::TabletPadGroupDescriptor {
+                                    buttons: vec![],
+                                    rings: vec![],
+                                    strips: vec![],
+                                    modes: 1,
+                                },
+                            ],
+                        },
+                        None,
+                    )
+                    .unwrap();
+                assert!(server.keyboard_handoff_pending());
+                server.state.pad_key(
+                    &pad,
+                    (30_u32 + 8).into(),
+                    KeyState::Pressed,
+                    InputTime::from_millis(11),
+                );
+                server.state.remove_pad(&pad);
+            }
             key(server, 64, KeyState::Pressed, 11);
             key(server, 64, KeyState::Released, 11);
             key(server, code, KeyState::Pressed, 11);
@@ -395,6 +430,14 @@ fn installed_x11_keyboard_models_handoffs_and_cancellation_preserve_native_input
                 .any(|event| matches!(event, Report::Key(_, 72, _, _))),
             "a consumed shortcut must not leak through the X11 handoff queue"
         );
+        if i == 2 {
+            assert!(
+                !observed
+                    .iter()
+                    .any(|event| matches!(event, Report::Key(_, 38, _, _))),
+                "a removed pad must not replay a queued press after the X11 handshake"
+            );
+        }
         if i >= 2 {
             assert!(
                 observed
