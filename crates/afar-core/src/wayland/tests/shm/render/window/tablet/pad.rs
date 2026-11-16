@@ -1,7 +1,9 @@
 use super::*;
 mod axis;
+mod dial;
 mod key;
 use axis::{Ring, RingLog, Strip, StripLog};
+use dial::{Dial, DialLog};
 pub(super) use pad::ZwpTabletPadV2 as Pad;
 use smithay::wayland::tablet_manager::{
     TabletPadControl, TabletPadDescriptor, TabletPadGroupDescriptor,
@@ -66,6 +68,9 @@ impl Dispatch<Group, GroupLog> for Probe {
             group::Event::Ring { ring } => {
                 ring.data::<RingLog>().unwrap().lock().unwrap().order = log.order.clone()
             }
+            group::Event::Dial { dial } => {
+                dial.data::<DialLog>().unwrap().lock().unwrap().order = log.order.clone()
+            }
             group::Event::Strip { strip } => {
                 strip.data::<StripLog>().unwrap().lock().unwrap().order = log.order.clone()
             }
@@ -73,13 +78,14 @@ impl Dispatch<Group, GroupLog> for Probe {
         }
         log.events.push(event);
     }
-    event_created_child!(Probe, Group, [1 => (Ring, RingLog::default()), 2 => (Strip, StripLog::default())]);
+    event_created_child!(Probe, Group, [1 => (Ring, RingLog::default()), 2 => (Strip, StripLog::default()), 6 => (Dial, DialLog::default())]);
 }
 
 fn identity() -> TabletDescriptor {
     TabletDescriptor {
         name: "Test tablet pad".into(),
         usb_id: None,
+        bus_type: None,
         syspath: None,
     }
 }
@@ -93,17 +99,20 @@ fn setup() -> WaylandServer {
                 buttons: 4,
                 rings: 2,
                 strips: 2,
+                dials: 2,
                 groups: vec![
                     TabletPadGroupDescriptor {
                         buttons: vec![0, 1],
                         rings: vec![0],
                         strips: vec![1],
+                        dials: vec![1],
                         modes: 2,
                     },
                     TabletPadGroupDescriptor {
                         buttons: vec![2],
                         rings: vec![1],
                         strips: vec![0],
+                        dials: vec![0],
                         modes: 1,
                     },
                 ],
@@ -114,7 +123,14 @@ fn setup() -> WaylandServer {
     server
 }
 fn bind(client: &mut TestClient, server: &mut WaylandServer) -> (Global, Pad, Vec<Group>) {
-    let global = super::bind(client, server);
+    bind_version(client, server, 1)
+}
+fn bind_version(
+    client: &mut TestClient,
+    server: &mut WaylandServer,
+    version: u32,
+) -> (Global, Pad, Vec<Group>) {
+    let global = super::bind_version(client, server, version);
     let pad = global.lock().unwrap().pads[0].clone();
     let groups = pad
         .data::<Log>()
@@ -483,10 +499,12 @@ fn pad_groups_survive_parent_destruction_and_devices_can_be_republished() {
                 buttons: 1,
                 rings: 0,
                 strips: 0,
+                dials: 0,
                 groups: vec![TabletPadGroupDescriptor {
                     buttons: vec![0],
                     rings: vec![],
                     strips: vec![],
+                    dials: vec![],
                     modes: 1,
                 }],
             },

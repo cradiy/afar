@@ -67,7 +67,7 @@ impl State {
         let control = match control {
             TabletPadControl::Ring(index) => AxisControl::Ring(index),
             TabletPadControl::Strip(index) => AxisControl::Strip(index),
-            TabletPadControl::Button(_) => unreachable!("test supplies a pad axis"),
+            _ => unreachable!("test supplies a pad axis"),
         };
         self.pad_axis_index(index, control, position, group_mode, finger, time);
     }
@@ -86,7 +86,7 @@ impl State {
         }
         self.refresh_pads();
         let pad = &mut self.tablets.pads.devices[index];
-        pad.handle.mode(group_mode.0, group_mode.1, time);
+        pad.mode(group_mode.0, group_mode.1, time);
         let axis = match control {
             AxisControl::Ring(i) => &mut pad.rings[i as usize],
             AxisControl::Strip(i) => &mut pad.strips[i as usize],

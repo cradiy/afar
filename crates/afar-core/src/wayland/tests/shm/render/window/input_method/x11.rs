@@ -380,6 +380,7 @@ fn installed_x11_keyboard_models_handoffs_and_cancellation_preserve_native_input
                 let pad = smithay::input::tablet::TabletDescriptor {
                     name: "Handoff tablet pad".into(),
                     usb_id: None,
+                    bus_type: None,
                     syspath: None,
                 };
                 server
@@ -390,11 +391,13 @@ fn installed_x11_keyboard_models_handoffs_and_cancellation_preserve_native_input
                             buttons: 0,
                             rings: 0,
                             strips: 0,
+                            dials: 0,
                             groups: vec![
                                 smithay::wayland::tablet_manager::TabletPadGroupDescriptor {
                                     buttons: vec![],
                                     rings: vec![],
                                     strips: vec![],
+                                    dials: vec![],
                                     modes: 1,
                                 },
                             ],

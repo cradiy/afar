@@ -25,6 +25,7 @@ use smithay::input::tablet::TabletPadControl;
 use super::{InputActivity, Resource, State, WlSurface};
 
 mod axis;
+mod dial;
 mod key;
 use axis::{Axis, AxisControl};
 
@@ -47,6 +48,9 @@ struct Pad {
     buttons: Vec<Button>,
     rings: Vec<Axis>,
     strips: Vec<Axis>,
+    modes: Vec<u32>,
+    dial_groups: Vec<usize>,
+    dial_remainders: Vec<f64>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -65,7 +69,7 @@ impl State {
         std::mem::take(&mut self.tablets.pads.feedback)
     }
 
-    pub(in super::super) fn pad_device_added(&mut self, device: &Device) -> io::Result<()> {
+    pub(in super::super) fn tablet_device_added(&mut self, device: &Device) -> io::Result<()> {
         if device.has_capability(DeviceCapability::TabletTool)
             && !self
                 .tablets
@@ -74,10 +78,9 @@ impl State {
                 .iter()
                 .any(|(known, _)| known == device)
         {
-            self.tablets
-                .pads
-                .tablets
-                .push((device.clone(), TabletDescriptor::from(device)));
+            let descriptor = super::native_descriptor(device);
+            self.add_tablet(descriptor.clone());
+            self.tablets.pads.tablets.push((device.clone(), descriptor));
         }
         if device.has_capability(DeviceCapability::TabletPad)
             && !self
@@ -95,6 +98,10 @@ impl State {
                 u32::try_from(device.tablet_pad_number_of_rings()).map_err(io::Error::other)?;
             let strips =
                 u32::try_from(device.tablet_pad_number_of_strips()).map_err(io::Error::other)?;
+            let dials = u32::try_from(smithay::backend::libinput::tablet_pad_number_of_dials(
+                device,
+            ))
+            .map_err(io::Error::other)?;
             let mut groups = Vec::new();
             for index in 0..group_count {
                 let group = device
@@ -110,16 +117,18 @@ impl State {
                     strips: (0..strips)
                         .filter(|strip| group.has_strip(*strip))
                         .collect(),
+                    dials: (0..dials).filter(|dial| group.has_dial(*dial)).collect(),
                     modes: group.number_of_modes(),
                 });
             }
-            let identity = TabletDescriptor::from(device);
+            let identity = super::native_descriptor(device);
             self.add_pad(
                 identity,
                 TabletPadDescriptor {
                     buttons: count,
                     rings,
                     strips,
+                    dials,
                     groups,
                 },
                 None,
@@ -129,8 +138,7 @@ impl State {
             pad.device = Some(device.clone());
             for index in 0..group_count {
                 let group = device.tablet_pad_mode_group(index).unwrap();
-                pad.handle
-                    .mode(index as usize, group.mode(), InputTime::now());
+                pad.mode(index as usize, group.mode(), InputTime::now());
             }
         }
         self.resolve_pad_tablets();
@@ -138,7 +146,17 @@ impl State {
         Ok(())
     }
 
-    pub(in super::super) fn pad_device_removed(&mut self, device: &Device) {
+    pub(in super::super) fn tablet_device_removed(&mut self, device: &Device) {
+        if let Some(index) = self
+            .tablets
+            .pads
+            .tablets
+            .iter()
+            .position(|(known, _)| known == device)
+        {
+            let (_, descriptor) = self.tablets.pads.tablets.swap_remove(index);
+            self.remove_tablet(&descriptor);
+        }
         if let Some(index) = self
             .tablets
             .pads
@@ -149,12 +167,16 @@ impl State {
             let identity = self.tablets.pads.devices[index].identity.clone();
             self.remove_pad(&identity);
         }
+        self.resolve_pad_tablets();
+        self.refresh_pads();
+    }
+
+    pub(in super::super) fn native_tablet(&self, device: &Device) -> Option<&TabletDescriptor> {
         self.tablets
             .pads
             .tablets
-            .retain(|(tablet, _)| tablet != device);
-        self.resolve_pad_tablets();
-        self.refresh_pads();
+            .iter()
+            .find_map(|(known, descriptor)| (known == device).then_some(descriptor))
     }
 
     fn resolve_pad_tablets(&mut self) {
@@ -176,6 +198,14 @@ impl State {
         descriptor: TabletPadDescriptor,
         tablet: Option<TabletDescriptor>,
     ) -> Result<(), InvalidTabletPadDescriptor> {
+        let modes = vec![0; descriptor.groups.len()];
+        let mut dial_groups: Vec<_> = descriptor
+            .groups
+            .iter()
+            .enumerate()
+            .flat_map(|(group, info)| info.dials.iter().map(move |dial| (*dial, group)))
+            .collect();
+        let dials = descriptor.dials as usize;
         let count = descriptor.buttons as usize;
         let rings = descriptor.rings as usize;
         let strips = descriptor.strips as usize;
@@ -188,6 +218,8 @@ impl State {
             self.seat
                 .tablet_seat()
                 .add_wp_pad(&self.tablets.display, &identity, descriptor)?;
+        dial_groups.sort_unstable_by_key(|(dial, _)| *dial);
+        let dial_groups = dial_groups.into_iter().map(|(_, group)| group).collect();
         let mut buttons = vec![Button::Reserved; count];
         for button in enabled {
             buttons[button as usize] = Button::Up;
@@ -203,6 +235,9 @@ impl State {
             buttons,
             rings: vec![Axis::Idle; rings],
             strips: vec![Axis::Idle; strips],
+            modes,
+            dial_groups,
+            dial_remainders: vec![0.0; dials],
         });
         Ok(())
     }
@@ -273,6 +308,13 @@ impl State {
                     InputTime::from_micros(event.time_usec()),
                 );
             }
+            TabletPadEvent::Dial(event) => self.pad_dial_index(
+                index,
+                event.number(),
+                event.dial_v120(),
+                (event.mode_group().index() as usize, event.mode()),
+                InputTime::from_micros(event.time_usec()),
+            ),
             TabletPadEvent::Key(event) => self.pad_key_index(
                 index,
                 Keycode::new(event.key() + 8),
@@ -317,7 +359,7 @@ impl State {
         }
         self.refresh_pads();
         let pad = &mut self.tablets.pads.devices[index];
-        pad.handle.mode(group, mode, time);
+        pad.mode(group, mode, time);
         let held = &mut pad.buttons[button as usize];
         if *held == Button::Reserved {
             return;
@@ -378,6 +420,11 @@ impl State {
                 .filter(|surface| self.pad_target_eligible(surface))
                 .cloned();
             let target = target.zip(tablet);
+            if self.tablets.pads.devices[index].target
+                != target.as_ref().map(|(surface, _)| surface.clone())
+            {
+                self.tablets.pads.devices[index].dial_remainders.fill(0.0);
+            }
             self.tablets.pads.devices[index].target =
                 target.as_ref().map(|(surface, _)| surface.clone());
             self.tablets.pads.devices[index]
@@ -396,6 +443,7 @@ impl State {
             }
         }
         pad.stop_axes();
+        pad.dial_remainders.fill(0.0);
         pad.target = None;
         pad.handle.focus(None, InputTime::now());
     }

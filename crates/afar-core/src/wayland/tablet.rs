@@ -1,3 +1,4 @@
+use smithay::backend::libinput::tablet_descriptor as native_descriptor;
 use std::borrow::Cow;
 
 use smithay::{

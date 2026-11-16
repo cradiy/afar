@@ -9,10 +9,7 @@ use smithay::{
         },
         libinput::LibinputInputBackend,
     },
-    input::{
-        pointer::RelativeMotionEvent,
-        tablet::{TabletDescriptor, tool::AxisFrame},
-    },
+    input::{pointer::RelativeMotionEvent, tablet::tool::AxisFrame},
     reexports::input::{DeviceCapability, event::touch::TouchEventSlot},
     utils::{Logical, Point},
 };
@@ -36,19 +33,6 @@ impl WaylandServer {
         F: FnOnce(&mut Self, u32, InputTime) -> bool,
         T: FnOnce(&mut Self, Point<f64, Logical>),
     {
-        match event {
-            InputEvent::DeviceAdded { device }
-                if device.has_capability(DeviceCapability::TabletTool) =>
-            {
-                self.state.add_tablet(TabletDescriptor::from(device));
-            }
-            InputEvent::DeviceRemoved { device }
-                if device.has_capability(DeviceCapability::TabletTool) =>
-            {
-                self.state.remove_tablet(&TabletDescriptor::from(device))
-            }
-            _ => (),
-        }
         match event {
             InputEvent::DeviceAdded { device }
                 if device.has_capability(DeviceCapability::Touch) =>
@@ -75,11 +59,11 @@ impl WaylandServer {
         }
         match event {
             InputEvent::DeviceAdded { device } => {
-                if let Err(error) = self.state.pad_device_added(device) {
+                if let Err(error) = self.state.tablet_device_added(device) {
                     log::error!("Cannot publish tablet pad {:?}: {error}", device.name());
                 }
             }
-            InputEvent::DeviceRemoved { device } => self.state.pad_device_removed(device),
+            InputEvent::DeviceRemoved { device } => self.state.tablet_device_removed(device),
             _ => (),
         }
         if self.state.input_activity != InputActivity::Enabled {
@@ -190,8 +174,13 @@ impl WaylandServer {
                             )
                                 .into(),
                         );
+                        let descriptor = self
+                            .state
+                            .native_tablet(&event.device())
+                            .expect("libinput adds a tablet before proximity")
+                            .clone();
                         self.state.tablet_proximity_in(
-                            &TabletDescriptor::from(&event.device()),
+                            &descriptor,
                             &event.tool(),
                             location,
                             tablet_axes(event),

@@ -18,6 +18,7 @@ mod pad;
 #[derive(Default)]
 pub(super) struct Globals {
     manager: Option<Manager>,
+    version: u32,
     tablets: Vec<Tablet>,
     pub tools: Vec<Tool>,
     pads: Vec<pad::Pad>,
@@ -43,8 +44,9 @@ impl Dispatch<wl_registry::WlRegistry, Global> for Probe {
         } = event
             && interface == "zwp_tablet_manager_v2"
         {
-            assert_eq!(version, 1);
-            let manager: Manager = registry.bind(name, version, qh, ());
+            assert_eq!(version, 2);
+            let requested = global.lock().unwrap().version;
+            let manager: Manager = registry.bind(name, requested, qh, ());
             global.lock().unwrap().manager = Some(manager);
         }
     }
@@ -95,7 +97,12 @@ impl Dispatch<Tool, ToolLog> for Probe {
 }
 
 pub(super) fn bind(client: &mut TestClient, server: &mut WaylandServer) -> Global {
+    bind_version(client, server, 1)
+}
+
+fn bind_version(client: &mut TestClient, server: &mut WaylandServer, version: u32) -> Global {
     let global = Global::default();
+    global.lock().unwrap().version = version;
     client
         .connection
         .display()
@@ -120,6 +127,7 @@ pub(super) fn tablet() -> TabletDescriptor {
     TabletDescriptor {
         name: "Test drawing tablet".into(),
         usb_id: Some((0x1234, 0x5678)),
+        bus_type: Some(5),
         syspath: None,
     }
 }
