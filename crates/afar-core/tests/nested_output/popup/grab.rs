@@ -175,6 +175,7 @@ pub(super) fn check(
         .server()
         .scene_render_elements(
             runtime.output.renderer(),
+            None,
             (location.0, location.1 + 1).into(),
             1.0.into(),
         )
@@ -189,7 +190,7 @@ pub(super) fn check(
     let scene = dispatcher
         .as_source_ref()
         .server()
-        .scene_render_elements(runtime.output.renderer(), (0, 0).into(), scale)
+        .scene_render_elements(runtime.output.renderer(), None, (0, 0).into(), scale)
         .unwrap();
     if runtime.schedule.request_update() {
         runtime.output.window().request_redraw();

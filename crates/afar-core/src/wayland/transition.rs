@@ -152,6 +152,7 @@ impl Visual {
 
 pub(super) struct Closing {
     pub below: Option<WindowId>,
+    pub output: Option<smithay::output::WeakOutput>,
     visual: Visual,
     pub fade: Fade,
 }
@@ -622,6 +623,10 @@ impl State {
         }
         self.closing.push(Closing {
             below,
+            output: window
+                .output
+                .as_ref()
+                .map(smithay::output::Output::downgrade),
             visual,
             fade: Fade::default(),
         });

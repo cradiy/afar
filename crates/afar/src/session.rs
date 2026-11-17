@@ -599,8 +599,12 @@ impl Session {
         if animating {
             let _ = self.schedule.request_update();
         }
-        let mut elements =
-            server.scene_render_elements(self.output.renderer(), (0, 0).into(), scale)?;
+        let mut elements = server.scene_render_elements(
+            self.output.renderer(),
+            Some(&identity),
+            (0, 0).into(),
+            scale,
+        )?;
         let clear = Color32F::new(0.055, 0.06, 0.07, 1.);
         let cursor = if server.capture_cursor_active() {
             let (cursor, next) = self

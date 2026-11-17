@@ -141,7 +141,7 @@ fn icon_pixels(
     let elements = dispatcher
         .as_source_ref()
         .server()
-        .scene_render_elements(runtime.output.renderer(), origin, 1.0.into())
+        .scene_render_elements(runtime.output.renderer(), None, origin, 1.0.into())
         .unwrap();
     check_gpu_pixels(runtime.output.renderer(), &elements, [0xff00ff00; 4]);
 }

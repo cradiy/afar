@@ -4,6 +4,8 @@ use wayland_client::protocol::wl_region;
 
 use super::*;
 
+mod multi_output;
+
 delegate_noop!(Probe: wl_region::WlRegion);
 
 const RED: u32 = 0xffff0000;
@@ -69,8 +71,20 @@ impl Canvas {
         bool,
         smithay::backend::renderer::element::RenderElementStates,
     ) {
+        self.render_on(server, None)
+    }
+
+    pub(super) fn render_on(
+        &mut self,
+        server: &WaylandServer,
+        output: Option<&smithay::output::WeakOutput>,
+    ) -> (
+        Vec<u32>,
+        bool,
+        smithay::backend::renderer::element::RenderElementStates,
+    ) {
         let elements = server
-            .scene_render_elements(&mut self.renderer, self.origin, self.scale)
+            .scene_render_elements(&mut self.renderer, output, self.origin, self.scale)
             .unwrap();
         let mut target = self.renderer.bind(&mut self.image).unwrap();
         let result = self

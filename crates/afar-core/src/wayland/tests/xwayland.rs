@@ -508,7 +508,7 @@ fn scene_pixel(
     let size = server.output_configuration().unwrap().size;
     let buffer_size = (size.w, size.h).into();
     let elements = server
-        .scene_render_elements(renderer, (0, 0).into(), 1.0.into())
+        .scene_render_elements(renderer, None, (0, 0).into(), 1.0.into())
         .unwrap();
     let mut image = renderer
         .create_buffer(Fourcc::Argb8888, buffer_size)

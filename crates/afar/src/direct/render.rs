@@ -43,7 +43,13 @@ impl Session {
             .as_mut()
             .unwrap()
             .prepare(server, device.renderer())?;
-        let frame = device.render(id, server, Color32F::new(0.055, 0.06, 0.07, 1.), cursor)?;
+        let frame = device.render(
+            id,
+            Some(&output),
+            server,
+            Color32F::new(0.055, 0.06, 0.07, 1.),
+            cursor,
+        )?;
         server.flush()?;
         let Some(frame) = frame else {
             return Ok(());

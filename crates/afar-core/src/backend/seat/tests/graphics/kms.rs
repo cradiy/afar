@@ -197,6 +197,7 @@ fn attachment_validates_device_identity_and_retires_graphics_before_returning_th
                 .device_mut()
                 .render(
                     &id,
+                    server.output_identity().as_ref(),
                     &mut server,
                     Color32F::new(1., 0., 0., 1.),
                     Default::default(),

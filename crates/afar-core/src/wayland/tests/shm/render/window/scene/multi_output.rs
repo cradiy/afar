@@ -1,0 +1,185 @@
+use super::super::{layer::Shell, output};
+use super::*;
+use smithay::output::WeakOutput;
+use wayland_protocols_wlr::layer_shell::v1::client::{
+    zwlr_layer_shell_v1::Layer,
+    zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity},
+};
+
+fn heads(server: &mut WaylandServer) -> (WeakOutput, WeakOutput) {
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            size: (60, 40).into(),
+            location: (-60, 10).into(),
+            scale: 1.,
+            refresh_millihertz: 60_000,
+        },
+    );
+    let first = server.output_identity().unwrap();
+    let second = output::additional(
+        server,
+        "DP-1",
+        OutputConfiguration {
+            size: (120, 80).into(),
+            location: (10, 10).into(),
+            scale: 2.,
+            refresh_millihertz: 144_000,
+        },
+    );
+    (first, second)
+}
+
+fn mode(client: &mut TestClient, server: &mut WaylandServer, native: &Native, fullscreen: bool) {
+    if fullscreen {
+        native.top.set_fullscreen(None);
+    } else {
+        native.top.unset_fullscreen();
+    }
+    client.sync(server);
+    native
+        .xdg
+        .ack_configure(*native.events.lock().unwrap().serials.last().unwrap());
+    native.surface.commit();
+    client.sync(server);
+}
+
+#[test]
+fn per_output_fullscreen_and_layers_keep_pixels_input_and_idle_damage_independent_of_focus() {
+    let mut server = WaylandServer::new().unwrap();
+    let (first, second) = heads(&mut server);
+    let mut client = TestClient::connect(&mut server);
+    let left = Native::new(&client);
+    let red = solid(&client, (60, 40), RED);
+    left.map(&mut client, &mut server, &red);
+    let left_id = left.id(&server, &client);
+    server.place_window(&left_id, (-60, 10).into());
+    server.state.outputs.focus(&second);
+    let right = Native::new(&client);
+    let green = solid(&client, (60, 40), GREEN);
+    right.map(&mut client, &mut server, &green);
+    let right_id = right.id(&server, &client);
+    server.place_window(&right_id, (10, 10).into());
+    let mut shell = Shell::new(&mut server);
+    let anchor = Anchor::Top | Anchor::Left | Anchor::Right;
+    server.state.outputs.focus(&first);
+    let left_panel = shell.layer(Layer::Top, (0, 4), anchor, -1, KeyboardInteractivity::None);
+    let _blue = left_panel.map(&mut shell, &mut server, (60, 4), BLUE);
+    server.state.outputs.focus(&second);
+    let right_panel = shell.layer(Layer::Top, (0, 4), anchor, -1, KeyboardInteractivity::None);
+    let _yellow = right_panel.map(&mut shell, &mut server, (60, 4), 0xffffff00);
+    mode(&mut client, &mut server, &left, true);
+
+    let mut left_canvas = Canvas::new((60, 40), (-60, 10), 1.);
+    let mut right_canvas = Canvas::new((120, 80), (10, 10), 2.);
+    for focus in [&first, &second] {
+        server.state.outputs.focus(focus);
+        assert_eq!(left_canvas.render_on(&server, Some(&first)).0, [RED; 2400]);
+        let pixels = right_canvas.render_on(&server, Some(&second)).0;
+        assert_eq!(pixels[..8 * 120], [0xffffff00; 8 * 120]);
+        assert_eq!(pixels[8 * 120..], [GREEN; 72 * 120]);
+        assert_eq!(
+            server.window_under((-59., 11.).into()).unwrap().window,
+            left_id
+        );
+        assert_eq!(
+            server
+                .state
+                .surface_under((11., 11.).into())
+                .unwrap()
+                .surface
+                .id(),
+            shell
+                .client
+                .server_surface(&server, &right_panel.surface)
+                .id()
+        );
+    }
+    mode(&mut client, &mut server, &right, true);
+    assert_eq!(
+        right_canvas.render_on(&server, Some(&second)).0,
+        [GREEN; 9600]
+    );
+    mode(&mut client, &mut server, &left, false);
+    let pixels = left_canvas.render_on(&server, Some(&first)).0;
+    assert_eq!(pixels[..4 * 60], [BLUE; 4 * 60]);
+    assert_eq!(pixels[4 * 60..], [RED; 36 * 60]);
+    assert_eq!(
+        right_canvas.render_on(&server, Some(&second)).0,
+        [GREEN; 9600]
+    );
+    assert!(!left_canvas.render_on(&server, Some(&first)).1);
+    assert!(!right_canvas.render_on(&server, Some(&second)).1);
+}
+
+#[test]
+fn per_output_appearance_and_closing_images_survive_rendering_another_head() {
+    let mut server = WaylandServer::new().unwrap();
+    let (first, second) = heads(&mut server);
+    server.set_appearance(Appearance {
+        corner_radius: 4,
+        focus_width: 2,
+        focus_color: [1.; 4],
+    });
+    let mut client = TestClient::connect(&mut server);
+    let left = Native::new(&client);
+    let red = solid(&client, (20, 20), RED);
+    left.map(&mut client, &mut server, &red);
+    let left_id = left.id(&server, &client);
+    server.place_window(&left_id, (-50, 20).into());
+    server.state.outputs.focus(&second);
+    let right = Native::new(&client);
+    let green = solid(&client, (20, 20), GREEN);
+    right.map(&mut client, &mut server, &green);
+    server.place_window(&right.id(&server, &client), (20, 20).into());
+    server.enable_motion();
+    server.set_keyboard_focus(Some(&left_id));
+    server.state.outputs.focus(&second);
+    let mut left_canvas = Canvas::new((60, 40), (-60, 10), 1.);
+    let mut right_canvas = Canvas::new((120, 80), (10, 10), 2.);
+    let pixels = left_canvas.render_on(&server, Some(&first)).0;
+    assert_eq!(pixels[8 * 60 + 20], WHITE);
+    assert_eq!(pixels[8 * 60 + 8], BLACK);
+    assert_eq!(pixels[20 * 60 + 20], RED);
+    let pixels = right_canvas.render_on(&server, Some(&second)).0;
+    assert_eq!(pixels[40 * 120 + 40], GREEN);
+    assert!(!pixels.contains(&RED));
+    client
+        .probe
+        .system_bell
+        .as_ref()
+        .unwrap()
+        .ring(Some(&left.surface));
+    client.sync(&mut server);
+    let pulse = left_canvas.render_on(&server, Some(&first)).0;
+    assert_ne!(pulse[20 * 60 + 11], RED);
+    assert_eq!(
+        right_canvas.render_on(&server, Some(&second)).0[40 * 120 + 40],
+        GREEN
+    );
+    server.advance_motion(Instant::now() + Duration::from_secs(1));
+    left_canvas.render_on(&server, Some(&first));
+    assert!(server.window_under((-49.5, 20.5).into()).is_none());
+    assert_eq!(
+        server.window_under((-40., 30.).into()).unwrap().window,
+        left_id
+    );
+    left.destroy();
+    client.sync(&mut server);
+    assert_eq!(
+        left_canvas.render_on(&server, Some(&first)).0[20 * 60 + 20],
+        RED
+    );
+    assert_eq!(
+        right_canvas.render_on(&server, Some(&second)).0[40 * 120 + 40],
+        GREEN
+    );
+    let start = Instant::now();
+    assert!(server.advance_motion(start));
+    assert!(!server.advance_motion(start + Duration::from_secs(2)));
+    assert_eq!(
+        left_canvas.render_on(&server, Some(&first)).0,
+        [BLACK; 2400]
+    );
+    assert!(!left_canvas.render_on(&server, Some(&first)).1);
+}

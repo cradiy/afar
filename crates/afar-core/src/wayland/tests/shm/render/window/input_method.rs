@@ -1131,7 +1131,7 @@ fn persistent_candidate_surface_tracks_new_parents_and_never_reuses_old_frame_ow
     ime.sync(&mut server);
     let mut renderer = PixmanRenderer::new().unwrap();
     let elements = server
-        .scene_render_elements(&mut renderer, (0, 0).into(), 1.0.into())
+        .scene_render_elements(&mut renderer, None, (0, 0).into(), 1.0.into())
         .unwrap();
     let mut target_image = renderer
         .create_buffer(Fourcc::Argb8888, (80, 40).into())

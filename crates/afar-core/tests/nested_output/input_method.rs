@@ -293,6 +293,7 @@ pub(super) fn check(
         .server()
         .scene_render_elements(
             runtime.output.renderer(),
+            None,
             (4, height - 7).into(),
             1.0.into(),
         )
@@ -327,7 +328,7 @@ pub(super) fn check(
     let pixels = dispatcher
         .as_source_ref()
         .server()
-        .scene_render_elements(runtime.output.renderer(), (23, 10).into(), 1.0.into())
+        .scene_render_elements(runtime.output.renderer(), None, (23, 10).into(), 1.0.into())
         .unwrap();
     check_gpu_pixels(runtime.output.renderer(), &pixels, [0xff00ff00; 4]);
     drop(pixels);
@@ -374,7 +375,12 @@ pub(super) fn check(
     let pixels = dispatcher
         .as_source_ref()
         .server()
-        .scene_render_elements(runtime.output.renderer(), popup_origin.into(), 1.0.into())
+        .scene_render_elements(
+            runtime.output.renderer(),
+            None,
+            popup_origin.into(),
+            1.0.into(),
+        )
         .unwrap();
     check_gpu_pixels(runtime.output.renderer(), &pixels, [0xff00ff00; 4]);
     drop(pixels);
@@ -392,7 +398,7 @@ pub(super) fn check(
     let pixels = dispatcher
         .as_source_ref()
         .server()
-        .scene_render_elements(runtime.output.renderer(), (23, 10).into(), 1.0.into())
+        .scene_render_elements(runtime.output.renderer(), None, (23, 10).into(), 1.0.into())
         .unwrap();
     check_gpu_pixels(runtime.output.renderer(), &pixels, [0xff00ff00; 4]);
     drop(pixels);

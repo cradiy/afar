@@ -12,6 +12,7 @@ fn present(
         .device_mut()
         .render(
             id,
+            server.output_identity().as_ref(),
             server,
             Color32F::new(1., 0., 0., 1.),
             Default::default(),
@@ -50,6 +51,7 @@ pub(super) fn cycles(
         .device_mut()
         .render(
             id,
+            server.output_identity().as_ref(),
             server,
             Color32F::new(0., 0., 1., 1.),
             Default::default(),
@@ -103,6 +105,7 @@ pub(super) fn cycles(
             .device_mut()
             .render(
                 id,
+                server.output_identity().as_ref(),
                 server,
                 Color32F::new(1., 0., 0., 1.),
                 Default::default()
@@ -143,6 +146,7 @@ pub(super) fn cycles(
         .device_mut()
         .render(
             id,
+            server.output_identity().as_ref(),
             server,
             Color32F::new(0., 0., 1., 1.),
             Default::default(),
@@ -207,6 +211,7 @@ pub(super) fn cycles(
             .device_mut()
             .render(
                 id,
+                server.output_identity().as_ref(),
                 server,
                 Color32F::new(1., 0., 0., 1.),
                 Default::default()

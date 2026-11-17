@@ -180,14 +180,14 @@ pub(super) fn check(
     let elements = dispatcher
         .as_source_ref()
         .server()
-        .scene_render_elements(runtime.output.renderer(), (0, 0).into(), 1.0.into())
+        .scene_render_elements(runtime.output.renderer(), None, (0, 0).into(), 1.0.into())
         .unwrap();
     check_gpu_pixels(runtime.output.renderer(), &elements, [0xff000000; 4]);
     drop(elements);
     let elements = dispatcher
         .as_source_ref()
         .server()
-        .scene_render_elements(runtime.output.renderer(), location, 1.0.into())
+        .scene_render_elements(runtime.output.renderer(), None, location, 1.0.into())
         .unwrap();
     check_gpu_pixels(runtime.output.renderer(), &elements, [0xff563412; 4]);
     drop(elements);
@@ -195,7 +195,7 @@ pub(super) fn check(
     let elements = dispatcher
         .as_source_ref()
         .server()
-        .scene_render_elements(runtime.output.renderer(), (0, 0).into(), scale)
+        .scene_render_elements(runtime.output.renderer(), None, (0, 0).into(), scale)
         .unwrap();
     if runtime.schedule.request_update() {
         runtime.output.window().request_redraw();

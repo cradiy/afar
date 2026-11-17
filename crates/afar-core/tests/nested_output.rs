@@ -588,7 +588,7 @@ fn compose_callbacks(
     let elements = dispatcher
         .as_source_ref()
         .server()
-        .scene_render_elements(runtime.output.renderer(), (0, 0).into(), scale)
+        .scene_render_elements(runtime.output.renderer(), None, (0, 0).into(), scale)
         .unwrap();
     if runtime.schedule.request_update() {
         runtime.output.window().request_redraw();
@@ -708,7 +708,7 @@ fn main() {
     let id = server.surfaces().next().unwrap().id();
     assert!(server.place_window(&window_id, (0, 0).into()));
     let elements = server
-        .scene_render_elements(runtime.output.renderer(), (0, 0).into(), 1.0.into())
+        .scene_render_elements(runtime.output.renderer(), None, (0, 0).into(), 1.0.into())
         .unwrap();
     check_gpu_pixels(runtime.output.renderer(), &elements, RGBW);
 
@@ -743,7 +743,7 @@ fn main() {
     let elements = retire_scene(&mut event_loop, &mut runtime, first.sync, elements);
     check_gpu_pixels(runtime.output.renderer(), &elements, RGBW);
     let fresh = server
-        .scene_render_elements(runtime.output.renderer(), (0, 0).into(), 1.0.into())
+        .scene_render_elements(runtime.output.renderer(), None, (0, 0).into(), 1.0.into())
         .unwrap();
     let fresh_texture_id = with_renderer_surface_state(server.surface(&id).unwrap(), |state| {
         state.texture(context.clone()).unwrap().tex_id()
@@ -914,7 +914,7 @@ fn main() {
         .clone();
     assert!(server.place_window(&overlay_id, (1, 0).into()));
     let overlay = server
-        .scene_render_elements(runtime.output.renderer(), (0, 0).into(), 1.0.into())
+        .scene_render_elements(runtime.output.renderer(), None, (0, 0).into(), 1.0.into())
         .unwrap();
     check_gpu_pixels(
         runtime.output.renderer(),
@@ -938,7 +938,7 @@ fn main() {
     ));
     assert!(server.raise_window(&window_id));
     let raised = server
-        .scene_render_elements(runtime.output.renderer(), (0, 0).into(), 1.0.into())
+        .scene_render_elements(runtime.output.renderer(), None, (0, 0).into(), 1.0.into())
         .unwrap();
     check_gpu_pixels(runtime.output.renderer(), &raised, RGBW);
     assert_eq!(
@@ -959,7 +959,7 @@ fn main() {
     assert!(server.raise_window(&overlay_id));
     assert!(server.place_window(&overlay_id, (2, 0).into()));
     let moved = server
-        .scene_render_elements(runtime.output.renderer(), (0, 0).into(), 1.0.into())
+        .scene_render_elements(runtime.output.renderer(), None, (0, 0).into(), 1.0.into())
         .unwrap();
     check_gpu_pixels(
         runtime.output.renderer(),
@@ -1038,7 +1038,7 @@ fn main() {
     assert!(server.surface_content(&id).is_none());
     assert_eq!(releases.load(Ordering::Relaxed), 0);
     let empty = server
-        .scene_render_elements(runtime.output.renderer(), (0, 0).into(), 1.0.into())
+        .scene_render_elements(runtime.output.renderer(), None, (0, 0).into(), 1.0.into())
         .unwrap();
     let unmapped = render_scene(&mut runtime, &empty, clear);
     let empty = retire_scene(&mut event_loop, &mut runtime, unmapped.sync, empty);
@@ -1114,7 +1114,7 @@ fn main() {
     let remapped = dispatcher
         .as_source_ref()
         .server()
-        .scene_render_elements(runtime.output.renderer(), (0, 0).into(), 1.0.into())
+        .scene_render_elements(runtime.output.renderer(), None, (0, 0).into(), 1.0.into())
         .unwrap();
     let frame = render_scene(&mut runtime, &remapped, clear);
     let callbacks = dispatcher

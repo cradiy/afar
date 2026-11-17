@@ -20,6 +20,7 @@ use super::appearance::{
     AppearanceRenderer, Ring, RingElement, RoundedSurface, Shape, SurfaceStyle,
 };
 use super::{ObjectId, Resource, State, WaylandServer, Window, WindowId, WlSurface};
+use smithay::output::WeakOutput;
 
 pub enum SceneElement<R: AppearanceRenderer> {
     Surface(WaylandSurfaceRenderElement<R>),
@@ -216,6 +217,7 @@ pub(super) enum SceneNode<'a> {
         buffer: &'a SolidColorBuffer,
         area: Rectangle<f64, Logical>,
         occludes_output: bool,
+        fullscreen_boundary: bool,
         input: bool,
     },
 }
@@ -310,9 +312,11 @@ impl WaylandServer {
     /// logical; scale converts the shared window origin to output physical.
     /// Output rotation belongs to OutputCompositor. Any import failure rejects
     /// the complete snapshot. Elements retain their buffers until dropped.
+    /// Select a registered output for display frames; None imports an offscreen scene.
     pub fn scene_render_elements<R>(
         &self,
         renderer: &mut R,
+        output: Option<&WeakOutput>,
         output_origin: Point<i32, Logical>,
         scale: Scale<f64>,
     ) -> Result<Vec<SceneElement<R>>, R::Error>
@@ -320,12 +324,13 @@ impl WaylandServer {
         R: AppearanceRenderer,
         R::TextureId: Clone + 'static,
     {
-        self.scene_render_elements_with_cursor(renderer, output_origin, scale, true)
+        self.scene_render_elements_with_cursor(renderer, output, output_origin, scale, true)
     }
 
     pub(crate) fn scene_render_elements_with_cursor<R>(
         &self,
         renderer: &mut R,
+        output: Option<&WeakOutput>,
         output_origin: Point<i32, Logical>,
         scale: Scale<f64>,
         cursor: bool,
@@ -334,6 +339,12 @@ impl WaylandServer {
         R: AppearanceRenderer,
         R::TextureId: Clone + 'static,
     {
+        let target = output.map(|identity| {
+            self.state
+                .outputs
+                .get(identity)
+                .expect("render target is a registered output")
+        });
         let mut elements = Vec::new();
         let style = self.state.appearance;
         let programs =
@@ -344,7 +355,7 @@ impl WaylandServer {
             };
         if let Some(ring) =
             self.state
-                .bell_element::<R>(None, programs.as_ref(), output_origin, scale)
+                .bell_element::<R>(None, programs.as_ref(), output_origin, scale, output)
         {
             elements.push(SceneElement::Ring(ring));
         }
@@ -359,7 +370,7 @@ impl WaylandServer {
         } else {
             None
         };
-        let result = self.state.visit_scene_with_cursor(cursor, |node| {
+        let result = self.state.visit_scene_with_cursor(output, cursor, |node| {
             match node {
                 SceneNode::Closing(closing) => {
                     elements.extend(
@@ -382,6 +393,7 @@ impl WaylandServer {
                             programs.as_ref(),
                             output_origin,
                             scale,
+                            output,
                         )
                     {
                         elements.push(SceneElement::Ring(ring));
@@ -404,13 +416,23 @@ impl WaylandServer {
                     };
                     let physical_scale: Scale<f64> =
                         (scale.x * resize.x, scale.y * resize.y).into();
-                    let output = self.state.outputs.focused().map(|output| {
+                    let tree_output = target.or_else(|| {
+                        self.state
+                            .surface_owner(surface)
+                            .and_then(|owner| self.state.scene_owner_output(&owner))
+                    });
+                    let output = tree_output.map(|output| {
                         Rectangle::new(
                             (output.configuration.location - output_origin)
                                 .to_f64()
                                 .to_physical(scale)
                                 .to_i32_round(),
-                            output.configuration.size,
+                            output
+                                .configuration
+                                .bounds()
+                                .size
+                                .to_physical(scale)
+                                .to_i32_round(),
                         )
                     });
                     let mut tree = Vec::new();
@@ -521,7 +543,7 @@ impl WaylandServer {
                                 ring_style,
                             )
                         });
-                        let output = self.state.outputs.focused().map(|output| {
+                        let output = tree_output.map(|output| {
                             let bounds = output.configuration.bounds();
                             Rectangle::new(
                                 (bounds.loc - output_origin.to_f64()).to_physical(scale),
@@ -553,7 +575,10 @@ impl WaylandServer {
                         )
                         .into(),
                     );
-                    if occludes_output {
+                    if occludes_output
+                        && target
+                            .is_some_and(|target| area.contains_rect(target.configuration.bounds()))
+                    {
                         return ControlFlow::Break(Ok(()));
                     }
                 }
@@ -615,7 +640,12 @@ impl State {
         point: Point<f64, Logical>,
         excluded: Option<&WindowId>,
     ) -> Option<SurfaceHit> {
-        self.visit_scene(|node| {
+        let output = self
+            .outputs
+            .iter()
+            .find(|output| output.configuration.bounds().contains(point))
+            .map(|output| output.output.downgrade());
+        self.visit_scene(output.as_ref(), |node| {
             match node {
                 SceneNode::Tree {
                     surface,
@@ -669,13 +699,15 @@ impl State {
 
     pub(super) fn visit_scene<B>(
         &self,
+        output: Option<&WeakOutput>,
         visit: impl FnMut(SceneNode<'_>) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
-        self.visit_scene_with_cursor(true, visit)
+        self.visit_scene_with_cursor(output, true, visit)
     }
 
     fn visit_scene_with_cursor<B>(
         &self,
+        identity: Option<&WeakOutput>,
         cursor: bool,
         mut visit: impl FnMut(SceneNode<'_>) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
@@ -704,6 +736,11 @@ impl State {
         }
         if self.session_lock.active() {
             for (surface, origin) in self.lock_surfaces() {
+                if identity
+                    .is_some_and(|identity| self.lock_surface_output(surface) != Some(identity))
+                {
+                    continue;
+                }
                 visit(SceneNode::Tree {
                     surface: surface.wl_surface(),
                     origin,
@@ -723,7 +760,7 @@ impl State {
                 decorate: false,
             })?;
         }
-        for surface in self.scene_layers(Layer::Overlay) {
+        for surface in self.scene_layers(Layer::Overlay, identity) {
             self.visit_scene_branch(
                 surface.native.wl_surface(),
                 surface.location.unwrap().to_f64(),
@@ -731,19 +768,21 @@ impl State {
                 &mut visit,
             )?;
         }
-        self.visit_top_layers(true, &mut visit)?;
-        let output = self
-            .outputs
-            .focused()
-            .map(|output| output.configuration.bounds());
+        self.visit_top_layers(true, identity, &mut visit)?;
         let passive_top = self
-            .scene_layers(Layer::Top)
+            .scene_layers(Layer::Top, identity)
             .any(|surface| !self.layer_above_fullscreen(surface));
         let mut fullscreen = if passive_top {
             self.windows
                 .values()
                 .filter(|window| {
-                    output.is_some_and(|output| {
+                    identity.is_none_or(|identity| {
+                        window
+                            .output
+                            .as_ref()
+                            .is_some_and(|output| output == identity)
+                    }) && self.window_output(window).is_some_and(|output| {
+                        let output = output.configuration.bounds();
                         window
                             .fullscreen_area(output)
                             .is_some_and(|area| area.overlaps(output))
@@ -755,44 +794,50 @@ impl State {
                 + self
                     .closing
                     .iter()
-                    .filter(|closing| closing.is_fullscreen())
+                    .filter(|closing| {
+                        closing.is_fullscreen()
+                            && identity
+                                .is_none_or(|identity| closing.output.as_ref() == Some(identity))
+                    })
                     .count()
         } else {
             0
         };
         if fullscreen == 0 {
-            self.visit_top_layers(false, &mut visit)?;
+            self.visit_top_layers(false, identity, &mut visit)?;
         }
         if let Some(preview) = &self.move_preview {
             visit(SceneNode::Backdrop {
                 buffer: &preview.buffer,
                 area: preview.geometry.to_f64(),
                 occludes_output: false,
+                fullscreen_boundary: false,
                 input: false,
             })?;
         }
         // Keep the managed stack intact, including raised dialogs. Passive Top
         // layers sit below the lowest visible fullscreen branch; modal and
         // actively focused shell branches remain above it.
-        self.visit_windows(|node| {
+        self.visit_windows(identity, |node| {
             let boundary = match &node {
                 SceneNode::Closing(closing) => closing.is_fullscreen(),
-                SceneNode::Backdrop { area, .. } => {
-                    output.is_some_and(|output| area.overlaps(output))
-                }
+                SceneNode::Backdrop {
+                    fullscreen_boundary,
+                    ..
+                } => *fullscreen_boundary,
                 _ => false,
             };
             visit(node)?;
             if passive_top && boundary {
                 fullscreen -= 1;
                 if fullscreen == 0 {
-                    self.visit_top_layers(false, &mut visit)?;
+                    self.visit_top_layers(false, identity, &mut visit)?;
                 }
             }
             ControlFlow::Continue(())
         })?;
         for layer in [Layer::Bottom, Layer::Background] {
-            for surface in self.scene_layers(layer) {
+            for surface in self.scene_layers(layer, identity) {
                 self.visit_scene_branch(
                     surface.native.wl_surface(),
                     surface.location.unwrap().to_f64(),
@@ -807,10 +852,11 @@ impl State {
     fn visit_top_layers<B>(
         &self,
         above_fullscreen: bool,
+        output: Option<&WeakOutput>,
         visit: &mut impl FnMut(SceneNode<'_>) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
         for surface in self
-            .scene_layers(Layer::Top)
+            .scene_layers(Layer::Top, output)
             .filter(|surface| self.layer_above_fullscreen(surface) == above_fullscreen)
         {
             self.visit_scene_branch(
@@ -825,6 +871,7 @@ impl State {
 
     fn visit_windows<B>(
         &self,
+        output: Option<&WeakOutput>,
         mut visit: impl FnMut(SceneNode<'_>) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
         for window in self.stacked_windows() {
@@ -833,10 +880,20 @@ impl State {
                 .iter()
                 .rev()
                 .filter(|closing| closing.below.as_ref() == Some(&window.id))
+                .filter(|closing| {
+                    output.is_none_or(|identity| closing.output.as_ref() == Some(identity))
+                })
             {
                 visit(SceneNode::Closing(closing))?;
             }
-            if window.is_minimized() {
+            if window.is_minimized()
+                || output.is_some_and(|identity| {
+                    window
+                        .output
+                        .as_ref()
+                        .is_none_or(|output| output != identity)
+                })
+            {
                 continue;
             }
             self.visit_scene_branch(
@@ -855,6 +912,7 @@ impl State {
                     buffer,
                     area,
                     occludes_output: area.contains_rect(output.configuration.bounds()),
+                    fullscreen_boundary: area.overlaps(output.configuration.bounds()),
                     input: true,
                 })?;
             }
@@ -864,6 +922,9 @@ impl State {
             .iter()
             .rev()
             .filter(|closing| closing.below.is_none())
+            .filter(|closing| {
+                output.is_none_or(|identity| closing.output.as_ref() == Some(identity))
+            })
         {
             visit(SceneNode::Closing(closing))?;
         }

@@ -90,7 +90,7 @@ impl WaylandServer {
         let bounds = output
             .and_then(|identity| self.state.outputs.get(identity))
             .map(|output| output.configuration.bounds());
-        let _: std::ops::ControlFlow<()> = self.state.visit_scene(|node| {
+        let _: std::ops::ControlFlow<()> = self.state.visit_scene(output, |node| {
             match node {
                 super::scene::SceneNode::Tree { surface, .. } => capture(surface),
                 super::scene::SceneNode::Backdrop {

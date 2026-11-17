@@ -532,7 +532,7 @@ fn hidden_cursor_callbacks_stay_queued_and_old_scene_buffers_retire_independentl
     let cursor_id = client.server_surface(&server, &cursor).id();
     let mut renderer = PixmanRenderer::new().unwrap();
     let elements = server
-        .scene_render_elements(&mut renderer, (0, 0).into(), 1.0.into())
+        .scene_render_elements(&mut renderer, None, (0, 0).into(), 1.0.into())
         .unwrap();
     let mut image = renderer
         .create_buffer(Fourcc::Argb8888, (3, 1).into())

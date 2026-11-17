@@ -439,7 +439,7 @@ fn fullscreen_blocks_lower_pixels_input_holes_and_callbacks_without_reordering_g
     assert!(server.window_under((3.5, 2.5).into()).is_none());
     let mut renderer = PixmanRenderer::new().unwrap();
     let elements = server
-        .scene_render_elements(&mut renderer, (0, 0).into(), 1.0.into())
+        .scene_render_elements(&mut renderer, None, (0, 0).into(), 1.0.into())
         .unwrap();
     let mut image = renderer
         .create_buffer(Fourcc::Argb8888, (8, 6).into())
@@ -503,7 +503,7 @@ fn fullscreen_blocks_lower_pixels_input_holes_and_callbacks_without_reordering_g
         below_id
     );
     let shifted = server
-        .scene_render_elements(&mut renderer, (0, 0).into(), 1.0.into())
+        .scene_render_elements(&mut renderer, None, (0, 0).into(), 1.0.into())
         .unwrap();
     let mut target = renderer.bind(&mut image).unwrap();
     let result = compositor
@@ -552,7 +552,7 @@ fn fullscreen_blocks_lower_pixels_input_holes_and_callbacks_without_reordering_g
         transform: Transform::Normal,
     });
     let expanded = server
-        .scene_render_elements(&mut renderer, (0, 0).into(), 1.0.into())
+        .scene_render_elements(&mut renderer, None, (0, 0).into(), 1.0.into())
         .unwrap();
     let result = expanded_output
         .render(
@@ -580,7 +580,7 @@ fn fullscreen_blocks_lower_pixels_input_holes_and_callbacks_without_reordering_g
     let serial = latest(&native).0;
     let _restored = commit(&native, &mut client, &mut server, serial, (4, 3));
     let elements = server
-        .scene_render_elements(&mut renderer, (0, 0).into(), 1.0.into())
+        .scene_render_elements(&mut renderer, None, (0, 0).into(), 1.0.into())
         .unwrap();
     let mut target = renderer.bind(&mut image).unwrap();
     let result = compositor

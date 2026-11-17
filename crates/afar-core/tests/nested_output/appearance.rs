@@ -54,7 +54,7 @@ fn draw(
     age: usize,
 ) -> (Vec<u8>, bool) {
     let elements = server
-        .scene_render_elements(renderer, (3, 5).into(), scale.into())
+        .scene_render_elements(renderer, None, (3, 5).into(), scale.into())
         .unwrap();
     let mut target = renderer.bind(image).unwrap();
     let result = output
@@ -201,7 +201,7 @@ pub(super) fn check(renderer: &mut GlesRenderer) {
     first.commit();
     client.sync(&mut server);
     let elements = server
-        .scene_render_elements(renderer, (3, 5).into(), 1.0.into())
+        .scene_render_elements(renderer, None, (3, 5).into(), 1.0.into())
         .unwrap();
     let body = elements
         .iter()
@@ -222,7 +222,7 @@ pub(super) fn check(renderer: &mut GlesRenderer) {
     first.commit();
     client.sync(&mut server);
     let elements = server
-        .scene_render_elements(renderer, (3, 5).into(), 1.0.into())
+        .scene_render_elements(renderer, None, (3, 5).into(), 1.0.into())
         .unwrap();
     let body = elements
         .iter()

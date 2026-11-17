@@ -132,7 +132,7 @@ fn pixels(
     let elements = dispatcher
         .as_source_ref()
         .server()
-        .scene_render_elements(runtime.output.renderer(), origin.into(), 1.0.into())
+        .scene_render_elements(runtime.output.renderer(), None, origin.into(), 1.0.into())
         .unwrap();
     check_gpu_pixels_with_clear(
         runtime.output.renderer(),

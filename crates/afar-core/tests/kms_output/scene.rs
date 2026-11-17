@@ -255,10 +255,12 @@ fn draw(
     graphics: &mut DeviceRenderer,
     wayland: &Dispatcher<'static, WaylandSource, Observed>,
 ) -> DirectFrame {
+    let identity = wayland.as_source_ref().server().output_identity();
     output
         .render(
             kms.as_source_ref().device(),
             graphics,
+            identity.as_ref(),
             wayland.as_source_mut().server_mut(),
             Color32F::new(0., 0., 0., 1.),
             Default::default(),
@@ -330,20 +332,23 @@ fn native_scene_callbacks_follow_kms_and_gpu_resources_survive_unmap_and_session
         size: selected.size,
         refresh_millihertz: selected.refresh,
         scale: 1.0,
-        location: (0, 0).into(),
+        location: (-40, 11).into(),
     };
     assert!(server.publish_output(description.clone(), configuration));
     let mut client = NativeClient::new(&mut server);
     let wayland = Dispatcher::new(
         WaylandSource::new(server).unwrap(),
-        |_, server, _: &mut Observed| {
+        move |_, server, _: &mut Observed| {
             let unplaced: Vec<_> = server
                 .windows()
                 .filter(|window| window.is_mapped() && window.location().is_none())
                 .map(|window| window.id().clone())
                 .collect();
             for id in unplaced {
-                server.place_window(&id, (17, 23).into());
+                server.place_window(
+                    &id,
+                    configuration.location + smithay::utils::Point::from((17, 23)),
+                );
             }
             Ok(smithay::reexports::calloop::PostAction::Continue)
         },

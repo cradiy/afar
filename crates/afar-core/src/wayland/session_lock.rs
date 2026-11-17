@@ -206,6 +206,21 @@ impl WaylandServer {
 }
 
 impl State {
+    pub(super) fn lock_surface_output(&self, surface: &LockSurface) -> Option<&WeakOutput> {
+        self.session_lock
+            .session
+            .as_ref()?
+            .outputs
+            .iter()
+            .find_map(|output| {
+                (output
+                    .surface
+                    .as_ref()
+                    .is_some_and(|current| current.wl_surface() == surface.wl_surface()))
+                .then_some(&output.identity)
+            })
+    }
+
     pub(super) fn retire_lock_output(
         &mut self,
         identity: WeakOutput,

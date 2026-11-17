@@ -246,6 +246,7 @@ impl DirectDevice {
     pub fn render(
         &mut self,
         id: &KmsOutputId,
+        identity: Option<&smithay::output::WeakOutput>,
         server: &mut WaylandServer,
         clear: Color32F,
         cursor: super::CursorElements,
@@ -255,7 +256,14 @@ impl DirectDevice {
             .get_mut(id)
             .ok_or(DirectDeviceError::Kms(KmsError::UnknownOutput))?;
         output
-            .render(&self.kms, &mut self.graphics, server, clear, cursor)
+            .render(
+                &self.kms,
+                &mut self.graphics,
+                identity,
+                server,
+                clear,
+                cursor,
+            )
             .map_err(DirectDeviceError::Output)
     }
 

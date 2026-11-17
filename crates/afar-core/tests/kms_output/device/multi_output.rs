@@ -11,7 +11,7 @@ fn render(
     let device = source.device_mut();
     let _ = device.request_update(id);
     device
-        .render(id, server, color, Default::default())
+        .render(id, None, server, color, Default::default())
         .unwrap()
         .expect("this output must independently admit a frame")
 }
@@ -181,7 +181,7 @@ fn two_outputs_route_concurrent_frames_and_retire_independently_across_replaceme
         source
             .as_source_mut()
             .device_mut()
-            .render(&ids[0], &mut server, red, Default::default())
+            .render(&ids[0], None, &mut server, red, Default::default())
             .unwrap()
             .is_none()
     );
@@ -355,7 +355,7 @@ fn two_outputs_route_concurrent_frames_and_retire_independently_across_replaceme
             source
                 .as_source_mut()
                 .device_mut()
-                .render(id, &mut server, red, Default::default())
+                .render(id, None, &mut server, red, Default::default())
                 .unwrap()
                 .is_none()
         );

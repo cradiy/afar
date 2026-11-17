@@ -304,7 +304,7 @@ fn screencopy_damage_waits_on_an_idle_scene_and_accumulates_changes_during_readb
     let mut renderer = PixmanRenderer::new().unwrap();
     let observe = |server: &mut WaylandServer, renderer: &mut PixmanRenderer| {
         let elements = server
-            .scene_render_elements(renderer, (30, 20).into(), 1.0.into())
+            .scene_render_elements(renderer, None, (30, 20).into(), 1.0.into())
             .unwrap();
         server.update_capture_damage(&elements, Color32F::new(0., 0., 0., 1.));
     };

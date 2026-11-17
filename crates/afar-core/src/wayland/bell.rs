@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 use smithay::{
     backend::renderer::{element::Id, utils::CommitCounter},
+    output::WeakOutput,
     reexports::wayland_server::DisplayHandle,
     utils::{Logical, Point, Rectangle, Scale},
     wayland::xdg_system_bell::{XdgSystemBellHandler, XdgSystemBellState},
@@ -21,6 +22,7 @@ pub(super) struct Bell {
 
 struct Flash {
     window: Option<WindowMapping>,
+    output: WeakOutput,
     started: Instant,
     strength: f32,
     id: Id,
@@ -48,15 +50,19 @@ impl State {
     fn bell_bounds(
         &self,
         target: Option<&WindowMapping>,
+        identity: &WeakOutput,
     ) -> Option<(Rectangle<f64, Logical>, u32)> {
         if self.session_lock.active()
             || !self.rendering_active
-            || !self.output_power_enabled()
             || self.input_activity != InputActivity::Enabled
         {
             return None;
         }
-        let output = self.outputs.focused()?.configuration.bounds();
+        let output = self.outputs.get(identity)?;
+        if !output.power.enabled() {
+            return None;
+        }
+        let output = output.configuration.bounds();
         match target {
             None => Some((output, 0)),
             Some(target) => {
@@ -81,12 +87,10 @@ impl State {
     }
 
     pub(super) fn refresh_bell(&mut self) {
-        if self
-            .bell
-            .flash
-            .as_ref()
-            .is_some_and(|flash| self.bell_bounds(flash.window.as_ref()).is_none())
-        {
+        if self.bell.flash.as_ref().is_some_and(|flash| {
+            self.bell_bounds(flash.window.as_ref(), &flash.output)
+                .is_none()
+        }) {
             self.bell.clear();
             self.output_update = true;
         }
@@ -114,12 +118,16 @@ impl State {
         programs: Option<&R::Programs>,
         origin: Point<i32, Logical>,
         scale: Scale<f64>,
+        output: Option<&WeakOutput>,
     ) -> Option<RingElement<R>> {
         let flash = self.bell.flash.as_ref()?;
         if flash.window.as_ref().map(WindowMapping::id) != window {
             return None;
         }
-        let (rect, radius) = self.bell_bounds(flash.window.as_ref())?;
+        if output.is_some_and(|output| *output != flash.output) {
+            return None;
+        }
+        let (rect, radius) = self.bell_bounds(flash.window.as_ref(), &flash.output)?;
         // Keep the pulse inside its target, including fullscreen/output edges.
         let width = 3f64.min(rect.size.w / 4.).min(rect.size.h / 4.);
         let mut shape = Shape::new(rect, radius, origin, scale);
@@ -135,7 +143,12 @@ impl State {
             width,
             color: [strength, 0.7 * strength, 0.2 * strength, strength],
         };
-        let output = self.outputs.focused().unwrap().configuration.bounds();
+        let output = self
+            .outputs
+            .get(&flash.output)
+            .unwrap()
+            .configuration
+            .bounds();
         RingElement::new(
             ring,
             programs
@@ -163,7 +176,17 @@ impl XdgSystemBellHandler for State {
             }
             None => None,
         };
-        if self.bell_bounds(window.as_ref()).is_none() {
+        let output = match window.as_ref() {
+            Some(window) => self
+                .window(window.id())
+                .and_then(|window| self.window_output(window)),
+            None => self.outputs.focused(),
+        }
+        .map(|output| output.output.downgrade());
+        let Some(output) = output else {
+            return;
+        };
+        if self.bell_bounds(window.as_ref(), &output).is_none() {
             return;
         }
         self.refresh_bell();
@@ -173,6 +196,7 @@ impl XdgSystemBellHandler for State {
         }
         self.bell.flash = Some(Flash {
             window,
+            output,
             started: Instant::now(),
             strength: 1.,
             id: Id::new(),

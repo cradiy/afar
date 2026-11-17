@@ -185,7 +185,7 @@ fn scene(
     dispatcher
         .as_source_ref()
         .server()
-        .scene_render_elements(runtime.output.renderer(), (17, 19).into(), 1.0.into())
+        .scene_render_elements(runtime.output.renderer(), None, (17, 19).into(), 1.0.into())
         .unwrap()
 }
 

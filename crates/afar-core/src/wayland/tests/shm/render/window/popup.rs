@@ -792,7 +792,7 @@ fn compose_popup(
 ) {
     use crate::composition::{OutputCompositor, OutputGeometry};
     let elements = server
-        .scene_render_elements(renderer, (0, 0).into(), 1.0.into())
+        .scene_render_elements(renderer, None, (0, 0).into(), 1.0.into())
         .unwrap();
     let mut image = renderer
         .create_buffer(Fourcc::Argb8888, (12, 6).into())

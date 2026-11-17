@@ -30,6 +30,7 @@ pub struct CursorElements {
 
 #[derive(Debug)]
 pub enum DirectOutputError {
+    RetiredSceneOutput,
     Output(GbmOutputError),
     Scene(GlesError),
     Kms(KmsError),
@@ -39,6 +40,7 @@ pub enum DirectOutputError {
 impl fmt::Display for DirectOutputError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::RetiredSceneOutput => f.write_str("scene output has been retired"),
             Self::Output(error) => error.fmt(f),
             Self::Scene(error) => write!(f, "scene import failed: {error}"),
             Self::Kms(error) => error.fmt(f),
@@ -49,6 +51,7 @@ impl fmt::Display for DirectOutputError {
 impl std::error::Error for DirectOutputError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::RetiredSceneOutput => None,
             Self::Output(error) => Some(error),
             Self::Scene(error) => Some(error),
             Self::Kms(error) => Some(error),
@@ -165,8 +168,8 @@ enum Phase {
     },
 }
 
-/// Coordinates one output at desktop origin (0, 0). The owner registers GPU
-/// completions and routes KMS events; this object owns admission and callback
+/// Coordinates one physical output and an explicit scene output. The owner
+/// registers GPU completions and routes KMS events; this object owns admission and callback
 /// timing without taking ownership of windows, the device, or the event loop.
 pub struct DirectOutput {
     output: GbmOutput,
@@ -207,14 +210,34 @@ impl DirectOutput {
 
     /// Draw errors with queued GPU work remain in DirectFrame until completion;
     /// gpu_ready reports them after safely retiring their sampled resources.
+    /// None admits outputless scenes before any desktop output has been published.
     pub fn render(
         &mut self,
         kms: &KmsDevice<GbmFrame>,
         graphics: &mut DeviceRenderer,
+        identity: Option<&smithay::output::WeakOutput>,
         server: &mut WaylandServer,
         clear: Color32F,
         cursor: CursorElements,
     ) -> Result<Option<DirectFrame>, DirectOutputError> {
+        let configuration = match identity {
+            Some(identity) => Some(
+                server
+                    .outputs()
+                    .find_map(|(output, configuration)| {
+                        (output == identity).then_some(configuration)
+                    })
+                    .ok_or(DirectOutputError::RetiredSceneOutput)?,
+            ),
+            None => {
+                assert_eq!(
+                    server.outputs().len(),
+                    0,
+                    "a published desktop requires an explicit render target"
+                );
+                None
+            }
+        };
         if !self.schedule.begin_frame() {
             return Ok(None);
         }
@@ -222,7 +245,7 @@ impl DirectOutput {
             matches!(self.phase, Phase::Idle),
             "one admitted scene owns the output"
         );
-        if let Some(configuration) = server.output_configuration() {
+        if let Some(configuration) = configuration {
             assert_eq!(
                 configuration.size, self.geometry.size,
                 "scanout dimensions change through output reconfiguration"
@@ -242,10 +265,11 @@ impl DirectOutput {
             }
         };
         let animating = server.advance_motion(std::time::Instant::now());
-        let power_output = server.output_identity();
+        let power_output = identity.cloned();
         let mut elements = match server.scene_render_elements(
             graphics.renderer(),
-            (0, 0).into(),
+            identity,
+            configuration.map_or((0, 0).into(), |configuration| configuration.location),
             self.geometry.scale,
         ) {
             Ok(elements) => elements,

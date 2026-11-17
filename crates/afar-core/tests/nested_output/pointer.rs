@@ -257,7 +257,7 @@ pub(super) fn check(
     let pixels = dispatcher
         .as_source_ref()
         .server()
-        .scene_render_elements(runtime.output.renderer(), (0, 0).into(), 1.0.into())
+        .scene_render_elements(runtime.output.renderer(), None, (0, 0).into(), 1.0.into())
         .unwrap();
     check_gpu_pixels(
         runtime.output.renderer(),
@@ -268,7 +268,12 @@ pub(super) fn check(
     let scene = dispatcher
         .as_source_ref()
         .server()
-        .scene_render_elements(runtime.output.renderer(), (0, 0).into(), geometry.scale)
+        .scene_render_elements(
+            runtime.output.renderer(),
+            None,
+            (0, 0).into(),
+            geometry.scale,
+        )
         .unwrap();
     if runtime.schedule.request_update() {
         runtime.output.window().request_redraw();
@@ -293,7 +298,12 @@ pub(super) fn check(
     let scene = dispatcher
         .as_source_ref()
         .server()
-        .scene_render_elements(runtime.output.renderer(), (0, 0).into(), geometry.scale)
+        .scene_render_elements(
+            runtime.output.renderer(),
+            None,
+            (0, 0).into(),
+            geometry.scale,
+        )
         .unwrap();
     if runtime.schedule.request_update() {
         runtime.output.window().request_redraw();

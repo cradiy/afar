@@ -5,7 +5,7 @@ use crate::{
 };
 use smithay::{
     backend::renderer::{Texture, gles::GlesTexture},
-    utils::DeviceFd,
+    utils::{DeviceFd, Logical, Point},
     wayland::{background_effect::BackgroundEffectSurfaceCachedState, compositor::with_states},
 };
 use wayland_protocols::ext::background_effect::v1::client::{
@@ -19,6 +19,7 @@ struct Globals {
 }
 type Registry = Arc<Mutex<Globals>>;
 
+mod multi_output;
 mod subsurface;
 
 impl Dispatch<wl_registry::WlRegistry, Registry> for Probe {
@@ -203,9 +204,17 @@ impl Canvas {
         }
     }
     fn submit(&mut self, server: &WaylandServer) -> bool {
+        self.submit_on(server, None, (0, 0).into())
+    }
+    fn submit_on(
+        &mut self,
+        server: &WaylandServer,
+        output: Option<&smithay::output::WeakOutput>,
+        origin: Point<i32, Logical>,
+    ) -> bool {
         let renderer = self.device.renderer();
         let elements = server
-            .scene_render_elements(renderer, (0, 0).into(), self.scale.into())
+            .scene_render_elements(renderer, output, origin, self.scale.into())
             .unwrap();
         let mut target = renderer.bind(&mut self.texture).unwrap();
         let result = self
@@ -223,7 +232,15 @@ impl Canvas {
         result.damage.is_some()
     }
     pub(super) fn draw(&mut self, server: &WaylandServer) -> (Vec<u32>, bool) {
-        let changed = self.submit(server);
+        self.draw_on(server, None, (0, 0).into())
+    }
+    fn draw_on(
+        &mut self,
+        server: &WaylandServer,
+        output: Option<&smithay::output::WeakOutput>,
+        origin: Point<i32, Logical>,
+    ) -> (Vec<u32>, bool) {
+        let changed = self.submit_on(server, output, origin);
         let renderer = self.device.renderer();
         let size = self.texture.size();
         let target = renderer.bind(&mut self.texture).unwrap();

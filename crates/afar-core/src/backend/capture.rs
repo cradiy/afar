@@ -257,6 +257,7 @@ impl OutputCapture {
             server
                 .scene_render_elements_with_cursor(
                     renderer,
+                    server.output_identity().as_ref(),
                     configuration.location,
                     configuration.scale.into(),
                     paint_cursor,

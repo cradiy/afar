@@ -99,18 +99,23 @@ impl State {
             .and_then(|surface| surface.location.map(|location| location.to_f64()))
     }
 
-    pub(super) fn scene_layers(&self, layer: Layer) -> impl Iterator<Item = &Surface> {
+    pub(super) fn scene_layers<'a>(
+        &'a self,
+        layer: Layer,
+        output: Option<&'a smithay::output::WeakOutput>,
+    ) -> impl Iterator<Item = &'a Surface> {
         self.layers.surfaces.iter().rev().filter(move |surface| {
             surface.mapped
                 && !surface.closed
                 && surface.location.is_some()
                 && surface.state().layer == layer
+                && output.is_none_or(|identity| surface.output.as_ref() == Some(identity))
         })
     }
 
     pub(super) fn exclusive_layer(&self) -> Option<&Surface> {
         [Layer::Overlay, Layer::Top].into_iter().find_map(|layer| {
-            self.scene_layers(layer).find(|surface| {
+            self.scene_layers(layer, None).find(|surface| {
                 surface.state().keyboard_interactivity == KeyboardInteractivity::Exclusive
             })
         })

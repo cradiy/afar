@@ -72,7 +72,7 @@ fn pixels(
     let elements = dispatcher
         .as_source_ref()
         .server()
-        .scene_render_elements(renderer, (17, 19).into(), scale.into())
+        .scene_render_elements(renderer, None, (17, 19).into(), scale.into())
         .unwrap();
     let mut texture: GlesTexture = renderer
         .create_buffer(Fourcc::Abgr8888, (8, 8).into())
@@ -264,7 +264,12 @@ pub(super) fn check(
         let elements = dispatcher
             .as_source_ref()
             .server()
-            .scene_render_elements(runtime.output.renderer(), (17, 19).into(), scale.into())
+            .scene_render_elements(
+                runtime.output.renderer(),
+                None,
+                (17, 19).into(),
+                scale.into(),
+            )
             .unwrap();
         let frame = render_scene(runtime, &elements, Color32F::new(0., 0., 0., 1.));
         assert!(
