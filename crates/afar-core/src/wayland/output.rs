@@ -114,6 +114,18 @@ pub(super) struct SceneOutput {
 }
 
 impl SceneOutput {
+    pub(super) fn readback_configuration(&self) -> Option<OutputConfiguration> {
+        if !self.power.enabled() {
+            return None;
+        }
+        self.configuration
+            .size
+            .w
+            .checked_mul(self.configuration.size.h)?
+            .checked_mul(4)?;
+        Some(self.configuration)
+    }
+
     pub(super) fn invalidate_frames(&mut self) {
         self.frame_generation = self
             .frame_generation

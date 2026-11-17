@@ -5,6 +5,7 @@ use wayland_protocols_wlr::screencopy::v1::client::{
 };
 
 pub(super) mod dmabuf;
+mod multi_output;
 
 struct Globals {
     version: u32,
@@ -196,7 +197,11 @@ fn bytes(buffer: &TestBuffer) -> Vec<u8> {
     bytes
 }
 fn complete(server: &mut WaylandServer) {
-    let request = server.take_output_captures().pop().unwrap();
+    let request = server
+        .output_identity()
+        .map_or_else(Vec::new, |identity| server.take_output_captures(&identity))
+        .pop()
+        .unwrap();
     server
         .complete_output_capture(
             request,
@@ -227,7 +232,11 @@ fn screencopy_versions_clip_scaled_regions_copy_pixels_and_outlive_the_manager()
             .unwrap()
             .destroy();
         peer.client.sync(&mut server);
-        let request = server.take_output_captures().pop().unwrap();
+        let request = server
+            .output_identity()
+            .map_or_else(Vec::new, |identity| server.take_output_captures(&identity))
+            .pop()
+            .unwrap();
         assert!(request.paint_cursor());
         let pixels: Vec<u8> = (0u8..192).collect();
         server
@@ -306,7 +315,11 @@ fn screencopy_damage_waits_on_an_idle_scene_and_accumulates_changes_during_readb
         let elements = server
             .scene_render_elements(renderer, None, (30, 20).into(), 1.0.into())
             .unwrap();
-        server.update_capture_damage(&elements, Color32F::new(0., 0., 0., 1.));
+        server.update_capture_damage(
+            &server.output_identity().unwrap(),
+            &elements,
+            Color32F::new(0., 0., 0., 1.),
+        );
     };
     let (first, log) = peer.frame(&mut server, None, false);
     let _buffer = peer.copy(&mut server, &first, &log, true);
@@ -319,16 +332,27 @@ fn screencopy_damage_waits_on_an_idle_scene_and_accumulates_changes_during_readb
     let _buffer = peer.copy(&mut server, &waiting, &waiting_log, true);
     observe(&mut server, &mut renderer);
     assert!(
-        !server.output_capture_pending(),
+        !server
+            .output_identity()
+            .is_some_and(|identity| server.output_capture_pending(&identity)),
         "capture requests must not damage an idle scene"
     );
-    assert!(server.take_output_captures().is_empty());
+    assert!(
+        server
+            .output_identity()
+            .map_or_else(Vec::new, |identity| server.take_output_captures(&identity))
+            .is_empty()
+    );
     let green = scene::solid(&application, (4, 4), 0xff00ff00);
     green.attach(&window.surface);
     window.surface.commit();
     application.sync(&mut server);
     observe(&mut server, &mut renderer);
-    let request = server.take_output_captures().pop().unwrap();
+    let request = server
+        .output_identity()
+        .map_or_else(Vec::new, |identity| server.take_output_captures(&identity))
+        .pop()
+        .unwrap();
     let blue = scene::solid(&application, (4, 4), 0xff0000ff);
     blue.attach(&window.surface);
     window.surface.commit();
@@ -347,7 +371,9 @@ fn screencopy_damage_waits_on_an_idle_scene_and_accumulates_changes_during_readb
     let (next, log) = peer.frame(&mut server, None, false);
     let _buffer = peer.copy(&mut server, &next, &log, true);
     assert!(
-        server.output_capture_pending(),
+        server
+            .output_identity()
+            .is_some_and(|identity| server.output_capture_pending(&identity)),
         "new damage during readback belongs to the next capture"
     );
 }
@@ -360,7 +386,13 @@ fn screencopy_revokes_waiting_and_inflight_buffers_across_output_and_session_cha
             let mut peer = Capturer::new(&mut server, 3);
             let (frame, log) = peer.frame(&mut server, None, false);
             let buffer = peer.copy(&mut server, &frame, &log, true);
-            let request = inflight.then(|| server.take_output_captures().pop().unwrap());
+            let request = inflight.then(|| {
+                server
+                    .output_identity()
+                    .map_or_else(Vec::new, |identity| server.take_output_captures(&identity))
+                    .pop()
+                    .unwrap()
+            });
             match reason {
                 0 => {
                     server.set_rendering_active(false);
@@ -414,7 +446,11 @@ fn screencopy_revokes_waiting_and_inflight_buffers_across_output_and_session_cha
                     .count(),
                 1
             );
-            assert!(!server.output_capture_pending());
+            assert!(
+                !server
+                    .output_identity()
+                    .is_some_and(|identity| server.output_capture_pending(&identity))
+            );
         }
     }
 }
@@ -425,7 +461,11 @@ fn screencopy_cancels_destroyed_and_abandoned_frames_and_bounds_each_clients_pen
     let mut peer = Capturer::new(&mut server, 3);
     let (frame, log) = peer.frame(&mut server, None, false);
     let buffer = peer.copy(&mut server, &frame, &log, false);
-    let request = server.take_output_captures().pop().unwrap();
+    let request = server
+        .output_identity()
+        .map_or_else(Vec::new, |identity| server.take_output_captures(&identity))
+        .pop()
+        .unwrap();
     drop(request);
     peer.client.sync(&mut server);
     assert_eq!(log.lock().unwrap().order.last(), Some(&"failed"));
@@ -434,7 +474,12 @@ fn screencopy_cancels_destroyed_and_abandoned_frames_and_bounds_each_clients_pen
     let _buffer = peer.copy(&mut server, &frame, &log, false);
     frame.destroy();
     peer.client.sync(&mut server);
-    assert!(server.take_output_captures().is_empty());
+    assert!(
+        server
+            .output_identity()
+            .map_or_else(Vec::new, |identity| server.take_output_captures(&identity))
+            .is_empty()
+    );
     let mut frames = Vec::new();
     for _ in 0..64 {
         frames.push(peer.frame(&mut server, None, false).0);
@@ -445,7 +490,11 @@ fn screencopy_cancels_destroyed_and_abandoned_frames_and_bounds_each_clients_pen
     let (_, accepted) = other.frame(&mut server, None, false);
     assert_eq!(accepted.lock().unwrap().layout, Some((8, 6, 32)));
     peer.client.disconnect(&mut server);
-    assert!(!server.output_capture_pending());
+    assert!(
+        !server
+            .output_identity()
+            .is_some_and(|identity| server.output_capture_pending(&identity))
+    );
 }
 
 #[test]

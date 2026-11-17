@@ -218,13 +218,17 @@ fn prepare(
     renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
 ) -> (OutputCapture, SyncPoint) {
     let mut sync = SyncPoint::signaled();
+    let capture_output = server.output_identity().unwrap();
     let capture = OutputCapture::prepare(
         server,
+        &capture_output,
         renderer,
         Color32F::new(0., 0., 0., 1.),
-        None,
-        &[],
-        None,
+        crate::backend::CursorScene {
+            named: None,
+            tablets: &[],
+            image: None,
+        },
         &mut sync,
     )
     .unwrap();
@@ -377,7 +381,11 @@ fn native_export_dmabuf_delivers_fenced_isolated_pixels_metadata_and_optional_cu
             .flat_map(u32::to_ne_bytes)
             .collect::<Vec<_>>()
     );
-    assert!(!server.output_capture_pending());
+    assert!(
+        !server
+            .output_identity()
+            .is_some_and(|identity| server.output_capture_pending(&identity))
+    );
 }
 
 #[test]
@@ -458,7 +466,11 @@ fn native_export_dmabuf_revokes_inflight_frames_without_sending_fds_after_lock_r
             );
         }
         drop(log);
-        assert!(!server.output_capture_pending());
+        assert!(
+            !server
+                .output_identity()
+                .is_some_and(|identity| server.output_capture_pending(&identity))
+        );
         if !matches!(kind, "destroy" | "disconnect") {
             let (_retry, retry) = request(&mut client, &mut server, &globals, false);
             let (capture, sync) = prepare(&mut server, renderer);
@@ -506,11 +518,19 @@ fn native_export_dmabuf_limits_pending_allocations_and_releases_cancelled_or_dis
     );
     client.disconnect(&mut server);
     // Dropping an unsubmitted producer request must terminate, rather than strand, its frame.
-    drop(server.take_output_captures());
+    drop(
+        server
+            .output_identity()
+            .map_or_else(Vec::new, |identity| server.take_output_captures(&identity)),
+    );
     other.sync(&mut server);
     assert_eq!(
         independent.lock().unwrap().cancelled,
         [frame::CancelReason::Temporary]
     );
-    assert!(!server.output_capture_pending());
+    assert!(
+        !server
+            .output_identity()
+            .is_some_and(|identity| server.output_capture_pending(&identity))
+    );
 }

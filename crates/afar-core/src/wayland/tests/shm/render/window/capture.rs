@@ -13,6 +13,7 @@ use wayland_protocols::ext::{
 };
 
 mod cursor;
+mod multi_output;
 mod toplevel;
 
 #[derive(Default)]
@@ -196,7 +197,11 @@ fn public_capture_frames_survive_parent_resource_destruction() {
     source.destroy();
     session.destroy();
     peer.client.sync(&mut server);
-    let request = server.take_output_captures().pop().unwrap();
+    let request = server
+        .output_identity()
+        .map_or_else(Vec::new, |identity| server.take_output_captures(&identity))
+        .pop()
+        .unwrap();
     assert_eq!(bytes(&buffer), [0; 64]);
     server
         .complete_output_capture(
@@ -220,7 +225,11 @@ fn revocation_stops_orphaned_inflight_captures_even_after_the_backend_resumes() 
         let mut peer = Capturer::new(&mut server);
         let (source, session, log) = peer.session(&mut server);
         let (_frame, buffer) = peer.frame(&mut server, &session, &log, (4, 4));
-        let request = server.take_output_captures().pop().unwrap();
+        let request = server
+            .output_identity()
+            .map_or_else(Vec::new, |identity| server.take_output_captures(&identity))
+            .pop()
+            .unwrap();
         source.destroy();
         session.destroy();
         peer.client.sync(&mut server);
@@ -276,7 +285,13 @@ fn output_resize_rejects_old_buffers_and_aborted_requests_do_not_block_replaceme
         let mut peer = Capturer::new(&mut server);
         let (_source, session, log) = peer.session(&mut server);
         let (old, buffer) = peer.frame(&mut server, &session, &log, (4, 4));
-        let request = inflight.then(|| server.take_output_captures().pop().unwrap());
+        let request = inflight.then(|| {
+            server
+                .output_identity()
+                .map_or_else(Vec::new, |identity| server.take_output_captures(&identity))
+                .pop()
+                .unwrap()
+        });
         server.configure_output(configuration((8, 6)));
         if let Some(request) = request {
             server
@@ -300,9 +315,17 @@ fn output_resize_rejects_old_buffers_and_aborted_requests_do_not_block_replaceme
         let (aborted, _) = peer.frame(&mut server, &session, &log, (8, 6));
         aborted.destroy();
         peer.client.sync(&mut server);
-        assert!(!server.output_capture_pending());
+        assert!(
+            !server
+                .output_identity()
+                .is_some_and(|identity| server.output_capture_pending(&identity))
+        );
         let (_next, buffer) = peer.frame(&mut server, &session, &log, (8, 6));
-        let request = server.take_output_captures().pop().unwrap();
+        let request = server
+            .output_identity()
+            .map_or_else(Vec::new, |identity| server.take_output_captures(&identity))
+            .pop()
+            .unwrap();
         server
             .complete_output_capture(
                 request,

@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -8,7 +9,7 @@ use smithay::{
         allocator::{Buffer as _, Fourcc, Modifier},
         renderer::{Color32F, damage::OutputDamageTracker, element::Element},
     },
-    output::Output,
+    output::{Output, WeakOutput},
     reexports::{
         wayland_protocols_wlr::screencopy::v1::server::{
             zwlr_screencopy_frame_v1::{self as frame, ZwlrScreencopyFrameV1},
@@ -29,7 +30,7 @@ use super::{ClientState, OutputConfiguration, State, WaylandServer};
 // Bound compositor-owned pending work independently for each native connection.
 const MAX_FRAMES_PER_CLIENT: usize = 64;
 
-type LastCopy = Arc<Mutex<Option<(Output, bool, u64)>>>;
+type LastCopy = Arc<Mutex<HashMap<(WeakOutput, bool), u64>>>;
 
 struct RequestedRegion {
     x: i32,
@@ -42,6 +43,7 @@ struct RequestedRegion {
 struct Specification {
     output: Output,
     configuration: OutputConfiguration,
+    generation: u64,
     region: Rectangle<i32, Physical>,
     cursor: bool,
     dmabuf: bool,
@@ -66,32 +68,62 @@ pub(super) struct Screencopy {
     frames: Vec<Weak<ZwlrScreencopyFrameV1>>,
     supported: bool,
     revision: u64,
-    damage: Option<(OutputConfiguration, Color32F, OutputDamageTracker)>,
+    damage: HashMap<WeakOutput, Damage>,
+}
+
+struct Damage {
+    configuration: OutputConfiguration,
+    generation: u64,
+    clear: Color32F,
+    tracker: OutputDamageTracker,
+    revision: u64,
 }
 
 impl Screencopy {
+    pub fn paint_cursor(&self, identity: &WeakOutput) -> bool {
+        self.frames
+            .iter()
+            .filter_map(|frame| frame.upgrade().ok())
+            .any(|frame| {
+                let data = frame.data::<FrameData>().unwrap();
+                data.specification
+                    .as_ref()
+                    .is_some_and(|spec| spec.output == *identity && spec.cursor)
+                    && !matches!(*data.phase.lock().unwrap(), Phase::Done)
+            })
+    }
     fn changed(&self, data: &FrameData) -> bool {
         let spec = data.specification.as_ref().unwrap();
+        let identity = spec.output.downgrade();
+        let revision = self
+            .damage
+            .get(&identity)
+            .map_or(0, |damage| damage.revision);
         data.manager
             .lock()
             .unwrap()
-            .as_ref()
-            .is_none_or(|(output, cursor, revision)| {
-                *output != spec.output || *cursor != spec.cursor || *revision != self.revision
-            })
+            .get(&(identity, spec.cursor))
+            .is_none_or(|last| *last != revision)
     }
 
-    pub fn ready(&self) -> bool {
+    pub fn ready(&self, identity: &WeakOutput) -> bool {
         self.frames.iter().filter_map(|frame| frame.upgrade().ok()).any(|frame| {
             let data = frame.data::<FrameData>().unwrap();
-            matches!(*data.phase.lock().unwrap(), Phase::Queued { damage, .. } if !damage || self.changed(data))
+            data.specification.as_ref().is_some_and(|spec| spec.output == *identity) && matches!(*data.phase.lock().unwrap(), Phase::Queued { damage, .. } if !damage || self.changed(data))
         })
     }
 
-    pub fn take_requests(&mut self) -> Vec<Request> {
+    pub fn take_requests(&mut self, identity: &WeakOutput) -> Vec<Request> {
         let mut requests = Vec::new();
         for frame in self.frames.iter().filter_map(|frame| frame.upgrade().ok()) {
             let data = frame.data::<FrameData>().unwrap();
+            if data
+                .specification
+                .as_ref()
+                .is_none_or(|spec| spec.output != *identity)
+            {
+                continue;
+            }
             let mut phase = data.phase.lock().unwrap();
             if !matches!(*phase, Phase::Queued { damage, .. } if !damage || self.changed(data)) {
                 continue;
@@ -106,7 +138,10 @@ impl Screencopy {
                 frame,
                 buffer,
                 specification,
-                revision: self.revision,
+                revision: self
+                    .damage
+                    .get(identity)
+                    .map_or(0, |damage| damage.revision),
                 damage,
             });
         }
@@ -195,11 +230,15 @@ impl Request {
         let region = self.specification.region;
         let data = self.frame.data::<FrameData>().unwrap();
         *data.phase.lock().unwrap() = Phase::Done;
-        *data.manager.lock().unwrap() = Some((
-            self.specification.output.clone(),
-            self.specification.cursor,
+        let mut copies = data.manager.lock().unwrap();
+        copies.insert(
+            (
+                self.specification.output.downgrade(),
+                self.specification.cursor,
+            ),
             self.revision,
-        ));
+        );
+        drop(copies);
         self.frame.flags(frame::Flags::empty());
         if self.damage {
             self.frame
@@ -238,7 +277,7 @@ impl WaylandServer {
                 frames: Vec::new(),
                 supported: true,
                 revision: 0,
-                damage: None,
+                damage: HashMap::new(),
             });
         }
     }
@@ -257,34 +296,52 @@ impl WaylandServer {
     }
 
     /// Observe scene changes independently of capture-triggered framebuffer repaints.
-    pub fn update_capture_damage<E: Element>(&mut self, elements: &[E], clear: Color32F) {
+    pub fn update_capture_damage<E: Element>(
+        &mut self,
+        identity: &WeakOutput,
+        elements: &[E],
+        clear: Color32F,
+    ) {
         self.state.refresh_screencopy();
         if !self.screencopy_active() {
             return;
         }
-        let Some(configuration) = self.state.readback_configuration() else {
+        let Some(configuration) = self.state.readback_configuration(identity) else {
             return;
         };
         let Some(copy) = &mut self.state.screencopy else {
             return;
         };
-        if !copy
+        let generation = self.state.outputs.get(identity).unwrap().frame_generation;
+        let damage = copy
             .damage
-            .as_ref()
-            .is_some_and(|(previous, color, _)| *previous == configuration && *color == clear)
-        {
-            copy.damage = Some((
+            .entry(identity.clone())
+            .or_insert_with(|| Damage {
                 configuration,
+                generation,
                 clear,
-                OutputDamageTracker::new(
+                tracker: OutputDamageTracker::new(
                     configuration.size,
                     configuration.scale,
                     Transform::Normal,
                 ),
-            ));
+                revision: 0,
+            });
+        if damage.configuration != configuration
+            || damage.clear != clear
+            || damage.generation != generation
+        {
+            damage.configuration = configuration;
+            damage.generation = generation;
+            damage.clear = clear;
+            damage.tracker = OutputDamageTracker::new(
+                configuration.size,
+                configuration.scale,
+                Transform::Normal,
+            );
         }
-        let (_, _, tracker) = copy.damage.as_mut().unwrap();
-        if tracker
+        if damage
+            .tracker
             .damage_output(1, elements)
             .expect("capture tracker has an explicit mode")
             .0
@@ -294,14 +351,15 @@ impl WaylandServer {
                 .revision
                 .checked_add(1)
                 .expect("screencopy revision exhausted");
+            damage.revision = copy.revision;
         }
     }
 }
 
 impl State {
     pub(super) fn refresh_screencopy(&mut self) {
-        let configuration = self.readback_configuration();
-        let output = self.outputs.focused().map(|output| &output.output);
+        let allowed = !self.session_lock.active() && self.rendering_active;
+        let outputs = &self.outputs;
         let Some(copy) = &mut self.screencopy else {
             return;
         };
@@ -312,20 +370,26 @@ impl State {
             };
             let data = frame.data::<FrameData>().unwrap();
             let spec = data.specification.as_ref().unwrap();
+            let current = outputs.get(&spec.output.downgrade());
             if !copy.supported
-                || configuration != Some(spec.configuration)
-                || output != Some(&spec.output)
+                || !allowed
+                || current.and_then(|output| output.readback_configuration())
+                    != Some(spec.configuration)
+                || current.is_none_or(|output| output.frame_generation != spec.generation)
             {
                 fail(&frame);
             }
             !matches!(*data.phase.lock().unwrap(), Phase::Done)
         });
-        if configuration.is_none()
-            || !copy.supported
-            || (copy.managers.is_empty() && copy.frames.is_empty())
-        {
-            copy.damage = None;
-        }
+        copy.damage.retain(|identity, _| {
+            copy.supported
+                && allowed
+                && !(copy.managers.is_empty() && copy.frames.is_empty())
+                && outputs
+                    .get(identity)
+                    .and_then(|output| output.readback_configuration())
+                    .is_some()
+        });
     }
 
     fn screencopy_frame(
@@ -339,6 +403,12 @@ impl State {
     ) {
         self.refresh_screencopy();
         let client = manager.client().unwrap();
+        manager
+            .data::<LastCopy>()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .retain(|(identity, _), _| self.outputs.get(identity).is_some());
         let specification = (|| {
             let copy = self.screencopy.as_ref().unwrap();
             if !copy.supported
@@ -357,11 +427,10 @@ impl State {
             {
                 return None;
             }
-            let configuration = self.readback_configuration()?;
             let output = Output::from_resource(&output)?;
-            if self.outputs.focused()?.output != output {
-                return None;
-            }
+            let identity = output.downgrade();
+            let configuration = self.readback_configuration(&identity)?;
+            let generation = self.outputs.get(&identity)?.frame_generation;
             let region = match region {
                 Some(region) if region.width > 0 && region.height > 0 => {
                     let scale = configuration.scale;
@@ -388,6 +457,7 @@ impl State {
             Some(Specification {
                 output,
                 configuration,
+                generation,
                 region,
                 cursor,
                 dmabuf: self

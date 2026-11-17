@@ -4,7 +4,7 @@ use smithay::{
         utils::CommitCounter,
     },
     input::pointer::PointerHandle,
-    output::Output,
+    output::{Output, WeakOutput},
     reexports::wayland_server::protocol::wl_pointer::WlPointer,
     utils::{Buffer, Physical, Point, Rectangle, Size, Transform},
     wayland::{
@@ -12,13 +12,14 @@ use smithay::{
         shm::BufferCopyError,
     },
 };
+use std::collections::HashMap;
 
 use super::super::{CursorImage, SceneElement, appearance::AppearanceRenderer};
 use super::*;
 
 #[derive(Default)]
 pub(super) struct Cursors {
-    visual: Option<Visual>,
+    visuals: HashMap<WeakOutput, Visual>,
     generation: u64,
     entries: Vec<Entry>,
     pending: Vec<Pending>,
@@ -35,6 +36,7 @@ struct Pending {
     size: Size<i32, Physical>,
 }
 struct Visual {
+    generation: u64,
     bounds: Rectangle<i32, Physical>,
     hotspot: Point<i32, Physical>,
     elements: Vec<ImageElement>,
@@ -55,6 +57,7 @@ pub(crate) struct Request {
     session: CursorSessionRef,
     output: Output,
     epoch: u64,
+    output_generation: u64,
     generation: u64,
     hotspot: Point<i32, Physical>,
 }
@@ -107,8 +110,11 @@ fn position(
 }
 
 impl Cursors {
-    pub(super) fn active(&self) -> bool {
-        !self.entries.is_empty()
+    pub(super) fn active(&self, state: &State, identity: &WeakOutput) -> bool {
+        self.entries.iter().any(|entry| {
+            super::source_output(&entry.session.source(), &state.windows)
+                .is_some_and(|output| output == *identity)
+        })
     }
     pub(super) fn invalidate_constraints(&mut self) {
         for entry in &mut self.entries {
@@ -118,12 +124,16 @@ impl Cursors {
     pub(super) fn abort(&mut self, frame: &FrameRef) {
         self.pending.retain(|request| request.frame != *frame);
     }
-    pub(super) fn ready(&self, state: &State) -> bool {
-        self.visual.as_ref().is_some_and(|visual| {
+    pub(super) fn ready(&self, state: &State, identity: &WeakOutput) -> bool {
+        self.visuals.get(identity).is_some_and(|visual| {
             self.pending.iter().any(|pending| {
-                self.entries.iter().any(|entry| {
-                    entry.session == pending.session && entry.completed != Some(self.generation)
-                }) && position(state, &pending.session.source(), visual).is_some()
+                super::source_output(&pending.session.source(), &state.windows)
+                    .is_some_and(|output| output == *identity)
+                    && self.entries.iter().any(|entry| {
+                        entry.session == pending.session
+                            && entry.completed != Some(visual.generation)
+                    })
+                    && position(state, &pending.session.source(), visual).is_some()
             })
         })
     }
@@ -145,9 +155,13 @@ impl Cursors {
             entry.session.set_cursor_pos(None);
             entry.session.stop();
         }
-        if self.entries.is_empty() || state.capture_configuration().is_none() {
-            self.visual = None;
-        }
+        self.visuals.retain(|identity, _| {
+            state.capture_configuration(identity).is_some()
+                && self.entries.iter().any(|entry| {
+                    super::source_output(&entry.session.source(), &state.windows)
+                        .is_some_and(|output| output == *identity)
+                })
+        });
         for request in self.pending.extract_if(.., |request| {
             request.frame.has_failed()
                 || !self
@@ -157,10 +171,13 @@ impl Cursors {
         }) {
             request.frame.fail(CaptureFailureReason::Stopped);
         }
-        let Some(visual) = &self.visual else {
-            return;
-        };
         for entry in &mut self.entries {
+            let Some(output) = super::source_output(&entry.session.source(), &state.windows) else {
+                continue;
+            };
+            let Some(visual) = self.visuals.get(&output.downgrade()) else {
+                continue;
+            };
             if entry.size != Some(visual.bounds.size) {
                 entry.session.update_constraints(cursor_constraints(
                     visual.bounds.size,
@@ -173,32 +190,36 @@ impl Cursors {
                 .set_cursor_pos(position(state, &entry.session.source(), visual));
         }
     }
-    pub(super) fn take_ready(&mut self, state: &State) -> Vec<Request> {
-        let Some(visual) = &self.visual else {
+    pub(super) fn take_ready(&mut self, state: &State, identity: &WeakOutput) -> Vec<Request> {
+        let Some(visual) = self.visuals.get(identity) else {
             return Vec::new();
         };
         let mut ready = Vec::new();
         for pending in self.pending.extract_if(.., |pending| {
-            pending.size != visual.bounds.size
-                || (self.entries.iter().any(|entry| {
-                    entry.session == pending.session && entry.completed != Some(self.generation)
-                }) && position(state, &pending.session.source(), visual).is_some())
+            super::source_output(&pending.session.source(), &state.windows)
+                .is_some_and(|output| output == *identity)
+                && (pending.size != visual.bounds.size
+                    || (self.entries.iter().any(|entry| {
+                        entry.session == pending.session
+                            && entry.completed != Some(visual.generation)
+                    }) && position(state, &pending.session.source(), visual).is_some()))
         }) {
             if pending.size != visual.bounds.size {
                 pending.frame.fail(CaptureFailureReason::BufferConstraints);
                 continue;
             }
-            let mut configuration = state.capture_configuration().unwrap();
+            let mut configuration = state.capture_configuration(identity).unwrap();
             configuration.size = visual.bounds.size;
             configuration.location = (0, 0).into();
-            let capture = state.capture.as_ref().unwrap();
+            let output = state.outputs.get(identity).unwrap();
             ready.push(Request {
                 configuration,
                 frame: pending.frame,
                 session: pending.session,
-                output: state.outputs.focused().unwrap().output.clone(),
-                epoch: capture.epoch,
-                generation: self.generation,
+                output: output.output.clone(),
+                output_generation: output.frame_generation,
+                epoch: state.capture.as_ref().unwrap().epoch,
+                generation: visual.generation,
                 hotspot: visual.hotspot,
             });
         }
@@ -274,50 +295,63 @@ impl State {
             frame,
             size,
         });
-        self.output_update |= self.capture.as_ref().unwrap().cursors.ready(self);
+        self.output_update |= self.capture.as_ref().unwrap().cursors.ready(
+            self,
+            &super::source_output(&session.source(), &self.windows)
+                .expect("cursor session has a valid output")
+                .downgrade(),
+        );
     }
 }
 
 impl WaylandServer {
     /// Whether capture needs compositor-rendered theme cursors, including in a nested session.
-    pub fn capture_cursor_active(&self) -> bool {
-        self.screencopy_active()
+    pub fn capture_cursor_active(&self, identity: &WeakOutput) -> bool {
+        self.state
+            .screencopy
+            .as_ref()
+            .is_some_and(|copy| copy.paint_cursor(identity))
             || self
                 .state
                 .export_dmabuf
                 .as_ref()
-                .is_some_and(|export| export.paint_cursor())
+                .is_some_and(|export| export.paint_cursor(identity))
             || self.state.capture.as_ref().is_some_and(|capture| {
-                capture.cursors.active()
-                    || capture
-                        .sessions
-                        .iter()
-                        .any(|entry| entry.session.draw_cursor())
+                capture.cursors.active(&self.state, identity)
+                    || capture.sessions.iter().any(|entry| {
+                        entry.session.draw_cursor()
+                            && super::source_output(&entry.session.source(), &self.state.windows)
+                                .is_some_and(|output| output == *identity)
+                    })
             })
     }
-    pub(crate) fn capture_cursor_bounds(&self) -> Option<Rectangle<i32, Physical>> {
+    pub(crate) fn capture_cursor_bounds(
+        &self,
+        identity: &WeakOutput,
+    ) -> Option<Rectangle<i32, Physical>> {
         self.state
             .capture
             .as_ref()?
             .cursors
-            .visual
-            .as_ref()
+            .visuals
+            .get(identity)
             .map(|visual| visual.bounds)
     }
-    pub(crate) fn has_cursor_captures(&self) -> bool {
+    pub(crate) fn has_cursor_captures(&self, identity: &WeakOutput) -> bool {
         self.state
             .capture
             .as_ref()
-            .is_some_and(|capture| capture.cursors.active())
+            .is_some_and(|capture| capture.cursors.active(&self.state, identity))
     }
     pub(crate) fn cursor_capture_elements<R: AppearanceRenderer>(
         &self,
         renderer: &mut R,
+        identity: &WeakOutput,
     ) -> Result<Vec<SceneElement<R>>, R::Error>
     where
         R::TextureId: Clone + 'static,
     {
-        let Some(configuration) = self.output_configuration() else {
+        let Some(configuration) = self.state.readback_configuration(identity) else {
             return Ok(Vec::new());
         };
         if let (CursorImage::Surface { surface, .. }, Some(_)) =
@@ -337,13 +371,14 @@ impl WaylandServer {
     /// Snapshot the imported cursor, independently of desktop pixels and pointer motion.
     pub(crate) fn update_capture_cursor<'a, E: Element + 'a>(
         &mut self,
+        identity: &WeakOutput,
         elements: impl Iterator<Item = &'a E> + Clone,
         image_hotspot: Point<i32, Physical>,
     ) {
-        let Some(configuration) = self.state.capture_configuration() else {
+        let Some(configuration) = self.state.capture_configuration(identity) else {
             return;
         };
-        if !self.has_cursor_captures() {
+        if !self.has_cursor_captures(identity) {
             return;
         }
         let scale = configuration.scale.into();
@@ -388,14 +423,20 @@ impl WaylandServer {
         let Some((bounds, hotspot)) = geometry() else {
             log::warn!("Cursor capture cannot represent image extent {extents:?}");
             let cursors = &mut self.state.capture.as_mut().unwrap().cursors;
-            for entry in cursors.entries.drain(..) {
+            for entry in cursors.entries.extract_if(.., |entry| {
+                super::source_output(&entry.session.source(), &self.state.windows)
+                    .is_some_and(|output| output == *identity)
+            }) {
                 entry.session.set_cursor_pos(None);
                 entry.session.stop();
             }
-            for pending in cursors.pending.drain(..) {
+            for pending in cursors.pending.extract_if(.., |pending| {
+                super::source_output(&pending.session.source(), &self.state.windows)
+                    .is_some_and(|output| output == *identity)
+            }) {
                 pending.frame.fail(CaptureFailureReason::Stopped);
             }
-            cursors.visual = None;
+            cursors.visuals.remove(identity);
             return;
         };
         let key = || {
@@ -412,7 +453,7 @@ impl WaylandServer {
             })
         };
         let cursors = &mut self.state.capture.as_mut().unwrap().cursors;
-        if cursors.visual.as_ref().is_none_or(|previous| {
+        if cursors.visuals.get(identity).is_none_or(|previous| {
             previous.bounds.size != bounds.size
                 || previous.hotspot != hotspot
                 || previous.elements.len() != elements.clone().count()
@@ -426,13 +467,17 @@ impl WaylandServer {
                 .generation
                 .checked_add(1)
                 .expect("cursor image generation exhausted");
-            cursors.visual = Some(Visual {
-                bounds,
-                hotspot,
-                elements: key().collect(),
-            });
+            cursors.visuals.insert(
+                identity.clone(),
+                Visual {
+                    generation: cursors.generation,
+                    bounds,
+                    hotspot,
+                    elements: key().collect(),
+                },
+            );
         } else {
-            cursors.visual.as_mut().unwrap().bounds = bounds;
+            cursors.visuals.get_mut(identity).unwrap().bounds = bounds;
         }
         self.state.refresh_cursor_captures();
     }
@@ -453,23 +498,38 @@ impl WaylandServer {
             && self
                 .state
                 .outputs
-                .focused()
-                .is_some_and(|output| output.output == request.output)
+                .get(&request.output.downgrade())
+                .is_some()
             && valid_pointer(&self.state, &request.session.pointer())
             && self
                 .state
                 .source_configuration(&request.session.source())
-                .is_some();
+                .is_some()
+            && super::source_output(&request.session.source(), &self.state.windows).as_ref()
+                == Some(&request.output);
         if !valid {
             request.frame.fail(CaptureFailureReason::Stopped);
             return Ok(());
         }
         let cursors = &self.state.capture.as_ref().unwrap().cursors;
-        if cursors
-            .visual
-            .as_ref()
-            .is_none_or(|visual| visual.bounds.size != request.configuration.size)
-            || self.state.outputs.focused().unwrap().configuration.scale
+        if self
+            .state
+            .outputs
+            .get(&request.output.downgrade())
+            .unwrap()
+            .frame_generation
+            != request.output_generation
+            || cursors
+                .visuals
+                .get(&request.output.downgrade())
+                .is_none_or(|visual| visual.bounds.size != request.configuration.size)
+            || self
+                .state
+                .outputs
+                .get(&request.output.downgrade())
+                .unwrap()
+                .configuration
+                .scale
                 != request.configuration.scale
         {
             request.frame.fail(CaptureFailureReason::BufferConstraints);

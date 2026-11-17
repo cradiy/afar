@@ -3,6 +3,8 @@ use smithay::backend::{input::InputTime, renderer::Color32F};
 use wayland_client::protocol::wl_pointer;
 use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_cursor_session_v1 as cursor;
 
+mod multi_output;
+
 #[derive(Debug, PartialEq)]
 enum Event {
     Enter,
@@ -143,18 +145,22 @@ fn owner(
 }
 fn sample(server: &mut WaylandServer, renderer: &mut PixmanRenderer) {
     let configuration = server.output_configuration().unwrap();
-    let elements = server.cursor_capture_elements(renderer).unwrap();
+    let elements = server
+        .cursor_capture_elements(renderer, &server.output_identity().unwrap())
+        .unwrap();
     let hotspot =
         if let crate::wayland::CursorImage::Surface { hotspot, .. } = server.cursor_image() {
             hotspot.to_physical(configuration.scale).to_i32_round()
         } else {
             (0, 0).into()
         };
-    server.update_capture_cursor(elements.iter(), hotspot);
+    server.update_capture_cursor(&server.output_identity().unwrap(), elements.iter(), hotspot);
 }
 
 fn complete(server: &mut WaylandServer) {
-    let requests = server.take_output_captures();
+    let requests = server
+        .output_identity()
+        .map_or_else(Vec::new, |identity| server.take_output_captures(&identity));
     assert_eq!(requests.len(), 1);
     let request = requests.into_iter().next().unwrap();
     assert!(matches!(
@@ -206,7 +212,12 @@ fn cursor_constraints_are_async_and_frames_wait_for_image_changes_while_motion_o
     server.pointer_motion((3., 1.).into(), InputTime::now());
     sample(&mut server, &mut renderer);
     peer.client.sync(&mut server);
-    assert!(server.take_output_captures().is_empty());
+    assert!(
+        server
+            .output_identity()
+            .map_or_else(Vec::new, |identity| server.take_output_captures(&identity))
+            .is_empty()
+    );
     peer.client.sync(&mut server);
     {
         let frames = session.log.frames.lock().unwrap();
@@ -217,7 +228,11 @@ fn cursor_constraints_are_async_and_frames_wait_for_image_changes_while_motion_o
             frames.sizes
         );
     }
-    assert!(!server.output_capture_pending());
+    assert!(
+        !server
+            .output_identity()
+            .is_some_and(|identity| server.output_capture_pending(&identity))
+    );
     assert_eq!(
         session.log.events.lock().unwrap().last(),
         Some(&Event::Position(5, 2))
@@ -234,7 +249,9 @@ fn cursor_constraints_are_async_and_frames_wait_for_image_changes_while_motion_o
         session.log.frames.lock().unwrap().failed
     );
     assert!(
-        server.output_capture_pending(),
+        server
+            .output_identity()
+            .is_some_and(|identity| server.output_capture_pending(&identity)),
         "committed cursor pixels did not wake the pending frame"
     );
     complete(&mut server);
@@ -253,7 +270,12 @@ fn cursor_constraints_are_async_and_frames_wait_for_image_changes_while_motion_o
     cursor.commit();
     app.sync(&mut server);
     sample(&mut server, &mut renderer);
-    assert!(server.take_output_captures().is_empty());
+    assert!(
+        server
+            .output_identity()
+            .map_or_else(Vec::new, |identity| server.take_output_captures(&identity))
+            .is_empty()
+    );
     peer.client.sync(&mut server);
     assert_eq!(session.log.frames.lock().unwrap().sizes, [(6, 3), (3, 3)]);
     assert_eq!(
@@ -334,7 +356,12 @@ fn window_cursor_membership_uses_image_intersection_without_pointer_focus_and_hi
         session.log.events.lock().unwrap().last(),
         Some(&Event::Leave)
     );
-    assert!(server.take_output_captures().is_empty());
+    assert!(
+        server
+            .output_identity()
+            .map_or_else(Vec::new, |identity| server.take_output_captures(&identity))
+            .is_empty()
+    );
     // Hide the cursor through the focused application's normal set_cursor request.
     pointer.set_cursor(
         server.state.pointer.last_enter().unwrap().into(),
@@ -369,7 +396,11 @@ fn window_cursor_membership_uses_image_intersection_without_pointer_focus_and_hi
         session.log.frames.lock().unwrap().failed,
         [frame::FailureReason::Stopped]
     );
-    assert!(!server.has_cursor_captures());
+    assert!(
+        !server
+            .output_identity()
+            .is_some_and(|identity| server.has_cursor_captures(&identity))
+    );
 }
 
 #[test]
@@ -385,7 +416,11 @@ fn cursor_hotspots_follow_the_completed_image_and_child_sessions_keep_renegotiat
     sample(&mut server, &mut renderer);
     peer.client.sync(&mut server);
     let (first, _) = frame(&mut peer, &mut server, &session, (4, 2));
-    let request = server.take_output_captures().pop().unwrap();
+    let request = server
+        .output_identity()
+        .map_or_else(Vec::new, |identity| server.take_output_captures(&identity))
+        .pop()
+        .unwrap();
     pointer.set_cursor(
         server.state.pointer.last_enter().unwrap().into(),
         Some(&cursor),
@@ -457,7 +492,11 @@ fn cursor_frames_survive_parent_destruction_and_are_revoked_by_lock_or_pointer_r
         sample(&mut server, &mut renderer);
         peer.client.sync(&mut server);
         let (_frame, buffer) = frame(&mut peer, &mut server, &session, (4, 2));
-        let request = server.take_output_captures().pop().unwrap();
+        let request = server
+            .output_identity()
+            .map_or_else(Vec::new, |identity| server.take_output_captures(&identity))
+            .pop()
+            .unwrap();
         session.cursor.destroy();
         session.image.destroy();
         source.destroy();
@@ -602,8 +641,10 @@ fn gpu_cursor_capture_isolates_theme_and_subsurface_images_and_keeps_transparenc
         let mut peer = Capturer::new(&mut server);
         let source = output_source(&peer);
         let session = session(&mut peer, &mut server, &source);
+        let capture_output = server.output_identity().unwrap();
         let mut cursor_image = OutputCapture::prepare_cursor(
             &mut server,
+            &capture_output,
             renderer,
             (!client_cursor).then_some(&named),
         )
@@ -656,21 +697,27 @@ fn gpu_cursor_capture_isolates_theme_and_subsurface_images_and_keeps_transparenc
                         .unwrap(),
                     );
                 }
+                let capture_output = server.output_identity().unwrap();
                 cursor_image = OutputCapture::prepare_cursor(
                     &mut server,
+                    &capture_output,
                     renderer,
                     (!client_cursor).then_some(&named),
                 )
                 .unwrap();
             }
             let mut sync = SyncPoint::signaled();
+            let capture_output = server.output_identity().unwrap();
             let mut capture = OutputCapture::prepare(
                 &mut server,
+                &capture_output,
                 renderer,
                 Color32F::new(1., 0., 0., 1.),
-                (!client_cursor).then_some(&named),
-                &[],
-                cursor_image.take(),
+                crate::backend::CursorScene {
+                    named: (!client_cursor).then_some(&named),
+                    tablets: &[],
+                    image: cursor_image.take(),
+                },
                 &mut sync,
             )
             .unwrap();

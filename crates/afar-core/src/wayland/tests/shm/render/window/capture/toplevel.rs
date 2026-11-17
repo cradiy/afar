@@ -1,6 +1,50 @@
 use super::*;
 use crate::wayland::tests::foreign_toplevel::Watcher;
 
+#[test]
+fn window_capture_uses_its_assigned_output_instead_of_the_operation_target() {
+    let mut server = server();
+    let first = server.output_identity().unwrap();
+    let second = super::super::output::additional(
+        &mut server,
+        "DP-1",
+        OutputConfiguration {
+            size: (12, 8).into(),
+            scale: 2.,
+            location: (8, 0).into(),
+            ..configuration((4, 4))
+        },
+    );
+    server.state.outputs.focus(&second);
+    let (_app, _window, _image, _) = window(&mut server, (4, 3));
+    server.state.outputs.focus(&first);
+    let mut peer = Capturer::new(&mut server);
+    let (_source, session, log) = window_session(&mut peer, &mut server);
+    assert_eq!(log.lock().unwrap().sizes, [(8, 6)]);
+    let (_frame, buffer) = peer.frame(&mut server, &session, &log, (8, 6));
+    assert!(server.take_output_captures(&first).is_empty());
+    server
+        .set_output_scale(
+            "afar-nested-0",
+            crate::wayland::OutputScale::new(1.5).unwrap(),
+        )
+        .unwrap();
+    let request = server.take_output_captures(&second).pop().unwrap();
+    assert_eq!(request.configuration().scale, 2.);
+    server
+        .complete_output_capture(
+            request,
+            &[0x77; 8 * 6 * 4],
+            Transform::Normal,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+    peer.client.sync(&mut server);
+    assert_eq!(bytes(&buffer), [0x77; 8 * 6 * 4]);
+    assert_eq!(log.lock().unwrap().sizes, [(8, 6)]);
+    assert_eq!(log.lock().unwrap().ready, 1);
+}
+
 fn window(
     server: &mut WaylandServer,
     size: (i32, i32),
@@ -63,7 +107,11 @@ fn window_capture_follows_committed_geometry_and_fractional_scale_independently_
     server.place_window(&id, (100, 200).into());
     assert!(server.set_window_minimized(&id, true));
     peer.client.sync(&mut server);
-    let request = server.take_output_captures().pop().unwrap();
+    let request = server
+        .output_identity()
+        .map_or_else(Vec::new, |identity| server.take_output_captures(&identity))
+        .pop()
+        .unwrap();
     assert_eq!(request.window().unwrap().id(), &id);
     assert_eq!(request.configuration().location, (1, 2).into());
     server
@@ -87,7 +135,13 @@ fn window_resize_updates_only_its_constraints_and_rejects_old_pending_and_inflig
         let mut peer = Capturer::new(&mut server);
         let (_source, session, log) = window_session(&mut peer, &mut server);
         let (old, buffer) = peer.frame(&mut server, &session, &log, (6, 4));
-        let request = inflight.then(|| server.take_output_captures().pop().unwrap());
+        let request = inflight.then(|| {
+            server
+                .output_identity()
+                .map_or_else(Vec::new, |identity| server.take_output_captures(&identity))
+                .pop()
+                .unwrap()
+        });
         let (_output_source, output_session, output_log) = peer.session(&mut server);
         let (_output_frame, _) = peer.frame(&mut server, &output_session, &output_log, (4, 4));
         let next = app.buffer(8, 5, wl_shm::Format::Argb8888);
@@ -112,7 +166,11 @@ fn window_resize_updates_only_its_constraints_and_rejects_old_pending_and_inflig
         );
         assert_eq!(log.lock().unwrap().sizes, [(6, 4), (8, 5)]);
         assert_eq!(output_log.lock().unwrap().sizes, [(4, 4)]);
-        let output = server.take_output_captures().pop().unwrap();
+        let output = server
+            .output_identity()
+            .map_or_else(Vec::new, |identity| server.take_output_captures(&identity))
+            .pop()
+            .unwrap();
         assert!(output.window().is_none());
         server
             .complete_output_capture(
@@ -127,7 +185,11 @@ fn window_resize_updates_only_its_constraints_and_rejects_old_pending_and_inflig
         old.destroy();
         peer.client.sync(&mut server);
         let (_frame, buffer) = peer.frame(&mut server, &session, &log, (8, 5));
-        let request = server.take_output_captures().pop().unwrap();
+        let request = server
+            .output_identity()
+            .map_or_else(Vec::new, |identity| server.take_output_captures(&identity))
+            .pop()
+            .unwrap();
         server
             .complete_output_capture(
                 request,
@@ -151,7 +213,11 @@ fn a_captured_mapped_lifetime_cannot_resume_after_unmap_remap_or_disconnect_even
         let mut peer = Capturer::new(&mut server);
         let (source, session, log) = window_session(&mut peer, &mut server);
         let (_frame, buffer) = peer.frame(&mut server, &session, &log, (6, 4));
-        let request = server.take_output_captures().pop().unwrap();
+        let request = server
+            .output_identity()
+            .map_or_else(Vec::new, |identity| server.take_output_captures(&identity))
+            .pop()
+            .unwrap();
         source.destroy();
         session.destroy();
         peer.client.sync(&mut server);
@@ -186,7 +252,11 @@ fn lock_revokes_window_frames_even_after_unlock_and_parent_resource_destruction(
     let mut peer = Capturer::new(&mut server);
     let (source, session, log) = window_session(&mut peer, &mut server);
     let (_frame, buffer) = peer.frame(&mut server, &session, &log, (6, 4));
-    let request = server.take_output_captures().pop().unwrap();
+    let request = server
+        .output_identity()
+        .map_or_else(Vec::new, |identity| server.take_output_captures(&identity))
+        .pop()
+        .unwrap();
     source.destroy();
     session.destroy();
     peer.client.sync(&mut server);

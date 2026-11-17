@@ -14,17 +14,21 @@ use smithay::{
         input::TabletToolDescriptor,
         renderer::{
             element::{
-                Kind,
+                Element, Kind,
                 memory::{MemoryBuffer, MemoryRenderBuffer, MemoryRenderBufferRenderElement},
             },
             gles::GlesRenderer,
         },
     },
     input::pointer::CursorIcon,
-    utils::{Logical, Point, Transform},
+    utils::{Logical, Point, Rectangle, Transform},
 };
 
 use crate::Result;
+
+#[cfg(test)]
+#[path = "cursor/tests.rs"]
+mod tests;
 
 struct Frame {
     memory: MemoryBuffer,
@@ -157,15 +161,11 @@ impl NativeCursor {
     pub fn prepare(
         &mut self,
         server: &WaylandServer,
+        configuration: afar_core::wayland::OutputConfiguration,
         renderer: &mut GlesRenderer,
     ) -> Result<(CursorElements, Option<Duration>)> {
         let mut elements = CursorElements::default();
         let mut next = None;
-        let Some(configuration) = server.output_configuration() else {
-            self.current = None;
-            self.tablets.clear();
-            return Ok((elements, next));
-        };
         if let (CursorImage::Named(icon), Some(position)) =
             (server.cursor_image(), server.cursor_position())
         {
@@ -177,8 +177,12 @@ impl NativeCursor {
                 configuration,
                 renderer,
             )?;
-            elements.pointer = Some(element);
-            next = wake;
+            if Rectangle::from_size(configuration.size)
+                .overlaps(element.geometry(configuration.scale.into()))
+            {
+                elements.pointer = Some(element);
+                next = wake;
+            }
         } else {
             self.current = None;
         }
@@ -197,9 +201,13 @@ impl NativeCursor {
                 configuration,
                 renderer,
             )?;
-            elements.tablets.push(element);
-            if let Some(wake) = wake {
-                next = Some(next.map_or(wake, |old| old.min(wake)));
+            if Rectangle::from_size(configuration.size)
+                .overlaps(element.geometry(configuration.scale.into()))
+            {
+                elements.tablets.push(element);
+                if let Some(wake) = wake {
+                    next = Some(next.map_or(wake, |old| old.min(wake)));
+                }
             }
         }
         Ok((elements, next))

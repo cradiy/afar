@@ -69,9 +69,15 @@ impl WaylandServer {
         &self,
         target: &WindowMapping,
         configuration: OutputConfiguration,
+        identity: &smithay::output::WeakOutput,
     ) -> Option<Point<i32, Physical>> {
         let local = self.window_capture_cursor(target, configuration)?;
-        let original = self.cursor_position()? - self.output_configuration()?.location.to_f64();
+        let original = self.cursor_position()?
+            - self
+                .state
+                .readback_configuration(identity)?
+                .location
+                .to_f64();
         Some(
             (local - original)
                 .to_physical(configuration.scale)

@@ -38,11 +38,16 @@ impl Session {
         if !server.output_power_enabled(&output) {
             return Ok(());
         }
-        let (cursor, next) = self
-            .cursor
-            .as_mut()
-            .unwrap()
-            .prepare(server, device.renderer())?;
+        let (cursor, next) = self.cursor.as_mut().unwrap().prepare(
+            server,
+            server
+                .outputs()
+                .find_map(|(identity, configuration)| {
+                    (identity == &output).then_some(configuration)
+                })
+                .unwrap(),
+            device.renderer(),
+        )?;
         let frame = device.render(
             id,
             Some(&output),

@@ -7,7 +7,7 @@ use smithay::backend::renderer::{
     sync::SyncPoint,
 };
 
-use super::capture::OutputCapture;
+use super::capture::{CursorScene, OutputCapture};
 
 use super::{
     DeviceRenderer, FrameCompletion, GbmFrame, GbmOutput, GbmOutputError, KmsDevice, KmsError,
@@ -288,17 +288,23 @@ impl DirectOutput {
         let pointer = has_pointer.then(|| &elements[0]);
         let tablet_start = usize::from(has_pointer);
         let tablets = &elements[tablet_start..tablet_start + tablet_count];
-        let cursor_image = match OutputCapture::prepare_cursor(server, graphics.renderer(), pointer)
+        let cursor_image = match identity
+            .map(|identity| {
+                OutputCapture::prepare_cursor(server, identity, graphics.renderer(), pointer)
+            })
+            .transpose()
         {
-            Ok(image) => image,
+            Ok(image) => image.flatten(),
             Err(error) => {
                 self.schedule.close();
                 self.finish();
                 return Err(DirectOutputError::Scene(error));
             }
         };
-        server.update_capture_damage(&elements, clear);
-        if server.output_capture_pending() {
+        if let Some(identity) = identity {
+            server.update_capture_damage(identity, &elements, clear);
+        }
+        if identity.is_some_and(|identity| server.output_capture_pending(identity)) {
             self.output.invalidate();
         }
         let (rendered, mut sync, callbacks, presentation, visibility, fifo) =
@@ -323,15 +329,19 @@ impl DirectOutput {
                 }
             };
         let capture = if rendered.is_ok()
+            && let Some(identity) = identity
             && let Some(sync) = &mut sync
         {
             OutputCapture::prepare(
                 server,
+                identity,
                 graphics.renderer(),
                 clear,
-                pointer,
-                tablets,
-                cursor_image,
+                CursorScene {
+                    named: pointer,
+                    tablets,
+                    image: cursor_image,
+                },
                 sync,
             )
         } else {

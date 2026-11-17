@@ -8,7 +8,7 @@ use smithay::{
         },
         renderer::ErasedContextId,
     },
-    output::Output,
+    output::{Output, WeakOutput},
     reexports::{
         wayland_protocols_wlr::export_dmabuf::v1::server::{
             zwlr_export_dmabuf_frame_v1::{self as frame, ZwlrExportDmabufFrameV1},
@@ -32,6 +32,7 @@ const MAX_FRAMES: usize = 16;
 struct Specification {
     output: Output,
     configuration: OutputConfiguration,
+    generation: u64,
     context: ErasedContextId,
     format: Format,
     cursor: bool,
@@ -55,30 +56,43 @@ pub(super) struct Exports {
 }
 
 impl Exports {
-    pub fn ready(&self) -> bool {
-        self.frames
-            .iter()
-            .filter_map(|frame| frame.upgrade().ok())
-            .any(|frame| *frame.data::<FrameData>().unwrap().phase.lock().unwrap() == Phase::Queued)
-    }
-
-    pub fn paint_cursor(&self) -> bool {
+    pub fn ready(&self, identity: &WeakOutput) -> bool {
         self.frames
             .iter()
             .filter_map(|frame| frame.upgrade().ok())
             .any(|frame| {
                 let data = frame.data::<FrameData>().unwrap();
-                data.specification.as_ref().unwrap().cursor
+                data.specification
+                    .as_ref()
+                    .is_some_and(|spec| spec.output == *identity)
+                    && *data.phase.lock().unwrap() == Phase::Queued
+            })
+    }
+
+    pub fn paint_cursor(&self, identity: &WeakOutput) -> bool {
+        self.frames
+            .iter()
+            .filter_map(|frame| frame.upgrade().ok())
+            .any(|frame| {
+                let data = frame.data::<FrameData>().unwrap();
+                data.specification
+                    .as_ref()
+                    .is_some_and(|spec| spec.output == *identity && spec.cursor)
                     && *data.phase.lock().unwrap() != Phase::Done
             })
     }
 
-    pub fn take_requests(&mut self) -> Vec<Request> {
+    pub fn take_requests(&mut self, identity: &WeakOutput) -> Vec<Request> {
         let mut requests = Vec::new();
         for frame in self.frames.iter().filter_map(|frame| frame.upgrade().ok()) {
             let data = frame.data::<FrameData>().unwrap();
             let mut phase = data.phase.lock().unwrap();
-            if *phase == Phase::Queued {
+            if *phase == Phase::Queued
+                && data
+                    .specification
+                    .as_ref()
+                    .is_some_and(|spec| spec.output == *identity)
+            {
                 *phase = Phase::InFlight;
                 requests.push(Request {
                     specification: data.specification.clone().unwrap(),
@@ -246,8 +260,8 @@ impl WaylandServer {
 
 impl State {
     pub(super) fn refresh_export_dmabuf(&mut self) {
-        let configuration = self.readback_configuration();
-        let output = self.outputs.focused().map(|output| &output.output);
+        let allowed = !self.session_lock.active() && self.rendering_active;
+        let outputs = &self.outputs;
         let capabilities = self.capture_dmabuf.as_ref();
         let Some(export) = &mut self.export_dmabuf else {
             return;
@@ -258,14 +272,20 @@ impl State {
             };
             let data = frame.data::<FrameData>().unwrap();
             let spec = data.specification.as_ref().unwrap();
-            let reason = if output != Some(&spec.output) {
+            let current = outputs.get(&spec.output.downgrade());
+            let configuration = allowed
+                .then(|| current.and_then(|output| output.readback_configuration()))
+                .flatten();
+            let reason = if current.is_none() {
                 Some(frame::CancelReason::Permanent)
             } else if configuration.is_none()
                 || capabilities
                     .is_none_or(|cap| cap.context != spec.context || cap.format != spec.format)
             {
                 Some(frame::CancelReason::Temporary)
-            } else if configuration != Some(spec.configuration) {
+            } else if configuration != Some(spec.configuration)
+                || current.is_some_and(|output| output.frame_generation != spec.generation)
+            {
                 Some(frame::CancelReason::Resizing)
             } else {
                 None
@@ -289,11 +309,11 @@ impl State {
         let client = manager.client().unwrap();
         let specification = (|| {
             let output = Output::from_resource(&output).ok_or(frame::CancelReason::Permanent)?;
-            if self.outputs.focused().map(|current| &current.output) != Some(&output) {
+            if self.outputs.get(&output.downgrade()).is_none() {
                 return Err(frame::CancelReason::Permanent);
             }
             let configuration = self
-                .readback_configuration()
+                .readback_configuration(&output.downgrade())
                 .ok_or(frame::CancelReason::Temporary)?;
             let capabilities = self
                 .capture_dmabuf
@@ -301,6 +321,11 @@ impl State {
                 .ok_or(frame::CancelReason::Temporary)?;
             Ok(Specification {
                 configuration,
+                generation: self
+                    .outputs
+                    .get(&output.downgrade())
+                    .unwrap()
+                    .frame_generation,
                 output,
                 context: capabilities.context.clone(),
                 format: capabilities.format,

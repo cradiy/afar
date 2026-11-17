@@ -87,6 +87,7 @@ pub(crate) struct ImageRequest {
     pub target: Option<WindowMapping>,
     output: Output,
     epoch: u64,
+    generation: u64,
     frame: Frame,
 }
 
@@ -175,7 +176,17 @@ impl CaptureRequest {
     }
 }
 
-fn source_output(source: &ImageCaptureSource) -> Option<Output> {
+fn source_output(
+    source: &ImageCaptureSource,
+    windows: &std::collections::HashMap<super::ObjectId, super::Window>,
+) -> Option<Output> {
+    if let Some(mapping) = source.user_data().get::<WindowMapping>() {
+        let window = windows.get(&mapping.id.surface)?;
+        if window.mapping().as_ref() != Some(mapping) {
+            return None;
+        }
+        return window.output.clone();
+    }
     source.user_data().get::<WeakOutput>()?.upgrade()
 }
 
@@ -283,28 +294,37 @@ impl WaylandServer {
         self.state.refresh_output_captures();
     }
 
-    pub fn output_capture_pending(&self) -> bool {
+    pub fn output_capture_pending(&self, identity: &WeakOutput) -> bool {
         self.state.capture.as_ref().is_some_and(|capture| {
-            !capture.pending.is_empty() || capture.cursors.ready(&self.state)
+            capture
+                .pending
+                .iter()
+                .any(|request| request.output == *identity)
+                || capture.cursors.ready(&self.state, identity)
         }) || self
             .state
             .screencopy
             .as_ref()
-            .is_some_and(|copy| copy.ready())
+            .is_some_and(|copy| copy.ready(identity))
             || self
                 .state
                 .export_dmabuf
                 .as_ref()
-                .is_some_and(|export| export.ready())
+                .is_some_and(|export| export.ready(identity))
     }
 
-    pub(crate) fn take_output_captures(&mut self) -> Vec<CaptureRequest> {
+    pub(crate) fn take_output_captures(&mut self, identity: &WeakOutput) -> Vec<CaptureRequest> {
         self.state.refresh_output_captures();
         let mut requests: Vec<_> = self
             .state
             .capture
             .as_mut()
-            .map_or_else(Vec::new, |capture| std::mem::take(&mut capture.pending))
+            .map_or_else(Vec::new, |capture| {
+                capture
+                    .pending
+                    .extract_if(.., |request| request.output == *identity)
+                    .collect::<Vec<_>>()
+            })
             .into_iter()
             .map(CaptureRequest::Image)
             .collect();
@@ -316,7 +336,7 @@ impl WaylandServer {
         {
             requests.extend(
                 cursors
-                    .take_ready(&self.state)
+                    .take_ready(&self.state, identity)
                     .into_iter()
                     .map(CaptureRequest::Cursor),
             );
@@ -324,7 +344,7 @@ impl WaylandServer {
         }
         if let Some(copy) = &mut self.state.screencopy {
             requests.extend(
-                copy.take_requests()
+                copy.take_requests(identity)
                     .into_iter()
                     .map(CaptureRequest::Screencopy),
             );
@@ -332,7 +352,7 @@ impl WaylandServer {
         if let Some(export) = &mut self.state.export_dmabuf {
             requests.extend(
                 export
-                    .take_requests()
+                    .take_requests(identity)
                     .into_iter()
                     .map(CaptureRequest::Export),
             );
@@ -347,6 +367,7 @@ impl WaylandServer {
         transform: Transform,
         stamp: Duration,
     ) -> Result<(), BufferCopyError> {
+        self.state.refresh_output_captures();
         let request = match request {
             CaptureRequest::Screencopy(request) => {
                 return request.complete(pixels, transform, stamp);
@@ -409,17 +430,27 @@ impl WaylandServer {
             && self
                 .state
                 .outputs
-                .focused()
-                .is_some_and(|output| output.output == request.output);
+                .get(&request.output.downgrade())
+                .is_some();
         if !valid {
             request.frame.fail(CaptureFailureReason::Stopped);
             return None;
         }
-        let Some(configuration) = self.state.target_configuration(request.target.as_ref()) else {
+        let Some(configuration) = self
+            .state
+            .target_configuration(&request.output.downgrade(), request.target.as_ref())
+        else {
             request.frame.fail(CaptureFailureReason::Stopped);
             return None;
         };
-        if configuration.size != request.configuration.size
+        if self
+            .state
+            .outputs
+            .get(&request.output.downgrade())
+            .unwrap()
+            .frame_generation
+            != request.generation
+            || configuration.size != request.configuration.size
             || (request.target.is_some()
                 && (configuration.location != request.configuration.location
                     || configuration.scale != request.configuration.scale))
@@ -431,6 +462,7 @@ impl WaylandServer {
     }
 
     pub(crate) fn complete_output_capture_gpu(&mut self, request: CaptureRequest, stamp: Duration) {
+        self.state.refresh_output_captures();
         match request {
             CaptureRequest::Image(request) => {
                 if let Some(request) = self.validate_image_capture(request) {
@@ -454,21 +486,17 @@ impl WaylandServer {
 }
 
 impl State {
-    pub(super) fn readback_configuration(&self) -> Option<OutputConfiguration> {
-        if self.session_lock.active() || !self.rendering_active || !self.output_power_enabled() {
+    pub(super) fn readback_configuration(
+        &self,
+        identity: &WeakOutput,
+    ) -> Option<OutputConfiguration> {
+        if self.session_lock.active() || !self.rendering_active {
             return None;
         }
-        let configuration = self.outputs.focused()?.configuration;
-        // GLES readback and SHM strides use signed 32-bit byte extents.
-        configuration
-            .size
-            .w
-            .checked_mul(configuration.size.h)?
-            .checked_mul(4)?;
-        Some(configuration)
+        self.outputs.get(identity)?.readback_configuration()
     }
 
-    fn capture_configuration(&self) -> Option<OutputConfiguration> {
+    fn capture_configuration(&self, identity: &WeakOutput) -> Option<OutputConfiguration> {
         if !self
             .capture
             .as_ref()
@@ -476,20 +504,31 @@ impl State {
         {
             return None;
         }
-        self.readback_configuration()
+        self.readback_configuration(identity)
     }
 
-    fn target_configuration(&self, target: Option<&WindowMapping>) -> Option<OutputConfiguration> {
-        target_configuration(self.capture_configuration()?, target, &self.windows)
+    fn target_configuration(
+        &self,
+        identity: &WeakOutput,
+        target: Option<&WindowMapping>,
+    ) -> Option<OutputConfiguration> {
+        if target.is_some_and(|target| {
+            self.windows
+                .get(&target.id.surface)
+                .and_then(|window| window.output.as_ref())
+                .is_none_or(|output| output != identity)
+        }) {
+            return None;
+        }
+        target_configuration(self.capture_configuration(identity)?, target, &self.windows)
     }
 
     fn source_configuration(&self, source: &ImageCaptureSource) -> Option<OutputConfiguration> {
-        if source.user_data().get::<WindowMapping>().is_none()
-            && source_output(source).as_ref() != self.outputs.focused().map(|output| &output.output)
-        {
-            return None;
-        }
-        self.target_configuration(source.user_data().get::<WindowMapping>())
+        let output = source_output(source, &self.windows)?;
+        self.target_configuration(
+            &output.downgrade(),
+            source.user_data().get::<WindowMapping>(),
+        )
     }
 
     pub(super) fn refresh_output_captures(&mut self) {
@@ -499,13 +538,17 @@ impl State {
             capture.copy.cleanup();
         }
         self.refresh_cursor_captures();
-        let configuration = self.capture_configuration();
-        let output = self.outputs.focused().map(|output| &output.output);
+        let active = self
+            .capture
+            .as_ref()
+            .is_some_and(|capture| capture.supported)
+            && !self.session_lock.active()
+            && self.rendering_active;
+        let outputs = &self.outputs;
         let windows = &self.windows;
         let Some(capture) = &mut self.capture else {
             return;
         };
-        // Independent frame resources outlive their parent session objects.
         capture.sessions.retain(|session| {
             capture
                 .copy
@@ -513,7 +556,7 @@ impl State {
                 .iter()
                 .any(|reference| &session.session == reference)
         });
-        let Some(configuration) = configuration else {
+        if !active {
             if capture.active {
                 capture.epoch = capture
                     .epoch
@@ -528,44 +571,53 @@ impl State {
                 session.session.stop();
             }
             return;
-        };
+        }
         capture.active = true;
+        let configuration = |output: &Output, target: Option<&WindowMapping>| {
+            if let Some(target) = target {
+                let window = windows.get(&target.id.surface)?;
+                if window.output.as_ref() != Some(output) {
+                    return None;
+                }
+            }
+            target_configuration(
+                outputs.get(&output.downgrade())?.readback_configuration()?,
+                target,
+                windows,
+            )
+        };
         for request in capture.pending.extract_if(.., |request| {
             if request.frame.has_failed() {
                 return true;
             }
-            let Some(current) =
-                target_configuration(configuration, request.target.as_ref(), windows)
-            else {
+            let Some(current) = configuration(&request.output, request.target.as_ref()) else {
                 return true;
             };
             if current.size != request.configuration.size {
                 return true;
             }
             request.configuration = current;
+            request.generation = outputs
+                .get(&request.output.downgrade())
+                .unwrap()
+                .frame_generation;
             false
         }) {
             if !request.frame.has_failed() {
-                let reason =
-                    if target_configuration(configuration, request.target.as_ref(), windows)
-                        .is_none()
-                    {
+                request.frame.fail(
+                    if configuration(&request.output, request.target.as_ref()).is_none() {
                         CaptureFailureReason::Stopped
                     } else {
                         CaptureFailureReason::BufferConstraints
-                    };
-                request.frame.fail(reason);
+                    },
+                );
             }
         }
-        let session_configuration = |entry: &CaptureSession| {
-            let source = entry.session.source();
-            let target = source.user_data().get::<WindowMapping>();
-            (target.is_some() || source_output(&source).as_ref() == output)
-                .then(|| target_configuration(configuration, target, windows))
-                .flatten()
-        };
         for entry in capture.sessions.extract_if(.., |entry| {
-            let Some(current) = session_configuration(entry) else {
+            let source = entry.session.source();
+            let Some(current) = source_output(&source, windows).and_then(|output| {
+                configuration(&output, source.user_data().get::<WindowMapping>())
+            }) else {
                 return true;
             };
             if entry.size != current.size {
@@ -651,7 +703,13 @@ impl ImageCopyCaptureHandler for State {
             frame.fail(CaptureFailureReason::Stopped);
             return;
         };
-        let output = self.outputs.focused().unwrap().output.clone();
+        let output =
+            source_output(&source, &self.windows).expect("capture source has a registered output");
+        let generation = self
+            .outputs
+            .get(&output.downgrade())
+            .unwrap()
+            .frame_generation;
         let capture = self.capture.as_mut().unwrap();
         capture.pending.push(ImageRequest {
             configuration,
@@ -659,6 +717,7 @@ impl ImageCopyCaptureHandler for State {
             paint_cursor: session.draw_cursor(),
             output,
             epoch: capture.epoch,
+            generation,
             frame,
         });
         self.output_update = true;

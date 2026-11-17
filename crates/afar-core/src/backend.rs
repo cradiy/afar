@@ -32,7 +32,7 @@ mod scheduling;
 mod seat;
 mod seat_input;
 
-pub use capture::{CursorCapture, OutputCapture};
+pub use capture::{CursorCapture, CursorScene, OutputCapture};
 pub use completion::{FrameCompletion, UnexportableFrame};
 pub use device::{DeviceAllocator, DeviceRenderer, DeviceRendererError};
 pub use devices::{DrmDeviceEvent, DrmDeviceOpenError, DrmDeviceProbes, DrmDeviceSource};

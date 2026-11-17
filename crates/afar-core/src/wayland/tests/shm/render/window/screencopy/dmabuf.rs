@@ -232,13 +232,17 @@ pub(in super::super) fn read(renderer: &mut GlesRenderer, dma: &mut Dmabuf) -> V
 
 fn prepare(server: &mut WaylandServer, renderer: &mut GlesRenderer) -> (OutputCapture, SyncPoint) {
     let mut sync = SyncPoint::signaled();
+    let capture_output = server.output_identity().unwrap();
     let capture = OutputCapture::prepare(
         server,
+        &capture_output,
         renderer,
         Color32F::new(0., 0., 0., 1.),
-        None,
-        &[],
-        None,
+        crate::backend::CursorScene {
+            named: None,
+            tablets: &[],
+            image: None,
+        },
         &mut sync,
     )
     .unwrap();
@@ -694,13 +698,17 @@ fn native_toplevel_capture_places_named_and_client_cursors_in_window_coordinates
         drop(globals);
         peer.sync(&mut server);
         let mut sync = SyncPoint::signaled();
+        let capture_output = server.output_identity().unwrap();
         let mut capture = OutputCapture::prepare(
             &mut server,
+            &capture_output,
             renderer,
             Color32F::new(0., 0., 0., 1.),
-            (!client_cursor).then_some(&named),
-            &[],
-            None,
+            crate::backend::CursorScene {
+                named: (!client_cursor).then_some(&named),
+                tablets: &[],
+                image: None,
+            },
             &mut sync,
         )
         .unwrap();

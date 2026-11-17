@@ -44,13 +44,14 @@ pub struct CursorCapture {
     elements: Vec<SceneElement<GlesRenderer>>,
     bounds: Rectangle<i32, smithay::utils::Physical>,
 }
-struct CursorScene<'a> {
-    named: Option<&'a SceneElement<GlesRenderer>>,
-    tablets: &'a [SceneElement<GlesRenderer>],
-    image: Option<CursorCapture>,
+pub struct CursorScene<'a> {
+    pub named: Option<&'a SceneElement<GlesRenderer>>,
+    pub tablets: &'a [SceneElement<GlesRenderer>],
+    pub image: Option<CursorCapture>,
 }
 
 pub struct OutputCapture {
+    output: smithay::output::WeakOutput,
     requests: Vec<Copy>,
     images: Vec<Image>,
     failure: Option<String>,
@@ -92,16 +93,18 @@ impl OutputCapture {
     /// Import an isolated cursor image before deciding whether the output needs repainting.
     pub fn prepare_cursor(
         server: &mut WaylandServer,
+        identity: &smithay::output::WeakOutput,
         renderer: &mut GlesRenderer,
         named: Option<&SceneElement<GlesRenderer>>,
     ) -> Result<Option<CursorCapture>, smithay::backend::renderer::gles::GlesError> {
-        if !server.has_cursor_captures() {
+        if !server.has_cursor_captures(identity) {
             return Ok(None);
         }
-        let mut elements = server.cursor_capture_elements(renderer)?;
+        let mut elements = server.cursor_capture_elements(renderer, identity)?;
         let configuration = server
-            .output_configuration()
-            .expect("capture has an active output");
+            .outputs()
+            .find_map(|(output, configuration)| (output == identity).then_some(configuration))
+            .expect("capture has a registered output");
         let hotspot =
             if let crate::wayland::CursorImage::Surface { hotspot, .. } = server.cursor_image() {
                 hotspot.to_physical(configuration.scale).to_i32_round()
@@ -118,32 +121,27 @@ impl OutputCapture {
             } else {
                 (0, 0).into()
             };
-        server.update_capture_cursor(elements.iter(), hotspot);
+        server.update_capture_cursor(identity, elements.iter(), hotspot);
         Ok(server
-            .capture_cursor_bounds()
+            .capture_cursor_bounds(identity)
             .map(|bounds| CursorCapture { elements, bounds }))
     }
 
     pub fn prepare(
         server: &mut WaylandServer,
+        identity: &smithay::output::WeakOutput,
         renderer: &mut GlesRenderer,
         clear: Color32F,
-        cursor: Option<&SceneElement<GlesRenderer>>,
-        tablets: &[SceneElement<GlesRenderer>],
-        cursor_image: Option<CursorCapture>,
+        mut cursor_scene: CursorScene<'_>,
         sync: &mut SyncPoint,
     ) -> Option<Self> {
-        let requests = server.take_output_captures();
+        let requests = server.take_output_captures(identity);
         if requests.is_empty() {
             return None;
         }
-        let mut cursor_scene = CursorScene {
-            named: cursor,
-            tablets,
-            image: cursor_image,
-        };
         server.check_capture_renderer(renderer.context_id().erased());
         let mut capture = Self {
+            output: identity.clone(),
             requests: requests
                 .into_iter()
                 .map(|request| {
@@ -257,7 +255,7 @@ impl OutputCapture {
             server
                 .scene_render_elements_with_cursor(
                     renderer,
-                    server.output_identity().as_ref(),
+                    Some(&self.output),
                     configuration.location,
                     configuration.scale.into(),
                     paint_cursor,
@@ -268,7 +266,7 @@ impl OutputCapture {
             let bounds = cursor_scene.image.as_ref().unwrap().bounds;
             Some((-bounds.loc.x, -bounds.loc.y).into())
         } else if let Some(window) = window {
-            server.window_capture_cursor_offset(window, configuration)
+            server.window_capture_cursor_offset(window, configuration, &self.output)
         } else {
             Some((0, 0).into())
         };
