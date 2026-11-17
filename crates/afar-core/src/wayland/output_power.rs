@@ -143,7 +143,8 @@ impl WaylandServer {
             }
         }
         if !powered {
-            self.state.idle.clear_visibility();
+            output.invalidate_frames();
+            self.state.idle.clear_output_visibility(identity);
         }
     }
 
@@ -156,8 +157,12 @@ impl WaylandServer {
         };
         let power = &mut output.power;
         power.retire_controls();
+        let changed = power.enabled != enabled;
         power.enabled = enabled;
         power.pending = false;
+        if changed {
+            output.invalidate_frames();
+        }
         self.state.refresh_window_suspensions();
         self.state.refresh_output_captures();
     }
@@ -250,6 +255,9 @@ impl Dispatch2<control::ZwlrOutputPowerV1, State> for Control {
                         return;
                     }
                 };
+                if output.power.enabled != enabled {
+                    output.invalidate_frames();
+                }
                 output.power.enabled = enabled;
                 output.power.pending = true;
                 if !enabled {

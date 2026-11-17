@@ -16,6 +16,9 @@ impl WaylandServer {
         }
         self.state.rendering_active = active;
         if !active {
+            for output in self.state.outputs.iter_mut() {
+                output.invalidate_frames();
+            }
             self.state.invalidate_lock_frames();
             self.state.suspend_gamma();
             self.state.finish_motion();

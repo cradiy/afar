@@ -201,7 +201,7 @@ fn capture(
     canvas: &mut scene::Canvas,
 ) -> Option<crate::wayland::ScenePresentation> {
     let (_, _, states) = canvas.render(server);
-    server.capture_scene_presentation(&states)
+    server.capture_scene_presentation(&server.output_identity().unwrap(), &states)
 }
 fn present(frame: crate::wayland::ScenePresentation) {
     frame.presented(ClockId::Monotonic, Duration::new(0x1_0000_0002, 123), 0x2_0000_0003,
@@ -326,4 +326,118 @@ fn synchronized_child_feedback_waits_for_parent_and_captured_destruction_discard
     present(frame);
     app.client.sync(&mut server);
     assert_eq!(*app.log.lock().unwrap(), [(1, Event::Discarded)]);
+}
+
+#[test]
+fn two_outputs_report_their_own_refresh_and_callbacks_after_focus_changes() {
+    let mut server = server();
+    let first = server.output_identity().unwrap();
+    let second = output::additional(
+        &mut server,
+        "DP-1",
+        OutputConfiguration {
+            size: (16, 8).into(),
+            refresh_millihertz: 144_000,
+            scale: 2.,
+            location: (8, 0).into(),
+        },
+    );
+    let mut left = App::new(&mut server);
+    server.state.outputs.focus(&second);
+    let mut right = App::new(&mut server);
+    server.place_window(&right.native.id(&server, &right.client), (8, 0).into());
+    let done = Arc::new(Mutex::new(Vec::new()));
+    left.client.request_frame(&left.native.surface, 1, &done);
+    right.client.request_frame(&right.native.surface, 2, &done);
+    left.commit(&mut server, 1);
+    right.commit(&mut server, 2);
+
+    let mut left_canvas = scene::Canvas::new((8, 4), (0, 0), 1.);
+    let mut right_canvas = scene::Canvas::new((16, 8), (8, 0), 2.);
+    let (_, _, left_states) = left_canvas.render(&server);
+    let left_frame = server
+        .capture_scene_presentation(&first, &left_states)
+        .unwrap();
+    let left_callbacks = server.capture_scene_frame_callbacks(Some(&first), &left_states);
+    server.state.outputs.focus(&first);
+    let (_, _, right_states) = right_canvas.render(&server);
+    let right_frame = server
+        .capture_scene_presentation(&second, &right_states)
+        .unwrap();
+    let right_callbacks = server.capture_scene_frame_callbacks(Some(&second), &right_states);
+    present(right_frame);
+    for callbacks in right_callbacks {
+        server.send_frame_callbacks(callbacks, Duration::from_millis(20));
+    }
+    right.client.sync(&mut server);
+    left.client.sync(&mut server);
+    assert_eq!(*done.lock().unwrap(), [(2, 20)]);
+    assert!(left.log.lock().unwrap().is_empty());
+    present(left_frame);
+    for callbacks in left_callbacks {
+        server.send_frame_callbacks(callbacks, Duration::from_millis(30));
+    }
+    left.client.sync(&mut server);
+    assert_eq!(*done.lock().unwrap(), [(2, 20), (1, 30)]);
+
+    for (app, number, bindings, refresh) in
+        [(&left, 1, 0..2, 16_666_666), (&right, 2, 2..4, 6_944_444)]
+    {
+        let outputs: Vec<_> = app.globals.lock().unwrap().outputs[bindings]
+            .iter()
+            .map(|output| output.id().protocol_id())
+            .collect();
+        let log = app.log.lock().unwrap();
+        let events: Vec<_> = log
+            .iter()
+            .filter(|(id, _)| *id == number)
+            .map(|(_, event)| event)
+            .collect();
+        assert_eq!(events.len(), 3);
+        for id in outputs {
+            assert!(events.contains(&&Event::Output(id)));
+        }
+        assert!(matches!(events[2], Event::Presented(_, actual, _, _) if *actual == refresh));
+    }
+
+    done.lock().unwrap().clear();
+    left.client.request_frame(&left.native.surface, 3, &done);
+    right.client.request_frame(&right.native.surface, 4, &done);
+    left.native.surface.commit();
+    right.native.surface.commit();
+    left.client.sync(&mut server);
+    right.client.sync(&mut server);
+    let (_, _, states) = left_canvas.render(&server);
+    let stale_left = server.capture_scene_frame_callbacks(Some(&first), &states);
+    let (_, _, states) = right_canvas.render(&server);
+    let current_right = server.capture_scene_frame_callbacks(Some(&second), &states);
+    let configuration = server.state.outputs.get(&first).unwrap().configuration;
+    server.state.configure_output_effective(
+        &first,
+        OutputConfiguration {
+            size: (10, 4).into(),
+            ..configuration
+        },
+    );
+    server
+        .state
+        .configure_output_effective(&first, configuration);
+    for callbacks in stale_left {
+        assert_eq!(
+            server.send_frame_callbacks(callbacks, Duration::from_millis(40)),
+            0
+        );
+    }
+    for callbacks in current_right {
+        server.send_frame_callbacks(callbacks, Duration::from_millis(40));
+    }
+    left.client.sync(&mut server);
+    right.client.sync(&mut server);
+    assert_eq!(*done.lock().unwrap(), [(4, 40)]);
+    let (_, _, states) = left_canvas.render(&server);
+    for callbacks in server.capture_scene_frame_callbacks(Some(&first), &states) {
+        server.send_frame_callbacks(callbacks, Duration::from_millis(50));
+    }
+    left.client.sync(&mut server);
+    assert_eq!(*done.lock().unwrap(), [(4, 40), (3, 50)]);
 }

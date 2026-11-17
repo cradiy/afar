@@ -33,7 +33,7 @@ pub(super) struct Idle {
     activity: bool,
     armed: Option<Instant>,
     inhibitors: HashMap<ObjectId, usize>,
-    visibility: Option<SceneVisibility>,
+    visibility: HashMap<smithay::output::WeakOutput, SceneVisibility>,
     inhibited: bool,
     _inhibit: IdleInhibitManagerState,
 }
@@ -61,7 +61,7 @@ impl Idle {
             activity: false,
             armed: None,
             inhibitors: HashMap::new(),
-            visibility: None,
+            visibility: HashMap::new(),
             inhibited: false,
             _inhibit: IdleInhibitManagerState::new::<State>(display),
         })

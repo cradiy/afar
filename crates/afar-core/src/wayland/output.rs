@@ -105,11 +105,21 @@ pub(super) struct SceneOutput {
     pub(super) output: Output,
     global: OutputGlobal,
     pub(super) configuration: OutputConfiguration,
+    pub(super) frame_generation: u64,
     trees: HashMap<ObjectId, HashMap<ObjectId, bool>>,
     dynamic_mode: bool,
     pub(super) scaling: super::output_scale::Scaling,
     pub(super) power: super::output_power::OutputPower,
     pub(super) work_area: Rectangle<i32, Logical>,
+}
+
+impl SceneOutput {
+    pub(super) fn invalidate_frames(&mut self) {
+        self.frame_generation = self
+            .frame_generation
+            .checked_add(1)
+            .expect("output frame generation exhausted");
+    }
 }
 
 impl WaylandServer {
@@ -255,6 +265,7 @@ impl WaylandServer {
             output: output.clone(),
             global,
             configuration,
+            frame_generation: 0,
             trees: HashMap::new(),
             dynamic_mode,
             scaling,
@@ -301,6 +312,7 @@ impl WaylandServer {
         self.state
             .assign_mapped_windows_output(Some(&previous.output), Some(&current));
         let retired = previous.output.downgrade();
+        self.state.idle.clear_output_visibility(&retired);
         self.state.forget_lock_output(&retired);
         let identity = current.downgrade();
         for surface in &mut self.state.layers.surfaces {
@@ -350,6 +362,9 @@ impl WaylandServer {
         };
         self.state
             .retire_lock_output(identity, output.configuration);
+        self.state
+            .idle
+            .clear_output_visibility(&output.output.downgrade());
         self.state
             .assign_mapped_windows_output(Some(&output.output), None);
         self.state.observe_output();
@@ -411,6 +426,24 @@ fn validate_configuration(configuration: OutputConfiguration) {
 }
 
 impl State {
+    pub(super) fn surface_outputs(
+        &self,
+        surface: &WlSurface,
+    ) -> impl Iterator<Item = &SceneOutput> {
+        let id = surface.id();
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        let root = root.id();
+        self.outputs.iter().filter(move |output| {
+            output
+                .trees
+                .get(&root)
+                .is_some_and(|tree| tree.contains_key(&id))
+        })
+    }
+
     pub(super) fn window_output(&self, window: &super::Window) -> Option<&SceneOutput> {
         match &window.output {
             Some(output) => self.outputs.get(&output.downgrade()),
@@ -677,6 +710,7 @@ impl State {
             (previous.location != configuration.location).then_some(configuration.location),
         );
         output.configuration = configuration;
+        output.invalidate_frames();
         self.refresh_output_configuration();
         true
     }

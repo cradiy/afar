@@ -395,7 +395,7 @@ fn unmapping_and_output_retirement_release_reservations_and_cannot_reuse_old_map
     shell.client.sync(&mut server);
     let mut canvas = Canvas::new((12, 8), (10, 20), 1.);
     let (_, _, states) = canvas.render(&server);
-    let captured = server.capture_scene_frame_callbacks(&states);
+    let captured = server.capture_scene_frame_callbacks(None, &states);
     panel.surface.attach(None, 0, 0);
     panel.surface.commit();
     shell.client.sync(&mut server);

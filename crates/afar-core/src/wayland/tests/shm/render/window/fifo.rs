@@ -37,7 +37,8 @@ fn app(client: &mut TestClient, server: &mut WaylandServer) -> (Native, WindowId
 fn capture(server: &WaylandServer, canvas: &mut scene::Canvas) -> crate::wayland::SceneFifo {
     canvas.render(server);
     server
-        .capture_scene_fifo()
+        .output_identity()
+        .and_then(|identity| server.capture_scene_fifo(&identity))
         .expect("the scene has a pending FIFO condition")
 }
 
@@ -90,7 +91,12 @@ fn fifo_frames_release_only_their_own_conditions_and_destroying_objects_does_not
     server.present_scene_fifo(second);
     client.sync(&mut server);
     assert_eq!(canvas.draw(&server).0[0], 0xff0000ff);
-    assert!(server.capture_scene_fifo().is_none());
+    assert!(
+        server
+            .output_identity()
+            .and_then(|identity| server.capture_scene_fifo(&identity))
+            .is_none()
+    );
 }
 
 #[test]
@@ -176,7 +182,12 @@ fn unavailable_and_hidden_surfaces_do_not_stall_their_fifo_queues() {
                 "reason {reason}"
             );
         }
-        assert!(server.capture_scene_fifo().is_none());
+        assert!(
+            server
+                .output_identity()
+                .and_then(|identity| server.capture_scene_fifo(&identity))
+                .is_none()
+        );
     }
 }
 
@@ -216,7 +227,12 @@ fn sync_subsurfaces_ignore_fifo_waits_and_switching_from_desync_unblocks_cached_
     parent.surface.commit();
     client.sync(&mut server);
     assert_eq!(server.surface_content(&id).unwrap().view.dst, (4, 1).into());
-    assert!(server.capture_scene_fifo().is_none());
+    assert!(
+        server
+            .output_identity()
+            .and_then(|identity| server.capture_scene_fifo(&identity))
+            .is_none()
+    );
 }
 
 #[test]
@@ -281,7 +297,12 @@ fn fifo_state_retires_on_disconnect_and_explicit_server_shutdown() {
             client.disconnect(&mut server);
         }
         assert!(client.data.upgrade().is_none());
-        assert!(server.capture_scene_fifo().is_none());
+        assert!(
+            server
+                .output_identity()
+                .and_then(|identity| server.capture_scene_fifo(&identity))
+                .is_none()
+        );
     }
 }
 
@@ -340,7 +361,12 @@ fn a_delayed_desync_commit_still_wakes_output_after_the_parent_was_rendered_in_s
         "an applied synchronized update did not wake the output"
     );
     assert_eq!(canvas.draw(&server).0[0], 0xff0000ff);
-    assert!(server.capture_scene_fifo().is_none());
+    assert!(
+        server
+            .output_identity()
+            .and_then(|identity| server.capture_scene_fifo(&identity))
+            .is_none()
+    );
 }
 
 #[test]
@@ -396,4 +422,64 @@ fn fifo_protocol_errors_name_the_correct_object_and_isolate_the_sender() {
     let mut nested = WaylandServer::new().unwrap();
     let client = TestClient::connect(&mut nested);
     assert!(client.probe.fifo.is_none());
+}
+
+#[test]
+fn two_outputs_release_only_their_own_fifo_and_reconfiguration_retires_old_cycles() {
+    let mut server = server();
+    let first = server.output_identity().unwrap();
+    let second = output::additional(
+        &mut server,
+        "DP-1",
+        OutputConfiguration {
+            location: (8, 0).into(),
+            ..configuration()
+        },
+    );
+    let mut client = TestClient::connect(&mut server);
+    let (left, _, _red) = app(&mut client, &mut server);
+    server.state.outputs.focus(&second);
+    let (right, right_id, _right_red) = app(&mut client, &mut server);
+    server.place_window(&right_id, (8, 0).into());
+    let left_fifo = fifo(&client, &left.surface);
+    let right_fifo = fifo(&client, &right.surface);
+    for (surface, fifo) in [(&left.surface, &left_fifo), (&right.surface, &right_fifo)] {
+        fifo.set_barrier();
+        surface.commit();
+    }
+    client.sync(&mut server);
+    let first_frame = server.capture_scene_fifo(&first).unwrap();
+    server.state.outputs.focus(&first);
+    let second_frame = server.capture_scene_fifo(&second).unwrap();
+    let green = scene::solid(&client, (4, 2), 0xff00ff00);
+    for (surface, fifo) in [(&left.surface, &left_fifo), (&right.surface, &right_fifo)] {
+        fifo.wait_barrier();
+        green.attach(surface);
+        surface.commit();
+    }
+    client.sync(&mut server);
+    let mut left_canvas = scene::Canvas::new((8, 4), (0, 0), 1.);
+    let mut right_canvas = scene::Canvas::new((8, 4), (8, 0), 1.);
+    server.present_scene_fifo(second_frame);
+    client.sync(&mut server);
+    assert_eq!(right_canvas.draw(&server).0[0], 0xff00ff00);
+    assert_eq!(left_canvas.draw(&server).0[0], 0xffff0000);
+
+    server.state.configure_output_effective(
+        &first,
+        OutputConfiguration {
+            size: (10, 4).into(),
+            ..configuration()
+        },
+    );
+    server
+        .state
+        .configure_output_effective(&first, configuration());
+    server.present_scene_fifo(first_frame);
+    client.sync(&mut server);
+    assert_eq!(left_canvas.draw(&server).0[0], 0xffff0000);
+    let fresh = server.capture_scene_fifo(&first).unwrap();
+    server.present_scene_fifo(fresh);
+    client.sync(&mut server);
+    assert_eq!(left_canvas.draw(&server).0[0], 0xff00ff00);
 }

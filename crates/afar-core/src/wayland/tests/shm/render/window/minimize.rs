@@ -69,7 +69,7 @@ fn minimization_preserves_mapping_and_fullscreen_but_retires_visibility_and_old_
     let (pixels, _, states) = canvas.render(&server);
     assert_eq!(pixels[0], 0xff000000);
     assert_eq!(pixels[3 * 12 + 4], 0xffff0000);
-    let stale = server.capture_scene_frame_callbacks(&states);
+    let stale = server.capture_scene_frame_callbacks(None, &states);
     native.top.set_minimized();
     client.sync(&mut server);
     tasks.sync(&mut server);
@@ -107,7 +107,11 @@ fn minimization_preserves_mapping_and_fullscreen_but_retires_visibility_and_old_
     native.surface.commit();
     client.sync(&mut server);
     let (_, _, hidden) = canvas.render(&server);
-    assert!(server.capture_scene_frame_callbacks(&hidden).is_empty());
+    assert!(
+        server
+            .capture_scene_frame_callbacks(None, &hidden)
+            .is_empty()
+    );
     handle.unset_minimized();
     tasks.sync(&mut server);
     assert!(!server.window(&id).unwrap().is_minimized());
@@ -125,7 +129,7 @@ fn minimization_preserves_mapping_and_fullscreen_but_retires_visibility_and_old_
     assert!(!first.load(Ordering::Relaxed) && !late.load(Ordering::Relaxed));
     let (_, _, current) = canvas.render(&server);
     let mut delivered = 0;
-    for callbacks in server.capture_scene_frame_callbacks(&current) {
+    for callbacks in server.capture_scene_frame_callbacks(None, &current) {
         delivered += server.send_frame_callbacks(callbacks, Duration::from_secs(2));
     }
     assert_eq!(delivered, 2);

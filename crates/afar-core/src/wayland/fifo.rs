@@ -10,7 +10,7 @@ use smithay::{
 };
 
 use super::{
-    ObjectId, OutputConfiguration, Resource, State, WaylandServer, WlSurface,
+    ObjectId, Resource, State, WaylandServer, WlSurface,
     frame::{FrameOwner, frame_owner},
 };
 
@@ -30,7 +30,7 @@ struct Surface {
 /// Conditions from one composed scene, independent of later surface commits.
 pub(crate) struct SceneFifo {
     output: WeakOutput,
-    configuration: OutputConfiguration,
+    generation: u64,
     barriers: Vec<Barrier>,
 }
 
@@ -100,13 +100,18 @@ impl State {
 impl WaylandServer {
     fn fifo_displayable(&self, surface: &WlSurface) -> bool {
         self.state.rendering_active
-            && self.state.output_power_enabled()
-            && !self.state.outputs.is_empty()
+            && self
+                .state
+                .surface_outputs(surface)
+                .any(|output| output.power.enabled())
             && frame_owner(self, surface).is_some_and(|owner| owner != FrameOwner::Unmanaged)
     }
 
-    pub(crate) fn capture_scene_fifo(&self) -> Option<SceneFifo> {
-        let output = self.state.outputs.focused()?;
+    pub(crate) fn capture_scene_fifo(&self, identity: &WeakOutput) -> Option<SceneFifo> {
+        let output = self.state.outputs.get(identity)?;
+        if !self.state.rendering_active || !output.power.enabled() {
+            return None;
+        }
         let barriers: Vec<_> = self
             .state
             .fifo
@@ -118,22 +123,30 @@ impl WaylandServer {
                     .as_ref()
                     .filter(|barrier| !barrier.is_signaled())?;
                 let surface = tracked.surface.upgrade().ok()?;
-                (self.fifo_displayable(&surface) && !is_sync_subsurface(&surface))
-                    .then(|| barrier.clone())
+                (frame_owner(self, &surface).is_some_and(|owner| owner != FrameOwner::Unmanaged)
+                    && self
+                        .state
+                        .surface_outputs(&surface)
+                        .any(|output| output.output == *identity)
+                    && !is_sync_subsurface(&surface))
+                .then(|| barrier.clone())
             })
             .collect();
         (!barriers.is_empty()).then(|| SceneFifo {
             output: output.output.downgrade(),
-            configuration: output.configuration,
+            generation: output.frame_generation,
             barriers,
         })
     }
 
     /// Release only after the backend completes this scene's refresh cycle.
     pub(crate) fn present_scene_fifo(&mut self, fifo: SceneFifo) {
-        if self.state.outputs.focused().is_some_and(|output| {
-            output.output == fifo.output && output.configuration == fifo.configuration
-        }) {
+        if self
+            .state
+            .outputs
+            .get(&fifo.output)
+            .is_some_and(|output| output.frame_generation == fifo.generation)
+        {
             for barrier in fifo.barriers {
                 barrier.signal();
             }

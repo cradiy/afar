@@ -529,7 +529,7 @@ fn scene_pixel(
         )
         .unwrap();
     result.sync.wait().unwrap();
-    let callbacks = server.capture_scene_frame_callbacks(&result.states);
+    let callbacks = server.capture_scene_frame_callbacks(None, &result.states);
     for callbacks in callbacks {
         server.send_frame_callbacks(
             callbacks,

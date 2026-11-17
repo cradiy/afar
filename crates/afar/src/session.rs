@@ -586,6 +586,9 @@ impl Session {
         let source = self.wayland.clone();
         let mut source = source.as_source_mut();
         let server = source.server_mut();
+        let identity = server
+            .output_identity()
+            .expect("nested renderer has a published output");
         let scale = server
             .output_configuration()
             .expect("nested renderer has a published output")
@@ -646,8 +649,8 @@ impl Session {
                 return self.render_failed(error, elements);
             }
         };
-        let callbacks = server.capture_scene_frame_callbacks(&frame.states);
-        let visibility = server.capture_scene_visibility(&frame.states);
+        let callbacks = server.capture_scene_frame_callbacks(Some(&identity), &frame.states);
+        let visibility = server.capture_scene_visibility(&identity, &frame.states);
         let capture = OutputCapture::prepare(
             server,
             self.output.renderer(),

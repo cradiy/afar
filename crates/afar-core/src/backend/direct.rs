@@ -242,6 +242,7 @@ impl DirectOutput {
             }
         };
         let animating = server.advance_motion(std::time::Instant::now());
+        let power_output = server.output_identity();
         let mut elements = match server.scene_render_elements(
             graphics.renderer(),
             (0, 0).into(),
@@ -281,10 +282,16 @@ impl DirectOutput {
                 Ok(rendered) => (
                     Ok(rendered.damaged),
                     Some(rendered.sync),
-                    server.capture_scene_frame_callbacks(&rendered.states),
-                    server.capture_scene_presentation(&rendered.states),
-                    server.capture_scene_visibility(&rendered.states),
-                    server.capture_scene_fifo(),
+                    server.capture_scene_frame_callbacks(power_output.as_ref(), &rendered.states),
+                    power_output.as_ref().and_then(|identity| {
+                        server.capture_scene_presentation(identity, &rendered.states)
+                    }),
+                    power_output.as_ref().and_then(|identity| {
+                        server.capture_scene_visibility(identity, &rendered.states)
+                    }),
+                    power_output
+                        .as_ref()
+                        .and_then(|identity| server.capture_scene_fifo(identity)),
                 ),
                 Err(error) => {
                     let sync = error.completion_sync();
@@ -317,7 +324,6 @@ impl DirectOutput {
         if animating {
             let _ = self.schedule.request_update();
         }
-        let power_output = server.output_identity();
         let lock = power_output
             .as_ref()
             .and_then(|identity| server.capture_lock_frame(identity));

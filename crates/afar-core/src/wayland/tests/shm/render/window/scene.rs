@@ -50,7 +50,7 @@ impl Canvas {
 
     pub(super) fn draw_frame(&mut self, server: &mut WaylandServer) -> Vec<u32> {
         let (pixels, _, states) = self.render(server);
-        let callbacks = server.capture_scene_frame_callbacks(&states);
+        let callbacks = server.capture_scene_frame_callbacks(None, &states);
         for callbacks in callbacks {
             server.send_frame_callbacks(
                 callbacks,
@@ -155,7 +155,7 @@ fn scene_callback_batches_exclude_hidden_late_and_retired_trees() {
     b.sync(&mut server);
     let mut canvas = Canvas::new((8, 2), (0, 0), 1.0);
     let (_, _, states) = canvas.render(&server);
-    let batch = server.capture_scene_frame_callbacks(&states);
+    let batch = server.capture_scene_frame_callbacks(None, &states);
     a.request_frame(&first.surface, 6, &events);
     first.surface.commit();
     second.surface.attach(None, 0, 0);

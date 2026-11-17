@@ -71,7 +71,9 @@ fn app(server: &mut WaylandServer, color: u32) -> (TestClient, Native, TestBuffe
 }
 fn present(server: &mut WaylandServer, canvas: &mut Canvas) -> Vec<u32> {
     let (pixels, _, states) = canvas.render(server);
-    if let Some(visibility) = server.capture_scene_visibility(&states) {
+    if let Some(visibility) =
+        server.capture_scene_visibility(&server.output_identity().unwrap(), &states)
+    {
         server.present_scene_visibility(visibility);
     }
     server.flush().unwrap();
@@ -94,8 +96,12 @@ fn minimized_visibility_and_a_late_pre_minimize_frame_cannot_keep_idle_inhibited
     client.sync(&mut server);
     let mut canvas = Canvas::new((8, 4), (0, 0), 1.);
     let (_, _, states) = canvas.render(&server);
-    let displayed = server.capture_scene_visibility(&states).unwrap();
-    let stale = server.capture_scene_visibility(&states).unwrap();
+    let displayed = server
+        .capture_scene_visibility(&server.output_identity().unwrap(), &states)
+        .unwrap();
+    let stale = server
+        .capture_scene_visibility(&server.output_identity().unwrap(), &states)
+        .unwrap();
     server.present_scene_visibility(displayed);
     server.flush().unwrap();
     let mut observer = Observer::new(&mut server);
@@ -209,8 +215,10 @@ fn old_visibility_and_frame_callbacks_cannot_cross_a_window_remap() {
     client.sync(&mut server);
     let mut canvas = Canvas::new((8, 4), (0, 0), 1.);
     let (_, _, states) = canvas.render(&server);
-    let stale = server.capture_scene_visibility(&states).unwrap();
-    let callbacks = server.capture_scene_frame_callbacks(&states);
+    let stale = server
+        .capture_scene_visibility(&server.output_identity().unwrap(), &states)
+        .unwrap();
+    let callbacks = server.capture_scene_frame_callbacks(None, &states);
     native.surface.attach(None, 0, 0);
     native.surface.commit();
     client.sync(&mut server);
@@ -247,7 +255,9 @@ fn replaced_outputs_locking_and_client_loss_retire_inhibition() {
     client.sync(&mut server);
     let mut canvas = Canvas::new((8, 4), (0, 0), 1.);
     let (_, _, states) = canvas.render(&server);
-    let stale = server.capture_scene_visibility(&states).unwrap();
+    let stale = server
+        .capture_scene_visibility(&server.output_identity().unwrap(), &states)
+        .unwrap();
     let old_output = server.state.outputs.focused().unwrap().output.downgrade();
     present(&mut server, &mut canvas);
     let mut observer = Observer::new(&mut server);
@@ -332,5 +342,76 @@ fn powering_off_discards_visibility_until_a_fresh_scene_is_presented() {
         [(0, Event::Resumed), (0, Event::Idle)]
     );
     present(&mut server, &mut canvas);
+    assert_eq!(activity(&mut server, &mut observer), [(0, Event::Resumed)]);
+}
+
+#[test]
+fn two_outputs_preserve_independent_inhibition_and_reject_old_visibility_after_power_cycles() {
+    let mut server = WaylandServer::new().unwrap();
+    server.enable_output_power();
+    server.publish_output(OutputDescription::nested(), configuration());
+    let first = server.output_identity().unwrap();
+    let second = output::additional(
+        &mut server,
+        "DP-1",
+        OutputConfiguration {
+            location: (8, 0).into(),
+            ..configuration()
+        },
+    );
+    server.set_output_powered(&first, true);
+    server.set_output_powered(&second, true);
+    let (mut left, left_native, _left_buffer, _) = app(&mut server, 0xffff0000);
+    let left_manager = bind_manager(&mut left, &mut server);
+    let _left_inhibitor =
+        left_manager.create_inhibitor(&left_native.surface, &left.queue.handle(), ());
+    left.sync(&mut server);
+    server.state.outputs.focus(&second);
+    let (mut right, right_native, _right_buffer, right_id) = app(&mut server, 0xff00ff00);
+    server.place_window(&right_id, (8, 0).into());
+    let right_manager = bind_manager(&mut right, &mut server);
+    let _right_inhibitor =
+        right_manager.create_inhibitor(&right_native.surface, &right.queue.handle(), ());
+    right.sync(&mut server);
+
+    let mut left_canvas = Canvas::new((8, 4), (0, 0), 1.);
+    let mut right_canvas = Canvas::new((8, 4), (8, 0), 1.);
+    let (_, _, states) = left_canvas.render(&server);
+    let left_frame = server.capture_scene_visibility(&first, &states).unwrap();
+    let stale_left = server.capture_scene_visibility(&first, &states).unwrap();
+    let (_, _, states) = right_canvas.render(&server);
+    let right_frame = server.capture_scene_visibility(&second, &states).unwrap();
+    server.present_scene_visibility(right_frame);
+    server.present_scene_visibility(left_frame);
+    let mut observer = Observer::new(&mut server);
+    let _notification = observer.watch(0, false, 0, 0);
+    observer.sync(&mut server);
+    assert!(observer.take().is_empty());
+
+    // A dark or covered second head must not erase the first head's visible inhibitor.
+    server.set_output_powered(&second, false);
+    observer.sync(&mut server);
+    assert!(observer.take().is_empty());
+    server.set_output_powered(&second, true);
+    let (_cover_client, _cover, _cover_buffer, cover) = app(&mut server, 0xff0000ff);
+    server.place_window(&cover, (8, 0).into());
+    let (_, _, states) = right_canvas.render(&server);
+    let covered = server.capture_scene_visibility(&second, &states).unwrap();
+    server.present_scene_visibility(covered);
+    observer.sync(&mut server);
+    assert!(observer.take().is_empty());
+
+    server.set_output_powered(&first, false);
+    observer.sync(&mut server);
+    assert_eq!(observer.take(), [(0, Event::Idle)]);
+    server.set_output_powered(&first, true);
+    server.present_scene_visibility(stale_left);
+    assert_eq!(
+        activity(&mut server, &mut observer),
+        [(0, Event::Resumed), (0, Event::Idle)]
+    );
+    let (_, _, states) = left_canvas.render(&server);
+    let fresh = server.capture_scene_visibility(&first, &states).unwrap();
+    server.present_scene_visibility(fresh);
     assert_eq!(activity(&mut server, &mut observer), [(0, Event::Resumed)]);
 }

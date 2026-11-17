@@ -3,6 +3,25 @@ use smithay::backend::{input::InputTime, winit::WinitEvent};
 use wayland_client::protocol::wl_output;
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
 
+pub(super) fn additional(
+    server: &mut WaylandServer,
+    name: &str,
+    configuration: OutputConfiguration,
+) -> smithay::output::WeakOutput {
+    // Runtime desktop admission stays single-output until rendering and policy are connected.
+    let output = server.install_output(
+        OutputDescription {
+            name: name.into(),
+            ..OutputDescription::nested()
+        },
+        configuration,
+        crate::wayland::output_scale::Scaling::new(configuration.scale),
+        crate::wayland::output_power::OutputPower::new(server.state.output_power.available()),
+    );
+    server.state.refresh_output_configuration();
+    output.downgrade()
+}
+
 #[derive(Debug, PartialEq)]
 enum Event {
     Global(u32, String, u32),

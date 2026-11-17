@@ -813,7 +813,7 @@ fn compose_popup(
         )
         .unwrap();
     result.sync.wait().unwrap();
-    let first = server.capture_scene_frame_callbacks(&result.states);
+    let first = server.capture_scene_frame_callbacks(None, &result.states);
     let second =
         server.capture_frame_callbacks(server.popup(id).unwrap().surface_id(), &result.states);
     (elements, first, second)

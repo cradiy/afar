@@ -1015,7 +1015,7 @@ fn minimizing_a_native_text_input_retires_candidates_and_reactivation_owns_a_fre
     let serial = ime.serial();
     let mut canvas = scene::Canvas::new((80, 40), (0, 0), 1.);
     let (_, _, states) = canvas.render(&server);
-    let stale = server.capture_scene_frame_callbacks(&states);
+    let stale = server.capture_scene_frame_callbacks(None, &states);
     take(&ime.log);
     take(&log);
     native.top.set_minimized();
@@ -1152,7 +1152,7 @@ fn persistent_candidate_surface_tracks_new_parents_and_never_reuses_old_frame_ow
         )
         .unwrap();
     frame.sync.wait().unwrap();
-    let stale = server.capture_scene_frame_callbacks(&frame.states);
+    let stale = server.capture_scene_frame_callbacks(None, &frame.states);
     drop(target);
     let pixels = read_pixels(&mut renderer, &mut target_image);
     assert_eq!(pixels[8 * 80 + 4], 0xff00ff00);

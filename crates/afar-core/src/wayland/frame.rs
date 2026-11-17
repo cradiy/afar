@@ -5,6 +5,7 @@ use smithay::{
         element::{Id, RenderElementStates},
         utils::RendererSurfaceStateUserData,
     },
+    output::WeakOutput,
     reexports::wayland_server::Resource,
     wayland::{
         compositor::{
@@ -37,6 +38,7 @@ pub(super) enum FrameOwner {
 #[must_use]
 pub struct FrameCallbacks {
     owner: FrameOwner,
+    output: Option<(WeakOutput, u64)>,
     boundaries: Vec<(ObjectId, ObjectId)>,
 }
 
@@ -44,29 +46,60 @@ impl WaylandServer {
     /// Captures the visible scene's callback boundaries after composition.
     /// The backend retains these with the submitted frame and sends them when
     /// pacing permits. Hidden trees and later commits do not join this batch.
+    /// Pass the rendered output for display frames, or None for offscreen scenes.
     pub fn capture_scene_frame_callbacks(
         &self,
+        output: Option<&WeakOutput>,
         visibility: &RenderElementStates,
     ) -> Vec<FrameCallbacks> {
+        let output = match output {
+            Some(identity) => {
+                let Some(current) = self.state.outputs.get(identity) else {
+                    return Vec::new();
+                };
+                Some((identity.clone(), current.frame_generation))
+            }
+            None => None,
+        };
         let mut callbacks = Vec::new();
         let mut capture = |surface: &WlSurface| {
-            let requests = self.capture_frame_callbacks(&surface.id(), visibility);
+            let mut requests = self.capture_frame_callbacks(&surface.id(), visibility);
+            if let Some((identity, generation)) = &output {
+                requests.boundaries.retain(|(id, _)| {
+                    self.surface(id).is_some_and(|surface| {
+                        self.state
+                            .surface_outputs(surface)
+                            .any(|output| output.output == *identity)
+                    })
+                });
+                requests.output = Some((identity.clone(), *generation));
+            }
             if !requests.boundaries.is_empty() {
                 callbacks.push(requests);
             }
         };
-        self.for_each_scene_root(&mut capture);
+        self.for_each_scene_root(output.as_ref().map(|(identity, _)| identity), &mut capture);
         callbacks
     }
 
-    pub(super) fn for_each_scene_root(&self, mut capture: impl FnMut(&WlSurface)) {
+    pub(super) fn for_each_scene_root(
+        &self,
+        output: Option<&WeakOutput>,
+        mut capture: impl FnMut(&WlSurface),
+    ) {
+        let bounds = output
+            .and_then(|identity| self.state.outputs.get(identity))
+            .map(|output| output.configuration.bounds());
         let _: std::ops::ControlFlow<()> = self.state.visit_scene(|node| {
             match node {
                 super::scene::SceneNode::Tree { surface, .. } => capture(surface),
                 super::scene::SceneNode::Backdrop {
                     occludes_output: true,
+                    area,
                     ..
-                } => return std::ops::ControlFlow::Break(()),
+                } if bounds.is_some_and(|bounds| area.contains_rect(bounds)) => {
+                    return std::ops::ControlFlow::Break(());
+                }
                 super::scene::SceneNode::Backdrop { .. } | super::scene::SceneNode::Closing(_) => {}
             }
             std::ops::ControlFlow::Continue(())
@@ -84,6 +117,7 @@ impl WaylandServer {
     ) -> FrameCallbacks {
         let mut callbacks = FrameCallbacks {
             owner: FrameOwner::Unmanaged,
+            output: None,
             boundaries: Vec::new(),
         };
         let Some(root) = self.surface(root) else {
@@ -133,6 +167,18 @@ impl WaylandServer {
     /// The monotonic timestamp wraps to 32-bit milliseconds. Flush separately.
     /// This is a pacing hint, not GPU completion or presentation feedback.
     pub fn send_frame_callbacks(&mut self, callbacks: FrameCallbacks, time: Duration) -> usize {
+        if callbacks
+            .output
+            .as_ref()
+            .is_some_and(|(identity, generation)| {
+                self.state
+                    .outputs
+                    .get(identity)
+                    .is_none_or(|output| output.frame_generation != *generation)
+            })
+        {
+            return 0;
+        }
         let mut sent = 0;
         for (surface, last) in callbacks.boundaries {
             let Some(surface) = self.surface(&surface) else {

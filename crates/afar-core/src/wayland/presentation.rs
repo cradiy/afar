@@ -4,7 +4,7 @@ use rustix::time::ClockId;
 use smithay::{
     backend::renderer::element::{Id, RenderElementStates},
     desktop::utils::SurfacePresentationFeedback,
-    output::Output,
+    output::{Output, WeakOutput},
     reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind,
     wayland::{
         compositor::{TraversalAction, with_surface_tree_downward},
@@ -63,12 +63,13 @@ impl WaylandServer {
     /// remain surface-owned until eligible or superseded.
     pub fn capture_scene_presentation(
         &self,
+        identity: &WeakOutput,
         visibility: &RenderElementStates,
     ) -> Option<ScenePresentation> {
         self.state.presentation.as_ref()?;
-        let output = self.state.outputs.focused()?;
+        let output = self.state.outputs.get(identity)?;
         let mut callbacks = Vec::new();
-        self.for_each_scene_root(|root| {
+        self.for_each_scene_root(Some(identity), |root| {
             with_surface_tree_downward(
                 root,
                 (),

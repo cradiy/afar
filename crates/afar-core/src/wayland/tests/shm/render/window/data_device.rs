@@ -511,7 +511,7 @@ fn scene_frame_batches_do_not_cross_drag_icon_generations() {
     app.client.sync(&mut server);
     let mut canvas = scene::Canvas::new((8, 2), (0, 0), 1.0);
     let (_, _, visibility) = canvas.render(&server);
-    let stale = server.capture_scene_frame_callbacks(&visibility);
+    let stale = server.capture_scene_frame_callbacks(None, &visibility);
     release(&mut server);
     app.client.sync(&mut server);
     assert!(server.state.data_device.drag.is_none());

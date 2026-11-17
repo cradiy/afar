@@ -519,7 +519,9 @@ fn fullscreen_blocks_lower_pixels_input_holes_and_callbacks_without_reordering_g
     drop(target);
     let shifted_pixels = read_pixels(&mut renderer, &mut image);
     assert_eq!(
-        server.capture_scene_frame_callbacks(&result.states).len(),
+        server
+            .capture_scene_frame_callbacks(None, &result.states)
+            .len(),
         1,
         "an offscreen fullscreen backdrop blocked the visible lower client's frame pacing"
     );
