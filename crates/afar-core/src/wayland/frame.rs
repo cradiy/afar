@@ -177,10 +177,7 @@ pub(super) fn frame_owner(server: &WaylandServer, surface: &WlSurface) -> Option
         let parent = get_parent(&current);
         match get_role(&current) {
             Some("ext_session_lock_surface_v1") => {
-                let locked = server.state.lock_surface()?;
-                if locked.wl_surface() != &current {
-                    return None;
-                }
+                let locked = server.state.lock_surface(&current)?;
                 owner = FrameOwner::Lock(locked.ext_session_lock().id(), current.id());
             }
             Some(XDG_TOPLEVEL_ROLE | smithay::wayland::xwayland_shell::XWAYLAND_SHELL_ROLE) => {

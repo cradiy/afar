@@ -317,13 +317,17 @@ impl DirectOutput {
         if animating {
             let _ = self.schedule.request_update();
         }
+        let power_output = server.output_identity();
+        let lock = power_output
+            .as_ref()
+            .and_then(|identity| server.capture_lock_frame(identity));
         Ok(Some(DirectFrame {
             target,
             elements,
             callbacks,
             presentation,
-            lock: server.capture_lock_frame(),
-            power_output: server.output_identity(),
+            lock,
+            power_output,
             visibility,
             capture,
             fifo,

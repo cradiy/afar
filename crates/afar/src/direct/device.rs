@@ -386,6 +386,10 @@ impl Session {
         let connected = connector.filter(|connector| {
             connector.state == connector::State::Connected && !connector.modes.is_empty()
         });
+        let retired_output = connected
+            .is_none()
+            .then(|| server.output_identity())
+            .flatten();
         if connected.is_none() && server.output_configuration().is_some() {
             server.set_input_active(false);
             self.active = false;
@@ -394,6 +398,9 @@ impl Session {
         if !valid && let Some((id, _)) = &selected.output {
             device.remove_output(id)?;
             selected.output = None;
+            if let Some(output) = retired_output {
+                server.confirm_removed_output_lock(&output);
+            }
         }
         if let Some(connector) = connected {
             if selected.output.is_none() && self.seat.is_active() && device.kms().is_active() {

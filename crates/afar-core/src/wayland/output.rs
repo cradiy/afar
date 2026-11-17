@@ -301,6 +301,7 @@ impl WaylandServer {
         self.state
             .assign_mapped_windows_output(Some(&previous.output), Some(&current));
         let retired = previous.output.downgrade();
+        self.state.forget_lock_output(&retired);
         let identity = current.downgrade();
         for surface in &mut self.state.layers.surfaces {
             if surface.output.as_ref() == Some(&retired) {
@@ -348,6 +349,8 @@ impl WaylandServer {
             return false;
         };
         self.state
+            .retire_lock_output(identity, output.configuration);
+        self.state
             .assign_mapped_windows_output(Some(&output.output), None);
         self.state.observe_output();
         self.state.key_filter.cancel_press();
@@ -366,6 +369,7 @@ impl WaylandServer {
         self.state.output_update = true;
         self.state.placement_update = true;
         self.state.refresh_output_management();
+        self.state.configure_lock_surface();
         true
     }
 

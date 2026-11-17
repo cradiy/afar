@@ -6,10 +6,13 @@ use super::{
 use crate::wayland::{OperationError, WindowOperation};
 use smithay::backend::input::{InputTime, KeyState};
 use wayland_client::protocol::wl_output;
+
 use wayland_protocols::ext::session_lock::v1::client::{
     ext_session_lock_manager_v1 as manager, ext_session_lock_surface_v1 as lock_surface,
     ext_session_lock_v1 as lock,
 };
+
+mod multi_output;
 
 #[derive(Default)]
 struct Globals {
@@ -180,7 +183,13 @@ impl Locker {
     }
 
     pub fn confirm(&mut self, server: &mut WaylandServer) {
-        server.present_lock_frame(server.capture_lock_frame().unwrap());
+        server.present_lock_frame(
+            server
+                .output_identity()
+                .as_ref()
+                .and_then(|identity| server.capture_lock_frame(identity))
+                .unwrap(),
+        );
         self.client.sync(server);
     }
 }
@@ -322,7 +331,11 @@ fn stale_protected_frames_cannot_confirm_a_reconfigured_or_replaced_output() {
     let mut server = server();
     let (_client, _native, _image, _id) = app(&mut server);
     let mut locker = Locker::new(&mut server);
-    let stale = server.capture_lock_frame().unwrap();
+    let stale = server
+        .output_identity()
+        .as_ref()
+        .and_then(|identity| server.capture_lock_frame(identity))
+        .unwrap();
     let config = OutputConfiguration {
         size: (12, 6).into(),
         ..server.output_configuration().unwrap()
@@ -341,7 +354,11 @@ fn stale_protected_frames_cannot_confirm_a_reconfigured_or_replaced_output() {
             .map(|(_, w, h)| (*w, *h)),
         Some((12, 6))
     );
-    let stale = server.capture_lock_frame().unwrap();
+    let stale = server
+        .output_identity()
+        .as_ref()
+        .and_then(|identity| server.capture_lock_frame(identity))
+        .unwrap();
     let retired = server.state.outputs.focused().unwrap().output.downgrade();
     server.replace_output(OutputDescription::nested(), config);
     server.present_lock_frame(stale);
@@ -410,7 +427,13 @@ fn headless_lock_requires_backend_confirmation_and_protects_the_returning_output
     assert!(server.session_locked());
     assert_eq!(log.lock().unwrap().finished, 0);
     assert_eq!(log.lock().unwrap().locked, 0);
-    assert!(server.capture_lock_frame().is_none());
+    assert!(
+        server
+            .output_identity()
+            .as_ref()
+            .and_then(|identity| server.capture_lock_frame(identity))
+            .is_none()
+    );
     assert!(!server.set_keyboard_focus(Some(&id)));
     server.flush().unwrap();
     client.sync(&mut server);

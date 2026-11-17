@@ -84,6 +84,7 @@ impl WaylandServer {
         }
         self.state.input_activity = activity;
         if !active {
+            self.state.invalidate_lock_frames();
             self.state.suspend_gamma();
             self.state.idle.clear_visibility();
             self.state.cancel_input();

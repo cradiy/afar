@@ -260,6 +260,7 @@ fn replaced_outputs_locking_and_client_loss_retire_inhibition() {
     observer.sync(&mut server);
     assert_eq!(observer.take(), [(0, Event::Idle)]);
     assert!(old_output.upgrade().is_none());
+    server.confirm_removed_output_lock(&old_output);
     present(&mut server, &mut canvas);
     assert_eq!(activity(&mut server, &mut observer), [(0, Event::Resumed)]);
 

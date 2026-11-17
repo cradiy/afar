@@ -703,16 +703,10 @@ impl State {
             }
         }
         if self.session_lock.active() {
-            if let Some(surface) = self.lock_surface() {
+            for (surface, origin) in self.lock_surfaces() {
                 visit(SceneNode::Tree {
                     surface: surface.wl_surface(),
-                    origin: self
-                        .outputs
-                        .focused()
-                        .unwrap()
-                        .configuration
-                        .location
-                        .to_f64(),
+                    origin,
                     window: None,
                     input: true,
                     decorate: false,
