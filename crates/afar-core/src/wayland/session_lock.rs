@@ -62,7 +62,7 @@ impl WaylandServer {
     /// An empty logical output list alone does not establish this guarantee.
     pub fn confirm_headless_session_lock(&mut self) -> bool {
         assert!(
-            self.state.output.is_none(),
+            self.state.outputs.is_empty(),
             "headless confirmation requires no published output"
         );
         if self.state.input_activity != InputActivity::Closed && self.state.confirm_lock_owner() {
@@ -76,7 +76,7 @@ impl WaylandServer {
     pub(crate) fn capture_lock_frame(&self) -> Option<LockFrame> {
         let session = self.state.session_lock.session.as_ref()?;
         session.confirmation.as_ref()?;
-        let output = self.state.output.as_ref()?;
+        let output = self.state.outputs.focused()?;
         Some(LockFrame {
             owner: session.owner.clone(),
             output: output.output.clone(),
@@ -90,7 +90,7 @@ impl WaylandServer {
         };
         if session.owner != frame.owner
             || !session.owner.is_alive()
-            || !self.state.output.as_ref().is_some_and(|output| {
+            || !self.state.outputs.focused().is_some_and(|output| {
                 output.output == frame.output && output.configuration == frame.configuration
             })
         {
@@ -106,8 +106,8 @@ impl WaylandServer {
     pub(crate) fn confirm_cleared_output_lock(&mut self, identity: &WeakOutput) {
         if self
             .state
-            .output
-            .as_ref()
+            .outputs
+            .focused()
             .is_some_and(|output| output.output == *identity)
             && self.state.confirm_session_lock()
         {
@@ -118,7 +118,7 @@ impl WaylandServer {
 
 impl State {
     fn confirm_session_lock(&mut self) -> bool {
-        if self.input_activity != InputActivity::Enabled || self.output.is_none() {
+        if self.input_activity != InputActivity::Enabled || self.outputs.is_empty() {
             return false;
         }
         self.confirm_lock_owner()
@@ -146,8 +146,8 @@ impl State {
         }
         let (output, surface) = session.surface.as_ref()?;
         if self
-            .output
-            .as_ref()
+            .outputs
+            .focused()
             .is_none_or(|current| &current.output != output)
             || !surface.alive()
             || !surface.with_committed_state(|state| state.is_some())
@@ -161,8 +161,8 @@ impl State {
 
     pub(super) fn lock_surface_origin(&self, surface: &WlSurface) -> Option<Point<f64, Logical>> {
         (self.lock_surface()?.wl_surface() == surface).then(|| {
-            self.output
-                .as_ref()
+            self.outputs
+                .focused()
                 .unwrap()
                 .configuration
                 .location
@@ -173,7 +173,7 @@ impl State {
     pub(super) fn configure_lock_surface(&mut self) {
         if let Some(session) = &mut self.session_lock.session
             && let Some((output, surface)) = &session.surface
-            && let Some(current) = &self.output
+            && let Some(current) = self.outputs.focused()
         {
             if *output != current.output {
                 session.surface = None;
@@ -269,7 +269,7 @@ impl SessionLockHandler for State {
         let Some(session) = &mut self.session_lock.session else {
             return;
         };
-        let Some(current) = &self.output else {
+        let Some(current) = self.outputs.focused() else {
             return;
         };
         if session.owner != *surface.ext_session_lock()

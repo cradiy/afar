@@ -157,7 +157,7 @@ impl State {
     ) -> bool {
         if !self.interaction_allowed(edge)
             || self.focused_window() != Some(target)
-            || self.output.is_none()
+            || self.outputs.is_empty()
             || self.pointer_grabbed()
             || self.touch_grabbed()
             || self.pointer_constraints.is_active()
@@ -200,7 +200,7 @@ impl State {
         if self.focused_window() != Some(target)
             || self.input_activity != InputActivity::Enabled
             || self.session_lock.active()
-            || self.output.is_none()
+            || self.outputs.is_empty()
             || !self
                 .window(target)
                 .is_some_and(|window| self.keyboard_eligible(window))
@@ -234,7 +234,7 @@ impl State {
             .is_some_and(|(target, _)| {
                 !self.interaction_valid()
                     || self.focused_window() != Some(target)
-                    || self.output.is_none()
+                    || self.outputs.is_empty()
                     || self.input_activity != InputActivity::Enabled
             })
         {

@@ -196,7 +196,7 @@ impl Cursors {
                 configuration,
                 frame: pending.frame,
                 session: pending.session,
-                output: state.output.as_ref().unwrap().output.clone(),
+                output: state.outputs.focused().unwrap().output.clone(),
                 epoch: capture.epoch,
                 generation: self.generation,
                 hotspot: visual.hotspot,
@@ -452,8 +452,8 @@ impl WaylandServer {
             .is_some_and(|capture| capture.active && capture.epoch == request.epoch)
             && self
                 .state
-                .output
-                .as_ref()
+                .outputs
+                .focused()
                 .is_some_and(|output| output.output == request.output)
             && valid_pointer(&self.state, &request.session.pointer())
             && self
@@ -469,7 +469,7 @@ impl WaylandServer {
             .visual
             .as_ref()
             .is_none_or(|visual| visual.bounds.size != request.configuration.size)
-            || self.state.output.as_ref().unwrap().configuration.scale
+            || self.state.outputs.focused().unwrap().configuration.scale
                 != request.configuration.scale
         {
             request.frame.fail(CaptureFailureReason::BufferConstraints);

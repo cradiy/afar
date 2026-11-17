@@ -203,8 +203,8 @@ impl WaylandServer {
                 .is_none_or(|hint| {
                     hint.upgrade().is_some_and(|output| {
                         self.state
-                            .output
-                            .as_ref()
+                            .outputs
+                            .focused()
                             .is_some_and(|current| current.output == output)
                     })
                 });
@@ -212,7 +212,7 @@ impl WaylandServer {
                 && !self.session_locked()
                 && seat_matches
                 && output_matches
-                && self.state.output.is_some();
+                && !self.state.outputs.is_empty();
             if allowed {
                 match event {
                     InputEvent::PointerMotion { event } => {

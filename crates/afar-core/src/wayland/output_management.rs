@@ -35,7 +35,7 @@ struct Snapshot {
 }
 impl Snapshot {
     fn read(state: &State) -> Option<Self> {
-        let output = state.output.as_ref()?;
+        let output = state.outputs.focused()?;
         let physical = output.output.physical_properties().size;
         Some(Self {
             identity: output.output.downgrade(),
@@ -316,8 +316,8 @@ impl Dispatch2<manager::ZwlrOutputManagerV1, State> for Manager {
         match request {
             manager::Request::CreateConfiguration { id, serial } => {
                 let identity = state
-                    .output
-                    .as_ref()
+                    .outputs
+                    .focused()
                     .map(|output| output.output.downgrade());
                 data.init(
                     id,
@@ -463,8 +463,8 @@ impl Dispatch2<config::ZwlrOutputConfigurationV1, State> for Configuration {
                 transaction.used = true;
                 let current = state.output_management.as_ref().unwrap();
                 let identity = state
-                    .output
-                    .as_ref()
+                    .outputs
+                    .focused()
                     .map(|output| output.output.downgrade());
                 if current.serial != transaction.serial || identity != transaction.identity {
                     resource.cancelled();
@@ -489,7 +489,7 @@ impl Dispatch2<config::ZwlrOutputConfigurationV1, State> for Configuration {
                     resource.failed();
                     return;
                 }
-                let output = state.output.as_ref().unwrap();
+                let output = state.outputs.focused().unwrap();
                 let properties = selected.properties.lock().unwrap();
                 let configuration = output.configuration;
                 let mode_ok = match properties.mode {

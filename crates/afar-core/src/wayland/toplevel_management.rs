@@ -414,7 +414,7 @@ impl Dispatch2<handle::ZwlrForeignToplevelHandleV1, State> for Target {
             handle::Request::UnsetMaximized => WindowModeAction::SetMaximized(false),
             handle::Request::SetFullscreen { output } => {
                 if output.as_ref().is_some_and(|output| {
-                    state.output.as_ref().is_none_or(|current| {
+                    state.outputs.focused().is_none_or(|current| {
                         Output::from_resource(output).as_ref() != Some(&current.output)
                     })
                 }) {

@@ -288,9 +288,10 @@ impl State {
             return false;
         }
         let bounds = self
-            .layers
-            .work_area
-            .map(|area| area.size)
+            .windows
+            .get(&native.wl_surface().id())
+            .and_then(|window| self.window_output(window))
+            .map(|output| output.work_area.size)
             .filter(|size| size.w > 0 && size.h > 0);
         native.with_pending_state(|state| {
             let changed = state.bounds != bounds;
@@ -395,6 +396,18 @@ impl State {
             .windows
             .get(&surface.id())
             .and_then(|window| self.focused_parent(window));
+        let assignment = self
+            .windows
+            .get(&surface.id())
+            .filter(|window| !window.mapped)
+            .and_then(|window| {
+                window
+                    .parent
+                    .as_ref()
+                    .and_then(|parent| self.window(parent))
+                    .and_then(|parent| parent.output.clone())
+                    .or_else(|| self.outputs.focused().map(|output| output.output.clone()))
+            });
         let Some(window) = self.windows.get_mut(&surface.id()) else {
             return false;
         };
@@ -426,7 +439,7 @@ impl State {
             self.dialog_focus_dirty = true;
             self.placement_update = true;
             if window.mapped {
-                window.output = self.output.as_ref().map(|output| output.output.clone());
+                window.output = assignment;
                 if window.x11().is_some() {
                     window.floating.natural_size = window.geometry().map(|geometry| geometry.size);
                 }

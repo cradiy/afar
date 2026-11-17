@@ -301,7 +301,7 @@ impl WaylandServer {
 impl State {
     pub(super) fn refresh_screencopy(&mut self) {
         let configuration = self.readback_configuration();
-        let output = self.output.as_ref().map(|output| &output.output);
+        let output = self.outputs.focused().map(|output| &output.output);
         let Some(copy) = &mut self.screencopy else {
             return;
         };
@@ -359,7 +359,7 @@ impl State {
             }
             let configuration = self.readback_configuration()?;
             let output = Output::from_resource(&output)?;
-            if self.output.as_ref()?.output != output {
+            if self.outputs.focused()?.output != output {
                 return None;
             }
             let region = match region {

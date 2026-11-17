@@ -342,7 +342,7 @@ fn stale_protected_frames_cannot_confirm_a_reconfigured_or_replaced_output() {
         Some((12, 6))
     );
     let stale = server.capture_lock_frame().unwrap();
-    let retired = server.state.output.as_ref().unwrap().output.downgrade();
+    let retired = server.state.outputs.focused().unwrap().output.downgrade();
     server.replace_output(OutputDescription::nested(), config);
     server.present_lock_frame(stale);
     assert!(

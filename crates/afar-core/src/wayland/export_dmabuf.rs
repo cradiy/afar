@@ -247,7 +247,7 @@ impl WaylandServer {
 impl State {
     pub(super) fn refresh_export_dmabuf(&mut self) {
         let configuration = self.readback_configuration();
-        let output = self.output.as_ref().map(|output| &output.output);
+        let output = self.outputs.focused().map(|output| &output.output);
         let capabilities = self.capture_dmabuf.as_ref();
         let Some(export) = &mut self.export_dmabuf else {
             return;
@@ -289,7 +289,7 @@ impl State {
         let client = manager.client().unwrap();
         let specification = (|| {
             let output = Output::from_resource(&output).ok_or(frame::CancelReason::Permanent)?;
-            if self.output.as_ref().map(|current| &current.output) != Some(&output) {
+            if self.outputs.focused().map(|current| &current.output) != Some(&output) {
                 return Err(frame::CancelReason::Permanent);
             }
             let configuration = self

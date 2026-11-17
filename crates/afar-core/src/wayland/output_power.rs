@@ -74,8 +74,8 @@ pub(super) struct Control {
 
 impl State {
     pub(super) fn output_power_enabled(&self) -> bool {
-        self.output
-            .as_ref()
+        self.outputs
+            .focused()
             .is_some_and(|output| output.power.enabled())
     }
 }
@@ -85,7 +85,7 @@ impl WaylandServer {
     /// scanout and report actual KMS presentation. Call before publishing output.
     pub fn enable_output_power(&mut self) {
         assert!(self.state.output_power.global.is_none());
-        assert!(self.state.output.is_none());
+        assert!(self.state.outputs.is_empty());
         self.state.output_power.global = Some(
             self.display
                 .handle()
@@ -97,28 +97,24 @@ impl WaylandServer {
     /// independent: a dark output can still deliver activity to a power policy.
     pub fn output_powered(&self, identity: &WeakOutput) -> bool {
         self.state
-            .output
-            .as_ref()
-            .is_some_and(|output| output.output == *identity && output.power.powered)
+            .outputs
+            .get(identity)
+            .is_some_and(|output| output.power.powered)
     }
 
     /// Requested rendering admission. Initial output publication also needs a
     /// repaint before the backend can report the output as powered.
     pub fn output_power_enabled(&self, identity: &WeakOutput) -> bool {
         self.state
-            .output
-            .as_ref()
-            .is_some_and(|output| output.output == *identity && output.power.enabled())
+            .outputs
+            .get(identity)
+            .is_some_and(|output| output.power.enabled())
     }
 
     /// Latest accepted desired state, retained until it is actually established.
     /// A busy KMS flip or inactive seat must defer it without polling.
     pub fn output_power_request(&self, identity: &WeakOutput) -> Option<bool> {
-        let output = self
-            .state
-            .output
-            .as_ref()
-            .filter(|output| output.output == *identity)?;
+        let output = self.state.outputs.get(identity)?;
         output.power.pending.then_some(output.power.enabled)
     }
 
@@ -128,12 +124,7 @@ impl WaylandServer {
         if self.state.output_power.global.is_none() {
             return;
         }
-        let Some(output) = self
-            .state
-            .output
-            .as_mut()
-            .filter(|output| output.output == *identity)
-        else {
+        let Some(output) = self.state.outputs.get_mut(identity) else {
             return;
         };
         let power = &mut output.power;
@@ -160,12 +151,7 @@ impl WaylandServer {
     /// unchanged rendering admission, which can differ from displayed power
     /// while an enabling frame is still in flight.
     pub fn fail_output_power(&mut self, identity: &WeakOutput, enabled: bool) {
-        let Some(output) = self
-            .state
-            .output
-            .as_mut()
-            .filter(|output| output.output == *identity)
-        else {
+        let Some(output) = self.state.outputs.get_mut(identity) else {
             return;
         };
         let power = &mut output.power;
@@ -212,10 +198,9 @@ impl Dispatch2<manager::ZwlrOutputPowerManagerV1, State> for Manager {
                         output: identity.clone(),
                     },
                 );
-                let Some(current) = state
-                    .output
-                    .as_mut()
-                    .filter(|current| identity.as_ref() == Some(&current.output.downgrade()))
+                let Some(current) = identity
+                    .as_ref()
+                    .and_then(|identity| state.outputs.get_mut(identity))
                 else {
                     control.failed();
                     return;
@@ -246,10 +231,10 @@ impl Dispatch2<control::ZwlrOutputPowerV1, State> for Control {
     ) {
         match request {
             control::Request::SetMode { mode } => {
-                let Some(output) = state
+                let Some(output) = self
                     .output
-                    .as_mut()
-                    .filter(|output| self.output.as_ref() == Some(&output.output.downgrade()))
+                    .as_ref()
+                    .and_then(|identity| state.outputs.get_mut(identity))
                 else {
                     return;
                 };
@@ -283,10 +268,10 @@ impl Dispatch2<control::ZwlrOutputPowerV1, State> for Control {
     }
 
     fn destroyed(&self, state: &mut State, _: ClientId, resource: &control::ZwlrOutputPowerV1) {
-        if let Some(output) = state
+        if let Some(output) = self
             .output
-            .as_mut()
-            .filter(|output| self.output.as_ref() == Some(&output.output.downgrade()))
+            .as_ref()
+            .and_then(|identity| state.outputs.get_mut(identity))
         {
             output.power.controls.remove(&resource.id());
         }

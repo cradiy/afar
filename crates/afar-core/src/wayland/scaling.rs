@@ -7,7 +7,12 @@ use super::{State, Transform, WlSurface};
 
 impl State {
     pub(super) fn refresh_surface_scale(&self, surface: &WlSurface) {
-        let Some(output) = &self.output else {
+        let owner = self.surface_owner(surface);
+        let output = match owner {
+            Some(owner) => self.scene_owner_output(&owner),
+            None => self.outputs.focused(),
+        };
+        let Some(output) = output else {
             return;
         };
         let scale = output.configuration.scale;

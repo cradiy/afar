@@ -149,7 +149,8 @@ impl State {
         }
         let parent = popup.native.get_parent()?;
         let transform = self.surface_transform(&parent.surface)?;
-        let bounds = self.output.as_ref()?.configuration.bounds();
+        let owner = self.surface_owner(&parent.surface)?;
+        let bounds = self.scene_owner_output(&owner)?.configuration.bounds();
         let tree =
             smithay::desktop::utils::bbox_from_surface_tree(popup.native.wl_surface(), (0, 0));
         if tree.size.w <= 0 || tree.size.h <= 0 {

@@ -61,7 +61,7 @@ impl WaylandServer {
         let window = self.window(&pending.target);
         if pending.deadline <= Instant::now()
             || self.state.input_activity != InputActivity::Enabled
-            || self.state.output.is_none()
+            || self.state.outputs.is_empty()
             || window.is_none()
         {
             self.state.activation.pending = None;
@@ -87,7 +87,7 @@ impl XdgActivationHandler for State {
     fn token_created(&mut self, _: XdgActivationToken, data: XdgActivationTokenData) -> bool {
         if self.session_lock.active()
             || self.input_activity != InputActivity::Enabled
-            || self.output.is_none()
+            || self.outputs.is_empty()
         {
             return false;
         }
@@ -143,7 +143,7 @@ impl XdgActivationHandler for State {
             .expect("accepted tokens carry input authority");
         if grant.deadline <= Instant::now()
             || self.input_activity != InputActivity::Enabled
-            || self.output.is_none()
+            || self.outputs.is_empty()
         {
             return;
         }

@@ -30,7 +30,7 @@ impl WaylandServer {
         if self.state.idle.inhibitors.is_empty() {
             return None;
         }
-        let output = self.state.output.as_ref()?;
+        let output = self.state.outputs.focused()?;
         let mut visible = HashMap::new();
         for id in self.state.idle.inhibitors.keys() {
             if let Some(surface) = self.surface(id)
@@ -52,7 +52,7 @@ impl WaylandServer {
     /// A removed or reconfigured output cannot publish an old visibility snapshot.
     pub fn present_scene_visibility(&mut self, visibility: SceneVisibility) {
         if self.state.input_activity == InputActivity::Enabled
-            && self.state.output.as_ref().is_some_and(|output| {
+            && self.state.outputs.focused().is_some_and(|output| {
                 output.output == visibility.output
                     && output.configuration == visibility.configuration
             })
@@ -72,7 +72,7 @@ impl WaylandServer {
                 .visibility
                 .as_ref()
                 .is_some_and(|visibility| {
-                    self.state.output.as_ref().is_some_and(|output| {
+                    self.state.outputs.focused().is_some_and(|output| {
                         output.output == visibility.output
                             && output.configuration == visibility.configuration
                     }) && self.state.idle.inhibitors.keys().any(|id| {

@@ -67,8 +67,8 @@ impl WaylandServer {
     pub fn enable_gamma_control(&mut self, device: GammaDevice) -> io::Result<()> {
         let output = self
             .state
-            .output
-            .as_ref()
+            .outputs
+            .focused()
             .expect("gamma belongs to a published output")
             .output
             .clone();
@@ -213,8 +213,8 @@ impl State {
             .filter(|backend| {
                 Output::from_resource(&output).as_ref() == Some(&backend.output)
                     && self
-                        .output
-                        .as_ref()
+                        .outputs
+                        .focused()
                         .is_some_and(|current| current.output == backend.output)
             })
             .map(|backend| backend.device.size());

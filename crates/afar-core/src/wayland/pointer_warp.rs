@@ -58,8 +58,8 @@ impl PointerWarpHandler for State {
         };
         let location = transform.global(position);
         if self
-            .output
-            .as_ref()
+            .outputs
+            .focused()
             .is_none_or(|output| !output.configuration.bounds().contains(location))
             || (!self.pointer.is_grabbed()
                 && self

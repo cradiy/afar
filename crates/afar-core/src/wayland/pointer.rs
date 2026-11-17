@@ -313,7 +313,7 @@ impl State {
         if self.pointer_present {
             let previous = self.pointer.current_location();
             let location = if self.pointer_bounds_dirty && !self.pointer.is_grabbed() {
-                if let Some(output) = &self.output {
+                if let Some(output) = self.outputs.focused() {
                     self.pointer_bounds_dirty = false;
                     output.configuration.clamp_input(previous)
                 } else {

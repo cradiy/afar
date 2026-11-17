@@ -408,8 +408,8 @@ impl WaylandServer {
             .is_some_and(|capture| capture.epoch == request.epoch && capture.active)
             && self
                 .state
-                .output
-                .as_ref()
+                .outputs
+                .focused()
                 .is_some_and(|output| output.output == request.output);
         if !valid {
             request.frame.fail(CaptureFailureReason::Stopped);
@@ -458,7 +458,7 @@ impl State {
         if self.session_lock.active() || !self.rendering_active || !self.output_power_enabled() {
             return None;
         }
-        let configuration = self.output.as_ref()?.configuration;
+        let configuration = self.outputs.focused()?.configuration;
         // GLES readback and SHM strides use signed 32-bit byte extents.
         configuration
             .size
@@ -485,7 +485,7 @@ impl State {
 
     fn source_configuration(&self, source: &ImageCaptureSource) -> Option<OutputConfiguration> {
         if source.user_data().get::<WindowMapping>().is_none()
-            && source_output(source).as_ref() != self.output.as_ref().map(|output| &output.output)
+            && source_output(source).as_ref() != self.outputs.focused().map(|output| &output.output)
         {
             return None;
         }
@@ -500,7 +500,7 @@ impl State {
         }
         self.refresh_cursor_captures();
         let configuration = self.capture_configuration();
-        let output = self.output.as_ref().map(|output| &output.output);
+        let output = self.outputs.focused().map(|output| &output.output);
         let windows = &self.windows;
         let Some(capture) = &mut self.capture else {
             return;
@@ -651,7 +651,7 @@ impl ImageCopyCaptureHandler for State {
             frame.fail(CaptureFailureReason::Stopped);
             return;
         };
-        let output = self.output.as_ref().unwrap().output.clone();
+        let output = self.outputs.focused().unwrap().output.clone();
         let capture = self.capture.as_mut().unwrap();
         capture.pending.push(ImageRequest {
             configuration,

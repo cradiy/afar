@@ -27,7 +27,6 @@ pub(super) struct LayerId {
 pub(super) struct Layers {
     shell: WlrLayerShellState,
     pub surfaces: Vec<Surface>,
-    pub work_area: Option<Rectangle<i32, Logical>>,
     pub restore: Option<WindowId>,
 }
 
@@ -39,6 +38,7 @@ pub(super) struct Surface {
     committed: bool,
     closed: bool,
     pub location: Option<Point<i32, Logical>>,
+    pub output: Option<smithay::output::WeakOutput>,
     in_flight: Option<Serial>,
     layout: Option<LayerSurfaceCachedState>,
     content_size: Option<Size<i32, Logical>>,
@@ -52,7 +52,6 @@ impl Layers {
                 ClientState::is_unrestricted,
             ),
             surfaces: Vec::new(),
-            work_area: None,
             restore: None,
         }
     }
@@ -77,7 +76,7 @@ impl WaylandServer {
     /// Usable logical output area after committed, mapped layer reservations.
     /// Fullscreen continues to use the complete output.
     pub fn output_work_area(&self) -> Option<Rectangle<i32, Logical>> {
-        self.state.layers.work_area
+        self.state.outputs.focused().map(|output| output.work_area)
     }
 }
 
@@ -265,66 +264,71 @@ impl State {
             self.dismiss_root_popups(&root);
             self.clear_output_tree(&root);
         }
-        self.layers.work_area = None;
         self.refresh_layer_focus();
     }
 
     pub(super) fn arrange_layers(&mut self) {
-        let Some(output) = &self.output else {
-            return;
-        };
-        let full = Rectangle::new(
-            output.configuration.location,
-            output.configuration.bounds().size.to_i32_round(),
-        );
-        let mut available = full;
-        for exclusive in [true, false] {
-            for layer in [Layer::Overlay, Layer::Top, Layer::Bottom, Layer::Background] {
-                for surface in &mut self.layers.surfaces {
-                    if surface.closed || !surface.committed {
-                        continue;
-                    }
-                    let state = surface.state();
-                    let edge = exclusive_edge(&state);
-                    let reserves = matches!(state.exclusive_zone, ExclusiveZone::Exclusive(_))
-                        && edge.is_some();
-                    if state.layer != layer || reserves != exclusive {
-                        continue;
-                    }
-                    let area = if state.exclusive_zone == ExclusiveZone::DontCare {
-                        full
-                    } else {
-                        available
-                    };
-                    let actual = surface.mapped.then(|| {
-                        with_renderer_surface_state(surface.native.wl_surface(), |state| {
-                            state.view().unwrap().dst
-                        })
-                        .unwrap()
-                    });
-                    let Some((configured, location)) = geometry(&state, area, actual) else {
-                        surface.close();
-                        continue;
-                    };
-                    surface.location = surface.mapped.then_some(location);
-                    surface
-                        .native
-                        .with_pending_state(|pending| pending.size = Some(configured));
-                    if surface.in_flight.is_none() {
-                        surface.in_flight = surface.native.send_pending_configure();
-                    }
-                    if surface.mapped
-                        && let ExclusiveZone::Exclusive(amount) = state.exclusive_zone
-                        && let Some(edge) = edge
-                    {
-                        reserve(&mut available, edge, amount, &state);
+        let mut changed = false;
+        for output in self.outputs.iter_mut() {
+            let full = Rectangle::new(
+                output.configuration.location,
+                output.configuration.bounds().size.to_i32_round(),
+            );
+            let mut available = full;
+            for exclusive in [true, false] {
+                for layer in [Layer::Overlay, Layer::Top, Layer::Bottom, Layer::Background] {
+                    for surface in &mut self.layers.surfaces {
+                        if surface.closed
+                            || !surface.committed
+                            || surface.output.as_ref() != Some(&output.output.downgrade())
+                        {
+                            continue;
+                        }
+                        let state = surface.state();
+                        let edge = exclusive_edge(&state);
+                        let reserves = matches!(state.exclusive_zone, ExclusiveZone::Exclusive(_))
+                            && edge.is_some();
+                        if state.layer != layer || reserves != exclusive {
+                            continue;
+                        }
+                        let area = if state.exclusive_zone == ExclusiveZone::DontCare {
+                            full
+                        } else {
+                            available
+                        };
+                        let actual = surface.mapped.then(|| {
+                            with_renderer_surface_state(surface.native.wl_surface(), |state| {
+                                state.view().unwrap().dst
+                            })
+                            .unwrap()
+                        });
+                        let Some((configured, location)) = geometry(&state, area, actual) else {
+                            surface.close();
+                            continue;
+                        };
+                        surface.location = surface.mapped.then_some(location);
+                        surface
+                            .native
+                            .with_pending_state(|pending| pending.size = Some(configured));
+                        if surface.in_flight.is_none() {
+                            surface.in_flight = surface.native.send_pending_configure();
+                        }
+                        if surface.mapped
+                            && let ExclusiveZone::Exclusive(amount) = state.exclusive_zone
+                            && let Some(edge) = edge
+                        {
+                            reserve(&mut available, edge, amount, &state);
+                        }
                     }
                 }
             }
+            if output.work_area != available {
+                changed = true;
+                output.work_area = available;
+            }
         }
-        if self.layers.work_area != Some(available) {
+        if changed {
             self.move_drop = None;
-            self.layers.work_area = Some(available);
             self.reconfigure_window_modes();
             self.placement_update = true;
         }
@@ -357,11 +361,13 @@ impl WlrLayerShellHandler for State {
         _: Layer,
         _: String,
     ) {
-        let closed = self.output.as_ref().is_none_or(|current| {
-            output.as_ref().is_some_and(|resource| {
-                Output::from_resource(resource).as_ref() != Some(&current.output)
-            })
-        });
+        let assigned = match output {
+            Some(resource) => Output::from_resource(&resource)
+                .and_then(|output| self.outputs.get(&output.downgrade())),
+            None => self.outputs.focused(),
+        }
+        .map(|output| output.output.downgrade());
+        let closed = assigned.is_none();
         let mut surface = Surface {
             id: LayerId {
                 surface: native.wl_surface().id(),
@@ -373,6 +379,7 @@ impl WlrLayerShellHandler for State {
             committed: false,
             closed: false,
             location: None,
+            output: assigned,
             in_flight: None,
             layout: None,
             content_size: None,

@@ -65,7 +65,7 @@ impl State {
         {
             return false;
         }
-        let Some(output) = &self.output else {
+        let Some(output) = self.outputs.focused() else {
             return false;
         };
         let bounds = output.configuration.bounds();
@@ -102,7 +102,7 @@ impl State {
         }
         let suspended = hidden
             || self.session_lock.active()
-            || self.output.is_none()
+            || self.outputs.is_empty()
             || !self.rendering_active
             || !self.output_power_enabled();
         native.with_pending_state(|state| {

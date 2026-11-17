@@ -386,7 +386,7 @@ impl State {
 
     fn pad_target_eligible(&self, surface: &WlSurface) -> bool {
         self.input_activity == InputActivity::Enabled
-            && self.output.is_some()
+            && !self.outputs.is_empty()
             && self.surface_origin(surface).is_some()
             && self.popup_pointer_allowed(&surface.id())
             && (!self.session_lock.active() || self.lock_surface_origin(surface).is_some())

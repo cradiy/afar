@@ -94,7 +94,7 @@ impl DataDeviceHandler for State {
                 .client()
                 .is_some_and(|client| client.get_data::<super::ClientState>().is_some())
             && self.input_activity == InputActivity::Enabled
-            && self.output.is_some()
+            && !self.outputs.is_empty()
             && self.interaction.is_none()
             && self.data_device.drag.is_none()
             && self.surface_origin(origin).is_some()

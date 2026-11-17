@@ -214,6 +214,84 @@ fn native(
 }
 
 #[test]
+fn registered_outputs_keep_window_membership_scale_and_mode_targets_independent() {
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(OutputDescription::nested(), configuration());
+    let mut client = TestClient::connect(&mut server);
+    let (registry, log) = discover(&mut client, &mut server);
+    let (first_output, _first_manager, _first_xdg) =
+        bind(&mut client, &mut server, &registry, &log);
+    let (first, _first_buffer, first_id) = native(&mut client, &mut server, &log);
+    assert!(server.place_window(&first_id, (0, 0).into()));
+
+    // Exercise the core registry before the desktop backend admits multiple heads.
+    let second_config = OutputConfiguration {
+        size: (16, 12).into(),
+        scale: 2.,
+        location: (6, 0).into(),
+        ..configuration()
+    };
+    let second = server.install_output(
+        OutputDescription {
+            name: "DP-1".into(),
+            ..OutputDescription::nested()
+        },
+        second_config,
+        crate::wayland::output_scale::Scaling::new(2.),
+        crate::wayland::output_power::OutputPower::new(false),
+    );
+    server.state.refresh_output_configuration();
+    client.sync(&mut server);
+    let (second_output, _second_manager, _second_xdg) =
+        bind(&mut client, &mut server, &registry, &log);
+    assert_eq!(
+        server.window(&first_id).unwrap().output_name().as_deref(),
+        Some("afar-nested-0")
+    );
+    server.state.outputs.focus(&second.downgrade());
+    let (second_window, _second_buffer, second_id) = native(&mut client, &mut server, &log);
+    assert!(server.place_window(&second_id, (6, 0).into()));
+    client.sync(&mut server);
+    let events = take(&log);
+    assert!(events.contains(&Event::Enter(
+        first.surface.id().protocol_id(),
+        first_output.id().protocol_id()
+    )));
+    assert!(events.contains(&Event::Enter(
+        second_window.surface.id().protocol_id(),
+        second_output.id().protocol_id()
+    )));
+    assert!(!events.contains(&Event::Enter(
+        first.surface.id().protocol_id(),
+        second_output.id().protocol_id()
+    )));
+
+    server
+        .set_output_scale("afar-nested-0", OutputScale::new(1.5).unwrap())
+        .unwrap();
+    client.sync(&mut server);
+    let events = take(&log);
+    assert!(events.contains(&Event::Scale(first_output.id().protocol_id(), 2)));
+    assert!(!events.iter().any(
+        |event| matches!(event, Event::Scale(id, _) if *id == second_output.id().protocol_id())
+    ));
+    assert_eq!(server.output_configuration(), Some(second_config));
+    assert_eq!(
+        server
+            .outputs()
+            .map(|(output, _)| output.name())
+            .collect::<Vec<_>>(),
+        ["DP-1", "afar-nested-0"]
+    );
+    for (id, size) in [(&first_id, (4, 3)), (&second_id, (8, 6))] {
+        assert!(server.change_window_mode(id, WindowModeAction::SetMaximized(true)));
+        assert_eq!(server.window_pending(id).unwrap().size, Some(size.into()));
+    }
+    server.shutdown().unwrap();
+    assert_eq!(server.outputs().len(), 0);
+}
+
+#[test]
 fn metadata_batches_fractional_logical_geometry_and_mode_history_stay_consistent() {
     let mut server = WaylandServer::new().unwrap();
     server.publish_output(OutputDescription::nested(), configuration());
@@ -752,7 +830,7 @@ fn host_zero_size_suspends_metadata_and_close_requires_explicit_republication() 
 fn removed_output_accepts_in_flight_bindings_until_its_original_clients_disconnect() {
     let mut server = WaylandServer::new().unwrap();
     server.publish_output(OutputDescription::nested(), configuration());
-    let retired = server.state.output.as_ref().unwrap().output.downgrade();
+    let retired = server.state.outputs.focused().unwrap().output.downgrade();
     let mut first = TestClient::connect(&mut server);
     let (first_registry, first_log) = discover(&mut first, &mut server);
     let mut second = TestClient::connect(&mut server);

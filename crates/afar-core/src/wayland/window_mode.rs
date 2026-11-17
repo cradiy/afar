@@ -259,7 +259,7 @@ impl WaylandServer {
         })
     }
 
-    /// Changes mode intent for a placed native window on the current output.
+    /// Changes mode intent for a placed native window on its assigned output.
     /// Toggles use desired state, including uncommitted changes, and coalesce
     /// behind the active mode configure. Scene geometry changes only on commit.
     /// Grabs owning this window and stale, unplaced or X11 targets are rejected. Returns
@@ -274,7 +274,7 @@ impl State {
         if self.session_lock.active() {
             return false;
         }
-        if self.output.is_none() || self.window_geometry_busy(id) {
+        if self.outputs.is_empty() || self.window_geometry_busy(id) {
             return false;
         }
         let Some(window) = self.window(id).filter(|window| window.location.is_some()) else {
@@ -309,22 +309,23 @@ impl State {
         let Some(window) = self.windows.get(&id) else {
             return;
         };
-        log::info!(target: "afar::window", "Mode request window={:?} mapping={:?} app_id={:?} maximized={maximized:?} fullscreen={fullscreen:?} current={:?} output={} locked={}", window.id, window.mapping_order(), window.app_id(), window.mode(), self.output.is_some(), self.session_lock.active());
+        log::info!(target: "afar::window", "Mode request window={:?} mapping={:?} app_id={:?} maximized={maximized:?} fullscreen={fullscreen:?} current={:?} output={} locked={}", window.id, window.mapping_order(), window.app_id(), window.mode(), !self.outputs.is_empty(), self.session_lock.active());
         let normal = window.normal_geometry();
         let window_id = window.id.clone();
         self.supersede_interaction(&window_id);
         let window = self.windows.get_mut(&id).unwrap();
         if let Some(value) = maximized {
-            window.mode.maximized = value && self.output.is_some();
+            window.mode.maximized = value && !self.outputs.is_empty();
         }
         if let Some(value) = fullscreen {
-            window.mode.fullscreen = value && self.output.is_some();
+            window.mode.fullscreen = value && !self.outputs.is_empty();
         }
         self.configure_mode(&id, reply, normal);
     }
 
     fn mode_target(&self, window: &Window) -> Target {
-        let area = self.output.as_ref().map(|output| {
+        let output = self.window_output(window);
+        let area = output.map(|output| {
             let configuration = output.configuration;
             Rectangle::new(
                 configuration.location,
@@ -336,7 +337,7 @@ impl State {
             )
         });
         let area = if window.mode.maximized && !window.mode.fullscreen {
-            self.layers.work_area
+            output.map(|output| output.work_area)
         } else {
             area
         };
@@ -539,9 +540,15 @@ impl State {
             window.mode.area = transition.target.area;
             if window.mode.applied == WindowMode::Fullscreen {
                 let size = self
-                    .output
-                    .as_ref()
-                    .unwrap()
+                    .outputs
+                    .get(
+                        &window
+                            .output
+                            .as_ref()
+                            .expect("mapped fullscreen window has an output")
+                            .downgrade(),
+                    )
+                    .expect("fullscreen output is registered")
                     .configuration
                     .bounds()
                     .size
@@ -726,8 +733,12 @@ impl State {
     pub(super) fn reconfigure_window_modes(&mut self) {
         let ids: Vec<_> = self.windows.keys().cloned().collect();
         for id in ids {
-            if let Some(output) = &self.output
-                && let Some(backdrop) = &mut self.windows.get_mut(&id).unwrap().mode.backdrop
+            let window = self.windows.get_mut(&id).unwrap();
+            if let Some(output) = window
+                .output
+                .as_ref()
+                .and_then(|output| self.outputs.get(&output.downgrade()))
+                && let Some(backdrop) = &mut window.mode.backdrop
             {
                 backdrop.resize(output.configuration.bounds().size.to_i32_ceil());
             }

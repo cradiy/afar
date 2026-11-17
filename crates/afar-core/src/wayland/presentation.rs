@@ -66,7 +66,7 @@ impl WaylandServer {
         visibility: &RenderElementStates,
     ) -> Option<ScenePresentation> {
         self.state.presentation.as_ref()?;
-        let output = self.state.output.as_ref()?;
+        let output = self.state.outputs.focused()?;
         let mut callbacks = Vec::new();
         self.for_each_scene_root(|root| {
             with_surface_tree_downward(

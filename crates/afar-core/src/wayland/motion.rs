@@ -372,7 +372,7 @@ impl State {
         self.motion_enabled
             && self.animations.enabled
             && self.rendering_active
-            && self.output.is_some()
+            && !self.outputs.is_empty()
             && self.output_power_enabled()
             && !self.session_lock.active()
             && self.input_activity == super::InputActivity::Enabled

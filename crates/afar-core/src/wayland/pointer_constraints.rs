@@ -173,8 +173,8 @@ impl State {
             && self.keyboard_window_interaction().is_none()
             && !self.pointer_drag_active()
             && self
-                .output
-                .as_ref()
+                .outputs
+                .focused()
                 .is_some_and(|output| output.configuration.bounds().contains(position)))
         .then(|| self.window_under(position))
         .flatten()
@@ -259,7 +259,7 @@ impl State {
         if active.locked {
             return None;
         }
-        let output = self.output.as_ref().unwrap().configuration;
+        let output = self.outputs.focused().unwrap().configuration;
         let clamp = |point| output.clamp_input(point);
         Some(clamp(active.transform.global(active.region.confine(
             active.transform.local(self.pointer.current_location()),
@@ -283,8 +283,8 @@ impl State {
         };
         let position = transform.global(hint);
         if self
-            .output
-            .as_ref()
+            .outputs
+            .focused()
             .is_some_and(|output| output.configuration.bounds().contains(position))
             && self
                 .window_under(position)

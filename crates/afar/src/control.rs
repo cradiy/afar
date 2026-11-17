@@ -203,8 +203,8 @@ impl Observations {
                 }
             }
             if changes.output {
-                let outputs = server.output_configuration().into_iter().map(|output| json!({
-                    "name":server.output_name().expect("configured output has an identity"),
+                let outputs = server.outputs().map(|(identity, output)| json!({
+                    "name":identity.name(),
                     "x":output.location.x,"y":output.location.y,"pixel_width":output.size.w,"pixel_height":output.size.h,"scale":output.scale
                 })).collect::<Vec<_>>();
                 if self.outputs != outputs {

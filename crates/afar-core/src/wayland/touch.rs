@@ -75,7 +75,7 @@ impl State {
         &self,
         location: Point<f64, Logical>,
     ) -> Option<super::scene::SurfaceHit> {
-        self.output.as_ref()?;
+        self.outputs.focused()?;
         self.surface_under(location)
             .filter(|hit| self.popup_pointer_allowed(&hit.surface.id()))
     }
@@ -248,16 +248,16 @@ impl State {
 
     pub(super) fn refresh_touch(&mut self) {
         if self.interaction_touch_slot().is_some()
-            && (!self.interaction_valid() || self.output.is_none())
+            && (!self.interaction_valid() || self.outputs.is_empty())
         {
             self.finish_interaction();
         }
         let Some(target) = &self.touch.target else {
             return;
         };
-        let transform = self
-            .surface_transform(&target.surface)
-            .filter(|_| self.output.is_some() && self.popup_pointer_allowed(&target.surface.id()));
+        let transform = self.surface_transform(&target.surface).filter(|_| {
+            !self.outputs.is_empty() && self.popup_pointer_allowed(&target.surface.id())
+        });
         let Some(transform) = transform else {
             self.cancel_touch();
             return;

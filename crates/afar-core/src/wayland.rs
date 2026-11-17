@@ -316,7 +316,7 @@ impl WaylandServer {
             _fractional_scale: smithay::wayland::fractional_scale::FractionalScaleManagerState::new::<
                 State,
             >(&display.handle()),
-            output: None,
+            outputs: output::Outputs::default(),
             output_power: output_power::Power::default(),
             output_management: None,
             cursor_output_dirty: false,
@@ -474,7 +474,9 @@ impl WaylandServer {
         self.accepting_clients = false;
         self.close_input();
         self.stop_xwayland()?;
-        self.remove_output();
+        while !self.state.outputs.is_empty() {
+            self.remove_output();
+        }
         self.disable_dmabuf();
         // Generic unregisters the descriptor before the socket removes its paths.
         self.listener.take();
@@ -681,7 +683,7 @@ struct State {
     layout_resize_finished: Option<WindowLayoutResize>,
     _output_manager: smithay::wayland::output::OutputManagerState,
     _cursor_shape: CursorShapeManagerState,
-    output: Option<output::SceneOutput>,
+    outputs: output::Outputs,
     output_power: output_power::Power,
     output_management: Option<output_management::Management>,
     _viewporter: smithay::wayland::viewporter::ViewporterState,

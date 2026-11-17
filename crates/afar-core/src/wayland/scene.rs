@@ -404,7 +404,7 @@ impl WaylandServer {
                     };
                     let physical_scale: Scale<f64> =
                         (scale.x * resize.x, scale.y * resize.y).into();
-                    let output = self.state.output.as_ref().map(|output| {
+                    let output = self.state.outputs.focused().map(|output| {
                         Rectangle::new(
                             (output.configuration.location - output_origin)
                                 .to_f64()
@@ -521,7 +521,7 @@ impl WaylandServer {
                                 ring_style,
                             )
                         });
-                        let output = self.state.output.as_ref().map(|output| {
+                        let output = self.state.outputs.focused().map(|output| {
                             let bounds = output.configuration.bounds();
                             Rectangle::new(
                                 (bounds.loc - output_origin.to_f64()).to_physical(scale),
@@ -707,8 +707,8 @@ impl State {
                 visit(SceneNode::Tree {
                     surface: surface.wl_surface(),
                     origin: self
-                        .output
-                        .as_ref()
+                        .outputs
+                        .focused()
                         .unwrap()
                         .configuration
                         .location
@@ -739,8 +739,8 @@ impl State {
         }
         self.visit_top_layers(true, &mut visit)?;
         let output = self
-            .output
-            .as_ref()
+            .outputs
+            .focused()
             .map(|output| output.configuration.bounds());
         let passive_top = self
             .scene_layers(Layer::Top)
@@ -852,7 +852,7 @@ impl State {
                 &mut visit,
             )?;
             if let Some(buffer) = &window.mode.backdrop
-                && let Some(output) = &self.output
+                && let Some(output) = self.window_output(window)
             {
                 let area = window
                     .fullscreen_area(output.configuration.bounds())

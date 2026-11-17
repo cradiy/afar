@@ -13,7 +13,7 @@ use smithay::{
 
 use super::{CursorImage, ObjectId, Resource, State, WaylandServer, WlSurface};
 
-/// Client-visible geometry of the single output. Framebuffer orientation
+/// Client-visible geometry of one output. Framebuffer orientation
 /// belongs to the renderer and is not a display transform.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OutputConfiguration {
@@ -98,6 +98,9 @@ pub(super) struct RetiredOutputGlobal {
     clients: HashSet<ClientId>,
 }
 
+mod registry;
+pub(super) use registry::Outputs;
+
 pub(super) struct SceneOutput {
     pub(super) output: Output,
     global: OutputGlobal,
@@ -106,6 +109,7 @@ pub(super) struct SceneOutput {
     dynamic_mode: bool,
     pub(super) scaling: super::output_scale::Scaling,
     pub(super) power: super::output_power::OutputPower,
+    pub(super) work_area: Rectangle<i32, Logical>,
 }
 
 impl WaylandServer {
@@ -145,23 +149,30 @@ impl WaylandServer {
 
     pub fn output_configuration(&self) -> Option<OutputConfiguration> {
         self.state
-            .output
-            .as_ref()
+            .outputs
+            .focused()
             .map(|output| output.configuration)
     }
 
     /// Identity of the published output instance; retired identities never target replacements.
     pub fn output_identity(&self) -> Option<smithay::output::WeakOutput> {
         self.state
-            .output
-            .as_ref()
+            .outputs
+            .focused()
             .map(|output| output.output.downgrade())
+    }
+
+    pub fn outputs(&self) -> impl ExactSizeIterator<Item = (&Output, OutputConfiguration)> {
+        self.state
+            .outputs
+            .iter()
+            .map(|output| (&output.output, output.configuration))
     }
 
     pub fn output_name(&self) -> Option<String> {
         self.state
-            .output
-            .as_ref()
+            .outputs
+            .focused()
             .map(|output| output.output.name())
     }
 
@@ -177,7 +188,7 @@ impl WaylandServer {
             return false;
         }
         assert!(
-            self.state.output.is_none(),
+            self.state.outputs.is_empty(),
             "retire the previous output before publishing its replacement"
         );
         self.state.pointer_bounds_dirty = self.state.pointer_present;
@@ -187,16 +198,17 @@ impl WaylandServer {
             super::output_scale::Scaling::new(configuration.scale),
             super::output_power::OutputPower::new(self.state.output_power.available()),
         );
+        self.state.refresh_output_configuration();
         true
     }
 
-    fn install_output(
+    pub(super) fn install_output(
         &mut self,
         description: OutputDescription,
         configuration: OutputConfiguration,
         scaling: super::output_scale::Scaling,
         power: super::output_power::OutputPower,
-    ) {
+    ) -> Output {
         let output = Output::new_with_description(
             description.name,
             description.physical,
@@ -238,17 +250,21 @@ impl WaylandServer {
             Some(configuration.location),
         );
         let global = output.create_global_with_handle::<State>(&self.display.handle());
-        self.state.assign_mapped_windows_output(Some(&output));
-        self.state.output = Some(SceneOutput {
-            output,
+        self.state.assign_mapped_windows_output(None, Some(&output));
+        self.state.outputs.insert(SceneOutput {
+            output: output.clone(),
             global,
             configuration,
             trees: HashMap::new(),
             dynamic_mode,
             scaling,
             power,
+            work_area: Rectangle::new(
+                configuration.location,
+                configuration.bounds().size.to_i32_round(),
+            ),
         });
-        self.state.refresh_output_configuration();
+        output
     }
 
     /// Replaces a continuously connected output's advertised instance and
@@ -260,10 +276,10 @@ impl WaylandServer {
         mut configuration: OutputConfiguration,
     ) -> bool {
         validate_configuration(configuration);
-        if self.state.output.is_none() || !self.accepting_clients {
+        if self.state.outputs.is_empty() || !self.accepting_clients {
             return false;
         }
-        let previous_output = self.state.output.as_ref().unwrap();
+        let previous_output = self.state.outputs.focused().unwrap();
         let mut scaling = if previous_output.output.name() == description.name {
             previous_output.scaling
         } else {
@@ -274,13 +290,25 @@ impl WaylandServer {
         self.state
             .prepare_output_input(self.output_configuration().unwrap(), configuration);
         self.state.retire_gamma();
-        let previous = self.state.output.take().unwrap();
+        let identity = self.output_identity().unwrap();
+        let previous = self.state.outputs.remove(&identity).unwrap();
         previous.output.leave_all();
         self.retire_output_global(previous.global);
         let power = previous
             .power
             .replacing(self.state.output_power.available());
-        self.install_output(description, configuration, scaling, power);
+        let current = self.install_output(description, configuration, scaling, power);
+        self.state
+            .assign_mapped_windows_output(Some(&previous.output), Some(&current));
+        let retired = previous.output.downgrade();
+        let identity = current.downgrade();
+        for surface in &mut self.state.layers.surfaces {
+            if surface.output.as_ref() == Some(&retired) {
+                surface.output = Some(identity.clone());
+            }
+        }
+        self.state.outputs.focus(&identity);
+        self.state.refresh_output_configuration();
         true
     }
 
@@ -292,11 +320,15 @@ impl WaylandServer {
         if !self.accepting_clients {
             return false;
         }
-        if let Some(output) = &mut self.state.output {
+        if let Some(output) = self.state.outputs.focused_mut() {
             output.scaling.natural = configuration.scale;
             configuration.scale = output.scaling.value();
         }
-        self.state.configure_output_effective(configuration)
+        let Some(identity) = self.output_identity() else {
+            return false;
+        };
+        self.state
+            .configure_output_effective(&identity, configuration)
     }
 
     /// Retires output membership and the global. Constrained windows return to
@@ -309,10 +341,14 @@ impl WaylandServer {
             .cancel_window_interaction(smithay::backend::input::InputTime::now());
         self.state.cancel_drag();
         self.state.dismiss_all_popups();
-        let Some(output) = self.state.output.take() else {
+        let Some(identity) = self.output_identity() else {
             return false;
         };
-        self.state.assign_mapped_windows_output(None);
+        let Some(output) = self.state.outputs.remove(&identity) else {
+            return false;
+        };
+        self.state
+            .assign_mapped_windows_output(Some(&output.output), None);
         self.state.observe_output();
         self.state.key_filter.cancel_press();
         self.state.close_layers();
@@ -338,7 +374,7 @@ impl WaylandServer {
     /// output; the owner must explicitly configure a replacement backend.
     pub fn handle_output_event(&mut self, event: &WinitEvent, location: Point<i32, Logical>) {
         match event {
-            WinitEvent::Resized { size, scale_factor } if self.state.output.is_some() => {
+            WinitEvent::Resized { size, scale_factor } if !self.state.outputs.is_empty() => {
                 let active = size.w > 0 && size.h > 0;
                 self.set_rendering_active(active);
                 if active {
@@ -346,8 +382,8 @@ impl WaylandServer {
                         size: *size,
                         refresh_millihertz: self
                             .state
-                            .output
-                            .as_ref()
+                            .outputs
+                            .focused()
                             .unwrap()
                             .configuration
                             .refresh_millihertz,
@@ -371,8 +407,34 @@ fn validate_configuration(configuration: OutputConfiguration) {
 }
 
 impl State {
-    fn assign_mapped_windows_output(&mut self, output: Option<&Output>) {
-        for window in self.windows.values_mut().filter(|window| window.mapped) {
+    pub(super) fn window_output(&self, window: &super::Window) -> Option<&SceneOutput> {
+        match &window.output {
+            Some(output) => self.outputs.get(&output.downgrade()),
+            None if !window.mapped => self.outputs.focused(),
+            None => None,
+        }
+    }
+
+    pub(super) fn scene_owner_output(
+        &self,
+        owner: &super::scene::SceneOwner,
+    ) -> Option<&SceneOutput> {
+        match owner {
+            super::scene::SceneOwner::Window(id) => self.window_output(self.window(id)?),
+            super::scene::SceneOwner::Layer(id) => self
+                .layer(id)?
+                .output
+                .as_ref()
+                .and_then(|output| self.outputs.get(output)),
+        }
+    }
+
+    fn assign_mapped_windows_output(&mut self, previous: Option<&Output>, output: Option<&Output>) {
+        for window in self
+            .windows
+            .values_mut()
+            .filter(|window| window.mapped && window.output.as_ref() == previous)
+        {
             if window.output.as_ref() != output {
                 window.output = output.cloned();
                 if let Some(changes) = &mut self.observations {
@@ -385,11 +447,10 @@ impl State {
     }
 
     pub(super) fn toplevel_output(&self, surface: &ObjectId) -> Option<Output> {
-        let output = self.output.as_ref()?;
-        output
-            .trees
-            .contains_key(surface)
-            .then(|| output.output.clone())
+        self.outputs
+            .iter()
+            .find(|output| output.trees.contains_key(surface))
+            .map(|output| output.output.clone())
     }
 
     fn prepare_output_input(
@@ -408,38 +469,41 @@ impl State {
     }
 
     pub(super) fn clear_output_tree(&mut self, root: &ObjectId) {
-        if let Some(output) = &mut self.output
-            && let Some(tree) = output.trees.remove(root)
-        {
-            for id in tree.keys() {
-                if let Some(surface) = self.surfaces.get(id) {
-                    output.output.leave(surface);
+        let mut changed = false;
+        for output in self.outputs.iter_mut() {
+            if let Some(tree) = output.trees.remove(root) {
+                changed = true;
+                for id in tree.keys() {
+                    if let Some(surface) = self.surfaces.get(id) {
+                        output.output.leave(surface);
+                    }
                 }
             }
+        }
+        if changed {
             self.refresh_managed_toplevel(root);
         }
     }
 
     pub(super) fn retire_output_surface(&mut self, surface: &WlSurface) {
-        let Some(output) = &mut self.output else {
-            return;
-        };
         let mut root = surface.clone();
         while let Some(parent) = get_parent(&root) {
             root = parent;
         }
-        with_surface_tree_downward(
-            surface,
-            (),
-            |_, _, _| TraversalAction::DoChildren(()),
-            |surface, _, _| {
-                output.output.leave(surface);
-                if let Some(tree) = output.trees.get_mut(&root.id()) {
-                    tree.remove(&surface.id());
-                }
-            },
-            |_, _, _| true,
-        );
+        for output in self.outputs.iter_mut() {
+            with_surface_tree_downward(
+                surface,
+                (),
+                |_, _, _| TraversalAction::DoChildren(()),
+                |surface, _, _| {
+                    output.output.leave(surface);
+                    if let Some(tree) = output.trees.get_mut(&root.id()) {
+                        tree.remove(&surface.id());
+                    }
+                },
+                |_, _, _| true,
+            );
+        }
         if root == *surface {
             self.clear_output_tree(&root.id());
         } else {
@@ -460,7 +524,7 @@ impl State {
     }
 
     pub(super) fn refresh_output_tree(&mut self, surface: &WlSurface) {
-        if self.output.is_none() {
+        if self.outputs.is_empty() {
             return;
         }
         let mut root = surface.clone();
@@ -490,60 +554,66 @@ impl State {
                 }
                 _ => None,
             });
-        let output = self.output.as_mut().unwrap();
-        // Reuse the membership index. Marks reconcile detached children without
-        // allocating a new set or scanning unrelated windows on pointer motion.
-        let mut tree = output.trees.remove(&root.id()).unwrap_or_default();
-        let was_visible = !tree.is_empty();
-        tree.values_mut().for_each(|seen| *seen = false);
-        if let Some(origin) = origin {
-            let bounds = output.configuration.bounds();
-            with_surface_tree_downward(
-                &root,
-                origin,
-                |surface, states, origin| {
-                    if !surface.alive() {
-                        return TraversalAction::SkipChildren;
-                    }
-                    let view = states
-                        .data_map
-                        .get::<RendererSurfaceStateUserData>()
-                        .and_then(|data| data.lock().unwrap().view());
-                    match view {
-                        Some(view) => TraversalAction::DoChildren(*origin + view.offset.to_f64()),
-                        None => TraversalAction::SkipChildren,
-                    }
-                },
-                |surface, states, origin| {
-                    if !surface.alive() {
-                        return;
-                    }
-                    let Some(view) = states
-                        .data_map
-                        .get::<RendererSurfaceStateUserData>()
-                        .and_then(|data| data.lock().unwrap().view())
-                    else {
-                        return;
-                    };
-                    let area = Rectangle::new(*origin + view.offset.to_f64(), view.dst.to_f64());
-                    if bounds.overlaps(area) && tree.insert(surface.id(), true).is_none() {
-                        output.output.enter(surface);
-                    }
-                },
-                |_, _, _| true,
-            );
-        }
-        tree.retain(|id, seen| {
-            if !*seen && let Some(surface) = self.surfaces.get(id) {
-                output.output.leave(surface);
+        let mut visibility_changed = false;
+        for output in self.outputs.iter_mut() {
+            // Reuse the membership index. Marks reconcile detached children without
+            // allocating a new set or scanning unrelated windows on pointer motion.
+            let mut tree = output.trees.remove(&root.id()).unwrap_or_default();
+            let was_visible = !tree.is_empty();
+            tree.values_mut().for_each(|seen| *seen = false);
+            if let Some(origin) = origin {
+                let bounds = output.configuration.bounds();
+                with_surface_tree_downward(
+                    &root,
+                    origin,
+                    |surface, states, origin| {
+                        if !surface.alive() {
+                            return TraversalAction::SkipChildren;
+                        }
+                        let view = states
+                            .data_map
+                            .get::<RendererSurfaceStateUserData>()
+                            .and_then(|data| data.lock().unwrap().view());
+                        match view {
+                            Some(view) => {
+                                TraversalAction::DoChildren(*origin + view.offset.to_f64())
+                            }
+                            None => TraversalAction::SkipChildren,
+                        }
+                    },
+                    |surface, states, origin| {
+                        if !surface.alive() {
+                            return;
+                        }
+                        let Some(view) = states
+                            .data_map
+                            .get::<RendererSurfaceStateUserData>()
+                            .and_then(|data| data.lock().unwrap().view())
+                        else {
+                            return;
+                        };
+                        let area =
+                            Rectangle::new(*origin + view.offset.to_f64(), view.dst.to_f64());
+                        if bounds.overlaps(area) && tree.insert(surface.id(), true).is_none() {
+                            output.output.enter(surface);
+                        }
+                    },
+                    |_, _, _| true,
+                );
             }
-            *seen
-        });
-        let visible = !tree.is_empty();
-        if visible {
-            output.trees.insert(root.id(), tree);
+            tree.retain(|id, seen| {
+                if !*seen && let Some(surface) = self.surfaces.get(id) {
+                    output.output.leave(surface);
+                }
+                *seen
+            });
+            let visible = !tree.is_empty();
+            if visible {
+                output.trees.insert(root.id(), tree);
+            }
+            visibility_changed |= visible != was_visible;
         }
-        if visible != was_visible {
+        if visibility_changed {
             self.refresh_managed_toplevel(&root.id());
         }
     }
@@ -567,9 +637,14 @@ impl OutputHandler for State {
 impl State {
     pub(super) fn configure_output_effective(
         &mut self,
+        identity: &smithay::output::WeakOutput,
         configuration: OutputConfiguration,
     ) -> bool {
-        let Some(previous) = self.output.as_ref().map(|output| output.configuration) else {
+        let Some(previous) = self
+            .outputs
+            .get(identity)
+            .map(|output| output.configuration)
+        else {
             return false;
         };
         if previous == configuration {
@@ -577,7 +652,7 @@ impl State {
         }
         self.prepare_output_input(previous, configuration);
         self.finish_motion();
-        let output = self.output.as_mut().unwrap();
+        let output = self.outputs.get_mut(identity).unwrap();
         let mode = (previous.mode() != configuration.mode()).then(|| configuration.mode());
         if let Some(mode) = mode {
             if output.dynamic_mode {

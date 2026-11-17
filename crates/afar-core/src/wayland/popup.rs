@@ -152,7 +152,7 @@ impl State {
                 .or_default()
                 .push(id.clone());
         }
-        if self.output.is_none()
+        if self.outputs.is_empty()
             || (self.popups[&id.surface].owner.is_none()
                 && self.popups[&id.surface]
                     .native
@@ -172,7 +172,7 @@ impl State {
     }
 
     pub(super) fn popup_location(&self, id: &PopupId) -> Option<Point<f64, Logical>> {
-        self.output.as_ref()?;
+        self.outputs.focused()?;
         let mut id = id;
         let mut location = Point::<f64, Logical>::from((0.0, 0.0));
         loop {
@@ -364,7 +364,12 @@ impl State {
             }
             return false;
         }
-        let Some(configuration) = self.output.as_ref().map(|output| output.configuration) else {
+        let Some(configuration) = popup
+            .owner
+            .as_ref()
+            .and_then(|owner| self.scene_owner_output(owner))
+            .map(|output| output.configuration)
+        else {
             return false;
         };
         let bounds = Rectangle::new(
@@ -457,7 +462,7 @@ impl State {
                 .owner
                 .as_ref()
                 .is_some_and(|owner| self.eligible_scene_owner(owner));
-            if !root_valid || self.output.is_none() {
+            if !root_valid || self.outputs.is_empty() {
                 self.dismiss_popup(&id);
                 continue;
             }

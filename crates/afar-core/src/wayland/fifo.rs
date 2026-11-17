@@ -101,12 +101,12 @@ impl WaylandServer {
     fn fifo_displayable(&self, surface: &WlSurface) -> bool {
         self.state.rendering_active
             && self.state.output_power_enabled()
-            && self.state.output.is_some()
+            && !self.state.outputs.is_empty()
             && frame_owner(self, surface).is_some_and(|owner| owner != FrameOwner::Unmanaged)
     }
 
     pub(crate) fn capture_scene_fifo(&self) -> Option<SceneFifo> {
-        let output = self.state.output.as_ref()?;
+        let output = self.state.outputs.focused()?;
         let barriers: Vec<_> = self
             .state
             .fifo
@@ -131,7 +131,7 @@ impl WaylandServer {
 
     /// Release only after the backend completes this scene's refresh cycle.
     pub(crate) fn present_scene_fifo(&mut self, fifo: SceneFifo) {
-        if self.state.output.as_ref().is_some_and(|output| {
+        if self.state.outputs.focused().is_some_and(|output| {
             output.output == fifo.output && output.configuration == fifo.configuration
         }) {
             for barrier in fifo.barriers {

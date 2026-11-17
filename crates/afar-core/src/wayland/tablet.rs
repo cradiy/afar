@@ -115,7 +115,7 @@ impl WaylandServer {
             .filter_map(|tool| match tool.cursor {
                 CursorImage::Named(icon)
                     if tool.physical.is_some()
-                        && self.state.output.is_some()
+                        && !self.state.outputs.is_empty()
                         && self.state.input_activity == InputActivity::Enabled =>
                 {
                     Some((&tool.descriptor, icon, tool.location))
@@ -398,12 +398,12 @@ impl State {
         else {
             return;
         };
-        if self.input_activity != InputActivity::Enabled || self.output.is_none() {
+        if self.input_activity != InputActivity::Enabled || self.outputs.is_empty() {
             return;
         }
         let location = self
-            .output
-            .as_ref()
+            .outputs
+            .focused()
             .unwrap()
             .configuration
             .clamp_input(tool.location);
@@ -514,7 +514,7 @@ impl State {
     pub(super) fn refresh_tablets(&mut self) {
         self.refresh_pads();
         for index in 0..self.tablets.tools.len() {
-            if self.output.is_none() || self.input_activity != InputActivity::Enabled {
+            if self.outputs.is_empty() || self.input_activity != InputActivity::Enabled {
                 if self.tablets.tools[index].handle.current_tablet().is_some() {
                     self.leave_tablet_tool(index, InputTime::now());
                 }

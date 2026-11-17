@@ -56,7 +56,7 @@ impl State {
         {
             return None;
         }
-        let output = self.output.as_ref()?.configuration.bounds();
+        let output = self.outputs.focused()?.configuration.bounds();
         match target {
             None => Some((output, 0)),
             Some(target) => {
@@ -135,7 +135,7 @@ impl State {
             width,
             color: [strength, 0.7 * strength, 0.2 * strength, strength],
         };
-        let output = self.output.as_ref().unwrap().configuration.bounds();
+        let output = self.outputs.focused().unwrap().configuration.bounds();
         RingElement::new(
             ring,
             programs

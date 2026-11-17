@@ -102,7 +102,7 @@ impl WaylandServer {
         &self,
         scale: Option<OutputScale>,
     ) -> Result<(), OutputScaleError> {
-        if let Some(output) = &self.state.output {
+        if let Some(output) = self.state.outputs.focused() {
             output
                 .scaling
                 .configured(scale)
@@ -117,14 +117,15 @@ impl WaylandServer {
         &mut self,
         scale: Option<OutputScale>,
     ) -> Result<bool, OutputScaleError> {
-        let Some(output) = &mut self.state.output else {
+        let Some(output) = self.state.outputs.focused_mut() else {
             return Ok(false);
         };
         let next = output.scaling.configured(scale);
         next.validate(output.configuration.size)?;
         output.scaling = next;
         let value = next.value();
-        Ok(self.state.apply_output_scale(value))
+        let identity = output.output.downgrade();
+        Ok(self.state.apply_output_scale(&identity, value))
     }
 
     pub fn set_output_scale(
@@ -142,11 +143,7 @@ impl State {
         name: &str,
         scale: OutputScale,
     ) -> Result<(), OutputScaleError> {
-        let output = self
-            .output
-            .as_ref()
-            .filter(|output| output.output.name() == name)
-            .ok_or(OutputScaleError::NotFound)?;
+        let output = self.outputs.named(name).ok_or(OutputScaleError::NotFound)?;
         if self.session_lock.active() {
             return Err(OutputScaleError::Locked);
         }
@@ -162,14 +159,16 @@ impl State {
         scale: OutputScale,
     ) -> Result<f64, OutputScaleError> {
         self.check_output_scale(name, scale)?;
-        self.output.as_mut().unwrap().scaling.runtime = Some(scale);
-        self.apply_output_scale(scale.value());
+        let output = self.outputs.named_mut(name).unwrap();
+        output.scaling.runtime = Some(scale);
+        let identity = output.output.downgrade();
+        self.apply_output_scale(&identity, scale.value());
         Ok(scale.value())
     }
 
-    fn apply_output_scale(&mut self, scale: f64) -> bool {
-        let mut configuration = self.output.as_ref().unwrap().configuration;
+    fn apply_output_scale(&mut self, identity: &smithay::output::WeakOutput, scale: f64) -> bool {
+        let mut configuration = self.outputs.get(identity).unwrap().configuration;
         configuration.scale = scale;
-        self.configure_output_effective(configuration)
+        self.configure_output_effective(identity, configuration)
     }
 }

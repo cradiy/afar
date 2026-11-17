@@ -248,7 +248,7 @@ fn replaced_outputs_locking_and_client_loss_retire_inhibition() {
     let mut canvas = Canvas::new((8, 4), (0, 0), 1.);
     let (_, _, states) = canvas.render(&server);
     let stale = server.capture_scene_visibility(&states).unwrap();
-    let old_output = server.state.output.as_ref().unwrap().output.downgrade();
+    let old_output = server.state.outputs.focused().unwrap().output.downgrade();
     present(&mut server, &mut canvas);
     let mut observer = Observer::new(&mut server);
     let _normal = observer.watch(0, false, 0, 0);
