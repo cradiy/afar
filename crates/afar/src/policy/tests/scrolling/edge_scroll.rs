@@ -215,7 +215,7 @@ fn output_removal_cancels_the_pan_timer_and_republishing_an_output_keeps_windows
     policy.dispatch_shortcuts(&mut server).unwrap();
     tick(&mut server, &mut policy);
     assert!(slot(&server, &windows[0]).loc.x < 0);
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     policy.reconcile_windows(&mut server, true);
     policy.dispatch_shortcuts(&mut server).unwrap();
     policy.recover_windows(&mut server);

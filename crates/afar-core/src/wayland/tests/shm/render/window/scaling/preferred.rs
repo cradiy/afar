@@ -138,7 +138,7 @@ fn unmapped_and_synchronized_surfaces_receive_preferences_across_output_replacem
     client.sync(&mut server);
     assert!(preferences(&parent_log).is_empty());
     assert!(preferences(&child_log).is_empty());
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     let (waiting, waiting_log) = surface(&client);
     client.sync(&mut server);
     assert!(preferences(&parent_log).is_empty());

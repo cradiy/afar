@@ -746,9 +746,18 @@ impl State {
         }
     }
 
-    pub(super) fn remove_window_modes_output(&mut self) {
-        self.finish_restored_move();
-        let ids: Vec<_> = self.windows.keys().cloned().collect();
+    pub(super) fn remove_window_modes_output(&mut self, identity: &smithay::output::WeakOutput) {
+        let ids: Vec<_> = self
+            .windows
+            .iter()
+            .filter(|(_, window)| {
+                window
+                    .output
+                    .as_ref()
+                    .is_some_and(|output| output == identity)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
         for id in ids {
             let window = self.windows.get_mut(&id).unwrap();
             let mode = &mut window.mode;

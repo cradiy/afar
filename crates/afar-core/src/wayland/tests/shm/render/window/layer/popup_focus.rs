@@ -191,3 +191,108 @@ fn layer_interactivity_commits_refresh_nested_popup_keyboard_focus_and_restore_t
         assert_eq!(focus(&server), Some(app_id.surface.clone()));
     }
 }
+
+#[test]
+fn retiring_another_output_preserves_layer_popup_focus_and_held_keyboard_input() {
+    let mut server = server();
+    let first = server.output_identity().unwrap();
+    let configuration = OutputConfiguration {
+        location: (40, 20).into(),
+        ..server.output_configuration().unwrap()
+    };
+    let second = super::super::output::additional(&mut server, "DP-1", configuration);
+    let mut shell = Shell::new(&mut server);
+    let anchor = layer::Anchor::Top | layer::Anchor::Left | layer::Anchor::Right;
+    let kept = shell.layer(
+        shell::Layer::Top,
+        (0, 2),
+        anchor,
+        -1,
+        layer::KeyboardInteractivity::OnDemand,
+    );
+    let _kept_image = kept.map(&mut shell, &mut server, (12, 2), 0xff00ff00);
+    server.state.outputs.focus(&second);
+    let removed = shell.layer(
+        shell::Layer::Top,
+        (0, 2),
+        anchor,
+        -1,
+        layer::KeyboardInteractivity::None,
+    );
+    let _removed_image = removed.map(&mut shell, &mut server, (12, 2), 0xffff0000);
+    let (_pointer, pointer_events) = pointer::bind(&mut shell.client, &mut server);
+    let (_keyboard, keys) = keyboard::bind(&mut shell.client, &mut server);
+    server.pointer_motion((10.5, 20.5).into(), InputTime::now());
+    server.pointer_button(272, ButtonState::Pressed, InputTime::now());
+    shell.client.sync(&mut server);
+    let serial = pointer::take(&pointer_events)
+        .into_iter()
+        .find_map(|event| match event {
+            pointer::Event::Button(272, wl_pointer::ButtonState::Pressed, serial) => Some(serial),
+            _ => None,
+        })
+        .unwrap();
+    let popup = map_popup(&mut shell, &mut server, &kept, None, serial);
+    server.pointer_button(272, ButtonState::Released, InputTime::now());
+    let popup_id = shell.client.server_surface(&server, &popup.surface).id();
+    assert_eq!(focus(&server), Some(popup_id.clone()));
+    keyboard::take(&keys);
+    keyboard::key(&mut server, 30, KeyState::Pressed, 1);
+    // The operation target can be the retiring head while seat focus stays on the popup.
+    server.state.outputs.focus(&second);
+    assert!(server.remove_output(&second));
+    keyboard::key(&mut server, 30, KeyState::Released, 2);
+    shell.client.sync(&mut server);
+    assert_eq!(kept.log.lock().unwrap().closed, 0);
+    assert_eq!(removed.log.lock().unwrap().closed, 1);
+    assert_eq!(focus(&server), Some(popup_id.clone()));
+    assert!(server.state.popup_grab.is_some());
+    let delivered = keyboard::take(&keys);
+    let states: Vec<_> = delivered
+        .iter()
+        .filter_map(|event| match event {
+            KeyEvent::Key(30, state, _, _) => Some(*state),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        states,
+        [
+            wl_keyboard::KeyState::Pressed,
+            wl_keyboard::KeyState::Released
+        ]
+    );
+    assert!(
+        delivered
+            .iter()
+            .all(|event| !matches!(event, KeyEvent::Leave(..)))
+    );
+    let mut canvas = Canvas::new((12, 8), (10, 20), 1.);
+    assert_eq!(canvas.render_on(&server, Some(&first)).0[11], 0xff00ff00);
+
+    let replacement = super::super::output::additional(&mut server, "DP-1", configuration);
+    server.state.outputs.focus(&replacement);
+    assert!(
+        !server.remove_output(&second),
+        "retired identities cannot remove a reused name"
+    );
+    shell.client.sync(&mut server);
+    assert_eq!(server.output_identity(), Some(replacement));
+    assert_eq!(focus(&server), Some(popup_id));
+    assert_eq!(kept.log.lock().unwrap().closed, 0);
+    // The popup continues accepting keyboard input, including Escape.
+    keyboard::key(&mut server, 1, KeyState::Pressed, 3);
+    keyboard::key(&mut server, 1, KeyState::Released, 4);
+    shell.client.sync(&mut server);
+    assert_eq!(
+        keyboard::take(&keys)
+            .iter()
+            .filter(|event| matches!(event, KeyEvent::Key(1, _, _, _)))
+            .count(),
+        2
+    );
+    popup.role.destroy();
+    popup.xdg.destroy();
+    popup.surface.destroy();
+    shell.client.sync(&mut server);
+}

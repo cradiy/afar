@@ -99,7 +99,7 @@ fn registry_destruction_releases_the_resource_stops_broadcasts_and_preserves_bou
     );
     client.sync(&mut server);
     other.sync(&mut server);
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     client.sync(&mut server);
     other.sync(&mut server);
     assert!(log.lock().unwrap().changes.is_empty());

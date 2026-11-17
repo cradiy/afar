@@ -186,7 +186,7 @@ fn inherited_minimization_preserves_independent_children_and_reparents_without_s
     assert!(!server.window(&grand_id).unwrap().is_minimized());
     assert!(server.window(&child_id).unwrap().parent().is_none());
     server.set_window_minimized(&child_id, true);
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     assert!(server.window(&child_id).unwrap().is_minimized());
     child.surface.attach(None, 0, 0);
     child.surface.commit();

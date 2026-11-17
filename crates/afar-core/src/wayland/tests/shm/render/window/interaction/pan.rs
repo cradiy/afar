@@ -5,6 +5,22 @@ use crate::wayland::{LayoutError, OperationError, WindowPlacement};
 fn scrolling_pan_preserves_the_grab_and_sizes_and_rejects_a_previous_interaction_on_the_same_mapping()
  {
     let mut server = WaylandServer::new().unwrap();
+    let configuration = OutputConfiguration {
+        size: (80, 40).into(),
+        location: (0, 0).into(),
+        scale: 1.,
+        refresh_millihertz: 60_000,
+    };
+    server.publish_output(OutputDescription::nested(), configuration);
+    let first_output = server.output_identity().unwrap();
+    let second_output = super::super::output::additional(
+        &mut server,
+        "DP-1",
+        OutputConfiguration {
+            location: (100, 0).into(),
+            ..configuration
+        },
+    );
     let mut client = TestClient::connect(&mut server);
     let (source, _image, id) = placed(&mut client, &mut server);
     let (other_native, _other_image, other) = placed(&mut client, &mut server);
@@ -68,6 +84,13 @@ fn scrolling_pan_preserves_the_grab_and_sizes_and_rejects_a_previous_interaction
         server.window(&other).unwrap().location(),
         Some((30, 10).into())
     );
-    server.remove_output();
+    let current = server.window_pointer_move().unwrap();
+    assert!(server.remove_output(&second_output));
+    assert!(server.window_interacting() && server.pointer_grabbed());
+    server.pan_scrolling_move(&current, 1).unwrap();
+    assert!(!server.remove_output(&second_output));
+    assert!(server.window_interacting() && server.pointer_grabbed());
+    server.pan_scrolling_move(&current, 2).unwrap();
+    server.remove_output(&first_output);
     assert!(!server.window_interacting() && !server.pointer_grabbed());
 }

@@ -208,7 +208,7 @@ fn lifecycle_changes_retire_held_steps_and_inhibition_applies_only_before_admiss
                 server.set_keyboard_focus(None);
             }
             "output" => {
-                server.remove_output();
+                server.remove_output(&server.output_identity().unwrap());
                 output(&mut server, (800, 600), 1.);
             }
             "unmap" => {

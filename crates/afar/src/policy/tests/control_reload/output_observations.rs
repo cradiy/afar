@@ -109,7 +109,10 @@ fn output_lifecycle_subscriptions_reconstruct_window_assignment_and_operation_ta
                 harness.owner.server.configure_output(configuration);
             }
         } else {
-            harness.owner.server.remove_output();
+            harness
+                .owner
+                .server
+                .remove_output(&harness.owner.server.output_identity().unwrap());
         }
         let expected = harness.owner.server.output_name();
         let handle = handle.clone();

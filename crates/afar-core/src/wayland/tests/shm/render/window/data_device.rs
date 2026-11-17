@@ -625,7 +625,7 @@ fn drag_cancellation_retires_sources_origin_host_and_output_without_dropping() {
             }
             3 => server.set_input_active(false),
             4 => {
-                server.remove_output();
+                server.remove_output(&server.output_identity().unwrap());
             }
             6 => {
                 keyboard::take(&a.keys);

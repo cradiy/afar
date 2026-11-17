@@ -92,6 +92,19 @@ impl State {
         }
     }
 
+    pub(in super::super) fn cancel_output_drag(&mut self, identity: &smithay::output::WeakOutput) {
+        if self
+            .data_device
+            .drag
+            .as_ref()
+            .and_then(|drag| self.surface_owner(&drag.origin))
+            .and_then(|owner| self.scene_owner_output(&owner))
+            .is_some_and(|output| output.output == *identity)
+        {
+            self.cancel_drag();
+        }
+    }
+
     pub(in super::super) fn cancel_drag(&mut self) {
         let Some(drag) = &self.data_device.drag else {
             return;

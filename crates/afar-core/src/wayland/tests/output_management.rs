@@ -319,7 +319,7 @@ fn output_removal_cancels_transactions_and_retires_heads_without_losing_subscrip
     let (config, results) = watcher.transaction();
     watcher.enabled(&config).set_scale(1.5);
     watcher.client.sync(&mut server);
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     config.apply();
     watcher.client.sync(&mut server);
     assert_eq!(*results.lock().unwrap(), ["cancelled"]);

@@ -177,7 +177,7 @@ fn capture_outputs_keep_their_queues_constraints_and_retirement_independent_of_f
     let (_left_frame, left_buffer) = left.frame(&mut server, &left_session, &left_log, (4, 4));
     let (_right_frame, _) = right.frame(&mut server, &right_session, &right_log, (8, 6));
     server.state.outputs.focus(&second);
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     right.client.sync(&mut server);
     assert_eq!(right_log.lock().unwrap().stopped, 1);
     assert_eq!(left_log.lock().unwrap().stopped, 0);

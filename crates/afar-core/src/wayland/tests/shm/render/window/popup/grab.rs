@@ -439,7 +439,7 @@ fn popup_grab_lifecycle_cleanup_does_not_restore_dead_windows_or_leave_input_cap
             2 => a.disconnect(&mut server),
             3 => server.set_input_active(false),
             4 => {
-                server.remove_output();
+                server.remove_output(&server.output_identity().unwrap());
             }
             5 => server.close_input(),
             6 => {

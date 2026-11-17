@@ -249,7 +249,7 @@ fn retired_controls_cannot_reach_replacement_outputs_or_retain_identity() {
     assert_eq!(take(&current_log), [Event::Mode(true)]);
     current.set_mode(control::Mode::Off);
     client.client.sync(&mut server);
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     client.client.sync(&mut server);
     assert_eq!(take(&current_log), [Event::Failed]);
     assert_eq!(
@@ -367,7 +367,7 @@ fn a_failed_clear_keeps_admission_for_an_enabled_frame_that_is_not_displayed_yet
 fn retired_backend_acknowledgements_cannot_complete_or_fail_a_new_outputs_request() {
     let mut server = server();
     let retired = server.output_identity().unwrap();
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     server.publish_output(OutputDescription::nested(), configuration());
     let current = server.output_identity().unwrap();
     let mut client = Controller::new(&mut server);

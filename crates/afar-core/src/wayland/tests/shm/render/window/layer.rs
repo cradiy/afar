@@ -416,7 +416,7 @@ fn unmapping_and_output_retirement_release_reservations_and_cannot_reuse_old_map
     assert!(canvas.draw_frame(&mut server).contains(&0xffff0000));
     shell.client.sync(&mut server);
     assert_eq!(events.lock().unwrap().len(), 1);
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     shell.client.sync(&mut server);
     assert_eq!(panel.log.lock().unwrap().closed, 1);
     assert!(panel.log.lock().unwrap().output.contains(&false));

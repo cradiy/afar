@@ -295,7 +295,9 @@ impl Session {
         self.bindings.reset(server.physical_keyboard_modifiers());
         self.policy.set_keyboard_owner_busy(false);
         server.set_rendering_active(false);
-        server.remove_output();
+        if let Some(identity) = server.output_identity() {
+            server.remove_output(&identity);
+        }
         server.disable_output_capture();
         server.suspend_background_blur();
         server.disable_dmabuf();
@@ -393,7 +395,7 @@ impl Session {
         if connected.is_none() && server.output_configuration().is_some() {
             server.set_input_active(false);
             self.active = false;
-            server.remove_output();
+            server.remove_output(&server.output_identity().unwrap());
         }
         if !valid && let Some((id, _)) = &selected.output {
             device.remove_output(id)?;

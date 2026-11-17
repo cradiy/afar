@@ -207,7 +207,7 @@ fn output_and_placement_changes_keep_window_identity_and_layer_surfaces_are_not_
     let _panel = panel.map(&mut shell, &mut server, (12, 2), 0xff00ff00);
     server.place_window(&id, (2, 3).into());
     server.set_keyboard_focus(Some(&id));
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     watcher.sync(&mut server);
     assert_eq!(watcher.handles().len(), 1);
     assert_eq!(metadata(&handle), initial);

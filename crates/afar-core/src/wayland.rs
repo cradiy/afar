@@ -474,8 +474,8 @@ impl WaylandServer {
         self.accepting_clients = false;
         self.close_input();
         self.stop_xwayland()?;
-        while !self.state.outputs.is_empty() {
-            self.remove_output();
+        while let Some(identity) = self.output_identity() {
+            self.remove_output(&identity);
         }
         self.disable_dmabuf();
         // Generic unregisters the descriptor before the socket removes its paths.

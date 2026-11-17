@@ -270,7 +270,7 @@ fn pad_axis_gestures_finish_on_the_original_owner_and_cancel_before_revoking_foc
             }
             "remove" => server.state.remove_pad(&identity()),
             "output" => {
-                server.remove_output();
+                server.remove_output(&server.output_identity().unwrap());
             }
             _ => unreachable!(),
         }

@@ -268,7 +268,7 @@ fn touch_drag_cancellation_retires_offers_without_releasing_an_unrelated_mouse_g
             }
             3 => server.set_input_active(false),
             4 => {
-                server.remove_output();
+                server.remove_output(&server.output_identity().unwrap());
             }
             5 => server.state.cancel_touch(),
             6 => keyboard::key(

@@ -46,6 +46,18 @@ impl Bell {
     }
 }
 
+impl Bell {
+    pub(super) fn clear_output(&mut self, identity: &WeakOutput) {
+        if self
+            .flash
+            .as_ref()
+            .is_some_and(|flash| &flash.output == identity)
+        {
+            self.clear();
+        }
+    }
+}
+
 impl State {
     fn bell_bounds(
         &self,

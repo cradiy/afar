@@ -378,6 +378,21 @@ impl State {
             && self.input_activity == super::InputActivity::Enabled
     }
 
+    pub(super) fn finish_output_motion(&mut self, identity: &smithay::output::WeakOutput) {
+        self.bell.clear_output(identity);
+        self.closing
+            .retain(|closing| closing.output.as_ref() != Some(identity));
+        for window in self.windows.values_mut().filter(|window| {
+            window
+                .output
+                .as_ref()
+                .is_some_and(|output| output == identity)
+        }) {
+            window.motion = None;
+            window.visual = Default::default();
+        }
+    }
+
     pub(super) fn finish_motion(&mut self) {
         self.finish_visuals();
         for window in self.windows.values_mut() {

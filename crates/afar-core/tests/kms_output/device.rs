@@ -239,7 +239,7 @@ fn device_orders_output_power_master_handoff_failed_resume_and_late_frame_retire
         )
         .unwrap()
         .unwrap();
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     server.publish_output(OutputDescription::nested(), configuration);
     let current = server.output_identity().unwrap();
     let frame = scene::gpu_complete(&mut event_loop, &mut observed, frame);

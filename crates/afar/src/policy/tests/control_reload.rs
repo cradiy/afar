@@ -559,7 +559,10 @@ fn scale_ipc_and_reload_share_output_state_and_preserve_only_unchanged_overrides
             )
             .unwrap();
     });
-    harness.owner.server.remove_output();
+    harness
+        .owner
+        .server
+        .remove_output(&harness.owner.server.output_identity().unwrap());
     output(&mut harness.owner.server, (1200, 900), 1.);
     harness
         .owner

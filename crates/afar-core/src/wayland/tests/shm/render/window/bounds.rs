@@ -104,7 +104,7 @@ fn panel_and_output_lifecycles_update_bounds_without_forcing_floating_size_or_fo
             .map(|&(_, w, h)| (w, h)),
         Some((40, 30))
     );
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     client.sync(&mut server);
     assert_eq!(
         native

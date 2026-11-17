@@ -182,7 +182,7 @@ fn lock_output_and_backend_suspension_compose_without_treating_input_focus_loss_
     client.sync(&mut server);
     assert_suspended(&native, false);
     assert_suspended(&minimized, true);
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     client.sync(&mut server);
     assert_suspended(&native, true);
     server.publish_output(OutputDescription::nested(), configuration());

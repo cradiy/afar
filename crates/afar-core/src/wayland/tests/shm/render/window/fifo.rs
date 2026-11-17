@@ -154,7 +154,7 @@ fn unavailable_and_hidden_surfaces_do_not_stall_their_fifo_queues() {
             0 => server.set_rendering_active(false),
             1 => server.fail_output_power(&server.output_identity().unwrap(), false),
             2 => {
-                server.remove_output();
+                server.remove_output(&server.output_identity().unwrap());
             }
             3 => {
                 server.set_window_minimized(&id, true);

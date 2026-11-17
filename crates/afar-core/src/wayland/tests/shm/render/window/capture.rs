@@ -243,7 +243,7 @@ fn revocation_stops_orphaned_inflight_captures_even_after_the_backend_resumes() 
                 server.fail_output_power(&server.output_identity().unwrap(), true);
             }
             2 => {
-                server.remove_output();
+                server.remove_output(&server.output_identity().unwrap());
                 server.publish_output(OutputDescription::nested(), configuration((4, 4)));
             }
             3 => {

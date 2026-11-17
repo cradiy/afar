@@ -38,6 +38,19 @@ impl WaylandServer {
 }
 
 impl State {
+    pub(super) fn cancel_output_touch(&mut self, identity: &smithay::output::WeakOutput) {
+        if self
+            .touch
+            .target
+            .as_ref()
+            .and_then(|target| self.surface_owner(&target.surface))
+            .and_then(|owner| self.scene_owner_output(&owner))
+            .is_some_and(|output| output.output == *identity)
+        {
+            self.cancel_touch();
+        }
+    }
+
     pub(super) fn touch_window_grabbed(&self, id: &super::WindowId) -> bool {
         !self.touch.contacts.is_empty()
             && self

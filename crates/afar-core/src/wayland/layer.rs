@@ -255,14 +255,20 @@ impl State {
         self.arrange_layers();
     }
 
-    pub(super) fn close_layers(&mut self) {
+    pub(super) fn close_output_layers(&mut self, identity: &smithay::output::WeakOutput) {
         let roots: Vec<_> = self
             .layers
             .surfaces
             .iter()
+            .filter(|surface| surface.output.as_ref() == Some(identity))
             .map(|surface| surface.id.surface.clone())
             .collect();
-        for surface in &mut self.layers.surfaces {
+        for surface in self
+            .layers
+            .surfaces
+            .iter_mut()
+            .filter(|surface| surface.output.as_ref() == Some(identity))
+        {
             surface.close();
         }
         for root in roots {

@@ -207,7 +207,7 @@ fn repeats_do_not_resume_when_the_original_focus_modifiers_seat_or_inhibition_re
                 client.sync(&mut server);
             }
             "output" => {
-                server.remove_output();
+                server.remove_output(&server.output_identity().unwrap());
                 output(&mut server, (1000, 700), 1.);
             }
             _ => unreachable!(),

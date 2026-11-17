@@ -183,3 +183,70 @@ fn per_output_appearance_and_closing_images_survive_rendering_another_head() {
     );
     assert!(!left_canvas.render_on(&server, Some(&first)).1);
 }
+
+#[test]
+fn retiring_one_output_restores_only_its_modes_and_preserves_other_output_visuals() {
+    let mut server = WaylandServer::new().unwrap();
+    let (first, second) = heads(&mut server);
+    let mut client = TestClient::connect(&mut server);
+    let left = Native::new(&client);
+    let red = solid(&client, (20, 20), RED);
+    left.map(&mut client, &mut server, &red);
+    let left_id = left.id(&server, &client);
+    server.place_window(&left_id, (-50, 20).into());
+    server.state.outputs.focus(&second);
+    let right = Native::new(&client);
+    let green = solid(&client, (20, 20), GREEN);
+    right.map(&mut client, &mut server, &green);
+    let right_id = right.id(&server, &client);
+    server.place_window(&right_id, (20, 20).into());
+    mode(&mut client, &mut server, &left, true);
+    mode(&mut client, &mut server, &right, true);
+    assert_eq!(
+        server.window(&left_id).unwrap().mode(),
+        WindowMode::Fullscreen
+    );
+    assert_eq!(
+        server.window(&right_id).unwrap().mode(),
+        WindowMode::Fullscreen
+    );
+    server.enable_motion();
+    let closing = Native::new(&client);
+    closing.map(&mut client, &mut server, &green);
+    let closing_id = closing.id(&server, &client);
+    server.place_window(&closing_id, (20, 20).into());
+    let mut canvas = Canvas::new((120, 80), (10, 10), 2.);
+    canvas.render_on(&server, Some(&second));
+    closing.destroy();
+    client.sync(&mut server);
+    assert_eq!(server.state.closing.len(), 1);
+    server.set_keyboard_focus(Some(&right_id));
+    client.sync(&mut server);
+    let previous = canvas.render_on(&server, Some(&second)).0;
+    let configures = right.events.lock().unwrap().serials.len();
+    assert!(server.remove_output(&first));
+    client.sync(&mut server);
+    assert_eq!(server.output_identity(), Some(second.clone()));
+    assert_eq!(server.window(&left_id).unwrap().mode(), WindowMode::Normal);
+    assert!(server.window(&left_id).unwrap().output_name().is_none());
+    assert_eq!(
+        server.window(&right_id).unwrap().mode(),
+        WindowMode::Fullscreen
+    );
+    assert_eq!(right.events.lock().unwrap().serials.len(), configures);
+    assert_eq!(
+        server.state.closing.len(),
+        1,
+        "another head's closing picture survives"
+    );
+    assert_eq!(canvas.render_on(&server, Some(&second)).0, previous);
+    let restore = left.events.lock().unwrap().serials.last().copied().unwrap();
+    left.xdg.ack_configure(restore);
+    red.attach(&left.surface);
+    left.surface.commit();
+    client.sync(&mut server);
+    assert_eq!(
+        server.window(&left_id).unwrap().location(),
+        Some((-50, 20).into())
+    );
+}

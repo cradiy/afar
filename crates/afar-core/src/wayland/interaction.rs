@@ -620,6 +620,28 @@ impl State {
         }
     }
 
+    pub(super) fn cancel_output_interaction(&mut self, identity: &smithay::output::WeakOutput) {
+        let belongs = |id: &WindowId| {
+            self.window(id)
+                .and_then(|window| window.output.as_ref())
+                .is_some_and(|output| output == identity)
+        };
+        let active = self
+            .interaction
+            .as_ref()
+            .is_some_and(|interaction| belongs(&interaction.window));
+        if self
+            .move_drop
+            .as_ref()
+            .is_some_and(|drop| belongs(&drop.window))
+        {
+            self.move_drop = None;
+        }
+        if active {
+            self.cancel_window_interaction(InputTime::now());
+        }
+    }
+
     pub(super) fn cancel_window_interaction(&mut self, time: InputTime) {
         if let Some(interaction) = &mut self.interaction
             && let Some(resize) = &mut interaction.layout_resize
@@ -668,20 +690,6 @@ impl State {
         {
             interaction.initial = geometry;
             interaction.start = start;
-        }
-    }
-
-    pub(super) fn finish_restored_move(&mut self) {
-        if self
-            .interaction
-            .as_ref()
-            .is_some_and(|interaction| interaction.restore.is_some())
-        {
-            if self.pointer_interacting() {
-                self.release_pointer_buttons(InputTime::now());
-            } else {
-                self.finish_interaction();
-            }
         }
     }
 

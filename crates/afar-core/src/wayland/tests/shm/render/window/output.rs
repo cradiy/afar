@@ -607,7 +607,7 @@ fn late_and_duplicate_bindings_receive_only_their_surface_membership() {
     output.release();
     a.sync(&mut server);
     take(&log);
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     a.sync(&mut server);
     let received = take(&log);
     assert!(received.contains(&Event::Leave(
@@ -712,7 +712,7 @@ fn removed_outputs_and_late_xdg_requests_cannot_affect_a_replacement() {
     client.sync(&mut server);
     let old_global = global(&log, "wl_output", 4);
     take(&log);
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     client.sync(&mut server);
     let received = take(&log);
     assert!(received.contains(&Event::Removed(old_global)));
@@ -854,7 +854,7 @@ fn removed_output_accepts_in_flight_bindings_until_its_original_clients_disconne
     let (first_registry, first_log) = discover(&mut first, &mut server);
     let mut second = TestClient::connect(&mut server);
     let (second_registry, second_log) = discover(&mut second, &mut server);
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     assert!(
         retired.upgrade().is_none(),
         "protocol retirement must not retain the output or its resources"

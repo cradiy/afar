@@ -189,7 +189,7 @@ fn disconnect_churn_is_bounded_and_disable_or_output_change_releases_all_picture
     canvas.draw(&server);
     client.disconnect(&mut server);
     assert_eq!(server.state.closing.len(), 1);
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     assert!(server.state.closing.is_empty());
     assert!(!server.advance_motion(Instant::now()));
 }

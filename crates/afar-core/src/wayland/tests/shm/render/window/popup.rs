@@ -592,7 +592,7 @@ fn parent_host_and_output_lifecycles_dismiss_nested_popups_once_in_reverse_order
                 server.set_input_active(false);
             }
             5 => {
-                server.remove_output();
+                server.remove_output(&server.output_identity().unwrap());
             }
             6 => {
                 server.close_input();
@@ -875,7 +875,7 @@ fn popup_subsurfaces_share_output_and_pacing_but_old_roles_cannot_reuse_frame_sn
     popup.surface.commit();
     client.sync(&mut server);
     let (old_scene, after_hide, after_reuse) = compose_popup(&server, &mut renderer, &id);
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     client.sync(&mut server);
     assert_eq!(
         after_hide

@@ -323,7 +323,7 @@ fn subscriptions_scope_parent_handles_and_follow_output_membership_stop_and_reco
     let current_output = watcher.output();
     watcher.sync(&mut server);
     assert_eq!(snapshot(&handles[1]).outputs, [current_output.id()]);
-    assert!(server.remove_output());
+    assert!(server.remove_output(&server.output_identity().unwrap()));
     watcher.sync(&mut server);
     assert!(snapshot(&handles[1]).outputs.is_empty());
     assert!(

@@ -210,7 +210,7 @@ fn seat_inactivity_does_not_block_operations_that_do_not_require_input_authority
     assert_eq!(client.probe.closed, 1);
     assert_eq!(client.probe.sizes.last(), Some(&(120, 90)));
     assert!(!server.input_active());
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     assert_eq!(
         server
             .execute_window_operation(&window.id, Op::SetMode(WindowModeAction::ToggleFullscreen)),

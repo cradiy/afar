@@ -1213,7 +1213,7 @@ fn persistent_candidate_surface_tracks_new_parents_and_never_reuses_old_frame_ow
         Some((70.0, 34.0).into())
     );
     let configuration = server.output_configuration().unwrap();
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     ime.sync(&mut server);
     assert!(server.state.input_popup_origin(&cid).is_none());
     server.publish_output(OutputDescription::nested(), configuration);

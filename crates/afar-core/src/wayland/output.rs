@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use smithay::{
     backend::{renderer::utils::RendererSurfaceStateUserData, winit::WinitEvent},
-    output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
+    output::{Mode, Output, PhysicalProperties, Scale, Subpixel, WeakOutput},
     reexports::wayland_server::backend::{ClientId, GlobalId},
     utils::{IsAlive, Logical, Physical, Point, Rectangle, Size, Transform},
     wayland::{
@@ -358,34 +358,57 @@ impl WaylandServer {
 
     /// Retires output membership and the global. Constrained windows return to
     /// their saved floating placement; their pending restore size still needs a commit.
-    pub fn remove_output(&mut self) -> bool {
-        self.state.retire_gamma();
-        self.state.finish_motion();
-        self.state.move_drop = None;
-        self.state
-            .cancel_window_interaction(smithay::backend::input::InputTime::now());
-        self.state.cancel_drag();
-        self.state.dismiss_all_popups();
-        let Some(identity) = self.output_identity() else {
+    /// Other output instances remain active. An unknown identity has no effect.
+    pub fn remove_output(&mut self, identity: &WeakOutput) -> bool {
+        if self.state.outputs.get(identity).is_none() {
             return false;
-        };
-        let Some(output) = self.state.outputs.remove(&identity) else {
-            return false;
-        };
+        }
+        self.state.retire_output_gamma(identity);
+        self.state.finish_output_motion(identity);
+        self.state.cancel_output_interaction(identity);
+        self.state.cancel_output_drag(identity);
+        self.state.cancel_output_touch(identity);
+        let roots: Vec<_> = self
+            .state
+            .windows
+            .values()
+            .filter(|window| {
+                window
+                    .output
+                    .as_ref()
+                    .is_some_and(|output| output == identity)
+            })
+            .map(|window| window.id.surface.clone())
+            .collect();
+        for root in roots {
+            self.state.dismiss_root_popups(&root);
+            let id = self.state.windows[&root].id.clone();
+            self.state.activation.forget_target(&id);
+        }
+        self.state.close_output_layers(identity);
+        let loses_focus = self
+            .state
+            .keyboard_focus
+            .as_ref()
+            .and_then(|owner| self.state.scene_owner_output(owner))
+            .is_some_and(|output| output.output == *identity);
+        let output = self.state.outputs.remove(identity).unwrap();
         self.state
-            .retire_lock_output(identity, output.configuration);
-        self.state
-            .idle
-            .clear_output_visibility(&output.output.downgrade());
+            .retire_lock_output(identity.clone(), output.configuration);
+        self.state.idle.clear_output_visibility(identity);
+        self.state.remove_window_modes_output(identity);
         self.state
             .assign_mapped_windows_output(Some(&output.output), None);
         self.state.observe_output();
-        self.state.key_filter.cancel_press();
-        self.state.close_layers();
+        if loses_focus && !self.state.outputs.is_empty() {
+            self.state.change_scene_focus(None);
+        }
+        if self.state.outputs.is_empty() {
+            self.state.key_filter.cancel_press();
+            self.state.activation.clear();
+            self.state.input_serials.clear();
+        }
         self.state.refresh_output_captures();
-        self.state.activation.clear();
-        self.state.input_serials.clear();
-        self.state.remove_window_modes_output();
         self.state.refresh_window_suspensions();
         self.state.refresh_managed_outputs();
         self.state.refresh_input_popup();
@@ -424,7 +447,9 @@ impl WaylandServer {
                 }
             }
             WinitEvent::CloseRequested => {
-                self.remove_output();
+                if let Some(identity) = self.output_identity() {
+                    self.remove_output(&identity);
+                }
             }
             _ => (),
         }

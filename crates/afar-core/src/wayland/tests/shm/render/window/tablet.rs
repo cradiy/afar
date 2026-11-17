@@ -375,7 +375,7 @@ fn tablet_strokes_cancel_on_target_loss_session_pause_and_lock_without_replaying
             }
             "pause" => server.set_input_active(false),
             "output" => {
-                server.remove_output();
+                server.remove_output(&server.output_identity().unwrap());
             }
             "lock" => {
                 server.enable_session_lock();

@@ -188,7 +188,7 @@ fn logical_removal_waits_for_backend_retirement_and_reused_names_require_fresh_p
     let stale = server.capture_lock_frame(&second).unwrap();
     server.present_lock_frame(first_frame);
     server.state.outputs.focus(&second);
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     server.present_lock_frame(stale);
     locker.client.sync(&mut server);
     assert_eq!(locker.log.lock().unwrap().locked, 0);
@@ -209,7 +209,7 @@ fn a_lock_requested_after_logical_removal_still_waits_for_the_retiring_head() {
     let first = server.output_identity().unwrap();
     let second = head(&mut server, "DP-1", 8);
     server.state.outputs.focus(&second);
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     let mut locker = Locker::new(&mut server);
     let frame = server.capture_lock_frame(&first).unwrap();
     server.present_lock_frame(frame);

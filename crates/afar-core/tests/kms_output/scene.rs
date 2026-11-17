@@ -628,7 +628,13 @@ fn native_scene_callbacks_follow_kms_and_gpu_resources_survive_unmap_and_session
         .gpu_ready(frame, kms.as_source_mut().device_mut())
         .unwrap();
     output.close();
-    assert!(wayland.as_source_mut().server_mut().remove_output());
+    let identity = wayland.as_source_ref().server().output_identity().unwrap();
+    assert!(
+        wayland
+            .as_source_mut()
+            .server_mut()
+            .remove_output(&identity)
+    );
     kms.as_source_mut().device_mut().remove_output(&id).unwrap();
     drop(output);
     let snapshot = observed.snapshots.last().unwrap();

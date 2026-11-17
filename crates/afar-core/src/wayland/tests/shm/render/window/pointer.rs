@@ -592,3 +592,69 @@ fn hidden_cursor_callbacks_stay_queued_and_old_scene_buffers_retire_independentl
     client.sync(&mut server);
     assert_eq!(buffer.releases(), 1);
 }
+
+#[test]
+fn retiring_the_grabbed_output_releases_input_before_another_output_can_receive_it() {
+    let mut server = WaylandServer::new().unwrap();
+    let configuration = OutputConfiguration {
+        size: (8, 8).into(),
+        location: (0, 0).into(),
+        scale: 1.,
+        refresh_millihertz: 60_000,
+    };
+    server.publish_output(OutputDescription::nested(), configuration);
+    let first = server.output_identity().unwrap();
+    let mut a = TestClient::connect(&mut server);
+    let (_wa, _ba, aid) = placed(&mut a, &mut server, 0);
+    let (_pa, ea) = bind(&mut a, &mut server);
+    let second = super::output::additional(
+        &mut server,
+        "DP-1",
+        OutputConfiguration {
+            location: (20, 0).into(),
+            ..configuration
+        },
+    );
+    server.state.outputs.focus(&second);
+    let mut b = TestClient::connect(&mut server);
+    let (_wb, _bb, bid) = placed(&mut b, &mut server, 20);
+    let (_pb, eb) = bind(&mut b, &mut server);
+    server.set_keyboard_focus(Some(&aid));
+    motion(&mut server, 0.5, 0.5);
+    server.pointer_button(0x110, ButtonState::Pressed, time());
+    a.sync(&mut server);
+    take(&ea);
+    assert!(server.pointer_grabbed());
+    assert!(server.remove_output(&first));
+    a.sync(&mut server);
+    assert!(!server.pointer_grabbed());
+    assert!(server.pointer_focus().is_none());
+    assert!(server.keyboard_focus().is_none());
+    let released = take(&ea);
+    assert_eq!(
+        buttons(&released),
+        [(0x110, wl_pointer::ButtonState::Released)]
+    );
+    assert!(
+        released
+            .iter()
+            .any(|event| matches!(event, Event::Leave(_)))
+    );
+    assert!(
+        !server.set_keyboard_focus(Some(&aid)),
+        "an unassigned window cannot regain focus"
+    );
+    assert!(server.set_keyboard_focus(Some(&bid)));
+    motion(&mut server, 20.5, 0.5);
+    b.sync(&mut server);
+    take(&eb);
+    server.pointer_button(0x110, ButtonState::Released, time());
+    b.sync(&mut server);
+    assert!(buttons(&take(&eb)).is_empty());
+    server.pointer_button(0x110, ButtonState::Pressed, time());
+    b.sync(&mut server);
+    assert_eq!(
+        buttons(&take(&eb)),
+        [(0x110, wl_pointer::ButtonState::Pressed)]
+    );
+}

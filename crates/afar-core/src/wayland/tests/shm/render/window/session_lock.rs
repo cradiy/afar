@@ -394,7 +394,7 @@ fn stale_protected_frames_cannot_confirm_a_reconfigured_or_replaced_output() {
     server.flush().unwrap();
     assert!(server.session_locked());
     assert_eq!(canvas.draw(&server).0, [0xff00ff00; 72]);
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     server.flush().unwrap();
     assert!(server.session_locked());
     let mut canvas = Canvas::new((12, 6), (0, 0), 1.);
@@ -407,7 +407,7 @@ fn headless_lock_requires_backend_confirmation_and_protects_the_returning_output
     let (_normal, _native, _image, id) = app(&mut server);
     let configuration = server.output_configuration().unwrap();
     server.set_input_active(false);
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     let mut client = TestClient::connect(&mut server);
     let globals = SharedGlobals::default();
     client

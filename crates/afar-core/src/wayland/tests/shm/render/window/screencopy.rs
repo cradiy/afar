@@ -280,7 +280,7 @@ fn screencopy_rejects_empty_regions_and_retired_output_resources() {
         assert_eq!(log.lock().unwrap().order, ["failed"]);
     }
     let old_output = peer.globals.lock().unwrap().output.clone().unwrap();
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     server.publish_output(OutputDescription::nested(), configuration());
     let log = Log::default();
     let frame = peer
@@ -403,7 +403,7 @@ fn screencopy_revokes_waiting_and_inflight_buffers_across_output_and_session_cha
                     server.fail_output_power(&server.output_identity().unwrap(), true);
                 }
                 2 => {
-                    server.remove_output();
+                    server.remove_output(&server.output_identity().unwrap());
                     server.publish_output(OutputDescription::nested(), configuration());
                 }
                 3 => {

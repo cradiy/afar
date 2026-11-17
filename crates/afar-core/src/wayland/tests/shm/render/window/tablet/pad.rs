@@ -323,7 +323,7 @@ fn pad_target_loss_cancels_buttons_before_leave_and_does_not_replay_them() {
                 locker = Some(session_lock::Locker::new(&mut server));
             }
             "output" => {
-                server.remove_output();
+                server.remove_output(&server.output_identity().unwrap());
             }
             "remove" => server.state.remove_pad(&identity()),
             "tablet" => server.state.remove_tablet(&tablet()),

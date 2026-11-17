@@ -133,7 +133,12 @@ impl State {
     fn gamma_active(&self) -> bool {
         self.rendering_active
             && self.input_activity == InputActivity::Enabled
-            && self.output_power_enabled()
+            && self
+                .gamma
+                .backend
+                .as_ref()
+                .and_then(|backend| self.outputs.get(&backend.output.downgrade()))
+                .is_some_and(|output| output.power.enabled())
     }
 
     pub(super) fn suspend_gamma(&mut self) {
@@ -149,6 +154,17 @@ impl State {
                 self.gamma.restore();
             }
             self.refresh_gamma();
+        }
+    }
+
+    pub(super) fn retire_output_gamma(&mut self, identity: &smithay::output::WeakOutput) {
+        if self
+            .gamma
+            .backend
+            .as_ref()
+            .is_some_and(|backend| backend.output == *identity)
+        {
+            self.retire_gamma();
         }
     }
 
@@ -212,10 +228,7 @@ impl State {
             .as_ref()
             .filter(|backend| {
                 Output::from_resource(&output).as_ref() == Some(&backend.output)
-                    && self
-                        .outputs
-                        .focused()
-                        .is_some_and(|current| current.output == backend.output)
+                    && self.outputs.get(&backend.output.downgrade()).is_some()
             })
             .map(|backend| backend.device.size());
         if let Some(size) = size

@@ -197,7 +197,8 @@ impl WaylandServer {
 
 impl State {
     pub(super) fn keyboard_eligible(&self, window: &Window) -> bool {
-        window.mapped
+        (self.outputs.is_empty() || self.window_output(window).is_some())
+            && window.mapped
             && !window.is_minimized()
             && window.location.is_some()
             && window.surface().is_alive()

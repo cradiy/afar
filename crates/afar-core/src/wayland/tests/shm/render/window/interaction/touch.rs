@@ -254,7 +254,7 @@ fn touch_operation_lifecycle_ends_without_replaying_consumed_contacts_or_retaini
             0 => server.state.cancel_touch(),
             1 => server.set_input_active(false),
             2 => {
-                server.remove_output();
+                server.remove_output(&server.output_identity().unwrap());
             }
             3 => {
                 native.surface.attach(None, 0, 0);

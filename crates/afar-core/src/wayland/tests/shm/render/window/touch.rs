@@ -162,7 +162,7 @@ fn unmaps_and_output_loss_cancel_once_and_remapping_does_not_inherit_old_touches
     server.state.touch_frame();
     client.sync(&mut server);
     take(&log);
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     server.state.cancel_touch();
     client.sync(&mut server);
     assert_eq!(take(&log), [Event::Cancel]);

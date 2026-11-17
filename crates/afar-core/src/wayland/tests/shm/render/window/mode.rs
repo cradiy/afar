@@ -281,7 +281,7 @@ fn output_resize_removal_and_republication_do_not_resurrect_constrained_modes() 
     assert_eq!(server.window(&id).unwrap().location(), Some((2, 2).into()));
     assert_eq!(latest(&native).1, (12, 8));
     let new = latest(&native).0;
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     client.sync(&mut server);
     let restore = latest(&native).0;
     assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Normal);

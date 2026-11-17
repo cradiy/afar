@@ -87,7 +87,7 @@ fn snapshots_preserve_mapped_identity_order_parent_visibility_and_remapping() {
     child._xdg.destroy();
     child.surface.destroy();
     client.sync(&mut server);
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     let removed = read(&mut observations, &mut server, &policy, &reload);
     assert_eq!(removed["windows"].as_array().unwrap().len(), 1);
     assert_eq!(removed["outputs"], json!([]));
@@ -675,7 +675,9 @@ fn deferred_configuration_completions_survive_supersession_and_activation_before
     until(&mut loop_, &mut owner, |_| receive.try_recv().is_ok());
     output(&mut owner.server, (800, 600), 1.);
     sync(&mut owner);
-    owner.server.remove_output();
+    owner
+        .server
+        .remove_output(&owner.server.output_identity().unwrap());
     sync(&mut owner);
     std::fs::write(&path, "keyboard { operation { fine-step 7; } }").unwrap();
     until(&mut loop_, &mut owner, |owner| {

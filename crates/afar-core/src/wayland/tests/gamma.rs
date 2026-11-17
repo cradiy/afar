@@ -224,7 +224,7 @@ fn nested_gamma_is_not_advertised_without_a_hardware_backend() {
     let globals = bind(&mut client, &mut server);
     assert!(globals.lock().unwrap().manager.is_none());
     server.set_rendering_active(false);
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     client.sync(&mut server);
     assert!(globals.lock().unwrap().manager.is_none());
 }
@@ -298,7 +298,7 @@ fn native_gamma_applies_exclusively_restores_and_survives_pause_and_parent_destr
     let (last_control, last_log) = self::control(&mut last, &mut server, &globals);
     last_control.set_gamma(file(&warm).as_fd());
     wait(&driver, &mut server, &mut last, &warm);
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     last.sync(&mut server);
     assert_eq!(last_log.lock().unwrap().failed, 1);
     assert_eq!(
@@ -376,4 +376,58 @@ fn native_gamma_rejects_malformed_fds_and_never_applies_a_retired_controllers_re
         healthy.sync(&mut server);
         assert_eq!(driver.table(), driver.original);
     }
+}
+
+#[test]
+#[ignore = "requires AFAR_GAMMA_TEST_DEVICE; changes only an isolated or authorized CRTC gamma table"]
+fn gamma_ownership_survives_focus_changes_and_removal_of_an_unrelated_output() {
+    let _guard = DEVICE.lock().unwrap();
+    let driver = Driver::new();
+    let mut server = published();
+    let owner = server.output_identity().unwrap();
+    driver.install(&mut server);
+    let mut client = TestClient::connect(&mut server);
+    let globals = bind(&mut client, &mut server);
+    let owner_resource = globals.lock().unwrap().output.clone().unwrap();
+    let configuration = OutputConfiguration {
+        location: (80, 0).into(),
+        ..server.output_configuration().unwrap()
+    };
+    let other = server
+        .install_output(
+            OutputDescription {
+                name: "DP-1".into(),
+                ..OutputDescription::nested()
+            },
+            configuration,
+            crate::wayland::output_scale::Scaling::new(configuration.scale),
+            crate::wayland::output_power::OutputPower::new(false),
+        )
+        .downgrade();
+    server.state.refresh_output_configuration();
+    server.state.outputs.focus(&other);
+    let log = Log::default();
+    let control = globals
+        .lock()
+        .unwrap()
+        .manager
+        .as_ref()
+        .unwrap()
+        .get_gamma_control(&owner_resource, &client.queue.handle(), log.clone());
+    client.sync(&mut server);
+    assert_eq!(log.lock().unwrap().size, Some(driver.size() as u32));
+    let warm = driver.curve(2);
+    control.set_gamma(file(&warm).as_fd());
+    wait(&driver, &mut server, &mut client, &warm);
+    assert!(server.remove_output(&other));
+    client.sync(&mut server);
+    assert_eq!(log.lock().unwrap().failed, 0);
+    assert_eq!(driver.table(), warm);
+    let warmer = driver.curve(3);
+    control.set_gamma(file(&warmer).as_fd());
+    wait(&driver, &mut server, &mut client, &warmer);
+    assert!(server.remove_output(&owner));
+    client.sync(&mut server);
+    assert_eq!(log.lock().unwrap().failed, 1);
+    assert_eq!(driver.table(), driver.original);
 }

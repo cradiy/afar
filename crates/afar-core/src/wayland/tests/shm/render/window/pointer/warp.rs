@@ -417,7 +417,7 @@ fn warp_cannot_reuse_focus_after_pause_unmap_output_removal_or_session_lock() {
     motion(&mut server, 2., 2.);
     client.sync(&mut server);
     let serial = enter(&events);
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     manager.warp_pointer(&native.surface, &pointer, 4., 4., serial);
     client.sync(&mut server);
     assert_eq!(server.state.pointer.current_location(), (2., 2.).into());

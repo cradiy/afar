@@ -423,7 +423,7 @@ fn native_export_dmabuf_revokes_inflight_frames_without_sending_fds_after_lock_r
                 server.configure_output(configuration());
             }
             "output" => {
-                server.remove_output();
+                server.remove_output(&server.output_identity().unwrap());
                 server.publish_output(OutputDescription::nested(), configuration());
             }
             "suspend" => {

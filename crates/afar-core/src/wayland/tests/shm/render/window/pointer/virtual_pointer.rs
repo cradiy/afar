@@ -306,7 +306,7 @@ fn absolute_virtual_input_tracks_output_scale_and_does_not_follow_a_replacement_
         server.cursor_position(),
         Some((26. - 1. / 256., 24. - 1. / 256.).into())
     );
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {

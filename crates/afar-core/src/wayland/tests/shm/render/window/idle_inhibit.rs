@@ -264,7 +264,7 @@ fn replaced_outputs_locking_and_client_loss_retire_inhibition() {
     let _normal = observer.watch(0, false, 0, 0);
     observer.sync(&mut server);
     assert!(observer.take().is_empty());
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     server.publish_output(OutputDescription::nested(), configuration());
     server.present_scene_visibility(stale);
     observer.sync(&mut server);

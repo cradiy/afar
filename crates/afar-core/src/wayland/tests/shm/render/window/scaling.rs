@@ -94,7 +94,7 @@ fn preferred_scale_tracks_wire_values_without_mutating_content_and_survives_outp
     assert_eq!(take(&log), [(scale.id().protocol_id(), 150)]);
     assert_eq!(server.surface_content(&id).unwrap().view.dst, (3, 2).into());
     assert_eq!(server.surface_content(&id).unwrap().buffer_scale, 1);
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     scale.destroy();
     let replacement = fractional(&client, &surface, &log);
     let waiting_surface = client.create_surface();

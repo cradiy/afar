@@ -224,7 +224,7 @@ fn dial_fractions_do_not_cross_focus_modes_or_session_boundaries() {
                 locker = Some(session_lock::Locker::new(&mut server));
             }
             "output" => {
-                server.remove_output();
+                server.remove_output(&server.output_identity().unwrap());
             }
             _ => unreachable!(),
         }

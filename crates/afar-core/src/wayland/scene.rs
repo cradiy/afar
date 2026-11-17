@@ -887,6 +887,7 @@ impl State {
                 visit(SceneNode::Closing(closing))?;
             }
             if window.is_minimized()
+                || (window.output.is_none() && !self.outputs.is_empty())
                 || output.is_some_and(|identity| {
                     window
                         .output
@@ -988,6 +989,9 @@ impl State {
     }
 
     pub(super) fn eligible_scene_owner(&self, owner: &SceneOwner) -> bool {
+        if !self.outputs.is_empty() && self.scene_owner_output(owner).is_none() {
+            return false;
+        }
         match owner {
             SceneOwner::Window(id) => self.windows.get(&id.surface).is_some_and(|window| {
                 window.id == *id
@@ -1011,6 +1015,9 @@ impl State {
     }
 
     pub(super) fn scene_owner_origin(&self, owner: &SceneOwner) -> Option<Point<f64, Logical>> {
+        if !self.outputs.is_empty() && self.scene_owner_output(owner).is_none() {
+            return None;
+        }
         match owner {
             SceneOwner::Window(id) => self
                 .windows

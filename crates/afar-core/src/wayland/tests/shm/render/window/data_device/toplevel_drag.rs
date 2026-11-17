@@ -252,7 +252,7 @@ fn cancellation_rolls_back_window_placement_and_releases_drag_ownership() {
             0 => escape(&mut server),
             1 => server.set_input_active(false),
             2 => {
-                server.remove_output();
+                server.remove_output(&server.output_identity().unwrap());
             }
             3 => server.handle_pointer_event(
                 &smithay::backend::winit::WinitEvent::PointerLeft,

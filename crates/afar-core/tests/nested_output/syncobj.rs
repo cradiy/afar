@@ -683,7 +683,17 @@ fn cleanup(
         .server()
         .output_configuration()
         .unwrap();
-    assert!(dispatcher.as_source_mut().server_mut().remove_output());
+    let identity = dispatcher
+        .as_source_ref()
+        .server()
+        .output_identity()
+        .unwrap();
+    assert!(
+        dispatcher
+            .as_source_mut()
+            .server_mut()
+            .remove_output(&identity)
+    );
     assert!(dispatcher.as_source_mut().server_mut().disable_dmabuf());
     dispatcher
         .as_source_mut()

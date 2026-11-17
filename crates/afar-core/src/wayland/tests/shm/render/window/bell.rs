@@ -204,7 +204,7 @@ fn system_bell_retires_invalid_targets_and_never_replays_across_lock_suspend_or_
     );
     bell.ring(None);
     client.sync(&mut server);
-    assert!(server.remove_output());
+    assert!(server.remove_output(&server.output_identity().unwrap()));
     bell.ring(None);
     client.sync(&mut server);
     server.publish_output(OutputDescription::nested(), configuration(1.));

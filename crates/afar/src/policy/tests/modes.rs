@@ -123,7 +123,7 @@ fn keyboard_modes_preserve_maximize_under_fullscreen_and_honor_grabs_and_inhibit
     );
     assert_eq!(server.window(&other.id).unwrap().mode(), WindowMode::Normal);
     assert_eq!(server.keyboard_focus(), Some(&other.id));
-    server.remove_output();
+    server.remove_output(&server.output_identity().unwrap());
     assert!(!commands::execute(
         &mut server,
         Command::Mode(window.id, WindowModeAction::ToggleMaximize)

@@ -289,6 +289,11 @@ impl State {
                 let window = self.windows.get(&current.id()).filter(|window| {
                     window.mapped && !window.is_minimized() && window.location.is_some()
                 });
+                if !self.outputs.is_empty()
+                    && window.is_some_and(|window| self.window_output(window).is_none())
+                {
+                    return None;
+                }
                 let scale = window.map_or(1.0.into(), |window| window.content_scale());
                 return window
                     .map(|window| window.surface_origin())

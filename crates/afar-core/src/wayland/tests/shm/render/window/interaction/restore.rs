@@ -210,7 +210,7 @@ fn output_loss_retires_live_restore_capture_and_late_buffer_commits_cannot_repla
         }
         client.sync(&mut server);
         let restoring = latest(&native).0;
-        server.remove_output();
+        server.remove_output(&server.output_identity().unwrap());
         client.sync(&mut server);
         assert!(!server.window_interacting() && !server.pointer_grabbed());
         let barrier = latest(&native).0;
