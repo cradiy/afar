@@ -39,14 +39,22 @@ impl WaylandServer {
 
 impl State {
     pub(super) fn cancel_output_touch(&mut self, identity: &smithay::output::WeakOutput) {
-        if self
+        let delivered = self
             .touch
             .target
             .as_ref()
             .and_then(|target| self.surface_owner(&target.surface))
             .and_then(|owner| self.scene_owner_output(&owner))
-            .is_some_and(|output| output.output == *identity)
-        {
+            .is_some_and(|output| output.output == *identity);
+        let operation = self.interaction_touch_slot().is_some()
+            && self
+                .interaction
+                .as_ref()
+                .and_then(|interaction| self.window(&interaction.window))
+                .and_then(|window| self.window_output(window))
+                .is_some_and(|output| output.output == *identity);
+        let drag = self.touch_drag_slot().is_some() && self.drag_belongs_to_output(identity);
+        if delivered || operation || drag {
             self.cancel_touch();
         }
     }

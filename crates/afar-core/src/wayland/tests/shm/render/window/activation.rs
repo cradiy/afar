@@ -246,7 +246,11 @@ fn activation_survives_connected_replacement_but_not_seat_or_output_loss() {
     let serial = a.input(&mut server);
     let token = a.token(&mut server, Some(serial));
     let configuration = server.output_configuration().unwrap();
-    server.replace_output(OutputDescription::nested(), configuration);
+    server.replace_output(
+        &server.output_identity().unwrap(),
+        OutputDescription::nested(),
+        configuration,
+    );
     b.activate(&mut server, &token);
     assert_eq!(server.take_activation_request(), Some(b.id.clone()));
 

@@ -69,7 +69,7 @@ impl State {
         {
             return false;
         }
-        let Some(output) = self.outputs.focused() else {
+        let Some(output) = self.window_output(window) else {
             return false;
         };
         let bounds = output.configuration.bounds();

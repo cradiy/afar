@@ -419,6 +419,28 @@ fn gamma_ownership_survives_focus_changes_and_removal_of_an_unrelated_output() {
     let warm = driver.curve(2);
     control.set_gamma(file(&warm).as_fd());
     wait(&driver, &mut server, &mut client, &warm);
+    let changed = OutputConfiguration {
+        scale: 2.,
+        ..configuration
+    };
+    assert!(server.configure_output(&other, changed));
+    assert!(server.replace_output(
+        &other,
+        OutputDescription {
+            name: "DP-1".into(),
+            ..OutputDescription::nested()
+        },
+        changed
+    ));
+    client.sync(&mut server);
+    assert_eq!(log.lock().unwrap().failed, 0);
+    assert_eq!(driver.table(), warm);
+    let other = server
+        .outputs()
+        .find(|(output, _)| output.name() == "DP-1")
+        .unwrap()
+        .0
+        .downgrade();
     assert!(server.remove_output(&other));
     client.sync(&mut server);
     assert_eq!(log.lock().unwrap().failed, 0);

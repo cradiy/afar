@@ -203,10 +203,15 @@ pub(super) fn check(
         ..actual
     });
     assert!(client.probe.output.done > done);
+    let identity = dispatcher
+        .as_source_ref()
+        .server()
+        .output_identity()
+        .unwrap();
     dispatcher
         .as_source_mut()
         .server_mut()
-        .configure_output(actual);
+        .configure_output(&identity, actual);
     sync(event_loop, runtime, client);
     client.probe.output.check(actual);
 

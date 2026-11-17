@@ -340,7 +340,7 @@ fn stale_protected_frames_cannot_confirm_a_reconfigured_or_replaced_output() {
         size: (12, 6).into(),
         ..server.output_configuration().unwrap()
     };
-    server.configure_output(config);
+    server.configure_output(&server.output_identity().unwrap(), config);
     server.present_lock_frame(stale);
     locker.client.sync(&mut server);
     assert_eq!(locker.log.lock().unwrap().locked, 0);
@@ -360,7 +360,11 @@ fn stale_protected_frames_cannot_confirm_a_reconfigured_or_replaced_output() {
         .and_then(|identity| server.capture_lock_frame(identity))
         .unwrap();
     let retired = server.state.outputs.focused().unwrap().output.downgrade();
-    server.replace_output(OutputDescription::nested(), config);
+    server.replace_output(
+        &server.output_identity().unwrap(),
+        OutputDescription::nested(),
+        config,
+    );
     server.present_lock_frame(stale);
     assert!(
         retired.upgrade().is_none(),
@@ -506,7 +510,7 @@ fn lock_subsurface_hits_share_pointer_touch_and_render_coordinates_without_windo
     server.state.set_touch_available(true);
     let mut output = server.output_configuration().unwrap();
     output.location = (10, 20).into();
-    server.configure_output(output);
+    server.configure_output(&server.output_identity().unwrap(), output);
     let (mut normal, native, _image, id) = app(&mut server);
     server.place_window(&id, (10, 20).into());
     let (_normal_pointer, normal_pointer) = pointer::bind(&mut normal, &mut server);

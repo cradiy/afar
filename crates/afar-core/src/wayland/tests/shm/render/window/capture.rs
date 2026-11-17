@@ -292,7 +292,7 @@ fn output_resize_rejects_old_buffers_and_aborted_requests_do_not_block_replaceme
                 .pop()
                 .unwrap()
         });
-        server.configure_output(configuration((8, 6)));
+        server.configure_output(&server.output_identity().unwrap(), configuration((8, 6)));
         if let Some(request) = request {
             server
                 .complete_output_capture(

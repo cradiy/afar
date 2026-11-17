@@ -284,7 +284,7 @@ fn touch_drag_cancellation_retires_offers_without_releasing_an_unrelated_mouse_g
             9 => {
                 let mut config = server.output_configuration().unwrap();
                 config.scale = 2.;
-                server.configure_output(config);
+                server.configure_output(&server.output_identity().unwrap(), config);
             }
             _ => unreachable!(),
         }

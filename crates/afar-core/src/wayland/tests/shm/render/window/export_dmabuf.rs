@@ -419,8 +419,8 @@ fn native_export_dmabuf_revokes_inflight_frames_without_sending_fds_after_lock_r
             "resize" => {
                 let mut larger = configuration();
                 larger.size = (8, 8).into();
-                server.configure_output(larger);
-                server.configure_output(configuration());
+                server.configure_output(&server.output_identity().unwrap(), larger);
+                server.configure_output(&server.output_identity().unwrap(), configuration());
             }
             "output" => {
                 server.remove_output(&server.output_identity().unwrap());

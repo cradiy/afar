@@ -139,13 +139,18 @@ pub(super) fn check(
         .as_source_mut()
         .server_mut()
         .place_window(restore, (2000, 2000).into());
-    dispatcher
-        .as_source_mut()
-        .server_mut()
-        .configure_output(OutputConfiguration {
+    let identity = dispatcher
+        .as_source_ref()
+        .server()
+        .output_identity()
+        .unwrap();
+    dispatcher.as_source_mut().server_mut().configure_output(
+        &identity,
+        OutputConfiguration {
             scale: 1.0,
             ..previous
-        });
+        },
+    );
     let mut client = Client::connect(dispatcher.as_source_mut().server_mut());
     let surface = client
         .probe
@@ -291,10 +296,15 @@ pub(super) fn check(
     xdg.destroy();
     surface.destroy();
     sync(loop_, runtime, &mut client);
+    let identity = dispatcher
+        .as_source_ref()
+        .server()
+        .output_identity()
+        .unwrap();
     dispatcher
         .as_source_mut()
         .server_mut()
-        .configure_output(previous);
+        .configure_output(&identity, previous);
     {
         let mut source = dispatcher.as_source_mut();
         let server = source.server_mut();

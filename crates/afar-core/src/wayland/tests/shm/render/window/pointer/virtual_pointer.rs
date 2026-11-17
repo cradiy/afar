@@ -278,12 +278,15 @@ fn virtual_devices_and_physical_pointer_keep_independent_button_ownership() {
 #[test]
 fn absolute_virtual_input_tracks_output_scale_and_does_not_follow_a_replacement_output() {
     let mut server = server();
-    server.configure_output(OutputConfiguration {
-        size: (24, 6).into(),
-        scale: 1.5,
-        location: (10, 20).into(),
-        refresh_millihertz: 60_000,
-    });
+    server.configure_output(
+        &server.output_identity().unwrap(),
+        OutputConfiguration {
+            size: (24, 6).into(),
+            scale: 1.5,
+            location: (10, 20).into(),
+            refresh_millihertz: 60_000,
+        },
+    );
     let mut app = TestClient::connect(&mut server);
     let (native, _buffer, id) = placed(&mut app, &mut server, 10);
     server.place_window(&id, (10, 20).into());

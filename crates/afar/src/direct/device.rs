@@ -427,7 +427,11 @@ impl Session {
                     location: (0, 0).into(),
                 };
                 if server.output_configuration().is_some() {
-                    server.replace_output(description.clone(), configuration);
+                    server.replace_output(
+                        &server.output_identity().unwrap(),
+                        description.clone(),
+                        configuration,
+                    );
                 } else {
                     server.publish_output(description.clone(), configuration);
                 }
@@ -436,6 +440,7 @@ impl Session {
                 let (current, mode) = device.kms().describe_output(snapshot, id)?;
                 if !same_description(description, &current) {
                     server.replace_output(
+                        &server.output_identity().unwrap(),
                         current.clone(),
                         OutputConfiguration {
                             size: mode.size,

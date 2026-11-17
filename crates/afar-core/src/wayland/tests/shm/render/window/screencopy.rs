@@ -216,10 +216,13 @@ fn complete(server: &mut WaylandServer) {
 fn screencopy_versions_clip_scaled_regions_copy_pixels_and_outlive_the_manager() {
     for version in 1..=3 {
         let mut server = server();
-        server.configure_output(OutputConfiguration {
-            scale: 1.5,
-            ..configuration()
-        });
+        server.configure_output(
+            &server.output_identity().unwrap(),
+            OutputConfiguration {
+                scale: 1.5,
+                ..configuration()
+            },
+        );
         let mut peer = Capturer::new(&mut server, version);
         let (frame, log) = peer.frame(&mut server, Some((-1, 1, 4, 2)), true);
         assert_eq!(log.lock().unwrap().layout, Some((5, 3, 20)));
@@ -407,10 +410,13 @@ fn screencopy_revokes_waiting_and_inflight_buffers_across_output_and_session_cha
                     server.publish_output(OutputDescription::nested(), configuration());
                 }
                 3 => {
-                    server.configure_output(OutputConfiguration {
-                        scale: 1.5,
-                        ..configuration()
-                    });
+                    server.configure_output(
+                        &server.output_identity().unwrap(),
+                        OutputConfiguration {
+                            scale: 1.5,
+                            ..configuration()
+                        },
+                    );
                 }
                 4 => {
                     server.disable_screencopy();

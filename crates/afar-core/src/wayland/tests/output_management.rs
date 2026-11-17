@@ -214,17 +214,20 @@ fn scale_test_apply_stale_serial_and_unsupported_changes_are_atomic() {
     assert_eq!(*results.lock().unwrap(), ["succeeded"]);
     unchanged.destroy();
     let original = server.output_configuration().unwrap();
-    server.configure_output(OutputConfiguration {
-        scale: 1.25,
-        ..original
-    });
+    server.configure_output(
+        &server.output_identity().unwrap(),
+        OutputConfiguration {
+            scale: 1.25,
+            ..original
+        },
+    );
     watcher.client.sync(&mut server);
     assert_eq!(
         server.output_configuration().unwrap().scale,
         1.25,
         "an omitted scale must not pin a runtime override"
     );
-    server.configure_output(original);
+    server.configure_output(&server.output_identity().unwrap(), original);
     watcher.client.sync(&mut server);
     let (tested, results) = watcher.transaction();
     watcher.enabled(&tested).set_scale(1.5);

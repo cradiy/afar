@@ -403,7 +403,7 @@ fn output(server: &mut WaylandServer, size: (i32, i32), scale: f64) {
         location: (0, 0).into(),
     };
     if server.output_configuration().is_some() {
-        server.configure_output(configuration);
+        server.configure_output(&server.output_identity().unwrap(), configuration);
     } else {
         server.publish_output(OutputDescription::nested(), configuration);
     }

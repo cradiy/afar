@@ -250,3 +250,102 @@ fn retiring_one_output_restores_only_its_modes_and_preserves_other_output_visual
         Some((-50, 20).into())
     );
 }
+
+#[test]
+fn output_changes_preserve_other_head_visuals_and_replacement_does_not_adopt_orphans() {
+    let mut server = WaylandServer::new().unwrap();
+    let (first, second) = heads(&mut server);
+    let first_configuration = server.output_configuration().unwrap();
+    let mut client = TestClient::connect(&mut server);
+    let left = Native::new(&client);
+    let red = solid(&client, (20, 20), RED);
+    left.map(&mut client, &mut server, &red);
+    let left_id = left.id(&server, &client);
+    server.place_window(&left_id, (-50, 20).into());
+    let closing = Native::new(&client);
+    closing.map(&mut client, &mut server, &red);
+    server.place_window(&closing.id(&server, &client), (-30, 25).into());
+    let third = output::additional(
+        &mut server,
+        "DP-2",
+        OutputConfiguration {
+            location: (80, 10).into(),
+            ..first_configuration
+        },
+    );
+    server.state.outputs.focus(&third);
+    let orphan = Native::new(&client);
+    orphan.map(&mut client, &mut server, &red);
+    let orphan_id = orphan.id(&server, &client);
+    server.place_window(&orphan_id, (80, 10).into());
+    server.remove_output(&third);
+    server.state.outputs.focus(&second);
+    server.set_keyboard_focus(Some(&left_id));
+    client.sync(&mut server);
+    server.state.outputs.focus(&second);
+    server.enable_motion();
+    let mut canvas = Canvas::new((60, 40), (-60, 10), 1.);
+    canvas.render_on(&server, Some(&first));
+    closing.destroy();
+    client.sync(&mut server);
+    server.place_window(&left_id, (-45, 20).into());
+    client
+        .probe
+        .system_bell
+        .as_ref()
+        .unwrap()
+        .ring(Some(&left.surface));
+    client.sync(&mut server);
+    let previous = canvas.render_on(&server, Some(&first)).0;
+    let configures = left.events.lock().unwrap().serials.len();
+    let changed = OutputConfiguration {
+        size: (180, 120).into(),
+        scale: 1.5,
+        location: (10, 10).into(),
+        refresh_millihertz: 120_000,
+    };
+    assert!(server.configure_output(&second, changed));
+    client.sync(&mut server);
+    assert_eq!(server.output_identity(), Some(second.clone()));
+    assert_eq!(server.state.closing.len(), 1);
+    assert!(server.window(&left_id).unwrap().motion.is_some());
+    assert_eq!(left.events.lock().unwrap().serials.len(), configures);
+    assert_eq!(canvas.render_on(&server, Some(&first)).0, previous);
+
+    assert!(server.configure_output(
+        &first,
+        OutputConfiguration {
+            refresh_millihertz: 120_000,
+            ..first_configuration
+        }
+    ));
+    client.sync(&mut server);
+    assert!(
+        server.window(&left_id).unwrap().motion.is_some(),
+        "a refresh-rate change ended a geometry animation"
+    );
+    assert_eq!(server.state.closing.len(), 1);
+    assert_eq!(canvas.render_on(&server, Some(&first)).0, previous);
+
+    assert!(server.replace_output(&first, OutputDescription::nested(), first_configuration));
+    client.sync(&mut server);
+    let current = server
+        .outputs()
+        .find(|(output, _)| output.name() == "afar-nested-0")
+        .unwrap()
+        .0
+        .downgrade();
+    assert_ne!(first, current);
+    assert_eq!(server.output_identity(), Some(second));
+    assert_eq!(server.keyboard_focus(), Some(&left_id));
+    assert!(server.window(&orphan_id).unwrap().output_name().is_none());
+    assert_eq!(
+        server.window(&left_id).unwrap().output_name().as_deref(),
+        Some("afar-nested-0")
+    );
+    assert!(server.window(&left_id).unwrap().motion.is_some());
+    assert_eq!(server.state.closing.len(), 1);
+    assert_eq!(canvas.render_on(&server, Some(&current)).0, previous);
+    assert!(!server.configure_output(&first, first_configuration));
+    assert_eq!(canvas.render_on(&server, Some(&current)).0, previous);
+}

@@ -6,10 +6,13 @@ fn native_titlebar_drop_maximizes_on_the_logical_output_edge_after_release_and_c
     let mut server = WaylandServer::new().unwrap();
     let mut policy = DesktopPolicy::new(&mut server, interaction_settings()).unwrap();
     output(&mut server, (900, 600), 1.5);
-    server.configure_output(OutputConfiguration {
-        location: (-40, 70).into(),
-        ..server.output_configuration().unwrap()
-    });
+    server.configure_output(
+        &server.output_identity().unwrap(),
+        OutputConfiguration {
+            location: (-40, 70).into(),
+            ..server.output_configuration().unwrap()
+        },
+    );
     let mut client = Client::new(&mut server);
     let window = client.window(&mut server, (100, 80));
     policy.reconcile_windows(&mut server, true);

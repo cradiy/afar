@@ -24,6 +24,10 @@ pub struct OutputConfiguration {
 }
 
 impl OutputConfiguration {
+    fn geometry_changed(self, other: Self) -> bool {
+        self.size != other.size || self.scale != other.scale || self.location != other.location
+    }
+
     fn mode(self) -> Mode {
         Mode {
             size: self.size,
@@ -213,13 +217,16 @@ impl WaylandServer {
             self.state.outputs.is_empty(),
             "retire the previous output before publishing its replacement"
         );
-        self.state.pointer_bounds_dirty = self.state.pointer_present;
-        self.install_output(
+        let output = self.install_output(
             description,
             configuration,
             super::output_scale::Scaling::new(configuration.scale),
             super::output_power::OutputPower::new(self.state.output_power.available()),
         );
+        self.state.assign_mapped_windows_output(None, Some(&output));
+        if self.state.pointer_present {
+            self.state.pointer_bounds_dirty = Some(output.downgrade());
+        }
         self.state.refresh_output_configuration();
         true
     }
@@ -272,7 +279,6 @@ impl WaylandServer {
             Some(configuration.location),
         );
         let global = output.create_global_with_handle::<State>(&self.display.handle());
-        self.state.assign_mapped_windows_output(None, Some(&output));
         self.state.outputs.insert(SceneOutput {
             output: output.clone(),
             global,
@@ -295,14 +301,25 @@ impl WaylandServer {
     /// Actual output loss must use `remove_output` instead.
     pub fn replace_output(
         &mut self,
+        identity: &WeakOutput,
         description: OutputDescription,
         mut configuration: OutputConfiguration,
     ) -> bool {
         validate_configuration(configuration);
-        if self.state.outputs.is_empty() || !self.accepting_clients {
+        if !self.accepting_clients {
             return false;
         }
-        let previous_output = self.state.outputs.focused().unwrap();
+        let Some(previous_output) = self.state.outputs.get(identity) else {
+            return false;
+        };
+        assert!(
+            self.state
+                .outputs
+                .named(&description.name)
+                .is_none_or(|output| output.output == *identity),
+            "output names are unique"
+        );
+        let was_focused = self.output_identity().as_ref() == Some(identity);
         let mut scaling = if previous_output.output.name() == description.name {
             previous_output.scaling
         } else {
@@ -310,11 +327,14 @@ impl WaylandServer {
         };
         scaling.natural = configuration.scale;
         configuration.scale = scaling.value();
+        let previous_configuration = previous_output.configuration;
         self.state
-            .prepare_output_input(self.output_configuration().unwrap(), configuration);
-        self.state.retire_gamma();
-        let identity = self.output_identity().unwrap();
-        let previous = self.state.outputs.remove(&identity).unwrap();
+            .prepare_output_input(identity, previous_configuration, configuration);
+        if previous_configuration.geometry_changed(configuration) {
+            self.state.finish_output_motion(identity);
+        }
+        self.state.retire_output_gamma(identity);
+        let previous = self.state.outputs.remove(identity).unwrap();
         previous.output.leave_all();
         self.retire_output_global(previous.global);
         let power = previous
@@ -332,7 +352,18 @@ impl WaylandServer {
                 surface.output = Some(identity.clone());
             }
         }
-        self.state.outputs.focus(&identity);
+        for closing in &mut self.state.closing {
+            if closing.output.as_ref() == Some(&retired) {
+                closing.output = Some(identity.clone());
+            }
+        }
+        self.state.bell.replace_output(&retired, &identity);
+        if self.state.pointer_bounds_dirty.as_ref() == Some(&retired) {
+            self.state.pointer_bounds_dirty = Some(identity.clone());
+        }
+        if was_focused {
+            self.state.outputs.focus(&identity);
+        }
         self.state.refresh_output_configuration();
         true
     }
@@ -340,20 +371,22 @@ impl WaylandServer {
     /// Updates an existing output. A missing output or no-op emits no events.
     /// The owner supplies a positive mode and finite positive isotropic scale.
     /// Shutdown is terminal.
-    pub fn configure_output(&mut self, mut configuration: OutputConfiguration) -> bool {
+    pub fn configure_output(
+        &mut self,
+        identity: &WeakOutput,
+        mut configuration: OutputConfiguration,
+    ) -> bool {
         validate_configuration(configuration);
         if !self.accepting_clients {
             return false;
         }
-        if let Some(output) = self.state.outputs.focused_mut() {
-            output.scaling.natural = configuration.scale;
-            configuration.scale = output.scaling.value();
-        }
-        let Some(identity) = self.output_identity() else {
+        let Some(output) = self.state.outputs.get_mut(identity) else {
             return false;
         };
+        output.scaling.natural = configuration.scale;
+        configuration.scale = output.scaling.value();
         self.state
-            .configure_output_effective(&identity, configuration)
+            .configure_output_effective(identity, configuration)
     }
 
     /// Retires output membership and the global. Constrained windows return to
@@ -432,18 +465,22 @@ impl WaylandServer {
                 let active = size.w > 0 && size.h > 0;
                 self.set_rendering_active(active);
                 if active {
-                    self.configure_output(OutputConfiguration {
-                        size: *size,
-                        refresh_millihertz: self
-                            .state
-                            .outputs
-                            .focused()
-                            .unwrap()
-                            .configuration
-                            .refresh_millihertz,
-                        scale: *scale_factor,
-                        location,
-                    });
+                    let identity = self.output_identity().unwrap();
+                    self.configure_output(
+                        &identity,
+                        OutputConfiguration {
+                            size: *size,
+                            refresh_millihertz: self
+                                .state
+                                .outputs
+                                .focused()
+                                .unwrap()
+                                .configuration
+                                .refresh_millihertz,
+                            scale: *scale_factor,
+                            location,
+                        },
+                    );
                 }
             }
             WinitEvent::CloseRequested => {
@@ -529,16 +566,24 @@ impl State {
 
     fn prepare_output_input(
         &mut self,
+        identity: &WeakOutput,
         previous: OutputConfiguration,
         current: OutputConfiguration,
     ) {
-        self.move_drop = None;
-        if previous.size != current.size
-            || previous.scale != current.scale
-            || previous.location != current.location
-        {
-            self.cancel_touch();
-            self.pointer_bounds_dirty = true;
+        if previous.geometry_changed(current) {
+            if self
+                .move_drop
+                .as_ref()
+                .and_then(|drop| self.window(&drop.window))
+                .and_then(|window| window.output.as_ref())
+                .is_some_and(|output| output == identity)
+            {
+                self.move_drop = None;
+            }
+            self.cancel_output_touch(identity);
+            if self.pointer_present && previous.bounds().contains(self.pointer.current_location()) {
+                self.pointer_bounds_dirty = Some(identity.clone());
+            }
         }
     }
 
@@ -724,8 +769,10 @@ impl State {
         if previous == configuration {
             return false;
         }
-        self.prepare_output_input(previous, configuration);
-        self.finish_motion();
+        self.prepare_output_input(identity, previous, configuration);
+        if previous.geometry_changed(configuration) {
+            self.finish_output_motion(identity);
+        }
         let output = self.outputs.get_mut(identity).unwrap();
         let mode = (previous.mode() != configuration.mode()).then(|| configuration.mode());
         if let Some(mode) = mode {

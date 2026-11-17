@@ -350,7 +350,7 @@ fn metadata_batches_fractional_logical_geometry_and_mode_history_stay_consistent
         scale: 1.5,
         location: (-4, 5).into(),
     };
-    assert!(server.configure_output(changed));
+    assert!(server.configure_output(&server.output_identity().unwrap(), changed));
     client.sync(&mut server);
     let received = take(&log);
     assert!(received.contains(&Event::Scale(oid, 2)));
@@ -364,14 +364,17 @@ fn metadata_batches_fractional_logical_geometry_and_mode_history_stay_consistent
             .count(),
         1
     );
-    assert!(!server.configure_output(changed));
+    assert!(!server.configure_output(&server.output_identity().unwrap(), changed));
     client.sync(&mut server);
     assert!(take(&log).is_empty());
     for width in 10..110 {
-        server.configure_output(OutputConfiguration {
-            size: (width, 7).into(),
-            ..changed
-        });
+        server.configure_output(
+            &server.output_identity().unwrap(),
+            OutputConfiguration {
+                size: (width, 7).into(),
+                ..changed
+            },
+        );
     }
     client.sync(&mut server);
     let mut late = TestClient::connect(&mut server);
@@ -463,7 +466,7 @@ fn connector_modes_keep_preference_and_fractional_refresh_across_current_mode_ch
         refresh_millihertz: 60_000,
         ..configuration
     };
-    assert!(server.configure_output(faster));
+    assert!(server.configure_output(&server.output_identity().unwrap(), faster));
     client.sync(&mut server);
     let received = take(&log);
     assert!(received.contains(&Event::Mode(
@@ -493,12 +496,12 @@ fn connector_modes_keep_preference_and_fractional_refresh_across_current_mode_ch
         size: larger.size,
         ..faster
     };
-    assert!(server.configure_output(selected));
+    assert!(server.configure_output(&server.output_identity().unwrap(), selected));
     client.sync(&mut server);
     let received = take(&log);
     assert!(received.contains(&Event::Mode(oid, wl_output::Mode::Current, 8, 6, 60_000)));
     assert!(received.contains(&Event::Size(xid, 5, 4)));
-    assert!(!server.configure_output(selected));
+    assert!(!server.configure_output(&server.output_identity().unwrap(), selected));
     client.sync(&mut server);
     assert!(take(&log).is_empty());
     let mut late = TestClient::connect(&mut server);
@@ -739,10 +742,13 @@ fn removed_outputs_and_late_xdg_requests_cannot_affect_a_replacement() {
         fresh.id().protocol_id()
     )));
     assert!(!received.iter().any(|event|matches!(event,Event::Enter(_,oid)|Event::Mode(oid,..) if *oid==old.id().protocol_id())));
-    server.configure_output(OutputConfiguration {
-        scale: 2.0,
-        ..configuration()
-    });
+    server.configure_output(
+        &server.output_identity().unwrap(),
+        OutputConfiguration {
+            scale: 2.0,
+            ..configuration()
+        },
+    );
     client.sync(&mut server);
     let received = take(&log);
     assert!(received.contains(&Event::Size(new_xdg.id().protocol_id(), 3, 2)));

@@ -299,7 +299,7 @@ fn layer_stack_input_regions_and_fractional_output_placement_agree_with_renderin
     let mut configuration = server.output_configuration().unwrap();
     configuration.size = (18, 12).into();
     configuration.scale = 1.5;
-    server.configure_output(configuration);
+    server.configure_output(&server.output_identity().unwrap(), configuration);
     shell.client.sync(&mut server);
     let mut canvas = Canvas::new((18, 12), (10, 20), 1.5);
     assert_eq!(canvas.draw(&server).0[215], 0xffffffff);

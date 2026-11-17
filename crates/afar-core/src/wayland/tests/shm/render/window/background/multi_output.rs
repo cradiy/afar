@@ -31,7 +31,7 @@ fn per_output_blur_uses_target_bounds_and_keeps_static_surfaces_during_backgroun
         refresh_millihertz: 60_000,
     };
     server.publish_output(OutputDescription::nested(), first_config);
-    let first = server.output_identity().unwrap();
+    let mut first = server.output_identity().unwrap();
     let second_config = OutputConfiguration {
         size: (144, 96).into(),
         location: (24, -10).into(),
@@ -77,6 +77,17 @@ fn per_output_blur_uses_target_bounds_and_keeps_static_surfaces_during_backgroun
         foregrounds.push((foreground, hint));
     }
     for phase in 0..8 {
+        if phase == 3 {
+            server.state.outputs.focus(&second);
+            assert!(server.replace_output(&first, OutputDescription::nested(), first_config));
+            first = server
+                .outputs()
+                .find(|(output, _)| output.name() == "afar-nested-0")
+                .unwrap()
+                .0
+                .downgrade();
+            assert_eq!(server.output_identity(), Some(second.clone()));
+        }
         for (background, image, color) in &backgrounds {
             stripes(image, *color, phase);
             background.surface.damage_buffer(0, 0, 96, 64);

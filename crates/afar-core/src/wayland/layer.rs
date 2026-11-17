@@ -334,12 +334,19 @@ impl State {
                 }
             }
             if output.work_area != available {
+                if self
+                    .move_drop
+                    .as_ref()
+                    .and_then(|drop| self.windows.get(&drop.window.surface))
+                    .is_some_and(|window| window.output.as_ref() == Some(&output.output))
+                {
+                    self.move_drop = None;
+                }
                 changed = true;
                 output.work_area = available;
             }
         }
         if changed {
-            self.move_drop = None;
             self.reconfigure_window_modes();
             self.placement_update = true;
         }

@@ -23,10 +23,13 @@ fn unconsumed_move_drops_cannot_override_new_geometry_or_a_remapped_window() {
                 server.place_window(&id, (20, 20).into());
             }
             1 => {
-                server.configure_output(OutputConfiguration {
-                    scale: 1.5,
-                    ..configuration
-                });
+                server.configure_output(
+                    &server.output_identity().unwrap(),
+                    OutputConfiguration {
+                        scale: 1.5,
+                        ..configuration
+                    },
+                );
             }
             2 => {
                 server.set_input_active(false);

@@ -185,7 +185,7 @@ fn cursor_constraints_are_async_and_frames_wait_for_image_changes_while_motion_o
     let mut renderer = PixmanRenderer::new().unwrap();
     let mut configuration = configuration((18, 12));
     configuration.scale = 1.5;
-    server.configure_output(configuration);
+    server.configure_output(&server.output_identity().unwrap(), configuration);
     let (mut app, _window, _pointer, cursor, image) = owner(&mut server);
     let mut peer = Capturer::new(&mut server);
     let source = output_source(&peer);
@@ -290,7 +290,7 @@ fn cursor_constraints_are_async_and_frames_wait_for_image_changes_while_motion_o
     assert_eq!(session.log.frames.lock().unwrap().ready, 3);
     let mut small_scale = server.output_configuration().unwrap();
     small_scale.scale = 0.1;
-    server.configure_output(small_scale);
+    server.configure_output(&server.output_identity().unwrap(), small_scale);
     sample(&mut server, &mut renderer);
     peer.client.sync(&mut server);
     assert_eq!(
@@ -308,7 +308,7 @@ fn window_cursor_membership_uses_image_intersection_without_pointer_focus_and_hi
 {
     let mut server = server();
     let mut renderer = PixmanRenderer::new().unwrap();
-    server.configure_output(configuration((16, 12)));
+    server.configure_output(&server.output_identity().unwrap(), configuration((16, 12)));
     let (mut app, _window, pointer, _cursor, _image) = owner(&mut server);
     let target = Native::new(&app);
     let content = app.buffer(4, 4, wl_shm::Format::Argb8888);
@@ -408,7 +408,7 @@ fn cursor_hotspots_follow_the_completed_image_and_child_sessions_keep_renegotiat
  {
     let mut server = server();
     let mut renderer = PixmanRenderer::new().unwrap();
-    server.configure_output(configuration((16, 12)));
+    server.configure_output(&server.output_identity().unwrap(), configuration((16, 12)));
     let (mut app, _window, pointer, cursor, _image) = owner(&mut server);
     let mut peer = Capturer::new(&mut server);
     let source = output_source(&peer);
@@ -484,7 +484,7 @@ fn cursor_frames_survive_parent_destruction_and_are_revoked_by_lock_or_pointer_r
     for lock in [false, true] {
         let mut server = server();
         let mut renderer = PixmanRenderer::new().unwrap();
-        server.configure_output(configuration((16, 12)));
+        server.configure_output(&server.output_identity().unwrap(), configuration((16, 12)));
         let (_app, _window, _pointer, _cursor, _image) = owner(&mut server);
         let mut peer = Capturer::new(&mut server);
         let source = output_source(&peer);
@@ -528,7 +528,7 @@ fn cursor_frames_survive_parent_destruction_and_are_revoked_by_lock_or_pointer_r
     }
     let mut server = server();
     let mut renderer = PixmanRenderer::new().unwrap();
-    server.configure_output(configuration((16, 12)));
+    server.configure_output(&server.output_identity().unwrap(), configuration((16, 12)));
     let (_app, _window, _pointer, _cursor, _image) = owner(&mut server);
     let mut peer = Capturer::new(&mut server);
     let source = output_source(&peer);
@@ -570,7 +570,7 @@ fn gpu_cursor_capture_isolates_theme_and_subsurface_images_and_keeps_transparenc
         let mut server = server();
         let mut output = configuration((12, 12));
         output.scale = scale;
-        server.configure_output(output);
+        server.configure_output(&server.output_identity().unwrap(), output);
         let size = if scale == 1. { (3, 2) } else { (5, 3) };
         server.enable_dmabuf(
             DmabufCapabilities::from_renderer(renderer, graphics_node(renderer)).unwrap(),

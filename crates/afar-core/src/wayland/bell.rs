@@ -47,6 +47,14 @@ impl Bell {
 }
 
 impl Bell {
+    pub(super) fn replace_output(&mut self, previous: &WeakOutput, current: &WeakOutput) {
+        if let Some(flash) = &mut self.flash
+            && &flash.output == previous
+        {
+            flash.output = current.clone();
+        }
+    }
+
     pub(super) fn clear_output(&mut self, identity: &WeakOutput) {
         if self
             .flash

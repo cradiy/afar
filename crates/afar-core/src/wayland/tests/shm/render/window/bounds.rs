@@ -32,7 +32,7 @@ fn initial_and_remapped_bounds_use_current_logical_work_area_without_early_confi
     // An output move changes placement coordinates, not recommended dimensions.
     let mut moved = configuration((400, 300), 1.25);
     moved.location = (0, 0).into();
-    server.configure_output(moved);
+    server.configure_output(&server.output_identity().unwrap(), moved);
     client.sync(&mut server);
     assert_eq!(native.events.lock().unwrap().serials.len(), count);
     assert_eq!(native.events.lock().unwrap().bounds.len(), 1);
@@ -40,7 +40,10 @@ fn initial_and_remapped_bounds_use_current_logical_work_area_without_early_confi
     native.surface.commit();
     client.sync(&mut server);
     let count = native.events.lock().unwrap().serials.len();
-    server.configure_output(configuration((600, 400), 2.));
+    server.configure_output(
+        &server.output_identity().unwrap(),
+        configuration((600, 400), 2.),
+    );
     client.sync(&mut server);
     assert_eq!(native.events.lock().unwrap().serials.len(), count);
     native.map(&mut client, &mut server, &image);
@@ -147,7 +150,10 @@ fn new_bounds_do_not_replace_an_in_flight_mode_size_or_its_commit_barrier() {
     server.change_window_mode(&id, crate::wayland::WindowModeAction::SetMaximized(true));
     client.sync(&mut server);
     let count = native.events.lock().unwrap().serials.len();
-    server.configure_output(configuration((6, 3), 1.));
+    server.configure_output(
+        &server.output_identity().unwrap(),
+        configuration((6, 3), 1.),
+    );
     client.sync(&mut server);
     let (serial, size, _) = mode::latest(&native);
     assert_eq!(size, (8, 4));
@@ -212,7 +218,10 @@ fn bounds_start_at_xdg_shell_v4_without_sending_unusable_updates_to_v3_clients()
         let native = Native::new(&client);
         native.initial(&mut client, &mut server);
         let initial = native.events.lock().unwrap().serials.len();
-        server.configure_output(configuration((32, 24), 1.));
+        server.configure_output(
+            &server.output_identity().unwrap(),
+            configuration((32, 24), 1.),
+        );
         client.sync(&mut server);
         let events = native.events.lock().unwrap();
         if version == 3 {

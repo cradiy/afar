@@ -99,7 +99,7 @@ fn window_capture_follows_committed_geometry_and_fractional_scale_independently_
     app.sync(&mut server);
     let mut config = configuration((12, 9));
     config.scale = 1.5;
-    server.configure_output(config);
+    server.configure_output(&server.output_identity().unwrap(), config);
     let mut peer = Capturer::new(&mut server);
     let (_source, session, log) = window_session(&mut peer, &mut server);
     assert_eq!(log.lock().unwrap().sizes, [(6, 3)]);

@@ -229,7 +229,11 @@ fn retired_controls_cannot_reach_replacement_outputs_or_retain_identity() {
     let (old, old_log) = client.control(&mut server, 0);
     take(&old_log);
     let output = server.state.outputs.focused().unwrap().output.downgrade();
-    server.replace_output(OutputDescription::nested(), configuration());
+    server.replace_output(
+        &server.output_identity().unwrap(),
+        OutputDescription::nested(),
+        configuration(),
+    );
     client.client.sync(&mut server);
     assert_eq!(take(&old_log), [Event::Failed]);
     assert!(output.upgrade().is_none());

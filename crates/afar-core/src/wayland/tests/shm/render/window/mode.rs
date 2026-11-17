@@ -34,7 +34,7 @@ pub(super) fn output(
         location: location.into(),
     };
     if server.output_configuration().is_some() {
-        server.configure_output(configuration);
+        server.configure_output(&server.output_identity().unwrap(), configuration);
     } else {
         server.publish_output(OutputDescription::nested(), configuration);
     }
@@ -692,7 +692,11 @@ fn continuous_output_replacement_preserves_modes_and_pending_configure_ownership
     client.sync(&mut server);
     let _max = commit(&native, &mut client, &mut server, latest(&native).0, (8, 6));
     let configuration = server.output_configuration().unwrap();
-    assert!(server.replace_output(OutputDescription::nested(), configuration));
+    assert!(server.replace_output(
+        &server.output_identity().unwrap(),
+        OutputDescription::nested(),
+        configuration
+    ));
     client.sync(&mut server);
     assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Maximized);
     assert!(!server.window(&id).unwrap().is_changing_mode());
@@ -702,6 +706,7 @@ fn continuous_output_replacement_preserves_modes_and_pending_configure_ownership
     client.sync(&mut server);
     let pending_full = latest(&native).0;
     assert!(server.replace_output(
+        &server.output_identity().unwrap(),
         OutputDescription::nested(),
         OutputConfiguration {
             size: (18, 12).into(),

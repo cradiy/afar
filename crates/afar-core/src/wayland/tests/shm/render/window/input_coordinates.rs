@@ -2,6 +2,8 @@ use super::*;
 use smithay::backend::input::{ButtonState, InputTime};
 use wayland_client::protocol::wl_pointer;
 
+mod multi_output;
+
 fn configuration() -> OutputConfiguration {
     OutputConfiguration {
         size: (12, 6).into(),
@@ -73,8 +75,12 @@ fn spatial_output_changes_cancel_touch_but_refresh_and_equivalent_replacement_ke
         client.sync(&mut server);
         touch::take(&events);
         config.refresh_millihertz = 120_000;
-        server.configure_output(config);
-        server.replace_output(OutputDescription::nested(), config);
+        server.configure_output(&server.output_identity().unwrap(), config);
+        server.replace_output(
+            &server.output_identity().unwrap(),
+            OutputDescription::nested(),
+            config,
+        );
         client.sync(&mut server);
         assert!(touch::take(&events).is_empty());
         server
@@ -93,9 +99,13 @@ fn spatial_output_changes_cancel_touch_but_refresh_and_equivalent_replacement_ke
             _ => unreachable!(),
         }
         if replacement {
-            server.replace_output(OutputDescription::nested(), config);
+            server.replace_output(
+                &server.output_identity().unwrap(),
+                OutputDescription::nested(),
+                config,
+            );
         } else {
-            server.configure_output(config);
+            server.configure_output(&server.output_identity().unwrap(), config);
         }
         client.sync(&mut server);
         assert_eq!(touch::take(&events), [touch::Event::Cancel]);
@@ -142,7 +152,7 @@ fn a_changed_output_clamps_idle_pointer_focus_but_preserves_a_held_clients_relea
         idle.sync(&mut server);
         idle.take();
         config.location = (100, 200).into();
-        server.configure_output(config);
+        server.configure_output(&server.output_identity().unwrap(), config);
         idle.sync(&mut server);
         assert!(
             idle.take().is_empty(),
@@ -218,7 +228,7 @@ fn spatial_output_changes_finish_touch_window_capture_without_reusing_its_geomet
         assert!(server.window_interacting());
         touch::take(&events);
         config.scale = 2.;
-        server.configure_output(config);
+        server.configure_output(&server.output_identity().unwrap(), config);
         client.sync(&mut server);
         assert!(!server.window_interacting());
         if resize {

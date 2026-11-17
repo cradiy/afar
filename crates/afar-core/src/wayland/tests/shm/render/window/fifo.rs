@@ -119,10 +119,13 @@ fn a_discarded_or_reconfigured_frame_does_not_release_the_pending_condition() {
     drop(abandoned);
     client.sync(&mut server);
     assert_eq!(canvas.draw(&server).0[0], 0xffff0000);
-    server.configure_output(OutputConfiguration {
-        size: (10, 4).into(),
-        ..configuration()
-    });
+    server.configure_output(
+        &server.output_identity().unwrap(),
+        OutputConfiguration {
+            size: (10, 4).into(),
+            ..configuration()
+        },
+    );
     let mut canvas = scene::Canvas::new((10, 4), (0, 0), 1.);
     server.present_scene_fifo(stale);
     client.sync(&mut server);

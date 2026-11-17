@@ -262,16 +262,21 @@ fn placement_work_survives_render_consumption_and_tracks_completed_client_geomet
             .any(|event| event.placement_update),
         "a floating restore must revisit placement even if mapping did not change"
     );
-    owner
+    let identity = owner
         .source
-        .as_source_mut()
-        .server_mut()
-        .configure_output(OutputConfiguration {
+        .as_source_ref()
+        .server()
+        .output_identity()
+        .unwrap();
+    owner.source.as_source_mut().server_mut().configure_output(
+        &identity,
+        OutputConfiguration {
             refresh_millihertz: 0,
             size: (120, 90).into(),
             scale: 1.,
             location: (0, 0).into(),
-        });
+        },
+    );
     assert!(
         owner
             .take()

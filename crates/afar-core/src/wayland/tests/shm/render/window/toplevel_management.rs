@@ -311,7 +311,11 @@ fn subscriptions_scope_parent_handles_and_follow_output_membership_stop_and_reco
     assert!(snapshot(&handles[1]).parent.is_none());
     assert!(snapshot(&other[1]).parent.is_none());
     let configuration = server.output_configuration().unwrap();
-    assert!(server.replace_output(OutputDescription::nested(), configuration));
+    assert!(server.replace_output(
+        &server.output_identity().unwrap(),
+        OutputDescription::nested(),
+        configuration
+    ));
     watcher.sync(&mut server);
     assert!(snapshot(&handles[1]).outputs.is_empty());
     handles[1].set_fullscreen(Some(&output));

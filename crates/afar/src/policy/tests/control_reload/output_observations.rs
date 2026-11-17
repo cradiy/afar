@@ -95,10 +95,11 @@ fn output_lifecycle_subscriptions_reconstruct_window_assignment_and_operation_ta
             };
             if let Some(description) = description {
                 if harness.owner.server.output_configuration().is_some() {
-                    harness
-                        .owner
-                        .server
-                        .replace_output(description, configuration);
+                    harness.owner.server.replace_output(
+                        &harness.owner.server.output_identity().unwrap(),
+                        description,
+                        configuration,
+                    );
                 } else {
                     harness
                         .owner
@@ -106,7 +107,10 @@ fn output_lifecycle_subscriptions_reconstruct_window_assignment_and_operation_ta
                         .publish_output(description, configuration);
                 }
             } else {
-                harness.owner.server.configure_output(configuration);
+                harness.owner.server.configure_output(
+                    &harness.owner.server.output_identity().unwrap(),
+                    configuration,
+                );
             }
         } else {
             harness

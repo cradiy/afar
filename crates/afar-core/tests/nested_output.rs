@@ -1051,12 +1051,15 @@ fn main() {
     // Join protocol notifications to the real host's redraw source. The fixture
     // above has already rendered the completed unmap.
     let geometry = runtime.output.geometry();
-    server.configure_output(OutputConfiguration {
-        refresh_millihertz: 0,
-        size: geometry.size,
-        scale: geometry.scale.x,
-        location: (0, 0).into(),
-    });
+    server.configure_output(
+        &server.output_identity().unwrap(),
+        OutputConfiguration {
+            refresh_millihertz: 0,
+            size: geometry.size,
+            scale: geometry.scale.x,
+            location: (0, 0).into(),
+        },
+    );
     server.take_output_update();
     let placement_id = window_id.clone();
     let dispatcher = Dispatcher::new(

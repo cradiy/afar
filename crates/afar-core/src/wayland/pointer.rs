@@ -317,13 +317,13 @@ impl State {
         self.refresh_constraints(false);
         if self.pointer_present {
             let previous = self.pointer.current_location();
-            let location = if self.pointer_bounds_dirty && !self.pointer.is_grabbed() {
-                if let Some(output) = self.outputs.focused() {
-                    self.pointer_bounds_dirty = false;
-                    output.configuration.clamp_input(previous)
-                } else {
-                    previous
-                }
+            let location = if !self.pointer.is_grabbed() {
+                self.pointer_bounds_dirty
+                    .take()
+                    .and_then(|identity| self.outputs.get(&identity))
+                    .map_or(previous, |output| {
+                        output.configuration.clamp_input(previous)
+                    })
             } else {
                 previous
             };

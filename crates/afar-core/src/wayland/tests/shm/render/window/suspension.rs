@@ -278,3 +278,66 @@ fn initial_and_remapped_roles_obey_suspension_without_early_configures_or_new_st
         assert_eq!(native.events.lock().unwrap().serials.len(), count);
     }
 }
+
+#[test]
+fn scrolling_suspension_uses_the_windows_output_during_other_head_reconfiguration() {
+    use crate::wayland::WindowPlacement;
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(OutputDescription::nested(), configuration());
+    let first = server.output_identity().unwrap();
+    let mut client = TestClient::connect(&mut server);
+    let (left, left_id, image) = app(&mut client, &mut server);
+    let second_configuration = OutputConfiguration {
+        location: (20, 0).into(),
+        ..configuration()
+    };
+    let second = super::output::additional(&mut server, "DP-1", second_configuration);
+    server.state.outputs.focus(&second);
+    let (_right, right_id, _right_image) = app(&mut client, &mut server);
+    server.place_window(&right_id, (20, 0).into());
+    server.set_keyboard_focus(Some(&right_id));
+    let mapping = server.window(&left_id).unwrap().mapping().unwrap();
+    let arrange = |server: &mut WaylandServer, x| {
+        server
+            .arrange_windows(|_| {
+                vec![WindowPlacement::Scrolling {
+                    target: mapping.clone(),
+                    geometry: smithay::utils::Rectangle::new((x, 0).into(), (4, 2).into()),
+                    mode_origin: (x, 0).into(),
+                }]
+            })
+            .unwrap();
+    };
+    arrange(&mut server, 0);
+    client.sync(&mut server);
+    assert_suspended(&left, false);
+    left.xdg.ack_configure(mode::latest(&left).0);
+    image.attach(&left.surface);
+    left.surface.commit();
+    client.sync(&mut server);
+    let configured = left.events.lock().unwrap().serials.len();
+    server.configure_output(
+        &second,
+        OutputConfiguration {
+            scale: 2.,
+            size: (16, 8).into(),
+            ..second_configuration
+        },
+    );
+    client.sync(&mut server);
+    assert_suspended(&left, false);
+    assert_eq!(left.events.lock().unwrap().serials.len(), configured);
+    arrange(&mut server, -12);
+    client.sync(&mut server);
+    assert_suspended(&left, true);
+    server.configure_output(
+        &first,
+        OutputConfiguration {
+            location: (-12, 0).into(),
+            ..configuration()
+        },
+    );
+    client.sync(&mut server);
+    assert_suspended(&left, false);
+    assert_eq!(server.output_identity(), Some(second));
+}
