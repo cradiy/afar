@@ -11,7 +11,7 @@ fn second_configuration() -> OutputConfiguration {
     }
 }
 
-fn second(server: &mut WaylandServer) -> WeakOutput {
+pub(super) fn second(server: &mut WaylandServer) -> WeakOutput {
     assert!(server.publish_output(
         OutputDescription {
             name: "DP-1".into(),

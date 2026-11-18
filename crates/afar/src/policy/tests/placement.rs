@@ -1,5 +1,7 @@
 use super::*;
 
+mod outputs;
+
 fn parent(client: &mut Client, server: &mut WaylandServer, child: &Native, parent: &Native) {
     child.top.set_parent(Some(&parent.top));
     client.sync(server);

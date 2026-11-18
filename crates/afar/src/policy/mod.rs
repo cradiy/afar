@@ -1,6 +1,7 @@
 use afar_core::wayland::{
-    KeyboardWindowOperation, LayoutError, OperationError, OperationOutcome, WaylandServer,
-    WindowId, WindowMode, WindowMove, WindowOperation, WindowPlacement,
+    KeyboardWindowOperation, LayoutError, LayoutView, OperationError, OperationOutcome,
+    OutputLayoutId, WaylandServer, Window, WindowId, WindowMode, WindowMove, WindowOperation,
+    WindowPlacement,
 };
 use smithay::{
     backend::input::InputTime,
@@ -35,7 +36,7 @@ pub(super) struct DesktopPolicy {
     initial_rules: rules::InitialRules,
     shortcuts: Shortcuts,
     edge_scroll: edge_scroll::EdgeScroll,
-    bounds: Option<Rectangle<i32, Logical>>,
+    bounds: HashMap<OutputLayoutId, Rectangle<i32, Logical>>,
     recovery: Vec<WindowId>,
     switching: switching::Switching,
     settings: Rc<RefCell<Settings>>,
@@ -108,7 +109,7 @@ impl DesktopPolicy {
             initial_rules: rules::InitialRules::default(),
             shortcuts: Shortcuts::install(server, settings.clone())?,
             edge_scroll: edge_scroll::EdgeScroll::new()?,
-            bounds: None,
+            bounds: HashMap::new(),
             recovery: Vec::new(),
             switching: switching::Switching::default(),
             settings,
@@ -259,11 +260,11 @@ impl DesktopPolicy {
         self.switching.prune(server);
         self.switching.refresh(server, &self.shortcuts);
         self.initial_rules.observe(server, &self.settings.borrow());
-        let Some(bounds) = server.output_work_area() else {
-            self.bounds = None;
+        if server.outputs().len() == 0 {
+            self.bounds.clear();
             self.recovery.clear();
             return;
-        };
+        }
         self.finish_pointer_move(server);
         self.layout
             .update_drop_preview(server, self.settings.borrow().layout, true);
@@ -274,10 +275,12 @@ impl DesktopPolicy {
         let result = server.arrange_windows(|view| {
             let mut placements = Vec::new();
             let mut staged = HashMap::new();
-            let bounds = view.work_area().unwrap();
             for window in view.windows().filter(|window| {
                 window.mapping_order().unwrap() > self.last_mapping || window.location().is_none()
             }) {
+                let Some(bounds) = window_work_area(view, window) else {
+                    continue;
+                };
                 next_mapping = next_mapping.max(window.mapping_order().unwrap());
                 let initial = self.initial_rules.placement(window);
                 if let Some(rule) = initial {
@@ -347,21 +350,35 @@ impl DesktopPolicy {
         for id in focus {
             commands::execute(server, Command::Focus(id));
         }
-        if self.bounds != Some(bounds) {
-            self.bounds = Some(bounds);
-            self.recovery.clear();
-            self.recovery.extend(
-                server
-                    .mapped_windows()
-                    .filter(|window| window.location().is_some())
-                    .map(|window| window.id().clone()),
-            );
-        } else {
-            self.recovery.retain(|id| {
-                server
-                    .window(id)
-                    .is_some_and(|window| window.is_mapped() && window.location().is_some())
-            });
+        let view = server.layout_view();
+        self.bounds.retain(|id, _| {
+            server.outputs().any(|(output, _)| {
+                server.output_layout_id(&output.downgrade()).as_ref() == Some(id)
+            })
+        });
+        let mut changed_outputs = HashSet::new();
+        for (output, _) in server.outputs() {
+            let identity = output.downgrade();
+            let area = view.for_output(&identity).unwrap().work_area().unwrap();
+            let id = server.output_layout_id(&identity).unwrap();
+            if self.bounds.insert(id, area) != Some(area) {
+                changed_outputs.insert(identity);
+            }
+        }
+        self.recovery.retain(|id| {
+            server
+                .window(id)
+                .is_some_and(|window| window.is_mapped() && window.location().is_some())
+        });
+        for window in server.mapped_windows().filter(|window| {
+            window.location().is_some()
+                && window
+                    .output_identity()
+                    .is_some_and(|output| changed_outputs.contains(&output))
+        }) {
+            if !self.recovery.contains(window.id()) {
+                self.recovery.push(window.id().clone());
+            }
         }
         for window in server.mapped_windows().filter(|window| {
             window.has_floating_override()
@@ -412,9 +429,6 @@ impl DesktopPolicy {
         }
         let mut completed = HashSet::new();
         let result = server.arrange_windows(|view| {
-            let Some(bounds) = view.work_area() else {
-                return Vec::new();
-            };
             let mut placements = Vec::new();
             for id in &self.recovery {
                 let Some(window) = view.window(id).filter(|window| window.location().is_some())
@@ -444,6 +458,9 @@ impl DesktopPolicy {
                 {
                     continue;
                 }
+                let Some(bounds) = window_work_area(view, window) else {
+                    continue;
+                };
                 let current = window.location().unwrap();
                 let requested = window.floating_recovery_location().unwrap();
                 let position = reachable_position(
@@ -521,6 +538,7 @@ impl DesktopPolicy {
         {
             return completed;
         }
+        let output = window.output_identity();
         let delta = drop.location - drop.start;
         if delta.x.abs().max(delta.y.abs()) >= 8. {
             let selected = self.settings.borrow().layout;
@@ -532,6 +550,7 @@ impl DesktopPolicy {
                     .mapped_windows()
                     .find(|window| {
                         window.id() != &drop.window
+                            && window.output_identity() == output
                             && !window.is_minimized()
                             && window.mode() == WindowMode::Normal
                             && !window.is_changing_mode()
@@ -558,10 +577,17 @@ impl DesktopPolicy {
         {
             return;
         }
-        let Some(output) = server.output_configuration() else {
+        let Some(output) = server
+            .window(&drop.window)
+            .and_then(Window::output_identity)
+        else {
             return;
         };
-        let bounds = output.bounds();
+        let Some(bounds) = server.outputs().find_map(|(identity, configuration)| {
+            (identity == &output).then(|| configuration.bounds())
+        }) else {
+            return;
+        };
         let delta = drop.location - drop.start;
         if !bounds.contains(drop.location)
             || drop.location.y
@@ -591,7 +617,7 @@ impl DesktopPolicy {
         if window.mode() != WindowMode::Normal || window.is_changing_mode() {
             return;
         }
-        let Some(bounds) = server.output_work_area() else {
+        let Some(bounds) = window_work_area(&server.layout_view(), window) else {
             return;
         };
         let current = window.location().unwrap();
@@ -689,7 +715,8 @@ impl DesktopPolicy {
                             .window(&target)
                             .and_then(|window| window.tiled_geometry())
                         && let Some(area) = server
-                            .output_work_area()
+                            .window(&target)
+                            .and_then(|window| window_work_area(&server.layout_view(), window))
                             .and_then(|area| self.settings.borrow().layout.area(area))
                     {
                         Command::KeyboardResize {
@@ -736,9 +763,11 @@ impl DesktopPolicy {
                         && !server.window(&target).unwrap().is_changing_mode()
                     {
                         let window = server.window(&target).unwrap();
-                        let (Some(bounds), Some(current), Some(geometry)) =
-                            (self.bounds, window.location(), window.geometry())
-                        else {
+                        let (Some(bounds), Some(current), Some(geometry)) = (
+                            window_work_area(&server.layout_view(), window),
+                            window.location(),
+                            window.geometry(),
+                        ) else {
                             continue;
                         };
                         let requested = (
@@ -839,6 +868,11 @@ fn accepted_layout(result: Result<OperationOutcome, LayoutError>) -> bool {
     }
 }
 
+fn window_work_area(view: &LayoutView<'_>, window: &Window) -> Option<Rectangle<i32, Logical>> {
+    let output = window.output_identity()?;
+    view.for_output(&output)?.work_area()
+}
+
 fn movement_delta(
     current: Point<i32, Logical>,
     position: Point<i32, Logical>,
@@ -917,7 +951,9 @@ fn pointer_press(
             let point = point - window.displayed_location().unwrap();
             let size = window.displayed_size().unwrap();
             if let Some(slot) = window.tiled_geometry() {
-                let Some(area) = layout.area(server.output_work_area().unwrap()) else {
+                let Some(area) = window_work_area(&server.layout_view(), window)
+                    .and_then(|area| layout.area(area))
+                else {
                     return false;
                 };
                 return commands::execute(

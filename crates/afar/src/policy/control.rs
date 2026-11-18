@@ -5,7 +5,7 @@ use afar_core::wayland::{
 };
 use smithay::utils::{Logical, Point, Rectangle, Size};
 
-use super::{DesktopPolicy, reachable_position, switching};
+use super::{DesktopPolicy, reachable_position, switching, window_work_area};
 
 #[derive(Debug)]
 pub(crate) enum ControlEffect {
@@ -297,7 +297,8 @@ impl DesktopPolicy {
         let user_size = window.floating_user_size();
         let natural_size = window.floating_natural_size();
         let geometry = if enabled {
-            let area = server.output_work_area().ok_or(OperationError::NoOutput)?;
+            let area =
+                window_work_area(&server.layout_view(), window).ok_or(OperationError::NoOutput)?;
             let settings = self.settings.borrow();
             let configured = window.app_id().and_then(|id| {
                 settings
@@ -363,7 +364,8 @@ impl DesktopPolicy {
         let position = if delta == (0, 0).into() {
             current
         } else {
-            let bounds = server.output_work_area().ok_or(OperationError::NoOutput)?;
+            let bounds =
+                window_work_area(&server.layout_view(), window).ok_or(OperationError::NoOutput)?;
             reachable_position(
                 bounds,
                 geometry.size,
