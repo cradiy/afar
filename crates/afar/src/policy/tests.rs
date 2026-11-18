@@ -59,6 +59,7 @@ mod modes;
 mod movement;
 mod navigation;
 mod operations;
+mod output_layout;
 mod placement;
 mod pointer;
 mod repeat;

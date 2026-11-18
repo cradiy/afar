@@ -49,10 +49,11 @@ impl Adjustments {
         }
     }
 
-    pub(super) fn retain(&mut self, server: &WaylandServer) {
+    pub(super) fn retain(&mut self, server: &WaylandServer, output: &WeakOutput) {
         self.weights.retain(|mapping, _| {
             server
                 .window(mapping.id())
+                .filter(|window| window.output_identity().as_ref() == Some(output))
                 .and_then(Window::mapping)
                 .as_ref()
                 == Some(mapping)
@@ -67,17 +68,14 @@ pub(super) struct Session {
     delta: Option<Point<f64, Logical>>,
 }
 
-impl Arrangement {
-    pub(in super::super) fn resize_by(
+impl MasterStack {
+    pub(super) fn resize_by(
         &mut self,
         server: &mut WaylandServer,
         layout: Layout,
         target: &WindowId,
         delta: Point<i32, Logical>,
     ) -> Result<OperationOutcome, OperationError> {
-        if layout.selected == LayoutKind::Scrolling {
-            return self.scrolling.resize_by(server, layout, target, delta);
-        }
         if server.session_locked() {
             return Err(OperationError::Locked);
         }
@@ -143,7 +141,7 @@ impl Arrangement {
             return Err(OperationError::Busy);
         }
         let outcome = server
-            .arrange_windows(|_| {
+            .arrange_output_windows(&self.output, |_| {
                 slots
                     .iter()
                     .map(|(target, geometry)| WindowPlacement::Tiled {
@@ -161,17 +159,12 @@ impl Arrangement {
         Ok(outcome)
     }
 
-    pub(in super::super) fn update_resize(
+    pub(super) fn update_resize(
         &mut self,
         server: &mut WaylandServer,
         layout: Layout,
+        resize: WindowLayoutResize,
     ) -> bool {
-        if layout.selected == LayoutKind::Scrolling {
-            return self.scrolling.update_resize(server, layout);
-        }
-        let Some(resize) = server.take_window_layout_resize() else {
-            return false;
-        };
         self.refresh(server);
         if self
             .resize
@@ -221,7 +214,7 @@ impl Arrangement {
                 })
                 .collect();
             let applied = if resize.finished {
-                server.arrange_windows(|_| placements)
+                server.arrange_output_windows(&self.output, |_| placements)
             } else {
                 server.arrange_layout_resize(&resize, |_| placements)
             };

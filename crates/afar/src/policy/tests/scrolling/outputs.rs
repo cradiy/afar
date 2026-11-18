@@ -1,101 +1,10 @@
 use super::*;
-use crate::policy::layout::{Arrangement, LayoutOperation, Progress};
-use smithay::output::WeakOutput;
-
-fn second_configuration() -> OutputConfiguration {
-    OutputConfiguration {
-        size: (1600, 1000).into(),
-        scale: 2.,
-        location: (1200, 100).into(),
-        refresh_millihertz: 144_000,
-    }
-}
-
-fn second(server: &mut WaylandServer) -> WeakOutput {
-    assert!(server.publish_output(
-        OutputDescription {
-            name: "DP-1".into(),
-            ..OutputDescription::nested()
-        },
-        second_configuration(),
-    ));
-    server
-        .outputs()
-        .find(|(output, _)| output.name() == "DP-1")
-        .unwrap()
-        .0
-        .downgrade()
-}
-
-struct Desktop {
-    server: WaylandServer,
-    client: Client,
-    arrangement: Arrangement,
-    layout: crate::config::Layout,
-    first: WeakOutput,
-    second: WeakOutput,
-    left: [Native; 3],
-    right: [Native; 3],
-}
-
-impl Desktop {
-    fn new() -> Self {
-        let mut server = WaylandServer::new().unwrap();
-        output(&mut server, (1000, 600), 1.);
-        let first = server.output_identity().unwrap();
-        let mut client = Client::new(&mut server);
-        let left = std::array::from_fn(|_| {
-            let window = client.window(&mut server, (100, 80));
-            assert!(server.place_window(&window.id, (0, 0).into()));
-            window
-        });
-        assert!(server.set_keyboard_focus(Some(&left[2].id)));
-        let mut arrangement = Arrangement::default();
-        let layout = unpadded_settings().layout;
-        assert!(matches!(
-            arrangement.apply(&mut server, layout),
-            Progress::Applied
-        ));
-        settle(&mut client, &mut server, &left.iter().collect::<Vec<_>>());
-        let second = second(&mut server);
-        assert!(server.select_output(&second));
-        let right = std::array::from_fn(|_| {
-            let window = client.window(&mut server, (100, 80));
-            assert!(server.place_window(&window.id, (1200, 100).into()));
-            window
-        });
-        assert!(server.set_keyboard_focus(Some(&right[2].id)));
-        assert!(matches!(
-            arrangement.apply(&mut server, layout),
-            Progress::Applied
-        ));
-        settle(&mut client, &mut server, &right.iter().collect::<Vec<_>>());
-        Self {
-            server,
-            client,
-            arrangement,
-            layout,
-            first,
-            second,
-            left,
-            right,
-        }
-    }
-
-    fn operation(&mut self, source: &WindowId, operation: LayoutOperation) {
-        self.arrangement
-            .operation(&mut self.server, self.layout, &[0.5, 1.], source, operation)
-            .unwrap();
-    }
-
-    fn slots(&self, windows: &[Native; 3]) -> [Rectangle<i32, Logical>; 3] {
-        std::array::from_fn(|index| slot(&self.server, &windows[index]))
-    }
-}
+use crate::policy::layout::{LayoutOperation, Progress};
+use crate::policy::tests::output_layout::Desktop;
 
 #[test]
 fn each_head_keeps_its_columns_widths_rows_and_viewport_when_the_other_head_is_operated() {
-    let mut desktop = Desktop::new();
+    let mut desktop = Desktop::new(unpadded_settings().layout);
     let left = desktop.slots(&desktop.left);
     let source = desktop.right[2].id.clone();
     assert_eq!(left[2].size, (496, 600).into());
@@ -171,7 +80,7 @@ fn each_head_keeps_its_columns_widths_rows_and_viewport_when_the_other_head_is_o
 
 #[test]
 fn a_mode_handshake_on_one_head_does_not_block_local_commands_but_defers_a_global_configure() {
-    let mut desktop = Desktop::new();
+    let mut desktop = Desktop::new(unpadded_settings().layout);
     desktop.left[0].top.set_fullscreen(None);
     desktop.client.sync(&mut desktop.server);
     assert!(
@@ -222,7 +131,7 @@ fn a_mode_handshake_on_one_head_does_not_block_local_commands_but_defers_a_globa
 
 #[test]
 fn pointer_resize_and_drop_use_the_sources_head_even_when_another_heads_mode_is_pending() {
-    let mut desktop = Desktop::new();
+    let mut desktop = Desktop::new(unpadded_settings().layout);
     let _pointer = desktop
         .client
         .probe
@@ -338,7 +247,7 @@ fn pointer_resize_and_drop_use_the_sources_head_even_when_another_heads_mode_is_
 
 #[test]
 fn edge_panning_uses_local_bounds_and_unplugging_its_head_stops_the_seat_timer() {
-    let mut desktop = Desktop::new();
+    let mut desktop = Desktop::new(unpadded_settings().layout);
     let _pointer = desktop
         .client
         .probe
@@ -405,7 +314,7 @@ fn edge_panning_uses_local_bounds_and_unplugging_its_head_stops_the_seat_timer()
 
 #[test]
 fn continuous_output_replacement_preserves_layout_but_removal_retires_its_policy_lifetime() {
-    let mut desktop = Desktop::new();
+    let mut desktop = Desktop::new(unpadded_settings().layout);
     let source = desktop.left[2].id.clone();
     desktop.operation(&source, LayoutOperation::ToggleFullWidth);
     desktop.operation(&source, LayoutOperation::Move(commands::Direction::Left));

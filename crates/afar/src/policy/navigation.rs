@@ -84,10 +84,14 @@ fn select(
     if server.keyboard_focus_target(origin).as_ref() != Some(origin) {
         return None;
     }
-    let origin_bounds = Bounds::new(server.window(origin).unwrap());
+    let origin_window = server.window(origin).unwrap();
+    let output = origin_window.output_identity();
+    let origin_bounds = Bounds::new(origin_window);
     let mut best = None;
     for window in server.keyboard_focus_candidates() {
-        if window.id() == origin || (tiled && window.tiled_geometry().is_none()) {
+        if window.id() == origin
+            || (tiled && (window.tiled_geometry().is_none() || window.output_identity() != output))
+        {
             continue;
         }
         let Some(score) = Bounds::new(window).score(&origin_bounds, direction) else {
