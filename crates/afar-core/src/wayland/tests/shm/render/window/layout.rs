@@ -1,6 +1,8 @@
 use super::*;
 use smithay::backend::input::InputTime;
 
+mod outputs;
+
 fn app(
     client: &mut TestClient,
     server: &mut WaylandServer,

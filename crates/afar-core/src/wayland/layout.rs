@@ -1,6 +1,7 @@
 use std::{collections::HashSet, fmt};
 
 use smithay::{
+    output::WeakOutput,
     reexports::wayland_protocols::xdg::shell::server::xdg_toplevel,
     utils::{Logical, Point, Rectangle, Size},
     wayland::shell::xdg::ToplevelState,
@@ -14,25 +15,63 @@ use super::{
 /// dispatch clients or mutate the core until the planner returns its proposal.
 pub struct LayoutView<'a> {
     server: &'a WaylandServer,
+    output: Option<WeakOutput>,
 }
 
 impl LayoutView<'_> {
-    pub fn windows(&self) -> impl DoubleEndedIterator<Item = &Window> + ExactSizeIterator {
-        self.server.mapped_windows()
+    /// Select one live output without changing the seat's operation target.
+    pub fn for_output(&self, identity: &WeakOutput) -> Option<LayoutView<'_>> {
+        self.server.state.outputs.get(identity)?;
+        Some(LayoutView {
+            server: self.server,
+            output: Some(identity.clone()),
+        })
+    }
+
+    fn contains(&self, window: &Window) -> bool {
+        self.output.as_ref().is_none_or(|identity| {
+            window
+                .output
+                .as_ref()
+                .is_some_and(|output| output == identity)
+        })
+    }
+
+    pub fn windows(&self) -> impl DoubleEndedIterator<Item = &Window> {
+        self.server
+            .mapped_windows()
+            .filter(|window| self.contains(window))
     }
 
     pub fn window(&self, id: &WindowId) -> Option<&Window> {
-        self.server.window(id).filter(|window| window.is_mapped())
+        self.server
+            .window(id)
+            .filter(|window| window.is_mapped() && self.contains(window))
     }
 
     pub fn work_area(&self) -> Option<Rectangle<i32, Logical>> {
-        self.server.output_work_area()
+        match &self.output {
+            Some(identity) => Some(self.server.state.outputs.get(identity).unwrap().work_area),
+            None => self.server.output_work_area(),
+        }
     }
 
     pub fn output_area(&self) -> Option<Rectangle<i32, Logical>> {
-        self.server
-            .output_configuration()
-            .map(|output| Rectangle::new(output.location, output.bounds().size.to_i32_round()))
+        let configuration = match &self.output {
+            Some(identity) => {
+                self.server
+                    .state
+                    .outputs
+                    .get(identity)
+                    .unwrap()
+                    .configuration
+            }
+            None => self.server.output_configuration()?,
+        };
+        Some(Rectangle::new(
+            configuration.location,
+            configuration.bounds().size.to_i32_round(),
+        ))
     }
 }
 
@@ -209,7 +248,10 @@ struct CheckedPlacement {
 
 impl WaylandServer {
     pub fn layout_view(&self) -> LayoutView<'_> {
-        LayoutView { server: self }
+        LayoutView {
+            server: self,
+            output: None,
+        }
     }
 
     /// Validates the complete proposal before changing any geometry or sending
@@ -220,7 +262,17 @@ impl WaylandServer {
         &mut self,
         propose: impl FnOnce(&LayoutView<'_>) -> Vec<WindowPlacement>,
     ) -> Result<OperationOutcome, LayoutError> {
-        self.arrange(propose, None, None)
+        self.arrange(None, propose, None, None)
+    }
+
+    /// Validate one output's complete proposal before applying any placement.
+    /// Membership is checked by output instance, independently of seat focus.
+    pub fn arrange_output_windows(
+        &mut self,
+        output: &WeakOutput,
+        propose: impl FnOnce(&LayoutView<'_>) -> Vec<WindowPlacement>,
+    ) -> Result<OperationOutcome, LayoutError> {
+        self.arrange(Some(output), propose, None, None)
     }
 
     /// Apply a tiled resize proposal only while its original validated grab owns
@@ -233,7 +285,13 @@ impl WaylandServer {
         if !self.state.owns_layout_resize(resize) {
             return Err(OperationError::Busy.into());
         }
-        self.arrange(propose, Some(resize.target.id()), None)
+        let output = self
+            .window(resize.target.id())
+            .unwrap()
+            .output
+            .as_ref()
+            .map(|output| output.downgrade());
+        self.arrange(output.as_ref(), propose, Some(resize.target.id()), None)
     }
 
     /// Translate accepted scrolling slots during the original pointer grab.
@@ -269,8 +327,12 @@ impl WaylandServer {
             )
                 .into())
         };
+        let output = self.window(&movement.window).unwrap().output.clone();
         let mut placements = Vec::new();
-        for window in self.mapped_windows() {
+        for window in self
+            .mapped_windows()
+            .filter(|window| window.output == output)
+        {
             if let Some(tiled) = window.tiled.filter(|tile| tile.mode_origin.is_some()) {
                 if window.is_changing_mode() {
                     return Err(OperationError::Busy.into());
@@ -311,16 +373,29 @@ impl WaylandServer {
                 }
             }
         }
-        self.arrange(|_| placements, None, Some(&movement.window))
+        let output = output.as_ref().map(|output| output.downgrade());
+        self.arrange(
+            output.as_ref(),
+            |_| placements,
+            None,
+            Some(&movement.window),
+        )
     }
 
     fn arrange(
         &mut self,
+        output: Option<&WeakOutput>,
         propose: impl FnOnce(&LayoutView<'_>) -> Vec<WindowPlacement>,
         resizing: Option<&WindowId>,
         moving: Option<&WindowId>,
     ) -> Result<OperationOutcome, LayoutError> {
-        let placements = propose(&LayoutView { server: self });
+        if output.is_some_and(|identity| self.state.outputs.get(identity).is_none()) {
+            return Err(OperationError::NoOutput.into());
+        }
+        let placements = propose(&LayoutView {
+            server: self,
+            output: output.cloned(),
+        });
         if placements.is_empty() {
             return Ok(OperationOutcome::Unchanged);
         }
@@ -345,6 +420,14 @@ impl WaylandServer {
                         && window.x11().is_none_or(|window| window.alive())
                 })
                 .ok_or(OperationError::StaleTarget)?;
+            if output.is_some_and(|identity| {
+                window
+                    .output
+                    .as_ref()
+                    .is_none_or(|output| output != identity)
+            }) {
+                return Err(OperationError::BlockedTarget.into());
+            }
             if resizing.is_some()
                 && (!matches!(
                     placement,

@@ -45,6 +45,28 @@ fn scrolling_pan_preserves_the_grab_and_sizes_and_rejects_a_previous_interaction
             .unwrap();
     };
     arrange(&mut server);
+    server.state.outputs.focus(&second_output);
+    let (remote, _remote_image, remote_id) = placed(&mut client, &mut server);
+    server.place_window(&remote_id, (110, 10).into());
+    let (remote_child, _child_image, child_id) = placed(&mut client, &mut server);
+    remote_child.top.set_parent(Some(&remote.top));
+    client.sync(&mut server);
+    server.place_window(&child_id, (111, 11).into());
+    server
+        .arrange_output_windows(&second_output, |view| {
+            vec![WindowPlacement::Scrolling {
+                target: view.window(&remote_id).unwrap().mapping().unwrap(),
+                geometry: Rectangle::new((110, 10).into(), (4, 4).into()),
+                mode_origin: (110, 10).into(),
+            }]
+        })
+        .unwrap();
+    client.sync(&mut server);
+    let remote_ready = latest(&remote).0;
+    let _remote_ready = commit_size(&remote, &mut client, &mut server, remote_ready, 4, 4);
+    let remote_configures = remote.events.lock().unwrap().serials.len();
+    let child_configures = remote_child.events.lock().unwrap().serials.len();
+    server.state.outputs.focus(&first_output);
     client.sync(&mut server);
     let first = latest(&source).0;
     let second = latest(&other_native).0;
@@ -66,6 +88,37 @@ fn scrolling_pan_preserves_the_grab_and_sizes_and_rejects_a_previous_interaction
     assert_eq!(
         server.window(&other).unwrap().location(),
         Some((33, 10).into())
+    );
+    client.sync(&mut server);
+    assert_eq!(
+        server.window(&remote_id).unwrap().location(),
+        Some((110, 10).into())
+    );
+    assert_eq!(
+        server.window(&child_id).unwrap().location(),
+        Some((111, 11).into())
+    );
+    assert_eq!(
+        remote.events.lock().unwrap().serials.len(),
+        remote_configures
+    );
+    assert_eq!(
+        remote_child.events.lock().unwrap().serials.len(),
+        child_configures
+    );
+    remote.top.set_fullscreen(None);
+    client.sync(&mut server);
+    assert!(server.window(&remote_id).unwrap().is_changing_mode());
+    let remote_configures = remote.events.lock().unwrap().serials.len();
+    server.pan_scrolling_move(&sample, 1).unwrap();
+    client.sync(&mut server);
+    assert_eq!(
+        remote.events.lock().unwrap().serials.len(),
+        remote_configures
+    );
+    assert_eq!(
+        server.window(&remote_id).unwrap().location(),
+        Some((110, 10).into())
     );
     assert!(server.window_pending(&id).is_none());
     assert!(server.window_pending(&other).is_none());
