@@ -803,6 +803,18 @@ impl State {
         identity: &smithay::output::WeakOutput,
         configuration: OutputConfiguration,
     ) -> bool {
+        let changed = self.stage_output_configuration(identity, configuration);
+        if changed {
+            self.refresh_output_configuration();
+        }
+        changed
+    }
+
+    pub(super) fn stage_output_configuration(
+        &mut self,
+        identity: &WeakOutput,
+        configuration: OutputConfiguration,
+    ) -> bool {
         let Some(previous) = self
             .outputs
             .get(identity)
@@ -839,7 +851,6 @@ impl State {
         );
         output.configuration = configuration;
         output.invalidate_frames();
-        self.refresh_output_configuration();
         true
     }
 

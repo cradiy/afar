@@ -58,10 +58,6 @@ impl Outputs {
         self.entries.get(name)
     }
 
-    pub fn named_mut(&mut self, name: &str) -> Option<&mut SceneOutput> {
-        self.entries.get_mut(name)
-    }
-
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &SceneOutput> {
         self.entries.values()
     }

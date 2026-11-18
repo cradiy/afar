@@ -1,4 +1,5 @@
 use super::*;
+mod multi_output;
 use wayland_client::event_created_child;
 use wayland_protocols_wlr::output_management::v1::client::{
     zwlr_output_configuration_head_v1 as configured_head,
@@ -14,6 +15,7 @@ struct Events {
     serial: u32,
     done: usize,
     finished: bool,
+    snapshots: Vec<Vec<(String, f64)>>,
 }
 #[derive(Default)]
 struct HeadEvents {
@@ -63,6 +65,16 @@ impl Dispatch<manager::ZwlrOutputManagerV1, Log> for Probe {
             manager::Event::Done { serial } => {
                 log.serial = serial;
                 log.done += 1;
+                let mut snapshot: Vec<_> = log
+                    .heads
+                    .iter()
+                    .filter_map(|head| {
+                        let head = head.data::<HeadLog>().unwrap().lock().unwrap();
+                        (!head.finished).then(|| (head.name.clone(), head.scale))
+                    })
+                    .collect();
+                snapshot.sort_by(|a, b| a.0.cmp(&b.0));
+                log.snapshots.push(snapshot);
             }
             manager::Event::Finished => log.finished = true,
             _ => unreachable!(),

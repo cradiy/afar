@@ -159,11 +159,27 @@ impl State {
         scale: OutputScale,
     ) -> Result<f64, OutputScaleError> {
         self.check_output_scale(name, scale)?;
-        let output = self.outputs.named_mut(name).unwrap();
-        output.scaling.runtime = Some(scale);
-        let identity = output.output.downgrade();
-        self.apply_output_scale(&identity, scale.value());
+        let identity = self.outputs.named(name).unwrap().output.downgrade();
+        self.apply_output_scales(&[(identity, scale)]);
         Ok(scale.value())
+    }
+
+    /// All targets and scales must be validated together on the owner loop.
+    pub(super) fn apply_output_scales(
+        &mut self,
+        scales: &[(smithay::output::WeakOutput, OutputScale)],
+    ) {
+        let mut changed = false;
+        for (identity, scale) in scales {
+            let output = self.outputs.get_mut(identity).unwrap();
+            output.scaling.runtime = Some(*scale);
+            let mut configuration = output.configuration;
+            configuration.scale = scale.value();
+            changed |= self.stage_output_configuration(identity, configuration);
+        }
+        if changed {
+            self.refresh_output_configuration();
+        }
     }
 
     fn apply_output_scale(&mut self, identity: &smithay::output::WeakOutput, scale: f64) -> bool {

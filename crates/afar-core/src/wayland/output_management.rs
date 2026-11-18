@@ -20,7 +20,10 @@ use smithay::{
 };
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[derive(Clone, PartialEq)]
@@ -34,10 +37,9 @@ struct Snapshot {
     configuration: OutputConfiguration,
 }
 impl Snapshot {
-    fn read(state: &State) -> Option<Self> {
-        let output = state.outputs.focused()?;
+    fn read(output: &super::output::SceneOutput) -> Self {
         let physical = output.output.physical_properties().size;
-        Some(Self {
+        Self {
             identity: output.output.downgrade(),
             name: output.output.name(),
             description: output.output.description(),
@@ -45,7 +47,7 @@ impl Snapshot {
             modes: output.output.modes(),
             preferred: output.output.preferred_mode(),
             configuration: output.configuration,
-        })
+        }
     }
 }
 struct AdvertisedHead {
@@ -55,13 +57,13 @@ struct AdvertisedHead {
 }
 struct Peer {
     manager: manager::ZwlrOutputManagerV1,
-    head: Option<AdvertisedHead>,
+    heads: Vec<AdvertisedHead>,
 }
 pub(super) struct Management {
     _global: GlobalId,
     display: DisplayHandle,
     serial: u32,
-    current: Option<Snapshot>,
+    current: Vec<Snapshot>,
     peers: HashMap<ObjectId, Peer>,
 }
 
@@ -72,15 +74,16 @@ pub(super) struct Head {
 pub(super) struct OutputMode {
     identity: WeakOutput,
     value: Mode,
+    active: AtomicBool,
 }
 pub(super) struct Configuration {
     transaction: Arc<Mutex<Transaction>>,
 }
 struct Transaction {
     serial: u32,
-    identity: Option<WeakOutput>,
+    identities: Vec<WeakOutput>,
     used: bool,
-    selected: Option<Selected>,
+    selected: Vec<Selected>,
     children: Vec<head_config::ZwlrOutputConfigurationHeadV1>,
 }
 struct Selected {
@@ -113,20 +116,28 @@ fn destroy<R: Resource>(resource: &R) {
 }
 impl AdvertisedHead {
     fn finish(self) {
+        // Version 1 has no release requests. Keep finished objects inert until
+        // disconnect instead of reusing IDs before the client dispatches finished.
         for (_, _, mode) in self.modes {
+            mode.data::<OutputMode>()
+                .unwrap()
+                .active
+                .store(false, Ordering::Relaxed);
             mode.finished();
-            destroy(&mode);
         }
         self.resource.finished();
-        destroy(&self.resource);
     }
     fn update(&mut self, current: &Snapshot, previous: Option<&Snapshot>, display: &DisplayHandle) {
         self.modes.retain(|(value, preferred, resource)| {
             if current.modes.contains(value) && *preferred == (current.preferred == Some(*value)) {
                 true
             } else {
+                resource
+                    .data::<OutputMode>()
+                    .unwrap()
+                    .active
+                    .store(false, Ordering::Relaxed);
                 resource.finished();
-                destroy(resource);
                 false
             }
         });
@@ -143,6 +154,7 @@ impl AdvertisedHead {
                 OutputMode {
                     identity: self.identity.clone(),
                     value: *value,
+                    active: AtomicBool::new(true),
                 },
             ) else {
                 return;
@@ -189,60 +201,71 @@ impl AdvertisedHead {
     }
 }
 impl Peer {
-    fn update(
-        &mut self,
-        current: Option<&Snapshot>,
-        previous: Option<&Snapshot>,
-        display: &DisplayHandle,
-    ) {
-        if self
-            .head
-            .as_ref()
-            .is_some_and(|head| current.is_none_or(|current| current.identity != head.identity))
-        {
-            self.head.take().unwrap().finish();
-        }
-        let Some(current) = current else { return };
-        let fresh = self.head.is_none();
-        if fresh {
-            let Some(client) = self.manager.client() else {
-                return;
-            };
-            let Ok(resource) = client.create_resource::<head::ZwlrOutputHeadV1, _, State>(
-                display,
-                1,
-                Head {
-                    identity: current.identity.clone(),
-                },
-            ) else {
-                return;
-            };
-            self.manager.head(&resource);
-            resource.name(current.name.clone());
-            resource.description(current.description.clone());
-            if current.physical.0 > 0 && current.physical.1 > 0 {
-                resource.physical_size(current.physical.0, current.physical.1);
+    fn update(&mut self, current: &[Snapshot], previous: &[Snapshot], display: &DisplayHandle) {
+        let mut index = 0;
+        while index < self.heads.len() {
+            if current
+                .iter()
+                .any(|output| output.identity == self.heads[index].identity)
+            {
+                index += 1;
+            } else {
+                self.heads.remove(index).finish();
             }
-            self.head = Some(AdvertisedHead {
-                resource,
-                identity: current.identity.clone(),
-                modes: Vec::new(),
-            });
         }
-        self.head
-            .as_mut()
-            .unwrap()
-            .update(current, if fresh { None } else { previous }, display);
+        for current in current {
+            let index = self
+                .heads
+                .iter()
+                .position(|head| head.identity == current.identity);
+            let fresh = index.is_none();
+            let index = if let Some(index) = index {
+                index
+            } else {
+                let Some(client) = self.manager.client() else {
+                    return;
+                };
+                let Ok(resource) = client.create_resource::<head::ZwlrOutputHeadV1, _, State>(
+                    display,
+                    1,
+                    Head {
+                        identity: current.identity.clone(),
+                    },
+                ) else {
+                    return;
+                };
+                self.manager.head(&resource);
+                resource.name(current.name.clone());
+                resource.description(current.description.clone());
+                if current.physical.0 > 0 && current.physical.1 > 0 {
+                    resource.physical_size(current.physical.0, current.physical.1);
+                }
+                self.heads.push(AdvertisedHead {
+                    resource,
+                    identity: current.identity.clone(),
+                    modes: Vec::new(),
+                });
+                self.heads.len() - 1
+            };
+            let previous = if fresh {
+                None
+            } else {
+                previous
+                    .iter()
+                    .find(|output| output.identity == current.identity)
+            };
+            self.heads[index].update(current, previous, display);
+        }
     }
     fn finish(self) {
-        if let Some(head) = self.head {
+        for head in self.heads {
             head.finish();
         }
     }
 }
 
 impl WaylandServer {
-    /// Standard output-management v1 exposes the active head and tests/applies
+    /// Standard output-management v1 exposes all published heads and tests/applies
     /// scale changes. Changes to other output properties are rejected atomically.
     pub fn enable_output_management(&mut self) {
         assert!(self.state.output_management.is_none());
@@ -251,7 +274,7 @@ impl WaylandServer {
             _global: display.create_global::<State, manager::ZwlrOutputManagerV1, _>(1, Manager),
             display,
             serial: SERIAL_COUNTER.next_serial().into(),
-            current: None,
+            current: Vec::new(),
             peers: HashMap::new(),
         });
         self.state.refresh_output_management();
@@ -262,18 +285,14 @@ impl State {
         if self.output_management.is_none() {
             return;
         }
-        let current = Snapshot::read(self);
+        let current: Vec<_> = self.outputs.iter().map(Snapshot::read).collect();
         let management = self.output_management.as_mut().unwrap();
         if management.current == current {
             return;
         }
         management.serial = SERIAL_COUNTER.next_serial().into();
         for peer in management.peers.values_mut() {
-            peer.update(
-                current.as_ref(),
-                management.current.as_ref(),
-                &management.display,
-            );
+            peer.update(&current, &management.current, &management.display);
             peer.manager.done(management.serial);
         }
         management.current = current;
@@ -296,9 +315,9 @@ impl GlobalDispatch2<manager::ZwlrOutputManagerV1, State> for Manager {
         let management = state.output_management.as_mut().unwrap();
         let mut peer = Peer {
             manager: resource.clone(),
-            head: None,
+            heads: Vec::new(),
         };
-        peer.update(management.current.as_ref(), None, &management.display);
+        peer.update(&management.current, &[], &management.display);
         resource.done(management.serial);
         management.peers.insert(resource.id(), peer);
     }
@@ -315,18 +334,19 @@ impl Dispatch2<manager::ZwlrOutputManagerV1, State> for Manager {
     ) {
         match request {
             manager::Request::CreateConfiguration { id, serial } => {
-                let identity = state
+                let identities = state
                     .outputs
-                    .focused()
-                    .map(|output| output.output.downgrade());
+                    .iter()
+                    .map(|output| output.output.downgrade())
+                    .collect();
                 data.init(
                     id,
                     Configuration {
                         transaction: Arc::new(Mutex::new(Transaction {
                             serial,
-                            identity,
+                            identities,
                             used: false,
-                            selected: None,
+                            selected: Vec::new(),
                             children: Vec::new(),
                         })),
                     },
@@ -432,29 +452,38 @@ impl Dispatch2<config::ZwlrOutputConfigurationV1, State> for Configuration {
                     return;
                 }
 
-                if transaction.selected.is_some() {
+                if transaction
+                    .selected
+                    .iter()
+                    .any(|head| head.identity == identity)
+                {
                     resource.post_error(
                         config::Error::AlreadyConfiguredHead,
                         "head was already configured",
                     );
                     return;
                 }
-                transaction.selected = Some(Selected {
+                transaction.selected.push(Selected {
                     identity,
                     enabled: true,
                     properties,
                 });
             }
             config::Request::DisableHead { head } => {
-                if transaction.selected.is_some() {
+                let identity = head.data::<Head>().unwrap().identity.clone();
+                if transaction
+                    .selected
+                    .iter()
+                    .any(|head| head.identity == identity)
+                {
                     resource.post_error(
                         config::Error::AlreadyConfiguredHead,
                         "head was already configured",
                     );
                     return;
                 }
-                transaction.selected = Some(Selected {
-                    identity: head.data::<Head>().unwrap().identity.clone(),
+                transaction.selected.push(Selected {
+                    identity,
                     enabled: false,
                     properties: Arc::new(Mutex::new(Properties::default())),
                 });
@@ -462,76 +491,78 @@ impl Dispatch2<config::ZwlrOutputConfigurationV1, State> for Configuration {
             config::Request::Apply | config::Request::Test => {
                 transaction.used = true;
                 let current = state.output_management.as_ref().unwrap();
-                let identity = state
-                    .outputs
-                    .focused()
-                    .map(|output| output.output.downgrade());
-                if current.serial != transaction.serial || identity != transaction.identity {
+                if current.serial != transaction.serial {
                     resource.cancelled();
                     return;
                 }
-                if identity.is_some() && transaction.selected.is_none() {
+                if transaction.identities.iter().any(|identity| {
+                    !transaction
+                        .selected
+                        .iter()
+                        .any(|head| &head.identity == identity)
+                }) {
                     resource.post_error(
                         config::Error::UnconfiguredHead,
-                        "the output head was omitted",
+                        "an output head was omitted",
                     );
                     return;
                 }
-                let Some(selected) = &transaction.selected else {
-                    resource.succeeded();
-                    return;
-                };
-                if Some(&selected.identity) != identity.as_ref() {
-                    resource.cancelled();
-                    return;
-                }
-                if !selected.enabled {
-                    resource.failed();
-                    return;
-                }
-                let output = state.outputs.focused().unwrap();
-                let properties = selected.properties.lock().unwrap();
-                let configuration = output.configuration;
-                let mode_ok = match properties.mode {
-                    None => true,
-                    Some(ModeRequest::Advertised(mode)) => {
-                        mode.size == configuration.size
-                            && mode.refresh == configuration.refresh_millihertz
+                let mut scales = Vec::new();
+                for selected in &transaction.selected {
+                    if !transaction.identities.contains(&selected.identity) {
+                        resource.cancelled();
+                        return;
                     }
-                    Some(ModeRequest::Custom(w, h, refresh)) => {
-                        w == configuration.size.w
-                            && h == configuration.size.h
-                            && (refresh == 0 || refresh == configuration.refresh_millihertz)
+                    if !selected.enabled {
+                        resource.failed();
+                        return;
                     }
-                };
-                if !mode_ok
-                    || properties.position.is_some_and(|position| {
-                        position != (configuration.location.x, configuration.location.y)
-                    })
-                    || properties
-                        .transform
-                        .is_some_and(|transform| transform != wl_output::Transform::Normal)
-                {
-                    resource.failed();
-                    return;
+                    let output = state
+                        .outputs
+                        .get(&selected.identity)
+                        .expect("current serial identifies live heads");
+                    let properties = selected.properties.lock().unwrap();
+                    let configuration = output.configuration;
+                    let mode_ok = match properties.mode {
+                        None => true,
+                        Some(ModeRequest::Advertised(mode)) => {
+                            mode.size == configuration.size
+                                && mode.refresh == configuration.refresh_millihertz
+                        }
+                        Some(ModeRequest::Custom(w, h, refresh)) => {
+                            w == configuration.size.w
+                                && h == configuration.size.h
+                                && (refresh == 0 || refresh == configuration.refresh_millihertz)
+                        }
+                    };
+                    if !mode_ok
+                        || properties.position.is_some_and(|position| {
+                            position != (configuration.location.x, configuration.location.y)
+                        })
+                        || properties
+                            .transform
+                            .is_some_and(|transform| transform != wl_output::Transform::Normal)
+                    {
+                        resource.failed();
+                        return;
+                    }
+                    if let Some(value) = properties.scale {
+                        let Ok(scale) = OutputScale::new(value) else {
+                            resource.failed();
+                            return;
+                        };
+                        if state
+                            .check_output_scale(&output.output.name(), scale)
+                            .is_err()
+                        {
+                            resource.failed();
+                            return;
+                        }
+                        scales.push((selected.identity.clone(), scale));
+                    }
                 }
-                let Some(value) = properties.scale else {
-                    resource.succeeded();
-                    return;
-                };
-                let Ok(scale) = OutputScale::new(value) else {
-                    resource.failed();
-                    return;
-                };
-                let name = output.output.name();
-                if state.check_output_scale(&name, scale).is_err() {
-                    resource.failed();
-                    return;
-                }
-                if matches!(request, config::Request::Apply)
-                    && state.set_output_scale(&name, scale).is_err()
-                {
-                    unreachable!("scale validation and application are synchronous");
+                if matches!(request, config::Request::Apply) {
+                    state.apply_output_scales(&scales);
                 }
                 resource.succeeded();
             }
@@ -585,7 +616,7 @@ impl Dispatch2<head_config::ZwlrOutputConfigurationHeadV1, State> for Configurat
         match request {
             head_config::Request::SetMode { mode } => {
                 let mode = mode.data::<OutputMode>().unwrap();
-                if mode.identity != self.identity {
+                if mode.identity != self.identity || !mode.active.load(Ordering::Relaxed) {
                     resource.post_error(
                         head_config::Error::InvalidMode,
                         "mode does not belong to this head",
