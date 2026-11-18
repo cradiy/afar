@@ -1,18 +1,22 @@
-use std::{collections::HashMap, ffi::OsString, io, path::PathBuf, time::Duration};
+use std::{collections::HashMap, ffi::OsString, fs, io, path::PathBuf, time::Duration};
 
 use rustix::fs::Dev;
 
 use afar_core::{
     backend::{
-        DrmConnector, DrmDeviceProbes, DrmOutputError, DrmOutputEvent, DrmOutputSnapshot,
-        DrmProbeKind,
+        DrmConnector, DrmDeviceProbes, DrmDeviceSource, DrmOutputError, DrmOutputEvent,
+        DrmOutputSnapshot, DrmProbeKind,
     },
     composition::OutputGeometry,
     wayland::{OutputConfiguration, OutputDescription},
 };
 use calloop::Dispatcher;
 use smithay::{
-    backend::input::InputTime,
+    backend::{
+        drm::{DrmNode, NodeType},
+        input::InputTime,
+        udev::primary_gpu,
+    },
     reexports::{drm::control::ModeTypeFlags, udev},
     utils::Transform,
 };
@@ -611,9 +615,74 @@ fn same_description(a: &OutputDescription, b: &OutputDescription) -> bool {
         && a.physical.serial_number == b.physical.serial_number
 }
 
-pub(super) fn identity(device_id: Dev) -> io::Result<OsString> {
-    udev::Device::from_devnum(udev::DeviceType::Character, device_id)?
-        .property_value("ID_PATH")
-        .map(OsString::from)
-        .ok_or_else(|| io::Error::other("selected DRM device has no udev ID_PATH"))
+pub(super) fn select_device(
+    devices: &DrmDeviceSource,
+    seat: &str,
+    explicit: Option<PathBuf>,
+) -> Result<(Dev, PathBuf)> {
+    if let Some(path) = explicit {
+        if !path.is_absolute() {
+            return Err(io::Error::other("--drm-device requires an absolute path").into());
+        }
+        let node = DrmNode::from_path(&path)?;
+        if node.ty() != NodeType::Primary {
+            return Err(io::Error::other("--drm-device requires a primary DRM node").into());
+        }
+        if !devices.device_list().any(|(id, _)| id == node.dev_id()) {
+            return Err(io::Error::other(format!(
+                "{} is not a DRM device on seat {seat}",
+                path.display()
+            ))
+            .into());
+        }
+        return Ok((node.dev_id(), path));
+    }
+
+    let primary = primary_gpu(seat)?;
+    let selected = devices.device_list().min_by_key(|(id, path)| {
+        (
+            !has_connected_display(*id),
+            primary.as_deref() != Some(*path),
+            *id,
+        )
+    });
+    selected
+        .map(|(id, path)| (id, path.to_owned()))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("No primary DRM device found on seat {seat}"),
+            )
+            .into()
+        })
+}
+
+fn has_connected_display(device_id: Dev) -> bool {
+    let Ok(device) = udev::Device::from_devnum(udev::DeviceType::Character, device_id) else {
+        return false;
+    };
+    // Connector status is a selection hint. KMS probes the actual modes after
+    // the seat grants access, including when no connector is currently online.
+    fs::read_dir(device.syspath()).is_ok_and(|mut entries| {
+        entries.any(|entry| {
+            entry.is_ok_and(|entry| {
+                fs::read_to_string(entry.path().join("status"))
+                    .is_ok_and(|value| value.trim() == "connected")
+            })
+        })
+    })
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum Identity {
+    BusPath(OsString),
+    SysfsPath(PathBuf),
+}
+
+pub(super) fn identity(device_id: Dev) -> io::Result<Identity> {
+    let device = udev::Device::from_devnum(udev::DeviceType::Character, device_id)?;
+    Ok(match device.property_value("ID_PATH") {
+        Some(path) => Identity::BusPath(path.to_os_string()),
+        None => Identity::SysfsPath(device.syspath().to_owned()),
+    })
 }

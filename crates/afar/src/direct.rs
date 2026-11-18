@@ -1,6 +1,5 @@
 use std::{
-    collections::HashMap, ffi::OsString, io, mem::ManuallyDrop, path::PathBuf, process::Stdio,
-    time::Duration,
+    collections::HashMap, io, mem::ManuallyDrop, path::PathBuf, process::Stdio, time::Duration,
 };
 
 use afar_core::{
@@ -16,10 +15,7 @@ use calloop::{
     ping::{Ping, make_ping},
     signals::{Signal, Signals},
 };
-use smithay::backend::{
-    drm::{DrmDeviceFd, DrmNode, NodeType},
-    session::Event as SeatEvent,
-};
+use smithay::backend::{drm::DrmDeviceFd, session::Event as SeatEvent};
 
 use crate::{Result, cursor::NativeCursor, policy::DesktopPolicy};
 mod bindings;
@@ -95,7 +91,7 @@ struct Session {
         RegistrationToken,
     )>,
     device: Option<Device>,
-    identity: OsString,
+    identity: device::Identity,
     candidate: Option<(rustix::fs::Dev, PathBuf)>,
     presentation_clock: Option<rustix::time::ClockId>,
     connector: device::ConnectorSelection,
@@ -115,7 +111,7 @@ struct Session {
 
 pub(super) fn run(
     options: crate::startup::SessionOptions,
-    path: PathBuf,
+    path: Option<PathBuf>,
     connectors: Vec<String>,
 ) -> Result<()> {
     let connector = device::ConnectorSelection::new(connectors)?;
@@ -130,16 +126,13 @@ pub(super) fn run(
         settings,
         selection,
     } = configuration;
-    if !path.is_absolute() {
-        return Err(
-            io::Error::other("--drm-device must be an absolute primary DRM device path").into(),
-        );
-    }
-    let target = DrmNode::from_path(&path)?;
-    if target.ty() != NodeType::Primary {
-        return Err(io::Error::other("--drm-device requires a primary DRM node").into());
-    }
-    let identity = device::identity(target.dev_id())?;
+    let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP])?;
+    let (seat, seat_source) = SeatSession::new()?;
+    let seat_name = seat.seat();
+    let devices = DrmDeviceSource::new(&seat_name)?;
+    let (device_id, path) = device::select_device(&devices, &seat_name, path)?;
+    let identity = device::identity(device_id)?;
+    log::info!("Selected DRM device {} on seat {seat_name}", path.display());
     let cursor = NativeCursor::load()?;
     let mut server = WaylandServer::new()?;
     server.initialize_background_effects();
@@ -161,19 +154,8 @@ pub(super) fn run(
     let repeat_fd = policy.repeat_fd().try_clone_to_owned()?;
     let edge_scroll_fd = policy.edge_scroll_fd().try_clone_to_owned()?;
     let source = WaylandSource::bind_absolute(server, socket.clone())?;
-    let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP])?;
     let mut launcher = crate::launch::Launcher::new(socket.clone(), control_path.clone())?;
     launcher.startup(startup, xwayland);
-    let (seat, seat_source) = SeatSession::new()?;
-    let devices = DrmDeviceSource::new(&seat.seat())?;
-    if !devices.device_list().any(|(id, _)| id == target.dev_id()) {
-        return Err(io::Error::other(format!(
-            "{} is not a DRM device on seat {}",
-            path.display(),
-            seat.seat()
-        ))
-        .into());
-    }
     let mut event_loop = EventLoop::<Session>::try_new()?;
     let handle = event_loop.handle();
     let _portal = crate::portal::install(
@@ -269,7 +251,7 @@ pub(super) fn run(
         input: None,
         device: None,
         identity,
-        candidate: Some((target.dev_id(), path)),
+        candidate: Some((device_id, path)),
         presentation_clock: None,
         connector,
         redraw_ping,

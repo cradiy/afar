@@ -35,7 +35,7 @@ struct Arguments {
     #[arg(long)]
     print_default_config: bool,
 
-    /// Primary DRM device for a standalone session
+    /// Override automatic DRM device selection and start a standalone session
     #[arg(long)]
     drm_device: Option<PathBuf>,
 
@@ -105,9 +105,13 @@ fn run(arguments: Arguments) -> Result<()> {
         configuration,
         control,
     };
-    match arguments.drm_device {
-        Some(device) => direct::run(options, device, arguments.connector),
-        None => session::run(options),
+    let has_wayland_host = ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    if arguments.drm_device.is_some() || !has_wayland_host {
+        direct::run(options, arguments.drm_device, arguments.connector)
+    } else {
+        session::run(options)
     }
 }
 

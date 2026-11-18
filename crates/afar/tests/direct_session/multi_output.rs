@@ -145,8 +145,28 @@ pub(super) fn run(automatic: bool) {
     let control_socket = directory.path().join("control.sock");
     let log = directory.path().join("afar.log");
     let config = directory.path().join("config.kdl");
+    let automatic_names;
     let (first, second, first_port) = if automatic {
-        ("drm-226-0-Virtual-1", "drm-226-0-Virtual-2", "o0")
+        let card = std::env::var("AFAR_NATIVE_EXPECT_CARD").unwrap_or_else(|_| "0".into());
+        let prefix = format!("card{card}-");
+        automatic_names = {
+            let mut names: Vec<_> = std::fs::read_dir("/sys/class/drm")
+                .unwrap()
+                .filter_map(|entry| {
+                    let name = entry.unwrap().file_name().into_string().unwrap();
+                    name.strip_prefix(&prefix)
+                        .map(|connector| format!("drm-226-{card}-{connector}"))
+                })
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(automatic_names.len(), 2);
+        (
+            automatic_names[0].as_str(),
+            automatic_names[1].as_str(),
+            "o0",
+        )
     } else {
         ("drm-226-0-Virtual-2", "drm-226-0-Virtual-1", "o1")
     };
@@ -154,9 +174,19 @@ pub(super) fn run(automatic: bool) {
     let listener = UnixListener::bind(&seat_socket).unwrap();
     let broker = thread::spawn(move || broker(listener, Arc::new(AtomicUsize::new(0))));
     let mut command = Command::new(executable);
-    command.args(["--drm-device", "/dev/dri/card0"]);
-    if !automatic {
-        command.args(["--connector", "Virtual-2", "--connector", "Virtual-1"]);
+    if automatic {
+        command
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET");
+    } else {
+        command.args([
+            "--drm-device",
+            "/dev/dri/card0",
+            "--connector",
+            "Virtual-2",
+            "--connector",
+            "Virtual-1",
+        ]);
     }
     let mut child = ChildGuard(
         command
