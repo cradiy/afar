@@ -1,0 +1,267 @@
+use super::*;
+use crate::policy::edge_scroll::EdgeScroll;
+use afar_core::wayland::OutputLayoutId;
+
+#[derive(Default)]
+pub(in super::super) struct Scrollings {
+    outputs: HashMap<OutputLayoutId, Scrolling>,
+}
+
+fn window_output(server: &WaylandServer, id: &WindowId) -> Option<OutputLayoutId> {
+    let output = server.window(id)?.output_identity()?;
+    server.output_layout_id(&output)
+}
+
+impl Scrollings {
+    fn synchronize(&mut self, server: &WaylandServer) {
+        self.outputs.retain(|id, state| {
+            if server.output_layout_id(&state.output).as_ref() == Some(id) {
+                return true;
+            }
+            let replacement = server.outputs().find_map(|(output, _)| {
+                let identity = output.downgrade();
+                (server.output_layout_id(&identity).as_ref() == Some(id)).then_some(identity)
+            });
+            if let Some(output) = replacement {
+                state.output = output;
+                true
+            } else {
+                false
+            }
+        });
+        for (output, _) in server.outputs() {
+            let identity = output.downgrade();
+            let id = server.output_layout_id(&identity).unwrap();
+            self.outputs
+                .entry(id)
+                .or_insert_with(|| Scrolling::new(identity));
+        }
+    }
+
+    fn state(
+        &mut self,
+        server: &WaylandServer,
+        target: &WindowId,
+    ) -> Result<&mut Scrolling, OperationError> {
+        self.synchronize(server);
+        if let Some(id) = window_output(server, target) {
+            return Ok(self.outputs.get_mut(&id).unwrap());
+        }
+        Err(if server.session_locked() {
+            OperationError::Locked
+        } else if !server.input_active() {
+            OperationError::Inactive
+        } else if server
+            .window(target)
+            .is_none_or(|window| !window.is_mapped())
+        {
+            OperationError::StaleTarget
+        } else {
+            OperationError::NoOutput
+        })
+    }
+
+    pub(in super::super) fn apply(
+        &mut self,
+        server: &mut WaylandServer,
+        layout: Layout,
+        request: Option<(&WindowId, Option<Rectangle<i32, Logical>>)>,
+        strict: bool,
+    ) -> Result<Applied, LayoutError> {
+        if let Some((target, _)) = request {
+            return self
+                .state(server, target)?
+                .apply(server, layout, request, None, strict);
+        }
+        if server.session_locked() {
+            return Err(OperationError::Locked.into());
+        }
+        if server.window_interacting() || server.pointer_grabbed() || server.touch_grabbed() {
+            return Err(OperationError::Busy.into());
+        }
+        self.synchronize(server);
+        let mut plans = Vec::with_capacity(self.outputs.len());
+        let mut waiting = false;
+        for (id, state) in &mut self.outputs {
+            let plan = state.prepare(server, layout, None, strict)?;
+            waiting |= plan.waiting;
+            plans.push((id.clone(), plan));
+        }
+        if strict && waiting {
+            return Err(OperationError::Busy.into());
+        }
+        let outcome = server.arrange_windows(|_| {
+            plans
+                .iter_mut()
+                .flat_map(|(_, plan)| std::mem::take(&mut plan.placements))
+                .collect()
+        })?;
+        for (id, plan) in plans {
+            self.outputs
+                .get_mut(&id)
+                .unwrap()
+                .committed(server, layout, plan, outcome);
+        }
+        Ok(Applied { outcome, waiting })
+    }
+
+    pub(in super::super) fn operation(
+        &mut self,
+        server: &mut WaylandServer,
+        layout: Layout,
+        presets: &[f64],
+        source: &WindowId,
+        operation: LayoutOperation,
+    ) -> Result<OperationOutcome, LayoutError> {
+        self.state(server, source)?
+            .operation(server, layout, presets, source, operation)
+    }
+
+    pub(in super::super) fn focus_target(
+        &mut self,
+        server: &WaylandServer,
+        source: &WindowId,
+        direction: Direction,
+    ) -> Option<WindowId> {
+        self.state(server, source)
+            .ok()?
+            .focus_target(server, source, direction)
+    }
+
+    pub(in super::super) fn focus_changed(&self, server: &WaylandServer) -> bool {
+        server
+            .keyboard_focus()
+            .and_then(|id| window_output(server, id))
+            .and_then(|id| self.outputs.get(&id))
+            .is_some_and(|state| state.focus_changed(server))
+    }
+
+    pub(in super::super) fn swap(
+        &mut self,
+        server: &mut WaylandServer,
+        layout: Layout,
+        source: &WindowId,
+        target: &WindowId,
+    ) -> bool {
+        if window_output(server, source) != window_output(server, target) {
+            return false;
+        }
+        self.state(server, source)
+            .is_ok_and(|state| state.swap(server, layout, source, target))
+    }
+
+    pub(in super::super) fn resize_by(
+        &mut self,
+        server: &mut WaylandServer,
+        layout: Layout,
+        target: &WindowId,
+        delta: smithay::utils::Point<i32, Logical>,
+    ) -> Result<OperationOutcome, OperationError> {
+        self.state(server, target)?
+            .resize_by(server, layout, target, delta)
+    }
+
+    pub(in super::super) fn update_resize(
+        &mut self,
+        server: &mut WaylandServer,
+        layout: Layout,
+    ) -> bool {
+        let Some(event) = server.take_window_layout_resize() else {
+            return false;
+        };
+        let target = event.target.id().clone();
+        self.state(server, &target)
+            .is_ok_and(|state| state.update_resize(server, layout, event))
+    }
+
+    pub(in super::super) fn initialize_widths(
+        &mut self,
+        server: &WaylandServer,
+        widths: &[(WindowMapping, f64)],
+    ) {
+        if widths.is_empty() {
+            return;
+        }
+        self.synchronize(server);
+        for state in self.outputs.values_mut() {
+            state.initialize_widths(server, widths);
+        }
+    }
+
+    pub(in super::super) fn clear_center(&mut self) {
+        for state in self.outputs.values_mut() {
+            state.clear_center();
+        }
+    }
+
+    pub(in super::super) fn restore_pan(&mut self) -> bool {
+        let mut changed = false;
+        for state in self.outputs.values_mut() {
+            changed |= state.restore_pan();
+        }
+        changed
+    }
+
+    pub(in super::super) fn update_edge_scroll(
+        &mut self,
+        server: &mut WaylandServer,
+        layout: Layout,
+        timer: &mut EdgeScroll,
+    ) -> std::io::Result<bool> {
+        self.synchronize(server);
+        let active = server
+            .window_pointer_move()
+            .and_then(|sample| window_output(server, &sample.window));
+        let mut changed = false;
+        for (id, state) in &mut self.outputs {
+            if Some(id) != active.as_ref() {
+                changed |= state.restore_pan();
+            }
+        }
+        if let Some(active) = active {
+            changed |= self
+                .outputs
+                .get_mut(&active)
+                .unwrap()
+                .update_edge_scroll(server, layout, timer)?;
+        } else {
+            timer.step(None)?;
+        }
+        Ok(changed)
+    }
+
+    pub(in super::super) fn update_drop_preview(
+        &mut self,
+        server: &mut WaylandServer,
+        layout: Layout,
+        force: bool,
+    ) -> bool {
+        self.synchronize(server);
+        let active = server
+            .window_pointer_move()
+            .and_then(|sample| window_output(server, &sample.window));
+        for (id, state) in &mut self.outputs {
+            if Some(id) != active.as_ref() {
+                state.drop_preview = None;
+            }
+        }
+        if let Some(active) = active {
+            self.outputs
+                .get_mut(&active)
+                .unwrap()
+                .update_drop_preview(server, layout, force)
+        } else {
+            server.set_window_move_preview(None)
+        }
+    }
+
+    pub(in super::super) fn drop_window(
+        &mut self,
+        server: &mut WaylandServer,
+        layout: Layout,
+        movement: &afar_core::wayland::WindowMove,
+    ) -> Result<OperationOutcome, LayoutError> {
+        self.state(server, &movement.window)?
+            .drop_window(server, layout, movement)
+    }
+}

@@ -65,7 +65,11 @@ impl Scrolling {
                 Err(error) => panic!("Invalid scrolling pan handoff: {error}"),
             }
         }
-        let Some(area) = server.output_work_area().and_then(|area| layout.area(area)) else {
+        let Some(area) = self
+            .view(server)
+            .work_area()
+            .and_then(|area| layout.area(area))
+        else {
             timer.step(None)?;
             return Ok(self.restore_pan());
         };
@@ -130,23 +134,14 @@ impl Scrolling {
     ) -> Option<(i64, i64)> {
         let mut left = None;
         let mut right = None;
-        for window in server
-            .mapped_windows()
-            .filter(|window| !window.is_minimized() && window.scrolling_origin().is_some())
-        {
+        for window in server.mapped_windows().filter(|window| {
+            self.owns(window) && !window.is_minimized() && window.scrolling_origin().is_some()
+        }) {
             let slot = window.tiled_geometry().unwrap();
             let extent = match window.mode() {
                 WindowMode::Normal => slot.size.w,
-                WindowMode::Maximized => server.output_work_area().unwrap().size.w,
-                WindowMode::Fullscreen => {
-                    server
-                        .output_configuration()
-                        .unwrap()
-                        .bounds()
-                        .size
-                        .to_i32_round()
-                        .w
-                }
+                WindowMode::Maximized => self.view(server).work_area().unwrap().size.w,
+                WindowMode::Fullscreen => self.view(server).output_area().unwrap().size.w,
             };
             let start = i64::from(slot.loc.x);
             let end = start + i64::from(extent);
@@ -168,7 +163,7 @@ impl Scrolling {
         if delta.x.abs().max(delta.y.abs()) < 8. {
             return None;
         }
-        let output = server.output_configuration()?.bounds();
+        let output = self.view(server).output_area()?.to_f64();
         if !output.contains(sample.location)
             || sample.location.y < f64::from(area.loc.y)
             || sample.location.y >= f64::from(area.loc.y) + f64::from(area.size.h)

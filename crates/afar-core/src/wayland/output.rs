@@ -1,4 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    hash::{Hash, Hasher},
+    rc::Rc,
+};
 
 use smithay::{
     backend::{renderer::utils::RendererSurfaceStateUserData, winit::WinitEvent},
@@ -12,6 +16,23 @@ use smithay::{
 };
 
 use super::{CursorImage, ObjectId, Resource, State, WaylandServer, WlSurface};
+
+/// Policy ownership across continuous output-instance replacement.
+/// A removed output and a later output with the same name have distinct identities.
+#[derive(Debug, Clone)]
+pub struct OutputLayoutId(Rc<()>);
+
+impl PartialEq for OutputLayoutId {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for OutputLayoutId {}
+impl Hash for OutputLayoutId {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        Rc::as_ptr(&self.0).hash(state);
+    }
+}
 
 /// Client-visible geometry of one output. Framebuffer orientation
 /// belongs to the renderer and is not a display transform.
@@ -107,6 +128,7 @@ pub(super) use registry::Outputs;
 
 pub(super) struct SceneOutput {
     pub(super) output: Output,
+    layout_id: OutputLayoutId,
     global: OutputGlobal,
     pub(super) configuration: OutputConfiguration,
     pub(super) frame_generation: u64,
@@ -188,11 +210,28 @@ impl WaylandServer {
             .map(|output| output.output.downgrade())
     }
 
+    /// Select the owner's operation target without moving windows or input focus.
+    /// Retired instances cannot select a replacement, even with the same name.
+    pub fn select_output(&mut self, identity: &WeakOutput) -> bool {
+        if self.state.outputs.get(identity).is_none() || !self.state.outputs.focus(identity) {
+            return false;
+        }
+        self.state.observe_output();
+        true
+    }
+
     pub fn outputs(&self) -> impl ExactSizeIterator<Item = (&Output, OutputConfiguration)> {
         self.state
             .outputs
             .iter()
             .map(|output| (&output.output, output.configuration))
+    }
+
+    pub fn output_layout_id(&self, identity: &WeakOutput) -> Option<OutputLayoutId> {
+        self.state
+            .outputs
+            .get(identity)
+            .map(|output| output.layout_id.clone())
     }
 
     pub fn output_name(&self) -> Option<String> {
@@ -214,17 +253,20 @@ impl WaylandServer {
             return false;
         }
         assert!(
-            self.state.outputs.is_empty(),
-            "retire the previous output before publishing its replacement"
+            self.state.outputs.named(&description.name).is_none(),
+            "output names are unique"
         );
+        let headless = self.state.outputs.is_empty();
         let output = self.install_output(
             description,
             configuration,
             super::output_scale::Scaling::new(configuration.scale),
             super::output_power::OutputPower::new(self.state.output_power.available()),
         );
-        self.state.assign_mapped_windows_output(None, Some(&output));
-        if self.state.pointer_present {
+        if headless {
+            self.state.assign_mapped_windows_output(None, Some(&output));
+        }
+        if headless && self.state.pointer_present {
             self.state.pointer_bounds_dirty = Some(output.downgrade());
         }
         self.state.refresh_output_configuration();
@@ -281,6 +323,7 @@ impl WaylandServer {
         let global = output.create_global_with_handle::<State>(&self.display.handle());
         self.state.outputs.insert(SceneOutput {
             output: output.clone(),
+            layout_id: OutputLayoutId(Rc::new(())),
             global,
             configuration,
             frame_generation: 0,
@@ -347,6 +390,7 @@ impl WaylandServer {
         self.state.idle.clear_output_visibility(&retired);
         self.state.forget_lock_output(&retired);
         let identity = current.downgrade();
+        self.state.outputs.get_mut(&identity).unwrap().layout_id = previous.layout_id;
         for surface in &mut self.state.layers.surfaces {
             if surface.output.as_ref() == Some(&retired) {
                 surface.output = Some(identity.clone());

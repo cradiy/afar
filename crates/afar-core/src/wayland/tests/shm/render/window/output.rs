@@ -8,18 +8,19 @@ pub(super) fn additional(
     name: &str,
     configuration: OutputConfiguration,
 ) -> smithay::output::WeakOutput {
-    // Runtime desktop admission stays single-output until rendering and policy are connected.
-    let output = server.install_output(
+    assert!(server.publish_output(
         OutputDescription {
             name: name.into(),
             ..OutputDescription::nested()
         },
-        configuration,
-        crate::wayland::output_scale::Scaling::new(configuration.scale),
-        crate::wayland::output_power::OutputPower::new(server.state.output_power.available()),
-    );
-    server.state.refresh_output_configuration();
-    output.downgrade()
+        configuration
+    ));
+    server
+        .outputs()
+        .find(|(output, _)| output.name() == name)
+        .unwrap()
+        .0
+        .downgrade()
 }
 
 #[derive(Debug, PartialEq)]

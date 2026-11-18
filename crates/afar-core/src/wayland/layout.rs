@@ -18,9 +18,9 @@ pub struct LayoutView<'a> {
     output: Option<WeakOutput>,
 }
 
-impl LayoutView<'_> {
+impl<'a> LayoutView<'a> {
     /// Select one live output without changing the seat's operation target.
-    pub fn for_output(&self, identity: &WeakOutput) -> Option<LayoutView<'_>> {
+    pub fn for_output(&self, identity: &WeakOutput) -> Option<LayoutView<'a>> {
         self.server.state.outputs.get(identity)?;
         Some(LayoutView {
             server: self.server,

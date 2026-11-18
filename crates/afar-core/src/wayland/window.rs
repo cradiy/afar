@@ -127,6 +127,10 @@ impl Window {
         })
     }
 
+    pub fn output_identity(&self) -> Option<smithay::output::WeakOutput> {
+        self.output.as_ref().map(smithay::output::Output::downgrade)
+    }
+
     /// Assigned output, including while minimized or not yet placed.
     pub fn output_name(&self) -> Option<String> {
         self.output.as_ref().map(smithay::output::Output::name)

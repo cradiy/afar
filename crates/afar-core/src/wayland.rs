@@ -119,7 +119,7 @@ pub use layout::{LayoutError, LayoutView, WindowPlacement};
 pub use motion::Animations;
 pub use observation::{DesktopChanges, WindowChange};
 pub use operation::{OperationError, OperationOutcome, WindowOperation};
-pub use output::{OutputConfiguration, OutputDescription, OutputModeSet};
+pub use output::{OutputConfiguration, OutputDescription, OutputLayoutId, OutputModeSet};
 pub use output_scale::{OutputScale, OutputScaleError};
 pub use pointer::CursorImage;
 pub use popup::{Popup, PopupId};

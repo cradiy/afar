@@ -15,15 +15,24 @@ impl Scrolling {
         }
         self.refresh(server);
         for (mapping, width) in widths {
+            if !server
+                .window(mapping.id())
+                .is_some_and(|window| self.owns(window))
+            {
+                continue;
+            }
             let (column, _) = self.position(mapping.id()).unwrap();
             self.columns[column].width = Some(ColumnWidth::Proportion(*width));
         }
     }
 
     pub(super) fn refresh(&mut self, server: &WaylandServer) {
+        let output = self.output.clone();
         let live = |mapping: &WindowMapping| {
             server.window(mapping.id()).is_some_and(|window| {
-                window.mapping().as_ref() == Some(mapping) && window.parent().is_none()
+                window.output_identity().as_ref() == Some(&output)
+                    && window.mapping().as_ref() == Some(mapping)
+                    && window.parent().is_none()
             })
         };
         for column in &mut self.columns {
@@ -142,10 +151,9 @@ impl Scrolling {
             .cloned()
             .collect();
         let mut insertion = None;
-        for window in server
-            .mapped_windows()
-            .filter(|window| window.parent().is_none())
-        {
+        for window in server.mapped_windows().filter(|window| {
+            window.output_identity().as_ref() == Some(&output) && window.parent().is_none()
+        }) {
             let mapping = window.mapping().unwrap();
             if present.insert(mapping.clone()) {
                 let index = insertion.unwrap_or_else(|| self.insertion_position(server));
@@ -157,7 +165,11 @@ impl Scrolling {
     }
 
     fn insertion_position(&self, server: &WaylandServer) -> usize {
-        let Some(mut window) = server.keyboard_focus().and_then(|id| server.window(id)) else {
+        let focused = self.focused_mapping(server);
+        let Some(mut window) = focused
+            .as_ref()
+            .and_then(|mapping| server.window(mapping.id()))
+        else {
             return self.columns.len();
         };
         while let Some(parent) = window.parent() {
@@ -318,7 +330,7 @@ impl Scrolling {
             LayoutOperation::CenterColumn => {
                 self.normal_column(server, column)?;
                 layout
-                    .area(server.output_work_area().unwrap())
+                    .area(self.view(server).work_area().unwrap())
                     .ok_or(LayoutError::ConstraintConflict)?;
                 self.centered = Some(Centered {
                     column: self.columns[column].id,
@@ -328,7 +340,7 @@ impl Scrolling {
             LayoutOperation::CycleWidth => {
                 self.normal_column(server, column)?;
                 let area = layout
-                    .area(server.output_work_area().unwrap())
+                    .area(self.view(server).work_area().unwrap())
                     .ok_or(LayoutError::ConstraintConflict)?;
                 let windows: Vec<_> = self
                     .visible(server, column)
@@ -356,7 +368,7 @@ impl Scrolling {
             LayoutOperation::ToggleFullWidth => {
                 self.normal_column(server, column)?;
                 let area = layout
-                    .area(server.output_work_area().unwrap())
+                    .area(self.view(server).work_area().unwrap())
                     .ok_or(LayoutError::ConstraintConflict)?;
                 let windows: Vec<_> = self
                     .visible(server, column)
@@ -471,7 +483,7 @@ impl Scrolling {
         if !server.input_active() {
             return Err(OperationError::Inactive.into());
         }
-        if server.output_work_area().is_none() {
+        if self.view(server).work_area().is_none() {
             return Err(OperationError::NoOutput.into());
         }
         if server.window_interacting() || server.pointer_grabbed() || server.touch_grabbed() {

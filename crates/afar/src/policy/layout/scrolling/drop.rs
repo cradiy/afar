@@ -44,8 +44,8 @@ impl Scrolling {
         layout: Layout,
         movement: &WindowMove,
     ) -> Option<Target> {
-        let area = layout.area(server.output_work_area()?)?.to_f64();
-        let output = server.output_configuration()?.bounds();
+        let area = layout.area(self.view(server).work_area()?)?.to_f64();
+        let output = self.view(server).output_area()?.to_f64();
         let delta = movement.location - movement.start;
         if !output.contains(movement.location)
             || movement.location.y < area.loc.y
@@ -211,7 +211,13 @@ impl Scrolling {
         // A new discrete insertion target gets one speculative plan. Pixel motion
         // within that target reuses the result and never clones layout state.
         let planned = self.stage_drop(server, &source, &target).and_then(|saved| {
-            let result = self.project(&server.layout_view(), layout, server.keyboard_focus(), None);
+            let focused = self.focused_mapping(server);
+            let result = self.project(
+                &self.view(server),
+                layout,
+                focused.as_ref().map(WindowMapping::id),
+                None,
+            );
             self.restore_drop(saved);
             let plan = result?;
             if plan.waiting {

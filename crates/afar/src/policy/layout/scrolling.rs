@@ -1,14 +1,17 @@
 use std::collections::HashMap;
 
 use afar_core::wayland::{WindowLayoutResize, WindowMapping};
+use smithay::output::WeakOutput;
 use smithay::utils::{Logical, Rectangle, Serial, Size};
 
 use super::*;
 
 mod columns;
 mod drop;
+mod outputs;
 mod pan;
 mod sizing;
+pub(super) use outputs::Scrollings;
 
 #[derive(Clone)]
 struct Column {
@@ -53,8 +56,8 @@ struct Centered {
     focus_column: Option<u64>,
 }
 
-#[derive(Default)]
 pub(super) struct Scrolling {
+    output: WeakOutput,
     offset: i64,
     centered: Option<Centered>,
     drop_preview: Option<drop::Preview>,
@@ -88,12 +91,61 @@ pub(super) struct Applied {
 }
 
 impl Scrolling {
+    fn new(output: WeakOutput) -> Self {
+        Self {
+            output,
+            offset: 0,
+            centered: None,
+            drop_preview: None,
+            pan: None,
+            focused: None,
+            configured_width: None,
+            columns: Vec::new(),
+            returns: HashMap::new(),
+            next_column: 0,
+            heights: HashMap::new(),
+            resizing: None,
+        }
+    }
+
+    fn view<'a>(&self, server: &'a WaylandServer) -> LayoutView<'a> {
+        server
+            .layout_view()
+            .for_output(&self.output)
+            .expect("scrolling state belongs to a live output")
+    }
+
+    fn owns(&self, window: &Window) -> bool {
+        window.output_identity().as_ref() == Some(&self.output)
+    }
+
+    fn focused_mapping(&self, server: &WaylandServer) -> Option<WindowMapping> {
+        server
+            .keyboard_focus()
+            .and_then(|id| server.window(id))
+            .filter(|window| self.owns(window))
+            .and_then(Window::mapping)
+            .or_else(|| {
+                self.focused
+                    .as_ref()
+                    .filter(|mapping| {
+                        server.window(mapping.id()).is_some_and(|window| {
+                            self.owns(window)
+                                && !window.is_minimized()
+                                && window.mapping().as_ref() == Some(*mapping)
+                        })
+                    })
+                    .cloned()
+            })
+    }
+
     pub(super) fn clear_center(&mut self) {
         self.centered = None;
     }
 
     fn focused_column(&self, server: &WaylandServer) -> Option<u64> {
-        let mut root = server.keyboard_focus().and_then(|id| server.window(id))?;
+        let focused = self.focused_mapping(server)?;
+        let mut root = server.window(focused.id())?;
         while let Some(parent) = root.parent() {
             root = server.window(parent).unwrap();
         }
@@ -104,7 +156,7 @@ impl Scrolling {
     }
 
     pub(super) fn focus_changed(&self, server: &WaylandServer) -> bool {
-        self.focused != focused_mapping(server)
+        self.focused != self.focused_mapping(server)
     }
 
     pub(super) fn apply(
@@ -123,75 +175,80 @@ impl Scrolling {
         {
             return Err(OperationError::Busy.into());
         }
+        let mut projection = self.prepare(server, layout, request, strict)?;
+        if projection.waiting && (strict || request.is_some()) {
+            return Err(OperationError::Busy.into());
+        }
+        let placements = std::mem::take(&mut projection.placements);
+        let outcome = if let Some(resize) = resize {
+            server.arrange_layout_resize(resize, |_| placements)
+        } else {
+            server.arrange_output_windows(&self.output, |_| placements)
+        }?;
+        let waiting = projection.waiting;
+        self.committed(server, layout, projection, outcome);
+        Ok(Applied { outcome, waiting })
+    }
+
+    fn prepare(
+        &mut self,
+        server: &WaylandServer,
+        layout: Layout,
+        request: Option<(&WindowId, Option<Rectangle<i32, Logical>>)>,
+        strict: bool,
+    ) -> Result<Projection, LayoutError> {
         self.refresh(server);
         if !strict {
             self.normalize(server, layout);
         }
-        let focus = server.keyboard_focus().cloned();
-        let mut projection = None;
-        let mut error = None;
-        let propose =
-            |view: &LayoutView<'_>| match self.project(view, layout, focus.as_ref(), request) {
-                Ok(mut plan) => {
-                    plan.waiting |= defer_mode_transitions(view, &mut plan.placements);
-                    let placements = if plan.waiting && (strict || request.is_some()) {
-                        Vec::new()
-                    } else {
-                        plan.placements
-                    };
-                    projection = Some((plan.offset, plan.waiting, plan.centered));
-                    placements
-                }
-                Err(failure) => {
-                    error = Some(failure);
-                    Vec::new()
-                }
-            };
-        let outcome = if let Some(resize) = resize {
-            server.arrange_layout_resize(resize, propose)
-        } else {
-            server.arrange_windows(propose)
-        }?;
-        if let Some(error) = error {
-            return Err(error);
-        }
+        let focused = self.focused_mapping(server);
+        let view = self.view(server);
+        let mut projection = self.project(
+            &view,
+            layout,
+            focused.as_ref().map(WindowMapping::id),
+            request,
+        )?;
+        projection.waiting |= defer_mode_transitions(&view, &mut projection.placements);
+        Ok(projection)
+    }
+
+    fn committed(
+        &mut self,
+        server: &WaylandServer,
+        layout: Layout,
+        projection: Projection,
+        outcome: OperationOutcome,
+    ) {
         if outcome != OperationOutcome::Unchanged
-            && server
-                .output_work_area()
+            && self
+                .view(server)
+                .work_area()
                 .is_some_and(|area| layout.area(area).is_none())
         {
             log::warn!("No scrolling area remains after padding; windows retained as floating");
         }
-        if let Some((offset, waiting, centered)) = projection {
-            if waiting && (strict || request.is_some()) {
-                return Err(OperationError::Busy.into());
-            }
-            let focused = focused_mapping(server);
-            if focused != self.focused {
-                log::info!(target: "afar::layout", "Scrolling focus={focused:?} viewport_offset={offset}");
-            }
-            self.offset = offset;
-            self.centered = centered;
-            if let Some(focused) = &focused
-                && let Some((column, _)) = self.position(focused.id())
-            {
-                self.columns[column].focused = Some(focused.clone());
-            }
-            self.focused = focused;
-            if self
-                .configured_width
-                .is_some_and(|previous| previous != layout.column_width)
-            {
-                for column in &mut self.columns {
-                    column.width = None;
-                }
-            }
-            self.configured_width = Some(layout.column_width);
+        let focused = self.focused_mapping(server);
+        if focused != self.focused {
+            log::info!(target: "afar::layout", "Scrolling focus={focused:?} viewport_offset={}", projection.offset);
         }
-        Ok(Applied {
-            outcome,
-            waiting: projection.is_some_and(|(_, waiting, _)| waiting),
-        })
+        self.offset = projection.offset;
+        self.centered = projection.centered;
+        if let Some(focused) = &focused
+            && let Some((column, _)) = self.position(focused.id())
+        {
+            self.columns[column].focused = Some(focused.clone());
+        }
+        self.focused = focused;
+        if self
+            .configured_width
+            .is_some_and(|previous| previous != layout.column_width)
+        {
+            for column in &mut self.columns {
+                column.width = None;
+            }
+        }
+        self.configured_width = Some(layout.column_width);
     }
 
     fn project(
@@ -522,10 +579,12 @@ impl Scrolling {
         result.map(|applied| applied.outcome)
     }
 
-    pub(super) fn update_resize(&mut self, server: &mut WaylandServer, layout: Layout) -> bool {
-        let Some(event) = server.take_window_layout_resize() else {
-            return false;
-        };
+    pub(super) fn update_resize(
+        &mut self,
+        server: &mut WaylandServer,
+        layout: Layout,
+        event: WindowLayoutResize,
+    ) -> bool {
         self.refresh(server);
         if self
             .resizing
@@ -606,11 +665,4 @@ impl Scrolling {
             Err(error) => panic!("Invalid scrolling input proposal: {error}"),
         }
     }
-}
-
-fn focused_mapping(server: &WaylandServer) -> Option<WindowMapping> {
-    server
-        .keyboard_focus()
-        .and_then(|id| server.window(id))
-        .and_then(Window::mapping)
 }

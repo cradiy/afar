@@ -6,6 +6,7 @@ mod dropping;
 mod edge_scroll;
 mod floating;
 mod insertion;
+mod outputs;
 mod padding;
 mod widths;
 

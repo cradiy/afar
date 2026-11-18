@@ -65,7 +65,7 @@ pub(super) struct Arrangement {
     order: Vec<WindowMapping>,
     adjustments: resize::Adjustments,
     resize: Option<resize::Session>,
-    scrolling: scrolling::Scrolling,
+    scrolling: scrolling::Scrollings,
 }
 
 impl Arrangement {
@@ -231,7 +231,7 @@ impl Arrangement {
         strict: bool,
     ) -> Progress {
         if layout.selected == LayoutKind::Scrolling {
-            return match self.scrolling.apply(server, layout, None, None, strict) {
+            return match self.scrolling.apply(server, layout, None, strict) {
                 Ok(applied) => {
                     if applied.waiting {
                         Progress::Commit
@@ -270,7 +270,7 @@ impl Arrangement {
         if layout.selected == LayoutKind::Scrolling {
             return self
                 .scrolling
-                .apply(server, layout, Some((target, geometry)), None, false)
+                .apply(server, layout, Some((target, geometry)), false)
                 .map(|applied| applied.outcome);
         }
         self.refresh(server);
