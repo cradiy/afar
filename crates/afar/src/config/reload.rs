@@ -32,7 +32,7 @@ enum Work {
     Read(u64, Option<RuntimeDocument>),
 }
 
-type RuntimeDocument = (Settings, Option<(String, f64)>);
+type RuntimeDocument = (Settings, Vec<(String, f64)>);
 enum Prepared {
     Reload(u64, Preparation),
     ControlReload(u64, Result<Settings, Error>),

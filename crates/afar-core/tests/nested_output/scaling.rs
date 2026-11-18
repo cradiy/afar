@@ -309,9 +309,15 @@ pub(super) fn check(
         let mut source = dispatcher.as_source_mut();
         let server = source.server_mut();
         server
-            .configure_output_scale(Some(afar_core::wayland::OutputScale::new(1.).unwrap()))
+            .configure_output_scales(
+                &[(
+                    server.output_name().unwrap(),
+                    afar_core::wayland::OutputScale::new(1.).unwrap(),
+                )]
+                .into(),
+            )
             .unwrap();
-        server.configure_output_scale(None).unwrap();
+        server.configure_output_scales(&Default::default()).unwrap();
         server.place_window(restore, old_location);
     }
     runtime.output.set_scale(None);

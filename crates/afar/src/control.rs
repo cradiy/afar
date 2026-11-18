@@ -288,9 +288,9 @@ impl Observations {
                 Some("runtime") => Some((
                     policy.shortcut_settings().borrow().clone(),
                     server
-                        .output_name()
-                        .zip(server.output_configuration())
-                        .map(|(name, output)| (name, output.scale)),
+                        .outputs()
+                        .map(|(output, configuration)| (output.name(), configuration.scale))
+                        .collect(),
                 )),
                 _ => {
                     return responder.respond(Err(Failure::new(
@@ -370,10 +370,9 @@ impl Observations {
         use crate::config::reload::Event;
         match event {
             Event::Validate(settings) => {
-                let scale = server
-                    .output_name()
-                    .and_then(|name| settings.output_scales.get(&name).copied());
-                *validation = server.validate_configured_output_scale(scale).err();
+                *validation = server
+                    .validate_configured_output_scales(&settings.output_scales)
+                    .err();
             }
             Event::Requested(candidate) => {
                 self.configuration_requested(candidate, policy, None);

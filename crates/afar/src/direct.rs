@@ -25,6 +25,7 @@ use crate::{Result, cursor::NativeCursor, policy::DesktopPolicy};
 mod bindings;
 mod device;
 mod input;
+mod output_layout;
 mod power;
 mod render;
 mod teardown;
@@ -39,6 +40,8 @@ enum DeviceState {
 
 struct Device {
     probe: DrmProbe,
+    plan: Option<afar_core::backend::CrtcPlan>,
+    order: Vec<smithay::reexports::drm::control::connector::Handle>,
     graphics: Dispatcher<'static, DirectDeviceSource, Session>,
     graphics_token: RegistrationToken,
     discovery_token: RegistrationToken,
@@ -113,8 +116,9 @@ struct Session {
 pub(super) fn run(
     options: crate::startup::SessionOptions,
     path: PathBuf,
-    connector: String,
+    connectors: Vec<String>,
 ) -> Result<()> {
+    let connector = device::ConnectorSelection::new(connectors)?;
     let crate::startup::SessionOptions {
         socket,
         xwayland,
@@ -244,7 +248,10 @@ pub(super) fn run(
                 input.set_configuration(session.policy.input_configuration());
                 input.set_led_state(server.keyboard_leds());
             }
-            server.flush()?;
+            let output = server.take_output_update();
+            if let Err(error) = session.update(server, true, output) {
+                session.fail(error);
+            }
             Ok(())
         },
     );
@@ -264,7 +271,7 @@ pub(super) fn run(
         identity,
         candidate: Some((target.dev_id(), path)),
         presentation_clock: None,
-        connector: device::ConnectorSelection::Requested(connector),
+        connector,
         redraw_ping,
         failed_frame: None,
         cursor: Some(cursor),
@@ -630,6 +637,10 @@ impl Session {
         self.launch_shortcuts()?;
         if commands {
             self.policy.recover_windows(server);
+        }
+        let output = server.take_output_update() || output;
+        if output && self.arrange_outputs(server)? {
+            self.policy.reconcile_windows(server, self.active);
         }
         if output || imported > 0 || commands {
             self.redraw();

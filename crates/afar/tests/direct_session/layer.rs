@@ -18,7 +18,7 @@ pub(super) struct Layers {
     pub timing: Option<wp_commit_timing_manager_v1::WpCommitTimingManagerV1>,
     pub fifo: Option<wp_fifo_manager_v1::WpFifoManagerV1>,
     pub alpha: Option<wp_alpha_modifier_v1::WpAlphaModifierV1>,
-    configures: Vec<(u32, u32, u32)>,
+    pub(super) configures: Vec<(u32, u32, u32)>,
 }
 delegate_noop!(Probe: shell::ZwlrLayerShellV1);
 delegate_noop!(Probe: pixels::WpSinglePixelBufferManagerV1);

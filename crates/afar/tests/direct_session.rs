@@ -78,6 +78,8 @@ mod layer;
 mod layout;
 #[path = "direct_session/maximized_move.rs"]
 mod maximized_move;
+#[path = "direct_session/multi_output.rs"]
+mod multi_output;
 #[path = "direct_session/native_client.rs"]
 mod native_client;
 #[path = "direct_session/navigation.rs"]
@@ -224,6 +226,7 @@ struct Probe {
     idle: idle::Idle,
     power: output_power::Power,
     lock_test: session_lock::LockState,
+    output_heads: HashMap<u32, multi_output::Head>,
     output_mode: Option<(i32, i32)>,
     output_global: Option<u32>,
     output_generation: usize,
@@ -283,10 +286,13 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
     ) {
         if let wl_registry::Event::GlobalRemove { name } = event {
             state.globals.remove(&name);
+            if let Some(head) = state.output_heads.remove(&name) {
+                head.output.release();
+            }
             if state.output_global == Some(name) {
                 state.output_global = None;
                 state.output_mode = None;
-                state.lock_test.output.take().unwrap().release();
+                state.lock_test.output.take().unwrap();
             }
             return;
         }
@@ -364,7 +370,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                 "wl_output" => {
                     state.output_generation += 1;
                     state.output_global = Some(name);
-                    state.lock_test.output = Some(registry.bind(name, 4, qh, ()));
+                    let output: wl_output::WlOutput = registry.bind(name, 4, qh, ());
+                    state.lock_test.output = Some(output.clone());
+                    state
+                        .output_heads
+                        .insert(name, multi_output::Head::new(output));
                 }
                 "wl_compositor" => {
                     assert_eq!(version, 6);
@@ -539,12 +549,18 @@ delegate_noop!(Probe: xdg_activation_v1::XdgActivationV1);
 impl Dispatch<wl_output::WlOutput, ()> for Probe {
     fn event(
         state: &mut Self,
-        _: &wl_output::WlOutput,
+        output: &wl_output::WlOutput,
         event: wl_output::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        state
+            .output_heads
+            .values_mut()
+            .find(|head| head.output == *output)
+            .unwrap()
+            .event(&event);
         if let wl_output::Event::Mode {
             flags: wayland_client::WEnum::Value(flags),
             width,
@@ -888,6 +904,10 @@ fn main() {
         Ok("1"),
         "run only in the isolated virtio GPU/input guest"
     );
+    if std::env::args().nth(1).as_deref() == Some("--multi-output") {
+        multi_output::run();
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--output-owners") {
         output_owners::run();
         return;

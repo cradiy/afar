@@ -1,0 +1,440 @@
+use super::*;
+use afar_control::{Client, Value, json};
+use wayland_protocols_wlr::layer_shell::v1::client::{
+    zwlr_layer_shell_v1 as shell, zwlr_layer_surface_v1 as layer,
+};
+
+pub(super) struct Head {
+    pub output: wl_output::WlOutput,
+    name: String,
+    location: (i32, i32),
+}
+
+impl Head {
+    pub(super) fn new(output: wl_output::WlOutput) -> Self {
+        Self {
+            output,
+            name: String::new(),
+            location: (0, 0),
+        }
+    }
+
+    pub(super) fn event(&mut self, event: &wl_output::Event) {
+        match event {
+            wl_output::Event::Name { name } => self.name.clone_from(name),
+            wl_output::Event::Geometry { x, y, .. } => self.location = (*x, *y),
+            _ => (),
+        }
+    }
+}
+
+fn snapshot(client: &mut Client, predicate: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let state = client.call("state.get", json!({})).unwrap();
+        if predicate(&state) {
+            return state;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "multi-output transition timed out: {state}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn output<'a>(snapshot: &'a Value, name: &str) -> &'a Value {
+    snapshot["outputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|output| output["name"] == name)
+        .unwrap()
+}
+
+fn window(
+    connection: &Connection,
+    queue: &mut EventQueue<Probe>,
+    state: &mut Probe,
+    buffer: &wl_buffer::WlBuffer,
+) -> (
+    wl_surface::WlSurface,
+    xdg_surface::XdgSurface,
+    xdg_toplevel::XdgToplevel,
+) {
+    let qh = queue.handle();
+    let surface = state.compositor.as_ref().unwrap().create_surface(&qh, ());
+    let id = surface.id().protocol_id();
+    let xdg = state
+        .xdg
+        .as_ref()
+        .unwrap()
+        .get_xdg_surface(&surface, &qh, id);
+    let top = xdg.get_toplevel(&qh, ());
+    surface.commit();
+    until(connection, queue, state, |state| {
+        state.configured.contains(&id)
+    });
+    surface.attach(Some(buffer), 0, 0);
+    surface.damage_buffer(0, 0, 64, 64);
+    surface.commit();
+    queue.roundtrip(state).unwrap();
+    (surface, xdg, top)
+}
+
+fn present(
+    connection: &Connection,
+    queue: &mut EventQueue<Probe>,
+    state: &mut Probe,
+    surface: &wl_surface::WlSurface,
+    tag: u32,
+    head: &str,
+) {
+    let qh = queue.handle();
+    surface.damage_buffer(0, 0, 64, 64);
+    state
+        .presentation
+        .as_ref()
+        .unwrap()
+        .feedback(surface, &qh, tag);
+    surface.frame(&qh, ());
+    surface.commit();
+    until(connection, queue, state, |state| {
+        state.presented.contains_key(&tag)
+    });
+    let expected = state
+        .output_heads
+        .values()
+        .find(|output| output.name == head)
+        .unwrap()
+        .output
+        .id()
+        .protocol_id();
+    assert_eq!(
+        state.presentation_outputs[&tag],
+        [expected],
+        "presentation belongs to the wrong CRTC"
+    );
+}
+
+pub(super) fn run() {
+    let executable = std::env::var_os("AFAR_NATIVE_BINARY").unwrap();
+    let duplicate = Command::new(&executable)
+        .args([
+            "--drm-device",
+            "/dev/dri/card0",
+            "--connector",
+            "Virtual-1",
+            "--connector",
+            "Virtual-1",
+        ])
+        .output()
+        .unwrap();
+    assert!(!duplicate.status.success());
+    assert!(
+        String::from_utf8_lossy(&duplicate.stderr)
+            .contains("connector Virtual-1 was requested twice")
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let seat_socket = directory.path().join("seat.sock");
+    let wayland_socket = directory.path().join("wayland.sock");
+    let control_socket = directory.path().join("control.sock");
+    let log = directory.path().join("afar.log");
+    let config = directory.path().join("config.kdl");
+    std::fs::write(&config, "layout { default \"floating\"; }\noutput \"drm-226-0-Virtual-2\" { scale 1.5; }\noutput \"drm-226-0-Virtual-1\" { scale 2; }\n").unwrap();
+    let listener = UnixListener::bind(&seat_socket).unwrap();
+    let broker = thread::spawn(move || broker(listener, Arc::new(AtomicUsize::new(0))));
+    let mut child = ChildGuard(
+        Command::new(executable)
+            .args([
+                "--drm-device",
+                "/dev/dri/card0",
+                "--connector",
+                "Virtual-2",
+                "--connector",
+                "Virtual-1",
+                "--socket",
+            ])
+            .arg(&wayland_socket)
+            .arg("--control-socket")
+            .arg(&control_socket)
+            .arg("--config")
+            .arg(&config)
+            .env("LIBSEAT_BACKEND", "seatd")
+            .env("SEATD_SOCK", &seat_socket)
+            .env("RUST_LOG", "warn,afar=info,afar_core=info")
+            .stdin(Stdio::null())
+            .stderr(Stdio::from(File::create(&log).unwrap()))
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !wayland_socket.exists() || !control_socket.exists() {
+        assert!(
+            Instant::now() < deadline && child.0.try_wait().unwrap().is_none(),
+            "native startup failed: {}",
+            std::fs::read_to_string(&log).unwrap()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut control = Client::connect(&control_socket).unwrap();
+    let first = "drm-226-0-Virtual-2";
+    let second = "drm-226-0-Virtual-1";
+    let initial = snapshot(&mut control, |state| {
+        state["outputs"].as_array().unwrap().len() == 2 && state["active"] == true
+    });
+    assert_eq!(initial["focused_output"], first);
+    assert_eq!(output(&initial, first)["scale"], 1.5);
+    assert_eq!(output(&initial, second)["scale"], 2.);
+    assert_eq!(output(&initial, first)["x"], 0);
+    let first_width =
+        (output(&initial, first)["pixel_width"].as_f64().unwrap() / 1.5).round() as i64;
+    assert_eq!(output(&initial, second)["x"], first_width);
+    let connection =
+        Connection::from_socket(UnixStream::connect(&wayland_socket).unwrap()).unwrap();
+    let mut queue = connection.new_event_queue();
+    let qh = queue.handle();
+    connection.display().get_registry(&qh, ());
+    let mut state = Probe {
+        diagnostic: Some(log.clone()),
+        compositor_pid: Some(child.0.id()),
+        ..Default::default()
+    };
+    until(&connection, &mut queue, &mut state, |state| {
+        state.output_heads.len() == 2
+            && state
+                .output_heads
+                .values()
+                .all(|head| !head.name.is_empty())
+            && state.presentation.is_some()
+    });
+    let mut file = File::from(memfd_create("afar-multi-output", MemfdFlags::CLOEXEC).unwrap());
+    file.write_all(&[0x55; 64 * 64 * 4]).unwrap();
+    let pool = state
+        .shm
+        .as_ref()
+        .unwrap()
+        .create_pool(file.as_fd(), 64 * 64 * 4, &qh, ());
+    let buffer = pool.create_buffer(0, 64, 64, 256, wl_shm::Format::Xrgb8888, &qh, ());
+    let left = window(&connection, &mut queue, &mut state, &buffer);
+    present(&connection, &mut queue, &mut state, &left.0, 1, first);
+
+    // An interactive shell on the second head selects it through the ordinary
+    // layer-shell focus path. A new native window must inherit that output.
+    let panel = state.compositor.as_ref().unwrap().create_surface(&qh, ());
+    let right_head = state
+        .output_heads
+        .values()
+        .find(|head| head.name == second)
+        .unwrap()
+        .output
+        .clone();
+    let role = state.layers.manager.as_ref().unwrap().get_layer_surface(
+        &panel,
+        Some(&right_head),
+        shell::Layer::Top,
+        "afar-multi-output-test".into(),
+        &qh,
+        (),
+    );
+    role.set_size(64, 64);
+    role.set_keyboard_interactivity(layer::KeyboardInteractivity::Exclusive);
+    panel.commit();
+    until(&connection, &mut queue, &mut state, |state| {
+        !state.layers.configures.is_empty()
+    });
+    role.ack_configure(state.layers.configures.last().unwrap().0);
+    panel.attach(Some(&buffer), 0, 0);
+    panel.commit();
+    until(&connection, &mut queue, &mut state, |state| {
+        state.focus == Some(panel.id().protocol_id())
+    });
+    assert_eq!(
+        control.call("state.get", json!({})).unwrap()["focused_output"],
+        second
+    );
+    let right = window(&connection, &mut queue, &mut state, &buffer);
+    role.destroy();
+    panel.destroy();
+    queue.roundtrip(&mut state).unwrap();
+    let windows = control.call("state.get", json!({})).unwrap();
+    let right_id = windows["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|window| window["output"] == second)
+        .unwrap()["id"]
+        .clone();
+    control
+        .call(
+            "command.execute",
+            json!({"action":"window.focus","target":right_id,"args":{}}),
+        )
+        .unwrap();
+    present(&connection, &mut queue, &mut state, &right.0, 2, second);
+    for (surface, tag) in [(&left.0, 3), (&right.0, 4)] {
+        surface.damage_buffer(0, 0, 64, 64);
+        state
+            .presentation
+            .as_ref()
+            .unwrap()
+            .feedback(surface, &qh, tag);
+        surface.commit();
+    }
+    until(&connection, &mut queue, &mut state, |state| {
+        state.presented.contains_key(&3) && state.presented.contains_key(&4)
+    });
+    for (tag, name) in [(3, first), (4, second)] {
+        let head = state
+            .output_heads
+            .values()
+            .find(|head| head.name == name)
+            .unwrap();
+        assert_eq!(
+            state.presentation_outputs[&tag],
+            [head.output.id().protocol_id()]
+        );
+    }
+    control
+        .call("output.set_scale", json!({"name":first,"scale":2.}))
+        .unwrap();
+    let scaled = control.call("state.get", json!({})).unwrap();
+    assert_eq!(scaled["focused_output"], second);
+    let scaled_width =
+        (output(&scaled, first)["pixel_width"].as_f64().unwrap() / 2.).round() as i64;
+    assert_eq!(output(&scaled, second)["x"], scaled_width);
+    queue.roundtrip(&mut state).unwrap();
+    assert_eq!(
+        state
+            .output_heads
+            .values()
+            .find(|head| head.name == second)
+            .unwrap()
+            .location,
+        (scaled_width as i32, 0)
+    );
+    let runtime = control
+        .call("config.get", json!({"source":"runtime"}))
+        .unwrap();
+    let document = runtime["kdl"]
+        .as_str()
+        .unwrap()
+        .parse::<kdl::KdlDocument>()
+        .unwrap();
+    for name in [first, second] {
+        let node = document
+            .nodes()
+            .iter()
+            .find(|node| {
+                node.name().value() == "output"
+                    && node.get(0).and_then(kdl::KdlValue::as_string) == Some(name)
+            })
+            .unwrap();
+        assert_eq!(
+            node.children()
+                .unwrap()
+                .get("scale")
+                .unwrap()
+                .get(0)
+                .unwrap()
+                .as_float(),
+            Some(2.)
+        );
+    }
+
+    for (left_scale, right_scale) in [(1.25, 1.5), (1.5, 2.)] {
+        let source = format!(
+            "layout {{ default \"floating\"; }}\noutput {first:?} {{ scale {left_scale}; }}\noutput {second:?} {{ scale {right_scale}; }}\n"
+        );
+        control
+            .call("config.apply", json!({"kdl":source,"persist":false}))
+            .unwrap();
+        let configured = control.call("state.get", json!({})).unwrap();
+        assert_eq!(output(&configured, first)["scale"], left_scale);
+        assert_eq!(output(&configured, second)["scale"], right_scale);
+        assert_eq!(
+            output(&configured, second)["x"],
+            (output(&configured, first)["pixel_width"].as_f64().unwrap() / left_scale).round()
+                as i64
+        );
+        assert_eq!(configured["focused_output"], second);
+        assert_eq!(configured["focused_window"], right_id);
+    }
+
+    for round in 0..3 {
+        let focus = right.0.id().protocol_id();
+        std::fs::write("/config/vkms/test/connectors/o1/status", b"2\n").unwrap();
+        let removed = snapshot(&mut control, |state| {
+            state["outputs"].as_array().unwrap().len() == 1
+        });
+        assert_eq!(removed["active"], true);
+        assert_eq!(removed["focused_output"], second);
+        assert_eq!(removed["focused_window"], right_id);
+        assert_eq!(output(&removed, second)["x"], 0);
+        present(
+            &connection,
+            &mut queue,
+            &mut state,
+            &right.0,
+            10 + round * 2,
+            second,
+        );
+        assert_eq!(state.focus, Some(focus));
+        assert_eq!(
+            state
+                .output_heads
+                .values()
+                .find(|head| head.name == second)
+                .unwrap()
+                .location,
+            (0, 0)
+        );
+        std::fs::write("/config/vkms/test/connectors/o1/status", b"1\n").unwrap();
+        let restored = snapshot(&mut control, |state| {
+            state["outputs"].as_array().unwrap().len() == 2
+        });
+        assert_eq!(restored["focused_output"], second);
+        assert_eq!(restored["focused_window"], right_id);
+        // A reconnected head uses its configured scale.
+        assert_eq!(output(&restored, first)["scale"], 1.5);
+        assert_eq!(output(&restored, second)["x"], first_width);
+        present(
+            &connection,
+            &mut queue,
+            &mut state,
+            &right.0,
+            11 + round * 2,
+            second,
+        );
+        assert_eq!(state.focus, Some(focus));
+    }
+    for window in [left, right] {
+        window.2.destroy();
+        window.1.destroy();
+        window.0.destroy();
+    }
+    queue.roundtrip(&mut state).unwrap();
+    rustix::process::kill_process(
+        rustix::process::Pid::from_raw(child.0.id() as i32).unwrap(),
+        rustix::process::Signal::TERM,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            assert!(
+                status.success(),
+                "native cleanup failed: {}",
+                std::fs::read_to_string(&log).unwrap()
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "native cleanup timed out");
+        thread::sleep(Duration::from_millis(10));
+    }
+    broker.join().unwrap();
+    assert!(!wayland_socket.exists() && !control_socket.exists());
+    println!(
+        "PASS: native dual-head startup follows connector order, presents both CRTCs, reflows scaled heads and preserves survivor focus through three hotplug cycles"
+    );
+}

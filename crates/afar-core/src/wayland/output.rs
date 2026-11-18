@@ -412,6 +412,28 @@ impl WaylandServer {
         true
     }
 
+    /// Move a batch of live outputs without changing their scale provenance.
+    /// The owner supplies registered identities on the same event-loop turn.
+    pub fn place_outputs(&mut self, positions: &[(WeakOutput, Point<i32, Logical>)]) -> bool {
+        let mut changed = false;
+        for (identity, location) in positions {
+            let mut configuration = self
+                .state
+                .outputs
+                .get(identity)
+                .expect("placement target is registered")
+                .configuration;
+            configuration.location = *location;
+            changed |= self
+                .state
+                .stage_output_configuration(identity, configuration);
+        }
+        if changed {
+            self.state.refresh_output_configuration();
+        }
+        changed
+    }
+
     /// Updates an existing output. A missing output or no-op emits no events.
     /// The owner supplies a positive mode and finite positive isotropic scale.
     /// Shutdown is terminal.

@@ -36,15 +36,6 @@ impl Outputs {
         self.focused.as_ref().map(|name| &self.entries[name])
     }
 
-    pub fn focused_mut(&mut self) -> Option<&mut SceneOutput> {
-        let name = self.focused.as_ref()?;
-        Some(
-            self.entries
-                .get_mut(name)
-                .expect("focused output is registered"),
-        )
-    }
-
     pub fn focus(&mut self, identity: &WeakOutput) -> bool {
         if self
             .focused()

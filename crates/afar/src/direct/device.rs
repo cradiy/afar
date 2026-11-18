@@ -1,4 +1,4 @@
-use std::{ffi::OsString, io, path::PathBuf, time::Duration};
+use std::{collections::HashMap, ffi::OsString, io, path::PathBuf, time::Duration};
 
 use rustix::fs::Dev;
 
@@ -13,10 +13,7 @@ use afar_core::{
 use calloop::Dispatcher;
 use smithay::{
     backend::input::InputTime,
-    reexports::{
-        drm::control::{ModeTypeFlags, connector},
-        udev,
-    },
+    reexports::{drm::control::ModeTypeFlags, udev},
     utils::Transform,
 };
 
@@ -24,47 +21,68 @@ use super::{Device, DeviceState, OutputBinding, Session};
 use crate::Result;
 
 pub(super) enum ConnectorSelection {
-    Requested(String),
-    Named(String),
+    Requested(Vec<String>),
+    Named(Vec<String>),
     Single,
 }
 
 impl ConnectorSelection {
-    fn select<'a>(&mut self, snapshot: &'a DrmOutputSnapshot) -> Result<Option<&'a DrmConnector>> {
+    pub(super) fn new(names: Vec<String>) -> io::Result<Self> {
+        for (index, name) in names.iter().enumerate() {
+            if names[..index].contains(name) {
+                return Err(io::Error::other(format!(
+                    "connector {name} was requested twice"
+                )));
+            }
+        }
+        Ok(Self::Requested(names))
+    }
+
+    fn select<'a>(&mut self, snapshot: &'a DrmOutputSnapshot) -> io::Result<Vec<&'a DrmConnector>> {
         match self {
-            Self::Requested(name) => {
-                let connector = snapshot
-                    .connectors()
-                    .iter()
-                    .find(|connector| &connector.name == name)
-                    .ok_or_else(|| {
-                        io::Error::other(format!(
-                            "connector {name} not found; available: {}",
-                            snapshot
-                                .connectors()
-                                .iter()
-                                .map(|connector| connector.name.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ))
-                    })?;
-                // Kernel connector names can change on re-enumeration. Only a
-                // one-port device permits selection without a stable port ID.
-                *self = if snapshot.connectors().len() == 1 {
+            Self::Requested(names) => {
+                let mut selected = Vec::with_capacity(names.len());
+                for name in names.iter() {
+                    selected.push(
+                        snapshot
+                            .connectors()
+                            .iter()
+                            .find(|connector| &connector.name == name)
+                            .ok_or_else(|| {
+                                io::Error::other(format!(
+                                    "connector {name} not found; available: {}",
+                                    snapshot
+                                        .connectors()
+                                        .iter()
+                                        .map(|connector| connector.name.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ))
+                            })?,
+                    );
+                }
+                // Kernel connector names can change when the only connector is
+                // re-enumerated. Multiple explicitly selected heads keep their names.
+                *self = if snapshot.connectors().len() == 1 && names.len() == 1 {
                     Self::Single
                 } else {
-                    Self::Named(name.clone())
+                    Self::Named(std::mem::take(names))
                 };
-                Ok(Some(connector))
+                Ok(selected)
             }
-            Self::Named(name) => Ok(snapshot
-                .connectors()
+            Self::Named(names) => Ok(names
                 .iter()
-                .find(|connector| &connector.name == name)),
+                .filter_map(|name| {
+                    snapshot
+                        .connectors()
+                        .iter()
+                        .find(|connector| &connector.name == name)
+                })
+                .collect()),
             Self::Single => Ok(if snapshot.connectors().len() == 1 {
-                snapshot.connectors().first()
+                snapshot.connectors().iter().collect()
             } else {
-                None
+                Vec::new()
             }),
         }
     }
@@ -153,6 +171,8 @@ impl Session {
             };
         self.device = Some(Device {
             probe: probe.clone(),
+            plan: None,
+            order: Vec::new(),
             graphics,
             graphics_token,
             discovery_token,
@@ -375,64 +395,90 @@ impl Session {
         if selected.state != DeviceState::Connected || &selected.probe != snapshot.probe() {
             return Ok(());
         }
-        let connector = self.connector.select(snapshot)?;
+        let connectors = self.connector.select(snapshot)?;
+        let requested: Vec<_> = connectors
+            .iter()
+            .map(|connector| connector.handle)
+            .collect();
+        let plan = snapshot.plan_crtcs(&requested, selected.plan.as_ref())?;
+        for unavailable in plan.unavailable() {
+            if matches!(
+                unavailable.reason,
+                afar_core::backend::CrtcUnavailableReason::NoCrtc
+            ) {
+                log::warn!(
+                    "DRM connector {:?} has no independent CRTC",
+                    unavailable.connector
+                );
+            }
+        }
         let graphics = selected.graphics.clone();
         let mut graphics = graphics.as_source_mut();
         let device = graphics.device_mut();
-        let port = selected
-            .outputs
-            .iter()
-            .find_map(|(port, output)| output.binding.as_ref().map(|_| *port));
-        let valid = port.is_some_and(|port| {
-            let binding = selected.outputs[&port].binding.as_ref().unwrap();
-            binding.kms.is_some()
-                && connector.is_some_and(|connector| {
-                    connector.handle == port
-                        && connector.state == connector::State::Connected
-                        && device
-                            .kms()
-                            .output(binding.kms.as_ref().unwrap())
-                            .is_some_and(|output| connector.modes.contains(&output.pending_mode))
-                })
-        });
         let source = self.wayland.clone();
         let mut source = source.as_source_mut();
         let server = source.server_mut();
-        let connected = connector.filter(|connector| {
-            connector.state == connector::State::Connected && !connector.modes.is_empty()
-        });
-        let mut previous = if !valid {
-            port.map(|port| {
-                let output = selected.outputs.get_mut(&port).unwrap();
-                if let Some(token) = output.cursor_timer.take() {
-                    self.handle.remove(token);
-                }
-                output.binding.take().unwrap()
-            })
-        } else {
-            None
-        };
-        if let Some(binding) = &mut previous {
-            if connected.is_none() {
-                server.set_input_active(false);
-                self.active = false;
+        let mut previous = HashMap::new();
+        // Retire every invalid mapping before admitting replacements: a single
+        // connector change can require exchanging CRTCs between multiple heads.
+        for (port, output) in &mut selected.outputs {
+            let Some(binding) = &output.binding else {
+                continue;
+            };
+            let connector = connectors
+                .iter()
+                .find(|connector| connector.handle == *port);
+            let assignment = plan
+                .assignments()
+                .iter()
+                .find(|assignment| assignment.connector == *port);
+            let valid = connector
+                .zip(assignment)
+                .is_some_and(|(connector, assignment)| {
+                    binding
+                        .kms
+                        .as_ref()
+                        .and_then(|id| device.kms().output(id))
+                        .is_some_and(|output| {
+                            output.crtc == assignment.crtc
+                                && connector.modes.contains(&output.pending_mode)
+                        })
+                });
+            if valid {
+                continue;
+            }
+            if let Some(token) = output.cursor_timer.take() {
+                self.handle.remove(token);
+            }
+            let mut binding = output.binding.take().unwrap();
+            let retained = assignment.is_some();
+            if !retained {
                 server.remove_output(&binding.identity);
             }
             if let Some(id) = binding.kms.take() {
                 device.remove_output(&id)?;
             }
-            if connected.is_none() {
+            if retained {
+                previous.insert(*port, binding);
+            } else {
                 server.confirm_removed_output_lock(&binding.identity);
             }
         }
-        if let Some(connector) = connected {
-            if !valid && self.seat.is_active() && device.kms().is_active() {
+        for connector in &connectors {
+            if !plan
+                .assignments()
+                .iter()
+                .any(|assignment| assignment.connector == connector.handle)
+            {
+                continue;
+            }
+            let output = selected.outputs.entry(connector.handle).or_default();
+            if output.binding.is_none() && self.seat.is_active() && device.kms().is_active() {
                 let mode = *connector
                     .modes
                     .iter()
                     .find(|mode| mode.mode_type().contains(ModeTypeFlags::PREFERRED))
                     .unwrap_or(&connector.modes[0]);
-                let plan = snapshot.plan_crtcs(&[connector.handle], None)?;
                 let geometry = OutputGeometry {
                     size: (i32::from(mode.size().0), i32::from(mode.size().1)).into(),
                     scale: 1.0.into(),
@@ -447,11 +493,20 @@ impl Session {
                     scale: 1.,
                     location: (0, 0).into(),
                 };
-                if let Some(previous) = &previous {
+                if let Some(previous) = previous.remove(&connector.handle) {
+                    let location = server
+                        .outputs()
+                        .find(|(output, _)| *output == &previous.identity)
+                        .unwrap()
+                        .1
+                        .location;
                     assert!(server.replace_output(
                         &previous.identity,
                         description.clone(),
-                        configuration
+                        OutputConfiguration {
+                            location,
+                            ..configuration
+                        }
                     ));
                 } else {
                     server.publish_output(description.clone(), configuration);
@@ -462,16 +517,13 @@ impl Session {
                         (output.name() == description.name).then(|| output.downgrade())
                     })
                     .expect("configured output is published");
-                let output = selected.outputs.entry(connector.handle).or_default();
                 output.render_waiting |= output.flight.is_some();
                 output.binding = Some(OutputBinding {
                     kms: Some(id),
                     description,
                     identity,
                 });
-            } else if valid {
-                let output = selected.outputs.get_mut(&connector.handle).unwrap();
-                let binding = output.binding.as_mut().unwrap();
+            } else if let Some(binding) = &mut output.binding {
                 let (current, mode) = device
                     .kms()
                     .describe_output(snapshot, binding.kms.as_ref().unwrap())?;
@@ -479,6 +531,12 @@ impl Session {
                     if let Some(token) = output.cursor_timer.take() {
                         self.handle.remove(token);
                     }
+                    let location = server
+                        .outputs()
+                        .find(|(output, _)| *output == &binding.identity)
+                        .unwrap()
+                        .1
+                        .location;
                     assert!(server.replace_output(
                         &binding.identity,
                         current.clone(),
@@ -486,7 +544,7 @@ impl Session {
                             size: mode.size,
                             refresh_millihertz: mode.refresh,
                             scale: 1.,
-                            location: (0, 0).into(),
+                            location,
                         }
                     ));
                     binding.identity = server
@@ -498,24 +556,26 @@ impl Session {
                     binding.description = current;
                     output.render_waiting |= output.flight.is_some();
                 }
-            } else if let Some(previous) = previous {
-                selected.outputs.get_mut(&port.unwrap()).unwrap().binding = Some(previous);
+            } else {
+                output.binding = previous.remove(&connector.handle);
             }
-            if let Some(binding) = selected
-                .outputs
-                .get(&connector.handle)
-                .and_then(|output| output.binding.as_ref())
+            if let Some(binding) = &output.binding
                 && let Some(id) = &binding.kms
                 && let Err(error) = device.enable_gamma_control(id, server)
             {
                 log::warn!("Output gamma control unavailable: {error}");
             }
         }
+        selected.order = requested;
+        if self.seat.is_active() && device.kms().is_active() {
+            selected.plan = Some(plan);
+        }
         selected
             .outputs
             .retain(|_, output| output.binding.is_some() || output.flight.is_some());
         drop(graphics);
-        self.policy.configure_output_scale(server)?;
+        self.policy.configure_output_scales(server)?;
+        self.arrange_outputs(server)?;
         self.activate_input(server);
         if server.output_configuration().is_some() {
             self.launcher.as_source_mut().ready()?;

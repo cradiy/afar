@@ -1,6 +1,72 @@
 use super::*;
 use afar_core::wayland::{OutputConfiguration, OutputDescription};
 
+#[test]
+fn configured_scales_validate_all_heads_atomically_and_runtime_export_includes_unfocused_heads() {
+    let mut harness = Harness::new();
+    output(&mut harness.owner.server, (1000, 600), 1.);
+    let first = harness.owner.server.output_name().unwrap();
+    harness.owner.server.publish_output(
+        OutputDescription {
+            name: "DP-1".into(),
+            ..OutputDescription::nested()
+        },
+        OutputConfiguration {
+            size: (8, 8).into(),
+            scale: 1.,
+            location: (1000, 0).into(),
+            refresh_millihertz: 60_000,
+        },
+    );
+    let before = harness.owner.policy.configuration_revision();
+    let file_before = std::fs::read(&harness.path).unwrap();
+    let rejected = format!("output {first:?} {{ scale 2; }}\noutput \"DP-1\" {{ scale 10; }}\n");
+    harness.run(move |socket| {
+        let mut client = ControlClient::connect(&socket).unwrap();
+        assert!(matches!(client.call("config.apply", json!({"kdl":rejected,"persist":true})), Err(ClientError::Server(error)) if error.code == "invalid_config"));
+    });
+    assert_eq!(harness.owner.policy.configuration_revision(), before);
+    assert_eq!(
+        std::fs::read(&harness.path).unwrap(),
+        file_before,
+        "invalid scale on an unfocused head was persisted"
+    );
+    assert!(
+        harness
+            .owner
+            .server
+            .outputs()
+            .all(|(_, configuration)| configuration.scale == 1.)
+    );
+    let valid = format!("output {first:?} {{ scale 2; }}\noutput \"DP-1\" {{ scale 2; }}\n");
+    let applied = harness.run(move |socket| {
+        let mut client = ControlClient::connect(&socket).unwrap();
+        client
+            .call("config.apply", json!({"kdl":valid,"persist":false}))
+            .unwrap()
+    });
+    assert_eq!(applied["outcome"], "applied");
+    assert_eq!(harness.owner.server.output_name(), Some(first.clone()));
+    harness
+        .owner
+        .server
+        .set_output_scale("DP-1", afar_core::wayland::OutputScale::new(1.5).unwrap())
+        .unwrap();
+    let runtime = harness.run(move |socket| {
+        let mut client = ControlClient::connect(&socket).unwrap();
+        client
+            .call("config.get", json!({"source":"runtime"}))
+            .unwrap()
+    });
+    let exported = Settings::parse(
+        std::path::Path::new("runtime.kdl"),
+        runtime["kdl"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(exported.output_scales[&first].value(), 2.);
+    assert_eq!(exported.output_scales["DP-1"].value(), 1.5);
+}
+
 fn reconstruct(client: &mut ControlClient, projection: &mut Value) {
     let snapshot = client
         .call_with_events("state.get", json!({}), |event| {

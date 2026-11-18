@@ -567,7 +567,7 @@ fn scale_ipc_and_reload_share_output_state_and_preserve_only_unchanged_overrides
     harness
         .owner
         .policy
-        .configure_output_scale(&mut harness.owner.server)
+        .configure_output_scales(&mut harness.owner.server)
         .unwrap();
     assert_eq!(
         harness.owner.server.output_configuration().unwrap().scale,

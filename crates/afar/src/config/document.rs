@@ -21,25 +21,27 @@ impl PartialEq for Settings {
 }
 
 impl Settings {
-    pub fn document(&self, output: Option<(String, f64)>) -> String {
-        let Some((name, scale)) = output else {
+    pub fn document(&self, outputs: Vec<(String, f64)>) -> String {
+        if outputs.is_empty() {
             return self.source.to_string();
-        };
+        }
         let mut document = self.source.parse::<KdlDocument>().expect("validated KDL");
-        let mut node = KdlNode::new("output");
-        node.push(name.clone());
-        let mut children = KdlDocument::new();
-        let mut value = KdlNode::new("scale");
-        value.push(scale);
-        children.nodes_mut().push(value);
-        node.set_children(children);
-        if let Some(existing) = document.nodes_mut().iter_mut().find(|node| {
-            node.name().value() == "output"
-                && node.get(0).and_then(super::KdlValue::as_string) == Some(&name)
-        }) {
-            *existing = node;
-        } else {
-            document.nodes_mut().push(node);
+        for (name, scale) in outputs {
+            let mut node = KdlNode::new("output");
+            node.push(name.clone());
+            let mut children = KdlDocument::new();
+            let mut value = KdlNode::new("scale");
+            value.push(scale);
+            children.nodes_mut().push(value);
+            node.set_children(children);
+            if let Some(existing) = document.nodes_mut().iter_mut().find(|node| {
+                node.name().value() == "output"
+                    && node.get(0).and_then(super::KdlValue::as_string) == Some(&name)
+            }) {
+                *existing = node;
+            } else {
+                document.nodes_mut().push(node);
+            }
         }
         document.autoformat();
         document.to_string()

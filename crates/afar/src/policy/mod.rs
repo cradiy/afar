@@ -124,19 +124,16 @@ impl DesktopPolicy {
             spawns: Default::default(),
         };
         policy
-            .configure_output_scale(server)
+            .configure_output_scales(server)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         Ok(policy)
     }
 
-    pub fn configure_output_scale(
+    pub fn configure_output_scales(
         &self,
         server: &mut WaylandServer,
     ) -> Result<bool, afar_core::wayland::OutputScaleError> {
-        let scale = server
-            .output_name()
-            .and_then(|name| self.settings.borrow().output_scales.get(&name).copied());
-        server.configure_output_scale(scale)
+        server.configure_output_scales(&self.settings.borrow().output_scales)
     }
 
     pub fn take_configuration_rejection(&self) -> Option<afar_core::wayland::OutputScaleError> {
@@ -192,10 +189,7 @@ impl DesktopPolicy {
             self.settings.borrow_mut().update_source(&settings);
             return Ok(false);
         }
-        let output_scale = server
-            .output_name()
-            .and_then(|name| settings.output_scales.get(&name).copied());
-        if let Err(error) = server.validate_configured_output_scale(output_scale) {
+        if let Err(error) = server.validate_configured_output_scales(&settings.output_scales) {
             let message = format!("Output scale configuration rejected: {error}");
             log::warn!("{message}");
             *self.configuration_rejection.borrow_mut() = Some(error);
@@ -220,7 +214,7 @@ impl DesktopPolicy {
             }
         }
         server
-            .configure_output_scale(output_scale)
+            .configure_output_scales(&settings.output_scales)
             .expect("scale was validated against the unchanged output");
         self.shortcuts.reconfigure(server)?;
         server.configure_keyboard(

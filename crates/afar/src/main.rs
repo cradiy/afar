@@ -39,9 +39,9 @@ struct Arguments {
     #[arg(long, requires = "connector")]
     drm_device: Option<PathBuf>,
 
-    /// DRM connector name for the standalone session
+    /// DRM connector to enable; repeat in left-to-right desktop order
     #[arg(long, requires = "drm_device")]
-    connector: Option<String>,
+    connector: Vec<String>,
 
     /// Absolute path of the Wayland listening socket
     #[arg(long)]
@@ -106,8 +106,8 @@ fn run(arguments: Arguments) -> Result<()> {
         control,
     };
     match (arguments.drm_device, arguments.connector) {
-        (Some(device), Some(connector)) => direct::run(options, device, connector),
-        (None, None) => session::run(options),
+        (Some(device), connectors) => direct::run(options, device, connectors),
+        (None, connectors) if connectors.is_empty() => session::run(options),
         _ => unreachable!("clap requires the DRM device and connector together"),
     }
 }

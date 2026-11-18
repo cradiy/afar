@@ -117,7 +117,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
             location: (0, 0).into(),
         },
     );
-    policy.configure_output_scale(source.server_mut())?;
+    policy.configure_output_scales(source.server_mut())?;
     let capture_cursor = match crate::cursor::NativeCursor::load() {
         Ok(cursor) => match output.enable_screencopy(source.server_mut()) {
             Ok(()) => Some(cursor),

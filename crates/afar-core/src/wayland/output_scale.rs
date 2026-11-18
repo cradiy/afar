@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 use smithay::utils::{Physical, Size};
 
@@ -98,34 +98,49 @@ impl Scaling {
 }
 
 impl WaylandServer {
-    pub fn validate_configured_output_scale(
+    pub fn validate_configured_output_scales(
         &self,
-        scale: Option<OutputScale>,
+        scales: &BTreeMap<String, OutputScale>,
     ) -> Result<(), OutputScaleError> {
-        if let Some(output) = self.state.outputs.focused() {
+        for output in self.state.outputs.iter() {
             output
                 .scaling
-                .configured(scale)
+                .configured(scales.get(&output.output.name()).copied())
                 .validate(output.configuration.size)?;
         }
         Ok(())
     }
 
-    /// A changed configuration retires the runtime override; an unchanged
-    /// configured value preserves it, including across unrelated reloads.
-    pub fn configure_output_scale(
+    /// Validate all heads before applying any. A changed configured value
+    /// retires that head's runtime override; unchanged values preserve it.
+    pub fn configure_output_scales(
         &mut self,
-        scale: Option<OutputScale>,
+        scales: &BTreeMap<String, OutputScale>,
     ) -> Result<bool, OutputScaleError> {
-        let Some(output) = self.state.outputs.focused_mut() else {
-            return Ok(false);
-        };
-        let next = output.scaling.configured(scale);
-        next.validate(output.configuration.size)?;
-        output.scaling = next;
-        let value = next.value();
-        let identity = output.output.downgrade();
-        Ok(self.state.apply_output_scale(&identity, value))
+        self.validate_configured_output_scales(scales)?;
+        let next: Vec<_> = self
+            .state
+            .outputs
+            .iter_mut()
+            .map(|output| {
+                output.scaling = output
+                    .scaling
+                    .configured(scales.get(&output.output.name()).copied());
+                let mut configuration = output.configuration;
+                configuration.scale = output.scaling.value();
+                (output.output.downgrade(), configuration)
+            })
+            .collect();
+        let mut changed = false;
+        for (identity, configuration) in next {
+            changed |= self
+                .state
+                .stage_output_configuration(&identity, configuration);
+        }
+        if changed {
+            self.state.refresh_output_configuration();
+        }
+        Ok(changed)
     }
 
     pub fn set_output_scale(
@@ -180,11 +195,5 @@ impl State {
         if changed {
             self.refresh_output_configuration();
         }
-    }
-
-    fn apply_output_scale(&mut self, identity: &smithay::output::WeakOutput, scale: f64) -> bool {
-        let mut configuration = self.outputs.get(identity).unwrap().configuration;
-        configuration.scale = scale;
-        self.configure_output_effective(identity, configuration)
     }
 }
