@@ -117,44 +117,50 @@ fn present(
     );
 }
 
-pub(super) fn run() {
+pub(super) fn run(automatic: bool) {
     let executable = std::env::var_os("AFAR_NATIVE_BINARY").unwrap();
-    let duplicate = Command::new(&executable)
-        .args([
-            "--drm-device",
-            "/dev/dri/card0",
-            "--connector",
-            "Virtual-1",
-            "--connector",
-            "Virtual-1",
-        ])
-        .output()
-        .unwrap();
-    assert!(!duplicate.status.success());
-    assert!(
-        String::from_utf8_lossy(&duplicate.stderr)
-            .contains("connector Virtual-1 was requested twice")
-    );
+    if automatic {
+        std::fs::write("/config/vkms/test/connectors/o1/status", b"2\n").unwrap();
+    } else {
+        let duplicate = Command::new(&executable)
+            .args([
+                "--drm-device",
+                "/dev/dri/card0",
+                "--connector",
+                "Virtual-1",
+                "--connector",
+                "Virtual-1",
+            ])
+            .output()
+            .unwrap();
+        assert!(!duplicate.status.success());
+        assert!(
+            String::from_utf8_lossy(&duplicate.stderr)
+                .contains("connector Virtual-1 was requested twice")
+        );
+    }
     let directory = tempfile::tempdir().unwrap();
     let seat_socket = directory.path().join("seat.sock");
     let wayland_socket = directory.path().join("wayland.sock");
     let control_socket = directory.path().join("control.sock");
     let log = directory.path().join("afar.log");
     let config = directory.path().join("config.kdl");
-    std::fs::write(&config, "layout { default \"floating\"; }\noutput \"drm-226-0-Virtual-2\" { scale 1.5; }\noutput \"drm-226-0-Virtual-1\" { scale 2; }\n").unwrap();
+    let (first, second, first_port) = if automatic {
+        ("drm-226-0-Virtual-1", "drm-226-0-Virtual-2", "o0")
+    } else {
+        ("drm-226-0-Virtual-2", "drm-226-0-Virtual-1", "o1")
+    };
+    std::fs::write(&config, format!("layout {{ default \"floating\"; }}\noutput {first:?} {{ scale 1.5; }}\noutput {second:?} {{ scale 2; }}\n")).unwrap();
     let listener = UnixListener::bind(&seat_socket).unwrap();
     let broker = thread::spawn(move || broker(listener, Arc::new(AtomicUsize::new(0))));
+    let mut command = Command::new(executable);
+    command.args(["--drm-device", "/dev/dri/card0"]);
+    if !automatic {
+        command.args(["--connector", "Virtual-2", "--connector", "Virtual-1"]);
+    }
     let mut child = ChildGuard(
-        Command::new(executable)
-            .args([
-                "--drm-device",
-                "/dev/dri/card0",
-                "--connector",
-                "Virtual-2",
-                "--connector",
-                "Virtual-1",
-                "--socket",
-            ])
+        command
+            .arg("--socket")
             .arg(&wayland_socket)
             .arg("--control-socket")
             .arg(&control_socket)
@@ -178,18 +184,15 @@ pub(super) fn run() {
         thread::sleep(Duration::from_millis(10));
     }
     let mut control = Client::connect(&control_socket).unwrap();
-    let first = "drm-226-0-Virtual-2";
-    let second = "drm-226-0-Virtual-1";
+    let initial_count = if automatic { 1 } else { 2 };
     let initial = snapshot(&mut control, |state| {
-        state["outputs"].as_array().unwrap().len() == 2 && state["active"] == true
+        state["outputs"].as_array().unwrap().len() == initial_count && state["active"] == true
     });
     assert_eq!(initial["focused_output"], first);
     assert_eq!(output(&initial, first)["scale"], 1.5);
-    assert_eq!(output(&initial, second)["scale"], 2.);
     assert_eq!(output(&initial, first)["x"], 0);
     let first_width =
         (output(&initial, first)["pixel_width"].as_f64().unwrap() / 1.5).round() as i64;
-    assert_eq!(output(&initial, second)["x"], first_width);
     let connection =
         Connection::from_socket(UnixStream::connect(&wayland_socket).unwrap()).unwrap();
     let mut queue = connection.new_event_queue();
@@ -201,7 +204,7 @@ pub(super) fn run() {
         ..Default::default()
     };
     until(&connection, &mut queue, &mut state, |state| {
-        state.output_heads.len() == 2
+        state.output_heads.len() == initial_count
             && state
                 .output_heads
                 .values()
@@ -218,6 +221,34 @@ pub(super) fn run() {
     let buffer = pool.create_buffer(0, 64, 64, 256, wl_shm::Format::Xrgb8888, &qh, ());
     let left = window(&connection, &mut queue, &mut state, &buffer);
     present(&connection, &mut queue, &mut state, &left.0, 1, first);
+
+    let connected = if automatic {
+        let before = control.call("state.get", json!({})).unwrap();
+        let original = state.output_heads.values().next().unwrap().output.clone();
+        let focus = state.focus;
+        std::fs::write("/config/vkms/test/connectors/o1/status", b"1\n").unwrap();
+        let connected = snapshot(&mut control, |state| {
+            state["outputs"].as_array().unwrap().len() == 2
+        });
+        assert_eq!(connected["focused_output"], first);
+        assert_eq!(connected["focused_window"], before["focused_window"]);
+        until(&connection, &mut queue, &mut state, |state| {
+            state.output_heads.values().any(|head| head.name == second)
+        });
+        assert!(
+            state
+                .output_heads
+                .values()
+                .any(|head| head.output == original)
+        );
+        present(&connection, &mut queue, &mut state, &left.0, 5, first);
+        assert_eq!(state.focus, focus);
+        connected
+    } else {
+        initial
+    };
+    assert_eq!(output(&connected, second)["scale"], 2.);
+    assert_eq!(output(&connected, second)["x"], first_width);
 
     // An interactive shell on the second head selects it through the ordinary
     // layer-shell focus path. A new native window must inherit that output.
@@ -361,9 +392,10 @@ pub(super) fn run() {
         assert_eq!(configured["focused_window"], right_id);
     }
 
+    let status_path = format!("/config/vkms/test/connectors/{first_port}/status");
     for round in 0..3 {
         let focus = right.0.id().protocol_id();
-        std::fs::write("/config/vkms/test/connectors/o1/status", b"2\n").unwrap();
+        std::fs::write(&status_path, b"2\n").unwrap();
         let removed = snapshot(&mut control, |state| {
             state["outputs"].as_array().unwrap().len() == 1
         });
@@ -389,7 +421,7 @@ pub(super) fn run() {
                 .location,
             (0, 0)
         );
-        std::fs::write("/config/vkms/test/connectors/o1/status", b"1\n").unwrap();
+        std::fs::write(&status_path, b"1\n").unwrap();
         let restored = snapshot(&mut control, |state| {
             state["outputs"].as_array().unwrap().len() == 2
         });
@@ -434,7 +466,13 @@ pub(super) fn run() {
     }
     broker.join().unwrap();
     assert!(!wayland_socket.exists() && !control_socket.exists());
-    println!(
-        "PASS: native dual-head startup follows connector order, presents both CRTCs, reflows scaled heads and preserves survivor focus through three hotplug cycles"
-    );
+    if automatic {
+        println!(
+            "PASS: native automatic output discovery admits a second head in the running session, presents both CRTCs and preserves survivor focus through three hotplug cycles"
+        );
+    } else {
+        println!(
+            "PASS: native dual-head startup follows connector order, presents both CRTCs, reflows scaled heads and preserves survivor focus through three hotplug cycles"
+        );
+    }
 }

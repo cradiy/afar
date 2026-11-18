@@ -21,6 +21,7 @@ use super::{Device, DeviceState, OutputBinding, Session};
 use crate::Result;
 
 pub(super) enum ConnectorSelection {
+    Automatic,
     Requested(Vec<String>),
     Named(Vec<String>),
     Single,
@@ -28,6 +29,9 @@ pub(super) enum ConnectorSelection {
 
 impl ConnectorSelection {
     pub(super) fn new(names: Vec<String>) -> io::Result<Self> {
+        if names.is_empty() {
+            return Ok(Self::Automatic);
+        }
         for (index, name) in names.iter().enumerate() {
             if names[..index].contains(name) {
                 return Err(io::Error::other(format!(
@@ -40,6 +44,7 @@ impl ConnectorSelection {
 
     fn select<'a>(&mut self, snapshot: &'a DrmOutputSnapshot) -> io::Result<Vec<&'a DrmConnector>> {
         match self {
+            Self::Automatic => Ok(snapshot.connectors().iter().collect()),
             Self::Requested(names) => {
                 let mut selected = Vec::with_capacity(names.len());
                 for name in names.iter() {
@@ -400,7 +405,18 @@ impl Session {
             .iter()
             .map(|connector| connector.handle)
             .collect();
-        let plan = snapshot.plan_crtcs(&requested, selected.plan.as_ref())?;
+        let mut priority = requested.clone();
+        if matches!(self.connector, ConnectorSelection::Automatic) {
+            // A newly connected head must not displace a working one when
+            // the device cannot drive both independently.
+            priority.sort_by_key(|port| {
+                !selected
+                    .outputs
+                    .get(port)
+                    .is_some_and(|output| output.binding.is_some())
+            });
+        }
+        let plan = snapshot.plan_crtcs(&priority, selected.plan.as_ref())?;
         for unavailable in plan.unavailable() {
             if matches!(
                 unavailable.reason,

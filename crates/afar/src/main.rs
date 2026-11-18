@@ -36,10 +36,10 @@ struct Arguments {
     print_default_config: bool,
 
     /// Primary DRM device for a standalone session
-    #[arg(long, requires = "connector")]
+    #[arg(long)]
     drm_device: Option<PathBuf>,
 
-    /// DRM connector to enable; repeat in left-to-right desktop order
+    /// Restrict DRM outputs to these connectors in left-to-right order
     #[arg(long, requires = "drm_device")]
     connector: Vec<String>,
 
@@ -105,10 +105,9 @@ fn run(arguments: Arguments) -> Result<()> {
         configuration,
         control,
     };
-    match (arguments.drm_device, arguments.connector) {
-        (Some(device), connectors) => direct::run(options, device, connectors),
-        (None, connectors) if connectors.is_empty() => session::run(options),
-        _ => unreachable!("clap requires the DRM device and connector together"),
+    match arguments.drm_device {
+        Some(device) => direct::run(options, device, arguments.connector),
+        None => session::run(options),
     }
 }
 

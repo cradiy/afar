@@ -904,8 +904,10 @@ fn main() {
         Ok("1"),
         "run only in the isolated virtio GPU/input guest"
     );
-    if std::env::args().nth(1).as_deref() == Some("--multi-output") {
-        multi_output::run();
+    if let Some(mode @ ("--multi-output" | "--automatic-outputs")) =
+        std::env::args().nth(1).as_deref()
+    {
+        multi_output::run(mode == "--automatic-outputs");
         return;
     }
     if std::env::args().nth(1).as_deref() == Some("--output-owners") {
