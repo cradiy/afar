@@ -20,13 +20,15 @@ fn reconstruct(client: &mut ControlClient, projection: &mut Value) {
                         projection["focused_window"] = change["focused_window"].clone()
                     }
                     "window.upsert" => {
-                        let window = projection["windows"]
-                            .as_array_mut()
-                            .unwrap()
+                        let windows = projection["windows"].as_array_mut().unwrap();
+                        if let Some(window) = windows
                             .iter_mut()
                             .find(|window| window["id"] == change["window"]["id"])
-                            .unwrap();
-                        *window = change["window"].clone();
+                        {
+                            *window = change["window"].clone();
+                        } else {
+                            windows.push(change["window"].clone());
+                        }
                     }
                     "order.changed" => {
                         let windows = projection["windows"].as_array().unwrap();
@@ -129,4 +131,78 @@ fn output_lifecycle_subscriptions_reconstruct_window_assignment_and_operation_ta
             (client, projection)
         });
     }
+}
+
+#[test]
+fn focus_output_events_and_snapshots_agree_and_new_apps_follow_accepted_focus() {
+    let mut harness = Harness::new();
+    output(&mut harness.owner.server, (1000, 600), 1.);
+    let first = harness.owner.server.output_identity().unwrap();
+    let mut native = Client::new(&mut harness.owner.server);
+    let left = native.window(&mut harness.owner.server, (100, 80));
+    let second = crate::policy::tests::output_layout::second(&mut harness.owner.server);
+    harness.owner.server.select_output(&second);
+    let right = native.window(&mut harness.owner.server, (100, 80));
+    harness
+        .owner
+        .policy
+        .reconcile_windows(&mut harness.owner.server, true);
+    let (mut client, mut projection) = harness.run(|socket| {
+        let mut client = ControlClient::connect(&socket).unwrap();
+        let snapshot = client.subscribe().unwrap();
+        (client, snapshot)
+    });
+    assert_eq!(projection["focused_output"], "DP-1");
+    for (target, name) in [(&left.id, "afar-nested-0"), (&right.id, "DP-1")] {
+        assert!(harness.owner.server.set_keyboard_focus(Some(target)));
+        (client, projection) = harness.run(move |_| {
+            reconstruct(&mut client, &mut projection);
+            assert_eq!(projection["focused_output"], name);
+            (client, projection)
+        });
+    }
+    let created = native.window(&mut harness.owner.server, (120, 90));
+    let handle = format!(
+        "w{}",
+        harness
+            .owner
+            .server
+            .window(&created.id)
+            .unwrap()
+            .mapping_order()
+            .unwrap()
+    );
+    harness
+        .owner
+        .policy
+        .reconcile_windows(&mut harness.owner.server, true);
+    (client, projection) = harness.run(move |_| {
+        reconstruct(&mut client, &mut projection);
+        assert_eq!(projection["focused_output"], "DP-1");
+        let window = projection["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|window| window["id"] == handle)
+            .unwrap();
+        assert_eq!(window["output"], "DP-1");
+        assert_eq!(projection["focused_window"], handle);
+        (client, projection)
+    });
+    harness.owner.server.set_keyboard_focus(None);
+    harness.owner.server.set_window_minimized(&left.id, true);
+    assert!(!harness.owner.server.set_keyboard_focus(Some(&left.id)));
+    (client, projection) = harness.run(move |_| {
+        reconstruct(&mut client, &mut projection);
+        assert_eq!(projection["focused_output"], "DP-1");
+        assert!(projection["focused_window"].is_null());
+        (client, projection)
+    });
+    assert!(harness.owner.server.remove_output(&second));
+    harness.run(move |_| {
+        reconstruct(&mut client, &mut projection);
+        assert_eq!(projection["focused_output"], "afar-nested-0");
+        assert!(projection["focused_window"].is_null());
+    });
+    assert_eq!(harness.owner.server.output_identity(), Some(first));
 }

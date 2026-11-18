@@ -23,6 +23,44 @@ fn head(server: &mut WaylandServer, name: &str, x: i32) -> WeakOutput {
     output.downgrade()
 }
 
+#[test]
+fn lock_input_and_rejected_desktop_focus_preserve_the_pre_lock_operation_head() {
+    let mut server = server();
+    let first = server.output_identity().unwrap();
+    let (_left_client, _left, _left_buffer, left_id) = app(&mut server);
+    let second = head(&mut server, "DP-1", 8);
+    server.select_output(&second);
+    let (_right_client, _right, _right_buffer, right_id) = app(&mut server);
+    server.place_window(&right_id, (8, 0).into());
+    server.set_keyboard_focus(Some(&left_id));
+    assert_eq!(server.output_identity(), Some(first.clone()));
+    let mut locker = Locker::new(&mut server);
+    locker.map(&mut server);
+    let _first_image = image(&mut locker, &mut server, 0, 0xff0000ff);
+    for identity in [&first, &second] {
+        let frame = server.capture_lock_frame(identity).unwrap();
+        server.present_lock_frame(frame);
+    }
+    locker.client.sync(&mut server);
+    assert_eq!(locker.log.lock().unwrap().locked, 1);
+    server.pointer_motion((8.5, 0.5).into(), InputTime::now());
+    server.pointer_button(
+        272,
+        smithay::backend::input::ButtonState::Pressed,
+        InputTime::now(),
+    );
+    server.pointer_button(
+        272,
+        smithay::backend::input::ButtonState::Released,
+        InputTime::now(),
+    );
+    assert!(!server.set_keyboard_focus(Some(&right_id)));
+    assert_eq!(server.output_identity(), Some(first.clone()));
+    locker.unlock(&mut server);
+    assert!(!server.session_locked());
+    assert_eq!(server.output_identity(), Some(first));
+}
+
 struct Image {
     surface: wl_surface::WlSurface,
     _role: lock_surface::ExtSessionLockSurfaceV1,

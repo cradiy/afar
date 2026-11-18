@@ -296,3 +296,85 @@ fn retiring_another_output_preserves_layer_popup_focus_and_held_keyboard_input()
     popup.surface.destroy();
     shell.client.sync(&mut server);
 }
+
+#[test]
+fn interactive_layer_and_nested_popups_select_their_head_and_restore_the_app_head() {
+    let mut server = server();
+    let first = server.output_identity().unwrap();
+    let (_application, _native, _image, app_id) = app(&mut server);
+    let configuration = OutputConfiguration {
+        location: (40, 20).into(),
+        ..server.output_configuration().unwrap()
+    };
+    let second = super::super::output::additional(&mut server, "DP-1", configuration);
+    server.select_output(&second);
+    let mut shell = Shell::new(&mut server);
+    let panel = shell.layer(
+        shell::Layer::Top,
+        (0, 2),
+        layer::Anchor::Top | layer::Anchor::Left | layer::Anchor::Right,
+        -1,
+        layer::KeyboardInteractivity::OnDemand,
+    );
+    let _panel_image = panel.map(&mut shell, &mut server, (12, 2), 0xff00ff00);
+    let (_pointer, pointer_events) = pointer::bind(&mut shell.client, &mut server);
+    let (_keyboard, keys) = keyboard::bind(&mut shell.client, &mut server);
+    server.select_output(&first);
+    server.pointer_motion((40.5, 20.5).into(), InputTime::now());
+    assert_eq!(server.output_identity(), Some(first.clone()));
+    server.pointer_button(272, ButtonState::Pressed, InputTime::now());
+    shell.client.sync(&mut server);
+    assert_eq!(server.output_identity(), Some(second.clone()));
+    let serial = pointer::take(&pointer_events)
+        .into_iter()
+        .find_map(|event| match event {
+            pointer::Event::Button(272, wl_pointer::ButtonState::Pressed, serial) => Some(serial),
+            _ => None,
+        })
+        .unwrap();
+    let root = map_popup(&mut shell, &mut server, &panel, None, serial);
+    let child = map_popup(&mut shell, &mut server, &panel, Some(&root.xdg), serial);
+    server.pointer_button(272, ButtonState::Released, InputTime::now());
+    assert_eq!(
+        focus(&server),
+        Some(shell.client.server_surface(&server, &child.surface).id())
+    );
+    assert_eq!(server.output_identity(), Some(second.clone()));
+    keyboard::take(&keys);
+    keyboard::key(&mut server, 1, KeyState::Pressed, 1);
+    keyboard::key(&mut server, 1, KeyState::Released, 2);
+    shell.client.sync(&mut server);
+    assert_eq!(
+        keyboard::take(&keys)
+            .iter()
+            .filter(|event| matches!(event, KeyEvent::Key(1, _, _, _)))
+            .count(),
+        2
+    );
+    panel
+        .role
+        .set_keyboard_interactivity(layer::KeyboardInteractivity::None);
+    panel.surface.commit();
+    shell.client.sync(&mut server);
+    assert_eq!(server.keyboard_focus(), Some(&app_id));
+    assert_eq!(server.output_identity(), Some(first.clone()));
+    panel
+        .role
+        .set_keyboard_interactivity(layer::KeyboardInteractivity::OnDemand);
+    panel.surface.commit();
+    shell.client.sync(&mut server);
+    assert_eq!(
+        focus(&server),
+        Some(shell.client.server_surface(&server, &child.surface).id())
+    );
+    assert_eq!(server.output_identity(), Some(second));
+    child.role.destroy();
+    root.role.destroy();
+    panel
+        .role
+        .set_keyboard_interactivity(layer::KeyboardInteractivity::None);
+    panel.surface.commit();
+    shell.client.sync(&mut server);
+    assert_eq!(server.keyboard_focus(), Some(&app_id));
+    assert_eq!(server.output_identity(), Some(first));
+}

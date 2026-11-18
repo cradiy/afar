@@ -10,6 +10,7 @@ use wayland_client::{
 use super::*;
 
 mod layout;
+mod outputs;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Event {

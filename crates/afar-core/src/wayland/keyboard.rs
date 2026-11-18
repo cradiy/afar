@@ -165,8 +165,9 @@ impl WaylandServer {
     /// Changes keyboard focus without changing placement or stacking. Only a
     /// mapped, placed role accepting keyboard input is eligible. X11 delivery
     /// waits for its asynchronous XWM handshake. A stale or ineligible target
-    /// leaves the current focus unchanged. Returns whether focus changed. Held keys remain
-    /// on the seat and are included in the new client's enter state.
+    /// leaves the current focus unchanged. Accepted focus selects the owner's output;
+    /// clearing focus preserves that output. Returns whether focus or output changed.
+    /// Held keys remain on the seat and are included in the new client's enter state.
     /// A parent resolves to its eligible modal descendant.
     pub fn set_keyboard_focus(&mut self, target: Option<&WindowId>) -> bool {
         self.state.set_keyboard_focus(target)
@@ -257,14 +258,14 @@ impl State {
             self.dismiss_popup_grab();
             self.refresh_pointer(InputTime::now());
         }
-        self.apply_scene_focus(target.map(SceneOwner::Window));
+        let changed = self.apply_scene_focus(target.map(SceneOwner::Window));
         self.refresh_keyboard_interaction();
         // A released Top layer may now be below fullscreen. Re-hit only after
         // the complete focus operation, outside surface lifecycle cleanup.
         if self.input_method.pointer_dirty || matches!(previous, Some(SceneOwner::Layer(_))) {
             self.refresh_pointer(InputTime::now());
         }
-        self.keyboard_focus != previous
+        changed || self.keyboard_focus != previous
     }
 
     pub(super) fn keyboard_key(&mut self, key: Keycode, state: KeyState, time: InputTime) {
@@ -486,8 +487,16 @@ impl State {
         if target.is_some() && self.session_lock.active() {
             return false;
         }
+        let output = target
+            .as_ref()
+            .and_then(|owner| self.scene_owner_output(owner))
+            .map(|output| output.output.downgrade());
+        let output_changed = output.is_some_and(|output| self.outputs.focus(&output));
+        if output_changed {
+            self.observe_output();
+        }
         if self.keyboard_focus == target {
-            return false;
+            return output_changed;
         }
         let previous = self.focused_window().cloned();
         let keyboard = self.keyboard.clone();

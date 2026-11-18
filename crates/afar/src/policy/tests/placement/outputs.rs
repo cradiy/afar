@@ -16,17 +16,18 @@ fn initial_placement_and_transient_centering_follow_assignment_instead_of_the_se
     policy.reconcile_windows(&mut server, true);
     assert_eq!(position(&server, &left), (400, 250).into());
     assert_eq!(position(&server, &right), (1450, 250).into());
+    server.select_output(&first);
     let child = client.window_with(&mut server, (80, 60), |top| {
         top.set_parent(Some(&right.top))
     });
     policy.reconcile_windows(&mut server, true);
     assert_eq!(
         server.window(&child.id).unwrap().output_identity(),
-        Some(second)
+        Some(second.clone())
     );
     assert_eq!(position(&server, &child), (1560, 320).into());
     assert_eq!(position(&server, &left), (400, 250).into());
-    assert_eq!(server.output_identity(), Some(first));
+    assert_eq!(server.output_identity(), Some(second));
 }
 
 #[test]
@@ -238,6 +239,6 @@ fn keyboard_and_pointer_tile_resize_choose_edges_in_the_source_heads_layout_area
         524
     );
     assert_eq!(server.window(&left.id).unwrap().tiled_geometry(), left_slot);
-    assert_eq!(server.output_identity(), Some(first));
+    assert_eq!(server.output_identity(), Some(second));
     assert!(!server.window_interacting());
 }
