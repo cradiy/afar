@@ -171,15 +171,15 @@ impl State {
             && self.x11_keys.is_none()
             && !self.pointer_interacting()
             && self.keyboard_window_interaction().is_none()
-            && !self.pointer_drag_active()
-            && self
-                .outputs
-                .focused()
-                .is_some_and(|output| output.configuration.bounds().contains(position)))
+            && !self.pointer_drag_active())
         .then(|| self.window_under(position))
         .flatten()
         .filter(|hit| {
             self.focused_window() == Some(&hit.window)
+                && self
+                    .window(&hit.window)
+                    .and_then(|window| self.window_output(window))
+                    .is_some_and(|output| output.configuration.bounds().contains(position))
                 && hit.surface.same_client_as(&hit.window.surface)
                 && focus
                     .as_ref()
@@ -259,7 +259,10 @@ impl State {
         if active.locked {
             return None;
         }
-        let output = self.outputs.focused().unwrap().configuration;
+        let output = self
+            .window_output(self.window(&active.window).unwrap())
+            .unwrap()
+            .configuration;
         let clamp = |point| output.clamp_input(point);
         Some(clamp(active.transform.global(active.region.confine(
             active.transform.local(self.pointer.current_location()),
@@ -283,8 +286,8 @@ impl State {
         };
         let position = transform.global(hint);
         if self
-            .outputs
-            .focused()
+            .window(&window)
+            .and_then(|window| self.window_output(window))
             .is_some_and(|output| output.configuration.bounds().contains(position))
             && self
                 .window_under(position)

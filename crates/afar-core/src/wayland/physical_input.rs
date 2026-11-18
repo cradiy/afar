@@ -362,10 +362,10 @@ impl WaylandServer {
         location: Point<f64, Logical>,
         time: InputTime,
     ) {
-        let Some(output) = self.output_configuration() else {
+        let Some(location) = self.state.outputs.clamp_input(location) else {
             return;
         };
-        self.pointer_motion(output.clamp_input(location), time);
+        self.pointer_motion(location, time);
     }
 }
 

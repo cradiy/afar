@@ -320,9 +320,20 @@ impl State {
             let location = if !self.pointer.is_grabbed() {
                 self.pointer_bounds_dirty
                     .take()
-                    .and_then(|identity| self.outputs.get(&identity))
-                    .map_or(previous, |output| {
-                        output.configuration.clamp_input(previous)
+                    .map_or(previous, |identity| {
+                        if self
+                            .outputs
+                            .iter()
+                            .any(|output| output.configuration.bounds().contains(previous))
+                        {
+                            previous
+                        } else {
+                            self.outputs
+                                .get(&identity)
+                                .map(|output| output.configuration.clamp_input(previous))
+                                .or_else(|| self.outputs.clamp_input(previous))
+                                .unwrap_or(previous)
+                        }
                     })
             } else {
                 previous

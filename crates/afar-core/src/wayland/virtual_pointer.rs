@@ -197,30 +197,26 @@ impl WaylandServer {
             let seat_matches = source.wl_seat().is_none_or(|seat| {
                 Seat::<State>::from_resource(seat).as_ref() == Some(&self.state.seat)
             });
-            let output_matches = self.state.virtual_pointers.devices[&source]
-                .output
+            let hint = &self.state.virtual_pointers.devices[&source].output;
+            let mapped_output = hint
                 .as_ref()
-                .is_none_or(|hint| {
-                    hint.upgrade().is_some_and(|output| {
-                        self.state
-                            .outputs
-                            .focused()
-                            .is_some_and(|current| current.output == output)
-                    })
-                });
+                .and_then(|identity| self.state.outputs.get(identity))
+                .map(|output| output.configuration);
             let allowed = self.state.input_activity == InputActivity::Enabled
                 && !self.session_locked()
                 && seat_matches
-                && output_matches
+                && (hint.is_none() || mapped_output.is_some())
                 && !self.state.outputs.is_empty();
             if allowed {
                 match event {
                     InputEvent::PointerMotion { event } => {
                         let delta = event.delta();
-                        self.physical_pointer_motion(
-                            self.state.pointer.current_location() + delta,
-                            event.time(),
-                        );
+                        let location = self.state.pointer.current_location() + delta;
+                        if let Some(output) = mapped_output {
+                            self.pointer_motion(output.clamp_input(location), event.time());
+                        } else {
+                            self.physical_pointer_motion(location, event.time());
+                        }
                         self.pointer_relative_motion(RelativeMotionEvent {
                             delta,
                             delta_unaccel: event.delta_unaccel(),
@@ -228,7 +224,8 @@ impl WaylandServer {
                         });
                     }
                     InputEvent::PointerMotionAbsolute { event } => {
-                        let output = self.output_configuration().unwrap();
+                        let output =
+                            mapped_output.unwrap_or_else(|| self.output_configuration().unwrap());
                         let point = output.absolute_location(
                             (
                                 event.x_transformed(output.size.w),
@@ -240,10 +237,12 @@ impl WaylandServer {
                     }
                     InputEvent::PointerButton { event } => {
                         if !self.state.pointer_present {
-                            self.physical_pointer_motion(
-                                self.state.pointer.current_location(),
-                                event.time(),
-                            );
+                            let location = self.state.pointer.current_location();
+                            if let Some(output) = mapped_output {
+                                self.pointer_motion(output.clamp_input(location), event.time());
+                            } else {
+                                self.physical_pointer_motion(location, event.time());
+                            }
                         }
                         let pressed = event.state() == ButtonState::Pressed;
                         let held = self

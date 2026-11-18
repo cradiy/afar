@@ -2,6 +2,7 @@ use super::*;
 use smithay::backend::input::{ButtonState, InputTime};
 use wayland_client::protocol::wl_pointer;
 
+mod desktop_pointer;
 mod multi_output;
 
 fn configuration() -> OutputConfiguration {

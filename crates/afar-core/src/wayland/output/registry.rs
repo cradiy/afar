@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use smithay::output::WeakOutput;
+use smithay::utils::{Logical, Point};
 
 use super::SceneOutput;
 
@@ -11,6 +12,22 @@ pub(in super::super) struct Outputs {
 }
 
 impl Outputs {
+    pub fn clamp_input(&self, point: Point<f64, Logical>) -> Option<Point<f64, Logical>> {
+        let mut nearest = None;
+        for output in self.entries.values() {
+            let candidate = output.configuration.clamp_input(point);
+            let delta = candidate - point;
+            let distance = delta.x * delta.x + delta.y * delta.y;
+            if distance == 0. {
+                return Some(point);
+            }
+            if nearest.as_ref().is_none_or(|(best, _)| distance < *best) {
+                nearest = Some((distance, candidate));
+            }
+        }
+        nearest.map(|(_, candidate)| candidate)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

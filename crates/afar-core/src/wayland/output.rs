@@ -470,6 +470,14 @@ impl WaylandServer {
             .and_then(|owner| self.state.scene_owner_output(owner))
             .is_some_and(|output| output.output == *identity);
         let output = self.state.outputs.remove(identity).unwrap();
+        if self.state.pointer_present
+            && output
+                .configuration
+                .bounds()
+                .contains(self.state.pointer.current_location())
+        {
+            self.state.pointer_bounds_dirty = Some(identity.clone());
+        }
         self.state
             .retire_lock_output(identity.clone(), output.configuration);
         self.state.idle.clear_output_visibility(identity);

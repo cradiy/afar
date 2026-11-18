@@ -113,6 +113,92 @@ fn buttons(events: &Events) -> Vec<(u32, wl_pointer::ButtonState)> {
 }
 
 #[test]
+fn mapped_devices_keep_their_head_and_unmapped_relative_motion_crosses_heads_without_losing_click_releases()
+ {
+    let mut server = server();
+    let first = server.output_identity().unwrap();
+    let mut left = TestClient::connect(&mut server);
+    let (_left_native, _left_image, left_id) = placed(&mut left, &mut server, 0);
+    let (_left_pointer, left_events) = bind(&mut left, &mut server);
+    let mut controller = Controller::new(&mut server);
+    server.publish_output(
+        OutputDescription {
+            name: "DP-1".into(),
+            ..OutputDescription::nested()
+        },
+        OutputConfiguration {
+            size: (32, 8).into(),
+            scale: 2.,
+            location: (16, 0).into(),
+            refresh_millihertz: 144_000,
+        },
+    );
+    let second = server
+        .outputs()
+        .find(|(output, _)| output.name() == "DP-1")
+        .unwrap()
+        .0
+        .downgrade();
+    server.select_output(&second);
+    let mut right = TestClient::connect(&mut server);
+    let (_right_native, _right_image, right_id) = placed(&mut right, &mut server, 16);
+    let (_right_pointer, right_events) = bind(&mut right, &mut server);
+    server.set_keyboard_focus(Some(&right_id));
+    server.physical_pointer_motion((16.5, 0.5).into(), time());
+    controller.absolute(&mut server, 1, 1);
+    assert_eq!(server.cursor_position(), Some((0.5, 0.5).into()));
+    assert_eq!(server.keyboard_focus(), Some(&right_id));
+    assert_eq!(server.output_identity(), Some(second.clone()));
+    controller.pointer.motion(8, 100., 0.);
+    controller.client.sync(&mut server);
+    assert_eq!(
+        server.cursor_position(),
+        Some((16. - 1. / 256., 0.5).into())
+    );
+    let unbound =
+        controller
+            .manager
+            .create_virtual_pointer(None, &controller.client.queue.handle(), ());
+    unbound.motion_absolute(9, 1, 1, 32, 8);
+    controller.client.sync(&mut server);
+    assert_eq!(server.cursor_position(), Some((16.5, 0.5).into()));
+    unbound.motion(10, -16., 0.);
+    controller.client.sync(&mut server);
+    assert_eq!(server.cursor_position(), Some((0.5, 0.5).into()));
+    assert_eq!(server.output_identity(), Some(second));
+    unbound.button(11, 272, wl_pointer::ButtonState::Pressed);
+    unbound.button(12, 272, wl_pointer::ButtonState::Released);
+    controller.client.sync(&mut server);
+    left.sync(&mut server);
+    right.sync(&mut server);
+    assert_eq!(server.keyboard_focus(), Some(&left_id));
+    assert_eq!(server.output_identity(), Some(first.clone()));
+    assert_eq!(
+        buttons(&left_events),
+        [
+            (272, wl_pointer::ButtonState::Pressed),
+            (272, wl_pointer::ButtonState::Released)
+        ]
+    );
+    assert!(buttons(&right_events).is_empty());
+    assert!(!server.pointer_grabbed());
+    unbound.motion_absolute(13, 32, 8, 32, 8);
+    controller.client.sync(&mut server);
+    assert_eq!(
+        server.cursor_position(),
+        Some((16. - 1. / 256., 4. - 1. / 256.).into())
+    );
+    server.remove_output(&first);
+    let recovered = server.cursor_position();
+    controller.absolute(&mut server, 1, 1);
+    assert_eq!(
+        server.cursor_position(),
+        recovered,
+        "a retired explicit mapping must not target a surviving output"
+    );
+}
+
+#[test]
 fn virtual_pointer_routes_motion_clicks_scroll_and_grabs_to_real_clients() {
     let mut server = server();
     let mut a = TestClient::connect(&mut server);

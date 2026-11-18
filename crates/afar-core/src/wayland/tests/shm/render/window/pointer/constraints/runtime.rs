@@ -103,6 +103,99 @@ fn server() -> WaylandServer {
 }
 
 #[test]
+fn confinement_lock_hints_and_output_removal_follow_the_constrained_window_instead_of_the_operation_head()
+ {
+    let mut server = server();
+    let first = server.output_identity().unwrap();
+    server.publish_output(
+        OutputDescription {
+            name: "DP-1".into(),
+            ..OutputDescription::nested()
+        },
+        OutputConfiguration {
+            size: (120, 60).into(),
+            scale: 1.5,
+            location: (80, 0).into(),
+            refresh_millihertz: 144_000,
+        },
+    );
+    let second = server
+        .outputs()
+        .find(|(output, _)| output.name() == "DP-1")
+        .unwrap()
+        .0
+        .downgrade();
+    server.select_output(&second);
+    let mut app = App::new(&mut server, 80);
+    server.set_keyboard_focus(Some(&app.id));
+    server.physical_pointer_motion((82., 2.).into(), time());
+    server.select_output(&first);
+    let transitions = Transitions::default();
+    let confined = manager(&mut app.client, &mut server).confine_pointer(
+        &app.native.surface,
+        &app.pointer,
+        None,
+        zwp_pointer_constraints_v1::Lifetime::Persistent,
+        &app.client.queue.handle(),
+        transitions.clone(),
+    );
+    app.client.sync(&mut server);
+    assert_eq!(*transitions.lock().unwrap(), [Transition::Confined]);
+    server.physical_pointer_motion((4., 2.).into(), time());
+    let confined_position = server.cursor_position().unwrap();
+    assert!(confined_position.x >= 80. && confined_position.x < 92.);
+    assert_eq!(server.output_identity(), Some(first.clone()));
+    confined.destroy();
+    app.client.sync(&mut server);
+    let (locked, locked_events) = app.lock(
+        &mut server,
+        zwp_pointer_constraints_v1::Lifetime::Persistent,
+    );
+    assert_eq!(*locked_events.lock().unwrap(), [Transition::Locked]);
+    locked.set_cursor_position_hint(3.5, 4.5);
+    app.native.surface.commit();
+    app.client.sync(&mut server);
+    server.physical_pointer_motion((4., 2.).into(), time());
+    assert_eq!(server.cursor_position(), Some(confined_position));
+    locked.destroy();
+    app.client.sync(&mut server);
+    assert_eq!(server.cursor_position(), Some((83.5, 4.5).into()));
+    assert!(take(&app.events).contains(&Event::Motion(3.5, 4.5)));
+    assert_eq!(server.output_identity(), Some(first.clone()));
+    let (locked, _) = app.lock(
+        &mut server,
+        zwp_pointer_constraints_v1::Lifetime::Persistent,
+    );
+    locked.set_cursor_position_hint(-78., 2.);
+    app.native.surface.commit();
+    app.client.sync(&mut server);
+    locked.destroy();
+    app.client.sync(&mut server);
+    assert_eq!(
+        server.cursor_position(),
+        Some((83.5, 4.5).into()),
+        "a hint on a different head must not move the cursor out of its owner surface"
+    );
+    let (locked, ended) = app.lock(
+        &mut server,
+        zwp_pointer_constraints_v1::Lifetime::Persistent,
+    );
+    assert!(server.remove_output(&second));
+    app.client.sync(&mut server);
+    assert_eq!(
+        *ended.lock().unwrap(),
+        [Transition::Locked, Transition::Unlocked]
+    );
+    assert_eq!(
+        server.cursor_position(),
+        Some((80. - 1. / 256., 4.5).into())
+    );
+    assert_eq!(server.output_identity(), Some(first));
+    locked.destroy();
+    app.client.sync(&mut server);
+}
+
+#[test]
 fn confinement_uses_client_coordinates_inside_a_resizing_scene() {
     let mut server = server();
     let mut app = App::new(&mut server, 0);
