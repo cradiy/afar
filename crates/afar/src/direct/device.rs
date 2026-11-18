@@ -20,7 +20,7 @@ use smithay::{
     utils::Transform,
 };
 
-use super::{Device, DeviceState, Session};
+use super::{Device, DeviceState, OutputBinding, Session};
 use crate::Result;
 
 pub(super) enum ConnectorSelection {
@@ -156,7 +156,7 @@ impl Session {
             graphics,
             graphics_token,
             discovery_token,
-            output: None,
+            outputs: Default::default(),
             state: DeviceState::Connected,
             fd,
         });
@@ -272,11 +272,10 @@ impl Session {
         log::debug!(
             "Retiring DRM device {:?}; frame completion pending: {}",
             self.device.as_ref().unwrap().probe.node(),
-            self.flight.is_some()
+            self.device.as_ref().unwrap().frames_pending()
         );
         self.active = false;
-        self.cancel_cursor_timer();
-        self.render_waiting = false;
+        self.cancel_cursor_timers();
         let device = self.device.as_mut().unwrap();
         device.state = DeviceState::Retiring;
         self.devices
@@ -295,8 +294,11 @@ impl Session {
         self.bindings.reset(server.physical_keyboard_modifiers());
         self.policy.set_keyboard_owner_busy(false);
         server.set_rendering_active(false);
-        if let Some(identity) = server.output_identity() {
-            server.remove_output(&identity);
+        for output in device.outputs.values_mut() {
+            output.render_waiting = false;
+            if let Some(binding) = output.binding.take() {
+                server.remove_output(&binding.identity);
+            }
         }
         server.disable_output_capture();
         server.suspend_background_blur();
@@ -318,8 +320,12 @@ impl Session {
                     DeviceState::Connected => {
                         // Active KMS opens and resumes reset all planes. Removing
                         // the last output also clears it before retiring ownership.
-                        device.output.is_none()
-                            && device.graphics.as_source_ref().device().kms().is_active()
+                        device.outputs.values().all(|output| {
+                            output
+                                .binding
+                                .as_ref()
+                                .is_none_or(|binding| binding.kms.is_none())
+                        }) && device.graphics.as_source_ref().device().kms().is_active()
                     }
                 })
     }
@@ -336,7 +342,7 @@ impl Session {
             .device
             .as_ref()
             .is_some_and(|device| device.state == DeviceState::Retiring)
-            && self.flight.is_none()
+            && !self.device.as_ref().unwrap().frames_pending()
         {
             let device = self.device.take().unwrap();
             log::debug!("Releasing completed DRM device {:?}", device.probe.node());
@@ -373,14 +379,21 @@ impl Session {
         let graphics = selected.graphics.clone();
         let mut graphics = graphics.as_source_mut();
         let device = graphics.device_mut();
-        let valid = selected.output.as_ref().is_some_and(|(id, _)| {
-            connector.is_some_and(|connector| {
-                connector.state == connector::State::Connected
-                    && device
-                        .kms()
-                        .output(id)
-                        .is_some_and(|output| connector.modes.contains(&output.pending_mode))
-            })
+        let port = selected
+            .outputs
+            .iter()
+            .find_map(|(port, output)| output.binding.as_ref().map(|_| *port));
+        let valid = port.is_some_and(|port| {
+            let binding = selected.outputs[&port].binding.as_ref().unwrap();
+            binding.kms.is_some()
+                && connector.is_some_and(|connector| {
+                    connector.handle == port
+                        && connector.state == connector::State::Connected
+                        && device
+                            .kms()
+                            .output(binding.kms.as_ref().unwrap())
+                            .is_some_and(|output| connector.modes.contains(&output.pending_mode))
+                })
         });
         let source = self.wayland.clone();
         let mut source = source.as_source_mut();
@@ -388,24 +401,32 @@ impl Session {
         let connected = connector.filter(|connector| {
             connector.state == connector::State::Connected && !connector.modes.is_empty()
         });
-        let retired_output = connected
-            .is_none()
-            .then(|| server.output_identity())
-            .flatten();
-        if connected.is_none() && server.output_configuration().is_some() {
-            server.set_input_active(false);
-            self.active = false;
-            server.remove_output(&server.output_identity().unwrap());
-        }
-        if !valid && let Some((id, _)) = &selected.output {
-            device.remove_output(id)?;
-            selected.output = None;
-            if let Some(output) = retired_output {
-                server.confirm_removed_output_lock(&output);
+        let mut previous = if !valid {
+            port.map(|port| {
+                let output = selected.outputs.get_mut(&port).unwrap();
+                if let Some(token) = output.cursor_timer.take() {
+                    self.handle.remove(token);
+                }
+                output.binding.take().unwrap()
+            })
+        } else {
+            None
+        };
+        if let Some(binding) = &mut previous {
+            if connected.is_none() {
+                server.set_input_active(false);
+                self.active = false;
+                server.remove_output(&binding.identity);
+            }
+            if let Some(id) = binding.kms.take() {
+                device.remove_output(&id)?;
+            }
+            if connected.is_none() {
+                server.confirm_removed_output_lock(&binding.identity);
             }
         }
         if let Some(connector) = connected {
-            if selected.output.is_none() && self.seat.is_active() && device.kms().is_active() {
+            if !valid && self.seat.is_active() && device.kms().is_active() {
                 let mode = *connector
                     .modes
                     .iter()
@@ -426,38 +447,73 @@ impl Session {
                     scale: 1.,
                     location: (0, 0).into(),
                 };
-                if server.output_configuration().is_some() {
-                    server.replace_output(
-                        &server.output_identity().unwrap(),
+                if let Some(previous) = &previous {
+                    assert!(server.replace_output(
+                        &previous.identity,
                         description.clone(),
-                        configuration,
-                    );
+                        configuration
+                    ));
                 } else {
                     server.publish_output(description.clone(), configuration);
                 }
-                selected.output = Some((id, description));
-            } else if let Some((id, description)) = &mut selected.output {
-                let (current, mode) = device.kms().describe_output(snapshot, id)?;
-                if !same_description(description, &current) {
-                    server.replace_output(
-                        &server.output_identity().unwrap(),
+                let identity = server
+                    .outputs()
+                    .find_map(|(output, _)| {
+                        (output.name() == description.name).then(|| output.downgrade())
+                    })
+                    .expect("configured output is published");
+                let output = selected.outputs.entry(connector.handle).or_default();
+                output.render_waiting |= output.flight.is_some();
+                output.binding = Some(OutputBinding {
+                    kms: Some(id),
+                    description,
+                    identity,
+                });
+            } else if valid {
+                let output = selected.outputs.get_mut(&connector.handle).unwrap();
+                let binding = output.binding.as_mut().unwrap();
+                let (current, mode) = device
+                    .kms()
+                    .describe_output(snapshot, binding.kms.as_ref().unwrap())?;
+                if !same_description(&binding.description, &current) {
+                    if let Some(token) = output.cursor_timer.take() {
+                        self.handle.remove(token);
+                    }
+                    assert!(server.replace_output(
+                        &binding.identity,
                         current.clone(),
                         OutputConfiguration {
                             size: mode.size,
                             refresh_millihertz: mode.refresh,
                             scale: 1.,
                             location: (0, 0).into(),
-                        },
-                    );
-                    *description = current;
+                        }
+                    ));
+                    binding.identity = server
+                        .outputs()
+                        .find_map(|(output, _)| {
+                            (output.name() == current.name).then(|| output.downgrade())
+                        })
+                        .expect("replacement output is published");
+                    binding.description = current;
+                    output.render_waiting |= output.flight.is_some();
                 }
+            } else if let Some(previous) = previous {
+                selected.outputs.get_mut(&port.unwrap()).unwrap().binding = Some(previous);
             }
-            if let Some((id, _)) = &selected.output
+            if let Some(binding) = selected
+                .outputs
+                .get(&connector.handle)
+                .and_then(|output| output.binding.as_ref())
+                && let Some(id) = &binding.kms
                 && let Err(error) = device.enable_gamma_control(id, server)
             {
                 log::warn!("Output gamma control unavailable: {error}");
             }
         }
+        selected
+            .outputs
+            .retain(|_, output| output.binding.is_some() || output.flight.is_some());
         drop(graphics);
         self.policy.configure_output_scale(server)?;
         self.activate_input(server);

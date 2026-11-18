@@ -7,9 +7,13 @@ use super::{DeviceState, FailedFrame, Session};
 use crate::Result;
 
 impl Session {
-    pub(super) fn cancel_cursor_timer(&mut self) {
-        if let Some(token) = self.cursor_timer.take() {
-            self.handle.remove(token);
+    pub(super) fn cancel_cursor_timers(&mut self) {
+        if let Some(device) = &mut self.device {
+            for output in device.outputs.values_mut() {
+                if let Some(token) = output.cursor_timer.take() {
+                    self.handle.remove(token);
+                }
+            }
         }
     }
 
@@ -17,102 +21,125 @@ impl Session {
         if !self.active {
             return Ok(());
         }
-        if self.flight.is_some() {
-            self.render_waiting = true;
-            return Ok(());
-        }
-        self.cancel_cursor_timer();
-        let selected = self.device.as_ref().unwrap();
-        let Some((id, _)) = &selected.output else {
-            return Ok(());
-        };
+        let selected = self.device.as_mut().unwrap();
         let graphics = selected.graphics.clone();
         let mut graphics = graphics.as_source_mut();
         let device = graphics.device_mut();
         let source = self.wayland.clone();
         let mut source = source.as_source_mut();
         let server = source.server_mut();
-        let Some(output) = server.output_identity() else {
-            return Ok(());
-        };
-        if !server.output_power_enabled(&output) {
-            return Ok(());
-        }
-        let (cursor, next) = self.cursor.as_mut().unwrap().prepare(
-            server,
-            server
+        for (connector, output) in &mut selected.outputs {
+            let Some(binding) = &output.binding else {
+                continue;
+            };
+            let Some(id) = &binding.kms else {
+                continue;
+            };
+            if output.flight.is_some() {
+                output.render_waiting = true;
+                continue;
+            }
+            if let Some(token) = output.cursor_timer.take() {
+                self.handle.remove(token);
+            }
+            if !server.output_power_enabled(&binding.identity) {
+                continue;
+            }
+            let configuration = server
                 .outputs()
                 .find_map(|(identity, configuration)| {
-                    (identity == &output).then_some(configuration)
+                    (identity == &binding.identity).then_some(configuration)
                 })
-                .unwrap(),
-            device.renderer(),
-        )?;
-        let frame = device.render(
-            id,
-            Some(&output),
-            server,
-            Color32F::new(0.055, 0.06, 0.07, 1.),
-            cursor,
-        )?;
-        server.flush()?;
-        let Some(frame) = frame else {
-            return Ok(());
-        };
-        let completion = match frame.completion() {
-            Ok(completion) => completion,
-            Err(error) => {
-                let message = error.to_string();
-                self.failed_frame = Some(FailedFrame::Frame(std::mem::ManuallyDrop::new(error)));
-                return Err(io::Error::other(message).into());
-            }
-        };
-        match self
-            .handle
-            .insert_source(completion, |(frame, result), _, session| {
-                assert!(session.flight.take().is_some());
-                let graphics = session.device.as_ref().unwrap().graphics.clone();
-                if session.device.as_ref().unwrap().state != DeviceState::Connected {
-                    log::debug!("Retired device frame completed: {result:?}");
-                    drop(frame);
-                    session.redraw_ping.ping();
-                    return;
+                .expect("an active output binding is published");
+            let (cursor, next) =
+                self.cursor
+                    .as_mut()
+                    .unwrap()
+                    .prepare(server, configuration, device.renderer())?;
+            let frame = device.render(
+                id,
+                Some(&binding.identity),
+                server,
+                Color32F::new(0.055, 0.06, 0.07, 1.),
+                cursor,
+            )?;
+            let Some(frame) = frame else {
+                continue;
+            };
+            let completion = match frame.completion() {
+                Ok(completion) => completion,
+                Err(error) => {
+                    let message = error.to_string();
+                    self.failed_frame =
+                        Some(FailedFrame::Frame(std::mem::ManuallyDrop::new(error)));
+                    return Err(io::Error::other(message).into());
                 }
-                if let Err(error) = result {
-                    drop(frame);
-                    session.graphics_failed(error.into());
-                    return;
-                }
-                let progress = graphics.as_source_mut().device_mut().gpu_ready(frame);
-                match progress {
-                    Ok(progress) => {
-                        let waiting = std::mem::take(&mut session.render_waiting);
-                        if progress.redraw || waiting {
-                            session.queue_render();
-                        }
+            };
+            let port = *connector;
+            match self
+                .handle
+                .insert_source(completion, move |(frame, result), _, session| {
+                    let selected = session
+                        .device
+                        .as_mut()
+                        .expect("GPU completion retains its device owner");
+                    let output = selected
+                        .outputs
+                        .get_mut(&port)
+                        .expect("GPU completion retains its output owner");
+                    assert!(output.flight.take().is_some());
+                    if selected.state != DeviceState::Connected || output.binding.is_none() {
+                        log::debug!("Retired output frame completed: {result:?}");
+                        drop(frame);
+                        selected.outputs.remove(&port);
+                        session.redraw_ping.ping();
+                        return;
                     }
-                    Err(error) => session.graphics_failed(error.into()),
+                    let waiting = std::mem::take(&mut output.render_waiting);
+                    let graphics = selected.graphics.clone();
+                    if let Err(error) = result {
+                        drop(frame);
+                        session.graphics_failed(error.into());
+                        return;
+                    }
+                    let progress = graphics.as_source_mut().device_mut().gpu_ready(frame);
+                    match progress {
+                        Ok(progress) => {
+                            if progress.redraw || waiting {
+                                session.queue_render();
+                            }
+                        }
+                        Err(error) => session.graphics_failed(error.into()),
+                    }
+                }) {
+                Ok(token) => output.flight = Some(token),
+                Err(error) => {
+                    self.failed_frame = Some(FailedFrame::Completion(Box::new(error.inserted)));
+                    return Err(error.error.into());
                 }
-            }) {
-            Ok(token) => self.flight = Some(token),
-            Err(error) => {
-                self.failed_frame = Some(FailedFrame::Completion(Box::new(error.inserted)));
-                return Err(error.error.into());
+            }
+            if let Some(delay) = next {
+                output.cursor_timer = Some(
+                    self.handle
+                        .insert_source(Timer::from_duration(delay), move |_, _, session| {
+                            session
+                                .device
+                                .as_mut()
+                                .expect("cursor timer retains its device owner")
+                                .outputs
+                                .get_mut(&port)
+                                .expect("cursor timer retains its output owner")
+                                .cursor_timer = None;
+                            if !session.closing {
+                                session.redraw_output(port);
+                            }
+                            TimeoutAction::Drop
+                        })
+                        .map_err(|error| error.error)?,
+                );
             }
         }
-        if let Some(delay) = next {
-            self.cursor_timer = Some(
-                self.handle
-                    .insert_source(Timer::from_duration(delay), |_, _, session| {
-                        session.cursor_timer = None;
-                        if !session.closing {
-                            session.redraw();
-                        }
-                        TimeoutAction::Drop
-                    })
-                    .map_err(|error| error.error)?,
-            );
-        }
+        server.flush()?;
         Ok(())
     }
 }

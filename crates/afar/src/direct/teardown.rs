@@ -5,7 +5,7 @@ use crate::Result;
 
 impl Session {
     pub(super) fn cleanup(&mut self) -> Result<()> {
-        self.cancel_cursor_timer();
+        self.cancel_cursor_timers();
         self.wayland
             .as_source_mut()
             .server_mut()
@@ -19,8 +19,12 @@ impl Session {
                 Err(error) => errors.push(error.into()),
             }
         }
-        if let Some(token) = self.flight.take() {
-            self.handle.remove(token);
+        if let Some(device) = &mut self.device {
+            for output in device.outputs.values_mut() {
+                if let Some(token) = output.flight.take() {
+                    self.handle.remove(token);
+                }
+            }
         }
         match self.failed_frame.take() {
             Some(FailedFrame::Completion(frame)) => drop(frame),

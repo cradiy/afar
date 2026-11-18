@@ -1,4 +1,7 @@
-use std::{ffi::OsString, io, mem::ManuallyDrop, path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    collections::HashMap, ffi::OsString, io, mem::ManuallyDrop, path::PathBuf, process::Stdio,
+    time::Duration,
+};
 
 use afar_core::{
     backend::{
@@ -39,9 +42,30 @@ struct Device {
     graphics: Dispatcher<'static, DirectDeviceSource, Session>,
     graphics_token: RegistrationToken,
     discovery_token: RegistrationToken,
-    output: Option<(KmsOutputId, OutputDescription)>,
+    outputs: HashMap<smithay::reexports::drm::control::connector::Handle, Output>,
     state: DeviceState,
     fd: DrmDeviceFd,
+}
+
+#[derive(Default)]
+struct Output {
+    binding: Option<OutputBinding>,
+    flight: Option<RegistrationToken>,
+    render_waiting: bool,
+    cursor_timer: Option<RegistrationToken>,
+}
+
+struct OutputBinding {
+    // A paused mode replacement retains the logical output until KMS can bind again.
+    kms: Option<KmsOutputId>,
+    description: OutputDescription,
+    identity: smithay::output::WeakOutput,
+}
+
+impl Device {
+    fn frames_pending(&self) -> bool {
+        self.outputs.values().any(|output| output.flight.is_some())
+    }
 }
 
 enum FailedFrame {
@@ -73,11 +97,8 @@ struct Session {
     presentation_clock: Option<rustix::time::ClockId>,
     connector: device::ConnectorSelection,
     redraw_ping: Ping,
-    flight: Option<RegistrationToken>,
-    render_waiting: bool,
     failed_frame: Option<FailedFrame>,
     cursor: Option<NativeCursor>,
-    cursor_timer: Option<RegistrationToken>,
     configuration: Dispatcher<'static, crate::config::reload::ReloadSource, Self>,
     policy: DesktopPolicy,
     bindings: VtBindings,
@@ -245,11 +266,8 @@ pub(super) fn run(
         presentation_clock: None,
         connector: device::ConnectorSelection::Requested(connector),
         redraw_ping,
-        flight: None,
-        render_waiting: false,
         failed_frame: None,
         cursor: Some(cursor),
-        cursor_timer: None,
         policy,
         configuration,
         bindings,
@@ -522,7 +540,7 @@ impl Session {
         }
         self.active = false;
         self.signal.stop();
-        self.cancel_cursor_timer();
+        self.cancel_cursor_timers();
     }
 
     fn fail(&mut self, error: Box<dyn std::error::Error>) {
@@ -531,22 +549,42 @@ impl Session {
     }
 
     fn queue_render(&mut self) {
-        if self.flight.is_some() {
-            self.render_waiting = true;
-        } else {
-            self.redraw_ping.ping();
-        }
+        self.redraw_ping.ping();
     }
 
     fn redraw(&mut self) {
+        let redraw = self.device.as_ref().is_some_and(|device| {
+            let mut graphics = device.graphics.as_source_mut();
+            let mut redraw = false;
+            for id in device
+                .outputs
+                .values()
+                .filter_map(|output| output.binding.as_ref())
+                .filter_map(|binding| binding.kms.as_ref())
+            {
+                redraw |= graphics.device_mut().request_update(id);
+            }
+            redraw
+        });
+        if redraw {
+            self.queue_render();
+        }
+    }
+
+    fn redraw_output(&mut self, connector: smithay::reexports::drm::control::connector::Handle) {
         if self.device.as_ref().is_some_and(|device| {
-            device.output.as_ref().is_some_and(|(id, _)| {
-                device
-                    .graphics
-                    .as_source_mut()
-                    .device_mut()
-                    .request_update(id)
-            })
+            device
+                .outputs
+                .get(&connector)
+                .and_then(|output| output.binding.as_ref())
+                .and_then(|binding| binding.kms.as_ref())
+                .is_some_and(|id| {
+                    device
+                        .graphics
+                        .as_source_mut()
+                        .device_mut()
+                        .request_update(id)
+                })
         }) {
             self.queue_render();
         }

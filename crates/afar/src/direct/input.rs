@@ -22,7 +22,7 @@ impl Session {
             .server_mut()
             .set_input_active(false);
         self.active = false;
-        self.cancel_cursor_timer();
+        self.cancel_cursor_timers();
         match event {
             SeatEvent::PauseSession => {
                 self.bindings.reset(
@@ -101,9 +101,15 @@ impl Session {
         let was_active = self.active;
         self.active = self.seat.is_active()
             && self.device.as_ref().is_some_and(|device| {
-                device.state == DeviceState::Connected
-                    && device.output.is_some()
-                    && device.graphics.as_source_mut().device().kms().is_active()
+                device.state == DeviceState::Connected && {
+                    let graphics = device.graphics.as_source_ref();
+                    graphics.device().kms().is_active()
+                        && device
+                            .outputs
+                            .values()
+                            .filter_map(|output| output.binding.as_ref())
+                            .any(|binding| binding.kms.is_some())
+                }
             });
         server.set_input_active(self.active);
         server.set_rendering_active(self.active);

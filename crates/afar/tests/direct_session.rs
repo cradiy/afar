@@ -82,6 +82,8 @@ mod maximized_move;
 mod native_client;
 #[path = "direct_session/navigation.rs"]
 mod navigation;
+#[path = "direct_session/output_owners.rs"]
+mod output_owners;
 #[path = "direct_session/output_power.rs"]
 mod output_power;
 #[path = "direct_session/owner_pointer.rs"]
@@ -886,6 +888,10 @@ fn main() {
         Ok("1"),
         "run only in the isolated virtio GPU/input guest"
     );
+    if std::env::args().nth(1).as_deref() == Some("--output-owners") {
+        output_owners::run();
+        return;
+    }
     assert_eq!(
         std::fs::read_to_string("/sys/class/drm/card0/device/vendor")
             .unwrap()
