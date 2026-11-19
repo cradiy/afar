@@ -439,6 +439,7 @@ impl Session {
         let mut source = source.as_source_mut();
         let server = source.server_mut();
         let mut previous = HashMap::new();
+        let mut added = Vec::new();
         // Retire every invalid mapping before admitting replacements: a single
         // connector change can require exchanging CRTCs between multiple heads.
         for (port, output) in &mut selected.outputs {
@@ -513,7 +514,8 @@ impl Session {
                     scale: 1.,
                     location: (0, 0).into(),
                 };
-                if let Some(previous) = previous.remove(&connector.handle) {
+                let replacement = previous.remove(&connector.handle);
+                if let Some(previous) = &replacement {
                     let location = server
                         .outputs()
                         .find(|(output, _)| *output == &previous.identity)
@@ -537,6 +539,9 @@ impl Session {
                         (output.name() == description.name).then(|| output.downgrade())
                     })
                     .expect("configured output is published");
+                if replacement.is_none() {
+                    added.push(identity.clone());
+                }
                 output.render_waiting |= output.flight.is_some();
                 output.binding = Some(OutputBinding {
                     kms: Some(id),
@@ -595,7 +600,7 @@ impl Session {
             .retain(|_, output| output.binding.is_some() || output.flight.is_some());
         drop(graphics);
         self.policy.configure_output_scales(server)?;
-        self.arrange_outputs(server)?;
+        self.arrange_outputs(server, &added)?;
         self.activate_input(server);
         if server.output_configuration().is_some() {
             self.launcher.as_source_mut().ready()?;

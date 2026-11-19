@@ -4,6 +4,7 @@ use smithay::output::WeakOutput;
 fn heads() -> (WaylandServer, WeakOutput, WeakOutput) {
     let mut server = WaylandServer::new().unwrap();
     server.enable_output_management();
+    server.enable_output_positioning();
     output(&mut server);
     let first = server.output_identity().unwrap();
     server.publish_output(
@@ -52,7 +53,7 @@ impl Watcher {
 }
 
 #[test]
-fn all_heads_are_advertised_and_scale_batches_have_one_complete_done_boundary() {
+fn all_heads_are_advertised_and_geometry_batches_have_one_complete_done_boundary() {
     let (mut server, first, second) = heads();
     let mut watcher = Watcher::new(&mut server);
     assert_eq!(
@@ -60,15 +61,26 @@ fn all_heads_are_advertised_and_scale_batches_have_one_complete_done_boundary() 
         &[vec![("DP-1".into(), 2.), ("afar-nested-0".into(), 1.)]]
     );
     let (tested, results) = watcher.transaction();
-    watcher.enable(&tested, "afar-nested-0").set_scale(1.5);
-    watcher.enable(&tested, "DP-1").set_scale(2.5);
+    let stage = |watcher: &Watcher, config: &configuration::ZwlrOutputConfigurationV1| {
+        let left = watcher.enable(config, "afar-nested-0");
+        left.set_scale(1.5);
+        left.set_position(-800, 100);
+        let right = watcher.enable(config, "DP-1");
+        right.set_scale(2.5);
+        right.set_position(0, 100);
+    };
+    stage(&watcher, &tested);
     tested.test();
     watcher.client.sync(&mut server);
     assert_eq!(*results.lock().unwrap(), ["succeeded"]);
     assert_eq!(watcher.log.lock().unwrap().snapshots.len(), 1);
+    assert!(!server.output_positions_are_manual());
+    assert_eq!(
+        server.output_configuration().unwrap().location,
+        (0, 0).into()
+    );
     let (applied, results) = watcher.transaction();
-    watcher.enable(&applied, "afar-nested-0").set_scale(1.5);
-    watcher.enable(&applied, "DP-1").set_scale(2.5);
+    stage(&watcher, &applied);
     applied.apply();
     watcher.client.sync(&mut server);
     assert_eq!(*results.lock().unwrap(), ["succeeded"]);
@@ -83,6 +95,18 @@ fn all_heads_are_advertised_and_scale_batches_have_one_complete_done_boundary() 
         [("DP-1".into(), 2.5), ("afar-nested-0".into(), 1.5)]
     );
     drop(batches);
+    assert!(server.output_positions_are_manual());
+    assert_eq!(
+        server.output_configuration().unwrap().location,
+        (-800, 100).into()
+    );
+    for (name, position) in [("afar-nested-0", (-800, 100)), ("DP-1", (0, 100))] {
+        let head = watcher.named(name);
+        assert_eq!(
+            head.data::<HeadLog>().unwrap().lock().unwrap().position,
+            position
+        );
+    }
     let (unchanged, results) = watcher.transaction();
     watcher.enable(&unchanged, "afar-nested-0");
     watcher.enable(&unchanged, "DP-1");
@@ -104,7 +128,9 @@ fn an_unsupported_head_rejects_the_whole_batch_without_pinning_other_runtime_sca
     let mut watcher = Watcher::new(&mut server);
     for invalid in 0..3 {
         let (config, results) = watcher.transaction();
-        watcher.enable(&config, "afar-nested-0").set_scale(1.5);
+        let first = watcher.enable(&config, "afar-nested-0");
+        first.set_scale(1.5);
+        first.set_position(-800, 0);
         if invalid == 0 {
             config.disable_head(&watcher.named("DP-1"));
         } else {
@@ -112,13 +138,14 @@ fn an_unsupported_head_rejects_the_whole_batch_without_pinning_other_runtime_sca
             if invalid == 1 {
                 changed.set_scale(2000.);
             } else {
-                changed.set_position(0, 0);
+                changed.set_position(i32::MAX, 0);
             }
         }
         config.apply();
         watcher.client.sync(&mut server);
         assert_eq!(*results.lock().unwrap(), ["failed"]);
         assert_eq!(watcher.log.lock().unwrap().snapshots.len(), 1);
+        assert!(!server.output_positions_are_manual());
         config.destroy();
     }
     let configuration = server

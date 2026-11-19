@@ -137,6 +137,7 @@ pub(super) fn run(
     let mut server = WaylandServer::new()?;
     server.initialize_background_effects();
     server.enable_output_management();
+    server.enable_output_positioning();
     server.enable_motion();
     let mut observations = crate::control::Observations::new(&mut server, control.publisher());
     server.enable_toplevel_drag();
@@ -621,7 +622,7 @@ impl Session {
             self.policy.recover_windows(server);
         }
         let output = server.take_output_update() || output;
-        if output && self.arrange_outputs(server)? {
+        if output && self.arrange_outputs(server, &[])? {
             self.policy.reconcile_windows(server, self.active);
         }
         if output || imported > 0 || commands {

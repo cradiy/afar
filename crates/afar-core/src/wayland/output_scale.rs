@@ -1,8 +1,14 @@
 use std::{collections::BTreeMap, fmt};
 
-use smithay::utils::{Physical, Size};
+use smithay::{
+    output::WeakOutput,
+    utils::{Logical, Physical, Point, Size},
+};
 
 use super::{State, WaylandServer};
+
+pub(super) type RuntimeOutputGeometry =
+    (WeakOutput, Option<OutputScale>, Option<Point<i32, Logical>>);
 
 /// A scale representable by the fractional-scale protocol, in 1/120 units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,21 +181,23 @@ impl State {
     ) -> Result<f64, OutputScaleError> {
         self.check_output_scale(name, scale)?;
         let identity = self.outputs.named(name).unwrap().output.downgrade();
-        self.apply_output_scales(&[(identity, scale)]);
+        self.apply_runtime_output_geometry(&[(identity, Some(scale), None)]);
         Ok(scale.value())
     }
 
-    /// All targets and scales must be validated together on the owner loop.
-    pub(super) fn apply_output_scales(
-        &mut self,
-        scales: &[(smithay::output::WeakOutput, OutputScale)],
-    ) {
+    /// All targets and geometry must be validated together on the owner loop.
+    pub(super) fn apply_runtime_output_geometry(&mut self, geometry: &[RuntimeOutputGeometry]) {
         let mut changed = false;
-        for (identity, scale) in scales {
+        for (identity, scale, position) in geometry {
             let output = self.outputs.get_mut(identity).unwrap();
-            output.scaling.runtime = Some(*scale);
             let mut configuration = output.configuration;
-            configuration.scale = scale.value();
+            if let Some(scale) = scale {
+                output.scaling.runtime = Some(*scale);
+                configuration.scale = scale.value();
+            }
+            if let Some(position) = position {
+                configuration.location = *position;
+            }
             changed |= self.stage_output_configuration(identity, configuration);
         }
         if changed {

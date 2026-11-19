@@ -21,6 +21,7 @@ struct Events {
 struct HeadEvents {
     name: String,
     scale: f64,
+    position: (i32, i32),
     mode: Option<mode::ZwlrOutputModeV1>,
     finished: bool,
 }
@@ -97,6 +98,7 @@ impl Dispatch<head::ZwlrOutputHeadV1, HeadLog> for Probe {
             head::Event::Name { name } => log.name = name,
             head::Event::CurrentMode { mode } => log.mode = Some(mode),
             head::Event::Scale { scale } => log.scale = scale,
+            head::Event::Position { x, y } => log.position = (x, y),
             head::Event::Finished => {
                 log.finished = true;
                 object

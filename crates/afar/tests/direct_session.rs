@@ -227,6 +227,7 @@ struct Probe {
     power: output_power::Power,
     lock_test: session_lock::LockState,
     output_heads: HashMap<u32, multi_output::Head>,
+    output_layout: multi_output::LayoutControl,
     output_mode: Option<(i32, i32)>,
     output_global: Option<u32>,
     output_generation: usize,
@@ -339,6 +340,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                 "zwlr_output_power_manager_v1" => {
                     assert_eq!(version, 1);
                     state.power.manager = Some(registry.bind(name, 1, qh, ()));
+                }
+                "zwlr_output_manager_v1" => {
+                    state.output_layout.manager = Some(registry.bind(name, 1, qh, ()));
                 }
                 "zwp_idle_inhibit_manager_v1" => {
                     assert_eq!(version, 1);

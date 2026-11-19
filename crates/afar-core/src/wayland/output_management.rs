@@ -15,7 +15,7 @@ use smithay::{
             protocol::wl_output,
         },
     },
-    utils::SERIAL_COUNTER,
+    utils::{Logical, Point, SERIAL_COUNTER},
     wayland::{Dispatch2, GlobalDispatch2},
 };
 use std::{
@@ -65,6 +65,14 @@ pub(super) struct Management {
     serial: u32,
     current: Vec<Snapshot>,
     peers: HashMap<ObjectId, Peer>,
+    positioning: Positioning,
+}
+
+#[derive(PartialEq, Eq)]
+enum Positioning {
+    Fixed,
+    Automatic,
+    Manual,
 }
 
 pub(super) struct Manager;
@@ -265,8 +273,7 @@ impl Peer {
 }
 
 impl WaylandServer {
-    /// Standard output-management v1 exposes all published heads and tests/applies
-    /// scale changes. Changes to other output properties are rejected atomically.
+    /// Standard output-management v1 exposes published heads and manages scale.
     pub fn enable_output_management(&mut self) {
         assert!(self.state.output_management.is_none());
         let display = self.display.handle();
@@ -276,9 +283,32 @@ impl WaylandServer {
             serial: SERIAL_COUNTER.next_serial().into(),
             current: Vec::new(),
             peers: HashMap::new(),
+            positioning: Positioning::Fixed,
         });
         self.state.refresh_output_management();
     }
+
+    /// Allows clients to arrange outputs owned by the compositor.
+    pub fn enable_output_positioning(&mut self) {
+        self.state.output_management.as_mut().unwrap().positioning = Positioning::Automatic;
+    }
+
+    pub fn output_positions_are_manual(&self) -> bool {
+        self.state
+            .output_management
+            .as_ref()
+            .is_some_and(|management| management.positioning == Positioning::Manual)
+    }
+}
+
+fn position_fits(configuration: OutputConfiguration, position: Point<i32, Logical>) -> bool {
+    // Keep client-selected geometry in the signed Wayland fixed-point range.
+    const LIMIT: f64 = (1 << 23) as f64;
+    let size = configuration.bounds().size;
+    f64::from(position.x) >= -LIMIT
+        && f64::from(position.x) + size.w <= LIMIT
+        && f64::from(position.y) >= -LIMIT
+        && f64::from(position.y) + size.h <= LIMIT
 }
 impl State {
     pub(super) fn refresh_output_management(&mut self) {
@@ -507,7 +537,8 @@ impl Dispatch2<config::ZwlrOutputConfigurationV1, State> for Configuration {
                     );
                     return;
                 }
-                let mut scales = Vec::new();
+                let mut changes = Vec::new();
+                let mut manual = false;
                 for selected in &transaction.selected {
                     if !transaction.identities.contains(&selected.identity) {
                         resource.cancelled();
@@ -536,9 +567,6 @@ impl Dispatch2<config::ZwlrOutputConfigurationV1, State> for Configuration {
                         }
                     };
                     if !mode_ok
-                        || properties.position.is_some_and(|position| {
-                            position != (configuration.location.x, configuration.location.y)
-                        })
                         || properties
                             .transform
                             .is_some_and(|transform| transform != wl_output::Transform::Normal)
@@ -546,7 +574,7 @@ impl Dispatch2<config::ZwlrOutputConfigurationV1, State> for Configuration {
                         resource.failed();
                         return;
                     }
-                    if let Some(value) = properties.scale {
+                    let scale = if let Some(value) = properties.scale {
                         let Ok(scale) = OutputScale::new(value) else {
                             resource.failed();
                             return;
@@ -558,11 +586,40 @@ impl Dispatch2<config::ZwlrOutputConfigurationV1, State> for Configuration {
                             resource.failed();
                             return;
                         }
-                        scales.push((selected.identity.clone(), scale));
+                        Some(scale)
+                    } else {
+                        None
+                    };
+                    let position = properties
+                        .position
+                        .map(Point::from)
+                        .filter(|position| *position != configuration.location);
+                    if let Some(position) = position {
+                        if current.positioning == Positioning::Fixed
+                            || state.session_lock.active()
+                            || state.input_activity != super::InputActivity::Enabled
+                            || !position_fits(
+                                OutputConfiguration {
+                                    scale: scale.map_or(configuration.scale, OutputScale::value),
+                                    ..configuration
+                                },
+                                position,
+                            )
+                        {
+                            resource.failed();
+                            return;
+                        }
+                        manual = true;
+                    }
+                    if position.is_some() || scale.is_some() {
+                        changes.push((selected.identity.clone(), scale, position));
                     }
                 }
                 if matches!(request, config::Request::Apply) {
-                    state.apply_output_scales(&scales);
+                    if manual {
+                        state.output_management.as_mut().unwrap().positioning = Positioning::Manual;
+                    }
+                    state.apply_runtime_output_geometry(&changes);
                 }
                 resource.succeeded();
             }

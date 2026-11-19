@@ -1,7 +1,12 @@
 use super::*;
 use afar_control::{Client, Value, json};
+use wayland_client::event_created_child;
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1 as shell, zwlr_layer_surface_v1 as layer,
+};
+use wayland_protocols_wlr::output_management::v1::client::{
+    zwlr_output_configuration_head_v1 as config_head, zwlr_output_configuration_v1 as config,
+    zwlr_output_head_v1 as head, zwlr_output_manager_v1 as manager, zwlr_output_mode_v1 as mode,
 };
 
 pub(super) struct Head {
@@ -9,6 +14,72 @@ pub(super) struct Head {
     name: String,
     location: (i32, i32),
 }
+
+#[derive(Default)]
+pub(super) struct LayoutControl {
+    pub manager: Option<manager::ZwlrOutputManagerV1>,
+    heads: HashMap<String, head::ZwlrOutputHeadV1>,
+    serial: Option<u32>,
+    applied: bool,
+}
+
+impl Dispatch<manager::ZwlrOutputManagerV1, ()> for Probe {
+    fn event(
+        state: &mut Self,
+        _: &manager::ZwlrOutputManagerV1,
+        event: manager::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let manager::Event::Done { serial } = event {
+            state.output_layout.serial = Some(serial);
+        }
+    }
+    event_created_child!(Probe, manager::ZwlrOutputManagerV1, [0 => (head::ZwlrOutputHeadV1, ())]);
+}
+
+impl Dispatch<head::ZwlrOutputHeadV1, ()> for Probe {
+    fn event(
+        state: &mut Self,
+        object: &head::ZwlrOutputHeadV1,
+        event: head::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            head::Event::Name { name } => {
+                state.output_layout.heads.insert(name, object.clone());
+            }
+            head::Event::Finished => {
+                state.output_layout.heads.retain(|_, head| head != object);
+            }
+            _ => (),
+        }
+    }
+    event_created_child!(Probe, head::ZwlrOutputHeadV1, [3 => (mode::ZwlrOutputModeV1, ())]);
+}
+
+impl Dispatch<config::ZwlrOutputConfigurationV1, ()> for Probe {
+    fn event(
+        state: &mut Self,
+        _: &config::ZwlrOutputConfigurationV1,
+        event: config::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        assert!(
+            matches!(event, config::Event::Succeeded),
+            "layout update returned {event:?}"
+        );
+        state.output_layout.applied = true;
+    }
+}
+
+delegate_noop!(Probe: ignore config_head::ZwlrOutputConfigurationHeadV1);
+delegate_noop!(Probe: ignore mode::ZwlrOutputModeV1);
 
 impl Head {
     pub(super) fn new(output: wl_output::WlOutput) -> Self {
@@ -469,6 +540,60 @@ pub(super) fn run(automatic: bool) {
             second,
         );
         assert_eq!(state.focus, Some(focus));
+    }
+    if automatic {
+        queue.roundtrip(&mut state).unwrap();
+        let layout = &state.output_layout;
+        let transaction =
+            layout
+                .manager
+                .as_ref()
+                .unwrap()
+                .create_configuration(layout.serial.unwrap(), &qh, ());
+        transaction
+            .enable_head(&layout.heads[first], &qh, ())
+            .set_position(-(first_width as i32), 64);
+        transaction
+            .enable_head(&layout.heads[second], &qh, ())
+            .set_position(0, 64);
+        transaction.apply();
+        until(&connection, &mut queue, &mut state, |state| {
+            state.output_layout.applied
+        });
+        transaction.destroy();
+        let check_layout = |control: &mut Client| {
+            let current = control.call("state.get", json!({})).unwrap();
+            assert_eq!(output(&current, first)["x"], -first_width);
+            assert_eq!(output(&current, first)["y"], 64);
+            assert_eq!(output(&current, second)["x"], 0);
+            assert_eq!(output(&current, second)["y"], 64);
+            assert_eq!(current["focused_window"], right_id);
+        };
+        check_layout(&mut control);
+        present(&connection, &mut queue, &mut state, &right.0, 20, second);
+        control
+            .call("output.set_scale", json!({"name":first,"scale":2.}))
+            .unwrap();
+        check_layout(&mut control);
+        std::fs::write(&status_path, b"2\n").unwrap();
+        let removed = snapshot(&mut control, |state| {
+            state["outputs"].as_array().unwrap().len() == 1
+        });
+        assert_eq!(output(&removed, second)["y"], 64);
+        std::fs::write(&status_path, b"1\n").unwrap();
+        let restored = snapshot(&mut control, |state| {
+            state["outputs"].as_array().unwrap().len() == 2
+        });
+        let right_edge =
+            (output(&restored, second)["pixel_width"].as_f64().unwrap() / 2.).ceil() as i32;
+        assert_eq!(output(&restored, first)["x"], right_edge);
+        assert_eq!(output(&restored, first)["y"], 64);
+        assert_eq!(output(&restored, second)["y"], 64);
+        assert_eq!(restored["focused_window"], right_id);
+        present(&connection, &mut queue, &mut state, &right.0, 21, second);
+        println!(
+            "PASS: wlr output positions survive scaling and hotplug while the existing client keeps presenting"
+        );
     }
     for window in [left, right] {
         window.2.destroy();
