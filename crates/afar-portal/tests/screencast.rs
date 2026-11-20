@@ -444,6 +444,13 @@ fn portal_selects_window_and_streams_pixels() {
             consume(&portal, &monitor, streams[0].0, root, "monitor", 1).await,
             expected
         );
+        let remote: zbus::zvariant::OwnedFd = portal
+            .call("OpenPipeWireRemote", &(&monitor, Dict::new()))
+            .await
+            .unwrap();
+        let receiver = support::video::Receiver::new(remote.into(), streams[0].0);
+        receiver.expect((8, 6), &expected);
+        drop(receiver);
         let monitor = Proxy::new(
             &client,
             "org.freedesktop.portal.Desktop",

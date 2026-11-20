@@ -10,12 +10,29 @@ use spa::pod::{Object, Pod, Property, PropertyFlags, Value, serialize::PodSerial
 
 struct State {
     size: (u32, u32),
-    latest: Option<Vec<u8>>,
+    latest: Option<Frame>,
     streaming: bool,
     bound: bool,
     negotiated: bool,
     explicit_trigger_enabled: bool,
     error: Option<String>,
+}
+
+struct Frame {
+    pixels: Vec<u8>,
+    pending: bool,
+}
+
+impl State {
+    fn has_pending_frame(&self) -> bool {
+        self.latest.as_ref().is_some_and(|frame| frame.pending)
+    }
+
+    fn republish_frame(&mut self) {
+        if let Some(frame) = &mut self.latest {
+            frame.pending = true;
+        }
+    }
 }
 
 pub(crate) struct Video {
@@ -142,6 +159,9 @@ impl Video {
                 log::debug!("PipeWire state: {new:?}");
                 let mut state = state.borrow_mut();
                 state.streaming = matches!(new, StreamState::Streaming);
+                if state.streaming {
+                    state.republish_frame();
+                }
                 if matches!(new, StreamState::Paused | StreamState::Streaming) {
                     state.bound = true;
                 }
@@ -177,7 +197,10 @@ impl Video {
                     Ok(())
                 })();
                 match result {
-                    Ok(()) => state.negotiated = true,
+                    Ok(()) => {
+                        state.negotiated = true;
+                        state.republish_frame();
+                    }
                     Err(error) => state.error = Some(error.to_string()),
                 }
             })
@@ -215,7 +238,7 @@ impl Video {
             let active = state.streaming && state.negotiated;
             let prime = active && !state.explicit_trigger_enabled;
             state.explicit_trigger_enabled |= active;
-            (prime, active && state.latest.is_some())
+            (prime, active && state.has_pending_frame())
         };
         if prime {
             // Opt into explicit driving before the first buffer can auto-trigger a cycle.
@@ -239,15 +262,18 @@ impl Video {
             .data()
             .ok_or("PipeWire video buffer is not CPU-mapped")?;
         let mut state = self.state.borrow_mut();
-        let pixels = state.latest.take().unwrap();
+        let stride = (state.size.0 * 4) as i32;
+        let frame = state.latest.as_mut().unwrap();
+        let pixels = &frame.pixels;
         if destination.len() < pixels.len() {
             return Err("PipeWire video buffer is smaller than the negotiated frame".into());
         }
-        destination[..pixels.len()].copy_from_slice(&pixels);
+        destination[..pixels.len()].copy_from_slice(pixels);
         let chunk = data.chunk_mut();
         *chunk.offset_mut() = 0;
-        *chunk.stride_mut() = (state.size.0 * 4) as i32;
+        *chunk.stride_mut() = stride;
         *chunk.size_mut() = pixels.len() as u32;
+        frame.pending = false;
         Ok(true)
     }
     pub(crate) fn node(&self) -> Option<u32> {
@@ -262,7 +288,7 @@ impl Video {
         state.streaming && state.negotiated
     }
     pub(crate) fn wants_frame(&self) -> bool {
-        self.active() && self.state.borrow().latest.is_none()
+        self.active() && !self.state.borrow().has_pending_frame()
     }
     pub(crate) fn submit(&self, size: (u32, u32), pixels: Vec<u8>) -> super::Result<()> {
         if self.state.borrow().size != size {
@@ -275,7 +301,10 @@ impl Video {
                 Pod::from_bytes(&format).ok_or("Invalid updated video format")?
             ])?;
         }
-        self.state.borrow_mut().latest = Some(pixels);
+        self.state.borrow_mut().latest = Some(Frame {
+            pixels,
+            pending: true,
+        });
         Ok(())
     }
 }
