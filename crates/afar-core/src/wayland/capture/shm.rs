@@ -1,5 +1,5 @@
 use smithay::{
-    reexports::wayland_server::protocol::wl_shm,
+    reexports::wayland_server::protocol::{wl_buffer::WlBuffer, wl_shm},
     utils::Rectangle,
     wayland::{
         image_copy_capture::Frame,
@@ -42,23 +42,37 @@ pub(crate) struct ShmReadback<'a> {
 }
 
 impl ShmReadback<'_> {
+    fn layout(&self, region: Rect) -> BufferData {
+        debug_assert!(self.bounds.contains_rect(region));
+        let offset = region.loc - self.bounds.loc;
+        let stride = self.bounds.size.w * 4;
+        BufferData {
+            offset: offset.y * stride + offset.x * 4,
+            width: region.size.w,
+            height: region.size.h,
+            stride,
+            format: wl_shm::Format::Argb8888,
+        }
+    }
+
+    pub(in crate::wayland) fn copy_region(
+        &self,
+        buffer: &WlBuffer,
+        region: Rect,
+    ) -> Result<(), BufferCopyError> {
+        copy_buffer_contents(buffer, self.pixels, self.layout(region))
+    }
+
     pub(super) fn copy_image(
         self,
         frame: &Frame,
         damage: Option<&[Rect]>,
     ) -> Result<(), BufferCopyError> {
         let buffer = frame.buffer();
-        let layout = BufferData {
-            offset: 0,
-            width: self.bounds.size.w,
-            height: self.bounds.size.h,
-            stride: self.bounds.size.w * 4,
-            format: wl_shm::Format::Argb8888,
-        };
         let Some(regions) = damage
             .filter(|regions| self.bounds.loc != (0, 0).into() || !regions.contains(&self.bounds))
         else {
-            return copy_buffer_contents(&buffer, self.pixels, layout);
+            return self.copy_region(&buffer, self.bounds);
         };
         let regions: Vec<_> = regions
             .iter()
@@ -70,7 +84,7 @@ impl ShmReadback<'_> {
         copy_buffer_regions(
             &buffer,
             self.pixels,
-            layout,
+            self.layout(self.bounds),
             (self.bounds.loc.x, self.bounds.loc.y).into(),
             &regions,
         )

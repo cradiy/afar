@@ -5,6 +5,7 @@ use wayland_protocols_wlr::screencopy::v1::client::{
 };
 
 pub(super) mod dmabuf;
+mod gpu;
 mod multi_output;
 
 struct Globals {

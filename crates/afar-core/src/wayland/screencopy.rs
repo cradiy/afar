@@ -18,12 +18,12 @@ use smithay::{
             protocol::{wl_buffer::WlBuffer, wl_output::WlOutput, wl_shm},
         },
     },
-    utils::{Rectangle, Transform},
-    wayland::shm::{BufferCopyError, BufferData, copy_buffer_contents, with_buffer_contents},
+    utils::Rectangle,
+    wayland::shm::{BufferCopyError, with_buffer_contents},
 };
 
 use super::{
-    ClientState, OutputConfiguration, State, WaylandServer,
+    ClientState, OutputConfiguration, ShmReadback, State, WaylandServer,
     capture::damage::{CaptureScope, OutputDamage, Rect, accumulate},
 };
 
@@ -244,25 +244,13 @@ impl Request {
 
     pub fn complete(
         self,
-        pixels: &[u8],
-        transform: Transform,
+        readback: ShmReadback<'_>,
         stamp: Duration,
     ) -> Result<(), BufferCopyError> {
         if self.failed() {
             return Ok(());
         }
-        // Both GLES producers render capture images in the output's normal orientation.
-        assert_eq!(transform, Transform::Normal);
-        let region = self.specification.region;
-        let width = self.specification.configuration.size.w;
-        let layout = BufferData {
-            offset: (region.loc.y * width + region.loc.x) * 4,
-            width: region.size.w,
-            height: region.size.h,
-            stride: width * 4,
-            format: wl_shm::Format::Argb8888,
-        };
-        if let Err(error) = copy_buffer_contents(&self.buffer, pixels, layout) {
+        if let Err(error) = readback.copy_region(&self.buffer, self.specification.region) {
             self.fail();
             return Err(error);
         }

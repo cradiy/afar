@@ -252,7 +252,7 @@ impl CaptureRequest {
                 .reduce(Rect::merge)
                 .expect("admitted capture has damage");
         }
-        Rectangle::from_size(self.configuration().size)
+        self.region()
     }
     pub fn configuration(&self) -> OutputConfiguration {
         match self {
@@ -507,7 +507,7 @@ impl WaylandServer {
         self.state.refresh_output_captures();
         let request = match request {
             CaptureRequest::Screencopy(request) => {
-                return request.complete(readback.pixels, Transform::Normal, stamp);
+                return request.complete(readback, stamp);
             }
             CaptureRequest::Image(request) => request,
             CaptureRequest::Cursor(request) => {

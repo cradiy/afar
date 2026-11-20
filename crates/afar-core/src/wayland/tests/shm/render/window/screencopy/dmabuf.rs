@@ -230,7 +230,10 @@ pub(in super::super) fn read(renderer: &mut GlesRenderer, dma: &mut Dmabuf) -> V
     renderer.map_texture(&mapping).unwrap().to_vec()
 }
 
-fn prepare(server: &mut WaylandServer, renderer: &mut GlesRenderer) -> (OutputCapture, SyncPoint) {
+pub(super) fn prepare(
+    server: &mut WaylandServer,
+    renderer: &mut GlesRenderer,
+) -> (OutputCapture, SyncPoint) {
     let mut sync = SyncPoint::signaled();
     let capture_output = server.output_identity().unwrap();
     let capture = OutputCapture::prepare(
