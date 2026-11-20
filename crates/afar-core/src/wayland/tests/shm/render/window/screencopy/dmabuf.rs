@@ -236,11 +236,13 @@ pub(super) fn prepare(
 ) -> (OutputCapture, SyncPoint) {
     let mut sync = SyncPoint::signaled();
     let capture_output = server.output_identity().unwrap();
+    let windows = server.sample_window_captures(&capture_output, renderer);
     let capture = OutputCapture::prepare(
         server,
         &capture_output,
         renderer,
         Color32F::new(0., 0., 0., 1.),
+        windows,
         crate::backend::CursorScene {
             named: None,
             tablets: &[],
@@ -702,11 +704,13 @@ fn native_toplevel_capture_places_named_and_client_cursors_in_window_coordinates
         peer.sync(&mut server);
         let mut sync = SyncPoint::signaled();
         let capture_output = server.output_identity().unwrap();
+        let windows = server.sample_window_captures(&capture_output, renderer);
         let mut capture = OutputCapture::prepare(
             &mut server,
             &capture_output,
             renderer,
             Color32F::new(0., 0., 0., 1.),
+            windows,
             crate::backend::CursorScene {
                 named: (!client_cursor).then_some(&named),
                 tablets: &[],

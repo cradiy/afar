@@ -643,6 +643,7 @@ impl Session {
         } else {
             server.update_capture_damage(&identity, &elements, clear);
         }
+        let window_captures = server.sample_window_captures(&identity, self.output.renderer());
         server.flush()?;
         if server.output_capture_pending(&identity) {
             self.output.invalidate();
@@ -665,6 +666,7 @@ impl Session {
             &identity,
             self.output.renderer(),
             clear,
+            window_captures,
             CursorScene {
                 named: cursor.as_ref(),
                 tablets: &[],

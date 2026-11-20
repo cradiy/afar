@@ -325,6 +325,8 @@ impl DirectOutput {
         if let Some(identity) = identity {
             server.update_capture_damage(identity, &elements, clear);
         }
+        let window_captures =
+            identity.map(|identity| server.sample_window_captures(identity, graphics.renderer()));
         if identity.is_some_and(|identity| server.output_capture_pending(identity)) {
             self.output.invalidate();
         }
@@ -358,6 +360,7 @@ impl DirectOutput {
                 identity,
                 graphics.renderer(),
                 clear,
+                window_captures.expect("window captures sampled for the rendering output"),
                 CursorScene {
                     named: pointer,
                     tablets,

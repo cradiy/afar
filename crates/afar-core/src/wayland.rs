@@ -107,8 +107,8 @@ mod xwayland;
 mod xwm;
 
 pub use app_menu::AppMenuAddress;
-pub use capture::CaptureDmabufCapabilities;
 pub(crate) use capture::{CaptureContent, CaptureRequest, ShmReadback};
+pub use capture::{CaptureDmabufCapabilities, WindowCaptureScenes};
 pub use dmabuf::DmabufCapabilities;
 pub(crate) use fifo::SceneFifo;
 pub use frame::FrameCallbacks;

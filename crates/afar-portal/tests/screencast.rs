@@ -393,8 +393,8 @@ fn portal_selects_window_and_streams_pixels() {
         assert_eq!(u32::try_from(&streams[0].1["source_type"]).unwrap(), 2);
         let node = streams[0].0;
         assert_eq!(
-            consume(&portal, &session, node, root, "window", 3).await,
-            support::Window::pixels().repeat(3)
+            consume(&portal, &session, node, root, "window", 1).await,
+            support::Window::pixels()
         );
         let remote: zbus::zvariant::OwnedFd = portal
             .call("OpenPipeWireRemote", &(&session, Dict::new()))

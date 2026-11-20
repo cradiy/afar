@@ -29,8 +29,9 @@ pub(super) mod damage;
 mod shm;
 mod window;
 
-use damage::{CaptureScope, OutputDamage, Rect, accumulate};
+use damage::{CaptureScope, Damage, DamageHistory, OutputDamage, Rect, accumulate};
 pub(crate) use shm::ShmReadback;
+pub use window::WindowCaptureScenes;
 
 /// Verified writable capture format on one renderer's allocation device.
 #[derive(Clone)]
@@ -50,6 +51,7 @@ pub(super) struct Capture {
     sessions: Vec<CaptureSession>,
     cursors: cursor::Cursors,
     pending: Vec<ImageRequest>,
+    window_damage: DamageHistory<WindowMapping>,
     epoch: u64,
     active: bool,
     supported: bool,
@@ -59,6 +61,7 @@ struct CaptureSession {
     session: Session,
     size: Size<i32, Physical>,
     output_scope: Option<CaptureScope>,
+    window_scope: Option<WindowMapping>,
 }
 
 fn target_configuration(
@@ -100,10 +103,10 @@ pub(crate) struct ImageRequest {
 }
 
 #[derive(Clone, Default)]
-struct LastOutputFrame(Rc<Cell<Option<u64>>>);
+struct LastFrame(Rc<Cell<Option<u64>>>);
 
 struct SessionDamage {
-    last_ready: LastOutputFrame,
+    last_ready: LastFrame,
     captured: Option<SampledDamage>,
 }
 
@@ -114,32 +117,39 @@ struct SampledDamage {
 }
 
 impl ImageRequest {
-    fn scope(&self) -> CaptureScope {
-        (self.output.downgrade(), self.paint_cursor)
+    fn history<'a>(
+        &self,
+        outputs: &'a OutputDamage,
+        windows: &'a DamageHistory<WindowMapping>,
+    ) -> Option<&'a Damage> {
+        match self.target.as_ref() {
+            Some(target) => windows.scopes.get(target),
+            None => outputs
+                .scopes
+                .get(&(self.output.downgrade(), self.paint_cursor)),
+        }
     }
 
-    fn ready(&self, history: &OutputDamage) -> bool {
+    fn ready(&self, history: Option<&Damage>) -> bool {
         self.damage.as_ref().is_none_or(|damage| {
-            history
-                .regions(
-                    &self.scope(),
-                    damage.last_ready.0.get(),
-                    Rectangle::from_size(self.configuration.size),
-                )
-                .next()
-                .is_some()
+            Damage::regions(
+                history,
+                damage.last_ready.0.get(),
+                Rectangle::from_size(self.configuration.size),
+            )
+            .next()
+            .is_some()
         })
     }
 
-    fn admit(&mut self, history: &OutputDamage) -> bool {
-        let scope = self.scope();
+    fn admit(&mut self, history: Option<&Damage>) -> bool {
         let Some(damage) = &mut self.damage else {
             return true;
         };
         let bounds = Rectangle::from_size(self.configuration.size);
         let mut regions = Vec::new();
         accumulate(
-            history.regions(&scope, damage.last_ready.0.get(), bounds),
+            Damage::regions(history, damage.last_ready.0.get(), bounds),
             &mut regions,
         );
         if regions.is_empty() {
@@ -151,7 +161,7 @@ impl ImageRequest {
             None
         };
         damage.captured = Some(SampledDamage {
-            revision: history.current(&scope),
+            revision: history.map_or(0, |history| history.revision),
             scene: regions,
             shm,
         });
@@ -160,7 +170,7 @@ impl ImageRequest {
 
     fn success(self, transform: Transform, stamp: Duration) {
         let regions = if let Some(damage) = self.damage {
-            let sampled = damage.captured.expect("capture sampled output damage");
+            let sampled = damage.captured.expect("capture sampled scene damage");
             damage.last_ready.0.set(Some(sampled.revision));
             sampled
                 .scene
@@ -185,7 +195,7 @@ impl ImageRequest {
             let sampled = damage
                 .captured
                 .as_ref()
-                .expect("capture sampled output damage");
+                .expect("capture sampled scene damage");
             sampled.shm.as_deref().unwrap_or(&sampled.scene)
         })
     }
@@ -324,7 +334,7 @@ impl Capture {
                 .iter()
                 .any(|entry| entry.output_scope.as_ref() == Some(scope))
                 || self.pending.iter().any(|request| {
-                    request.damage.is_some()
+                    request.target.is_none()
                         && request.output == scope.0
                         && request.paint_cursor == scope.1
                 }))
@@ -347,6 +357,7 @@ impl Capture {
             sessions: Vec::new(),
             cursors: cursor::Cursors::default(),
             pending: Vec::new(),
+            window_damage: DamageHistory::default(),
             epoch: 0,
             active: false,
             supported: true,
@@ -422,11 +433,10 @@ impl WaylandServer {
     pub fn output_capture_pending(&self, identity: &WeakOutput) -> bool {
         let history = &self.state.output_capture_damage;
         self.state.capture.as_ref().is_some_and(|capture| {
-            capture
-                .pending
-                .iter()
-                .any(|request| request.output == *identity && request.ready(history))
-                || capture.cursors.ready(&self.state, identity)
+            capture.pending.iter().any(|request| {
+                request.output == *identity
+                    && request.ready(request.history(history, &capture.window_damage))
+            }) || capture.cursors.ready(&self.state, identity)
         }) || self
             .state
             .screencopy
@@ -448,7 +458,8 @@ impl WaylandServer {
                 capture
                     .pending
                     .extract_if(.., |request| {
-                        request.output == *identity && request.admit(history)
+                        request.output == *identity
+                            && request.admit(request.history(history, &capture.window_damage))
                     })
                     .map(CaptureRequest::Image),
             );
@@ -680,6 +691,7 @@ impl State {
             for session in capture.sessions.drain(..) {
                 session.session.stop();
             }
+            capture.window_damage.scopes.clear();
             return;
         }
         capture.active = true;
@@ -732,6 +744,15 @@ impl State {
             };
             if entry.size != current.size {
                 entry.size = current.size;
+                if entry.window_scope.is_some() {
+                    entry
+                        .session
+                        .user_data()
+                        .get::<LastFrame>()
+                        .unwrap()
+                        .0
+                        .set(None);
+                }
                 entry
                     .session
                     .update_constraints(constraints(current, self.capture_dmabuf.as_ref()));
@@ -740,6 +761,16 @@ impl State {
         }) {
             entry.session.stop();
         }
+        capture.window_damage.scopes.retain(|target, _| {
+            capture
+                .sessions
+                .iter()
+                .any(|entry| entry.window_scope.as_ref() == Some(target))
+                || capture
+                    .pending
+                    .iter()
+                    .any(|request| request.window_damage_target() == Some(target))
+        });
     }
 }
 
@@ -789,12 +820,18 @@ impl ImageCopyCaptureHandler for State {
         let configuration = self
             .source_configuration(&source)
             .expect("new capture session has valid constraints");
-        let output_scope = source.user_data().get::<WeakOutput>().map(|identity| {
-            session
-                .user_data()
-                .insert_if_missing(LastOutputFrame::default);
-            (identity.clone(), session.draw_cursor())
-        });
+        let output_scope = source
+            .user_data()
+            .get::<WeakOutput>()
+            .map(|identity| (identity.clone(), session.draw_cursor()));
+        let window_scope = if session.draw_cursor() {
+            None
+        } else {
+            source.user_data().get::<WindowMapping>().cloned()
+        };
+        if output_scope.is_some() || window_scope.is_some() {
+            session.user_data().insert_if_missing(LastFrame::default);
+        }
         self.capture
             .as_mut()
             .unwrap()
@@ -803,6 +840,7 @@ impl ImageCopyCaptureHandler for State {
                 session,
                 size: configuration.size,
                 output_scope,
+                window_scope,
             });
     }
     fn frame(&mut self, session: &SessionRef, frame: Frame) {
@@ -832,7 +870,7 @@ impl ImageCopyCaptureHandler for State {
         let capture = self.capture.as_mut().unwrap();
         let damage = session
             .user_data()
-            .get::<LastOutputFrame>()
+            .get::<LastFrame>()
             .map(|last| SessionDamage {
                 last_ready: last.clone(),
                 captured: None,

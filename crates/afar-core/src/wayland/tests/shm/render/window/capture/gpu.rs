@@ -32,11 +32,13 @@ fn native_output_shm_readback_combines_clients_and_preserves_undamaged_pixels() 
             .unwrap();
         server.update_capture_damage(&identity, &elements, Color32F::BLACK);
         let mut sync = SyncPoint::signaled();
+        let windows = server.sample_window_captures(&identity, renderer);
         let mut capture = OutputCapture::prepare(
             server,
             &identity,
             renderer,
             Color32F::BLACK,
+            windows,
             CursorScene {
                 named: None,
                 tablets: &[],

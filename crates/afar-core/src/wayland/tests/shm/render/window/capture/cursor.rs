@@ -708,11 +708,13 @@ fn gpu_cursor_capture_isolates_theme_and_subsurface_images_and_keeps_transparenc
             }
             let mut sync = SyncPoint::signaled();
             let capture_output = server.output_identity().unwrap();
+            let windows = server.sample_window_captures(&capture_output, renderer);
             let mut capture = OutputCapture::prepare(
                 &mut server,
                 &capture_output,
                 renderer,
                 Color32F::new(1., 0., 0., 1.),
+                windows,
                 crate::backend::CursorScene {
                     named: (!client_cursor).then_some(&named),
                     tablets: &[],

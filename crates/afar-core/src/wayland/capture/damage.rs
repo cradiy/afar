@@ -1,4 +1,7 @@
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{HashMap, VecDeque},
+    hash::Hash,
+};
 
 use smithay::{
     backend::renderer::{
@@ -18,23 +21,49 @@ const MAX_DAMAGE_RECTS: usize = 16;
 pub(in crate::wayland) type Rect = Rectangle<i32, Physical>;
 pub(in crate::wayland) type CaptureScope = (WeakOutput, bool);
 
-#[derive(Default)]
-pub(in crate::wayland) struct OutputDamage {
+pub(in crate::wayland) type OutputDamage = DamageHistory<CaptureScope>;
+
+pub(in crate::wayland) struct DamageHistory<K> {
     revision: u64,
-    scopes: HashMap<CaptureScope, Damage>,
+    pub(super) scopes: HashMap<K, Damage>,
 }
 
-struct Damage {
+impl<K> Default for DamageHistory<K> {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            scopes: HashMap::new(),
+        }
+    }
+}
+
+pub(super) struct Damage {
     configuration: OutputConfiguration,
     generation: u64,
     clear: Color32F,
     tracker: OutputDamageTracker,
-    revision: u64,
+    pub(super) revision: u64,
     floor: u64,
     history: VecDeque<(u64, Vec<Rect>)>,
 }
 
 impl Damage {
+    pub(super) fn regions(
+        history: Option<&Self>,
+        baseline: Option<u64>,
+        region: Rect,
+    ) -> impl Iterator<Item = Rect> + use<'_> {
+        let incremental =
+            baseline.filter(|last| history.is_none_or(|history| *last >= history.floor));
+        incremental.is_none().then_some(region).into_iter().chain(
+            history
+                .zip(incremental)
+                .into_iter()
+                .flat_map(|(history, revision)| history.since(revision))
+                .filter_map(move |changed| changed.intersection(region)),
+        )
+    }
+
     fn since(&self, last: u64) -> impl Iterator<Item = Rect> + '_ {
         self.history
             .iter()
@@ -59,32 +88,23 @@ pub(in crate::wayland) fn accumulate(
     }
 }
 
-impl OutputDamage {
+impl<K: Eq + Hash> DamageHistory<K> {
     pub(in crate::wayland) fn regions(
         &self,
-        scope: &CaptureScope,
+        scope: &K,
         baseline: Option<u64>,
         region: Rect,
-    ) -> impl Iterator<Item = Rect> + use<'_> {
-        let history = self.scopes.get(scope);
-        let incremental =
-            baseline.filter(|last| history.is_none_or(|history| *last >= history.floor));
-        incremental.is_none().then_some(region).into_iter().chain(
-            history
-                .zip(incremental)
-                .into_iter()
-                .flat_map(|(history, revision)| history.since(revision))
-                .filter_map(move |changed| changed.intersection(region)),
-        )
+    ) -> impl Iterator<Item = Rect> + use<'_, K> {
+        Damage::regions(self.scopes.get(scope), baseline, region)
     }
 
-    pub(in crate::wayland) fn current(&self, scope: &CaptureScope) -> u64 {
+    pub(in crate::wayland) fn current(&self, scope: &K) -> u64 {
         self.scopes.get(scope).map_or(0, |damage| damage.revision)
     }
 
-    fn observe<E: Element>(
+    pub(super) fn observe<E: Element>(
         &mut self,
-        scope: CaptureScope,
+        scope: K,
         configuration: OutputConfiguration,
         generation: u64,
         elements: &[E],
@@ -127,7 +147,7 @@ impl OutputDamage {
             self.revision = self
                 .revision
                 .checked_add(1)
-                .expect("output capture damage revision exhausted");
+                .expect("capture damage revision exhausted");
             damage.revision = self.revision;
             let mut regions = if damage.history.len() == MAX_DAMAGE_HISTORY {
                 let (revision, regions) = damage.history.pop_front().unwrap();
@@ -154,7 +174,7 @@ impl State {
                     || capture
                         .pending
                         .iter()
-                        .any(|request| request.damage.is_some()))
+                        .any(|request| request.target.is_none()))
         }) || self.screencopy.as_ref().is_some_and(|copy| copy.active());
         self.output_capture_damage
             .scopes

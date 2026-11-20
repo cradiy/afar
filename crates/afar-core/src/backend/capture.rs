@@ -18,7 +18,7 @@ use crate::{
     composition::{OutputCompositor, OutputGeometry},
     wayland::{
         CaptureContent, CaptureRequest, OutputConfiguration, SceneElement, ShmReadback,
-        WaylandServer,
+        WaylandServer, WindowCaptureScenes,
     },
 };
 
@@ -41,6 +41,7 @@ struct Image {
 struct CaptureScene {
     configuration: OutputConfiguration,
     content: CaptureContent,
+    window_elements: Option<Vec<SceneElement<GlesRenderer>>>,
 }
 /// Cursor pixels imported at a fixed physical origin for one composed frame.
 pub struct CursorCapture {
@@ -142,6 +143,7 @@ impl OutputCapture {
         identity: &smithay::output::WeakOutput,
         renderer: &mut GlesRenderer,
         clear: Color32F,
+        mut windows: WindowCaptureScenes,
         mut cursor_scene: CursorScene<'_>,
         sync: &mut SyncPoint,
     ) -> Option<Self> {
@@ -191,6 +193,10 @@ impl OutputCapture {
             if capture.images.iter().any(|image| image.content == content) {
                 continue;
             }
+            let window_elements = request
+                .window()
+                .filter(|_| !request.paint_cursor())
+                .map(|window| windows.take(window));
             let result = capture.render_image(
                 server,
                 renderer,
@@ -198,6 +204,7 @@ impl OutputCapture {
                 CaptureScene {
                     configuration,
                     content,
+                    window_elements,
                 },
                 &mut cursor_scene,
                 sync,
@@ -242,6 +249,7 @@ impl OutputCapture {
         let CaptureScene {
             configuration,
             content,
+            window_elements,
         } = scene;
         let (window, paint_cursor) = match &content {
             CaptureContent::Scene { window, cursor } => (window.as_ref(), *cursor),
@@ -257,6 +265,8 @@ impl OutputCapture {
                     .expect("cursor requests use the frame's imported cursor image")
                     .elements,
             )
+        } else if let Some(elements) = window_elements {
+            elements
         } else if let Some(window) = window {
             server
                 .window_capture_elements(renderer, window, configuration, paint_cursor)
@@ -276,7 +286,9 @@ impl OutputCapture {
             let bounds = cursor_scene.image.as_ref().unwrap().bounds;
             Some((-bounds.loc.x, -bounds.loc.y).into())
         } else if let Some(window) = window {
-            server.window_capture_cursor_offset(window, configuration, &self.output)
+            paint_cursor
+                .then(|| server.window_capture_cursor_offset(window, configuration, &self.output))
+                .flatten()
         } else {
             Some((0, 0).into())
         };

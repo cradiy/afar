@@ -2,6 +2,108 @@ use super::*;
 use crate::wayland::tests::foreign_toplevel::Watcher;
 
 #[test]
+#[ignore = "requires AFAR_TEST_RENDER_NODE; verifies idle and synchronized subsurface capture on GLES"]
+fn native_window_capture_waits_for_effective_subsurface_damage() {
+    use crate::backend::{CursorScene, OutputCapture};
+    use smithay::backend::renderer::sync::SyncPoint;
+
+    let (mut graphics, _) = super::super::screencopy::dmabuf::allocator();
+    let renderer = graphics.renderer();
+    let mut server = server();
+    let identity = server.output_identity().unwrap();
+    let mut app = TestClient::connect(&mut server);
+    let window = Native::new(&app);
+    let red = scene::solid(&app, (6, 4), 0xffff0000);
+    window.xdg.set_window_geometry(0, 0, 6, 4);
+    window.map(&mut app, &mut server, &red);
+    server.place_window(&window.id(&server, &app), (0, 0).into());
+    let child = app.create_surface();
+    let role = app.subsurface(&child, &window.surface);
+    role.set_position(2, 1);
+    let blue = scene::solid(&app, (2, 2), 0xff0000ff);
+    blue.attach(&child);
+    child.commit();
+    window.surface.commit();
+    app.sync(&mut server);
+
+    let mut peer = Capturer::new(&mut server);
+    let (_source, session, log) = window_session(&mut peer, &mut server);
+    let (first, buffer) = peer.frame(&mut server, &session, &log, (6, 4));
+    let mut sample =
+        |server: &mut WaylandServer, expected: Option<Rectangle<i32, smithay::utils::Physical>>| {
+            let windows = server.sample_window_captures(&identity, renderer);
+            assert_eq!(server.output_capture_pending(&identity), expected.is_some());
+            let mut sync = SyncPoint::signaled();
+            let capture = OutputCapture::prepare(
+                server,
+                &identity,
+                renderer,
+                Color32F::BLACK,
+                windows,
+                CursorScene {
+                    named: None,
+                    tablets: &[],
+                    image: None,
+                },
+                &mut sync,
+            );
+            if let Some(expected) = expected {
+                let mut capture = capture.expect("changed window has a capture");
+                assert_eq!(
+                    capture.shm_readback_regions().collect::<Vec<_>>(),
+                    [expected]
+                );
+                sync.wait().unwrap();
+                capture.gpu_ready();
+                assert_eq!(
+                    capture.completed(server, renderer, Duration::from_secs(10)),
+                    None
+                );
+            } else {
+                assert!(capture.is_none());
+            }
+        };
+    sample(&mut server, Some(Rectangle::from_size((6, 4).into())));
+    peer.client.sync(&mut server);
+    assert_eq!(
+        std::mem::take(&mut log.lock().unwrap().damage),
+        [(0, 0, 6, 4)]
+    );
+    first.destroy();
+    let _second = peer.capture(&mut server, &session, &log, &buffer.proxy, &[]);
+    let initial = bytes(&buffer);
+    for _ in 0..3 {
+        sample(&mut server, None);
+    }
+
+    let next = app.buffer(2, 2, wl_shm::Format::Argb8888);
+    write_pixels(
+        &next.file,
+        0,
+        &[0xff0000ff, 0xff00ff00, 0xff0000ff, 0xff0000ff],
+    );
+    child.attach(Some(&next.proxy), 0, 0);
+    child.damage_buffer(1, 0, 1, 1);
+    child.commit();
+    app.sync(&mut server);
+    // The synchronized child update becomes visible only with the parent commit.
+    sample(&mut server, None);
+    window.surface.commit();
+    app.sync(&mut server);
+    sample(
+        &mut server,
+        Some(Rectangle::new((3, 1).into(), (1, 1).into())),
+    );
+    peer.client.sync(&mut server);
+    let mut expected = initial;
+    expected[36..40].copy_from_slice(&0xff00ff00u32.to_ne_bytes());
+    assert_eq!(bytes(&buffer), expected);
+    let log = log.lock().unwrap();
+    assert_eq!(log.ready, 2);
+    assert_eq!(log.damage, [(3, 1, 1, 1)]);
+}
+
+#[test]
 fn window_capture_uses_its_assigned_output_instead_of_the_operation_target() {
     let mut server = server();
     let first = server.output_identity().unwrap();
