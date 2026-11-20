@@ -113,6 +113,12 @@ impl Session {
                                 || current
                                     .as_ref()
                                     .is_some_and(|id| device.frame_requested(id))
+                                || session
+                                    .wayland
+                                    .as_source_ref()
+                                    .server()
+                                    .pending_output_change()
+                                    .is_some()
                             {
                                 session.queue_render();
                             }

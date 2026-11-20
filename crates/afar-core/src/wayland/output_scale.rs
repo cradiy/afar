@@ -1,14 +1,18 @@
 use std::{collections::BTreeMap, fmt};
 
 use smithay::{
-    output::WeakOutput,
+    output::{Mode, WeakOutput},
     utils::{Logical, Physical, Point, Size},
 };
 
 use super::{State, WaylandServer};
 
-pub(super) type RuntimeOutputGeometry =
-    (WeakOutput, Option<OutputScale>, Option<Point<i32, Logical>>);
+pub(super) type RuntimeOutputGeometry = (
+    WeakOutput,
+    Option<OutputScale>,
+    Option<Point<i32, Logical>>,
+    Option<Mode>,
+);
 
 /// A scale representable by the fractional-scale protocol, in 1/120 units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,7 +185,7 @@ impl State {
     ) -> Result<f64, OutputScaleError> {
         self.check_output_scale(name, scale)?;
         let identity = self.outputs.named(name).unwrap().output.downgrade();
-        if self.stage_runtime_output_geometry(&[(identity, Some(scale), None)]) {
+        if self.stage_runtime_output_geometry(&[(identity, Some(scale), None, None)]) {
             self.refresh_output_configuration();
         }
         Ok(scale.value())
@@ -193,7 +197,7 @@ impl State {
         geometry: &[RuntimeOutputGeometry],
     ) -> bool {
         let mut changed = false;
-        for (identity, scale, position) in geometry {
+        for (identity, scale, position, mode) in geometry {
             let output = self.outputs.get_mut(identity).unwrap();
             let mut configuration = output.configuration;
             if let Some(scale) = scale {
@@ -202,6 +206,10 @@ impl State {
             }
             if let Some(position) = position {
                 configuration.location = *position;
+            }
+            if let Some(mode) = mode {
+                configuration.size = mode.size;
+                configuration.refresh_millihertz = mode.refresh;
             }
             changed |= self.stage_output_configuration(identity, configuration);
         }

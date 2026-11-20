@@ -22,6 +22,9 @@ pub(super) struct LayoutControl {
     serial: Option<u32>,
     result: Option<config::Event>,
     enabled: HashMap<wayland_client::backend::ObjectId, bool>,
+    modes: HashMap<wayland_client::backend::ObjectId, Vec<mode::ZwlrOutputModeV1>>,
+    sizes: HashMap<wayland_client::backend::ObjectId, (i32, i32)>,
+    current_modes: HashMap<wayland_client::backend::ObjectId, mode::ZwlrOutputModeV1>,
 }
 
 impl LayoutControl {
@@ -73,6 +76,15 @@ impl Dispatch<head::ZwlrOutputHeadV1, ()> for Probe {
                     .enabled
                     .insert(object.id(), enabled != 0);
             }
+            head::Event::Mode { mode } => state
+                .output_layout
+                .modes
+                .entry(object.id())
+                .or_default()
+                .push(mode),
+            head::Event::CurrentMode { mode } => {
+                state.output_layout.current_modes.insert(object.id(), mode);
+            }
             _ => (),
         }
     }
@@ -93,7 +105,23 @@ impl Dispatch<config::ZwlrOutputConfigurationV1, ()> for Probe {
 }
 
 delegate_noop!(Probe: ignore config_head::ZwlrOutputConfigurationHeadV1);
-delegate_noop!(Probe: ignore mode::ZwlrOutputModeV1);
+impl Dispatch<mode::ZwlrOutputModeV1, ()> for Probe {
+    fn event(
+        state: &mut Self,
+        object: &mode::ZwlrOutputModeV1,
+        event: mode::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let mode::Event::Size { width, height } = event {
+            state
+                .output_layout
+                .sizes
+                .insert(object.id(), (width, height));
+        }
+    }
+}
 
 impl Head {
     pub(super) fn new(output: wl_output::WlOutput) -> Self {
@@ -701,6 +729,88 @@ pub(super) fn run(automatic: bool) {
         assert!(state.output_layout.enabled[&first_head.id()]);
         println!(
             "PASS: output management disables and restores scanout with a stable head, merges geometry changes and preserves the last output"
+        );
+
+        let previous_mode = state.output_layout.current_modes[&second_head.id()].clone();
+        let previous_size = state.output_layout.sizes[&previous_mode.id()];
+        let mode = state.output_layout.modes[&second_head.id()]
+            .iter()
+            .find(|mode| {
+                let size = state.output_layout.sizes[&mode.id()];
+                size.0 < previous_size.0 && size.1 < previous_size.1
+            })
+            .unwrap()
+            .clone();
+        let next_size = state.output_layout.sizes[&mode.id()];
+        let left_geometry = output(&current, first).clone();
+        let modes_in_scanout = || {
+            crtcs
+                .crtcs()
+                .iter()
+                .map(|id| device.get_crtc(*id).unwrap().mode())
+                .collect::<Vec<_>>()
+        };
+        let original_scanout = modes_in_scanout();
+        for (requested, test_only) in [(&mode, true), (&mode, false), (&previous_mode, false)] {
+            let transaction = state.output_layout.transaction(&qh);
+            transaction.enable_head(&first_head, &qh, ());
+            let head = transaction.enable_head(&second_head, &qh, ());
+            head.set_mode(requested);
+            head.set_scale(if requested == &mode { 1.25 } else { 2. });
+            if test_only {
+                transaction.test();
+            } else {
+                transaction.apply();
+            }
+            until(&connection, &mut queue, &mut state, |state| {
+                state.output_layout.result.is_some()
+            });
+            assert!(
+                matches!(state.output_layout.result, Some(config::Event::Succeeded)),
+                "mode request failed: {}",
+                std::fs::read_to_string(&log).unwrap()
+            );
+            transaction.destroy();
+            let expected = if test_only { &previous_mode } else { requested };
+            let desired_size = state.output_layout.sizes[&expected.id()];
+            assert_eq!(
+                &state.output_layout.current_modes[&second_head.id()],
+                expected
+            );
+            let snapshot = control.call("state.get", json!({})).unwrap();
+            let changed = output(&snapshot, second);
+            assert_eq!(
+                (
+                    changed["pixel_width"].as_i64().unwrap() as i32,
+                    changed["pixel_height"].as_i64().unwrap() as i32
+                ),
+                desired_size
+            );
+            assert_eq!(changed["scale"], if expected == &mode { 1.25 } else { 2. });
+            assert_eq!(output(&snapshot, first), &left_geometry);
+            assert_eq!(snapshot["focused_window"], right_id);
+            if desired_size == next_size {
+                let scanout = modes_in_scanout();
+                let changed: Vec<_> = scanout
+                    .iter()
+                    .zip(&original_scanout)
+                    .filter_map(|(next, previous)| (next != previous).then_some(next))
+                    .collect();
+                assert_eq!(changed.len(), 1, "expected exactly one CRTC to change");
+                assert!(
+                    changed[0].is_some_and(|mode| {
+                        (i32::from(mode.size().0), i32::from(mode.size().1)) == desired_size
+                    }),
+                    "successful apply did not install the requested resolution"
+                );
+                present(&connection, &mut queue, &mut state, &right.0, 24, second);
+            } else {
+                assert_eq!(modes_in_scanout(), original_scanout);
+            }
+        }
+        present(&connection, &mut queue, &mut state, &right.0, 25, second);
+        println!(
+            "PASS: advertised mode test preserves scanout, apply changes resolution with scale, and the original mode can be restored"
         );
 
         let transaction = state.output_layout.transaction(&qh);

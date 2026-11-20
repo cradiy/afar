@@ -2,7 +2,7 @@ use std::{collections::HashMap, fmt, io, time::Duration};
 
 use smithay::{
     backend::{
-        drm::{DrmDeviceNotifier, DrmEvent},
+        drm::{DrmDeviceNotifier, DrmError, DrmEvent},
         renderer::{Color32F, gles::GlesRenderer},
         session::Event as SeatEvent,
     },
@@ -25,6 +25,7 @@ pub enum DirectDeviceError {
     Kms(KmsError),
     Renderer(DeviceRendererError),
     Output(DirectOutputError),
+    ModeRollback(DrmError),
 }
 
 impl fmt::Display for DirectDeviceError {
@@ -33,6 +34,7 @@ impl fmt::Display for DirectDeviceError {
             Self::Kms(error) => error.fmt(f),
             Self::Renderer(error) => error.fmt(f),
             Self::Output(error) => error.fmt(f),
+            Self::ModeRollback(error) => write!(f, "could not restore pending DRM mode: {error}"),
         }
     }
 }
@@ -43,6 +45,7 @@ impl std::error::Error for DirectDeviceError {
             Self::Kms(error) => Some(error),
             Self::Renderer(error) => Some(error),
             Self::Output(error) => Some(error),
+            Self::ModeRollback(error) => Some(error),
         }
     }
 }
@@ -180,6 +183,63 @@ impl DirectDevice {
         output.close();
         self.kms.remove_output(id).map_err(DirectDeviceError::Kms)?;
         self.outputs.remove(id);
+        Ok(())
+    }
+
+    /// Validate an advertised timing and its swapchain, then perform a synchronous
+    /// modeset for this CRTC. A test never changes the visible mode.
+    pub fn configure_output_mode(
+        &mut self,
+        id: &KmsOutputId,
+        snapshot: &DrmOutputSnapshot,
+        requested: smithay::output::Mode,
+        test_only: bool,
+    ) -> Result<(), DirectDeviceError> {
+        let kms_error = DirectDeviceError::Kms;
+        let previous = self
+            .kms
+            .output(id)
+            .ok_or(kms_error(KmsError::UnknownOutput))?;
+        if snapshot.probe() != self.kms.probe() {
+            return Err(kms_error(KmsError::DeviceInstance));
+        }
+        let next = snapshot
+            .connectors()
+            .iter()
+            .find(|connector| connector.handle == previous.connector)
+            .and_then(|connector| {
+                connector
+                    .modes
+                    .iter()
+                    .copied()
+                    .find(|mode| smithay::output::Mode::from(*mode) == requested)
+            })
+            .ok_or(kms_error(KmsError::ModeUnavailable(previous.connector)))?;
+        let output = self.outputs.get_mut(id).unwrap();
+        output.check_mode_change().map_err(kms_error)?;
+        self.kms.stage_mode(id, next).map_err(kms_error)?;
+        let geometry = OutputGeometry {
+            size: requested.size,
+            scale: 1.0.into(),
+            transform: smithay::utils::Transform::Normal,
+        };
+        let candidate = (|| {
+            let buffers = super::GbmOutput::new(&self.kms, id, &mut self.graphics, geometry)
+                .map_err(|error| DirectDeviceError::Output(DirectOutputError::Output(error)))?;
+            self.kms
+                .commit_staged_mode(id, next.size() == previous.pending_mode.size(), test_only)
+                .map_err(kms_error)?;
+            Ok(buffers)
+        })();
+        if test_only || candidate.is_err() {
+            self.kms
+                .restore_pending_mode(id, previous.pending_mode)
+                .map_err(DirectDeviceError::ModeRollback)?;
+        }
+        let buffers = candidate?;
+        if !test_only {
+            output.install_mode(buffers, geometry);
+        }
         Ok(())
     }
 

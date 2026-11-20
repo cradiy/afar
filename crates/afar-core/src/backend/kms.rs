@@ -7,6 +7,7 @@ use std::{
 };
 
 use smithay::{
+    backend::allocator::Fourcc,
     backend::drm::{
         CreateDrmNodeError, DrmDevice, DrmDeviceFd, DrmDeviceNotifier, DrmError, DrmEvent,
         DrmEventMetadata, DrmNode, DrmSurface, NodeType, PlaneConfig, PlaneState,
@@ -14,7 +15,7 @@ use smithay::{
     backend::renderer::sync::SyncPoint,
     reexports::{
         calloop::{self, EventSource, Poll, PostAction, Readiness, Token, TokenFactory},
-        drm::control::{Mode, connector, crtc, framebuffer},
+        drm::control::{Device as _, Mode, connector, crtc, dumbbuffer::DumbBuffer, framebuffer},
     },
     utils::{DeviceFd, Rectangle, Transform},
 };
@@ -43,6 +44,7 @@ pub enum KmsError {
     StaleFrame,
     NoCurrentFrame,
     OutputMetadata(&'static str),
+    ModeBuffer(io::Error),
 }
 
 impl fmt::Display for KmsError {
@@ -70,6 +72,7 @@ impl fmt::Display for KmsError {
             Self::StaleFrame => f.write_str("frame predates the current KMS activation"),
             Self::NoCurrentFrame => f.write_str("output has no current framebuffer to pace"),
             Self::OutputMetadata(reason) => write!(f, "invalid output metadata: {reason}"),
+            Self::ModeBuffer(error) => write!(f, "could not allocate modeset framebuffer: {error}"),
         }
     }
 }
@@ -80,6 +83,7 @@ impl std::error::Error for KmsError {
             Self::Node(error) => Some(error),
             Self::Master(error) => Some(error),
             Self::Drm(error) => Some(error),
+            Self::ModeBuffer(error) => Some(error),
             _ => None,
         }
     }
@@ -158,7 +162,59 @@ impl<F> std::error::Error for KmsSubmitError<F> {
 struct KmsOutput<F> {
     // Clear scanout before releasing the displayed buffer.
     surface: DrmSurface,
-    current: Option<F>,
+    current: Option<Scanout<F>>,
+}
+
+#[derive(Debug)]
+enum Scanout<F> {
+    Rendered(F),
+    Modeset(ModeBuffer),
+}
+
+impl<F: KmsFramebuffer> Scanout<F> {
+    fn framebuffer(&self) -> framebuffer::Handle {
+        match self {
+            Self::Rendered(frame) => *frame.as_ref(),
+            Self::Modeset(frame) => frame.framebuffer,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ModeBuffer {
+    device: DrmDeviceFd,
+    buffer: DumbBuffer,
+    framebuffer: framebuffer::Handle,
+}
+
+impl ModeBuffer {
+    fn black(device: &DrmDeviceFd, mode: Mode) -> io::Result<Self> {
+        let (width, height) = mode.size();
+        let mut buffer =
+            device.create_dumb_buffer((width.into(), height.into()), Fourcc::Xrgb8888, 32)?;
+        let result = (|| {
+            device.map_dumb_buffer(&mut buffer)?.fill(0);
+            device.add_framebuffer(&buffer, 24, 32)
+        })();
+        match result {
+            Ok(framebuffer) => Ok(Self {
+                device: device.clone(),
+                buffer,
+                framebuffer,
+            }),
+            Err(error) => {
+                let _ = device.destroy_dumb_buffer(buffer);
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Drop for ModeBuffer {
+    fn drop(&mut self) {
+        let _ = self.device.destroy_framebuffer(self.framebuffer);
+        let _ = self.device.destroy_dumb_buffer(self.buffer);
+    }
 }
 
 #[derive(Debug)]
@@ -179,7 +235,7 @@ pub struct KmsDevice<F> {
     // A cancelled submission keeps its CRTC occupied until its event is read.
     // Smithay events carry a CRTC, not a submission cookie.
     pending: HashMap<crtc::Handle, Option<Submission<F>>>,
-    retired: Vec<F>,
+    retired: Vec<Scanout<F>>,
     drm: DrmDevice,
     probe: DrmProbe,
     activation: u64,
@@ -338,6 +394,59 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
             .map_err(KmsError::Drm)
     }
 
+    pub(super) fn stage_mode(&self, id: &KmsOutputId, mode: Mode) -> Result<(), KmsError> {
+        self.active()?;
+        let output = self.outputs.get(id).ok_or(KmsError::UnknownOutput)?;
+        if self.pending[&id.crtc()].is_some() {
+            return Err(KmsError::FramePending);
+        }
+        output.surface.use_mode(mode).map_err(KmsError::Drm)
+    }
+
+    /// Test or commit the staged mode with a known cleared primary framebuffer.
+    /// The old front buffer remains owned until a successful modeset.
+    pub(super) fn commit_staged_mode(
+        &mut self,
+        id: &KmsOutputId,
+        same_size: bool,
+        test_only: bool,
+    ) -> Result<(), KmsError> {
+        let output = self.outputs.get_mut(id).unwrap();
+        if same_size && let Some(current) = &output.current {
+            let plane = primary_plane(&output.surface, current.framebuffer());
+            return if test_only {
+                output.surface.test_state([plane], true)
+            } else {
+                output.surface.commit([plane], false)
+            }
+            .map_err(KmsError::Drm);
+        }
+        let mode = output.surface.pending_mode();
+        let frame = ModeBuffer::black(self.drm.device_fd(), mode).map_err(KmsError::ModeBuffer)?;
+        let plane = primary_plane(&output.surface, frame.framebuffer);
+        if test_only {
+            output
+                .surface
+                .test_state([plane], true)
+                .map_err(KmsError::Drm)
+        } else {
+            output
+                .surface
+                .commit([plane], false)
+                .map_err(KmsError::Drm)?;
+            output.current = Some(Scanout::Modeset(frame));
+            Ok(())
+        }
+    }
+
+    pub(super) fn restore_pending_mode(
+        &self,
+        id: &KmsOutputId,
+        previous: Mode,
+    ) -> Result<(), DrmError> {
+        self.outputs[id].surface.use_mode(previous)
+    }
+
     /// Submit one completed frame. This never waits for rendering: an unfinished
     /// sync point returns RenderingPending with ownership intact. Use
     /// FrameCompletion to retry after GPU completion. Successful submission retains the frame
@@ -395,7 +504,7 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
         if !self.drm.is_active() {
             // Pausing releases master but does not prove scanout has stopped.
             self.retired.extend(output.current);
-            self.retired.extend(frame);
+            self.retired.extend(frame.map(Scanout::Rendered));
         }
         Ok(())
     }
@@ -426,7 +535,7 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
         let frame = output.current.as_ref().ok_or(KmsError::NoCurrentFrame)?;
         output
             .surface
-            .page_flip([primary_plane(&output.surface, *frame.as_ref())], true)
+            .page_flip([primary_plane(&output.surface, frame.framebuffer())], true)
             .map_err(KmsError::Drm)?;
         *pending = Some(Submission {
             output: id.clone(),
@@ -443,7 +552,8 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
         if let Some(frame) = submission.frame {
             // Removal already moved or released the frame. A remaining frame
             // always belongs to a live output, even while the device is paused.
-            self.outputs.get_mut(&submission.output).unwrap().current = Some(frame);
+            self.outputs.get_mut(&submission.output).unwrap().current =
+                Some(Scanout::Rendered(frame));
         }
         if submission.presentable && self.drm.is_active() {
             KmsEvent::Presented {

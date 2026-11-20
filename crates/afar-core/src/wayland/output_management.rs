@@ -77,9 +77,9 @@ pub(super) struct Management {
     current: Vec<Snapshot>,
     peers: HashMap<ObjectId, Peer>,
     positioning: Positioning,
-    allow_toggle: bool,
+    allow_hardware_changes: bool,
     parked: Vec<ParkedOutput>,
-    pending: Option<PendingToggle>,
+    pending: Option<PendingChange>,
     applying: Option<config::ZwlrOutputConfigurationV1>,
 }
 
@@ -88,10 +88,17 @@ struct ParkedOutput {
     scaling: Scaling,
 }
 
-struct PendingToggle {
+#[derive(Clone, Copy)]
+pub enum OutputHardwareChange {
+    Enabled(bool),
+    Mode(Mode),
+}
+
+struct PendingChange {
     resource: config::ZwlrOutputConfigurationV1,
     output: WeakOutput,
-    enabled: bool,
+    change: OutputHardwareChange,
+    test_only: bool,
     geometry: Vec<RuntimeOutputGeometry>,
     manual: bool,
 }
@@ -318,7 +325,7 @@ impl WaylandServer {
             current: Vec::new(),
             peers: HashMap::new(),
             positioning: Positioning::Fixed,
-            allow_toggle: false,
+            allow_hardware_changes: false,
             parked: Vec::new(),
             pending: None,
             applying: None,
@@ -338,17 +345,21 @@ impl WaylandServer {
             .is_some_and(|management| management.positioning == Positioning::Manual)
     }
 
-    pub fn enable_output_toggling(&mut self) {
-        self.state.output_management.as_mut().unwrap().allow_toggle = true;
+    pub fn enable_output_hardware_changes(&mut self) {
+        self.state
+            .output_management
+            .as_mut()
+            .unwrap()
+            .allow_hardware_changes = true;
     }
 
     /// The DRM owner must confirm the scanout transition before publishing it.
-    pub fn pending_output_toggle(&self) -> Option<(&WeakOutput, bool)> {
+    pub fn pending_output_change(&self) -> Option<(&WeakOutput, OutputHardwareChange, bool)> {
         let pending = self.state.output_management.as_ref()?.pending.as_ref()?;
-        Some((&pending.output, pending.enabled))
+        Some((&pending.output, pending.change, pending.test_only))
     }
 
-    pub fn reject_output_toggle(&mut self) {
+    pub fn reject_output_change(&mut self) {
         self.state
             .output_management
             .as_mut()
@@ -360,50 +371,58 @@ impl WaylandServer {
             .failed();
     }
 
-    pub fn finish_output_toggle(&mut self, description: &OutputDescription) -> Option<WeakOutput> {
+    pub fn finish_output_change(&mut self, description: &OutputDescription) -> Option<WeakOutput> {
         let management = self.state.output_management.as_mut().unwrap();
         let mut pending = management.pending.take().unwrap();
+        if pending.test_only {
+            pending.resource.succeeded();
+            return None;
+        }
         management.applying = Some(pending.resource);
-        let new_identity = if pending.enabled {
-            let index = management
-                .parked
-                .iter()
-                .position(|parked| parked.head.backend == pending.output)
-                .unwrap();
-            let parked = management.parked.remove(index);
-            let headless = self.state.outputs.is_empty();
-            let output = self.install_output(
-                description.clone(),
-                parked.head.configuration,
-                parked.scaling,
-                OutputPower::new(self.state.output_power.available()),
-            );
-            let identity = output.downgrade();
-            self.state
-                .outputs
-                .get_mut(&identity)
-                .unwrap()
-                .management_head = Some(parked.head.identity);
-            if headless {
-                self.restore_headless_output(&output);
-            }
-            for (output, _, _) in &mut pending.geometry {
-                if *output == pending.output {
-                    *output = identity.clone();
+        let new_identity = match pending.change {
+            OutputHardwareChange::Enabled(true) => {
+                let index = management
+                    .parked
+                    .iter()
+                    .position(|parked| parked.head.backend == pending.output)
+                    .unwrap();
+                let parked = management.parked.remove(index);
+                let headless = self.state.outputs.is_empty();
+                let output = self.install_output(
+                    description.clone(),
+                    parked.head.configuration,
+                    parked.scaling,
+                    OutputPower::new(self.state.output_power.available()),
+                );
+                let identity = output.downgrade();
+                self.state
+                    .outputs
+                    .get_mut(&identity)
+                    .unwrap()
+                    .management_head = Some(parked.head.identity);
+                if headless {
+                    self.restore_headless_output(&output);
                 }
+                for (output, _, _, _) in &mut pending.geometry {
+                    if *output == pending.output {
+                        *output = identity.clone();
+                    }
+                }
+                Some(identity)
             }
-            Some(identity)
-        } else {
-            let output = self.state.outputs.get(&pending.output).unwrap();
-            let mut head = Snapshot::read(output);
-            head.enabled = false;
-            management.parked.push(ParkedOutput {
-                head,
-                scaling: output.scaling,
-            });
-            self.remove_output(&pending.output);
-            self.confirm_removed_output_lock(&pending.output);
-            None
+            OutputHardwareChange::Enabled(false) => {
+                let output = self.state.outputs.get(&pending.output).unwrap();
+                let mut head = Snapshot::read(output);
+                head.enabled = false;
+                management.parked.push(ParkedOutput {
+                    head,
+                    scaling: output.scaling,
+                });
+                self.remove_output(&pending.output);
+                self.confirm_removed_output_lock(&pending.output);
+                None
+            }
+            OutputHardwareChange::Mode(_) => None,
         };
         self.state.stage_runtime_output_geometry(&pending.geometry);
         let management = self.state.output_management.as_mut().unwrap();
@@ -415,7 +434,7 @@ impl WaylandServer {
     }
 
     /// Publish the complete transaction after the output owner has reflowed the desktop.
-    pub fn publish_output_toggle(&mut self) {
+    pub fn publish_output_change(&mut self) {
         let Some(resource) = self
             .state
             .output_management
@@ -690,10 +709,10 @@ impl Dispatch2<config::ZwlrOutputConfigurationV1, State> for Configuration {
                 }
                 let mut changes = Vec::new();
                 let mut manual = false;
-                let mut toggle = None;
+                let mut hardware = None;
                 let desktop_active = !state.session_lock.active()
                     && (state.input_activity == super::InputActivity::Enabled
-                        || (current.allow_toggle && state.outputs.is_empty()));
+                        || (current.allow_hardware_changes && state.outputs.is_empty()));
                 for selected in &transaction.selected {
                     if !transaction.identities.contains(&selected.identity) {
                         resource.cancelled();
@@ -707,41 +726,65 @@ impl Dispatch2<config::ZwlrOutputConfigurationV1, State> for Configuration {
                     if selected.enabled != output.enabled {
                         // One scanout transition can be committed without a partial
                         // hardware update on refusal. Keep a usable desktop output.
-                        if !current.allow_toggle
+                        if !current.allow_hardware_changes
                             || !desktop_active
-                            || toggle.is_some()
+                            || hardware.is_some()
                             || current.pending.is_some()
                             || !transaction.selected.iter().any(|head| head.enabled)
                         {
                             resource.failed();
                             return;
                         }
-                        toggle = Some((output.backend.clone(), selected.enabled));
+                        hardware = Some((
+                            output.backend.clone(),
+                            OutputHardwareChange::Enabled(selected.enabled),
+                        ));
                     }
                     if !selected.enabled {
                         continue;
                     }
                     let properties = selected.properties.lock().unwrap();
-                    let configuration = output.configuration;
-                    let mode_ok = match properties.mode {
-                        None => true,
-                        Some(ModeRequest::Advertised(mode)) => {
-                            mode.size == configuration.size
-                                && mode.refresh == configuration.refresh_millihertz
+                    let mut configuration = output.configuration;
+                    let current_mode = Mode {
+                        size: configuration.size,
+                        refresh: configuration.refresh_millihertz,
+                    };
+                    let mode = match properties.mode {
+                        None => None,
+                        Some(ModeRequest::Advertised(mode)) if mode == current_mode => None,
+                        Some(ModeRequest::Advertised(mode))
+                            if current.allow_hardware_changes
+                                && desktop_active
+                                && output.enabled
+                                && hardware.is_none()
+                                && current.pending.is_none()
+                                && output.modes.contains(&mode) =>
+                        {
+                            Some(mode)
                         }
-                        Some(ModeRequest::Custom(w, h, refresh)) => {
-                            w == configuration.size.w
-                                && h == configuration.size.h
-                                && (refresh == 0 || refresh == configuration.refresh_millihertz)
+                        Some(ModeRequest::Custom(w, h, refresh))
+                            if w == current_mode.size.w
+                                && h == current_mode.size.h
+                                && (refresh == 0 || refresh == current_mode.refresh) =>
+                        {
+                            None
+                        }
+                        _ => {
+                            resource.failed();
+                            return;
                         }
                     };
-                    if !mode_ok
-                        || properties
-                            .transform
-                            .is_some_and(|transform| transform != wl_output::Transform::Normal)
+                    if properties
+                        .transform
+                        .is_some_and(|transform| transform != wl_output::Transform::Normal)
                     {
                         resource.failed();
                         return;
+                    }
+                    if let Some(mode) = mode {
+                        configuration.size = mode.size;
+                        configuration.refresh_millihertz = mode.refresh;
+                        hardware = Some((output.backend.clone(), OutputHardwareChange::Mode(mode)));
                     }
                     let scale = if let Some(value) = properties.scale {
                         let Ok(scale) = OutputScale::new(value) else {
@@ -756,6 +799,14 @@ impl Dispatch2<config::ZwlrOutputConfigurationV1, State> for Configuration {
                     } else {
                         None
                     };
+                    if mode.is_some()
+                        && scale.is_none()
+                        && configuration.scale
+                            > f64::from(configuration.size.w.min(configuration.size.h))
+                    {
+                        resource.failed();
+                        return;
+                    }
                     let position = properties
                         .position
                         .map(Point::from)
@@ -776,21 +827,25 @@ impl Dispatch2<config::ZwlrOutputConfigurationV1, State> for Configuration {
                         }
                         manual = true;
                     }
-                    if position.is_some() || scale.is_some() {
-                        changes.push((output.backend.clone(), scale, position));
+                    if position.is_some() || scale.is_some() || mode.is_some() {
+                        changes.push((output.backend.clone(), scale, position, mode));
                     }
                 }
-                if matches!(request, config::Request::Apply) {
-                    if let Some((output, enabled)) = toggle {
-                        state.output_management.as_mut().unwrap().pending = Some(PendingToggle {
-                            resource: resource.clone(),
-                            output,
-                            enabled,
-                            geometry: changes,
-                            manual,
-                        });
-                        return;
-                    }
+                let test_only = matches!(request, config::Request::Test);
+                if let Some((output, change)) = hardware
+                    && (!test_only || matches!(change, OutputHardwareChange::Mode(_)))
+                {
+                    state.output_management.as_mut().unwrap().pending = Some(PendingChange {
+                        resource: resource.clone(),
+                        output,
+                        change,
+                        test_only,
+                        geometry: changes,
+                        manual,
+                    });
+                    return;
+                }
+                if !test_only {
                     if manual {
                         state.output_management.as_mut().unwrap().positioning = Positioning::Manual;
                     }

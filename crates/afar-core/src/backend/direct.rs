@@ -212,6 +212,22 @@ impl DirectOutput {
         self.schedule.frame_requested()
     }
 
+    pub(super) fn check_mode_change(&self) -> Result<(), KmsError> {
+        if !self.enabled {
+            return Err(KmsError::Inactive);
+        }
+        if !matches!(self.phase, Phase::Idle) {
+            return Err(KmsError::FramePending);
+        }
+        Ok(())
+    }
+
+    pub(super) fn install_mode(&mut self, output: GbmOutput, geometry: OutputGeometry) {
+        self.output = output;
+        self.geometry = geometry;
+        let _ = self.schedule.request_update();
+    }
+
     /// Draw errors with queued GPU work remain in DirectFrame until completion;
     /// gpu_ready reports them after safely retiring their sampled resources.
     /// None admits outputless scenes before any desktop output has been published.

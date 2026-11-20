@@ -21,8 +21,8 @@ use crate::{Result, cursor::NativeCursor, policy::DesktopPolicy};
 mod bindings;
 mod device;
 mod input;
+mod output_configuration;
 mod output_layout;
-mod output_toggle;
 mod power;
 mod render;
 mod teardown;
@@ -37,6 +37,7 @@ enum DeviceState {
 
 struct Device {
     probe: DrmProbe,
+    snapshot: Option<afar_core::backend::DrmOutputSnapshot>,
     plan: Option<afar_core::backend::CrtcPlan>,
     order: Vec<smithay::reexports::drm::control::connector::Handle>,
     graphics: Dispatcher<'static, DirectDeviceSource, Session>,
@@ -139,7 +140,7 @@ pub(super) fn run(
     server.initialize_background_effects();
     server.enable_output_management();
     server.enable_output_positioning();
-    server.enable_output_toggling();
+    server.enable_output_hardware_changes();
     server.enable_motion();
     let mut observations = crate::control::Observations::new(&mut server, control.publisher());
     server.enable_toplevel_drag();
@@ -598,7 +599,7 @@ impl Session {
         {
             let mut graphics = graphics.as_source_mut();
             let device = graphics.device_mut();
-            let changed = self.apply_output_toggle(device, server);
+            let changed = self.apply_output_change(device, server)?;
             if self.apply_output_power(device, server) {
                 self.queue_render();
             }
@@ -637,7 +638,7 @@ impl Session {
         if output && self.arrange_outputs(server, &[])? {
             self.policy.reconcile_windows(server, self.active);
         }
-        server.publish_output_toggle();
+        server.publish_output_change();
         if output || imported > 0 || commands {
             self.redraw();
         }

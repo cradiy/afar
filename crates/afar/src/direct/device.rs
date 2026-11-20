@@ -128,7 +128,7 @@ impl Session {
                     log::warn!("Output capture failed: {error}");
                 }
                 let redraw = session.apply_output_power(device, server);
-                if progress.redraw || redraw || server.pending_output_toggle().is_some() {
+                if progress.redraw || redraw || server.pending_output_change().is_some() {
                     session.queue_render();
                 }
                 server.flush()?;
@@ -180,6 +180,7 @@ impl Session {
             };
         self.device = Some(Device {
             probe: probe.clone(),
+            snapshot: None,
             plan: None,
             order: Vec::new(),
             graphics,
@@ -406,6 +407,7 @@ impl Session {
         if selected.state != DeviceState::Connected || &selected.probe != snapshot.probe() {
             return Ok(());
         }
+        selected.snapshot = Some(snapshot.clone());
         let connectors = self.connector.select(snapshot)?;
         let requested: Vec<_> = connectors
             .iter()
