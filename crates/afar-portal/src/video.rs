@@ -14,6 +14,7 @@ struct State {
     streaming: bool,
     bound: bool,
     negotiated: bool,
+    explicit_trigger_enabled: bool,
     error: Option<String>,
 }
 
@@ -132,6 +133,7 @@ impl Video {
             streaming: false,
             bound: false,
             negotiated: false,
+            explicit_trigger_enabled: false,
             error: None,
         }));
         let listener = stream
@@ -208,10 +210,17 @@ impl Video {
         if let Some(error) = self.state.borrow_mut().error.take() {
             return Err(error.into());
         }
-        let drive = {
-            let state = self.state.borrow();
-            state.streaming && state.negotiated && state.latest.is_some()
+        let (prime, drive) = {
+            let mut state = self.state.borrow_mut();
+            let active = state.streaming && state.negotiated;
+            let prime = active && !state.explicit_trigger_enabled;
+            state.explicit_trigger_enabled |= active;
+            (prime, active && state.latest.is_some())
         };
+        if prime {
+            // Opt into explicit driving before the first buffer can auto-trigger a cycle.
+            self.stream.trigger_process()?;
+        }
         // Queue on this worker before driving the graph; no pixel copy runs in an RT callback.
         if drive && self.queue_frame()? {
             self.stream.trigger_process()?;
