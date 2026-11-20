@@ -243,6 +243,12 @@ impl DirectDevice {
             .is_some_and(DirectOutput::request_update)
     }
 
+    pub fn frame_requested(&self, id: &KmsOutputId) -> bool {
+        self.outputs
+            .get(id)
+            .is_some_and(DirectOutput::frame_requested)
+    }
+
     pub fn render(
         &mut self,
         id: &KmsOutputId,

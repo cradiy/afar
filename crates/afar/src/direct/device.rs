@@ -324,7 +324,6 @@ impl Session {
         self.policy.set_keyboard_owner_busy(false);
         server.set_rendering_active(false);
         for output in device.outputs.values_mut() {
-            output.render_waiting = false;
             if let Some(binding) = output.binding.take() {
                 server.remove_output(&binding.identity);
             }
@@ -542,7 +541,6 @@ impl Session {
                 if replacement.is_none() {
                     added.push(identity.clone());
                 }
-                output.render_waiting |= output.flight.is_some();
                 output.binding = Some(OutputBinding {
                     kms: Some(id),
                     description,
@@ -579,7 +577,6 @@ impl Session {
                         })
                         .expect("replacement output is published");
                     binding.description = current;
-                    output.render_waiting |= output.flight.is_some();
                 }
             } else {
                 output.binding = previous.remove(&connector.handle);

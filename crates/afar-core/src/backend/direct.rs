@@ -208,6 +208,10 @@ impl DirectOutput {
         self.schedule.request_update()
     }
 
+    pub(super) fn frame_requested(&self) -> bool {
+        self.schedule.frame_requested()
+    }
+
     /// Draw errors with queued GPU work remain in DirectFrame until completion;
     /// gpu_ready reports them after safely retiring their sampled resources.
     /// None admits outputless scenes before any desktop output has been published.

@@ -30,6 +30,10 @@ impl Default for OutputSchedule {
 }
 
 impl OutputSchedule {
+    pub(super) fn frame_requested(&self) -> bool {
+        self.phase == Phase::Requested
+    }
+
     pub(super) fn is_active(&self) -> bool {
         self.availability == Availability::Active
     }

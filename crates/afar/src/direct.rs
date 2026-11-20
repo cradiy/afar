@@ -50,7 +50,6 @@ struct Device {
 struct Output {
     binding: Option<OutputBinding>,
     flight: Option<RegistrationToken>,
-    render_waiting: bool,
     cursor_timer: Option<RegistrationToken>,
 }
 

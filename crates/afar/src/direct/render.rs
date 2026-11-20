@@ -35,8 +35,7 @@ impl Session {
             let Some(id) = &binding.kms else {
                 continue;
             };
-            if output.flight.is_some() {
-                output.render_waiting = true;
+            if output.flight.is_some() || !device.frame_requested(id) {
                 continue;
             }
             if let Some(token) = output.cursor_timer.take() {
@@ -95,17 +94,23 @@ impl Session {
                         session.redraw_ping.ping();
                         return;
                     }
-                    let waiting = std::mem::take(&mut output.render_waiting);
+                    let current = output.binding.as_ref().unwrap().kms.clone();
                     let graphics = selected.graphics.clone();
                     if let Err(error) = result {
                         drop(frame);
                         session.graphics_failed(error.into());
                         return;
                     }
-                    let progress = graphics.as_source_mut().device_mut().gpu_ready(frame);
+                    let mut graphics = graphics.as_source_mut();
+                    let device = graphics.device_mut();
+                    let progress = device.gpu_ready(frame);
                     match progress {
                         Ok(progress) => {
-                            if progress.redraw || waiting {
+                            if progress.redraw
+                                || current
+                                    .as_ref()
+                                    .is_some_and(|id| device.frame_requested(id))
+                            {
                                 session.queue_render();
                             }
                         }
