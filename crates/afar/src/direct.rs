@@ -22,6 +22,7 @@ mod bindings;
 mod device;
 mod input;
 mod output_layout;
+mod output_toggle;
 mod power;
 mod render;
 mod teardown;
@@ -58,6 +59,7 @@ struct OutputBinding {
     kms: Option<KmsOutputId>,
     description: OutputDescription,
     identity: smithay::output::WeakOutput,
+    desktop_enabled: bool,
 }
 
 impl Device {
@@ -137,6 +139,7 @@ pub(super) fn run(
     server.initialize_background_effects();
     server.enable_output_management();
     server.enable_output_positioning();
+    server.enable_output_toggling();
     server.enable_motion();
     let mut observations = crate::control::Observations::new(&mut server, control.publisher());
     server.enable_toplevel_drag();
@@ -323,7 +326,10 @@ pub(super) fn run(
         handle
             .insert_source(redraw_source, |(), _, session| {
                 if !session.closing
-                    && let Err(error) = session.maintain_device().and_then(|()| session.draw())
+                    && let Err(error) = session
+                        .maintain_device()
+                        .and_then(|()| session.finish_pending_outputs())
+                        .and_then(|()| session.draw())
                 {
                     session.graphics_failed(error);
                 }
@@ -549,6 +555,7 @@ impl Session {
                 .outputs
                 .values()
                 .filter_map(|output| output.binding.as_ref())
+                .filter(|binding| binding.desktop_enabled)
                 .filter_map(|binding| binding.kms.as_ref())
             {
                 redraw |= graphics.device_mut().request_update(id);
@@ -590,8 +597,14 @@ impl Session {
             .map(|device| device.graphics.clone())
         {
             let mut graphics = graphics.as_source_mut();
-            if self.apply_output_power(graphics.device_mut(), server) {
+            let device = graphics.device_mut();
+            let changed = self.apply_output_toggle(device, server);
+            if self.apply_output_power(device, server) {
                 self.queue_render();
+            }
+            drop(graphics);
+            if changed && !self.active {
+                self.activate_input(server);
             }
         }
         let imported = if let Some(device) = self
@@ -624,6 +637,7 @@ impl Session {
         if output && self.arrange_outputs(server, &[])? {
             self.policy.reconcile_windows(server, self.active);
         }
+        server.publish_output_toggle();
         if output || imported > 0 || commands {
             self.redraw();
         }

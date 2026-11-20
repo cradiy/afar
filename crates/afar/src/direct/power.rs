@@ -22,6 +22,9 @@ impl Session {
             let Some(binding) = &output.binding else {
                 continue;
             };
+            if !binding.desktop_enabled {
+                continue;
+            }
             let Some(id) = &binding.kms else {
                 continue;
             };

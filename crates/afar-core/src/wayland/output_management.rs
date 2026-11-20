@@ -1,5 +1,8 @@
 use super::{
-    ClientState, ObjectId, OutputConfiguration, OutputScale, Resource, State, WaylandServer,
+    ClientState, ObjectId, OutputConfiguration, OutputDescription, OutputScale, Resource, State,
+    WaylandServer,
+    output_power::OutputPower,
+    output_scale::{RuntimeOutputGeometry, Scaling},
 };
 use smithay::{
     output::{Mode, WeakOutput},
@@ -29,6 +32,8 @@ use std::{
 #[derive(Clone, PartialEq)]
 struct Snapshot {
     identity: WeakOutput,
+    backend: WeakOutput,
+    enabled: bool,
     name: String,
     description: String,
     physical: (i32, i32),
@@ -39,8 +44,14 @@ struct Snapshot {
 impl Snapshot {
     fn read(output: &super::output::SceneOutput) -> Self {
         let physical = output.output.physical_properties().size;
+        let backend = output.output.downgrade();
         Self {
-            identity: output.output.downgrade(),
+            identity: output
+                .management_head
+                .clone()
+                .unwrap_or_else(|| backend.clone()),
+            backend,
+            enabled: true,
             name: output.output.name(),
             description: output.output.description(),
             physical: (physical.w, physical.h),
@@ -66,6 +77,23 @@ pub(super) struct Management {
     current: Vec<Snapshot>,
     peers: HashMap<ObjectId, Peer>,
     positioning: Positioning,
+    allow_toggle: bool,
+    parked: Vec<ParkedOutput>,
+    pending: Option<PendingToggle>,
+    applying: Option<config::ZwlrOutputConfigurationV1>,
+}
+
+struct ParkedOutput {
+    head: Snapshot,
+    scaling: Scaling,
+}
+
+struct PendingToggle {
+    resource: config::ZwlrOutputConfigurationV1,
+    output: WeakOutput,
+    enabled: bool,
+    geometry: Vec<RuntimeOutputGeometry>,
+    manual: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -178,8 +206,14 @@ impl AdvertisedHead {
             }
             self.modes.push((*value, preferred, resource));
         }
+        if previous.is_none_or(|old| old.enabled != current.enabled) {
+            self.resource.enabled(i32::from(current.enabled));
+        }
+        if !current.enabled {
+            return;
+        }
+        let previous = previous.filter(|old| old.enabled);
         if previous.is_none() {
-            self.resource.enabled(1);
             self.resource.transform(wl_output::Transform::Normal);
         }
         if previous.is_none_or(|old| {
@@ -284,6 +318,10 @@ impl WaylandServer {
             current: Vec::new(),
             peers: HashMap::new(),
             positioning: Positioning::Fixed,
+            allow_toggle: false,
+            parked: Vec::new(),
+            pending: None,
+            applying: None,
         });
         self.state.refresh_output_management();
     }
@@ -299,6 +337,105 @@ impl WaylandServer {
             .as_ref()
             .is_some_and(|management| management.positioning == Positioning::Manual)
     }
+
+    pub fn enable_output_toggling(&mut self) {
+        self.state.output_management.as_mut().unwrap().allow_toggle = true;
+    }
+
+    /// The DRM owner must confirm the scanout transition before publishing it.
+    pub fn pending_output_toggle(&self) -> Option<(&WeakOutput, bool)> {
+        let pending = self.state.output_management.as_ref()?.pending.as_ref()?;
+        Some((&pending.output, pending.enabled))
+    }
+
+    pub fn reject_output_toggle(&mut self) {
+        self.state
+            .output_management
+            .as_mut()
+            .unwrap()
+            .pending
+            .take()
+            .unwrap()
+            .resource
+            .failed();
+    }
+
+    pub fn finish_output_toggle(&mut self, description: &OutputDescription) -> Option<WeakOutput> {
+        let management = self.state.output_management.as_mut().unwrap();
+        let mut pending = management.pending.take().unwrap();
+        management.applying = Some(pending.resource);
+        let new_identity = if pending.enabled {
+            let index = management
+                .parked
+                .iter()
+                .position(|parked| parked.head.backend == pending.output)
+                .unwrap();
+            let parked = management.parked.remove(index);
+            let headless = self.state.outputs.is_empty();
+            let output = self.install_output(
+                description.clone(),
+                parked.head.configuration,
+                parked.scaling,
+                OutputPower::new(self.state.output_power.available()),
+            );
+            let identity = output.downgrade();
+            self.state
+                .outputs
+                .get_mut(&identity)
+                .unwrap()
+                .management_head = Some(parked.head.identity);
+            if headless {
+                self.restore_headless_output(&output);
+            }
+            for (output, _, _) in &mut pending.geometry {
+                if *output == pending.output {
+                    *output = identity.clone();
+                }
+            }
+            Some(identity)
+        } else {
+            let output = self.state.outputs.get(&pending.output).unwrap();
+            let mut head = Snapshot::read(output);
+            head.enabled = false;
+            management.parked.push(ParkedOutput {
+                head,
+                scaling: output.scaling,
+            });
+            self.remove_output(&pending.output);
+            self.confirm_removed_output_lock(&pending.output);
+            None
+        };
+        self.state.stage_runtime_output_geometry(&pending.geometry);
+        let management = self.state.output_management.as_mut().unwrap();
+        if pending.manual {
+            management.positioning = Positioning::Manual;
+        }
+        self.state.refresh_output_configuration();
+        new_identity
+    }
+
+    /// Publish the complete transaction after the output owner has reflowed the desktop.
+    pub fn publish_output_toggle(&mut self) {
+        let Some(resource) = self
+            .state
+            .output_management
+            .as_mut()
+            .and_then(|management| management.applying.take())
+        else {
+            return;
+        };
+        self.state.refresh_output_management();
+        resource.succeeded();
+    }
+
+    /// The physical connector disappeared, including when its desktop output was disabled.
+    pub fn retire_disabled_output(&mut self, identity: &WeakOutput) {
+        let management = self.state.output_management.as_mut().unwrap();
+        management
+            .parked
+            .retain(|parked| &parked.head.backend != identity);
+        self.state.refresh_output_management();
+    }
 }
 
 fn position_fits(configuration: OutputConfiguration, position: Point<i32, Logical>) -> bool {
@@ -312,15 +449,26 @@ fn position_fits(configuration: OutputConfiguration, position: Point<i32, Logica
 }
 impl State {
     pub(super) fn refresh_output_management(&mut self) {
-        if self.output_management.is_none() {
+        let Some(management) = self.output_management.as_mut() else {
+            return;
+        };
+        if management.applying.is_some() {
             return;
         }
-        let current: Vec<_> = self.outputs.iter().map(Snapshot::read).collect();
-        let management = self.output_management.as_mut().unwrap();
+        let mut current: Vec<_> = self
+            .outputs
+            .iter()
+            .map(Snapshot::read)
+            .chain(management.parked.iter().map(|parked| parked.head.clone()))
+            .collect();
+        current.sort_by(|first, second| first.name.cmp(&second.name));
         if management.current == current {
             return;
         }
         management.serial = SERIAL_COUNTER.next_serial().into();
+        if let Some(pending) = management.pending.take() {
+            pending.resource.cancelled();
+        }
         for peer in management.peers.values_mut() {
             peer.update(&current, &management.current, &management.display);
             peer.manager.done(management.serial);
@@ -365,9 +513,12 @@ impl Dispatch2<manager::ZwlrOutputManagerV1, State> for Manager {
         match request {
             manager::Request::CreateConfiguration { id, serial } => {
                 let identities = state
-                    .outputs
+                    .output_management
+                    .as_ref()
+                    .unwrap()
+                    .current
                     .iter()
-                    .map(|output| output.output.downgrade())
+                    .map(|output| output.identity.clone())
                     .collect();
                 data.init(
                     id,
@@ -539,19 +690,37 @@ impl Dispatch2<config::ZwlrOutputConfigurationV1, State> for Configuration {
                 }
                 let mut changes = Vec::new();
                 let mut manual = false;
+                let mut toggle = None;
+                let desktop_active = !state.session_lock.active()
+                    && (state.input_activity == super::InputActivity::Enabled
+                        || (current.allow_toggle && state.outputs.is_empty()));
                 for selected in &transaction.selected {
                     if !transaction.identities.contains(&selected.identity) {
                         resource.cancelled();
                         return;
                     }
-                    if !selected.enabled {
-                        resource.failed();
-                        return;
+                    let output = current
+                        .current
+                        .iter()
+                        .find(|head| head.identity == selected.identity)
+                        .expect("current serial identifies advertised heads");
+                    if selected.enabled != output.enabled {
+                        // One scanout transition can be committed without a partial
+                        // hardware update on refusal. Keep a usable desktop output.
+                        if !current.allow_toggle
+                            || !desktop_active
+                            || toggle.is_some()
+                            || current.pending.is_some()
+                            || !transaction.selected.iter().any(|head| head.enabled)
+                        {
+                            resource.failed();
+                            return;
+                        }
+                        toggle = Some((output.backend.clone(), selected.enabled));
                     }
-                    let output = state
-                        .outputs
-                        .get(&selected.identity)
-                        .expect("current serial identifies live heads");
+                    if !selected.enabled {
+                        continue;
+                    }
                     let properties = selected.properties.lock().unwrap();
                     let configuration = output.configuration;
                     let mode_ok = match properties.mode {
@@ -579,10 +748,7 @@ impl Dispatch2<config::ZwlrOutputConfigurationV1, State> for Configuration {
                             resource.failed();
                             return;
                         };
-                        if state
-                            .check_output_scale(&output.output.name(), scale)
-                            .is_err()
-                        {
+                        if !desktop_active || scale.fits(configuration.size).is_err() {
                             resource.failed();
                             return;
                         }
@@ -596,8 +762,7 @@ impl Dispatch2<config::ZwlrOutputConfigurationV1, State> for Configuration {
                         .filter(|position| *position != configuration.location);
                     if let Some(position) = position {
                         if current.positioning == Positioning::Fixed
-                            || state.session_lock.active()
-                            || state.input_activity != super::InputActivity::Enabled
+                            || !desktop_active
                             || !position_fits(
                                 OutputConfiguration {
                                     scale: scale.map_or(configuration.scale, OutputScale::value),
@@ -612,14 +777,26 @@ impl Dispatch2<config::ZwlrOutputConfigurationV1, State> for Configuration {
                         manual = true;
                     }
                     if position.is_some() || scale.is_some() {
-                        changes.push((selected.identity.clone(), scale, position));
+                        changes.push((output.backend.clone(), scale, position));
                     }
                 }
                 if matches!(request, config::Request::Apply) {
+                    if let Some((output, enabled)) = toggle {
+                        state.output_management.as_mut().unwrap().pending = Some(PendingToggle {
+                            resource: resource.clone(),
+                            output,
+                            enabled,
+                            geometry: changes,
+                            manual,
+                        });
+                        return;
+                    }
                     if manual {
                         state.output_management.as_mut().unwrap().positioning = Positioning::Manual;
                     }
-                    state.apply_runtime_output_geometry(&changes);
+                    if state.stage_runtime_output_geometry(&changes) {
+                        state.refresh_output_configuration();
+                    }
                 }
                 resource.succeeded();
             }

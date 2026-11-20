@@ -48,7 +48,7 @@ impl Dispatch<notification::ExtIdleNotificationV1, InputIdle> for Probe {
         }
     }
 }
-struct Control(File);
+pub(super) struct Control(pub(super) File);
 impl AsFd for Control {
     fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
         self.0.as_fd()

@@ -20,7 +20,18 @@ pub(super) struct LayoutControl {
     pub manager: Option<manager::ZwlrOutputManagerV1>,
     heads: HashMap<String, head::ZwlrOutputHeadV1>,
     serial: Option<u32>,
-    applied: bool,
+    result: Option<config::Event>,
+    enabled: HashMap<wayland_client::backend::ObjectId, bool>,
+}
+
+impl LayoutControl {
+    fn transaction(&mut self, qh: &QueueHandle<Probe>) -> config::ZwlrOutputConfigurationV1 {
+        self.result = None;
+        self.manager
+            .as_ref()
+            .unwrap()
+            .create_configuration(self.serial.unwrap(), qh, ())
+    }
 }
 
 impl Dispatch<manager::ZwlrOutputManagerV1, ()> for Probe {
@@ -54,6 +65,13 @@ impl Dispatch<head::ZwlrOutputHeadV1, ()> for Probe {
             }
             head::Event::Finished => {
                 state.output_layout.heads.retain(|_, head| head != object);
+                state.output_layout.enabled.remove(&object.id());
+            }
+            head::Event::Enabled { enabled } => {
+                state
+                    .output_layout
+                    .enabled
+                    .insert(object.id(), enabled != 0);
             }
             _ => (),
         }
@@ -70,11 +88,7 @@ impl Dispatch<config::ZwlrOutputConfigurationV1, ()> for Probe {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        assert!(
-            matches!(event, config::Event::Succeeded),
-            "layout update returned {event:?}"
-        );
-        state.output_layout.applied = true;
+        state.output_layout.result = Some(event);
     }
 }
 
@@ -543,13 +557,8 @@ pub(super) fn run(automatic: bool) {
     }
     if automatic {
         queue.roundtrip(&mut state).unwrap();
+        let transaction = state.output_layout.transaction(&qh);
         let layout = &state.output_layout;
-        let transaction =
-            layout
-                .manager
-                .as_ref()
-                .unwrap()
-                .create_configuration(layout.serial.unwrap(), &qh, ());
         transaction
             .enable_head(&layout.heads[first], &qh, ())
             .set_position(-(first_width as i32), 64);
@@ -558,8 +567,12 @@ pub(super) fn run(automatic: bool) {
             .set_position(0, 64);
         transaction.apply();
         until(&connection, &mut queue, &mut state, |state| {
-            state.output_layout.applied
+            state.output_layout.result.is_some()
         });
+        assert!(matches!(
+            state.output_layout.result,
+            Some(config::Event::Succeeded)
+        ));
         transaction.destroy();
         let check_layout = |control: &mut Client| {
             let current = control.call("state.get", json!({})).unwrap();
@@ -593,6 +606,142 @@ pub(super) fn run(automatic: bool) {
         present(&connection, &mut queue, &mut state, &right.0, 21, second);
         println!(
             "PASS: wlr output positions survive scaling and hotplug while the existing client keeps presenting"
+        );
+
+        use smithay::reexports::drm::control::Device as _;
+        let card = std::env::var("AFAR_NATIVE_EXPECT_CARD").unwrap_or_else(|_| "0".into());
+        let device = output_power::Control(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(format!("/dev/dri/card{card}"))
+                .unwrap(),
+        );
+        let crtcs = device.resource_handles().unwrap();
+        let active_crtcs = || {
+            crtcs
+                .crtcs()
+                .iter()
+                .filter(|id| device.get_crtc(**id).unwrap().framebuffer().is_some())
+                .count()
+        };
+        let await_scanout = |expected| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while active_crtcs() != expected {
+                assert!(
+                    Instant::now() < deadline,
+                    "expected {expected} scanning outputs"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        await_scanout(2);
+        let first_head = state.output_layout.heads[first].clone();
+        let second_head = state.output_layout.heads[second].clone();
+        for dry_run in [true, false] {
+            let transaction = state.output_layout.transaction(&qh);
+            transaction.disable_head(&first_head);
+            transaction
+                .enable_head(&second_head, &qh, ())
+                .set_position(0, 80);
+            if dry_run {
+                transaction.test();
+            } else {
+                transaction.apply();
+            }
+            until(&connection, &mut queue, &mut state, |state| {
+                state.output_layout.result.is_some()
+            });
+            assert!(matches!(
+                state.output_layout.result,
+                Some(config::Event::Succeeded)
+            ));
+            transaction.destroy();
+            let current = control.call("state.get", json!({})).unwrap();
+            assert_eq!(
+                current["outputs"].as_array().unwrap().len(),
+                if dry_run { 2 } else { 1 }
+            );
+            assert_eq!(output(&current, second)["y"], if dry_run { 64 } else { 80 });
+            assert_eq!(state.output_layout.enabled[&first_head.id()], dry_run);
+            assert_eq!(state.output_layout.heads[first], first_head);
+        }
+        await_scanout(1);
+        assert_eq!(state.output_heads.len(), 1);
+        present(&connection, &mut queue, &mut state, &right.0, 22, second);
+        let transaction = state.output_layout.transaction(&qh);
+        transaction.disable_head(&first_head);
+        transaction.disable_head(&second_head);
+        transaction.apply();
+        until(&connection, &mut queue, &mut state, |state| {
+            state.output_layout.result.is_some()
+        });
+        assert!(matches!(
+            state.output_layout.result,
+            Some(config::Event::Failed)
+        ));
+        transaction.destroy();
+        let transaction = state.output_layout.transaction(&qh);
+        transaction.enable_head(&first_head, &qh, ()).set_scale(2.);
+        transaction.enable_head(&second_head, &qh, ());
+        transaction.apply();
+        until(&connection, &mut queue, &mut state, |state| {
+            state.output_layout.result.is_some()
+        });
+        assert!(matches!(
+            state.output_layout.result,
+            Some(config::Event::Succeeded)
+        ));
+        transaction.destroy();
+        await_scanout(2);
+        let current = control.call("state.get", json!({})).unwrap();
+        assert_eq!(current["focused_window"], right_id);
+        assert_eq!(output(&current, first)["scale"], 2.);
+        assert_eq!(state.output_layout.heads[first], first_head);
+        assert!(state.output_layout.enabled[&first_head.id()]);
+        println!(
+            "PASS: output management disables and restores scanout with a stable head, merges geometry changes and preserves the last output"
+        );
+
+        let transaction = state.output_layout.transaction(&qh);
+        transaction.disable_head(&first_head);
+        transaction.enable_head(&second_head, &qh, ());
+        transaction.apply();
+        until(&connection, &mut queue, &mut state, |state| {
+            state.output_layout.result.is_some()
+        });
+        assert!(matches!(
+            state.output_layout.result,
+            Some(config::Event::Succeeded)
+        ));
+        transaction.destroy();
+        let second_status = "/config/vkms/test/connectors/o1/status";
+        std::fs::write(second_status, b"2\n").unwrap();
+        snapshot(&mut control, |state| {
+            state["outputs"].as_array().unwrap().is_empty()
+        });
+        until(&connection, &mut queue, &mut state, |state| {
+            state.output_layout.heads.len() == 1
+        });
+        let transaction = state.output_layout.transaction(&qh);
+        transaction.enable_head(&first_head, &qh, ());
+        transaction.apply();
+        until(&connection, &mut queue, &mut state, |state| {
+            state.output_layout.result.is_some()
+        });
+        assert!(matches!(
+            state.output_layout.result,
+            Some(config::Event::Succeeded)
+        ));
+        transaction.destroy();
+        assert_eq!(
+            control.call("state.get", json!({})).unwrap()["active"],
+            true
+        );
+        present(&connection, &mut queue, &mut state, &right.0, 23, first);
+        std::fs::write(second_status, b"1\n").unwrap();
+        println!(
+            "PASS: a disabled head can restore a desktop after its last live output disconnects"
         );
     }
     for window in [left, right] {

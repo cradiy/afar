@@ -128,6 +128,7 @@ pub(super) use registry::Outputs;
 
 pub(super) struct SceneOutput {
     pub(super) output: Output,
+    pub(super) management_head: Option<WeakOutput>,
     layout_id: OutputLayoutId,
     global: OutputGlobal,
     pub(super) configuration: OutputConfiguration,
@@ -264,13 +265,17 @@ impl WaylandServer {
             super::output_power::OutputPower::new(self.state.output_power.available()),
         );
         if headless {
-            self.state.assign_mapped_windows_output(None, Some(&output));
-        }
-        if headless && self.state.pointer_present {
-            self.state.pointer_bounds_dirty = Some(output.downgrade());
+            self.restore_headless_output(&output);
         }
         self.state.refresh_output_configuration();
         true
+    }
+
+    pub(super) fn restore_headless_output(&mut self, output: &Output) {
+        self.state.assign_mapped_windows_output(None, Some(output));
+        if self.state.pointer_present {
+            self.state.pointer_bounds_dirty = Some(output.downgrade());
+        }
     }
 
     pub(super) fn install_output(
@@ -323,6 +328,7 @@ impl WaylandServer {
         let global = output.create_global_with_handle::<State>(&self.display.handle());
         self.state.outputs.insert(SceneOutput {
             output: output.clone(),
+            management_head: None,
             layout_id: OutputLayoutId(Rc::new(())),
             global,
             configuration,

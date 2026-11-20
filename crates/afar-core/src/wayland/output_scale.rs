@@ -32,7 +32,7 @@ impl OutputScale {
         f64::from(self.0) / 120.
     }
 
-    fn fits(self, size: Size<i32, Physical>) -> Result<(), OutputScaleError> {
+    pub(super) fn fits(self, size: Size<i32, Physical>) -> Result<(), OutputScaleError> {
         if self.value() > f64::from(size.w.min(size.h)) {
             return Err(OutputScaleError::TooLarge);
         }
@@ -181,12 +181,17 @@ impl State {
     ) -> Result<f64, OutputScaleError> {
         self.check_output_scale(name, scale)?;
         let identity = self.outputs.named(name).unwrap().output.downgrade();
-        self.apply_runtime_output_geometry(&[(identity, Some(scale), None)]);
+        if self.stage_runtime_output_geometry(&[(identity, Some(scale), None)]) {
+            self.refresh_output_configuration();
+        }
         Ok(scale.value())
     }
 
     /// All targets and geometry must be validated together on the owner loop.
-    pub(super) fn apply_runtime_output_geometry(&mut self, geometry: &[RuntimeOutputGeometry]) {
+    pub(super) fn stage_runtime_output_geometry(
+        &mut self,
+        geometry: &[RuntimeOutputGeometry],
+    ) -> bool {
         let mut changed = false;
         for (identity, scale, position) in geometry {
             let output = self.outputs.get_mut(identity).unwrap();
@@ -200,8 +205,6 @@ impl State {
             }
             changed |= self.stage_output_configuration(identity, configuration);
         }
-        if changed {
-            self.refresh_output_configuration();
-        }
+        changed
     }
 }

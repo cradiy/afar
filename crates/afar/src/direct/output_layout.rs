@@ -44,6 +44,9 @@ impl Session {
             else {
                 continue;
             };
+            if !binding.desktop_enabled {
+                continue;
+            }
             if manual && !added.contains(&binding.identity) {
                 continue;
             }

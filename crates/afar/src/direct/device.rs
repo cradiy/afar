@@ -128,7 +128,7 @@ impl Session {
                     log::warn!("Output capture failed: {error}");
                 }
                 let redraw = session.apply_output_power(device, server);
-                if progress.redraw || redraw {
+                if progress.redraw || redraw || server.pending_output_toggle().is_some() {
                     session.queue_render();
                 }
                 server.flush()?;
@@ -325,7 +325,11 @@ impl Session {
         server.set_rendering_active(false);
         for output in device.outputs.values_mut() {
             if let Some(binding) = output.binding.take() {
-                server.remove_output(&binding.identity);
+                if binding.desktop_enabled {
+                    server.remove_output(&binding.identity);
+                } else {
+                    server.retire_disabled_output(&binding.identity);
+                }
             }
         }
         server.disable_output_capture();
@@ -349,10 +353,9 @@ impl Session {
                         // Active KMS opens and resumes reset all planes. Removing
                         // the last output also clears it before retiring ownership.
                         device.outputs.values().all(|output| {
-                            output
-                                .binding
-                                .as_ref()
-                                .is_none_or(|binding| binding.kms.is_none())
+                            output.binding.as_ref().is_none_or(|binding| {
+                                !binding.desktop_enabled || binding.kms.is_none()
+                            })
                         }) && device.graphics.as_source_ref().device().kms().is_active()
                     }
                 })
@@ -471,8 +474,10 @@ impl Session {
                 self.handle.remove(token);
             }
             let mut binding = output.binding.take().unwrap();
-            let retained = assignment.is_some();
-            if !retained {
+            let retained = assignment.is_some() && binding.desktop_enabled;
+            if !binding.desktop_enabled {
+                server.retire_disabled_output(&binding.identity);
+            } else if !retained {
                 server.remove_output(&binding.identity);
             }
             if let Some(id) = binding.kms.take() {
@@ -545,12 +550,15 @@ impl Session {
                     kms: Some(id),
                     description,
                     identity,
+                    desktop_enabled: true,
                 });
             } else if let Some(binding) = &mut output.binding {
                 let (current, mode) = device
                     .kms()
                     .describe_output(snapshot, binding.kms.as_ref().unwrap())?;
-                if !same_description(&binding.description, &current) {
+                if !binding.desktop_enabled {
+                    binding.description = current;
+                } else if !same_description(&binding.description, &current) {
                     if let Some(token) = output.cursor_timer.take() {
                         self.handle.remove(token);
                     }
@@ -582,6 +590,7 @@ impl Session {
                 output.binding = previous.remove(&connector.handle);
             }
             if let Some(binding) = &output.binding
+                && binding.desktop_enabled
                 && let Some(id) = &binding.kms
                 && let Err(error) = device.enable_gamma_control(id, server)
             {

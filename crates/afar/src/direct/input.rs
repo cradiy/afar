@@ -108,7 +108,7 @@ impl Session {
                             .outputs
                             .values()
                             .filter_map(|output| output.binding.as_ref())
-                            .any(|binding| binding.kms.is_some())
+                            .any(|binding| binding.desktop_enabled && binding.kms.is_some())
                 }
             });
         server.set_input_active(self.active);
