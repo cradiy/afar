@@ -26,6 +26,7 @@ use super::{ClientState, OutputConfiguration, State, WaylandServer, WindowMappin
 
 mod cursor;
 pub(super) mod damage;
+mod shm;
 mod window;
 
 use damage::{CaptureScope, OutputDamage, Rect, accumulate};
@@ -488,7 +489,17 @@ impl WaylandServer {
             stride: size.w * 4,
             format: wl_shm::Format::Argb8888,
         };
-        if let Err(error) = copy_buffer_contents(&request.frame.buffer(), pixels, layout) {
+        let copy = match request.damage.as_ref() {
+            Some(damage) if transform == Transform::Normal => {
+                let (_, regions) = damage
+                    .captured
+                    .as_ref()
+                    .expect("capture sampled output damage");
+                shm::copy_damage(&request.frame, pixels, layout, regions)
+            }
+            _ => copy_buffer_contents(&request.frame.buffer(), pixels, layout),
+        };
+        if let Err(error) = copy {
             let reason = if matches!(error, BufferCopyError::InvalidLayout) {
                 CaptureFailureReason::BufferConstraints
             } else {

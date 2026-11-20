@@ -100,6 +100,7 @@ struct Buffer {
     file: File,
     size: (u32, u32),
     bytes: usize,
+    initialized: bool,
 }
 impl Drop for Buffer {
     fn drop(&mut self) {
@@ -275,6 +276,7 @@ impl Capture {
                 file,
                 size,
                 bytes,
+                initialized: false,
             });
         }
         let frame = self
@@ -282,8 +284,11 @@ impl Capture {
             .as_ref()
             .unwrap()
             .create_frame(&self.queue.handle(), ());
-        frame.attach_buffer(&self.buffer.as_ref().unwrap().object);
-        frame.damage_buffer(0, 0, size.0 as i32, size.1 as i32);
+        let buffer = self.buffer.as_ref().unwrap();
+        frame.attach_buffer(&buffer.object);
+        if !buffer.initialized {
+            frame.damage_buffer(0, 0, size.0 as i32, size.1 as i32);
+        }
         frame.capture();
         self.frame = Some(frame);
         self.flush()?;
@@ -308,9 +313,10 @@ impl Capture {
             return Ok(None);
         }
         self.frame.take().unwrap().destroy();
-        let buffer = self.buffer.as_ref().unwrap();
+        let buffer = self.buffer.as_mut().unwrap();
         let mut pixels = vec![0; buffer.bytes];
         buffer.file.read_exact_at(&mut pixels, 0)?;
+        buffer.initialized = true;
         Ok(Some(CapturedFrame {
             size: buffer.size,
             pixels,

@@ -183,12 +183,31 @@ impl Capturer {
         size: (i32, i32),
     ) -> (frame::ExtImageCopyCaptureFrameV1, TestBuffer) {
         let buffer = self.client.buffer(size.0, size.1, wl_shm::Format::Argb8888);
+        let frame = self.capture(
+            server,
+            session,
+            log,
+            &buffer.proxy,
+            &[(0, 0, size.0, size.1)],
+        );
+        (frame, buffer)
+    }
+    fn capture(
+        &mut self,
+        server: &mut WaylandServer,
+        session: &session::ExtImageCopyCaptureSessionV1,
+        log: &Log,
+        buffer: &wl_buffer::WlBuffer,
+        damage: &[(i32, i32, i32, i32)],
+    ) -> frame::ExtImageCopyCaptureFrameV1 {
         let frame = session.create_frame(&self.client.queue.handle(), log.clone());
-        frame.attach_buffer(&buffer.proxy);
-        frame.damage_buffer(0, 0, size.0, size.1);
+        frame.attach_buffer(buffer);
+        for &(x, y, width, height) in damage {
+            frame.damage_buffer(x, y, width, height);
+        }
         frame.capture();
         self.client.sync(server);
-        (frame, buffer)
+        frame
     }
 }
 fn bytes(buffer: &TestBuffer) -> Vec<u8> {
@@ -197,7 +216,7 @@ fn bytes(buffer: &TestBuffer) -> Vec<u8> {
     bytes
 }
 #[test]
-fn output_damage_waits_for_content_and_advances_only_with_each_sessions_ready_event() {
+fn output_damage_tracks_each_session_and_updates_alternating_shm_buffers() {
     let mut server = server();
     let identity = server.output_identity().unwrap();
     let mut app = TestClient::connect(&mut server);
@@ -240,7 +259,19 @@ fn output_damage_waits_for_content_and_advances_only_with_each_sessions_ready_ev
     let mut peer = Capturer::new(&mut server);
     let (_source, fast, fast_log) = peer.session(&mut server);
     let (_other_source, slow, slow_log) = peer.session(&mut server);
-    let (first, _) = peer.frame(&mut server, &fast, &fast_log, (4, 4));
+    let (fast_file, pool) = peer.client.pool(112);
+    fast_file.write_all_at(&[0x55; 112], 0).unwrap();
+    let fast_buffer = pool.create_buffer(
+        8,
+        4,
+        4,
+        24,
+        wl_shm::Format::Argb8888,
+        &peer.client.queue.handle(),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    pool.destroy();
+    let first = peer.capture(&mut server, &fast, &fast_log, &fast_buffer, &[(0, 0, 4, 4)]);
     let (other_first, _) = peer.frame(&mut server, &slow, &slow_log, (4, 4));
     let initial_frame = sample(&mut server);
     let queued = server.take_output_captures(&identity);
@@ -264,24 +295,34 @@ fn output_damage_waits_for_content_and_advances_only_with_each_sessions_ready_ev
     assert!(server.take_output_captures(&identity).is_empty());
     assert_eq!(fast_log.lock().unwrap().ready, 1);
 
-    let a = commit(&mut app, &mut server, 0, 1, 0xffff0000);
+    let a = commit(&mut app, &mut server, 3, 3, 0xffff0000);
     let first_change = sample(&mut server);
     let mut queued = server.take_output_captures(&identity);
     assert_eq!(queued.len(), 1);
     let in_flight = queued.pop().unwrap();
-    let _b = commit(&mut app, &mut server, 3, 2, 0xff00ff00);
+    let _b = commit(&mut app, &mut server, 0, 1, 0xff00ff00);
     a.proxy.destroy();
     let latest_frame = sample(&mut server);
     complete(&mut server, in_flight, &first_change);
     peer.client.sync(&mut server);
     assert_eq!(
         std::mem::take(&mut fast_log.lock().unwrap().damage),
-        [(0, 1, 1, 1)]
+        [(3, 3, 1, 1)]
     );
     assert_eq!(bytes(&waiting_buffer), first_change);
     waiting.destroy();
 
-    let (_fast_next, fast_buffer) = peer.frame(&mut server, &fast, &fast_log, (4, 4));
+    // The older padded buffer missed the first change. A canary between the
+    // two changed pixels detects an unintended full copy or bounding-box copy.
+    let canary = 8 + 2 * 24 + 2 * 4;
+    fast_file.write_all_at(&[0xaa; 4], canary as u64).unwrap();
+    let _fast_next = peer.capture(
+        &mut server,
+        &fast,
+        &fast_log,
+        &fast_buffer,
+        &[(3, 3, i32::MAX, i32::MAX)],
+    );
     let (_slow_next, slow_buffer) = peer.frame(&mut server, &slow, &slow_log, (4, 4));
     let queued = server.take_output_captures(&identity);
     assert_eq!(queued.len(), 2);
@@ -289,11 +330,20 @@ fn output_damage_waits_for_content_and_advances_only_with_each_sessions_ready_ev
         complete(&mut server, request, &latest_frame);
     }
     peer.client.sync(&mut server);
-    assert_eq!(fast_log.lock().unwrap().damage, [(3, 2, 1, 1)]);
+    assert_eq!(fast_log.lock().unwrap().damage, [(0, 1, 1, 1)]);
     let mut slow_damage = slow_log.lock().unwrap().damage.clone();
     slow_damage.sort_unstable();
-    assert_eq!(slow_damage, [(0, 1, 1, 1), (3, 2, 1, 1)]);
-    assert_eq!(bytes(&fast_buffer), latest_frame);
+    assert_eq!(slow_damage, [(0, 1, 1, 1), (3, 3, 1, 1)]);
+    let mut expected = [0x55; 112];
+    let (rows, _) = expected[8..].as_chunks_mut::<24>();
+    let (pixels, _) = latest_frame.as_chunks::<16>();
+    for (row, pixels) in rows.iter_mut().zip(pixels) {
+        row[..16].copy_from_slice(pixels);
+    }
+    expected[canary..canary + 4].fill(0xaa);
+    let mut actual = [0; 112];
+    fast_file.read_exact_at(&mut actual, 0).unwrap();
+    assert_eq!(actual, expected);
     assert_eq!(bytes(&slow_buffer), latest_frame);
 }
 
