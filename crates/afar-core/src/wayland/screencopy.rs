@@ -1,18 +1,11 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use smithay::{
-    backend::{
-        allocator::{Buffer as _, Fourcc, Modifier},
-        renderer::{
-            Color32F,
-            damage::OutputDamageTracker,
-            element::{Element, Kind},
-        },
-    },
+    backend::allocator::{Buffer as _, Fourcc, Modifier},
     output::{Output, WeakOutput},
     reexports::{
         wayland_protocols_wlr::screencopy::v1::server::{
@@ -25,19 +18,17 @@ use smithay::{
             protocol::{wl_buffer::WlBuffer, wl_output::WlOutput, wl_shm},
         },
     },
-    utils::{Physical, Rectangle, Transform},
+    utils::{Rectangle, Transform},
     wayland::shm::{BufferCopyError, BufferData, copy_buffer_contents, with_buffer_contents},
 };
 
-use super::{ClientState, OutputConfiguration, State, WaylandServer};
+use super::{
+    ClientState, OutputConfiguration, State, WaylandServer,
+    capture::damage::{CaptureScope, OutputDamage, Rect, accumulate},
+};
 
 // Bound compositor-owned pending work independently for each native connection.
 const MAX_FRAMES_PER_CLIENT: usize = 64;
-const MAX_DAMAGE_HISTORY: usize = 32;
-const MAX_DAMAGE_RECTS: usize = 16;
-
-type Rect = Rectangle<i32, Physical>;
-type CaptureScope = (WeakOutput, bool);
 type LastCopy = Arc<Mutex<HashMap<CaptureScope, CapturedFrame>>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,48 +72,21 @@ pub(super) struct Screencopy {
     managers: Vec<Weak<ZwlrScreencopyManagerV1>>,
     frames: Vec<Weak<ZwlrScreencopyFrameV1>>,
     supported: bool,
-    revision: u64,
-    damage: HashMap<CaptureScope, Damage>,
-}
-
-struct Damage {
-    configuration: OutputConfiguration,
-    generation: u64,
-    clear: Color32F,
-    tracker: OutputDamageTracker,
-    revision: u64,
-    floor: u64,
-    history: VecDeque<(u64, Vec<Rect>)>,
-}
-
-impl Damage {
-    fn since(&self, last: u64) -> impl Iterator<Item = Rect> + '_ {
-        self.history
-            .iter()
-            .rev()
-            .take_while(move |(revision, _)| *revision > last)
-            .flat_map(|(_, damage)| damage.iter().copied())
-    }
-}
-
-// Collapse highly fragmented damage to its enclosing box, both in retained
-// history and when combining many commits into one frame's events.
-fn accumulate(damage: impl IntoIterator<Item = Rect>, rectangles: &mut Vec<Rect>) {
-    rectangles.clear();
-    let mut damage = damage.into_iter();
-    rectangles.extend(damage.by_ref().take(MAX_DAMAGE_RECTS));
-    if let Some(extra) = damage.next() {
-        let bounds = rectangles.drain(..).fold(extra, Rect::merge);
-        rectangles.push(damage.fold(bounds, Rect::merge));
-    }
 }
 
 impl Screencopy {
-    pub fn paint_cursor(&self, identity: &WeakOutput) -> bool {
-        self.supported && self.tracks(&(identity.clone(), true))
+    pub(super) fn active(&self) -> bool {
+        self.supported && (!self.managers.is_empty() || !self.frames.is_empty())
     }
 
-    fn tracks(&self, scope: &CaptureScope) -> bool {
+    pub fn paint_cursor(&self, identity: &WeakOutput) -> bool {
+        self.tracks(&(identity.clone(), true))
+    }
+
+    pub(super) fn tracks(&self, scope: &CaptureScope) -> bool {
+        if !self.supported {
+            return false;
+        }
         let (identity, cursor) = scope;
         self.frames
             .iter()
@@ -156,26 +120,22 @@ impl Screencopy {
             .copied()
     }
 
-    fn damaged_regions(
-        &self,
+    fn damaged_regions<'a>(
+        damage: &'a OutputDamage,
         spec: &Specification,
         last: Option<CapturedFrame>,
-    ) -> impl Iterator<Item = Rect> + '_ {
-        let history = self.damage.get(&(spec.output.downgrade(), spec.cursor));
-        let region = spec.region;
-        let incremental = last.filter(|last| {
-            last.region == region && history.is_none_or(|history| last.revision >= history.floor)
-        });
-        incremental.is_none().then_some(region).into_iter().chain(
-            history
-                .zip(incremental)
-                .into_iter()
-                .flat_map(|(history, last)| history.since(last.revision))
-                .filter_map(move |changed| changed.intersection(region)),
+    ) -> impl Iterator<Item = Rect> + use<'a> {
+        let baseline = last
+            .filter(|last| last.region == spec.region)
+            .map(|last| last.revision);
+        damage.regions(
+            &(spec.output.downgrade(), spec.cursor),
+            baseline,
+            spec.region,
         )
     }
 
-    pub fn ready(&self, identity: &WeakOutput) -> bool {
+    pub fn ready(&self, identity: &WeakOutput, history: &OutputDamage) -> bool {
         self.frames
             .iter()
             .filter_map(|frame| frame.upgrade().ok())
@@ -186,8 +146,7 @@ impl Screencopy {
                     && match *data.phase.lock().unwrap() {
                         Phase::Queued { damage, .. } => {
                             !damage
-                                || self
-                                    .damaged_regions(spec, Self::last_copy(data))
+                                || Self::damaged_regions(history, spec, Self::last_copy(data))
                                     .next()
                                     .is_some()
                         }
@@ -196,7 +155,7 @@ impl Screencopy {
             })
     }
 
-    pub fn take_requests(&mut self, identity: &WeakOutput) -> Vec<Request> {
+    pub fn take_requests(&mut self, identity: &WeakOutput, history: &OutputDamage) -> Vec<Request> {
         let mut requests = Vec::new();
         for frame in self.frames.iter().filter_map(|frame| frame.upgrade().ok()) {
             let data = frame.data::<FrameData>().unwrap();
@@ -211,7 +170,7 @@ impl Screencopy {
             let mut regions = Vec::new();
             let baseline = Self::last_copy(data);
             if *damage {
-                accumulate(self.damaged_regions(spec, baseline), &mut regions);
+                accumulate(Self::damaged_regions(history, spec, baseline), &mut regions);
                 if regions.is_empty() {
                     continue;
                 }
@@ -221,10 +180,7 @@ impl Screencopy {
                 unreachable!()
             };
             let specification = spec.clone();
-            let revision = self
-                .damage
-                .get(&(identity.clone(), spec.cursor))
-                .map_or(0, |damage| damage.revision);
+            let revision = history.current(&(identity.clone(), spec.cursor));
             drop(phase);
             requests.push(Request {
                 frame,
@@ -383,8 +339,6 @@ impl WaylandServer {
                 managers: Vec::new(),
                 frames: Vec::new(),
                 supported: true,
-                revision: 0,
-                damage: HashMap::new(),
             });
         }
     }
@@ -394,112 +348,14 @@ impl WaylandServer {
             copy.supported = false;
         }
         self.state.refresh_screencopy();
+        self.state.refresh_capture_damage();
     }
 
     pub fn screencopy_active(&self) -> bool {
-        self.state.screencopy.as_ref().is_some_and(|copy| {
-            copy.supported && (!copy.managers.is_empty() || !copy.frames.is_empty())
-        })
-    }
-
-    /// Observe the same scene variants that capture can render.
-    pub fn update_capture_damage<E: Element>(
-        &mut self,
-        identity: &WeakOutput,
-        elements: &[E],
-        clear: Color32F,
-    ) {
-        self.state.refresh_screencopy();
-        if !self.screencopy_active() {
-            return;
-        }
-        let Some(configuration) = self.state.readback_configuration(identity) else {
-            return;
-        };
-        let copy = self.state.screencopy.as_mut().unwrap();
-        let generation = self.state.outputs.get(identity).unwrap().frame_generation;
-        let desktop = (identity.clone(), false);
-        if !copy.tracks(&desktop) {
-            copy.damage.remove(&desktop);
-        } else if elements
-            .iter()
-            .any(|element| element.kind() == Kind::Cursor)
-        {
-            let visible: Vec<_> = elements
-                .iter()
-                .filter(|element| element.kind() != Kind::Cursor)
-                .collect();
-            copy.observe(desktop, configuration, generation, &visible, clear);
-        } else {
-            copy.observe(desktop, configuration, generation, elements, clear);
-        }
-        let overlay = (identity.clone(), true);
-        if copy.tracks(&overlay) {
-            copy.observe(overlay, configuration, generation, elements, clear);
-        } else {
-            copy.damage.remove(&overlay);
-        }
-    }
-}
-
-impl Screencopy {
-    fn observe<E: Element>(
-        &mut self,
-        scope: CaptureScope,
-        configuration: OutputConfiguration,
-        generation: u64,
-        elements: &[E],
-        clear: Color32F,
-    ) {
-        let damage = self.damage.entry(scope).or_insert_with(|| Damage {
-            configuration,
-            generation,
-            clear,
-            tracker: OutputDamageTracker::new(
-                configuration.size,
-                configuration.scale,
-                Transform::Normal,
-            ),
-            revision: 0,
-            floor: self.revision,
-            history: VecDeque::new(),
-        });
-        if damage.configuration != configuration
-            || damage.clear != clear
-            || damage.generation != generation
-        {
-            damage.configuration = configuration;
-            damage.generation = generation;
-            damage.clear = clear;
-            damage.floor = self.revision;
-            damage.history.clear();
-            damage.tracker = OutputDamageTracker::new(
-                configuration.size,
-                configuration.scale,
-                Transform::Normal,
-            );
-        }
-        if let Some(changed) = damage
-            .tracker
-            .damage_output(1, elements)
-            .expect("capture tracker has an explicit mode")
-            .0
-        {
-            self.revision = self
-                .revision
-                .checked_add(1)
-                .expect("screencopy revision exhausted");
-            damage.revision = self.revision;
-            let mut regions = if damage.history.len() == MAX_DAMAGE_HISTORY {
-                let (revision, regions) = damage.history.pop_front().unwrap();
-                damage.floor = revision;
-                regions
-            } else {
-                Vec::new()
-            };
-            accumulate(changed.iter().copied(), &mut regions);
-            damage.history.push_back((damage.revision, regions));
-        }
+        self.state
+            .screencopy
+            .as_ref()
+            .is_some_and(Screencopy::active)
     }
 }
 
@@ -527,15 +383,6 @@ impl State {
                 fail(&frame);
             }
             !matches!(*data.phase.lock().unwrap(), Phase::Done)
-        });
-        copy.damage.retain(|(identity, _), _| {
-            copy.supported
-                && allowed
-                && !(copy.managers.is_empty() && copy.frames.is_empty())
-                && outputs
-                    .get(identity)
-                    .and_then(|output| output.readback_configuration())
-                    .is_some()
         });
     }
 

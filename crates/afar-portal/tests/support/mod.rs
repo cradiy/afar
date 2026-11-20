@@ -89,18 +89,25 @@ impl Server {
                 for id in unplaced {
                     server.place_window(&id, (0, 0).into());
                 }
-                if server
-                    .output_identity()
-                    .is_some_and(|identity| server.output_capture_pending(&identity))
-                {
+                let capture_output = server.output_identity().unwrap();
+                let renderer = graphics.renderer();
+                let elements = server
+                    .scene_render_elements(
+                        renderer,
+                        Some(&capture_output),
+                        (0, 0).into(),
+                        1.0.into(),
+                    )
+                    .unwrap();
+                let clear = Color32F::new(0., 0., 0., 1.);
+                server.update_capture_damage(&capture_output, &elements, clear);
+                if server.output_capture_pending(&capture_output) {
                     let mut sync = SyncPoint::signaled();
-                    let renderer = graphics.renderer();
-                    let capture_output = server.output_identity().unwrap();
                     let mut capture = OutputCapture::prepare(
                         &mut server,
                         &capture_output,
                         renderer,
-                        Color32F::new(0., 0., 0., 1.),
+                        clear,
                         afar_core::backend::CursorScene {
                             named: None,
                             tablets: &[],

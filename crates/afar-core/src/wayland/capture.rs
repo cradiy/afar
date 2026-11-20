@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{cell::Cell, rc::Rc, time::Duration};
 
 use smithay::{
     backend::{
@@ -25,7 +25,10 @@ use smithay::{
 use super::{ClientState, OutputConfiguration, State, WaylandServer, WindowMapping};
 
 mod cursor;
+pub(super) mod damage;
 mod window;
+
+use damage::{CaptureScope, OutputDamage, Rect, accumulate};
 
 /// Verified writable capture format on one renderer's allocation device.
 #[derive(Clone)]
@@ -53,6 +56,7 @@ pub(super) struct Capture {
 struct CaptureSession {
     session: Session,
     size: Size<i32, Physical>,
+    output_scope: Option<CaptureScope>,
 }
 
 fn target_configuration(
@@ -89,6 +93,76 @@ pub(crate) struct ImageRequest {
     epoch: u64,
     generation: u64,
     frame: Frame,
+    damage: Option<SessionDamage>,
+}
+
+#[derive(Clone, Default)]
+struct LastOutputFrame(Rc<Cell<Option<u64>>>);
+
+struct SessionDamage {
+    last_ready: LastOutputFrame,
+    captured: Option<(u64, Vec<Rect>)>,
+}
+
+impl ImageRequest {
+    fn scope(&self) -> CaptureScope {
+        (self.output.downgrade(), self.paint_cursor)
+    }
+
+    fn ready(&self, history: &OutputDamage) -> bool {
+        self.damage.as_ref().is_none_or(|damage| {
+            history
+                .regions(
+                    &self.scope(),
+                    damage.last_ready.0.get(),
+                    Rectangle::from_size(self.configuration.size),
+                )
+                .next()
+                .is_some()
+        })
+    }
+
+    fn admit(&mut self, history: &OutputDamage) -> bool {
+        let scope = self.scope();
+        let Some(damage) = &mut self.damage else {
+            return true;
+        };
+        let mut regions = Vec::new();
+        accumulate(
+            history.regions(
+                &scope,
+                damage.last_ready.0.get(),
+                Rectangle::from_size(self.configuration.size),
+            ),
+            &mut regions,
+        );
+        if regions.is_empty() {
+            return false;
+        }
+        damage.captured = Some((history.current(&scope), regions));
+        true
+    }
+
+    fn success(self, transform: Transform, stamp: Duration) {
+        let regions = if let Some(damage) = self.damage {
+            let (revision, regions) = damage.captured.expect("capture sampled output damage");
+            damage.last_ready.0.set(Some(revision));
+            regions
+                .into_iter()
+                .map(|rect| {
+                    Rectangle::new(
+                        (rect.loc.x, rect.loc.y).into(),
+                        (rect.size.w, rect.size.h).into(),
+                    )
+                })
+                .collect()
+        } else {
+            vec![Rectangle::from_size(
+                (self.configuration.size.w, self.configuration.size.h).into(),
+            )]
+        };
+        self.frame.success(transform, Some(regions), stamp);
+    }
 }
 
 pub(crate) enum CaptureRequest {
@@ -205,6 +279,19 @@ fn constraints(
 }
 
 impl Capture {
+    fn tracks_output(&self, scope: &CaptureScope) -> bool {
+        self.active
+            && (self
+                .sessions
+                .iter()
+                .any(|entry| entry.output_scope.as_ref() == Some(scope))
+                || self.pending.iter().any(|request| {
+                    request.damage.is_some()
+                        && request.output == scope.0
+                        && request.paint_cursor == scope.1
+                }))
+    }
+
     fn new(display: &DisplayHandle) -> Self {
         Self {
             source: OutputCaptureSourceState::new_with_filter::<State, _>(
@@ -295,17 +382,18 @@ impl WaylandServer {
     }
 
     pub fn output_capture_pending(&self, identity: &WeakOutput) -> bool {
+        let history = &self.state.output_capture_damage;
         self.state.capture.as_ref().is_some_and(|capture| {
             capture
                 .pending
                 .iter()
-                .any(|request| request.output == *identity)
+                .any(|request| request.output == *identity && request.ready(history))
                 || capture.cursors.ready(&self.state, identity)
         }) || self
             .state
             .screencopy
             .as_ref()
-            .is_some_and(|copy| copy.ready(identity))
+            .is_some_and(|copy| copy.ready(identity, history))
             || self
                 .state
                 .export_dmabuf
@@ -315,19 +403,18 @@ impl WaylandServer {
 
     pub(crate) fn take_output_captures(&mut self, identity: &WeakOutput) -> Vec<CaptureRequest> {
         self.state.refresh_output_captures();
-        let mut requests: Vec<_> = self
-            .state
-            .capture
-            .as_mut()
-            .map_or_else(Vec::new, |capture| {
+        let mut requests = Vec::new();
+        if let Some(capture) = &mut self.state.capture {
+            let history = &self.state.output_capture_damage;
+            requests.extend(
                 capture
                     .pending
-                    .extract_if(.., |request| request.output == *identity)
-                    .collect::<Vec<_>>()
-            })
-            .into_iter()
-            .map(CaptureRequest::Image)
-            .collect();
+                    .extract_if(.., |request| {
+                        request.output == *identity && request.admit(history)
+                    })
+                    .map(CaptureRequest::Image),
+            );
+        }
         if let Some(mut cursors) = self
             .state
             .capture
@@ -344,7 +431,7 @@ impl WaylandServer {
         }
         if let Some(copy) = &mut self.state.screencopy {
             requests.extend(
-                copy.take_requests(identity)
+                copy.take_requests(identity, &self.state.output_capture_damage)
                     .into_iter()
                     .map(CaptureRequest::Screencopy),
             );
@@ -410,11 +497,7 @@ impl WaylandServer {
             request.frame.fail(reason);
             return Err(error);
         }
-        request.frame.success(
-            transform,
-            Some(vec![Rectangle::from_size((size.w, size.h).into())]),
-            stamp,
-        );
+        request.success(transform, stamp);
         Ok(())
     }
 
@@ -466,13 +549,7 @@ impl WaylandServer {
         match request {
             CaptureRequest::Image(request) => {
                 if let Some(request) = self.validate_image_capture(request) {
-                    request.frame.success(
-                        Transform::Normal,
-                        Some(vec![Rectangle::from_size(
-                            (request.configuration.size.w, request.configuration.size.h).into(),
-                        )]),
-                        stamp,
-                    );
+                    request.success(Transform::Normal, stamp);
                 }
             }
             CaptureRequest::Screencopy(request) => request.success(stamp),
@@ -536,7 +613,15 @@ impl State {
         self.refresh_screencopy();
         if let Some(capture) = &mut self.capture {
             capture.copy.cleanup();
+            capture.sessions.retain(|session| {
+                capture
+                    .copy
+                    .sessions()
+                    .iter()
+                    .any(|reference| &session.session == reference)
+            });
         }
+        self.refresh_capture_damage();
         self.refresh_cursor_captures();
         let active = self
             .capture
@@ -549,13 +634,6 @@ impl State {
         let Some(capture) = &mut self.capture else {
             return;
         };
-        capture.sessions.retain(|session| {
-            capture
-                .copy
-                .sessions()
-                .iter()
-                .any(|reference| &session.session == reference)
-        });
         if !active {
             if capture.active {
                 capture.epoch = capture
@@ -675,9 +753,16 @@ impl ImageCopyCaptureHandler for State {
         Some(constraints(configuration, self.capture_dmabuf.as_ref()))
     }
     fn new_session(&mut self, session: Session) {
+        let source = session.source();
         let configuration = self
-            .source_configuration(&session.source())
+            .source_configuration(&source)
             .expect("new capture session has valid constraints");
+        let output_scope = source.user_data().get::<WeakOutput>().map(|identity| {
+            session
+                .user_data()
+                .insert_if_missing(LastOutputFrame::default);
+            (identity.clone(), session.draw_cursor())
+        });
         self.capture
             .as_mut()
             .unwrap()
@@ -685,6 +770,7 @@ impl ImageCopyCaptureHandler for State {
             .push(CaptureSession {
                 session,
                 size: configuration.size,
+                output_scope,
             });
     }
     fn frame(&mut self, session: &SessionRef, frame: Frame) {
@@ -711,6 +797,13 @@ impl ImageCopyCaptureHandler for State {
             .unwrap()
             .frame_generation;
         let capture = self.capture.as_mut().unwrap();
+        let damage = session
+            .user_data()
+            .get::<LastOutputFrame>()
+            .map(|last| SessionDamage {
+                last_ready: last.clone(),
+                captured: None,
+            });
         capture.pending.push(ImageRequest {
             configuration,
             target: source.user_data().get::<WindowMapping>().cloned(),
@@ -719,6 +812,7 @@ impl ImageCopyCaptureHandler for State {
             epoch: capture.epoch,
             generation,
             frame,
+            damage,
         });
         self.output_update = true;
     }

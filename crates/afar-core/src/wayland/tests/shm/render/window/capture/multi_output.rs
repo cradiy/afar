@@ -81,6 +81,8 @@ fn capture_outputs_render_the_requested_scene_at_its_own_scale_and_origin() {
 
 #[test]
 fn capture_outputs_keep_their_queues_constraints_and_retirement_independent_of_focus() {
+    use smithay::backend::renderer::element::solid::SolidColorRenderElement;
+
     let mut server = server();
     let first = server.output_identity().unwrap();
     let mut left = Capturer::new(&mut server);
@@ -98,6 +100,15 @@ fn capture_outputs_keep_their_queues_constraints_and_retirement_independent_of_f
     assert_eq!(right_log.lock().unwrap().sizes, [(8, 6)]);
     let (left_frame, left_buffer) = left.frame(&mut server, &left_session, &left_log, (4, 4));
     let (right_frame, right_buffer) = right.frame(&mut server, &right_session, &right_log, (8, 6));
+    let sample = |server: &mut WaylandServer, output: &_, level| {
+        server.update_capture_damage::<SolidColorRenderElement>(
+            output,
+            &[],
+            Color32F::new(level, level, level, 1.),
+        );
+    };
+    sample(&mut server, &first, 0.1);
+    sample(&mut server, &second, 0.2);
     let right_request = server.take_output_captures(&second).pop().unwrap();
     assert!(server.take_output_captures(&second).is_empty());
     assert!(server.output_capture_pending(&first));
@@ -133,6 +144,8 @@ fn capture_outputs_keep_their_queues_constraints_and_retirement_independent_of_f
 
     let (left_frame, left_buffer) = left.frame(&mut server, &left_session, &left_log, (4, 4));
     let (right_frame, _) = right.frame(&mut server, &right_session, &right_log, (8, 6));
+    sample(&mut server, &second, 0.3);
+    assert!(!server.output_capture_pending(&first));
     let stale = server.take_output_captures(&second).pop().unwrap();
     server.state.configure_output_effective(
         &second,
@@ -158,6 +171,7 @@ fn capture_outputs_keep_their_queues_constraints_and_retirement_independent_of_f
         [frame::FailureReason::BufferConstraints]
     );
     assert_eq!(left_log.lock().unwrap().stopped, 0);
+    sample(&mut server, &first, 0.4);
     let request = server.take_output_captures(&first).pop().unwrap();
     server
         .complete_output_capture(
@@ -181,6 +195,7 @@ fn capture_outputs_keep_their_queues_constraints_and_retirement_independent_of_f
     right.client.sync(&mut server);
     assert_eq!(right_log.lock().unwrap().stopped, 1);
     assert_eq!(left_log.lock().unwrap().stopped, 0);
+    sample(&mut server, &first, 0.5);
     let request = server.take_output_captures(&first).pop().unwrap();
     server
         .complete_output_capture(

@@ -29,6 +29,7 @@ struct Captured {
     sizes: Vec<(u32, u32)>,
     ready: usize,
     failed: Vec<frame::FailureReason>,
+    damage: Vec<(i32, i32, i32, i32)>,
     stopped: usize,
     stamp: Option<Duration>,
 }
@@ -97,6 +98,12 @@ impl Dispatch<frame::ExtImageCopyCaptureFrameV1, Log> for Probe {
         match e {
             frame::Event::Ready => log.ready += 1,
             frame::Event::Failed { reason } => log.failed.push(reason.into_result().unwrap()),
+            frame::Event::Damage {
+                x,
+                y,
+                width,
+                height,
+            } => log.damage.push((x, y, width, height)),
             frame::Event::PresentationTime {
                 tv_sec_hi,
                 tv_sec_lo,
@@ -189,6 +196,107 @@ fn bytes(buffer: &TestBuffer) -> Vec<u8> {
     buffer.file.read_exact_at(&mut bytes, 0).unwrap();
     bytes
 }
+#[test]
+fn output_damage_waits_for_content_and_advances_only_with_each_sessions_ready_event() {
+    let mut server = server();
+    let identity = server.output_identity().unwrap();
+    let mut app = TestClient::connect(&mut server);
+    let window = Native::new(&app);
+    let initial = 0xff202020;
+    let image = scene::solid(&app, (4, 4), initial);
+    window.map(&mut app, &mut server, &image);
+    server.place_window(&window.id(&server, &app), (0, 0).into());
+    let mut renderer = PixmanRenderer::new().unwrap();
+    let mut canvas = scene::Canvas::new((4, 4), (0, 0), 1.);
+    let mut sample = |server: &mut WaylandServer| {
+        let elements = server
+            .scene_render_elements(&mut renderer, Some(&identity), (0, 0).into(), 1.0.into())
+            .unwrap();
+        server.update_capture_damage(&identity, &elements, Color32F::BLACK);
+        canvas
+            .draw(server)
+            .0
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect::<Vec<_>>()
+    };
+    let mut pixels = [initial; 16];
+    let mut commit = |app: &mut TestClient, server: &mut WaylandServer, x: i32, y: i32, pixel| {
+        pixels[(y * 4 + x) as usize] = pixel;
+        let buffer = app.buffer(4, 4, wl_shm::Format::Xrgb8888);
+        write_pixels(&buffer.file, 0, &pixels);
+        window.surface.attach(Some(&buffer.proxy), 0, 0);
+        window.surface.damage_buffer(x, y, 1, 1);
+        window.surface.commit();
+        app.sync(server);
+        buffer
+    };
+    let complete = |server: &mut WaylandServer, request, pixels: &[u8]| {
+        server
+            .complete_output_capture(request, pixels, Transform::Normal, Duration::from_secs(10))
+            .unwrap();
+    };
+
+    let mut peer = Capturer::new(&mut server);
+    let (_source, fast, fast_log) = peer.session(&mut server);
+    let (_other_source, slow, slow_log) = peer.session(&mut server);
+    let (first, _) = peer.frame(&mut server, &fast, &fast_log, (4, 4));
+    let (other_first, _) = peer.frame(&mut server, &slow, &slow_log, (4, 4));
+    let initial_frame = sample(&mut server);
+    let queued = server.take_output_captures(&identity);
+    assert_eq!(queued.len(), 2);
+    for request in queued {
+        complete(&mut server, request, &initial_frame);
+    }
+    peer.client.sync(&mut server);
+    for log in [&fast_log, &slow_log] {
+        assert_eq!(
+            std::mem::take(&mut log.lock().unwrap().damage),
+            [(0, 0, 4, 4)]
+        );
+    }
+    first.destroy();
+    other_first.destroy();
+
+    let (waiting, waiting_buffer) = peer.frame(&mut server, &fast, &fast_log, (4, 4));
+    sample(&mut server);
+    assert!(!server.output_capture_pending(&identity));
+    assert!(server.take_output_captures(&identity).is_empty());
+    assert_eq!(fast_log.lock().unwrap().ready, 1);
+
+    let a = commit(&mut app, &mut server, 0, 1, 0xffff0000);
+    let first_change = sample(&mut server);
+    let mut queued = server.take_output_captures(&identity);
+    assert_eq!(queued.len(), 1);
+    let in_flight = queued.pop().unwrap();
+    let _b = commit(&mut app, &mut server, 3, 2, 0xff00ff00);
+    a.proxy.destroy();
+    let latest_frame = sample(&mut server);
+    complete(&mut server, in_flight, &first_change);
+    peer.client.sync(&mut server);
+    assert_eq!(
+        std::mem::take(&mut fast_log.lock().unwrap().damage),
+        [(0, 1, 1, 1)]
+    );
+    assert_eq!(bytes(&waiting_buffer), first_change);
+    waiting.destroy();
+
+    let (_fast_next, fast_buffer) = peer.frame(&mut server, &fast, &fast_log, (4, 4));
+    let (_slow_next, slow_buffer) = peer.frame(&mut server, &slow, &slow_log, (4, 4));
+    let queued = server.take_output_captures(&identity);
+    assert_eq!(queued.len(), 2);
+    for request in queued {
+        complete(&mut server, request, &latest_frame);
+    }
+    peer.client.sync(&mut server);
+    assert_eq!(fast_log.lock().unwrap().damage, [(3, 2, 1, 1)]);
+    let mut slow_damage = slow_log.lock().unwrap().damage.clone();
+    slow_damage.sort_unstable();
+    assert_eq!(slow_damage, [(0, 1, 1, 1), (3, 2, 1, 1)]);
+    assert_eq!(bytes(&fast_buffer), latest_frame);
+    assert_eq!(bytes(&slow_buffer), latest_frame);
+}
+
 #[test]
 fn public_capture_frames_survive_parent_resource_destruction() {
     let mut server = server();
