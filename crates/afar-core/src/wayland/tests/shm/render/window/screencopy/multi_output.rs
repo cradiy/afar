@@ -25,6 +25,13 @@ fn screencopy_damage_and_manager_history_are_independent_for_each_output() {
     server.place_window(&right.id(&server, &app), second_config.location);
     peer.client.sync(&mut server);
     let second_resource = peer.globals.lock().unwrap().output.clone().unwrap();
+    peer.globals.lock().unwrap().output = Some(first_resource.clone());
+    let (left_frame, left_log) = peer.frame(&mut server, None, false);
+    let left_buffer = peer.copy(&mut server, &left_frame, &left_log, false);
+    peer.globals.lock().unwrap().output = Some(second_resource.clone());
+    let (right_frame, right_log) = peer.frame(&mut server, None, false);
+    let right_buffer = peer.copy(&mut server, &right_frame, &right_log, false);
+
     let mut renderer = PixmanRenderer::new().unwrap();
     for (identity, config) in [(&first, configuration()), (&second, second_config)] {
         let elements = server
@@ -37,12 +44,6 @@ fn screencopy_damage_and_manager_history_are_independent_for_each_output() {
             .unwrap();
         server.update_capture_damage(identity, &elements, Color32F::BLACK);
     }
-    peer.globals.lock().unwrap().output = Some(first_resource.clone());
-    let (left_frame, left_log) = peer.frame(&mut server, None, false);
-    let left_buffer = peer.copy(&mut server, &left_frame, &left_log, false);
-    peer.globals.lock().unwrap().output = Some(second_resource.clone());
-    let (right_frame, right_log) = peer.frame(&mut server, None, false);
-    let right_buffer = peer.copy(&mut server, &right_frame, &right_log, false);
     let request = server.take_output_captures(&second).pop().unwrap();
     server
         .complete_output_capture(

@@ -423,6 +423,105 @@ fn screencopy_damage_is_clipped_to_the_requested_region_and_keeps_updates_during
 }
 
 #[test]
+fn client_cursor_motion_only_completes_captures_that_include_the_cursor() {
+    use smithay::backend::input::InputTime;
+
+    let mut server = server();
+    let identity = server.output_identity().unwrap();
+    let mut app = TestClient::connect(&mut server);
+    let window = Native::new(&app);
+    let desktop = scene::solid(&app, (8, 6), 0xff101010);
+    window.map(&mut app, &mut server, &desktop);
+    server.place_window(&window.id(&server, &app), configuration().location);
+
+    let (pointer, events) = pointer::bind(&mut app, &mut server);
+    server.pointer_motion((31., 21.).into(), InputTime::now());
+    app.sync(&mut server);
+    let serial = pointer::take(&events)
+        .into_iter()
+        .find_map(|event| match event {
+            pointer::Event::Enter(_, _, _, serial) => Some(serial),
+            _ => None,
+        })
+        .unwrap();
+    let cursor = app.create_surface();
+    pointer.set_cursor(serial, Some(&cursor), 0, 0);
+    let image = scene::solid(&app, (1, 1), 0xffff0000);
+    image.attach(&cursor);
+    cursor.commit();
+    app.sync(&mut server);
+
+    let mut renderer = PixmanRenderer::new().unwrap();
+    let mut observe = |server: &mut WaylandServer| {
+        let elements = server
+            .scene_render_elements(
+                &mut renderer,
+                Some(&identity),
+                configuration().location,
+                1.0.into(),
+            )
+            .unwrap();
+        server.update_capture_damage(&identity, &elements, Color32F::BLACK);
+    };
+    let mut peer = Capturer::new(&mut server, 3);
+    for overlay in [false, true] {
+        let (frame, log) = peer.frame(&mut server, None, overlay);
+        let _buffer = peer.copy(&mut server, &frame, &log, false);
+        observe(&mut server);
+        complete(&mut server);
+        peer.client.sync(&mut server);
+        assert_eq!(log.lock().unwrap().order.last(), Some(&"ready"));
+        frame.destroy();
+        peer.client.sync(&mut server);
+    }
+
+    let (plain, plain_log) = peer.frame(&mut server, None, false);
+    let _plain_buffer = peer.copy(&mut server, &plain, &plain_log, true);
+    observe(&mut server);
+    assert!(!server.output_capture_pending(&identity));
+
+    // The overlay's manager is still live even between frame requests.
+    assert!(server.capture_cursor_active(&identity));
+    server.pointer_motion((35., 23.).into(), InputTime::now());
+    observe(&mut server);
+    assert!(!server.output_capture_pending(&identity));
+    let (overlay, overlay_log) = peer.frame(&mut server, None, true);
+    let _overlay_buffer = peer.copy(&mut server, &overlay, &overlay_log, true);
+    complete(&mut server);
+    peer.client.sync(&mut server);
+    let mut regions = overlay_log.lock().unwrap().damage.clone();
+    regions.sort_unstable();
+    assert_eq!(regions, [(1, 1, 1, 1), (5, 3, 1, 1)]);
+    assert!(!plain_log.lock().unwrap().order.contains(&"ready"));
+
+    cursor.attach(None, 0, 0);
+    cursor.commit();
+    app.sync(&mut server);
+    let (overlay, overlay_log) = peer.frame(&mut server, None, true);
+    let _overlay_buffer = peer.copy(&mut server, &overlay, &overlay_log, true);
+    observe(&mut server);
+    complete(&mut server);
+    peer.client.sync(&mut server);
+    let damage = &overlay_log.lock().unwrap().damage;
+    assert!(
+        damage
+            .iter()
+            .any(|&(x, y, width, height)| x <= 5 && y <= 3 && x + width > 5 && y + height > 3),
+        "hiding the cursor must damage its former position"
+    );
+    assert!(!plain_log.lock().unwrap().order.contains(&"ready"));
+
+    let changed = scene::solid(&app, (8, 6), 0xff202020);
+    changed.attach(&window.surface);
+    window.surface.commit();
+    app.sync(&mut server);
+    observe(&mut server);
+    complete(&mut server);
+    peer.client.sync(&mut server);
+    assert_eq!(plain_log.lock().unwrap().order.last(), Some(&"ready"));
+}
+
+#[test]
 fn screencopy_revokes_waiting_and_inflight_buffers_across_output_and_session_changes() {
     for reason in 0..6 {
         for inflight in [false, true] {

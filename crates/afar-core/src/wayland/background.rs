@@ -126,6 +126,7 @@ pub struct BlurElement<R: AppearanceRenderer> {
     id: Id,
     commit: CommitCounter,
     placement: Placement,
+    kind: Kind,
     pub(crate) programs: R::BlurPrograms,
 }
 
@@ -143,6 +144,7 @@ pub(super) struct Geometry {
     pub scale: Scale<f64>,
     pub shape: Option<Shape>,
     pub opacity: f32,
+    pub kind: Kind,
 }
 
 impl<R: AppearanceRenderer> BlurElement<R> {
@@ -159,6 +161,7 @@ impl<R: AppearanceRenderer> BlurElement<R> {
             id: self.id.clone(),
             commit: self.commit,
             placement,
+            kind: self.kind,
             programs: self.programs.clone(),
         }
     }
@@ -179,6 +182,7 @@ impl<R: AppearanceRenderer> BlurElement<R> {
             scale,
             shape,
             opacity,
+            kind,
         } = geometry;
         let region = states
             .cached_state
@@ -244,6 +248,7 @@ impl<R: AppearanceRenderer> BlurElement<R> {
             id: identity.as_ref().unwrap().0.clone(),
             commit: identity.as_ref().unwrap().2,
             placement,
+            kind,
             programs,
         })
     }
@@ -280,7 +285,7 @@ impl<R: AppearanceRenderer> Element for BlurElement<R> {
         }
     }
     fn kind(&self) -> Kind {
-        Kind::Unspecified
+        self.kind
     }
     fn is_framebuffer_effect(&self) -> bool {
         true

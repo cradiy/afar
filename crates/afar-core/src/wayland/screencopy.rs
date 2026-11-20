@@ -7,7 +7,11 @@ use std::{
 use smithay::{
     backend::{
         allocator::{Buffer as _, Fourcc, Modifier},
-        renderer::{Color32F, damage::OutputDamageTracker, element::Element},
+        renderer::{
+            Color32F,
+            damage::OutputDamageTracker,
+            element::{Element, Kind},
+        },
     },
     output::{Output, WeakOutput},
     reexports::{
@@ -33,7 +37,8 @@ const MAX_DAMAGE_HISTORY: usize = 32;
 const MAX_DAMAGE_RECTS: usize = 16;
 
 type Rect = Rectangle<i32, Physical>;
-type LastCopy = Arc<Mutex<HashMap<(WeakOutput, bool), CapturedFrame>>>;
+type CaptureScope = (WeakOutput, bool);
+type LastCopy = Arc<Mutex<HashMap<CaptureScope, CapturedFrame>>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CapturedFrame {
@@ -77,7 +82,7 @@ pub(super) struct Screencopy {
     frames: Vec<Weak<ZwlrScreencopyFrameV1>>,
     supported: bool,
     revision: u64,
-    damage: HashMap<WeakOutput, Damage>,
+    damage: HashMap<CaptureScope, Damage>,
 }
 
 struct Damage {
@@ -114,6 +119,11 @@ fn accumulate(damage: impl IntoIterator<Item = Rect>, rectangles: &mut Vec<Rect>
 
 impl Screencopy {
     pub fn paint_cursor(&self, identity: &WeakOutput) -> bool {
+        self.supported && self.tracks(&(identity.clone(), true))
+    }
+
+    fn tracks(&self, scope: &CaptureScope) -> bool {
+        let (identity, cursor) = scope;
         self.frames
             .iter()
             .filter_map(|frame| frame.upgrade().ok())
@@ -121,9 +131,21 @@ impl Screencopy {
                 let data = frame.data::<FrameData>().unwrap();
                 data.specification
                     .as_ref()
-                    .is_some_and(|spec| spec.output == *identity && spec.cursor)
+                    .is_some_and(|spec| spec.output == *identity && spec.cursor == *cursor)
                     && !matches!(*data.phase.lock().unwrap(), Phase::Done)
             })
+            || self
+                .managers
+                .iter()
+                .filter_map(|manager| manager.upgrade().ok())
+                .any(|manager| {
+                    manager
+                        .data::<LastCopy>()
+                        .unwrap()
+                        .lock()
+                        .unwrap()
+                        .contains_key(scope)
+                })
     }
     fn last_copy(data: &FrameData) -> Option<CapturedFrame> {
         let spec = data.specification.as_ref().unwrap();
@@ -139,7 +161,7 @@ impl Screencopy {
         spec: &Specification,
         last: Option<CapturedFrame>,
     ) -> impl Iterator<Item = Rect> + '_ {
-        let history = self.damage.get(&spec.output.downgrade());
+        let history = self.damage.get(&(spec.output.downgrade(), spec.cursor));
         let region = spec.region;
         let incremental = last.filter(|last| {
             last.region == region && history.is_none_or(|history| last.revision >= history.floor)
@@ -199,15 +221,16 @@ impl Screencopy {
                 unreachable!()
             };
             let specification = spec.clone();
+            let revision = self
+                .damage
+                .get(&(identity.clone(), spec.cursor))
+                .map_or(0, |damage| damage.revision);
             drop(phase);
             requests.push(Request {
                 frame,
                 buffer,
                 specification,
-                revision: self
-                    .damage
-                    .get(identity)
-                    .map_or(0, |damage| damage.revision),
+                revision,
                 baseline,
                 regions,
             });
@@ -379,7 +402,7 @@ impl WaylandServer {
         })
     }
 
-    /// Observe scene changes independently of capture-triggered framebuffer repaints.
+    /// Observe the same scene variants that capture can render.
     pub fn update_capture_damage<E: Element>(
         &mut self,
         identity: &WeakOutput,
@@ -393,26 +416,54 @@ impl WaylandServer {
         let Some(configuration) = self.state.readback_configuration(identity) else {
             return;
         };
-        let Some(copy) = &mut self.state.screencopy else {
-            return;
-        };
+        let copy = self.state.screencopy.as_mut().unwrap();
         let generation = self.state.outputs.get(identity).unwrap().frame_generation;
-        let damage = copy
-            .damage
-            .entry(identity.clone())
-            .or_insert_with(|| Damage {
-                configuration,
-                generation,
-                clear,
-                tracker: OutputDamageTracker::new(
-                    configuration.size,
-                    configuration.scale,
-                    Transform::Normal,
-                ),
-                revision: 0,
-                floor: copy.revision,
-                history: VecDeque::new(),
-            });
+        let desktop = (identity.clone(), false);
+        if !copy.tracks(&desktop) {
+            copy.damage.remove(&desktop);
+        } else if elements
+            .iter()
+            .any(|element| element.kind() == Kind::Cursor)
+        {
+            let visible: Vec<_> = elements
+                .iter()
+                .filter(|element| element.kind() != Kind::Cursor)
+                .collect();
+            copy.observe(desktop, configuration, generation, &visible, clear);
+        } else {
+            copy.observe(desktop, configuration, generation, elements, clear);
+        }
+        let overlay = (identity.clone(), true);
+        if copy.tracks(&overlay) {
+            copy.observe(overlay, configuration, generation, elements, clear);
+        } else {
+            copy.damage.remove(&overlay);
+        }
+    }
+}
+
+impl Screencopy {
+    fn observe<E: Element>(
+        &mut self,
+        scope: CaptureScope,
+        configuration: OutputConfiguration,
+        generation: u64,
+        elements: &[E],
+        clear: Color32F,
+    ) {
+        let damage = self.damage.entry(scope).or_insert_with(|| Damage {
+            configuration,
+            generation,
+            clear,
+            tracker: OutputDamageTracker::new(
+                configuration.size,
+                configuration.scale,
+                Transform::Normal,
+            ),
+            revision: 0,
+            floor: self.revision,
+            history: VecDeque::new(),
+        });
         if damage.configuration != configuration
             || damage.clear != clear
             || damage.generation != generation
@@ -420,7 +471,7 @@ impl WaylandServer {
             damage.configuration = configuration;
             damage.generation = generation;
             damage.clear = clear;
-            damage.floor = copy.revision;
+            damage.floor = self.revision;
             damage.history.clear();
             damage.tracker = OutputDamageTracker::new(
                 configuration.size,
@@ -434,11 +485,11 @@ impl WaylandServer {
             .expect("capture tracker has an explicit mode")
             .0
         {
-            copy.revision = copy
+            self.revision = self
                 .revision
                 .checked_add(1)
                 .expect("screencopy revision exhausted");
-            damage.revision = copy.revision;
+            damage.revision = self.revision;
             let mut regions = if damage.history.len() == MAX_DAMAGE_HISTORY {
                 let (revision, regions) = damage.history.pop_front().unwrap();
                 damage.floor = revision;
@@ -477,7 +528,7 @@ impl State {
             }
             !matches!(*data.phase.lock().unwrap(), Phase::Done)
         });
-        copy.damage.retain(|identity, _| {
+        copy.damage.retain(|(identity, _), _| {
             copy.supported
                 && allowed
                 && !(copy.managers.is_empty() && copy.frames.is_empty())

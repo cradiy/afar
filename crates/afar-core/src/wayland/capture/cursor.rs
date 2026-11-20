@@ -309,15 +309,13 @@ impl State {
 impl WaylandServer {
     /// Whether capture needs compositor-rendered theme cursors, including in a nested session.
     pub fn capture_cursor_active(&self, identity: &WeakOutput) -> bool {
-        self.state
-            .screencopy
+        self.state.screencopy.as_ref().is_some_and(|copy| {
+            self.state.readback_configuration(identity).is_some() && copy.paint_cursor(identity)
+        }) || self
+            .state
+            .export_dmabuf
             .as_ref()
-            .is_some_and(|copy| copy.paint_cursor(identity))
-            || self
-                .state
-                .export_dmabuf
-                .as_ref()
-                .is_some_and(|export| export.paint_cursor(identity))
+            .is_some_and(|export| export.paint_cursor(identity))
             || self.state.capture.as_ref().is_some_and(|capture| {
                 capture.cursors.active(&self.state, identity)
                     || capture.sessions.iter().any(|entry| {

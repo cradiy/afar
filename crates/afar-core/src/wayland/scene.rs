@@ -24,6 +24,7 @@ use smithay::output::WeakOutput;
 
 pub enum SceneElement<R: AppearanceRenderer> {
     Surface(WaylandSurfaceRenderElement<R>),
+    CursorSurface(WaylandSurfaceRenderElement<R>),
     Backdrop(SolidColorRenderElement),
     Cursor(MemoryRenderBufferRenderElement<R>),
     Rounded(RoundedSurface<R>),
@@ -36,6 +37,7 @@ macro_rules! scene_dispatch {
     ($value:expr, $element:ident => $body:expr) => {
         match $value {
             Self::Surface($element) => $body,
+            Self::CursorSurface($element) => $body,
             Self::Backdrop($element) => $body,
             Self::Cursor($element) => $body,
             Self::Rounded($element) => $body,
@@ -84,6 +86,9 @@ impl<R: AppearanceRenderer> Element for SceneElement<R> {
         scene_dispatch!(self, e => e.alpha())
     }
     fn kind(&self) -> Kind {
+        if matches!(self, Self::CursorSurface(_)) {
+            return Kind::Cursor;
+        }
         scene_dispatch!(self, e => e.kind())
     }
     fn is_framebuffer_effect(&self) -> bool {
@@ -212,6 +217,7 @@ pub(super) enum SceneNode<'a> {
         window: Option<&'a WindowId>,
         input: bool,
         decorate: bool,
+        cursor: bool,
     },
     Backdrop {
         buffer: &'a SolidColorBuffer,
@@ -385,6 +391,7 @@ impl WaylandServer {
                     origin,
                     window,
                     decorate,
+                    cursor,
                     ..
                 } => {
                     if decorate
@@ -459,6 +466,11 @@ impl WaylandServer {
                                                 scale: physical_scale,
                                                 shape,
                                                 opacity: element.alpha(),
+                                                kind: if cursor {
+                                                    Kind::Cursor
+                                                } else {
+                                                    Kind::Unspecified
+                                                },
                                             },
                                         )
                                     },
@@ -476,6 +488,8 @@ impl WaylandServer {
                                             opacity,
                                         },
                                     ))
+                                } else if cursor {
+                                    SceneElement::CursorSurface(element)
                                 } else {
                                     SceneElement::Surface(element)
                                 };
@@ -653,6 +667,7 @@ impl State {
                     window,
                     input: true,
                     decorate,
+                    ..
                 } => {
                     if window.is_some() && window == excluded {
                         return ControlFlow::Continue(());
@@ -721,6 +736,7 @@ impl State {
                 window: None,
                 input: false,
                 decorate: false,
+                cursor: true,
             })?;
         }
         if cursor {
@@ -731,6 +747,7 @@ impl State {
                     window: None,
                     input: false,
                     decorate: false,
+                    cursor: true,
                 })?;
             }
         }
@@ -747,6 +764,7 @@ impl State {
                     window: None,
                     input: true,
                     decorate: false,
+                    cursor: false,
                 })?;
             }
             return ControlFlow::Continue(());
@@ -758,6 +776,7 @@ impl State {
                 window: None,
                 input: false,
                 decorate: false,
+                cursor: false,
             })?;
         }
         for surface in self.scene_layers(Layer::Overlay, identity) {
@@ -946,6 +965,7 @@ impl State {
                 window,
                 input: true,
                 decorate: false,
+                cursor: false,
             })?;
         }
         for (popup, origin) in self.scene_popups(&surface.id()) {
@@ -955,6 +975,7 @@ impl State {
                 window,
                 input: true,
                 decorate: false,
+                cursor: false,
             })?;
         }
         visit(SceneNode::Tree {
@@ -963,6 +984,7 @@ impl State {
             window,
             input: true,
             decorate: window.is_some(),
+            cursor: false,
         })
     }
 
