@@ -10,13 +10,16 @@ use smithay::{
             sync::SyncPoint,
         },
     },
-    utils::{Rectangle, Transform},
+    utils::{Physical, Rectangle, Transform},
     wayland::image_copy_capture::CaptureFailureReason,
 };
 
 use crate::{
     composition::{OutputCompositor, OutputGeometry},
-    wayland::{CaptureContent, CaptureRequest, OutputConfiguration, SceneElement, WaylandServer},
+    wayland::{
+        CaptureContent, CaptureRequest, OutputConfiguration, SceneElement, ShmReadback,
+        WaylandServer,
+    },
 };
 
 mod dmabuf;
@@ -32,7 +35,7 @@ struct Image {
     content: CaptureContent,
     target: GlesTexture,
     elements: Vec<SceneElement<GlesRenderer>>,
-    mapping: Option<GlesMapping>,
+    mapping: Option<(Rectangle<i32, Physical>, GlesMapping)>,
 }
 
 struct CaptureScene {
@@ -90,6 +93,13 @@ pub(super) fn probe(renderer: &mut GlesRenderer) -> io::Result<()> {
 }
 
 impl OutputCapture {
+    #[cfg(test)]
+    pub(crate) fn shm_readback_regions(&self) -> impl Iterator<Item = Rectangle<i32, Physical>> {
+        self.images
+            .iter()
+            .filter_map(|image| image.mapping.as_ref().map(|(bounds, _)| *bounds))
+    }
+
     /// Import an isolated cursor image before deciding whether the output needs repainting.
     pub fn prepare_cursor(
         server: &mut WaylandServer,
@@ -341,20 +351,30 @@ impl OutputCapture {
                 return Err(error.to_string());
             }
         }
-        if self.requests.iter().any(|copy| {
-            copy.dma.is_none()
-                && !matches!(copy.request, CaptureRequest::Export(_))
-                && copy.request.content() == image.content
-        }) {
-            image.mapping = Some(
-                renderer
-                    .copy_framebuffer(
-                        &target,
-                        Rectangle::from_size((configuration.size.w, configuration.size.h).into()),
-                        Fourcc::Argb8888,
-                    )
-                    .map_err(|error| error.to_string())?,
-            );
+        let bounds = self
+            .requests
+            .iter()
+            .filter(|copy| {
+                copy.dma.is_none()
+                    && copy.failure.is_none()
+                    && !copy.request.failed()
+                    && !matches!(copy.request, CaptureRequest::Export(_))
+                    && copy.request.content() == image.content
+            })
+            .map(|copy| copy.request.shm_region())
+            .reduce(Rectangle::merge);
+        if let Some(bounds) = bounds {
+            let mapping = renderer
+                .copy_framebuffer(
+                    &target,
+                    Rectangle::new(
+                        (bounds.loc.x, bounds.loc.y).into(),
+                        (bounds.size.w, bounds.size.h).into(),
+                    ),
+                    Fourcc::Argb8888,
+                )
+                .map_err(|error| error.to_string())?;
+            image.mapping = Some((bounds, mapping));
             *sync = renderer.submit().map_err(|error| error.to_string())?;
         }
         Ok(())
@@ -385,10 +405,10 @@ impl OutputCapture {
             .images
             .iter()
             .filter_map(|image| {
-                let mapping = image.mapping.as_ref()?;
+                let (bounds, mapping) = image.mapping.as_ref()?;
                 Some((
                     &image.content,
-                    Transform::Normal,
+                    *bounds,
                     renderer
                         .map_texture(mapping)
                         .map_err(|error| error.to_string()),
@@ -425,15 +445,17 @@ impl OutputCapture {
                 server.complete_output_capture_gpu(request, stamp);
                 continue;
             }
-            let (_, transform, pixels) = mappings
+            let (_, bounds, pixels) = mappings
                 .iter()
                 .find(|(content, _, _)| **content == request.content())
                 .unwrap();
             match pixels {
                 Ok(pixels) => {
-                    if let Err(error) =
-                        server.complete_output_capture(request, pixels, *transform, stamp)
-                    {
+                    let readback = ShmReadback {
+                        bounds: *bounds,
+                        pixels,
+                    };
+                    if let Err(error) = server.complete_shm_capture(request, readback, stamp) {
                         failure.get_or_insert_with(|| error.to_string());
                     }
                 }

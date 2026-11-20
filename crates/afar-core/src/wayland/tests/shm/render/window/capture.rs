@@ -13,6 +13,7 @@ use wayland_protocols::ext::{
 };
 
 mod cursor;
+mod gpu;
 mod multi_output;
 mod toplevel;
 

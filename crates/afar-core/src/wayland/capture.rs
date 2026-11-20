@@ -18,7 +18,7 @@ use smithay::{
             BufferConstraints, CaptureFailureReason, DmabufConstraints, Frame, FrameRef,
             ImageCopyCaptureHandler, ImageCopyCaptureState, Session, SessionRef,
         },
-        shm::{BufferCopyError, BufferData, copy_buffer_contents},
+        shm::BufferCopyError,
     },
 };
 
@@ -30,6 +30,7 @@ mod shm;
 mod window;
 
 use damage::{CaptureScope, OutputDamage, Rect, accumulate};
+pub(crate) use shm::ShmReadback;
 
 /// Verified writable capture format on one renderer's allocation device.
 #[derive(Clone)]
@@ -94,6 +95,7 @@ pub(crate) struct ImageRequest {
     epoch: u64,
     generation: u64,
     frame: Frame,
+    dma: Option<Dmabuf>,
     damage: Option<SessionDamage>,
 }
 
@@ -102,7 +104,13 @@ struct LastOutputFrame(Rc<Cell<Option<u64>>>);
 
 struct SessionDamage {
     last_ready: LastOutputFrame,
-    captured: Option<(u64, Vec<Rect>)>,
+    captured: Option<SampledDamage>,
+}
+
+struct SampledDamage {
+    revision: u64,
+    scene: Vec<Rect>,
+    shm: Option<Vec<Rect>>,
 }
 
 impl ImageRequest {
@@ -128,27 +136,34 @@ impl ImageRequest {
         let Some(damage) = &mut self.damage else {
             return true;
         };
+        let bounds = Rectangle::from_size(self.configuration.size);
         let mut regions = Vec::new();
         accumulate(
-            history.regions(
-                &scope,
-                damage.last_ready.0.get(),
-                Rectangle::from_size(self.configuration.size),
-            ),
+            history.regions(&scope, damage.last_ready.0.get(), bounds),
             &mut regions,
         );
         if regions.is_empty() {
             return false;
         }
-        damage.captured = Some((history.current(&scope), regions));
+        let shm = if self.dma.is_none() {
+            shm::with_client_damage(&self.frame, &regions, bounds)
+        } else {
+            None
+        };
+        damage.captured = Some(SampledDamage {
+            revision: history.current(&scope),
+            scene: regions,
+            shm,
+        });
         true
     }
 
     fn success(self, transform: Transform, stamp: Duration) {
         let regions = if let Some(damage) = self.damage {
-            let (revision, regions) = damage.captured.expect("capture sampled output damage");
-            damage.last_ready.0.set(Some(revision));
-            regions
+            let sampled = damage.captured.expect("capture sampled output damage");
+            damage.last_ready.0.set(Some(sampled.revision));
+            sampled
+                .scene
                 .into_iter()
                 .map(|rect| {
                     Rectangle::new(
@@ -163,6 +178,16 @@ impl ImageRequest {
             )]
         };
         self.frame.success(transform, Some(regions), stamp);
+    }
+
+    fn shm_damage(&self) -> Option<&[Rect]> {
+        self.damage.as_ref().map(|damage| {
+            let sampled = damage
+                .captured
+                .as_ref()
+                .expect("capture sampled output damage");
+            sampled.shm.as_deref().unwrap_or(&sampled.scene)
+        })
     }
 }
 
@@ -202,7 +227,7 @@ impl CaptureRequest {
     }
     pub fn dmabuf(&self) -> Option<Dmabuf> {
         let buffer = match self {
-            Self::Image(request) => request.frame.buffer(),
+            Self::Image(request) => return request.dma.clone(),
             Self::Screencopy(request) => request.buffer().clone(),
             Self::Cursor(request) => request.frame.buffer(),
             Self::Export(_) => return None,
@@ -216,6 +241,18 @@ impl CaptureRequest {
             Self::Cursor(request) => Rectangle::from_size(request.configuration.size),
             Self::Export(request) => Rectangle::from_size(request.configuration().size),
         }
+    }
+    pub fn shm_region(&self) -> Rect {
+        if let Self::Image(request) = self
+            && let Some(regions) = request.shm_damage()
+        {
+            return regions
+                .iter()
+                .copied()
+                .reduce(Rect::merge)
+                .expect("admitted capture has damage");
+        }
+        Rectangle::from_size(self.configuration().size)
     }
     pub fn configuration(&self) -> OutputConfiguration {
         match self {
@@ -448,6 +485,7 @@ impl WaylandServer {
         requests
     }
 
+    #[cfg(test)]
     pub(crate) fn complete_output_capture(
         &mut self,
         request: CaptureRequest,
@@ -455,51 +493,34 @@ impl WaylandServer {
         transform: Transform,
         stamp: Duration,
     ) -> Result<(), BufferCopyError> {
+        assert_eq!(transform, Transform::Normal);
+        let bounds = Rectangle::from_size(request.configuration().size);
+        self.complete_shm_capture(request, ShmReadback { bounds, pixels }, stamp)
+    }
+
+    pub(crate) fn complete_shm_capture(
+        &mut self,
+        request: CaptureRequest,
+        readback: ShmReadback<'_>,
+        stamp: Duration,
+    ) -> Result<(), BufferCopyError> {
         self.state.refresh_output_captures();
         let request = match request {
             CaptureRequest::Screencopy(request) => {
-                return request.complete(pixels, transform, stamp);
+                return request.complete(readback.pixels, Transform::Normal, stamp);
             }
             CaptureRequest::Image(request) => request,
             CaptureRequest::Cursor(request) => {
-                return self.complete_cursor_capture(request, Some(pixels), stamp);
+                return self.complete_cursor_capture(request, Some(readback.pixels), stamp);
             }
             CaptureRequest::Export(_) => {
                 unreachable!("export capture uses compositor-owned DMA-BUFs")
             }
         };
-        self.complete_image_capture(request, pixels, transform, stamp)
-    }
-
-    fn complete_image_capture(
-        &mut self,
-        request: ImageRequest,
-        pixels: &[u8],
-        transform: Transform,
-        stamp: Duration,
-    ) -> Result<(), BufferCopyError> {
         let Some(request) = self.validate_image_capture(request) else {
             return Ok(());
         };
-        let size = request.configuration.size;
-        let layout = BufferData {
-            offset: 0,
-            width: size.w,
-            height: size.h,
-            stride: size.w * 4,
-            format: wl_shm::Format::Argb8888,
-        };
-        let copy = match request.damage.as_ref() {
-            Some(damage) if transform == Transform::Normal => {
-                let (_, regions) = damage
-                    .captured
-                    .as_ref()
-                    .expect("capture sampled output damage");
-                shm::copy_damage(&request.frame, pixels, layout, regions)
-            }
-            _ => copy_buffer_contents(&request.frame.buffer(), pixels, layout),
-        };
-        if let Err(error) = copy {
+        if let Err(error) = readback.copy_image(&request.frame, request.shm_damage()) {
             let reason = if matches!(error, BufferCopyError::InvalidLayout) {
                 CaptureFailureReason::BufferConstraints
             } else {
@@ -508,7 +529,7 @@ impl WaylandServer {
             request.frame.fail(reason);
             return Err(error);
         }
-        request.success(transform, stamp);
+        request.success(Transform::Normal, stamp);
         Ok(())
     }
 
@@ -789,9 +810,10 @@ impl ImageCopyCaptureHandler for State {
         if frame.has_failed() {
             return;
         }
-        if smithay::wayland::dmabuf::get_dmabuf(&frame.buffer())
-            .is_ok_and(|dma| !dma.flags().is_empty())
-        {
+        let dma = smithay::wayland::dmabuf::get_dmabuf(&frame.buffer())
+            .ok()
+            .cloned();
+        if dma.as_ref().is_some_and(|dma| !dma.flags().is_empty()) {
             frame.fail(CaptureFailureReason::BufferConstraints);
             return;
         }
@@ -823,6 +845,7 @@ impl ImageCopyCaptureHandler for State {
             epoch: capture.epoch,
             generation,
             frame,
+            dma,
             damage,
         });
         self.output_update = true;

@@ -1,4 +1,5 @@
 use smithay::{
+    reexports::wayland_server::protocol::wl_shm,
     utils::Rectangle,
     wayland::{
         image_copy_capture::Frame,
@@ -8,51 +9,70 @@ use smithay::{
 
 use super::damage::{Rect, accumulate};
 
-/// Copy the scene damage and the client's repair regions from an upright image.
-pub(super) fn copy_damage(
-    frame: &Frame,
-    pixels: &[u8],
-    layout: BufferData,
-    scene: &[Rect],
-) -> Result<(), BufferCopyError> {
-    let buffer = frame.buffer();
-    let bounds = Rectangle::from_size((layout.width, layout.height).into());
+/// Add the client's repair regions when the scene damage alone is insufficient.
+pub(super) fn with_client_damage(frame: &Frame, scene: &[Rect], bounds: Rect) -> Option<Vec<Rect>> {
     if scene == [bounds] {
-        return copy_buffer_contents(&buffer, pixels, layout);
+        return None;
     }
-
     let client = frame.damage();
-    let mut combined = Vec::new();
-    let regions = if client.is_empty() {
-        scene
-    } else {
-        accumulate(
-            scene
-                .iter()
-                .copied()
-                .chain(client.into_iter().filter_map(|rect| {
-                    Rect::new(
-                        (rect.loc.x, rect.loc.y).into(),
-                        (rect.size.w, rect.size.h).into(),
-                    )
-                    .intersection(bounds)
-                })),
-            &mut combined,
-        );
-        &combined
-    };
-    if regions.contains(&bounds) {
-        return copy_buffer_contents(&buffer, pixels, layout);
+    if client.is_empty() {
+        return None;
     }
+    let mut combined = Vec::new();
+    accumulate(
+        scene
+            .iter()
+            .copied()
+            .chain(client.into_iter().filter_map(|rect| {
+                Rect::new(
+                    (rect.loc.x, rect.loc.y).into(),
+                    (rect.size.w, rect.size.h).into(),
+                )
+                .intersection(bounds)
+            })),
+        &mut combined,
+    );
+    Some(combined)
+}
 
-    let regions: Vec<_> = regions
-        .iter()
-        .map(|rect| {
-            Rectangle::new(
-                (rect.loc.x, rect.loc.y).into(),
-                (rect.size.w, rect.size.h).into(),
-            )
-        })
-        .collect();
-    copy_buffer_regions(&buffer, pixels, layout, &regions)
+/// Packed, upright ARGB pixels for a rectangle of the capture scene.
+pub(crate) struct ShmReadback<'a> {
+    pub bounds: Rect,
+    pub pixels: &'a [u8],
+}
+
+impl ShmReadback<'_> {
+    pub(super) fn copy_image(
+        self,
+        frame: &Frame,
+        damage: Option<&[Rect]>,
+    ) -> Result<(), BufferCopyError> {
+        let buffer = frame.buffer();
+        let layout = BufferData {
+            offset: 0,
+            width: self.bounds.size.w,
+            height: self.bounds.size.h,
+            stride: self.bounds.size.w * 4,
+            format: wl_shm::Format::Argb8888,
+        };
+        let Some(regions) = damage
+            .filter(|regions| self.bounds.loc != (0, 0).into() || !regions.contains(&self.bounds))
+        else {
+            return copy_buffer_contents(&buffer, self.pixels, layout);
+        };
+        let regions: Vec<_> = regions
+            .iter()
+            .map(|rect| {
+                let loc = rect.loc - self.bounds.loc;
+                Rectangle::new((loc.x, loc.y).into(), (rect.size.w, rect.size.h).into())
+            })
+            .collect();
+        copy_buffer_regions(
+            &buffer,
+            self.pixels,
+            layout,
+            (self.bounds.loc.x, self.bounds.loc.y).into(),
+            &regions,
+        )
+    }
 }

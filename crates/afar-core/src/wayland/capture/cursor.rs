@@ -9,7 +9,7 @@ use smithay::{
     utils::{Buffer, Physical, Point, Rectangle, Size, Transform},
     wayland::{
         image_copy_capture::{CursorSession, CursorSessionRef},
-        shm::BufferCopyError,
+        shm::{BufferCopyError, BufferData, copy_buffer_contents},
     },
 };
 use std::collections::HashMap;
