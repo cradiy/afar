@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -29,8 +29,17 @@ use super::{ClientState, OutputConfiguration, State, WaylandServer};
 
 // Bound compositor-owned pending work independently for each native connection.
 const MAX_FRAMES_PER_CLIENT: usize = 64;
+const MAX_DAMAGE_HISTORY: usize = 32;
+const MAX_DAMAGE_RECTS: usize = 16;
 
-type LastCopy = Arc<Mutex<HashMap<(WeakOutput, bool), u64>>>;
+type Rect = Rectangle<i32, Physical>;
+type LastCopy = Arc<Mutex<HashMap<(WeakOutput, bool), CapturedFrame>>>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CapturedFrame {
+    region: Rect,
+    revision: u64,
+}
 
 struct RequestedRegion {
     x: i32,
@@ -44,7 +53,7 @@ struct Specification {
     output: Output,
     configuration: OutputConfiguration,
     generation: u64,
-    region: Rectangle<i32, Physical>,
+    region: Rect,
     cursor: bool,
     dmabuf: bool,
 }
@@ -77,6 +86,30 @@ struct Damage {
     clear: Color32F,
     tracker: OutputDamageTracker,
     revision: u64,
+    floor: u64,
+    history: VecDeque<(u64, Vec<Rect>)>,
+}
+
+impl Damage {
+    fn since(&self, last: u64) -> impl Iterator<Item = Rect> + '_ {
+        self.history
+            .iter()
+            .rev()
+            .take_while(move |(revision, _)| *revision > last)
+            .flat_map(|(_, damage)| damage.iter().copied())
+    }
+}
+
+// Collapse highly fragmented damage to its enclosing box, both in retained
+// history and when combining many commits into one frame's events.
+fn accumulate(damage: impl IntoIterator<Item = Rect>, rectangles: &mut Vec<Rect>) {
+    rectangles.clear();
+    let mut damage = damage.into_iter();
+    rectangles.extend(damage.by_ref().take(MAX_DAMAGE_RECTS));
+    if let Some(extra) = damage.next() {
+        let bounds = rectangles.drain(..).fold(extra, Rect::merge);
+        rectangles.push(damage.fold(bounds, Rect::merge));
+    }
 }
 
 impl Screencopy {
@@ -92,47 +125,80 @@ impl Screencopy {
                     && !matches!(*data.phase.lock().unwrap(), Phase::Done)
             })
     }
-    fn changed(&self, data: &FrameData) -> bool {
+    fn last_copy(data: &FrameData) -> Option<CapturedFrame> {
         let spec = data.specification.as_ref().unwrap();
-        let identity = spec.output.downgrade();
-        let revision = self
-            .damage
-            .get(&identity)
-            .map_or(0, |damage| damage.revision);
         data.manager
             .lock()
             .unwrap()
-            .get(&(identity, spec.cursor))
-            .is_none_or(|last| *last != revision)
+            .get(&(spec.output.downgrade(), spec.cursor))
+            .copied()
+    }
+
+    fn damaged_regions(
+        &self,
+        spec: &Specification,
+        last: Option<CapturedFrame>,
+    ) -> impl Iterator<Item = Rect> + '_ {
+        let history = self.damage.get(&spec.output.downgrade());
+        let region = spec.region;
+        let incremental = last.filter(|last| {
+            last.region == region && history.is_none_or(|history| last.revision >= history.floor)
+        });
+        incremental.is_none().then_some(region).into_iter().chain(
+            history
+                .zip(incremental)
+                .into_iter()
+                .flat_map(|(history, last)| history.since(last.revision))
+                .filter_map(move |changed| changed.intersection(region)),
+        )
     }
 
     pub fn ready(&self, identity: &WeakOutput) -> bool {
-        self.frames.iter().filter_map(|frame| frame.upgrade().ok()).any(|frame| {
-            let data = frame.data::<FrameData>().unwrap();
-            data.specification.as_ref().is_some_and(|spec| spec.output == *identity) && matches!(*data.phase.lock().unwrap(), Phase::Queued { damage, .. } if !damage || self.changed(data))
-        })
+        self.frames
+            .iter()
+            .filter_map(|frame| frame.upgrade().ok())
+            .any(|frame| {
+                let data = frame.data::<FrameData>().unwrap();
+                let spec = data.specification.as_ref().unwrap();
+                spec.output == *identity
+                    && match *data.phase.lock().unwrap() {
+                        Phase::Queued { damage, .. } => {
+                            !damage
+                                || self
+                                    .damaged_regions(spec, Self::last_copy(data))
+                                    .next()
+                                    .is_some()
+                        }
+                        _ => false,
+                    }
+            })
     }
 
     pub fn take_requests(&mut self, identity: &WeakOutput) -> Vec<Request> {
         let mut requests = Vec::new();
         for frame in self.frames.iter().filter_map(|frame| frame.upgrade().ok()) {
             let data = frame.data::<FrameData>().unwrap();
-            if data
-                .specification
-                .as_ref()
-                .is_none_or(|spec| spec.output != *identity)
-            {
+            let spec = data.specification.as_ref().unwrap();
+            if spec.output != *identity {
                 continue;
             }
             let mut phase = data.phase.lock().unwrap();
-            if !matches!(*phase, Phase::Queued { damage, .. } if !damage || self.changed(data)) {
+            let Phase::Queued { damage, .. } = &*phase else {
                 continue;
+            };
+            let mut regions = Vec::new();
+            let baseline = Self::last_copy(data);
+            if *damage {
+                accumulate(self.damaged_regions(spec, baseline), &mut regions);
+                if regions.is_empty() {
+                    continue;
+                }
             }
-            let Phase::Queued { buffer, damage } = std::mem::replace(&mut *phase, Phase::InFlight)
+            let Phase::Queued { buffer, .. } = std::mem::replace(&mut *phase, Phase::InFlight)
             else {
                 unreachable!()
             };
-            let specification = data.specification.clone().unwrap();
+            let specification = spec.clone();
             drop(phase);
             requests.push(Request {
                 frame,
@@ -142,7 +208,8 @@ impl Screencopy {
                     .damage
                     .get(identity)
                     .map_or(0, |damage| damage.revision),
-                damage,
+                baseline,
+                regions,
             });
         }
         requests
@@ -154,7 +221,8 @@ pub(crate) struct Request {
     buffer: WlBuffer,
     specification: Specification,
     revision: u64,
-    damage: bool,
+    baseline: Option<CapturedFrame>,
+    regions: Vec<Rect>,
 }
 
 fn fail(frame: &ZwlrScreencopyFrameV1) {
@@ -169,7 +237,7 @@ impl Request {
     pub fn buffer(&self) -> &WlBuffer {
         &self.buffer
     }
-    pub fn region(&self) -> Rectangle<i32, Physical> {
+    pub fn region(&self) -> Rect {
         self.specification.region
     }
     pub fn configuration(&self) -> OutputConfiguration {
@@ -231,18 +299,34 @@ impl Request {
         let data = self.frame.data::<FrameData>().unwrap();
         *data.phase.lock().unwrap() = Phase::Done;
         let mut copies = data.manager.lock().unwrap();
-        copies.insert(
+        let previous = copies.insert(
             (
                 self.specification.output.downgrade(),
                 self.specification.cursor,
             ),
-            self.revision,
+            CapturedFrame {
+                region,
+                revision: self.revision,
+            },
         );
         drop(copies);
         self.frame.flags(frame::Flags::empty());
-        if self.damage {
-            self.frame
-                .damage(0, 0, region.size.w as u32, region.size.h as u32);
+        if !self.regions.is_empty() {
+            let regions = if previous == self.baseline {
+                self.regions.as_slice()
+            } else {
+                // Another copy finished after submission. Its ready event is now
+                // the client's baseline, so the prepared delta may be incomplete.
+                std::slice::from_ref(&region)
+            };
+            for damaged in regions {
+                self.frame.damage(
+                    (damaged.loc.x - region.loc.x) as u32,
+                    (damaged.loc.y - region.loc.y) as u32,
+                    damaged.size.w as u32,
+                    damaged.size.h as u32,
+                );
+            }
         }
         self.frame.ready(
             (stamp.as_secs() >> 32) as u32,
@@ -326,6 +410,8 @@ impl WaylandServer {
                     Transform::Normal,
                 ),
                 revision: 0,
+                floor: copy.revision,
+                history: VecDeque::new(),
             });
         if damage.configuration != configuration
             || damage.clear != clear
@@ -334,24 +420,34 @@ impl WaylandServer {
             damage.configuration = configuration;
             damage.generation = generation;
             damage.clear = clear;
+            damage.floor = copy.revision;
+            damage.history.clear();
             damage.tracker = OutputDamageTracker::new(
                 configuration.size,
                 configuration.scale,
                 Transform::Normal,
             );
         }
-        if damage
+        if let Some(changed) = damage
             .tracker
             .damage_output(1, elements)
             .expect("capture tracker has an explicit mode")
             .0
-            .is_some()
         {
             copy.revision = copy
                 .revision
                 .checked_add(1)
                 .expect("screencopy revision exhausted");
             damage.revision = copy.revision;
+            let mut regions = if damage.history.len() == MAX_DAMAGE_HISTORY {
+                let (revision, regions) = damage.history.pop_front().unwrap();
+                damage.floor = revision;
+                regions
+            } else {
+                Vec::new()
+            };
+            accumulate(changed.iter().copied(), &mut regions);
+            damage.history.push_back((damage.revision, regions));
         }
     }
 }

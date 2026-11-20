@@ -306,7 +306,7 @@ fn screencopy_rejects_empty_regions_and_retired_output_resources() {
 }
 
 #[test]
-fn screencopy_damage_waits_on_an_idle_scene_and_accumulates_changes_during_readback() {
+fn screencopy_damage_is_clipped_to_the_requested_region_and_keeps_updates_during_readback() {
     let mut server = server();
     let mut peer = Capturer::new(&mut server, 3);
     let mut application = TestClient::connect(&mut server);
@@ -325,14 +325,15 @@ fn screencopy_damage_waits_on_an_idle_scene_and_accumulates_changes_during_readb
             Color32F::new(0., 0., 0., 1.),
         );
     };
-    let (first, log) = peer.frame(&mut server, None, false);
+    let region = Some((2, 1, 4, 4));
+    let (first, log) = peer.frame(&mut server, region, false);
     let _buffer = peer.copy(&mut server, &first, &log, true);
     observe(&mut server, &mut renderer);
     complete(&mut server);
     peer.client.sync(&mut server);
-    assert_eq!(log.lock().unwrap().damage, [(0, 0, 8, 6)]);
+    assert_eq!(log.lock().unwrap().damage, [(0, 0, 4, 4)]);
     first.destroy();
-    let (waiting, waiting_log) = peer.frame(&mut server, None, false);
+    let (waiting, waiting_log) = peer.frame(&mut server, region, false);
     let _buffer = peer.copy(&mut server, &waiting, &waiting_log, true);
     observe(&mut server, &mut renderer);
     assert!(
@@ -347,21 +348,43 @@ fn screencopy_damage_waits_on_an_idle_scene_and_accumulates_changes_during_readb
             .map_or_else(Vec::new, |identity| server.take_output_captures(&identity))
             .is_empty()
     );
-    let green = scene::solid(&application, (4, 4), 0xff00ff00);
-    green.attach(&window.surface);
-    window.surface.commit();
-    application.sync(&mut server);
-    observe(&mut server, &mut renderer);
+    let mut pixels = [0xffff0000; 16];
+    let mut previous = image;
+    let mut damage = |application: &mut TestClient,
+                      server: &mut WaylandServer,
+                      renderer: &mut PixmanRenderer,
+                      (x, y, w, h): (i32, i32, i32, i32)| {
+        for row in pixels
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .skip(y as usize)
+            .take(h as usize)
+        {
+            for pixel in &mut row[x as usize..(x + w) as usize] {
+                *pixel ^= 0x00ffffff;
+            }
+        }
+        let buffer = application.buffer(4, 4, wl_shm::Format::Xrgb8888);
+        write_pixels(&buffer.file, 0, &pixels);
+        window.surface.attach(Some(&buffer.proxy), 0, 0);
+        window.surface.damage_buffer(x, y, w, h);
+        window.surface.commit();
+        application.sync(server);
+        observe(server, renderer);
+        std::mem::replace(&mut previous, buffer).proxy.destroy();
+    };
+    damage(&mut application, &mut server, &mut renderer, (0, 0, 1, 1));
+    let identity = server.output_identity().unwrap();
+    assert!(!server.output_capture_pending(&identity));
+    assert!(server.take_output_captures(&identity).is_empty());
+    damage(&mut application, &mut server, &mut renderer, (1, 1, 2, 2));
     let request = server
         .output_identity()
         .map_or_else(Vec::new, |identity| server.take_output_captures(&identity))
         .pop()
         .unwrap();
-    let blue = scene::solid(&application, (4, 4), 0xff0000ff);
-    blue.attach(&window.surface);
-    window.surface.commit();
-    application.sync(&mut server);
-    observe(&mut server, &mut renderer);
+    damage(&mut application, &mut server, &mut renderer, (3, 3, 1, 1));
     server
         .complete_output_capture(
             request,
@@ -372,7 +395,8 @@ fn screencopy_damage_waits_on_an_idle_scene_and_accumulates_changes_during_readb
         .unwrap();
     peer.client.sync(&mut server);
     assert_eq!(waiting_log.lock().unwrap().order.last(), Some(&"ready"));
-    let (next, log) = peer.frame(&mut server, None, false);
+    assert_eq!(waiting_log.lock().unwrap().damage, [(0, 0, 1, 2)]);
+    let (next, log) = peer.frame(&mut server, region, false);
     let _buffer = peer.copy(&mut server, &next, &log, true);
     assert!(
         server
@@ -380,6 +404,22 @@ fn screencopy_damage_waits_on_an_idle_scene_and_accumulates_changes_during_readb
             .is_some_and(|identity| server.output_capture_pending(&identity)),
         "new damage during readback belongs to the next capture"
     );
+    damage(&mut application, &mut server, &mut renderer, (2, 1, 1, 1));
+    complete(&mut server);
+    peer.client.sync(&mut server);
+    let mut regions = log.lock().unwrap().damage.clone();
+    regions.sort_unstable();
+    assert_eq!(regions, [(0, 0, 1, 1), (1, 2, 1, 1)]);
+
+    // A reader that falls behind retained history still receives a usable image.
+    for _ in 0..40 {
+        damage(&mut application, &mut server, &mut renderer, (0, 0, 1, 1));
+    }
+    let (next, log) = peer.frame(&mut server, region, false);
+    let _buffer = peer.copy(&mut server, &next, &log, true);
+    complete(&mut server);
+    peer.client.sync(&mut server);
+    assert_eq!(log.lock().unwrap().damage, [(0, 0, 4, 4)]);
 }
 
 #[test]
