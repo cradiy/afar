@@ -1,18 +1,17 @@
 use std::{collections::BTreeMap, fmt};
 
 use smithay::{
-    output::{Mode, WeakOutput},
-    utils::{Logical, Physical, Point, Size},
+    output::WeakOutput,
+    utils::{Physical, Size},
 };
 
-use super::{State, WaylandServer};
+use super::{OutputConfiguration, State, WaylandServer};
 
-pub(super) type RuntimeOutputGeometry = (
-    WeakOutput,
-    Option<OutputScale>,
-    Option<Point<i32, Logical>>,
-    Option<Mode>,
-);
+pub(super) struct RuntimeOutputGeometry {
+    pub output: WeakOutput,
+    pub configuration: OutputConfiguration,
+    pub scale_override: Option<OutputScale>,
+}
 
 /// A scale representable by the fractional-scale protocol, in 1/120 units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,8 +183,15 @@ impl State {
         scale: OutputScale,
     ) -> Result<f64, OutputScaleError> {
         self.check_output_scale(name, scale)?;
-        let identity = self.outputs.named(name).unwrap().output.downgrade();
-        if self.stage_runtime_output_geometry(&[(identity, Some(scale), None, None)]) {
+        let output = self.outputs.named(name).unwrap();
+        if self.stage_runtime_output_geometry(&[RuntimeOutputGeometry {
+            output: output.output.downgrade(),
+            configuration: OutputConfiguration {
+                scale: scale.value(),
+                ..output.configuration
+            },
+            scale_override: Some(scale),
+        }]) {
             self.refresh_output_configuration();
         }
         Ok(scale.value())
@@ -197,21 +203,15 @@ impl State {
         geometry: &[RuntimeOutputGeometry],
     ) -> bool {
         let mut changed = false;
-        for (identity, scale, position, mode) in geometry {
-            let output = self.outputs.get_mut(identity).unwrap();
-            let mut configuration = output.configuration;
-            if let Some(scale) = scale {
-                output.scaling.runtime = Some(*scale);
-                configuration.scale = scale.value();
+        for change in geometry {
+            if let Some(scale) = change.scale_override {
+                self.outputs
+                    .get_mut(&change.output)
+                    .unwrap()
+                    .scaling
+                    .runtime = Some(scale);
             }
-            if let Some(position) = position {
-                configuration.location = *position;
-            }
-            if let Some(mode) = mode {
-                configuration.size = mode.size;
-                configuration.refresh_millihertz = mode.refresh;
-            }
-            changed |= self.stage_output_configuration(identity, configuration);
+            changed |= self.stage_output_configuration(&change.output, change.configuration);
         }
         changed
     }

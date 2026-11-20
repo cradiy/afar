@@ -91,6 +91,7 @@ fn registry_destruction_releases_the_resource_stops_broadcasts_and_preserves_bou
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (12, 8).into(),
             scale: 1.,
             location: (0, 0).into(),

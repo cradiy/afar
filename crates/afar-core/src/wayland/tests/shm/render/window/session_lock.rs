@@ -199,6 +199,7 @@ fn server() -> WaylandServer {
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (8, 4).into(),
             refresh_millihertz: 0,
             scale: 1.,
@@ -471,6 +472,7 @@ fn cached_power_state_cannot_confirm_a_lock_without_an_active_backend_clear() {
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (8, 4).into(),
             refresh_millihertz: 0,
             scale: 1.,

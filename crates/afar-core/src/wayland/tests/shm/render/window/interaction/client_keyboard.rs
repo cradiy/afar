@@ -15,6 +15,7 @@ pub(super) fn setup() -> (
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             refresh_millihertz: 0,
             size: (64, 48).into(),
             scale: 1.,

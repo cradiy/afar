@@ -90,11 +90,24 @@ pub(super) fn snapshot(
     qh: &QueueHandle<Probe>,
     id: u32,
 ) -> Vec<u32> {
-    let source = state.image_capture.sources.as_ref().unwrap().create_source(
-        state.lock_test.output.as_ref().unwrap(),
-        qh,
-        (),
-    );
+    let output = state.lock_test.output.as_ref().unwrap().clone();
+    snapshot_output(connection, queue, state, qh, &output, id).1
+}
+
+pub(super) fn snapshot_output(
+    connection: &Connection,
+    queue: &mut EventQueue<Probe>,
+    state: &mut Probe,
+    qh: &QueueHandle<Probe>,
+    output: &wl_output::WlOutput,
+    id: u32,
+) -> ((u32, u32), Vec<u32>) {
+    let source = state
+        .image_capture
+        .sources
+        .as_ref()
+        .unwrap()
+        .create_source(output, qh, ());
     let session = state
         .image_capture
         .manager
@@ -153,7 +166,7 @@ pub(super) fn snapshot(
     session.destroy();
     source.destroy();
     queue.roundtrip(state).unwrap();
-    pixels
+    ((width, height), pixels)
 }
 
 pub(super) fn run(

@@ -647,6 +647,7 @@ fn main() {
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             refresh_millihertz: 0,
             size: geometry.size,
             scale: geometry.scale.x,
@@ -1054,6 +1055,7 @@ fn main() {
     server.configure_output(
         &server.output_identity().unwrap(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             refresh_millihertz: 0,
             size: geometry.size,
             scale: geometry.scale.x,

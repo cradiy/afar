@@ -12,6 +12,7 @@ fn configured_scales_validate_all_heads_atomically_and_runtime_export_includes_u
             ..OutputDescription::nested()
         },
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (8, 8).into(),
             scale: 1.,
             location: (1000, 0).into(),
@@ -156,6 +157,7 @@ fn output_lifecycle_subscriptions_reconstruct_window_assignment_and_operation_ta
     ] {
         if let Some((width, height, scale)) = configuration {
             let configuration = OutputConfiguration {
+                transform: smithay::utils::Transform::Normal,
                 size: (width, height).into(),
                 refresh_millihertz: 60000,
                 scale,

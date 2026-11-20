@@ -150,6 +150,7 @@ fn server() -> WaylandServer {
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             refresh_millihertz: 0,
             size: (12, 6).into(),
             scale: 1.0,
@@ -896,6 +897,7 @@ fn popup_subsurfaces_share_output_and_pacing_but_old_roles_cannot_reuse_frame_sn
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             refresh_millihertz: 0,
             size: (12, 6).into(),
             scale: 1.0,

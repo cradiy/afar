@@ -5,6 +5,7 @@ fn unconsumed_move_drops_cannot_override_new_geometry_or_a_remapped_window() {
     for case in 0..5 {
         let mut server = WaylandServer::new().unwrap();
         let configuration = OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (80, 60).into(),
             scale: 1.,
             location: (0, 0).into(),

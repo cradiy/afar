@@ -4,6 +4,7 @@ use super::*;
 fn accepted_window_focus_routes_the_output_but_hover_rejected_focus_and_focus_clear_do_not() {
     let mut server = WaylandServer::new().unwrap();
     let configuration = OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
         size: (8, 4).into(),
         location: (0, 0).into(),
         scale: 1.,

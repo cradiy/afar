@@ -233,6 +233,7 @@ fn installed_xwayland_authentication_exit_and_shutdown_preserve_native_clients()
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             refresh_millihertz: 0,
             size: (160, 90).into(),
             scale: 1.,
@@ -405,6 +406,7 @@ fn dropping_a_running_server_reaps_before_retiring_process_resources() {
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             refresh_millihertz: 0,
             size: (160, 90).into(),
             scale: 1.,
@@ -572,6 +574,7 @@ fn installed_x11_windows_share_scene_and_retire_each_surface_association() {
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             refresh_millihertz: 0,
             size: (320, 240).into(),
             scale: 1.,

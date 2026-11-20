@@ -4,6 +4,7 @@ use smithay::output::WeakOutput;
 
 fn second_configuration() -> OutputConfiguration {
     OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
         size: (1600, 1000).into(),
         scale: 2.,
         location: (1200, 100).into(),

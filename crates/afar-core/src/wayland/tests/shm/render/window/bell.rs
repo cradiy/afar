@@ -4,6 +4,7 @@ use crate::wayland::{Appearance, OutputConfiguration, OutputDescription};
 
 fn configuration(scale: f64) -> OutputConfiguration {
     OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
         size: (100, 60).into(),
         location: (100, 50).into(),
         scale,

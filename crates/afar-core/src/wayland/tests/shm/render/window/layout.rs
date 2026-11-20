@@ -35,6 +35,7 @@ fn a_later_invalid_target_rejects_every_placement_and_configure_in_the_batch() {
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             refresh_millihertz: 0,
             size: (100, 100).into(),
             scale: 1.,
@@ -100,6 +101,7 @@ fn pointer_delivery_observes_only_the_resulting_arrangement() {
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             refresh_millihertz: 0,
             size: (100, 100).into(),
             scale: 1.,
@@ -147,6 +149,7 @@ fn busy_targets_reject_the_batch_without_cancelling_user_input_and_unrelated_siz
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             refresh_millihertz: 0,
             size: (100, 100).into(),
             scale: 1.,

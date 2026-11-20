@@ -398,6 +398,7 @@ impl Client {
 }
 fn output(server: &mut WaylandServer, size: (i32, i32), scale: f64) {
     let configuration = OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
         refresh_millihertz: 0,
         size: size.into(),
         scale,

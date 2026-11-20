@@ -271,8 +271,9 @@ impl DirectOutput {
                 "scanout dimensions change through output reconfiguration"
             );
             let scale = configuration.scale.into();
-            if self.geometry.scale != scale {
+            if self.geometry.scale != scale || self.geometry.transform != configuration.transform {
                 self.geometry.scale = scale;
+                self.geometry.transform = configuration.transform;
                 self.output.configure_composition(self.geometry);
             }
         }

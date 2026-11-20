@@ -34,19 +34,23 @@ impl Hash for OutputLayoutId {
     }
 }
 
-/// Client-visible geometry of one output. Framebuffer orientation
-/// belongs to the renderer and is not a display transform.
+/// Client-visible geometry of one output. Mode dimensions are in scanout
+/// orientation; the transform describes how it is viewed on the desktop.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OutputConfiguration {
     pub size: Size<i32, Physical>,
     pub refresh_millihertz: i32,
     pub scale: f64,
     pub location: Point<i32, Logical>,
+    pub transform: Transform,
 }
 
 impl OutputConfiguration {
     fn geometry_changed(self, other: Self) -> bool {
-        self.size != other.size || self.scale != other.scale || self.location != other.location
+        self.size != other.size
+            || self.scale != other.scale
+            || self.location != other.location
+            || self.transform != other.transform
     }
 
     fn mode(self) -> Mode {
@@ -56,6 +60,13 @@ impl OutputConfiguration {
         }
     }
     pub(super) fn absolute_location(self, position: Point<f64, Physical>) -> Point<f64, Logical> {
+        let position = self
+            .transform
+            .transform_point_in(position, &self.size.to_f64());
+        self.oriented_location(position)
+    }
+
+    pub(super) fn oriented_location(self, position: Point<f64, Physical>) -> Point<f64, Logical> {
         self.clamp_input(position.to_logical(self.scale) + self.location.to_f64())
     }
 
@@ -76,8 +87,13 @@ impl OutputConfiguration {
     pub fn bounds(self) -> Rectangle<f64, Logical> {
         Rectangle::new(
             self.location.to_f64(),
-            self.size.to_f64().to_logical(self.scale),
+            self.oriented_size().to_f64().to_logical(self.scale),
         )
+    }
+
+    /// Pixel dimensions in desktop orientation, before applying scale.
+    pub fn oriented_size(self) -> Size<i32, Physical> {
+        self.transform.transform_size(self.size)
     }
 }
 
@@ -150,7 +166,11 @@ impl SceneOutput {
             .w
             .checked_mul(self.configuration.size.h)?
             .checked_mul(4)?;
-        Some(self.configuration)
+        Some(OutputConfiguration {
+            size: self.configuration.oriented_size(),
+            transform: Transform::Normal,
+            ..self.configuration
+        })
     }
 
     pub(super) fn invalidate_frames(&mut self) {
@@ -321,7 +341,7 @@ impl WaylandServer {
         };
         output.change_current_state(
             Some(mode),
-            Some(Transform::Normal),
+            Some(configuration.transform),
             Some(Scale::Fractional(configuration.scale)),
             Some(configuration.location),
         );
@@ -549,6 +569,7 @@ impl WaylandServer {
                     self.configure_output(
                         &identity,
                         OutputConfiguration {
+                            transform: smithay::utils::Transform::Normal,
                             size: *size,
                             refresh_millihertz: self
                                 .state
@@ -880,7 +901,7 @@ impl State {
         }
         output.output.change_current_state(
             mode,
-            None,
+            (previous.transform != configuration.transform).then_some(configuration.transform),
             (previous.scale != configuration.scale)
                 .then_some(Scale::Fractional(configuration.scale)),
             (previous.location != configuration.location).then_some(configuration.location),

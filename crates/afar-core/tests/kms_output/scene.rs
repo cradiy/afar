@@ -270,28 +270,48 @@ fn draw(
 }
 
 fn assert_pixels(graphics: &mut DeviceRenderer, frame: &DirectFrame, visible: bool) {
+    let quadrants = if visible {
+        [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 255, 255],
+        ]
+    } else {
+        [[0, 0, 0, 255]; 4]
+    };
+    assert_scanout_pixels(
+        graphics,
+        frame,
+        Rectangle::new((17, 23).into(), (32, 24).into()),
+        quadrants,
+    );
+}
+
+fn assert_scanout_pixels(
+    graphics: &mut DeviceRenderer,
+    frame: &DirectFrame,
+    region: Rectangle<i32, smithay::utils::Buffer>,
+    quadrants: [[u8; 4]; 4],
+) {
     let mut dmabuf = frame.target().buffer().export().unwrap();
     let renderer = graphics.renderer();
     let target = renderer.bind(&mut dmabuf).unwrap();
     let mapping = renderer
-        .copy_framebuffer(
-            &target,
-            Rectangle::new((17, 23).into(), (32, 24).into()),
-            Fourcc::Abgr8888,
-        )
+        .copy_framebuffer(&target, region, Fourcc::Abgr8888)
         .unwrap();
     let bytes = renderer.map_texture(&mapping).unwrap();
-    for (x, y, expected) in [
-        (0, 0, [255, 0, 0, 255]),
-        (31, 0, [0, 255, 0, 255]),
-        (0, 23, [0, 0, 255, 255]),
-        (31, 23, [255, 255, 255, 255]),
-    ] {
-        let offset = (y * 32 + x) * 4;
+    let w = region.size.w as usize;
+    let h = region.size.h as usize;
+    for ((x, y), expected) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)]
+        .into_iter()
+        .zip(quadrants)
+    {
+        let offset = (y * w + x) * 4;
         assert_eq!(
             &bytes[offset..offset + 4],
-            if visible { &expected } else { &[0, 0, 0, 255] },
-            "scene sample ({x}, {y})"
+            &expected,
+            "scene sample ({x}, {y}) in {region:?}"
         );
     }
 }
@@ -329,6 +349,7 @@ fn native_scene_callbacks_follow_kms_and_gpu_resources_survive_unmap_and_session
     assert!(description.name.ends_with(&raw.name));
     assert_ne!(description.name, "afar-nested-0");
     let configuration = afar_core::wayland::OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
         size: selected.size,
         refresh_millihertz: selected.refresh,
         scale: 1.0,
@@ -470,6 +491,57 @@ fn native_scene_callbacks_follow_kms_and_gpu_resources_survive_unmap_and_session
     );
     client.sync(&mut event_loop, &mut observed);
     assert_eq!(paced.load(Ordering::Relaxed), 1);
+
+    let red = [255, 0, 0, 255];
+    let green = [0, 255, 0, 255];
+    let blue = [0, 0, 255, 255];
+    let white = [255, 255, 255, 255];
+    for (transform, region, quadrants) in [
+        (
+            Transform::_90,
+            Rectangle::new((23, i32::from(height) - 49).into(), (24, 32).into()),
+            [green, white, red, blue],
+        ),
+        (
+            Transform::Flipped90,
+            Rectangle::new((23, 17).into(), (24, 32).into()),
+            [red, blue, green, white],
+        ),
+        (
+            Transform::Normal,
+            Rectangle::new((17, 23).into(), (32, 24).into()),
+            [red, green, blue, white],
+        ),
+    ] {
+        let mut source = wayland.as_source_mut();
+        let server = source.server_mut();
+        let identity = server.output_identity().unwrap();
+        assert!(server.configure_output(
+            &identity,
+            afar_core::wayland::OutputConfiguration {
+                transform,
+                ..configuration
+            }
+        ));
+        drop(source);
+        assert!(output.request_update());
+        let frame = draw(&mut output, &kms, &mut graphics, &wayland);
+        let frame = gpu_complete(&mut event_loop, &mut observed, frame);
+        assert_scanout_pixels(&mut graphics, &frame, region, quadrants);
+        output
+            .gpu_ready(frame, kms.as_source_mut().device_mut())
+            .unwrap();
+        let event = next_event(&mut event_loop, &mut observed);
+        output
+            .kms_event(
+                event,
+                kms.as_source_mut().device_mut(),
+                wayland.as_source_mut().server_mut(),
+                &mut graphics,
+                Duration::from_millis(31),
+            )
+            .unwrap();
+    }
 
     locking::disabled_output(
         &mut output,

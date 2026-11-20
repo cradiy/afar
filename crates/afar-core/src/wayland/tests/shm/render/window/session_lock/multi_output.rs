@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 fn head(server: &mut WaylandServer, name: &str, x: i32) -> WeakOutput {
     // Exercise core output ownership while desktop backend admission remains single-output.
     let configuration = OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
         size: (8, 4).into(),
         refresh_millihertz: 0,
         scale: 1.,

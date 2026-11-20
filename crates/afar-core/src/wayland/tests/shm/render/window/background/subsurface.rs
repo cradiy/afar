@@ -66,6 +66,7 @@ fn output(server: &mut WaylandServer, size: (i32, i32), scale: f64) {
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: size.into(),
             scale,
             location: (0, 0).into(),

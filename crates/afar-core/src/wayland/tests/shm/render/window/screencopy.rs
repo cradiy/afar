@@ -111,6 +111,7 @@ impl Dispatch<frame::ZwlrScreencopyFrameV1, Log> for Probe {
 }
 fn configuration() -> OutputConfiguration {
     OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
         size: (8, 6).into(),
         scale: 1.,
         refresh_millihertz: 60000,

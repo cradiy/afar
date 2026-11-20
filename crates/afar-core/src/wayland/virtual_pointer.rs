@@ -226,12 +226,9 @@ impl WaylandServer {
                     InputEvent::PointerMotionAbsolute { event } => {
                         let output =
                             mapped_output.unwrap_or_else(|| self.output_configuration().unwrap());
-                        let point = output.absolute_location(
-                            (
-                                event.x_transformed(output.size.w),
-                                event.y_transformed(output.size.h),
-                            )
-                                .into(),
+                        let size = output.oriented_size();
+                        let point = output.oriented_location(
+                            (event.x_transformed(size.w), event.y_transformed(size.h)).into(),
                         );
                         self.pointer_motion(point, event.time());
                     }

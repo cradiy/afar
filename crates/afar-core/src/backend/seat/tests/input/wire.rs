@@ -214,6 +214,7 @@ impl Wire {
         assert!(server.publish_output(
             OutputDescription::nested(),
             OutputConfiguration {
+                transform: smithay::utils::Transform::Normal,
                 size: (85, 61).into(),
                 refresh_millihertz: 0,
                 scale: 1.5,

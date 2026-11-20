@@ -209,6 +209,7 @@ fn server() -> WaylandServer {
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (12, 8).into(),
             refresh_millihertz: 0,
             scale: 1.,
@@ -424,6 +425,7 @@ fn unmapping_and_output_retirement_release_reservations_and_cannot_reuse_old_map
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (12, 8).into(),
             refresh_millihertz: 0,
             scale: 1.,

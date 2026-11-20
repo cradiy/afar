@@ -10,6 +10,7 @@ fn heads() -> (WaylandServer, WeakOutput, WeakOutput) {
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (80, 40).into(),
             scale: 1.,
             location: (-80, 10).into(),
@@ -21,6 +22,7 @@ fn heads() -> (WaylandServer, WeakOutput, WeakOutput) {
         &mut server,
         "DP-1",
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (120, 80).into(),
             scale: 2.,
             location: (10, 10).into(),

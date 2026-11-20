@@ -7,6 +7,7 @@ mod viewport;
 
 fn configuration() -> OutputConfiguration {
     OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
         size: (8, 4).into(),
         scale: 1.,
         refresh_millihertz: 0,

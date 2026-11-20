@@ -115,6 +115,7 @@ fn device_orders_output_power_master_handoff_failed_resume_and_late_frame_retire
     let mut server = WaylandServer::new().unwrap();
     server.enable_output_power();
     let configuration = OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
         size: geometry.size,
         refresh_millihertz: 0,
         scale: 1.,

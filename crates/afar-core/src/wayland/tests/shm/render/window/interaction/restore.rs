@@ -13,6 +13,7 @@ pub(super) fn maximized() -> (
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (60, 45).into(),
             scale: 1.5,
             location: (5, 7).into(),
@@ -230,6 +231,7 @@ fn an_initially_maximized_client_can_choose_its_first_floating_size_during_a_mov
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (60, 45).into(),
             scale: 1.5,
             location: (5, 7).into(),

@@ -18,6 +18,7 @@ fn named_cursor_uses_the_render_target_geometry_and_only_wakes_outputs_it_inters
     let renderer = graphics.renderer();
     let mut server = WaylandServer::new().unwrap();
     let first = OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
         size: (8, 8).into(),
         location: (0, 0).into(),
         scale: 1.,

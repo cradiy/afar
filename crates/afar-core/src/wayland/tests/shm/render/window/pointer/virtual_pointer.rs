@@ -84,6 +84,7 @@ fn server() -> WaylandServer {
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (16, 4).into(),
             scale: 1.,
             location: (0, 0).into(),
@@ -127,6 +128,7 @@ fn mapped_devices_keep_their_head_and_unmapped_relative_motion_crosses_heads_wit
             ..OutputDescription::nested()
         },
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (32, 8).into(),
             scale: 2.,
             location: (16, 0).into(),
@@ -367,6 +369,7 @@ fn absolute_virtual_input_tracks_output_scale_and_does_not_follow_a_replacement_
     server.configure_output(
         &server.output_identity().unwrap(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (24, 6).into(),
             scale: 1.5,
             location: (10, 20).into(),
@@ -399,6 +402,7 @@ fn absolute_virtual_input_tracks_output_scale_and_does_not_follow_a_replacement_
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (16, 4).into(),
             scale: 1.,
             location: (0, 0).into(),
@@ -424,6 +428,7 @@ fn virtual_owner_drag_uses_the_pointer_policy_and_destruction_finishes_the_grab(
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (16, 4).into(),
             scale: 1.,
             location: (0, 0).into(),

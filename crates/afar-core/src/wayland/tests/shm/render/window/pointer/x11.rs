@@ -32,6 +32,7 @@ fn installed_x11_pointer_cursor_grabs_and_retirement_share_native_routing() {
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             refresh_millihertz: 0,
             size: (300, 150).into(),
             scale: 1.5,

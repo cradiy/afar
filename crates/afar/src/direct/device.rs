@@ -515,6 +515,7 @@ impl Session {
                     device.configure_output(snapshot, &plan, connector.handle, mode, geometry)?;
                 let (description, mode) = device.kms().describe_output(snapshot, &id)?;
                 let configuration = OutputConfiguration {
+                    transform: smithay::utils::Transform::Normal,
                     size: mode.size,
                     refresh_millihertz: mode.refresh,
                     scale: 1.,
@@ -522,17 +523,17 @@ impl Session {
                 };
                 let replacement = previous.remove(&connector.handle);
                 if let Some(previous) = &replacement {
-                    let location = server
+                    let previous_configuration = server
                         .outputs()
                         .find(|(output, _)| *output == &previous.identity)
                         .unwrap()
-                        .1
-                        .location;
+                        .1;
                     assert!(server.replace_output(
                         &previous.identity,
                         description.clone(),
                         OutputConfiguration {
-                            location,
+                            location: previous_configuration.location,
+                            transform: previous_configuration.transform,
                             ..configuration
                         }
                     ));
@@ -564,12 +565,11 @@ impl Session {
                     if let Some(token) = output.cursor_timer.take() {
                         self.handle.remove(token);
                     }
-                    let location = server
+                    let previous_configuration = server
                         .outputs()
                         .find(|(output, _)| *output == &binding.identity)
                         .unwrap()
-                        .1
-                        .location;
+                        .1;
                     assert!(server.replace_output(
                         &binding.identity,
                         current.clone(),
@@ -577,7 +577,7 @@ impl Session {
                             size: mode.size,
                             refresh_millihertz: mode.refresh,
                             scale: 1.,
-                            location,
+                            ..previous_configuration
                         }
                     ));
                     binding.identity = server

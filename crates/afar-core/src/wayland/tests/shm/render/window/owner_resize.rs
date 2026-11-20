@@ -130,6 +130,7 @@ fn explicit_configuration_modes_pointer_interactions_and_unmap_retire_queued_siz
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             refresh_millihertz: 0,
             size: (32, 24).into(),
             scale: 1.,

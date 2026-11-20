@@ -54,6 +54,7 @@ impl Server {
             server.publish_output(
                 OutputDescription::nested(),
                 OutputConfiguration {
+                    transform: smithay::utils::Transform::Normal,
                     size: (8, 6).into(),
                     scale: 1.,
                     location: (0, 0).into(),

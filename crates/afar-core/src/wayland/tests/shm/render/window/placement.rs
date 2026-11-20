@@ -50,6 +50,7 @@ fn placement_work_excludes_pixel_cursor_and_motion_updates_but_includes_window_l
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             refresh_millihertz: 0,
             size: (100, 80).into(),
             scale: 1.,
@@ -148,6 +149,7 @@ fn placement_work_survives_render_consumption_and_tracks_completed_client_geomet
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             refresh_millihertz: 0,
             size: (100, 80).into(),
             scale: 1.,
@@ -271,6 +273,7 @@ fn placement_work_survives_render_consumption_and_tracks_completed_client_geomet
     owner.source.as_source_mut().server_mut().configure_output(
         &identity,
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             refresh_millihertz: 0,
             size: (120, 90).into(),
             scale: 1.,

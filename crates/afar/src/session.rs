@@ -111,6 +111,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
     source.server_mut().publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             refresh_millihertz: 0,
             size: geometry.size,
             scale: geometry.scale.x,

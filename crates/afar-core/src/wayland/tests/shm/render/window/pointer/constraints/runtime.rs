@@ -93,6 +93,7 @@ fn server() -> WaylandServer {
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (80, 40).into(),
             refresh_millihertz: 0,
             scale: 1.,
@@ -113,6 +114,7 @@ fn confinement_lock_hints_and_output_removal_follow_the_constrained_window_inste
             ..OutputDescription::nested()
         },
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (120, 60).into(),
             scale: 1.5,
             location: (80, 0).into(),

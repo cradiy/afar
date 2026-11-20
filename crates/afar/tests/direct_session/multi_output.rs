@@ -13,6 +13,7 @@ pub(super) struct Head {
     pub output: wl_output::WlOutput,
     name: String,
     location: (i32, i32),
+    transform: wl_output::Transform,
 }
 
 #[derive(Default)]
@@ -25,6 +26,7 @@ pub(super) struct LayoutControl {
     modes: HashMap<wayland_client::backend::ObjectId, Vec<mode::ZwlrOutputModeV1>>,
     sizes: HashMap<wayland_client::backend::ObjectId, (i32, i32)>,
     current_modes: HashMap<wayland_client::backend::ObjectId, mode::ZwlrOutputModeV1>,
+    transforms: HashMap<wayland_client::backend::ObjectId, wl_output::Transform>,
 }
 
 impl LayoutControl {
@@ -85,6 +87,12 @@ impl Dispatch<head::ZwlrOutputHeadV1, ()> for Probe {
             head::Event::CurrentMode { mode } => {
                 state.output_layout.current_modes.insert(object.id(), mode);
             }
+            head::Event::Transform { transform } => {
+                state
+                    .output_layout
+                    .transforms
+                    .insert(object.id(), transform.into_result().unwrap());
+            }
             _ => (),
         }
     }
@@ -129,13 +137,19 @@ impl Head {
             output,
             name: String::new(),
             location: (0, 0),
+            transform: wl_output::Transform::Normal,
         }
     }
 
     pub(super) fn event(&mut self, event: &wl_output::Event) {
         match event {
             wl_output::Event::Name { name } => self.name.clone_from(name),
-            wl_output::Event::Geometry { x, y, .. } => self.location = (*x, *y),
+            wl_output::Event::Geometry {
+                x, y, transform, ..
+            } => {
+                self.location = (*x, *y);
+                self.transform = transform.into_result().unwrap();
+            }
             _ => (),
         }
     }
@@ -751,12 +765,22 @@ pub(super) fn run(automatic: bool) {
                 .collect::<Vec<_>>()
         };
         let original_scanout = modes_in_scanout();
-        for (requested, test_only) in [(&mode, true), (&mode, false), (&previous_mode, false)] {
+        use wl_output::Transform::{self, Flipped90, Normal};
+        for (index, (requested, test_only, transform)) in [
+            (&mode, true, Transform::_90),
+            (&mode, false, Transform::_90),
+            (&previous_mode, false, Flipped90),
+            (&previous_mode, false, Normal),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let transaction = state.output_layout.transaction(&qh);
             transaction.enable_head(&first_head, &qh, ());
             let head = transaction.enable_head(&second_head, &qh, ());
             head.set_mode(requested);
             head.set_scale(if requested == &mode { 1.25 } else { 2. });
+            head.set_transform(transform);
             if test_only {
                 transaction.test();
             } else {
@@ -772,11 +796,38 @@ pub(super) fn run(automatic: bool) {
             );
             transaction.destroy();
             let expected = if test_only { &previous_mode } else { requested };
+            let expected_transform = if test_only { Normal } else { transform };
             let desired_size = state.output_layout.sizes[&expected.id()];
             assert_eq!(
                 &state.output_layout.current_modes[&second_head.id()],
                 expected
             );
+            assert_eq!(
+                state.output_layout.transforms[&second_head.id()],
+                expected_transform
+            );
+            let rotated_head = state
+                .output_heads
+                .values()
+                .find(|head| head.name == second)
+                .unwrap();
+            assert_eq!(rotated_head.transform, expected_transform);
+            if matches!(expected_transform, Transform::_90 | Flipped90) {
+                let output = rotated_head.output.clone();
+                let (size, pixels) = capture::snapshot_output(
+                    &connection,
+                    &mut queue,
+                    &mut state,
+                    &qh,
+                    &output,
+                    301 + index as u32,
+                );
+                assert_eq!(size, (desired_size.1 as u32, desired_size.0 as u32));
+                assert!(
+                    pixels.contains(&0xff555555),
+                    "capture did not show the rotated output's window"
+                );
+            }
             let snapshot = control.call("state.get", json!({})).unwrap();
             let changed = output(&snapshot, second);
             assert_eq!(
@@ -803,14 +854,22 @@ pub(super) fn run(automatic: bool) {
                     }),
                     "successful apply did not install the requested resolution"
                 );
-                present(&connection, &mut queue, &mut state, &right.0, 24, second);
             } else {
                 assert_eq!(modes_in_scanout(), original_scanout);
             }
+            if !test_only {
+                present(
+                    &connection,
+                    &mut queue,
+                    &mut state,
+                    &right.0,
+                    24 + index as u32,
+                    second,
+                );
+            }
         }
-        present(&connection, &mut queue, &mut state, &right.0, 25, second);
         println!(
-            "PASS: advertised mode test preserves scanout, apply changes resolution with scale, and the original mode can be restored"
+            "PASS: output mode, scale and orientation test preserves scanout; apply changes resolution, rotation and reflection with upright capture"
         );
 
         let transaction = state.output_layout.transaction(&qh);

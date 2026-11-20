@@ -7,6 +7,7 @@ mod multi_output;
 
 fn configuration() -> OutputConfiguration {
     OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
         size: (12, 6).into(),
         scale: 1.5,
         location: (-16, -8).into(),
@@ -58,6 +59,33 @@ fn absolute_device_edges_hit_visible_surfaces_at_translated_fractional_output_bo
         matches!(touch::take(&touches).as_slice(), [touch::Event::Down(s, 0, x, y, _), touch::Event::Frame] if *s == id && *x >= 0. && *x < 2. && *y >= 0. && *y < 2.)
     );
     assert!(pointer::take(&pointer_events).iter().any(|event| matches!(event, pointer::Event::Enter(s, x, y, _) if *s == id && *x >= 0. && *x < 2. && *y >= 0. && *y < 2.)));
+}
+
+#[test]
+fn rotated_and_reflected_outputs_route_absolute_input_to_the_visible_window() {
+    use smithay::utils::Transform;
+
+    let mut config = configuration();
+    config.transform = Transform::_90;
+    let mut server = server(config);
+    let (mut rotated, rotated_window, _image, _) = app(&mut server, (-14, -6));
+    let (mut reflected, reflected_window, _other_image, _) = app(&mut server, (-16, -6));
+    let (_pointer, rotated_events) = pointer::bind(&mut rotated, &mut server);
+    let (_other_pointer, reflected_events) = pointer::bind(&mut reflected, &mut server);
+    let raw = (4.5, 1.5).into();
+    server.pointer_motion(config.absolute_location(raw), InputTime::now());
+    rotated.sync(&mut server);
+    assert!(pointer::take(&rotated_events).iter().any(|event| {
+        matches!(event, pointer::Event::Enter(id, 1., 1., _) if *id == rotated_window.surface.id().protocol_id())
+    }));
+
+    config.transform = Transform::Flipped90;
+    assert!(server.configure_output(&server.output_identity().unwrap(), config));
+    server.pointer_motion(config.absolute_location(raw), InputTime::now());
+    reflected.sync(&mut server);
+    assert!(pointer::take(&reflected_events).iter().any(|event| {
+        matches!(event, pointer::Event::Enter(id, 1., 1., _) if *id == reflected_window.surface.id().protocol_id())
+    }));
 }
 
 #[test]

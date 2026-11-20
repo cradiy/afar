@@ -18,7 +18,7 @@ use smithay::{
             protocol::wl_output,
         },
     },
-    utils::{Logical, Point, SERIAL_COUNTER},
+    utils::{Logical, Point, SERIAL_COUNTER, Transform},
     wayland::{Dispatch2, GlobalDispatch2},
 };
 use std::{
@@ -220,8 +220,10 @@ impl AdvertisedHead {
             return;
         }
         let previous = previous.filter(|old| old.enabled);
-        if previous.is_none() {
-            self.resource.transform(wl_output::Transform::Normal);
+        if previous.is_none_or(|old| old.configuration.transform != current.configuration.transform)
+        {
+            self.resource
+                .transform(current.configuration.transform.into());
         }
         if previous.is_none_or(|old| {
             old.configuration.size != current.configuration.size
@@ -403,9 +405,9 @@ impl WaylandServer {
                 if headless {
                     self.restore_headless_output(&output);
                 }
-                for (output, _, _, _) in &mut pending.geometry {
-                    if *output == pending.output {
-                        *output = identity.clone();
+                for change in &mut pending.geometry {
+                    if change.output == pending.output {
+                        change.output = identity.clone();
                     }
                 }
                 Some(identity)
@@ -774,12 +776,16 @@ impl Dispatch2<config::ZwlrOutputConfigurationV1, State> for Configuration {
                             return;
                         }
                     };
-                    if properties
+                    let transform = properties
                         .transform
-                        .is_some_and(|transform| transform != wl_output::Transform::Normal)
-                    {
+                        .map(Transform::from)
+                        .filter(|transform| *transform != configuration.transform);
+                    if transform.is_some() && (!current.allow_hardware_changes || !desktop_active) {
                         resource.failed();
                         return;
+                    }
+                    if let Some(transform) = transform {
+                        configuration.transform = transform;
                     }
                     if let Some(mode) = mode {
                         configuration.size = mode.size;
@@ -799,6 +805,9 @@ impl Dispatch2<config::ZwlrOutputConfigurationV1, State> for Configuration {
                     } else {
                         None
                     };
+                    if let Some(scale) = scale {
+                        configuration.scale = scale.value();
+                    }
                     if mode.is_some()
                         && scale.is_none()
                         && configuration.scale
@@ -812,23 +821,25 @@ impl Dispatch2<config::ZwlrOutputConfigurationV1, State> for Configuration {
                         .map(Point::from)
                         .filter(|position| *position != configuration.location);
                     if let Some(position) = position {
-                        if current.positioning == Positioning::Fixed
-                            || !desktop_active
-                            || !position_fits(
-                                OutputConfiguration {
-                                    scale: scale.map_or(configuration.scale, OutputScale::value),
-                                    ..configuration
-                                },
-                                position,
-                            )
-                        {
+                        if current.positioning == Positioning::Fixed || !desktop_active {
                             resource.failed();
                             return;
                         }
+                        configuration.location = position;
                         manual = true;
                     }
-                    if position.is_some() || scale.is_some() || mode.is_some() {
-                        changes.push((output.backend.clone(), scale, position, mode));
+                    if (position.is_some() || transform.is_some() || mode.is_some())
+                        && !position_fits(configuration, configuration.location)
+                    {
+                        resource.failed();
+                        return;
+                    }
+                    if scale.is_some() || configuration != output.configuration {
+                        changes.push(RuntimeOutputGeometry {
+                            output: output.backend.clone(),
+                            configuration,
+                            scale_override: scale,
+                        });
                     }
                 }
                 let test_only = matches!(request, config::Request::Test);

@@ -113,6 +113,7 @@ impl Dispatch<frame::ExtImageCopyCaptureFrameV1, Log> for Probe {
 }
 fn configuration(size: (i32, i32)) -> OutputConfiguration {
     OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
         size: size.into(),
         refresh_millihertz: 60000,
         location: (0, 0).into(),

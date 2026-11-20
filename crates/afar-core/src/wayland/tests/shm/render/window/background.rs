@@ -273,6 +273,7 @@ fn desktop_blur_filters_only_background_tracks_damage_and_stops_at_idle() {
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (96, 64).into(),
             scale: 1.,
             location: (0, 0).into(),
@@ -489,6 +490,7 @@ fn blur_preserves_background_orientation_at_fractional_scale_and_output_transfor
         server.publish_output(
             OutputDescription::nested(),
             OutputConfiguration {
+                transform: smithay::utils::Transform::Normal,
                 size: (96, 72).into(),
                 scale: 1.5,
                 location: (0, 0).into(),
@@ -601,6 +603,7 @@ fn layer_blur_is_hidden_by_session_lock_and_retired_on_shell_disconnect() {
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (96, 64).into(),
             scale: 1.,
             location: (0, 0).into(),
@@ -716,6 +719,7 @@ fn moving_large_blurred_window_erases_old_positions_and_returns_to_idle() {
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (1280, 720).into(),
             scale: 1.,
             location: (0, 0).into(),

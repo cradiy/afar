@@ -177,7 +177,7 @@ impl NativeCursor {
                 configuration,
                 renderer,
             )?;
-            if Rectangle::from_size(configuration.size)
+            if Rectangle::from_size(configuration.oriented_size())
                 .overlaps(element.geometry(configuration.scale.into()))
             {
                 elements.pointer = Some(element);
@@ -201,7 +201,7 @@ impl NativeCursor {
                 configuration,
                 renderer,
             )?;
-            if Rectangle::from_size(configuration.size)
+            if Rectangle::from_size(configuration.oriented_size())
                 .overlaps(element.geometry(configuration.scale.into()))
             {
                 elements.tablets.push(element);

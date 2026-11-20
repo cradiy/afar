@@ -6,6 +6,7 @@ fn scrolling_pan_preserves_the_grab_and_sizes_and_rejects_a_previous_interaction
  {
     let mut server = WaylandServer::new().unwrap();
     let configuration = OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
         size: (80, 40).into(),
         location: (0, 0).into(),
         scale: 1.,

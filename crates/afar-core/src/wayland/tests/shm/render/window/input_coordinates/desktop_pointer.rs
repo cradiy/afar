@@ -8,6 +8,7 @@ fn head(server: &mut WaylandServer, name: &str, location: (i32, i32), scale: f64
             ..OutputDescription::nested()
         },
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: ((8. * scale) as i32, (4. * scale) as i32).into(),
             location: location.into(),
             scale,

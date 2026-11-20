@@ -28,6 +28,7 @@ pub(super) fn output(
     location: (i32, i32),
 ) {
     let configuration = OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
         refresh_millihertz: 0,
         size: size.into(),
         scale,
@@ -709,6 +710,7 @@ fn continuous_output_replacement_preserves_modes_and_pending_configure_ownership
         &server.output_identity().unwrap(),
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (18, 12).into(),
             refresh_millihertz: 0,
             scale: 1.5,

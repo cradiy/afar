@@ -44,6 +44,7 @@ fn bind_manager(
 }
 fn configuration() -> OutputConfiguration {
     OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
         size: (8, 4).into(),
         refresh_millihertz: 0,
         scale: 1.,

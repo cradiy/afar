@@ -10,6 +10,7 @@ fn heads(server: &mut WaylandServer) -> (WeakOutput, WeakOutput) {
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (60, 40).into(),
             location: (-60, 10).into(),
             scale: 1.,
@@ -21,6 +22,7 @@ fn heads(server: &mut WaylandServer) -> (WeakOutput, WeakOutput) {
         server,
         "DP-1",
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (120, 80).into(),
             location: (10, 10).into(),
             scale: 2.,
@@ -299,6 +301,7 @@ fn output_changes_preserve_other_head_visuals_and_replacement_does_not_adopt_orp
     let previous = canvas.render_on(&server, Some(&first)).0;
     let configures = left.events.lock().unwrap().serials.len();
     let changed = OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
         size: (180, 120).into(),
         scale: 1.5,
         location: (10, 10).into(),

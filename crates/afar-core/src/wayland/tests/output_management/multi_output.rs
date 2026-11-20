@@ -13,6 +13,7 @@ fn heads() -> (WaylandServer, WeakOutput, WeakOutput) {
             ..OutputDescription::nested()
         },
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (1600, 1000).into(),
             scale: 2.,
             location: (1200, 0).into(),

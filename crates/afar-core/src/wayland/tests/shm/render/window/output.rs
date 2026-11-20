@@ -155,6 +155,7 @@ impl Dispatch<wl_surface::WlSurface, Log> for Probe {
 }
 fn configuration() -> OutputConfiguration {
     OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
         refresh_millihertz: 0,
         size: (6, 4).into(),
         scale: 1.0,
@@ -346,6 +347,7 @@ fn metadata_batches_fractional_logical_geometry_and_mode_history_stay_consistent
     assert!(received.contains(&Event::Size(xid, 6, 4)));
     assert_eq!(received.last(), Some(&Event::Done(oid)));
     let changed = OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
         refresh_millihertz: 0,
         size: (9, 7).into(),
         scale: 1.5,
@@ -409,6 +411,7 @@ fn connector_modes_keep_preference_and_fractional_refresh_across_current_mode_ch
     };
     let mut server = WaylandServer::new().unwrap();
     let configuration = OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
         size: fractional.size,
         refresh_millihertz: fractional.refresh,
         scale: 1.5,

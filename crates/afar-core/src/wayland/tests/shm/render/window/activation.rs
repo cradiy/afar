@@ -146,6 +146,7 @@ fn server() -> WaylandServer {
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (80, 40).into(),
             refresh_millihertz: 0,
             scale: 1.,

@@ -51,6 +51,7 @@ fn take(log: &Scales) -> Vec<(u32, u32)> {
 }
 fn output(server: &mut WaylandServer, scale: f64) {
     let configuration = OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
         refresh_millihertz: 0,
         size: (12, 8).into(),
         scale,
@@ -278,6 +279,7 @@ fn viewport_destination_drives_native_geometry_pointer_and_constrained_modes() {
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             refresh_millihertz: 0,
             size: (4, 3).into(),
             scale: 1.0,

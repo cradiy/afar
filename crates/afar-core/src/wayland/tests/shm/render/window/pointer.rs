@@ -597,6 +597,7 @@ fn hidden_cursor_callbacks_stay_queued_and_old_scene_buffers_retire_independentl
 fn retiring_the_grabbed_output_releases_input_before_another_output_can_receive_it() {
     let mut server = WaylandServer::new().unwrap();
     let configuration = OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
         size: (8, 8).into(),
         location: (0, 0).into(),
         scale: 1.,

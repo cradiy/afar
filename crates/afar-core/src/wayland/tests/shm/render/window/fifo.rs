@@ -2,6 +2,7 @@ use super::*;
 
 fn configuration() -> OutputConfiguration {
     OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
         size: (8, 4).into(),
         refresh_millihertz: 60_000,
         scale: 1.,

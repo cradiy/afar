@@ -363,6 +363,7 @@ fn touch_timestamps_cover_contacts_and_old_subscriptions_stay_inert_after_capabi
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (32, 16).into(),
             refresh_millihertz: 0,
             scale: 1.,

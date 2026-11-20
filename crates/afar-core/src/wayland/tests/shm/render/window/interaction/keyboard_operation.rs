@@ -51,6 +51,7 @@ fn slow_keyboard_resize_coalesces_without_ack_and_cancel_survives_older_commits(
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             refresh_millihertz: 0,
             size: (32, 24).into(),
             scale: 1.,

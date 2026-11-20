@@ -25,6 +25,7 @@ fn per_output_blur_uses_target_bounds_and_keeps_static_surfaces_during_backgroun
             .unwrap()
     );
     let first_config = OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
         size: (96, 64).into(),
         location: (-96, 5).into(),
         scale: 1.,
@@ -33,6 +34,7 @@ fn per_output_blur_uses_target_bounds_and_keeps_static_surfaces_during_backgroun
     server.publish_output(OutputDescription::nested(), first_config);
     let mut first = server.output_identity().unwrap();
     let second_config = OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
         size: (144, 96).into(),
         location: (24, -10).into(),
         scale: 1.5,

@@ -54,6 +54,7 @@ fn edge_and_oversized_transients_stay_reachable_in_offset_work_areas() {
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (800, 600).into(),
             scale: 1.,
             refresh_millihertz: 0,

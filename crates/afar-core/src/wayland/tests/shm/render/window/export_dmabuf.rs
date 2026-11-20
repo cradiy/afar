@@ -162,6 +162,7 @@ impl Dispatch<frame::ZwlrExportDmabufFrameV1, Log> for Probe {
 
 fn configuration() -> OutputConfiguration {
     OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
         size: (6, 6).into(),
         location: (100, 50).into(),
         scale: 1.5,

@@ -5,6 +5,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 
 fn configuration(size: (i32, i32), scale: f64) -> OutputConfiguration {
     OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
         size: size.into(),
         scale,
         refresh_millihertz: 60_000,

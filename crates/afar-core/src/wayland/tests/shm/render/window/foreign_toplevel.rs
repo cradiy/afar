@@ -6,6 +6,7 @@ fn server() -> WaylandServer {
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (12, 8).into(),
             scale: 1.,
             refresh_millihertz: 0,
@@ -216,6 +217,7 @@ fn output_and_placement_changes_keep_window_identity_and_layer_surfaces_are_not_
         [Event::Identifier, Event::Title, Event::AppId, Event::Done]
     );
     let configuration = OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
         size: (12, 8).into(),
         scale: 1.,
         refresh_millihertz: 0,

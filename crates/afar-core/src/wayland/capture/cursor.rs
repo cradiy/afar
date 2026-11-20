@@ -99,8 +99,9 @@ fn position(
     let position: Point<i32, Physical> = physical.to_i32_round();
     let left = i64::from(position.x) - i64::from(visual.hotspot.x);
     let top = i64::from(position.y) - i64::from(visual.hotspot.y);
-    if left >= i64::from(configuration.size.w)
-        || top >= i64::from(configuration.size.h)
+    let size = configuration.oriented_size();
+    if left >= i64::from(size.w)
+        || top >= i64::from(size.h)
         || left + i64::from(visual.bounds.size.w) <= 0
         || top + i64::from(visual.bounds.size.h) <= 0
     {
@@ -233,6 +234,7 @@ fn cursor_constraints(
 ) -> BufferConstraints {
     constraints(
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size,
             location: (0, 0).into(),
             scale: 1.,

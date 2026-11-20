@@ -11,6 +11,7 @@ fn movement_uses_logical_bounds_preserves_focus_and_stacking_and_honors_inhibiti
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             refresh_millihertz: 0,
             size: (900, 600).into(),
             scale: 1.5,

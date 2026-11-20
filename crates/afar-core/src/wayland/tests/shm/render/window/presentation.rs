@@ -188,6 +188,7 @@ fn server() -> WaylandServer {
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (8, 4).into(),
             refresh_millihertz: 60_000,
             scale: 1.,
@@ -336,6 +337,7 @@ fn two_outputs_report_their_own_refresh_and_callbacks_after_focus_changes() {
         &mut server,
         "DP-1",
         OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
             size: (16, 8).into(),
             refresh_millihertz: 144_000,
             scale: 2.,
