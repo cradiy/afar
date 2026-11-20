@@ -405,7 +405,9 @@ impl WlrLayerShellHandler for State {
         if closed {
             surface.close();
         }
+        let root = surface.native.wl_surface().clone();
         self.layers.surfaces.push(surface);
+        self.refresh_surface_tree_preferences(&root);
     }
 
     fn ack_configure(&mut self, root: WlSurface, configure: LayerSurfaceConfigure) {

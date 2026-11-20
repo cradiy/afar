@@ -729,7 +729,7 @@ impl CompositorHandler for State {
 
     fn new_surface(&mut self, surface: &WlSurface) {
         self.surfaces.insert(surface.id(), surface.clone());
-        self.refresh_surface_scale(surface);
+        self.refresh_surface_preferences(surface);
         smithay::wayland::compositor::add_pre_commit_hook::<Self, _>(
             surface,
             dmabuf::block_unverified_buffer,
@@ -743,6 +743,10 @@ impl CompositorHandler for State {
             commit_timing::block_timestamp,
         );
         smithay::wayland::compositor::add_pre_commit_hook::<Self, _>(surface, fifo::track);
+    }
+
+    fn new_subsurface(&mut self, surface: &WlSurface, _: &WlSurface) {
+        self.refresh_surface_tree_preferences(surface);
     }
 
     fn commit(&mut self, surface: &WlSurface) {
@@ -764,6 +768,7 @@ impl CompositorHandler for State {
         self.refresh_output_tree(surface);
         self.refresh_surface_suspension(surface);
         if mapping_changed {
+            self.refresh_surface_tree_preferences(surface);
             self.refresh_foreign_toplevel(&surface.id());
         }
         self.output_update = true;

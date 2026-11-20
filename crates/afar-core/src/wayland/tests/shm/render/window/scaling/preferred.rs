@@ -162,6 +162,99 @@ fn unmapped_and_synchronized_surfaces_receive_preferences_across_output_replacem
 }
 
 #[test]
+fn mapped_tree_gets_its_outputs_transform_without_changing_committed_buffers() {
+    use smithay::utils::Transform;
+
+    let mut server = WaylandServer::new().unwrap();
+    output(&mut server, 1.);
+    let first = server.output_identity().unwrap();
+    let mut configuration = OutputConfiguration {
+        transform: Transform::_90,
+        scale: 1.5,
+        location: (12, 0).into(),
+        ..server.output_configuration().unwrap()
+    };
+    assert!(server.publish_output(
+        OutputDescription {
+            name: "DP-2".into(),
+            ..OutputDescription::nested()
+        },
+        configuration,
+    ));
+    let second = server
+        .outputs()
+        .find(|(output, _)| output.name() == "DP-2")
+        .unwrap()
+        .0
+        .downgrade();
+
+    let mut client = TestClient::connect(&mut server);
+    bind(&mut client, &mut server, 6);
+    let (root, root_log) = surface(&client);
+    let native = Native::on_surface(&client, root);
+    let (child, child_log) = surface(&client);
+    let _role = client.subsurface(&child, &native.surface);
+    let serial = native.initial(&mut client, &mut server);
+    assert!(preferences(&root_log).is_empty());
+    assert!(preferences(&child_log).is_empty());
+
+    assert!(server.select_output(&second));
+    native.xdg.ack_configure(serial);
+    let buffer = image(&client, (3, 2), RED);
+    let pixels = [RED, GREEN, BLUE, BLUE, RED, GREEN];
+    write_pixels(&buffer.file, 0, &pixels);
+    buffer.attach(&native.surface);
+    native.surface.commit();
+    client.sync(&mut server);
+    for log in [&root_log, &child_log] {
+        assert_eq!(
+            preferences(log),
+            [
+                Preference::Scale(2),
+                Preference::Transform(ClientTransform::_90)
+            ]
+        );
+    }
+
+    let id = client.server_surface(&server, &native.surface).id();
+    let mut renderer = PixmanRenderer::new().unwrap();
+    let element = import(&server, &id, &mut renderer);
+    assert_eq!(server.surface_content(&id).unwrap().view.dst, (3, 2).into());
+    assert_eq!(render_pixels(&mut renderer, &element), pixels);
+
+    assert!(server.select_output(&first));
+    let (late_child, late_log) = surface(&client);
+    let _late_role = client.subsurface(&late_child, &native.surface);
+    client.sync(&mut server);
+    assert_eq!(
+        preferences(&late_log),
+        [
+            Preference::Scale(2),
+            Preference::Transform(ClientTransform::_90)
+        ]
+    );
+
+    configuration.transform = Transform::Flipped90;
+    assert!(server.configure_output(&second, configuration));
+    client.sync(&mut server);
+    for log in [&root_log, &child_log, &late_log] {
+        assert_eq!(
+            preferences(log),
+            [Preference::Transform(ClientTransform::Flipped90)]
+        );
+    }
+    configuration.transform = Transform::Normal;
+    assert!(server.configure_output(&second, configuration));
+    client.sync(&mut server);
+    for log in [&root_log, &child_log, &late_log] {
+        assert_eq!(
+            preferences(log),
+            [Preference::Transform(ClientTransform::Normal)]
+        );
+    }
+}
+
+#[test]
 fn v5_surfaces_remain_usable_without_receiving_v6_preferences() {
     let mut server = WaylandServer::new().unwrap();
     output(&mut server, 1.5);
@@ -172,7 +265,14 @@ fn v5_surfaces_remain_usable_without_receiving_v6_preferences() {
     buffer.attach(&surface);
     surface.commit();
     client.sync(&mut server);
-    output(&mut server, 2.25);
+    assert!(server.configure_output(
+        &server.output_identity().unwrap(),
+        OutputConfiguration {
+            transform: smithay::utils::Transform::_90,
+            scale: 2.25,
+            ..server.output_configuration().unwrap()
+        }
+    ));
     client.sync(&mut server);
     assert!(preferences(&log).is_empty());
     let id = client.server_surface(&server, &surface).id();

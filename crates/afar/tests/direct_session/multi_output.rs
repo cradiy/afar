@@ -812,6 +812,11 @@ pub(super) fn run(automatic: bool) {
                 .find(|head| head.name == second)
                 .unwrap();
             assert_eq!(rotated_head.transform, expected_transform);
+            assert_eq!(
+                state.surface_transforms.get(&right.0.id()).copied(),
+                (!test_only).then_some(expected_transform),
+            );
+            assert!(!state.surface_transforms.contains_key(&left.0.id()));
             if matches!(expected_transform, Transform::_90 | Flipped90) {
                 let output = rotated_head.output.clone();
                 let (size, pixels) = capture::snapshot_output(
@@ -869,7 +874,7 @@ pub(super) fn run(automatic: bool) {
             }
         }
         println!(
-            "PASS: output mode, scale and orientation test preserves scanout; apply changes resolution, rotation and reflection with upright capture"
+            "PASS: output mode, scale and orientation test preserves scanout; apply updates surface preferences, rotation and reflection with upright capture"
         );
 
         let transaction = state.output_layout.transaction(&qh);

@@ -915,7 +915,7 @@ impl State {
         self.observe_output();
         self.arrange_layers();
         self.configure_lock_surface();
-        self.refresh_surface_scales();
+        self.refresh_output_preferences();
         self.reconfigure_window_modes();
         self.refresh_all_popups();
         self.refresh_input_popup();

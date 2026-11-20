@@ -231,6 +231,7 @@ struct Probe {
     output_mode: Option<(i32, i32)>,
     output_global: Option<u32>,
     output_generation: usize,
+    surface_transforms: HashMap<wayland_client::backend::ObjectId, wl_output::Transform>,
     globals: HashMap<u32, String>,
     window_bounds: HashMap<u32, (i32, i32)>,
     compositor: Option<wl_compositor::WlCompositor>,
@@ -729,7 +730,22 @@ impl Dispatch<wl_callback::WlCallback, ()> for Probe {
     }
 }
 
-delegate_noop!(Probe: ignore wl_surface::WlSurface);
+impl Dispatch<wl_surface::WlSurface, ()> for Probe {
+    fn event(
+        state: &mut Self,
+        surface: &wl_surface::WlSurface,
+        event: wl_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_surface::Event::PreferredBufferTransform { transform } = event {
+            state
+                .surface_transforms
+                .insert(surface.id(), transform.into_result().unwrap());
+        }
+    }
+}
 delegate_noop!(Probe: ignore wl_shm::WlShm);
 delegate_noop!(Probe: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(Probe: ignore wl_buffer::WlBuffer);

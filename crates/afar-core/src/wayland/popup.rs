@@ -108,6 +108,7 @@ impl State {
             .entry(owner.surface().clone())
             .or_default()
             .push(popup.id.clone());
+        self.refresh_surface_tree_preferences(native.wl_surface());
     }
 
     pub(super) fn add_popup(&mut self, native: PopupSurface, positioner: PositionerState) {
@@ -151,6 +152,7 @@ impl State {
                 .entry(owner.surface().clone())
                 .or_default()
                 .push(id.clone());
+            self.refresh_surface_tree_preferences(self.popups[&id.surface].native.wl_surface());
         }
         if self.outputs.is_empty()
             || (self.popups[&id.surface].owner.is_none()
