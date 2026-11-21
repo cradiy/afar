@@ -374,6 +374,59 @@ fn shell_controls_share_core_activation_and_publish_modes_only_after_acknowledge
 }
 
 #[test]
+fn shell_fullscreen_uses_the_windows_output_when_another_output_has_focus() {
+    let mut server = server();
+    let mut watcher = Watcher::new(&mut server);
+    let left_output = watcher.output();
+    let mut app = TestClient::connect(&mut server);
+    let image = app.buffer(4, 2, wl_shm::Format::Xrgb8888);
+    let left = Native::new(&app);
+    left.map(&mut app, &mut server, &image);
+    let left_id = left.id(&server, &app);
+    assert!(server.place_window(&left_id, (0, 0).into()));
+
+    let right_configuration = OutputConfiguration {
+        size: (45, 30).into(),
+        scale: 1.5,
+        location: (20, 4).into(),
+        ..server.output_configuration().unwrap()
+    };
+    let right_output = output::additional(&mut server, "DP-1", right_configuration);
+    watcher.sync(&mut server);
+    let right_resource = watcher.output();
+    assert!(server.select_output(&right_output));
+    let right = Native::new(&app);
+    right.map(&mut app, &mut server, &image);
+    let right_id = right.id(&server, &app);
+    assert!(server.place_window(&right_id, (22, 6).into()));
+    assert!(server.activate_window(&left_id));
+    watcher.sync(&mut server);
+    let handle = watcher.handles()[1].clone();
+    assert_eq!(snapshot(&handle).outputs, [right_resource.id()]);
+
+    handle.set_fullscreen(Some(&right_resource));
+    watcher.sync(&mut server);
+    app.sync(&mut server);
+    let (_, size, states) = mode::latest(&right);
+    assert_eq!(size, (30, 20));
+    assert!(states.contains(&(xdg_toplevel::State::Fullscreen as u32)));
+    let _fullscreen = apply(&right, &mut app, &mut server, size);
+    watcher.sync(&mut server);
+    let window = server.window(&right_id).unwrap();
+    assert_eq!(window.location(), Some((20, 4).into()));
+    assert_eq!(window.geometry().unwrap().size, size.into());
+    assert_eq!(snapshot(&handle).states, [handle::State::Fullscreen as u32]);
+    assert_eq!(server.keyboard_focus(), Some(&left_id));
+
+    handle.unset_fullscreen();
+    watcher.sync(&mut server);
+    let _restored = apply(&right, &mut app, &mut server, (4, 2));
+    handle.set_fullscreen(Some(&left_output));
+    watcher.sync(&mut server);
+    assert!(!server.window(&right_id).unwrap().is_changing_mode());
+}
+
+#[test]
 fn subscriptions_scope_parent_handles_and_follow_output_membership_stop_and_reconnect() {
     let mut server = server();
     let mut app = TestClient::connect(&mut server);

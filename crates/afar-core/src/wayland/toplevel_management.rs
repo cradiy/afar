@@ -416,12 +416,12 @@ impl Dispatch2<handle::ZwlrForeignToplevelHandleV1, State> for Target {
         _: &DisplayHandle,
         _: &mut DataInit<'_, State>,
     ) {
-        if !state
+        let Some(window) = state
             .window(&self.window)
-            .is_some_and(|window| window.mapped && window.mapping_order == self.mapping)
-        {
+            .filter(|window| window.mapped && window.mapping_order == self.mapping)
+        else {
             return;
-        }
+        };
         if let handle::Request::SetRectangle {
             surface,
             x,
@@ -482,7 +482,7 @@ impl Dispatch2<handle::ZwlrForeignToplevelHandleV1, State> for Target {
             handle::Request::UnsetMaximized => WindowModeAction::SetMaximized(false),
             handle::Request::SetFullscreen { output } => {
                 if output.as_ref().is_some_and(|output| {
-                    state.outputs.focused().is_none_or(|current| {
+                    state.window_output(window).is_none_or(|current| {
                         Output::from_resource(output).as_ref() != Some(&current.output)
                     })
                 }) {
