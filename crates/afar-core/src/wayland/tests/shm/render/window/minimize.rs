@@ -71,6 +71,8 @@ fn minimization_preserves_mapping_and_fullscreen_but_retires_visibility_and_old_
     assert_eq!(pixels[0], 0xff000000);
     assert_eq!(pixels[3 * 12 + 4], 0xffff0000);
     let stale = server.capture_scene_frame_callbacks(None, &states);
+    let log = toplevel_management::events(&handle);
+    let before = log.lock().unwrap().snapshots.len();
     native.top.set_minimized();
     client.sync(&mut server);
     tasks.sync(&mut server);
@@ -81,11 +83,17 @@ fn minimization_preserves_mapping_and_fullscreen_but_retires_visibility_and_old_
     assert_eq!(window.mode(), WindowMode::Fullscreen);
     assert!(server.keyboard_focus().is_none());
     assert!(!server.set_keyboard_focus(Some(&id)));
-    assert_eq!(
-        toplevel_management::snapshot(&handle).states,
-        [TaskState::Minimized as u32, TaskState::Fullscreen as u32]
-    );
-    assert!(toplevel_management::snapshot(&handle).outputs.is_empty());
+    {
+        let log = log.lock().unwrap();
+        let [minimized] = &log.snapshots[before..] else {
+            panic!("minimizing the focused window must publish one completed snapshot");
+        };
+        assert_eq!(
+            minimized.states,
+            [TaskState::Minimized as u32, TaskState::Fullscreen as u32]
+        );
+        assert!(minimized.outputs.is_empty());
+    }
     assert_eq!(
         foreign_toplevel::metadata(&list.handles()[1]).identifier,
         identity

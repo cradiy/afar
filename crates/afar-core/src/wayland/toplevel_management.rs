@@ -179,6 +179,7 @@ impl State {
     }
 
     fn managed_snapshot(&self, window: &Window) -> Snapshot {
+        let minimized = window.is_minimized();
         Snapshot {
             title: window.title().unwrap_or_default().replace('\0', "\u{fffd}"),
             app_id: window
@@ -187,9 +188,13 @@ impl State {
                 .replace('\0', "\u{fffd}"),
             mode: window.mode(),
             activated: self.focused_window() == Some(&window.id),
-            minimized: window.is_minimized(),
+            minimized,
             parent: window.parent.clone(),
-            output: self.toplevel_output(&window.id.surface),
+            output: if minimized {
+                None
+            } else {
+                self.toplevel_output(&window.id.surface)
+            },
         }
     }
 
