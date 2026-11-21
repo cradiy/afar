@@ -104,6 +104,13 @@ impl State {
             return;
         }
         self.dialog_focus_dirty = true;
+        for (id, hidden) in &changes {
+            if *hidden {
+                self.minimize_window_visual(&id.surface);
+            } else {
+                self.cancel_minimize_visual(&id.surface);
+            }
+        }
         // Publish eligibility for the whole branch before any focus or grab
         // cleanup can attempt to restore a descendant.
         for (id, hidden) in &changes {

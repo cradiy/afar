@@ -234,7 +234,7 @@ impl Canvas {
     pub(super) fn draw(&mut self, server: &WaylandServer) -> (Vec<u32>, bool) {
         self.draw_on(server, None, (0, 0).into())
     }
-    fn draw_on(
+    pub(super) fn draw_on(
         &mut self,
         server: &WaylandServer,
         output: Option<&smithay::output::WeakOutput>,

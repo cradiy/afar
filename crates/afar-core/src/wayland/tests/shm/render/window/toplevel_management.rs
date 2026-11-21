@@ -38,6 +38,111 @@ fn apply(
 }
 
 #[test]
+fn task_rectangle_tracks_dock_placement_and_minimize_snapshot_retires_on_restore() {
+    let mut canvas = scene::Canvas::new((360, 240), (20, 30), 1.5);
+    check_task_rectangle_minimize(|server, output| canvas.render_on(server, Some(output)).0);
+}
+
+#[test]
+#[ignore = "requires AFAR_BLUR_RENDER_NODE; verifies the moved and scaled snapshot on GLES"]
+fn task_rectangle_minimize_composes_a_scaled_snapshot_on_gles() {
+    let mut canvas = background::Canvas::new((360, 240), 1.5, smithay::utils::Transform::Normal);
+    check_task_rectangle_minimize(|server, output| {
+        canvas.draw_on(server, Some(output), (20, 30).into()).0
+    });
+}
+
+fn check_task_rectangle_minimize(
+    mut draw: impl FnMut(&WaylandServer, &smithay::output::WeakOutput) -> Vec<u32>,
+) {
+    use std::time::Instant;
+    use wayland_protocols_wlr::layer_shell::v1::client::{
+        zwlr_layer_shell_v1::Layer,
+        zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity},
+    };
+
+    let mut server = WaylandServer::new().unwrap();
+    mode::output(&mut server, (360, 240), 1.5, (20, 30));
+    let output = server.output_identity().unwrap();
+    let mut app = TestClient::connect(&mut server);
+    let window = Native::new(&app);
+    let red = scene::solid(&app, (60, 40), 0xffff0000);
+    window.map(&mut app, &mut server, &red);
+    let id = window.id(&server, &app);
+    server.place_window(&id, (40, 45).into());
+    let mut shell = layer::Shell::new(&mut server);
+    let (_registry, tasks) = Watcher::bind(&shell.client, 3);
+    shell.client.sync(&mut server);
+    shell.client.sync(&mut server);
+    let handle = tasks.lock().unwrap().handles[0].clone();
+    let dock = shell.layer(
+        Layer::Top,
+        (0, 12),
+        Anchor::Bottom | Anchor::Left | Anchor::Right,
+        -1,
+        KeyboardInteractivity::None,
+    );
+    let _green = dock.map(&mut shell, &mut server, (240, 12), 0xff00ff00);
+    handle.set_rectangle(&dock.surface, 5, 2, 10, 8);
+    handle.set_rectangle(&dock.surface, 145, 2, 14, 8);
+    shell.client.sync(&mut server);
+    dock.role.set_margin(0, 0, 18, 0);
+    dock.surface.commit();
+    shell.client.sync(&mut server);
+    assert_eq!(
+        server.state.minimize_destination(&id.surface),
+        Some(Rectangle::new((165., 162.).into(), (14., 8.).into())),
+    );
+
+    server.enable_motion();
+    let original = draw(&server, &output);
+    handle.set_minimized();
+    shell.client.sync(&mut server);
+    assert!(server.window(&id).unwrap().is_minimized());
+    assert!(server.window_under((50., 50.).into()).is_none());
+    let now = Instant::now();
+    assert!(server.advance_motion(now));
+    assert_eq!(draw(&server, &output), original);
+    assert!(server.advance_motion(now + Duration::from_millis(80)));
+    let moving = draw(&server, &output);
+    let visible_red: Vec<_> = moving
+        .iter()
+        .enumerate()
+        .filter_map(|(index, color)| (*color & 0x00ff0000 != 0).then_some(index))
+        .collect();
+    assert!(!visible_red.is_empty());
+    assert!(visible_red.len() < 90 * 60);
+    assert!(visible_red.iter().all(|index| {
+        (130..240).contains(&(index % 360)) && (100..196).contains(&(index / 360))
+    }));
+
+    handle.unset_minimized();
+    shell.client.sync(&mut server);
+    assert_eq!(draw(&server, &output), original);
+    assert!(!server.advance_motion(now + Duration::from_millis(100)));
+
+    handle.set_rectangle(&dock.surface, 0, 0, 0, 0);
+    handle.set_minimized();
+    shell.client.sync(&mut server);
+    assert!(!server.advance_motion(now + Duration::from_millis(120)));
+    assert!(
+        draw(&server, &output)
+            .iter()
+            .all(|color| color & 0x00ff0000 == 0)
+    );
+
+    handle.unset_minimized();
+    handle.set_rectangle(&dock.surface, 145, 2, 14, 8);
+    shell.client.sync(&mut server);
+    assert_eq!(draw(&server, &output), original);
+    dock.role.destroy();
+    dock.surface.destroy();
+    shell.client.sync(&mut server);
+    assert!(server.set_window_minimized(&id, true));
+    assert!(!server.advance_motion(now + Duration::from_millis(140)));
+}
+
+#[test]
 fn shell_controls_share_core_activation_and_publish_modes_only_after_acknowledged_commits() {
     let mut server = server();
     let mut watcher = Watcher::new(&mut server);

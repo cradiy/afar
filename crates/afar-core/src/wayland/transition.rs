@@ -155,6 +155,12 @@ pub(super) struct Closing {
     pub output: Option<smithay::output::WeakOutput>,
     visual: Visual,
     pub fade: Fade,
+    minimizing: Option<Minimizing>,
+}
+
+struct Minimizing {
+    surface: ObjectId,
+    destination: Rectangle<f64, Logical>,
 }
 
 pub(super) struct WindowSurface<R: AppearanceRenderer> {
@@ -360,7 +366,7 @@ impl<R: AppearanceRenderer> WindowImage<R> {
 
 impl Closing {
     pub(super) fn is_fullscreen(&self) -> bool {
-        self.visual.fullscreen.get()
+        self.minimizing.is_none() && self.visual.fullscreen.get()
     }
 
     pub(super) fn elements<R: AppearanceRenderer>(
@@ -377,15 +383,42 @@ impl Closing {
         }) else {
             return Vec::new();
         };
-        image.set_effects_enabled(effects);
+        image.set_effects_enabled(effects && self.minimizing.is_none());
+        let geometry = self.minimizing.as_ref().map(|minimizing| {
+            let destination = minimizing.destination;
+            let target = Rectangle::new(
+                (destination.loc - origin.to_f64()).to_physical(scale),
+                destination.size.to_physical(scale),
+            );
+            let source = image.bounds.to_f64();
+            let remaining = self.fade.rendered;
+            Rectangle::new(
+                target.loc + (source.loc - target.loc).upscale(remaining),
+                (target.size.to_point()
+                    + (source.size.to_point() - target.size.to_point()).upscale(remaining))
+                .to_size(),
+            )
+            .to_i32_round()
+        });
+        let sample = ClosingSample {
+            alpha: self.fade.rendered as f32,
+            revision: self.fade.revision,
+            geometry,
+        };
         image
             .closing_ids
             .get_or_init(|| (0..image.elements.len()).map(|_| Id::new()).collect());
-        (0..image.elements.len())
+        // Only the group contributes pixels during the minimize animation.
+        let start = if geometry.is_some() {
+            image.elements.len().saturating_sub(1)
+        } else {
+            0
+        };
+        (start..image.elements.len())
             .map(|index| WindowElement {
                 image: image.clone(),
                 index,
-                closing: Some((self.fade.rendered as f32, self.fade.revision)),
+                closing: Some(sample),
             })
             .collect()
     }
@@ -394,7 +427,14 @@ impl Closing {
 pub struct WindowElement<R: AppearanceRenderer> {
     image: Rc<WindowImage<R>>,
     index: usize,
-    closing: Option<(f32, CommitCounter)>,
+    closing: Option<ClosingSample>,
+}
+
+#[derive(Clone, Copy)]
+struct ClosingSample {
+    alpha: f32,
+    revision: CommitCounter,
+    geometry: Option<Rectangle<i32, Physical>>,
 }
 
 impl<R: AppearanceRenderer> WindowElement<R> {
@@ -417,7 +457,7 @@ impl<R: AppearanceRenderer> WindowElement<R> {
         self.index + 1 == self.image.elements.len() && self.grouped()
     }
     fn opacity(&self) -> f32 {
-        self.image.opacity * self.closing.map_or(1., |(alpha, _)| alpha)
+        self.image.opacity * self.closing.map_or(1., |closing| closing.alpha)
     }
 }
 
@@ -437,7 +477,7 @@ impl<R: AppearanceRenderer> Element for WindowElement<R> {
                     self.surface().current_commit()
                 }
             },
-            |(_, revision)| revision,
+            |closing| closing.revision,
         )
     }
 
@@ -456,7 +496,9 @@ impl<R: AppearanceRenderer> Element for WindowElement<R> {
     }
     fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
         if self.group_root() {
-            self.image.bounds
+            self.closing
+                .and_then(|closing| closing.geometry)
+                .unwrap_or(self.image.bounds)
         } else {
             self.surface().geometry(scale)
         }
@@ -472,7 +514,7 @@ impl<R: AppearanceRenderer> Element for WindowElement<R> {
         if self.group_root() {
             self.opacity()
         } else {
-            self.surface().alpha() * self.closing.map_or(1., |(alpha, _)| alpha)
+            self.surface().alpha() * self.closing.map_or(1., |closing| closing.alpha)
         }
     }
     fn kind(&self) -> Kind {
@@ -580,19 +622,49 @@ where
 
 impl State {
     pub(super) fn close_window_visual(&mut self, surface: &ObjectId) {
+        self.cancel_minimize_visual(surface);
+        self.start_exit_visual(surface, None);
+    }
+
+    pub(super) fn minimize_window_visual(&mut self, surface: &ObjectId) {
+        if self.animate_placements()
+            && let Some(destination) = self.minimize_destination(surface)
+        {
+            self.start_exit_visual(
+                surface,
+                Some(Minimizing {
+                    surface: surface.clone(),
+                    destination,
+                }),
+            );
+        }
+    }
+
+    pub(super) fn cancel_minimize_visual(&mut self, surface: &ObjectId) {
+        self.closing.retain(|closing| {
+            closing
+                .minimizing
+                .as_ref()
+                .is_none_or(|minimizing| &minimizing.surface != surface)
+        });
+    }
+
+    fn start_exit_visual(&mut self, surface: &ObjectId, minimizing: Option<Minimizing>) {
         let animate = self.animate_placements();
         let below = self
             .scene_windows(None)
             .skip_while(|window| &window.id.surface != surface)
             .nth(1)
             .map(|window| window.id.clone());
-        for closing in &mut self.closing {
-            if closing
-                .below
-                .as_ref()
-                .is_some_and(|id| &id.surface == surface)
-            {
-                closing.below = below.clone();
+        if minimizing.is_none() {
+            for closing in &mut self.closing {
+                if closing
+                    .below
+                    .as_ref()
+                    .is_some_and(|id| &id.surface == surface)
+                {
+                    closing.below = below.clone();
+                }
             }
         }
         let Some(window) = self.windows.get_mut(surface) else {
@@ -625,6 +697,7 @@ impl State {
                 .map(smithay::output::Output::downgrade),
             visual,
             fade: Fade::default(),
+            minimizing,
         });
         self.output_update = true;
     }

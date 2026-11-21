@@ -1,4 +1,5 @@
 use smithay::{
+    backend::renderer::utils::with_renderer_surface_state,
     input::Seat,
     output::Output,
     reexports::{
@@ -9,6 +10,7 @@ use smithay::{
             Client, DataInit, DisplayHandle, New, backend::ClientId, protocol::wl_output::WlOutput,
         },
     },
+    utils::{Logical, Rectangle},
     wayland::{Dispatch2, GlobalDispatch2},
 };
 
@@ -53,6 +55,14 @@ struct Instance {
 pub(super) struct Managed {
     snapshot: Snapshot,
     instances: Vec<Instance>,
+    rectangle: Option<TaskRectangle>,
+}
+
+#[derive(Debug)]
+struct TaskRectangle {
+    handle: ObjectId,
+    surface: ObjectId,
+    area: Rectangle<f64, Logical>,
 }
 
 impl Management {
@@ -196,6 +206,7 @@ impl State {
             self.windows.get_mut(surface).unwrap().management = Some(Managed {
                 snapshot,
                 instances: Vec::new(),
+                rectangle: None,
             });
             for manager in self.management.managers.clone() {
                 self.announce_managed_toplevel(surface, &manager);
@@ -218,6 +229,30 @@ impl State {
             return;
         }
         self.refresh_managed_toplevel(surface);
+    }
+
+    pub(super) fn minimize_destination(
+        &self,
+        target: &ObjectId,
+    ) -> Option<Rectangle<f64, Logical>> {
+        let window = self.windows.get(target)?;
+        let output = self.window_output(window)?;
+        let hint = window.management.as_ref()?.rectangle.as_ref()?;
+        let surface = self.surfaces.get(&hint.surface)?;
+        let owner = self.surface_owner(surface)?;
+        if self.scene_owner_output(&owner)?.output != output.output {
+            return None;
+        }
+        let transform = self.surface_transform(surface)?;
+        let size = with_renderer_surface_state(surface, |state| {
+            state.view().map(|view| view.dst.to_f64())
+        })??;
+        let area = hint.area.intersection(Rectangle::from_size(size))?;
+        Rectangle::new(
+            transform.global(area.loc),
+            area.size.upscale(transform.scale),
+        )
+        .intersection(output.configuration.bounds())
     }
 
     pub(super) fn refresh_managed_toplevel(&mut self, surface: &ObjectId) {
@@ -375,7 +410,7 @@ impl Dispatch2<handle::ZwlrForeignToplevelHandleV1, State> for Target {
     fn request(
         &self,
         state: &mut State,
-        _: &Client,
+        client: &Client,
         resource: &handle::ZwlrForeignToplevelHandleV1,
         request: handle::Request,
         _: &DisplayHandle,
@@ -387,12 +422,45 @@ impl Dispatch2<handle::ZwlrForeignToplevelHandleV1, State> for Target {
         {
             return;
         }
-        if let handle::Request::SetRectangle { width, height, .. } = request {
-            if width < 0 || height < 0 {
+        if let handle::Request::SetRectangle {
+            surface,
+            x,
+            y,
+            width,
+            height,
+        } = request
+        {
+            if width < 0 || height < 0 || surface.client().as_ref() != Some(client) {
                 resource.post_error(
                     handle::Error::InvalidRectangle,
-                    "negative task rectangle dimensions",
+                    "invalid task rectangle dimensions or surface",
                 );
+                return;
+            }
+            let managed = state
+                .windows
+                .get_mut(&self.window.surface)
+                .unwrap()
+                .management
+                .as_mut()
+                .unwrap();
+            if width == 0 && height == 0 {
+                if managed
+                    .rectangle
+                    .as_ref()
+                    .is_some_and(|hint| hint.handle == resource.id())
+                {
+                    managed.rectangle = None;
+                }
+            } else {
+                managed.rectangle = Some(TaskRectangle {
+                    handle: resource.id(),
+                    surface: surface.id(),
+                    area: Rectangle::new(
+                        (f64::from(x), f64::from(y)).into(),
+                        (f64::from(width), f64::from(height)).into(),
+                    ),
+                });
             }
             return;
         }
@@ -451,6 +519,13 @@ impl Dispatch2<handle::ZwlrForeignToplevelHandleV1, State> for Target {
             managed
                 .instances
                 .retain(|instance| instance.handle != *resource);
+            if managed
+                .rectangle
+                .as_ref()
+                .is_some_and(|hint| hint.handle == resource.id())
+            {
+                managed.rectangle = None;
+            }
         }
     }
 }
