@@ -108,7 +108,7 @@ impl State {
             if *hidden {
                 self.minimize_window_visual(&id.surface);
             } else {
-                self.cancel_minimize_visual(&id.surface);
+                self.restore_window_visual(&id.surface);
             }
         }
         // Publish eligibility for the whole branch before any focus or grab

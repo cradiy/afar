@@ -3,6 +3,7 @@ use crate::wayland::{
     WindowMode,
     tests::toplevel_management::{Event, Watcher, events, snapshot},
 };
+use smithay::backend::renderer::element::RenderElementStates;
 use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_handle_v1 as handle;
 
 fn server() -> WaylandServer {
@@ -38,22 +39,25 @@ fn apply(
 }
 
 #[test]
-fn task_rectangle_tracks_dock_placement_and_minimize_snapshot_retires_on_restore() {
+fn task_rectangle_animates_minimize_and_restore_while_preserving_input_and_callbacks() {
     let mut canvas = scene::Canvas::new((360, 240), (20, 30), 1.5);
-    check_task_rectangle_minimize(|server, output| canvas.render_on(server, Some(output)).0);
+    check_task_rectangle_animation(|server, output| canvas.render_on(server, Some(output)));
 }
 
 #[test]
-#[ignore = "requires AFAR_BLUR_RENDER_NODE; verifies the moved and scaled snapshot on GLES"]
-fn task_rectangle_minimize_composes_a_scaled_snapshot_on_gles() {
+#[ignore = "requires AFAR_BLUR_RENDER_NODE; verifies both animated surface paths on GLES"]
+fn task_rectangle_minimize_and_restore_render_on_gles() {
     let mut canvas = background::Canvas::new((360, 240), 1.5, smithay::utils::Transform::Normal);
-    check_task_rectangle_minimize(|server, output| {
-        canvas.draw_on(server, Some(output), (20, 30).into()).0
+    check_task_rectangle_animation(|server, output| {
+        canvas.render_on(server, Some(output), (20, 30).into())
     });
 }
 
-fn check_task_rectangle_minimize(
-    mut draw: impl FnMut(&WaylandServer, &smithay::output::WeakOutput) -> Vec<u32>,
+fn check_task_rectangle_animation(
+    mut draw: impl FnMut(
+        &WaylandServer,
+        &smithay::output::WeakOutput,
+    ) -> (Vec<u32>, bool, RenderElementStates),
 ) {
     use std::time::Instant;
     use wayland_protocols_wlr::layer_shell::v1::client::{
@@ -95,51 +99,98 @@ fn check_task_rectangle_minimize(
     );
 
     server.enable_motion();
-    let original = draw(&server, &output);
+    let original = draw(&server, &output).0;
     handle.set_minimized();
     shell.client.sync(&mut server);
     assert!(server.window(&id).unwrap().is_minimized());
     assert!(server.window_under((50., 50.).into()).is_none());
+    let callbacks = Arc::new(Mutex::new(Vec::new()));
+    app.request_frame(&window.surface, 1, &callbacks);
+    window.surface.commit();
+    app.sync(&mut server);
     let now = Instant::now();
     assert!(server.advance_motion(now));
-    assert_eq!(draw(&server, &output), original);
+    assert_eq!(draw(&server, &output).0, original);
     assert!(server.advance_motion(now + Duration::from_millis(80)));
-    let moving = draw(&server, &output);
-    let visible_red: Vec<_> = moving
-        .iter()
-        .enumerate()
-        .filter_map(|(index, color)| (*color & 0x00ff0000 != 0).then_some(index))
-        .collect();
-    assert!(!visible_red.is_empty());
-    assert!(visible_red.len() < 90 * 60);
-    assert!(visible_red.iter().all(|index| {
-        (130..240).contains(&(index % 360)) && (100..196).contains(&(index / 360))
-    }));
+    let (shrinking, _, visibility) = draw(&server, &output);
+    let shrinking = red_bounds(&shrinking);
+    assert!(!shrinking.is_empty() && shrinking.size.w < 90 && shrinking.size.h < 60);
+    assert!(Rectangle::new((130, 100).into(), (110, 96).into()).contains_rect(shrinking));
+    assert!(
+        server
+            .capture_scene_frame_callbacks(Some(&output), &visibility)
+            .is_empty()
+    );
 
     handle.unset_minimized();
     shell.client.sync(&mut server);
-    assert_eq!(draw(&server, &output), original);
-    assert!(!server.advance_motion(now + Duration::from_millis(100)));
+    let (reversing, _, visibility) = draw(&server, &output);
+    let reversing = red_bounds(&reversing);
+    assert!(!reversing.is_empty());
+    assert!((shrinking.loc.x - reversing.loc.x).abs() <= 1);
+    assert!((shrinking.loc.y - reversing.loc.y).abs() <= 1);
+    assert!((shrinking.size.w - reversing.size.w).abs() <= 1);
+    assert!((shrinking.size.h - reversing.size.h).abs() <= 1);
+    let center = (reversing.loc.to_f64() + reversing.size.to_f64().to_point().upscale(0.5))
+        .to_logical(1.5)
+        + smithay::utils::Point::from((20., 30.));
+    let hit = server.window_under(center).unwrap();
+    assert_eq!(hit.window, id);
+    assert!((hit.position.x - 30.).abs() < 2. && (hit.position.y - 20.).abs() < 2.);
+    assert!(server.window_under((50., 50.).into()).is_none());
+    let (_pointer, pointer_events) = pointer::bind(&mut app, &mut server);
+    server.pointer_motion(center, smithay::backend::input::InputTime::now());
+    app.sync(&mut server);
+    assert!(pointer::take(&pointer_events).iter().any(|event| {
+        matches!(event, pointer::Event::Enter(_, x, y, _) if (*x - 30.).abs() < 2. && (*y - 20.).abs() < 2.)
+    }));
+    for batch in server.capture_scene_frame_callbacks(Some(&output), &visibility) {
+        server.send_frame_callbacks(batch, Duration::from_millis(90));
+    }
+    app.sync(&mut server);
+    assert_eq!(*callbacks.lock().unwrap(), [(1, 90)]);
+    assert!(server.keyboard_focus().is_none());
+
+    assert!(server.advance_motion(now + Duration::from_millis(90)));
+    assert!(!server.advance_motion(now + Duration::from_secs(1)));
+    assert_eq!(draw(&server, &output).0, original);
+
+    handle.set_minimized();
+    shell.client.sync(&mut server);
+    assert!(server.advance_motion(now + Duration::from_secs(1)));
+    assert!(!server.advance_motion(now + Duration::from_secs(2)));
+    handle.unset_minimized();
+    shell.client.sync(&mut server);
+    assert_eq!(
+        server.window(&id).unwrap().displayed_location(),
+        Some((165., 162.).into())
+    );
+    assert!(red_bounds(&draw(&server, &output).0).is_empty());
+    assert!(server.advance_motion(now + Duration::from_secs(2)));
+    assert!(!server.advance_motion(now + Duration::from_secs(3)));
+    assert_eq!(draw(&server, &output).0, original);
 
     handle.set_rectangle(&dock.surface, 0, 0, 0, 0);
     handle.set_minimized();
     shell.client.sync(&mut server);
-    assert!(!server.advance_motion(now + Duration::from_millis(120)));
-    assert!(
-        draw(&server, &output)
-            .iter()
-            .all(|color| color & 0x00ff0000 == 0)
-    );
+    assert!(!server.advance_motion(now + Duration::from_secs(3)));
+    assert!(red_bounds(&draw(&server, &output).0).is_empty());
 
     handle.unset_minimized();
     handle.set_rectangle(&dock.surface, 145, 2, 14, 8);
     shell.client.sync(&mut server);
-    assert_eq!(draw(&server, &output), original);
+    assert_eq!(draw(&server, &output).0, original);
     dock.role.destroy();
     dock.surface.destroy();
     shell.client.sync(&mut server);
     assert!(server.set_window_minimized(&id, true));
-    assert!(!server.advance_motion(now + Duration::from_millis(140)));
+    assert!(!server.advance_motion(now + Duration::from_secs(3)));
+}
+
+fn red_bounds(pixels: &[u32]) -> Rectangle<i32, smithay::utils::Physical> {
+    Rectangle::bounding_box(pixels.iter().enumerate().filter_map(|(index, color)| {
+        (color & 0x00ff0000 != 0).then_some(((index % 360) as i32, (index / 360) as i32).into())
+    }))
 }
 
 #[test]

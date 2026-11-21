@@ -72,10 +72,64 @@ impl Fade {
     }
 }
 
+#[derive(Debug, Default)]
+pub(super) struct Opening {
+    pub fade: Fade,
+    restore: Option<RestoreStart>,
+}
+
+#[derive(Debug)]
+struct RestoreStart {
+    geometry: Rectangle<f64, Logical>,
+    opacity: f32,
+}
+
+impl Opening {
+    pub(super) fn geometry(&self, target: Rectangle<f64, Logical>) -> Rectangle<f64, Logical> {
+        if let Some(restore) = &self.restore {
+            return interpolate_rect(target, restore.geometry, self.fade.rendered);
+        }
+        let inset = target.size.to_point().upscale(0.02 * self.fade.rendered);
+        Rectangle::new(
+            target.loc + inset,
+            target.size.upscale(1. - 0.04 * self.fade.rendered),
+        )
+    }
+
+    pub(super) fn accepts_input(&self) -> bool {
+        self.restore.is_none() || self.opacity() > 0.
+    }
+
+    fn opacity(&self) -> f32 {
+        let start = self.restore.as_ref().map_or(0., |restore| restore.opacity);
+        1. - (1. - start) * self.fade.rendered as f32
+    }
+}
+
+fn interpolate_rect<K>(
+    from: Rectangle<f64, K>,
+    to: Rectangle<f64, K>,
+    amount: f64,
+) -> Rectangle<f64, K> {
+    Rectangle::new(
+        from.loc + (to.loc - from.loc).upscale(amount),
+        (from.size.to_point() + (to.size.to_point() - from.size.to_point()).upscale(amount))
+            .to_size(),
+    )
+}
+
+#[derive(Clone, Copy)]
+struct PictureGeometry {
+    bounds: Rectangle<f64, Logical>,
+    window: Rectangle<f64, Logical>,
+    opacity: f32,
+}
+
 #[derive(Default)]
 pub(super) struct Visual {
-    pub opening: Option<Fade>,
+    pub opening: Option<Opening>,
     frame: RefCell<Option<Box<dyn Any>>>,
+    picture: Cell<Option<PictureGeometry>>,
     texels: Cell<u64>,
     fullscreen: Cell<bool>,
 }
@@ -91,18 +145,25 @@ impl fmt::Debug for Visual {
 
 impl Visual {
     pub fn opacity(&self) -> f32 {
-        self.opening
-            .as_ref()
-            .map_or(1., |fade| (1. - fade.rendered) as f32)
-    }
-    pub fn scale(&self) -> f64 {
-        self.opening
-            .as_ref()
-            .map_or(1., |fade| 1. - 0.04 * fade.rendered)
+        self.opening.as_ref().map_or(1., Opening::opacity)
     }
 
-    pub fn remember<R: AppearanceRenderer>(&self, image: Rc<WindowImage<R>>, fullscreen: bool) {
+    pub fn remember<R: AppearanceRenderer>(
+        &self,
+        image: Rc<WindowImage<R>>,
+        window: Rectangle<f64, Logical>,
+        fullscreen: bool,
+    ) {
         self.fullscreen.set(fullscreen && !image.bounds.is_empty());
+        self.picture.set((!image.bounds.is_empty()).then(|| {
+            let mut bounds = image.bounds.to_f64().to_logical(image.scale);
+            bounds.loc += image.origin.to_f64();
+            PictureGeometry {
+                bounds,
+                window,
+                opacity: image.opacity,
+            }
+        }));
         if let Some(previous) = self
             .image::<R>()
             .filter(|previous| previous.context == image.context)
@@ -369,6 +430,24 @@ impl Closing {
         self.minimizing.is_none() && self.visual.fullscreen.get()
     }
 
+    fn restore_start(&self) -> Option<RestoreStart> {
+        let picture = self.visual.picture.get()?;
+        let destination = self.minimizing.as_ref()?.destination;
+        let sampled = interpolate_rect(destination, picture.bounds, self.fade.rendered);
+        // Recover the live window geometry from the clipped output snapshot.
+        let scale = Scale::from((
+            sampled.size.w / picture.bounds.size.w,
+            sampled.size.h / picture.bounds.size.h,
+        ));
+        Some(RestoreStart {
+            geometry: Rectangle::new(
+                sampled.loc + (picture.window.loc - picture.bounds.loc).upscale(scale),
+                picture.window.size.upscale(scale),
+            ),
+            opacity: picture.opacity * self.fade.rendered as f32,
+        })
+    }
+
     pub(super) fn elements<R: AppearanceRenderer>(
         &self,
         renderer: &mut R,
@@ -390,15 +469,7 @@ impl Closing {
                 (destination.loc - origin.to_f64()).to_physical(scale),
                 destination.size.to_physical(scale),
             );
-            let source = image.bounds.to_f64();
-            let remaining = self.fade.rendered;
-            Rectangle::new(
-                target.loc + (source.loc - target.loc).upscale(remaining),
-                (target.size.to_point()
-                    + (source.size.to_point() - target.size.to_point()).upscale(remaining))
-                .to_size(),
-            )
-            .to_i32_round()
+            interpolate_rect(target, image.bounds.to_f64(), self.fade.rendered).to_i32_round()
         });
         let sample = ClosingSample {
             alpha: self.fade.rendered as f32,
@@ -640,13 +711,46 @@ impl State {
         }
     }
 
+    pub(super) fn restore_window_visual(&mut self, surface: &ObjectId) {
+        let previous = self.take_minimize_visual(surface);
+        let window = &self.windows[surface];
+        if !self.animate_placements()
+            || window.location.is_none()
+            || window.mode() == super::WindowMode::Fullscreen
+            || window.native().is_none()
+        {
+            return;
+        }
+        let restore = previous
+            .as_ref()
+            .and_then(Closing::restore_start)
+            .or_else(|| {
+                self.minimize_destination(surface)
+                    .map(|geometry| RestoreStart {
+                        geometry,
+                        opacity: 0.,
+                    })
+            });
+        if let Some(restore) = restore {
+            self.windows.get_mut(surface).unwrap().visual.opening = Some(Opening {
+                fade: Fade::default(),
+                restore: Some(restore),
+            });
+        }
+    }
+
     pub(super) fn cancel_minimize_visual(&mut self, surface: &ObjectId) {
-        self.closing.retain(|closing| {
+        drop(self.take_minimize_visual(surface));
+    }
+
+    fn take_minimize_visual(&mut self, surface: &ObjectId) -> Option<Closing> {
+        let index = self.closing.iter().position(|closing| {
             closing
                 .minimizing
                 .as_ref()
-                .is_none_or(|minimizing| &minimizing.surface != surface)
-        });
+                .is_some_and(|minimizing| &minimizing.surface == surface)
+        })?;
+        Some(self.closing.remove(index))
     }
 
     fn start_exit_visual(&mut self, surface: &ObjectId, minimizing: Option<Minimizing>) {

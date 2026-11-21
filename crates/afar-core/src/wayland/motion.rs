@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use smithay::{
     backend::input::InputTime,
-    utils::{Logical, Point, Scale, Size},
+    utils::{Logical, Point, Rectangle, Scale, Size},
 };
 
 use super::{Resource, State, WaylandServer, Window, WlSurface};
@@ -141,7 +141,14 @@ impl Window {
             .as_ref()
             .and_then(|motion| motion.extent.as_ref())
             .map(|_| self.layout_displayed_size().unwrap());
-        (self.motion_offset(), extent, self.visual.scale())
+        (
+            self.motion_offset(),
+            extent,
+            self.visual
+                .opening
+                .as_ref()
+                .map_or(0., |opening| opening.fade.rendered),
+        )
     }
 
     pub(super) fn motion_offset(&self) -> Point<f64, Logical> {
@@ -176,8 +183,11 @@ impl Window {
 
     /// Size of the sampled scene, independent of configure acknowledgement.
     pub fn displayed_size(&self) -> Option<Size<f64, Logical>> {
-        self.layout_displayed_size()
-            .map(|size| size.to_point().upscale(self.visual.scale()).to_size())
+        self.layout_displayed_size().map(|size| {
+            self.visual.opening.as_ref().map_or(size, |opening| {
+                opening.geometry(Rectangle::from_size(size)).size
+            })
+        })
     }
 
     pub(super) fn layout_displayed_size(&self) -> Option<Size<f64, Logical>> {
@@ -303,8 +313,8 @@ impl WaylandServer {
             closing.fade.integrate(now, old_speed);
         }
         self.state.update_animated_windows(|window| {
-            if let Some(fade) = &mut window.visual.opening {
-                fade.integrate(now, old_speed);
+            if let Some(opening) = &mut window.visual.opening {
+                opening.fade.integrate(now, old_speed);
             }
             if let Some(motion) = &mut window.motion {
                 motion.set_speed(settings.speed, now);
@@ -350,9 +360,9 @@ impl WaylandServer {
                 window.stop_size_motion();
             }
             let visible = window.mapped && !window.is_minimized();
-            if let Some(fade) = &mut window.visual.opening {
+            if let Some(opening) = &mut window.visual.opening {
                 changed = true;
-                if visible && fade.sample(now, speed) {
+                if visible && opening.fade.sample(now, speed) {
                     active = true;
                 } else {
                     window.visual.opening = None;

@@ -239,15 +239,15 @@ impl Window {
     /// Pointer policies use this; logical layout and control state use location.
     pub fn displayed_location(&self) -> Option<Point<f64, Logical>> {
         self.location.map(|location| {
-            let inset = if self.visual.opening.is_some() {
-                self.layout_displayed_size()
-                    .unwrap()
-                    .to_point()
-                    .upscale((1. - self.visual.scale()) / 2.)
-            } else {
-                (0., 0.).into()
-            };
-            location.to_f64() + self.motion_offset() + inset
+            let target = location.to_f64() + self.motion_offset();
+            self.visual.opening.as_ref().map_or(target, |opening| {
+                opening
+                    .geometry(Rectangle::new(
+                        target,
+                        self.layout_displayed_size().unwrap(),
+                    ))
+                    .loc
+            })
         })
     }
 
@@ -532,6 +532,12 @@ impl WaylandServer {
                         let window = self.window(window.unwrap()).unwrap();
                         window.visual.remember(
                             image.clone(),
+                            rect.unwrap_or_else(|| {
+                                Rectangle::new(
+                                    window.visual_location(),
+                                    window.displayed_size().unwrap(),
+                                )
+                            }),
                             window.mode() == super::WindowMode::Fullscreen,
                         );
                         for surface in image.live() {
@@ -1005,7 +1011,9 @@ impl State {
             surface,
             origin,
             window,
-            input: true,
+            input: window
+                .and_then(|id| self.windows[&id.surface].visual.opening.as_ref())
+                .is_none_or(super::transition::Opening::accepts_input),
             decorate: window.is_some(),
             cursor: false,
         })

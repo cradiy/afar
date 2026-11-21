@@ -4,7 +4,7 @@ use crate::{
     composition::{OutputCompositor, OutputGeometry},
 };
 use smithay::{
-    backend::renderer::{Texture, gles::GlesTexture},
+    backend::renderer::{Texture, element::RenderElementStates, gles::GlesTexture},
     utils::{DeviceFd, Logical, Point},
     wayland::{background_effect::BackgroundEffectSurfaceCachedState, compositor::with_states},
 };
@@ -204,14 +204,14 @@ impl Canvas {
         }
     }
     fn submit(&mut self, server: &WaylandServer) -> bool {
-        self.submit_on(server, None, (0, 0).into())
+        self.submit_on(server, None, (0, 0).into()).0
     }
     fn submit_on(
         &mut self,
         server: &WaylandServer,
         output: Option<&smithay::output::WeakOutput>,
         origin: Point<i32, Logical>,
-    ) -> bool {
+    ) -> (bool, RenderElementStates) {
         let renderer = self.device.renderer();
         let elements = server
             .scene_render_elements(renderer, output, origin, self.scale.into())
@@ -229,18 +229,27 @@ impl Canvas {
             .unwrap();
         result.sync.wait().unwrap();
         self.age = 1;
-        result.damage.is_some()
+        (result.damage.is_some(), result.states)
     }
     pub(super) fn draw(&mut self, server: &WaylandServer) -> (Vec<u32>, bool) {
         self.draw_on(server, None, (0, 0).into())
     }
-    pub(super) fn draw_on(
+    fn draw_on(
         &mut self,
         server: &WaylandServer,
         output: Option<&smithay::output::WeakOutput>,
         origin: Point<i32, Logical>,
     ) -> (Vec<u32>, bool) {
-        let changed = self.submit_on(server, output, origin);
+        let (pixels, changed, _) = self.render_on(server, output, origin);
+        (pixels, changed)
+    }
+    pub(super) fn render_on(
+        &mut self,
+        server: &WaylandServer,
+        output: Option<&smithay::output::WeakOutput>,
+        origin: Point<i32, Logical>,
+    ) -> (Vec<u32>, bool, RenderElementStates) {
+        let (changed, states) = self.submit_on(server, output, origin);
         let renderer = self.device.renderer();
         let size = self.texture.size();
         let target = renderer.bind(&mut self.texture).unwrap();
@@ -256,7 +265,7 @@ impl Canvas {
             .copied()
             .map(u32::from_ne_bytes)
             .collect();
-        (pixels, changed)
+        (pixels, changed, states)
     }
 }
 
