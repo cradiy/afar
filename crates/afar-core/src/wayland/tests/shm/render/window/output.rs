@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use super::*;
 use smithay::backend::{input::InputTime, winit::WinitEvent};
 use wayland_client::protocol::wl_output;
@@ -567,6 +569,88 @@ fn scene_membership_follows_effective_subsurface_commits_and_window_placement() 
     assert_eq!(take(&log), [Event::Enter(root, oid)]);
     native.surface.attach(None, 0, 0);
     native.surface.commit();
+    client.sync(&mut server);
+    assert_eq!(take(&log), [Event::Leave(root, oid)]);
+}
+
+#[test]
+fn animated_window_reconciles_output_membership_without_client_commits() {
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(OutputDescription::nested(), configuration());
+    let mut client = TestClient::connect(&mut server);
+    let (registry, log) = discover(&mut client, &mut server);
+    let (output, _manager, _xdg) = bind(&mut client, &mut server, &registry, &log);
+    additional(
+        &mut server,
+        "DP-1",
+        OutputConfiguration {
+            size: (12, 4).into(),
+            location: (6, 0).into(),
+            ..configuration()
+        },
+    );
+    client.sync(&mut server);
+    let (_neighbor, _manager, _xdg) = bind(&mut client, &mut server, &registry, &log);
+    let (native, _buffer, id) = native(&mut client, &mut server, &log);
+    native.xdg.set_window_geometry(0, 0, 4, 2);
+    let child = surface(&client, &log);
+    let role = client.subsurface(&child, &native.surface);
+    role.set_position(3, 0);
+    let buffer = scene::solid(&client, (1, 1), 0xff00ff00);
+    buffer.attach(&child);
+    child.commit();
+    native.surface.commit();
+    client.sync(&mut server);
+    server.place_window(&id, (1, 1).into());
+    client.sync(&mut server);
+    take(&log);
+
+    server.enable_motion();
+    let target = server.window(&id).unwrap().mapping().unwrap();
+    let scroll = |server: &mut WaylandServer, x, width| {
+        server
+            .arrange_windows(|_| {
+                vec![WindowPlacement::Scrolling {
+                    target: target.clone(),
+                    geometry: Rectangle::new((x, 1).into(), (width, 2).into()),
+                    mode_origin: (x, 1).into(),
+                }]
+            })
+            .unwrap();
+    };
+    let root = native.surface.id().protocol_id();
+    let child = child.id().protocol_id();
+    let oid = output.id().protocol_id();
+
+    scroll(&mut server, 12, 4);
+    client.sync(&mut server);
+    assert!(take(&log).is_empty(), "the window has not moved yet");
+    server.advance_motion(Instant::now() + Duration::from_secs(1));
+    client.sync(&mut server);
+    let leaves = take(&log);
+    assert_eq!(leaves.len(), 2);
+    assert!(leaves.contains(&Event::Leave(root, oid)));
+    assert!(leaves.contains(&Event::Leave(child, oid)));
+
+    scroll(&mut server, 1, 4);
+    client.sync(&mut server);
+    assert!(take(&log).is_empty(), "the window is still offscreen");
+    server.advance_motion(Instant::now() + Duration::from_secs(1));
+    client.sync(&mut server);
+    let enters = take(&log);
+    assert_eq!(enters.len(), 2);
+    assert!(enters.contains(&Event::Enter(root, oid)));
+    assert!(enters.contains(&Event::Enter(child, oid)));
+
+    // The compositor stretches the committed tree while the resize awaits a
+    // client buffer. Only the child crosses the output edge.
+    scroll(&mut server, 1, 8);
+    server.advance_motion(Instant::now() + Duration::from_secs(1));
+    client.sync(&mut server);
+    assert_eq!(take(&log), [Event::Leave(child, oid)]);
+
+    scroll(&mut server, 12, 8);
+    server.set_animations(crate::wayland::Animations::new(false, 1.).unwrap());
     client.sync(&mut server);
     assert_eq!(take(&log), [Event::Leave(root, oid)]);
 }

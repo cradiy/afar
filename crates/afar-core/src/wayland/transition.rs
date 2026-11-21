@@ -636,6 +636,7 @@ impl State {
     pub(super) fn finish_visuals(&mut self) {
         self.bell.clear();
         self.closing.clear();
+        self.update_animated_windows(|window| window.visual.opening = None);
         for window in self.windows.values_mut() {
             window.visual = Visual::default();
         }

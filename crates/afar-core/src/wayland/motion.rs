@@ -5,7 +5,7 @@ use smithay::{
     utils::{Logical, Point, Scale, Size},
 };
 
-use super::{State, WaylandServer, Window};
+use super::{Resource, State, WaylandServer, Window, WlSurface};
 
 /// Validated controls for compositor-owned visual transitions.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -135,6 +135,15 @@ impl Motion {
 }
 
 impl Window {
+    fn motion_geometry(&self) -> (Point<f64, Logical>, Option<Size<f64, Logical>>, f64) {
+        let extent = self
+            .motion
+            .as_ref()
+            .and_then(|motion| motion.extent.as_ref())
+            .map(|_| self.layout_displayed_size().unwrap());
+        (self.motion_offset(), extent, self.visual.scale())
+    }
+
     pub(super) fn motion_offset(&self) -> Point<f64, Logical> {
         self.motion
             .as_ref()
@@ -293,7 +302,7 @@ impl WaylandServer {
         for closing in &mut self.state.closing {
             closing.fade.integrate(now, old_speed);
         }
-        for window in self.state.windows.values_mut() {
+        self.state.update_animated_windows(|window| {
             if let Some(fade) = &mut window.visual.opening {
                 fade.integrate(now, old_speed);
             }
@@ -303,7 +312,10 @@ impl WaylandServer {
                     window.settle_motion();
                 }
             }
-        }
+            if !settings.enabled {
+                window.visual.opening = None;
+            }
+        });
         if !settings.enabled {
             self.state.output_update = true;
             self.state.finish_visuals();
@@ -333,7 +345,7 @@ impl WaylandServer {
             .retain_mut(|closing| closing.fade.sample(now, speed));
         changed |= had_closing;
         active |= !self.state.closing.is_empty();
-        for window in self.state.windows.values_mut() {
+        self.state.update_animated_windows(|window| {
             if window.is_changing_mode() || window.mode() != super::WindowMode::Normal {
                 window.stop_size_motion();
             }
@@ -348,7 +360,7 @@ impl WaylandServer {
             }
             if let Some(motion) = &mut window.motion {
                 if visible && motion.held {
-                    continue;
+                    return;
                 }
                 changed = true;
                 if visible && motion.sample(now) {
@@ -357,7 +369,7 @@ impl WaylandServer {
                     window.motion = None;
                 }
             }
-        }
+        });
         if changed {
             self.state.refresh_window_suspensions();
             self.state.refresh_input_popup();
@@ -368,6 +380,32 @@ impl WaylandServer {
 }
 
 impl State {
+    pub(super) fn update_animated_windows(&mut self, mut update: impl FnMut(&mut Window)) {
+        for index in 0..self.stacking.len() {
+            let window = self.windows.get_mut(&self.stacking[index].surface).unwrap();
+            if window.motion.is_none() && window.visual.opening.is_none() {
+                continue;
+            }
+            let previous = window.motion_geometry();
+            update(window);
+            if !window.is_minimized() && previous != window.motion_geometry() {
+                let surface = window.surface().clone();
+                self.refresh_animated_output_trees(&surface);
+            }
+        }
+    }
+
+    fn refresh_animated_output_trees(&mut self, surface: &WlSurface) {
+        let root = surface.id();
+        self.refresh_output_tree(surface);
+        let count = self.popup_order.get(&root).map_or(0, Vec::len);
+        for index in 0..count {
+            let popup = &self.popups[&self.popup_order[&root][index].surface];
+            let surface = popup.native.wl_surface().clone();
+            self.refresh_output_tree(&surface);
+        }
+    }
+
     pub(super) fn animate_placements(&self) -> bool {
         self.motion_enabled
             && self.animations.enabled
@@ -394,10 +432,11 @@ impl State {
     }
 
     pub(super) fn finish_motion(&mut self) {
-        self.finish_visuals();
-        for window in self.windows.values_mut() {
+        self.update_animated_windows(|window| {
             window.motion = None;
-        }
+            window.visual.opening = None;
+        });
+        self.finish_visuals();
     }
 }
 

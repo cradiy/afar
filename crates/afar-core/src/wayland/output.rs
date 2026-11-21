@@ -754,24 +754,32 @@ impl State {
         while let Some(parent) = get_parent(&root) {
             root = parent;
         }
-        let origin = self
-            .windows
-            .get(&root.id())
-            .filter(|window| window.mapped && !window.is_minimized() && window.location.is_some())
+        let root_id = root.id();
+        let window = self.windows.get(&root_id);
+        // Windows and their popups are clipped to the output that owns their
+        // scene branch, even if the animated geometry reaches another output.
+        let owner_output = window.and_then(|window| window.output.clone()).or_else(|| {
+            let owner = self.popups.get(&root_id)?.owner.as_ref()?;
+            Some(self.scene_owner_output(owner)?.output.clone())
+        });
+        let window = window
+            .filter(|window| window.mapped && !window.is_minimized() && window.location.is_some());
+        let scale = window.map_or_else(|| 1.0.into(), super::Window::content_scale);
+        let origin = window
             .map(|window| window.surface_origin())
             .or_else(|| self.lock_surface_origin(&root))
-            .or_else(|| self.layer_origin(&root.id()))
-            .or_else(|| self.popup_root_origin(&root.id()))
-            .or_else(|| self.input_popup_origin(&root.id()))
-            .or_else(|| self.drag_icon_origin(&root.id()))
+            .or_else(|| self.layer_origin(&root_id))
+            .or_else(|| self.popup_root_origin(&root_id))
+            .or_else(|| self.input_popup_origin(&root_id))
+            .or_else(|| self.drag_icon_origin(&root_id))
             .or_else(|| {
                 self.tablets
                     .surface_cursors()
-                    .find_map(|(surface, origin)| (*surface == root.id()).then_some(origin))
+                    .find_map(|(surface, origin)| (*surface == root_id).then_some(origin))
             })
             .or_else(|| match self.cursor_image() {
                 CursorImage::Surface { surface, hotspot }
-                    if *surface == root.id() && self.pointer_present =>
+                    if *surface == root_id && self.pointer_present =>
                 {
                     Some(self.pointer.current_location() - *hotspot)
                 }
@@ -781,10 +789,14 @@ impl State {
         for output in self.outputs.iter_mut() {
             // Reuse the membership index. Marks reconcile detached children without
             // allocating a new set or scanning unrelated windows on pointer motion.
-            let mut tree = output.trees.remove(&root.id()).unwrap_or_default();
+            let mut tree = output.trees.remove(&root_id).unwrap_or_default();
             let was_visible = !tree.is_empty();
             tree.values_mut().for_each(|seen| *seen = false);
-            if let Some(origin) = origin {
+            if let Some(origin) = origin
+                && owner_output
+                    .as_ref()
+                    .is_none_or(|owner| owner == &output.output)
+            {
                 let bounds = output.configuration.bounds();
                 with_surface_tree_downward(
                     &root,
@@ -798,9 +810,9 @@ impl State {
                             .get::<RendererSurfaceStateUserData>()
                             .and_then(|data| data.lock().unwrap().view());
                         match view {
-                            Some(view) => {
-                                TraversalAction::DoChildren(*origin + view.offset.to_f64())
-                            }
+                            Some(view) => TraversalAction::DoChildren(
+                                *origin + view.offset.to_f64().upscale(scale),
+                            ),
                             None => TraversalAction::SkipChildren,
                         }
                     },
@@ -815,8 +827,10 @@ impl State {
                         else {
                             return;
                         };
-                        let area =
-                            Rectangle::new(*origin + view.offset.to_f64(), view.dst.to_f64());
+                        let area = Rectangle::new(
+                            *origin + view.offset.to_f64().upscale(scale),
+                            view.dst.to_f64().upscale(scale),
+                        );
                         if bounds.overlaps(area) && tree.insert(surface.id(), true).is_none() {
                             output.output.enter(surface);
                         }
@@ -832,12 +846,12 @@ impl State {
             });
             let visible = !tree.is_empty();
             if visible {
-                output.trees.insert(root.id(), tree);
+                output.trees.insert(root_id.clone(), tree);
             }
             visibility_changed |= visible != was_visible;
         }
         if visibility_changed {
-            self.refresh_managed_toplevel(&root.id());
+            self.refresh_managed_toplevel(&root_id);
         }
     }
 }
