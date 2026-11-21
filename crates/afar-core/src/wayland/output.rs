@@ -645,12 +645,14 @@ impl State {
     }
 
     fn assign_mapped_windows_output(&mut self, previous: Option<&Output>, output: Option<&Output>) {
+        let mut changed = false;
         for window in self
             .windows
             .values_mut()
             .filter(|window| window.mapped && window.output.as_ref() == previous)
         {
             if window.output.as_ref() != output {
+                changed = true;
                 window.output = output.cloned();
                 if let Some(changes) = &mut self.observations {
                     changes
@@ -658,6 +660,9 @@ impl State {
                         .insert(window.id.clone(), super::WindowChange::Full);
                 }
             }
+        }
+        if changed && !self.pinned_windows.is_empty() {
+            self.refresh_stacking_order();
         }
     }
 

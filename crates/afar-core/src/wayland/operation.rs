@@ -15,6 +15,7 @@ pub enum WindowOperation {
     Resize(Point<i32, Logical>),
     SetMode(WindowModeAction),
     SetMinimized(bool),
+    SetAlwaysOnTop(Option<bool>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +101,9 @@ impl WaylandServer {
         }
         let changed = match operation {
             Operation::Close => unreachable!(),
+            Operation::SetAlwaysOnTop(enabled) => {
+                return self.state.set_always_on_top(id, enabled);
+            }
             Operation::Focus => {
                 if self.state.exclusive_layer().is_some() || window.location.is_none() {
                     return Err(Error::BlockedTarget);

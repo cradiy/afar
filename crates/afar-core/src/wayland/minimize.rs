@@ -125,6 +125,9 @@ impl State {
                 self.dismiss_root_popups(&id.surface);
             }
         }
+        if !self.pinned_windows.is_empty() {
+            self.refresh_stacking_order();
+        }
         if self
             .focused_window()
             .is_some_and(|id| self.windows[&id.surface].is_minimized())

@@ -55,7 +55,7 @@ fn snapshots_preserve_mapped_identity_order_parent_visibility_and_remapping() {
         json!({
             "id":child_handle,"backend":"wayland","title":"Child","app_id":"snapshot.test",
             "parent":parent_handle,"geometry":{"x":30,"y":40,"width":80,"height":60},
-            "mode":"normal","minimized":false,"minimized_requested":false,"pending":null,"app_menu":null,"output":"afar-nested-0"
+            "mode":"normal","minimized":false,"minimized_requested":false,"pending":null,"app_menu":null,"output":"afar-nested-0","always_on_top":false
         })
     );
     assert_eq!(
@@ -242,6 +242,8 @@ fn commands_capture_mapping_lifetimes_publish_before_reply_and_reject_invalid_pa
         json!({"action":"window.move","args":{"dx":1,"dy":0,"extra":true}}),
         json!({"action":"window.close","args":{"extra":true}}),
         json!({"action":"window.close","args":{},"extra":true}),
+        json!({"action":"window.set_always_on_top","args":{"enabled":"true"}}),
+        json!({"action":"window.toggle_always_on_top","args":{"enabled":true}}),
         json!({"action":"window.close","args":{},"target":null}),
         json!({"action":"window.close","args":{},"target":"w01"}),
         json!({"action":"window.close"}),

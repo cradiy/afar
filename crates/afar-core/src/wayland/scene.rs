@@ -275,10 +275,18 @@ impl Window {
 }
 
 impl WaylandServer {
-    /// Placed windows in front-to-back order. Protocol mapping alone does not
-    /// select a placement or insert a window into the scene.
+    /// Placed windows in the front-to-back activation order.
     pub fn stacked_windows(&self) -> impl DoubleEndedIterator<Item = &Window> + ExactSizeIterator {
-        self.state.stacked_windows()
+        self.state
+            .stacking
+            .iter()
+            .rev()
+            .map(|id| &self.state.windows[&id.surface])
+    }
+
+    /// Placed windows in front-to-back scene order, including stacking priorities.
+    pub fn scene_windows(&self) -> impl DoubleEndedIterator<Item = &Window> {
+        self.state.scene_windows(None)
     }
 
     /// Accepts a placement for a mapped window. First placement inserts and
@@ -629,11 +637,26 @@ impl State {
         changed
     }
 
-    fn stacked_windows(&self) -> impl DoubleEndedIterator<Item = &Window> + ExactSizeIterator {
-        self.stacking
-            .iter()
-            .rev()
-            .map(|id| &self.windows[&id.surface])
+    pub(super) fn scene_windows<'a>(
+        &'a self,
+        output: Option<&WeakOutput>,
+    ) -> impl DoubleEndedIterator<Item = &'a Window> + use<'a> {
+        let stack = |ids: &'a [WindowId]| ids.iter().rev().map(|id| &self.windows[&id.surface]);
+        let output = output.and_then(|identity| self.outputs.get(identity));
+        let promote = !self.pinned_windows.is_empty()
+            && output.is_none_or(|output| !self.foreground_fullscreen(&output.output));
+        let promoted = move |window: &&Window| {
+            promote
+                && self.pinned_priority(window)
+                && window.output.as_ref().is_some_and(|owner| match output {
+                    Some(output) => owner == &output.output,
+                    None => !self.foreground_fullscreen(owner),
+                })
+        };
+        let candidates: &[WindowId] = if promote { &self.stacking } else { &[] };
+        stack(candidates)
+            .filter(promoted)
+            .chain(stack(&self.stacking).filter(move |window| !promoted(window)))
     }
     pub(super) fn window_under(&self, point: Point<f64, Logical>) -> Option<WindowHit> {
         let hit = self.surface_under(point)?;
@@ -893,7 +916,7 @@ impl State {
         output: Option<&WeakOutput>,
         mut visit: impl FnMut(SceneNode<'_>) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
-        for window in self.stacked_windows() {
+        for window in self.scene_windows(output) {
             for closing in self
                 .closing
                 .iter()

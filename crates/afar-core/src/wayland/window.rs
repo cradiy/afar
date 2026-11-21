@@ -355,6 +355,10 @@ impl State {
             self.placement_update = true;
             self.stacking.retain(|id| id != &window.id);
             self.reparent_children(&window.id, window.parent);
+            if !self.pinned_windows.is_empty() {
+                self.pinned_windows.remove(&window.id);
+                self.refresh_stacking_order();
+            }
         }
         self.restore_parent_focus(restore);
     }
@@ -390,6 +394,8 @@ impl State {
             });
         }
         for surface in changed {
+            let id = self.windows[&surface].id.clone();
+            self.inherit_parent_pin(&id);
             self.refresh_minimized_branch(&surface);
             self.refresh_managed_toplevel(&surface);
         }
@@ -496,6 +502,10 @@ impl State {
             self.dismiss_root_popups(&id.surface);
             self.stacking.retain(|entry| entry != &id);
             self.reparent_children(&id, parent);
+            if !self.pinned_windows.is_empty() {
+                self.pinned_windows.remove(&id);
+                self.refresh_stacking_order();
+            }
             if self.focused_window() == Some(&id) {
                 self.cancel_keyboard();
             }
@@ -594,12 +604,14 @@ impl XdgShellHandler for State {
                     .parent = None;
             });
         }
-        self.windows
-            .get_mut(&native.wl_surface().id())
-            .expect("native role is registered")
-            .parent = parent;
-        self.raise_window_branch(&native.wl_surface().id());
-        self.refresh_minimized_branch(&native.wl_surface().id());
+        let window = self.windows.get_mut(&native.wl_surface().id()).unwrap();
+        let id = window.id.clone();
+        if window.parent != parent {
+            window.parent = parent;
+            self.inherit_parent_pin(&id);
+        }
+        self.raise_window_branch(&id.surface);
+        self.refresh_minimized_branch(&id.surface);
         self.refresh_pointer(smithay::backend::input::InputTime::now());
         self.refresh_managed_toplevel(&native.wl_surface().id());
     }

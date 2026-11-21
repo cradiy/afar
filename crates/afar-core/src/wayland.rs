@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt, io,
     os::{
         fd::{AsFd, BorrowedFd},
@@ -45,6 +45,7 @@ use smithay::{
 };
 
 mod activation;
+mod always_on_top;
 mod app_menu;
 pub mod background;
 mod bell;
@@ -352,6 +353,7 @@ impl WaylandServer {
             syncobj,
             seat,
             stacking: Vec::new(),
+            pinned_windows: HashSet::new(),
             seats,
             physical_leds: keyboard.led_state(),
             keyboard,
@@ -660,6 +662,7 @@ struct State {
     seat: smithay::input::Seat<Self>,
     // Back to front; only mapped windows with an accepted placement.
     stacking: Vec<WindowId>,
+    pinned_windows: HashSet<WindowId>,
     seats: SeatState<Self>,
     keyboard: KeyboardHandle<Self>,
     physical_leds: smithay::input::keyboard::LedState,

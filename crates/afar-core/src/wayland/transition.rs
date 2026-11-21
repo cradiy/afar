@@ -582,14 +582,10 @@ impl State {
     pub(super) fn close_window_visual(&mut self, surface: &ObjectId) {
         let animate = self.animate_placements();
         let below = self
-            .stacking
-            .iter()
-            .position(|id| &id.surface == surface)
-            .and_then(|index| {
-                index
-                    .checked_sub(1)
-                    .map(|index| self.stacking[index].clone())
-            });
+            .scene_windows(None)
+            .skip_while(|window| &window.id.surface != surface)
+            .nth(1)
+            .map(|window| window.id.clone());
         for closing in &mut self.closing {
             if closing
                 .below

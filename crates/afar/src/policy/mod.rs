@@ -819,6 +819,11 @@ impl DesktopPolicy {
                         .request_window(server, &target, WindowOperation::SetMode(action))
                         .is_ok_and(|outcome| outcome != OperationOutcome::Unchanged);
                 }
+                Shortcut::SetAlwaysOnTop(enabled) => {
+                    changed |= self
+                        .request_window(server, &target, WindowOperation::SetAlwaysOnTop(enabled))
+                        .is_ok_and(|outcome| outcome != OperationOutcome::Unchanged);
+                }
                 Shortcut::Move(delta) => {
                     changed |= self
                         .move_relative(server, &target, delta)

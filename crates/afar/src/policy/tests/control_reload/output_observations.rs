@@ -127,6 +127,69 @@ fn reconstruct(client: &mut ControlClient, projection: &mut Value) {
 }
 
 #[test]
+fn always_on_top_control_and_bindings_publish_consistent_window_records_and_order() {
+    let mut harness = Harness::new();
+    harness.run(|socket| {
+        let mut client = ControlClient::connect(&socket).unwrap();
+        let kdl = r#"
+            layout { default "floating"; }
+            bindings {
+                bind "Super+F10" { window.set_always_on_top #false; }
+                bind "Super+F9" { window.toggle_always_on_top; }
+            }
+        "#;
+        client
+            .call("config.apply", json!({"kdl":kdl,"persist":false}))
+            .unwrap();
+    });
+    output(&mut harness.owner.server, (800, 600), 1.);
+    let mut native = Client::new(&mut harness.owner.server);
+    let first = native.window(&mut harness.owner.server, (100, 80));
+    let _second = native.window(&mut harness.owner.server, (100, 80));
+    harness
+        .owner
+        .policy
+        .reconcile_windows(&mut harness.owner.server, true);
+    let (mut client, mut projection, target) = harness.run(|socket| {
+        let mut client = ControlClient::connect(&socket).unwrap();
+        let mut projection = client.subscribe().unwrap();
+        let target = projection["windows"][0]["id"].clone();
+        let focused = projection["focused_window"].clone();
+        assert_ne!(focused, target);
+        let mut control = ControlClient::connect(&socket).unwrap();
+        let params =
+            json!({"action":"window.set_always_on_top","target":target,"args":{"enabled":true}});
+        let applied = control.call("command.execute", params.clone()).unwrap();
+        let unchanged = control.call("command.execute", params).unwrap();
+        assert_eq!(applied["outcome"], "applied");
+        assert_eq!(unchanged["outcome"], "unchanged");
+        assert_eq!(applied["revision"], unchanged["revision"]);
+        reconstruct(&mut client, &mut projection);
+        assert_eq!(projection["focused_window"], focused);
+        assert_eq!(projection["windows"][1]["id"], target);
+        assert_eq!(projection["windows"][1]["always_on_top"], true);
+        (client, projection, target)
+    });
+
+    harness.owner.server.set_keyboard_focus(Some(&first.id));
+    for (key, index, enabled) in [(68, 0, false), (67, 1, true)] {
+        chord(
+            &mut harness.owner.server,
+            &mut harness.owner.policy,
+            &[125, key],
+        );
+        assert_eq!(harness.owner.server.keyboard_focus(), Some(&first.id));
+        let target = target.clone();
+        (client, projection) = harness.run(move |_| {
+            reconstruct(&mut client, &mut projection);
+            assert_eq!(projection["windows"][index]["id"], target);
+            assert_eq!(projection["windows"][index]["always_on_top"], enabled);
+            (client, projection)
+        });
+    }
+}
+
+#[test]
 fn output_lifecycle_subscriptions_reconstruct_window_assignment_and_operation_target() {
     let mut harness = Harness::new();
     let mut native = Client::new(&mut harness.owner.server);

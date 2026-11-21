@@ -185,6 +185,8 @@ impl DesktopPolicy {
                     .request_floating(server, &target, None)
                     .map_err(layout_failure);
             }
+            Action::SetAlwaysOnTop { enabled } => WindowOperation::SetAlwaysOnTop(Some(enabled)),
+            Action::ToggleAlwaysOnTop {} => WindowOperation::SetAlwaysOnTop(None),
             Action::Move { dx, dy } => {
                 return self
                     .move_relative(server, &target, (dx, dy).into())

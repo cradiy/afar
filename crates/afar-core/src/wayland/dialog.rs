@@ -43,14 +43,9 @@ impl WaylandServer {
             .iter()
             .filter_map(|id| self.state.modal_parent(&self.state.windows[&id.surface]))
             .collect();
-        self.state
-            .stacking
-            .iter()
-            .rev()
-            .map(|id| &self.state.windows[&id.surface])
-            .filter(move |window| {
-                self.state.keyboard_eligible(window) && !redirects.contains(&window.id)
-            })
+        self.stacked_windows().filter(move |window| {
+            self.state.keyboard_eligible(window) && !redirects.contains(&window.id)
+        })
     }
 }
 

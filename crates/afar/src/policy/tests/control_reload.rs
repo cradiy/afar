@@ -110,7 +110,14 @@ impl Harness {
                                 .unwrap();
                             reply
                         }
-                        _ => panic!("unexpected window command"),
+                        crate::control::Processed::Mutation(result) => {
+                            owner
+                                .observations
+                                .sync(&mut owner.server, &owner.policy, &reload.as_source_ref())
+                                .unwrap();
+                            owner.observations.finish(result)
+                        }
+                        _ => panic!("unexpected application launch"),
                     }
                 })();
                 responder.respond(reply)

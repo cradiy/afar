@@ -603,6 +603,9 @@ impl State {
                 self.restore_normal_record(&root.id(), original);
             }
             self.refresh_managed_toplevel(&root.id());
+            if !self.pinned_windows.is_empty() {
+                self.refresh_stacking_order();
+            }
         }
     }
 

@@ -802,6 +802,7 @@ impl Reader<'_> {
             | "window.toggle_fullscreen"
             | "window.toggle_maximized"
             | "window.toggle_floating"
+            | "window.toggle_always_on_top"
             | "window.begin_move"
             | "window.begin_resize"
             | "layout.center_column"
@@ -817,6 +818,7 @@ impl Reader<'_> {
                     "layout.cycle_width" => window(Shortcut::CycleWidth),
                     "layout.toggle_full_width" => window(Shortcut::ToggleFullWidth),
                     "window.toggle_floating" => window(Shortcut::ToggleFloating),
+                    "window.toggle_always_on_top" => window(Shortcut::SetAlwaysOnTop(None)),
                     "window.toggle_fullscreen" => {
                         window(Shortcut::Mode(WindowModeAction::ToggleFullscreen))
                     }
@@ -836,6 +838,14 @@ impl Reader<'_> {
             "window.set_floating" => {
                 self.shape(node, 0, &["floating"], false)?;
                 window(Shortcut::SetFloating(self.property_bool(node, "floating")?))
+            }
+            "window.set_always_on_top" => {
+                self.shape(node, 1, &[], false)?;
+                let enabled = node
+                    .get(0)
+                    .and_then(KdlValue::as_bool)
+                    .ok_or_else(|| self.error(node, "expected a boolean argument"))?;
+                window(Shortcut::SetAlwaysOnTop(Some(enabled)))
             }
             "window.set_mode" => {
                 self.shape(node, 0, &["mode"], false)?;

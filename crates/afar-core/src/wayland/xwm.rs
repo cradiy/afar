@@ -116,9 +116,9 @@ impl State {
             return;
         }
         let windows: Vec<_> = self
-            .stacking
-            .iter()
-            .filter_map(|id| self.windows[&id.surface].x11().cloned())
+            .scene_windows(None)
+            .rev()
+            .filter_map(|window| window.x11().cloned())
             .collect();
         if let Some(xwm) = self.xwm.as_mut() {
             let result = xwm.update_stacking_order_downwards(windows.iter());
@@ -202,6 +202,7 @@ impl State {
             if self.windows[&id.surface].parent != parent {
                 self.placement_update = true;
                 self.windows.get_mut(&id.surface).unwrap().parent = parent;
+                self.inherit_parent_pin(&id);
                 self.raise_window_branch(&id.surface);
                 self.refresh_minimized_branch(&id.surface);
                 self.refresh_managed_toplevel(&id.surface);

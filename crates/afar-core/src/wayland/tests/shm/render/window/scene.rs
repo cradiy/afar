@@ -206,6 +206,85 @@ fn order(server: &WaylandServer) -> Vec<WindowId> {
 }
 
 #[test]
+fn always_on_top_preserves_focus_and_keeps_dialogs_above_their_parent() {
+    use crate::wayland::{OperationOutcome, WindowOperation};
+
+    let mut server = WaylandServer::new().unwrap();
+    mode::output(&mut server, (20, 16), 1., (0, 0));
+    let mut client = TestClient::connect(&mut server);
+    let parent = Native::new(&client);
+    let dialog = Native::new(&client);
+    let cover = Native::new(&client);
+    let red = solid(&client, (10, 8), RED);
+    let green = solid(&client, (4, 4), GREEN);
+    let blue = solid(&client, (10, 8), BLUE);
+    parent.map(&mut client, &mut server, &red);
+    dialog.top.set_parent(Some(&parent.top));
+    dialog.map(&mut client, &mut server, &green);
+    cover.map(&mut client, &mut server, &blue);
+    let parent_id = parent.id(&server, &client);
+    let dialog_id = dialog.id(&server, &client);
+    let cover_id = cover.id(&server, &client);
+    server.place_window(&parent_id, (1, 1).into());
+    server.place_window(&dialog_id, (3, 3).into());
+    server.place_window(&cover_id, (1, 1).into());
+    server.activate_window(&cover_id);
+    let mut canvas = Canvas::new((20, 16), (0, 0), 1.);
+    assert_eq!(canvas.draw(&server).0[4 * 20 + 4], BLUE);
+
+    assert_eq!(
+        server.execute_window_operation(&dialog_id, WindowOperation::SetAlwaysOnTop(None)),
+        Ok(OperationOutcome::Applied),
+    );
+    assert_eq!(server.keyboard_focus(), Some(&cover_id));
+    assert!(server.window_always_on_top(&parent_id));
+    assert!(server.window_always_on_top(&dialog_id));
+    let hit = |server: &WaylandServer| server.window_under((4.5, 4.5).into()).unwrap().window;
+    assert_eq!(hit(&server), dialog_id);
+    let pixels = canvas.draw(&server).0;
+    assert_eq!(pixels[2 * 20 + 2], RED);
+    assert_eq!(pixels[4 * 20 + 4], GREEN);
+
+    server.set_window_minimized(&parent_id, true);
+    assert_eq!(hit(&server), cover_id);
+    assert!(server.window_always_on_top(&dialog_id));
+    server.set_window_minimized(&parent_id, false);
+    assert_eq!(hit(&server), dialog_id);
+
+    let target = server.window(&parent_id).unwrap().mapping().unwrap();
+    server
+        .arrange_windows(|_| {
+            vec![WindowPlacement::Scrolling {
+                target: target.clone(),
+                geometry: Rectangle::new((1, 1).into(), (10, 8).into()),
+                mode_origin: (1, 1).into(),
+            }]
+        })
+        .unwrap();
+    assert_eq!(hit(&server), cover_id);
+    assert!(server.window_always_on_top(&parent_id));
+    server
+        .arrange_windows(|_| vec![WindowPlacement::RestoreFloating { target }])
+        .unwrap();
+    assert_eq!(hit(&server), dialog_id);
+
+    dialog.top.set_parent(None);
+    client.sync(&mut server);
+    assert!(!server.window_always_on_top(&dialog_id));
+    assert_eq!(hit(&server), parent_id);
+    parent.surface.attach(None, 0, 0);
+    parent.surface.commit();
+    client.sync(&mut server);
+    let serial = parent.initial(&mut client, &mut server);
+    parent.xdg.ack_configure(serial);
+    red.attach(&parent.surface);
+    parent.surface.commit();
+    client.sync(&mut server);
+    server.place_window(&parent_id, (1, 1).into());
+    assert!(!server.window_always_on_top(&parent_id));
+}
+
+#[test]
 fn placement_stacking_damage_and_lifecycle_agree_for_overlapping_clients() {
     let mut server = WaylandServer::new().unwrap();
     let mut first = TestClient::connect(&mut server);

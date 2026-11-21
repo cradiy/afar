@@ -47,6 +47,61 @@ fn mode(client: &mut TestClient, server: &mut WaylandServer, native: &Native, fu
 }
 
 #[test]
+fn foreground_fullscreen_suppresses_always_on_top_only_on_its_output() {
+    use crate::wayland::{OperationOutcome, WindowOperation};
+
+    let mut server = WaylandServer::new().unwrap();
+    let (first, second) = heads(&mut server);
+    let mut client = TestClient::connect(&mut server);
+    let mut fullscreen = None;
+    let red = solid(&client, (10, 8), RED);
+    let blue = solid(&client, (60, 40), BLUE);
+    let mut pins = Vec::new();
+    for (head, location) in [(&first, (-60, 10)), (&second, (10, 10))] {
+        server.state.outputs.focus(head);
+        let pin = Native::new(&client);
+        pin.map(&mut client, &mut server, &red);
+        let pin_id = pin.id(&server, &client);
+        server.place_window(&pin_id, (location.0 + 4, location.1 + 4).into());
+        assert_eq!(
+            server.execute_window_operation(&pin_id, WindowOperation::SetAlwaysOnTop(Some(true))),
+            Ok(OperationOutcome::Applied),
+        );
+        pins.push(pin_id);
+        let cover = Native::new(&client);
+        cover.map(&mut client, &mut server, &blue);
+        server.place_window(&cover.id(&server, &client), location.into());
+        if head == &first {
+            fullscreen = Some(cover);
+        }
+    }
+    let fullscreen = fullscreen.unwrap();
+    let fullscreen_id = fullscreen.id(&server, &client);
+    let mut left = Canvas::new((60, 40), (-60, 10), 1.);
+    let mut right = Canvas::new((120, 80), (10, 10), 2.);
+    let left_pixel = 5 * 60 + 5;
+    let right_pixel = 10 * 120 + 10;
+    assert_eq!(left.render_on(&server, Some(&first)).0[left_pixel], RED);
+    assert_eq!(right.render_on(&server, Some(&second)).0[right_pixel], RED);
+
+    mode(&mut client, &mut server, &fullscreen, true);
+    assert_eq!(left.render_on(&server, Some(&first)).0[left_pixel], BLUE);
+    assert_eq!(right.render_on(&server, Some(&second)).0[right_pixel], RED);
+    assert_eq!(
+        server.window_under((-55., 15.).into()).unwrap().window,
+        fullscreen_id
+    );
+    assert_eq!(
+        server.window_under((15., 15.).into()).unwrap().window,
+        pins[1]
+    );
+    assert!(server.window_always_on_top(&pins[0]));
+
+    mode(&mut client, &mut server, &fullscreen, false);
+    assert_eq!(left.render_on(&server, Some(&first)).0[left_pixel], RED);
+}
+
+#[test]
 fn per_output_fullscreen_and_layers_keep_pixels_input_and_idle_damage_independent_of_focus() {
     let mut server = WaylandServer::new().unwrap();
     let (first, second) = heads(&mut server);

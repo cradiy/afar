@@ -110,6 +110,7 @@ pub(super) enum Shortcut {
     Minimize,
     ToggleFloating,
     SetFloating(bool),
+    SetAlwaysOnTop(Option<bool>),
     Focus(Direction),
     Reorder(Direction),
     Join(afar_control::HorizontalDirection),

@@ -27,6 +27,8 @@ enum Command {
 #[test]
 #[ignore = "requires AFAR_XWAYLAND_EXECUTABLE; run with --test-threads=1"]
 fn installed_x11_pointer_cursor_grabs_and_retirement_share_native_routing() {
+    use crate::wayland::{OperationOutcome, WindowOperation};
+
     let directory = tempfile::tempdir().unwrap();
     let mut server = WaylandServer::new().unwrap();
     server.publish_output(
@@ -214,6 +216,21 @@ fn installed_x11_pointer_cursor_grabs_and_retirement_share_native_routing() {
         let mut source = source.as_source_mut();
         let server = source.server_mut();
         server.place_window(&ids[0], (12, 24).into());
+        server.place_window(&ids[1], (12, 24).into());
+        let hit =
+            |server: &WaylandServer| server.window_under((22.75, 34.25).into()).unwrap().window;
+        assert_eq!(hit(server), ids[1]);
+        assert_eq!(
+            server.execute_window_operation(&ids[0], WindowOperation::SetAlwaysOnTop(Some(true))),
+            Ok(OperationOutcome::Applied)
+        );
+        assert_eq!(hit(server), ids[0]);
+        assert_eq!(server.keyboard_focus(), Some(&native_id));
+        assert_eq!(
+            server.execute_window_operation(&ids[0], WindowOperation::SetAlwaysOnTop(Some(false))),
+            Ok(OperationOutcome::Applied)
+        );
+        assert_eq!(hit(server), ids[1]);
         server.place_window(&ids[1], (70, 24).into());
         let order: Vec<_> = server.stacked_windows().map(|w| w.id().clone()).collect();
         order
