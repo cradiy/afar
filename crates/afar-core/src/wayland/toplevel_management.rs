@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use smithay::{
     backend::renderer::utils::with_renderer_surface_state,
     input::Seat,
@@ -22,6 +24,7 @@ use super::{
 pub(super) struct Management {
     display: DisplayHandle,
     managers: Vec<manager::ZwlrForeignToplevelManagerV1>,
+    pending_updates: Option<HashSet<ObjectId>>,
 }
 
 pub(super) struct Manager;
@@ -71,6 +74,7 @@ impl Management {
         Self {
             display: display.clone(),
             managers: Vec::new(),
+            pending_updates: None,
         }
     }
 }
@@ -260,8 +264,34 @@ impl State {
         .intersection(output.configuration.bounds())
     }
 
+    pub(super) fn batch_managed_toplevel_updates(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> bool,
+    ) -> bool {
+        self.management.pending_updates = Some(HashSet::new());
+        let changed = operation(self);
+        let mut updates = self.management.pending_updates.take().unwrap();
+        let focused = self
+            .focused_window()
+            .map(|window| window.surface.clone())
+            .filter(|surface| updates.remove(surface));
+        // Publish the previous window's deactivation before the new focus.
+        for surface in updates.into_iter().chain(focused) {
+            self.publish_managed_toplevel(&surface);
+        }
+        changed
+    }
+
     pub(super) fn refresh_managed_toplevel(&mut self, surface: &ObjectId) {
         self.observe_surface(surface, super::WindowChange::Full);
+        if let Some(pending) = &mut self.management.pending_updates {
+            pending.insert(surface.clone());
+        } else {
+            self.publish_managed_toplevel(surface);
+        }
+    }
+
+    fn publish_managed_toplevel(&mut self, surface: &ObjectId) {
         let Some(window) = self
             .windows
             .get(surface)

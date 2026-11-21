@@ -128,6 +128,10 @@ fn minimization_preserves_mapping_and_fullscreen_but_retires_visibility_and_old_
         server.keyboard_focus().is_none(),
         "restoring alone does not grant focus"
     );
+    assert_eq!(
+        toplevel_management::snapshot(&handle).states,
+        [TaskState::Fullscreen as u32]
+    );
     for callbacks in stale {
         assert_eq!(
             server.send_frame_callbacks(callbacks, Duration::from_secs(1)),
@@ -145,19 +149,30 @@ fn minimization_preserves_mapping_and_fullscreen_but_retires_visibility_and_old_
     client.sync(&mut server);
     assert!(first.load(Ordering::Relaxed) && late.load(Ordering::Relaxed));
     handle.set_minimized();
+    assert!(server.activate_window(&lower_id));
     tasks.sync(&mut server);
+    let previous = tasks.handles()[0].clone();
+    assert_eq!(
+        toplevel_management::snapshot(&previous).states,
+        [TaskState::Activated as u32]
+    );
+    let before = log.lock().unwrap().snapshots.len();
     handle.activate(tasks.client.probe.seat.as_ref().unwrap());
     tasks.sync(&mut server);
     assert_eq!(server.keyboard_focus(), Some(&id));
     assert!(!server.window(&id).unwrap().is_minimized());
     assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Fullscreen);
-    assert!(
-        !toplevel_management::events(&handle)
-            .lock()
-            .unwrap()
-            .events
-            .contains(&toplevel_management::Event::Closed)
+    assert!(toplevel_management::snapshot(&previous).states.is_empty());
+    let log = log.lock().unwrap();
+    let [restored] = &log.snapshots[before..] else {
+        panic!("activation must publish restored visibility and focus together");
+    };
+    assert_eq!(
+        restored.states,
+        [TaskState::Activated as u32, TaskState::Fullscreen as u32]
     );
+    assert_eq!(restored.outputs, [output.id()]);
+    assert!(!log.events.contains(&toplevel_management::Event::Closed));
 }
 
 #[test]

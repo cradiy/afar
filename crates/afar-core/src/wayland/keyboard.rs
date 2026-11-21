@@ -221,8 +221,15 @@ impl State {
         if self.window(target).is_some_and(|window| {
             window.mapped && window.location.is_some() && window.is_minimized()
         }) {
-            self.set_window_minimized(target, false);
+            return self.batch_managed_toplevel_updates(|state| {
+                state.set_window_minimized(target, false);
+                state.activate_visible_window(target)
+            });
         }
+        self.activate_visible_window(target)
+    }
+
+    fn activate_visible_window(&mut self, target: &WindowId) -> bool {
         let Some(target) = self.keyboard_target(target) else {
             return false;
         };
