@@ -18,7 +18,7 @@ use crate::{
     composition::{OutputCompositor, OutputGeometry},
     wayland::{
         CaptureContent, CaptureRequest, OutputConfiguration, SceneElement, ShmReadback,
-        WaylandServer, WindowCaptureScenes,
+        WaylandServer, WindowCaptureScene, WindowCaptureScenes,
     },
 };
 
@@ -41,7 +41,7 @@ struct Image {
 struct CaptureScene {
     configuration: OutputConfiguration,
     content: CaptureContent,
-    window_elements: Option<Vec<SceneElement<GlesRenderer>>>,
+    window: Option<WindowCaptureScene>,
 }
 /// Cursor pixels imported at a fixed physical origin for one composed frame.
 pub struct CursorCapture {
@@ -193,10 +193,9 @@ impl OutputCapture {
             if capture.images.iter().any(|image| image.content == content) {
                 continue;
             }
-            let window_elements = request
+            let window = request
                 .window()
-                .filter(|_| !request.paint_cursor())
-                .map(|window| windows.take(window));
+                .map(|window| windows.take(window, request.paint_cursor()));
             let result = capture.render_image(
                 server,
                 renderer,
@@ -204,7 +203,7 @@ impl OutputCapture {
                 CaptureScene {
                     configuration,
                     content,
-                    window_elements,
+                    window,
                 },
                 &mut cursor_scene,
                 sync,
@@ -249,14 +248,19 @@ impl OutputCapture {
         let CaptureScene {
             configuration,
             content,
-            window_elements,
+            window,
         } = scene;
-        let (window, paint_cursor) = match &content {
-            CaptureContent::Scene { window, cursor } => (window.as_ref(), *cursor),
-            CaptureContent::Cursor => (None, false),
-        };
+        let paint_cursor = matches!(content, CaptureContent::Scene { cursor: true, .. });
         let cursor_only = matches!(content, CaptureContent::Cursor);
         let whole_scene = window.is_none();
+        let cursor_offset = if cursor_only {
+            let bounds = cursor_scene.image.as_ref().unwrap().bounds;
+            Some((-bounds.loc.x, -bounds.loc.y).into())
+        } else if let Some(window) = &window {
+            window.named_cursor_offset
+        } else {
+            Some((0, 0).into())
+        };
         let elements = if cursor_only {
             std::mem::take(
                 &mut cursor_scene
@@ -265,12 +269,8 @@ impl OutputCapture {
                     .expect("cursor requests use the frame's imported cursor image")
                     .elements,
             )
-        } else if let Some(elements) = window_elements {
-            elements
         } else if let Some(window) = window {
-            server
-                .window_capture_elements(renderer, window, configuration, paint_cursor)
-                .map_err(|error| error.to_string())?
+            window.elements
         } else {
             server
                 .scene_render_elements_with_cursor(
@@ -282,17 +282,7 @@ impl OutputCapture {
                 )
                 .map_err(|error| error.to_string())?
         };
-        let cursor_offset = if cursor_only {
-            let bounds = cursor_scene.image.as_ref().unwrap().bounds;
-            Some((-bounds.loc.x, -bounds.loc.y).into())
-        } else if let Some(window) = window {
-            paint_cursor
-                .then(|| server.window_capture_cursor_offset(window, configuration, &self.output))
-                .flatten()
-        } else {
-            Some((0, 0).into())
-        };
-        let clear = if window.is_some() || cursor_only {
+        let clear = if !whole_scene || cursor_only {
             Color32F::TRANSPARENT
         } else {
             clear

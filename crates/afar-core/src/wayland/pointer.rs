@@ -349,6 +349,9 @@ impl State {
         time: InputTime,
         moved: bool,
     ) {
+        if moved {
+            self.schedule_cursor_captures();
+        }
         self.refresh_drag();
         if self.pointer_drag_active() {
             self.drag_motion(location, time, moved);
@@ -422,6 +425,7 @@ impl State {
     }
 
     pub(super) fn cancel_pointer(&mut self, time: InputTime) {
+        self.schedule_cursor_captures();
         self.move_drop = None;
         self.pointer_trigger = None;
         self.cancel_gesture(time);

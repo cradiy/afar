@@ -31,7 +31,7 @@ fn native_window_capture_waits_for_effective_subsurface_damage() {
     let (first, buffer) = peer.frame(&mut server, &session, &log, (6, 4));
     let mut sample =
         |server: &mut WaylandServer, expected: Option<Rectangle<i32, smithay::utils::Physical>>| {
-            let windows = server.sample_window_captures(&identity, renderer);
+            let windows = server.sample_window_captures(&identity, renderer, None);
             assert_eq!(server.output_capture_pending(&identity), expected.is_some());
             let mut sync = SyncPoint::signaled();
             let capture = OutputCapture::prepare(

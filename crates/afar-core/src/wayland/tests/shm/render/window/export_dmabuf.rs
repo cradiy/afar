@@ -220,7 +220,7 @@ fn prepare(
 ) -> (OutputCapture, SyncPoint) {
     let mut sync = SyncPoint::signaled();
     let capture_output = server.output_identity().unwrap();
-    let windows = server.sample_window_captures(&capture_output, renderer);
+    let windows = server.sample_window_captures(&capture_output, renderer, None);
     let capture = OutputCapture::prepare(
         server,
         &capture_output,

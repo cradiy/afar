@@ -63,17 +63,11 @@ impl ShmReadback<'_> {
         copy_buffer_contents(buffer, self.pixels, self.layout(region))
     }
 
-    pub(super) fn copy_image(
-        self,
-        frame: &Frame,
-        damage: Option<&[Rect]>,
-    ) -> Result<(), BufferCopyError> {
+    pub(super) fn copy_image(self, frame: &Frame, regions: &[Rect]) -> Result<(), BufferCopyError> {
         let buffer = frame.buffer();
-        let Some(regions) = damage
-            .filter(|regions| self.bounds.loc != (0, 0).into() || !regions.contains(&self.bounds))
-        else {
+        if self.bounds.loc == (0, 0).into() && regions.contains(&self.bounds) {
             return self.copy_region(&buffer, self.bounds);
-        };
+        }
         let regions: Vec<_> = regions
             .iter()
             .map(|rect| {

@@ -708,7 +708,7 @@ fn gpu_cursor_capture_isolates_theme_and_subsurface_images_and_keeps_transparenc
             }
             let mut sync = SyncPoint::signaled();
             let capture_output = server.output_identity().unwrap();
-            let windows = server.sample_window_captures(&capture_output, renderer);
+            let windows = server.sample_window_captures(&capture_output, renderer, None);
             let mut capture = OutputCapture::prepare(
                 &mut server,
                 &capture_output,

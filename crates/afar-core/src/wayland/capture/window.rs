@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use smithay::{
     backend::renderer::{
         Color32F,
+        element::utils::{Relocate, RelocateRenderElement},
         gles::{GlesError, GlesRenderer},
     },
     output::WeakOutput,
@@ -10,34 +11,48 @@ use smithay::{
     wayland::image_copy_capture::CaptureFailureReason,
 };
 
-use super::super::{
-    CursorImage, OutputConfiguration, SceneElement, WaylandServer, WindowMapping,
-    appearance::AppearanceRenderer,
-};
+use super::super::{CursorImage, OutputConfiguration, SceneElement, WaylandServer, WindowMapping};
 use super::ImageRequest;
 
+pub(super) type WindowScope = (WindowMapping, bool);
+
 /// Window trees sampled before deciding whether the output needs a frame.
-pub struct WindowCaptureScenes(HashMap<WindowMapping, Sample>);
+pub struct WindowCaptureScenes(HashMap<WindowScope, Sample>);
+
+pub(crate) struct WindowCaptureScene {
+    pub elements: Vec<SceneElement<GlesRenderer>>,
+    pub named_cursor_offset: Option<Point<i32, Physical>>,
+}
 
 struct Sample {
     configuration: OutputConfiguration,
     generation: u64,
-    elements: Result<Vec<SceneElement<GlesRenderer>>, GlesError>,
+    scene: Result<WindowCaptureScene, GlesError>,
 }
 
 impl WindowCaptureScenes {
-    pub(crate) fn take(&mut self, target: &WindowMapping) -> Vec<SceneElement<GlesRenderer>> {
+    pub(crate) fn take(
+        &mut self,
+        target: &WindowMapping,
+        paint_cursor: bool,
+    ) -> WindowCaptureScene {
         self.0
-            .remove(target)
-            .expect("cursor-free captures use the sampled window tree")
-            .elements
+            .remove(&(target.clone(), paint_cursor))
+            .expect("window captures use the sampled window tree")
+            .scene
             .expect("invalid samples already failed their requests")
     }
 }
 
 impl ImageRequest {
-    pub(super) fn window_damage_target(&self) -> Option<&WindowMapping> {
-        self.damage.as_ref().and(self.target.as_ref())
+    pub(super) fn window_scope(&self) -> Option<WindowScope> {
+        self.target
+            .as_ref()
+            .map(|target| (target.clone(), self.paint_cursor))
+    }
+
+    pub(super) fn matches_window_scope(&self, (target, paint_cursor): &WindowScope) -> bool {
+        self.target.as_ref() == Some(target) && self.paint_cursor == *paint_cursor
     }
 }
 
@@ -48,12 +63,14 @@ impl WaylandServer {
         &mut self,
         identity: &WeakOutput,
         renderer: &mut GlesRenderer,
+        named: Option<&SceneElement<GlesRenderer>>,
     ) -> WindowCaptureScenes {
         let mut samples = HashMap::new();
         if !self.state.capture.as_ref().is_some_and(|capture| {
-            capture.pending.iter().any(|request| {
-                request.output == *identity && request.window_damage_target().is_some()
-            })
+            capture
+                .pending
+                .iter()
+                .any(|request| request.output == *identity && request.target.is_some())
         }) {
             return WindowCaptureScenes(samples);
         }
@@ -64,36 +81,51 @@ impl WaylandServer {
             .iter()
             .filter(|request| request.output == *identity)
         {
-            if let Some(target) = request.window_damage_target() {
-                samples.entry(target.clone()).or_insert_with(|| Sample {
+            if let Some(scope) = request.window_scope() {
+                samples.entry(scope).or_insert_with(|| Sample {
                     configuration: request.configuration,
                     generation: request.generation,
-                    elements: self.window_capture_elements(
-                        renderer,
-                        target,
-                        request.configuration,
-                        false,
-                    ),
+                    scene: self.window_capture_scene(renderer, request, identity, named),
                 });
             }
         }
         let capture = self.state.capture.as_mut().unwrap();
-        samples.retain(|target, sample| match &sample.elements {
-            Ok(elements) => {
-                capture.window_damage.observe(
-                    target.clone(),
-                    sample.configuration,
-                    sample.generation,
-                    elements,
-                    Color32F::TRANSPARENT,
-                );
+        samples.retain(|scope, sample| match &sample.scene {
+            Ok(scene) => {
+                let history = &mut capture.window_damage;
+                if let Some((cursor, offset)) = named.zip(scene.named_cursor_offset) {
+                    let elements: Vec<_> = std::iter::once(RelocateRenderElement::from_element(
+                        cursor,
+                        offset,
+                        Relocate::Relative,
+                    ))
+                    .chain(scene.elements.iter().map(|element| {
+                        RelocateRenderElement::from_element(element, (0, 0), Relocate::Relative)
+                    }))
+                    .collect();
+                    history.observe(
+                        scope.clone(),
+                        sample.configuration,
+                        sample.generation,
+                        &elements,
+                        Color32F::TRANSPARENT,
+                    );
+                } else {
+                    history.observe(
+                        scope.clone(),
+                        sample.configuration,
+                        sample.generation,
+                        &scene.elements,
+                        Color32F::TRANSPARENT,
+                    );
+                }
                 true
             }
             Err(error) => {
                 log::warn!("Window capture import failed: {error}");
                 for request in capture
                     .pending
-                    .extract_if(.., |request| request.window_damage_target() == Some(target))
+                    .extract_if(.., |request| request.matches_window_scope(scope))
                 {
                     request.frame.fail(CaptureFailureReason::Unknown);
                 }
@@ -103,31 +135,43 @@ impl WaylandServer {
         WindowCaptureScenes(samples)
     }
 
-    pub(crate) fn window_capture_elements<R: AppearanceRenderer>(
+    fn window_capture_scene(
         &self,
-        renderer: &mut R,
-        target: &WindowMapping,
-        configuration: OutputConfiguration,
-        paint_cursor: bool,
-    ) -> Result<Vec<SceneElement<R>>, R::Error>
-    where
-        R::TextureId: Clone + 'static,
-    {
+        renderer: &mut GlesRenderer,
+        request: &ImageRequest,
+        identity: &WeakOutput,
+        named: Option<&SceneElement<GlesRenderer>>,
+    ) -> Result<WindowCaptureScene, GlesError> {
+        let target = request.target.as_ref().expect("window sample has a target");
+        let configuration = request.configuration;
         let mut elements = Vec::new();
-        if paint_cursor
-            && let CursorImage::Surface { surface, hotspot } = self.cursor_image()
+        let mut named_cursor_offset = None;
+        if request.paint_cursor
             && let Some(position) = self.window_capture_cursor(target, configuration)
         {
-            elements.extend(
-                self.surface_tree_render_elements(
-                    surface,
-                    renderer,
-                    (position - *hotspot).to_physical(configuration.scale),
-                    configuration.scale.into(),
-                )?
-                .into_iter()
-                .map(SceneElement::Surface),
-            );
+            if let CursorImage::Surface { surface, hotspot } = self.cursor_image() {
+                elements.extend(
+                    self.surface_tree_render_elements(
+                        surface,
+                        renderer,
+                        (position - *hotspot).to_physical(configuration.scale),
+                        configuration.scale.into(),
+                    )?
+                    .into_iter()
+                    .map(SceneElement::CursorSurface),
+                );
+            } else if named.is_some() {
+                let output = self
+                    .state
+                    .readback_configuration(identity)
+                    .expect("window capture has an output");
+                let original = self.cursor_position().unwrap() - output.location.to_f64();
+                named_cursor_offset = Some(
+                    (position - original)
+                        .to_physical(configuration.scale)
+                        .to_i32_round(),
+                );
+            }
         }
         let location = Point::<f64, Logical>::from((
             -f64::from(configuration.location.x),
@@ -144,7 +188,10 @@ impl WaylandServer {
             .into_iter()
             .map(SceneElement::Surface),
         );
-        Ok(elements)
+        Ok(WindowCaptureScene {
+            elements,
+            named_cursor_offset,
+        })
     }
 
     fn window_capture_cursor(
@@ -160,25 +207,5 @@ impl WaylandServer {
         let window = self.window(target.id())?;
         let transform = self.state.surface_transform(window.surface())?;
         Some(transform.local(position) - configuration.location.to_f64())
-    }
-
-    pub(crate) fn window_capture_cursor_offset(
-        &self,
-        target: &WindowMapping,
-        configuration: OutputConfiguration,
-        identity: &smithay::output::WeakOutput,
-    ) -> Option<Point<i32, Physical>> {
-        let local = self.window_capture_cursor(target, configuration)?;
-        let original = self.cursor_position()?
-            - self
-                .state
-                .readback_configuration(identity)?
-                .location
-                .to_f64();
-        Some(
-            (local - original)
-                .to_physical(configuration.scale)
-                .to_i32_round(),
-        )
     }
 }

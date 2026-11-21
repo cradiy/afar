@@ -547,6 +547,9 @@ impl Session {
                 self.policy.reconcile_windows(server, self.host_focused);
             }
             self.apply_cursor(server);
+            if server.take_output_update() {
+                self.redraw();
+            }
             if let Err(error) = server.flush() {
                 self.fail(error.into());
                 return;
@@ -643,7 +646,8 @@ impl Session {
         } else {
             server.update_capture_damage(&identity, &elements, clear);
         }
-        let window_captures = server.sample_window_captures(&identity, self.output.renderer());
+        let window_captures =
+            server.sample_window_captures(&identity, self.output.renderer(), cursor.as_ref());
         server.flush()?;
         if server.output_capture_pending(&identity) {
             self.output.invalidate();

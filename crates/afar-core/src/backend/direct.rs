@@ -325,8 +325,8 @@ impl DirectOutput {
         if let Some(identity) = identity {
             server.update_capture_damage(identity, &elements, clear);
         }
-        let window_captures =
-            identity.map(|identity| server.sample_window_captures(identity, graphics.renderer()));
+        let window_captures = identity
+            .map(|identity| server.sample_window_captures(identity, graphics.renderer(), pointer));
         if identity.is_some_and(|identity| server.output_capture_pending(identity)) {
             self.output.invalidate();
         }

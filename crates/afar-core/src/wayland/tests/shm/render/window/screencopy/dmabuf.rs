@@ -236,7 +236,7 @@ pub(super) fn prepare(
 ) -> (OutputCapture, SyncPoint) {
     let mut sync = SyncPoint::signaled();
     let capture_output = server.output_identity().unwrap();
-    let windows = server.sample_window_captures(&capture_output, renderer);
+    let windows = server.sample_window_captures(&capture_output, renderer, None);
     let capture = OutputCapture::prepare(
         server,
         &capture_output,
@@ -618,7 +618,6 @@ fn native_toplevel_capture_places_named_and_client_cursors_in_window_coordinates
         Kind,
         memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
     };
-    use std::os::unix::fs::FileExt;
     let (mut graphics, _allocator) = allocator();
     let renderer = graphics.renderer();
     for client_cursor in [false, true] {
@@ -643,18 +642,6 @@ fn native_toplevel_capture_places_named_and_client_cursors_in_window_coordinates
             1,
             Transform::Normal,
             None,
-        );
-        let named = SceneElement::Cursor(
-            MemoryRenderBufferRenderElement::from_buffer(
-                renderer,
-                (2., 2.),
-                &memory,
-                None,
-                None,
-                None,
-                Kind::Cursor,
-            )
-            .unwrap(),
         );
         let surface = app.create_surface();
         let cursor_image = app.buffer(1, 1, wl_shm::Format::Argb8888);
@@ -685,7 +672,7 @@ fn native_toplevel_capture_places_named_and_client_cursors_in_window_coordinates
             (),
         );
         let log = ExtLog::default();
-        let mut buffers = Vec::new();
+        let mut captures = Vec::new();
         for options in [images::Options::empty(), images::Options::PaintCursors] {
             let session = globals.manager.as_ref().unwrap().create_session(
                 &source,
@@ -698,49 +685,116 @@ fn native_toplevel_capture_places_named_and_client_cursors_in_window_coordinates
             frame.attach_buffer(&buffer.proxy);
             frame.damage_buffer(0, 0, 4, 2);
             frame.capture();
-            buffers.push(buffer);
+            captures.push((session, frame, buffer));
         }
         drop(globals);
         peer.sync(&mut server);
-        let mut sync = SyncPoint::signaled();
         let capture_output = server.output_identity().unwrap();
-        let windows = server.sample_window_captures(&capture_output, renderer);
-        let mut capture = OutputCapture::prepare(
-            &mut server,
-            &capture_output,
-            renderer,
-            Color32F::new(0., 0., 0., 1.),
-            windows,
-            crate::backend::CursorScene {
-                named: (!client_cursor).then_some(&named),
-                tablets: &[],
-                image: None,
-            },
-            &mut sync,
-        )
-        .unwrap();
-        sync.wait().unwrap();
-        capture.gpu_ready();
-        assert!(
-            capture
-                .completed(&mut server, renderer, Duration::from_secs(10))
-                .is_none()
-        );
+        let mut sample = |server: &mut WaylandServer,
+                          location: (f64, f64),
+                          regions: &[Rectangle<_, _>]| {
+            let named = (!client_cursor).then(|| {
+                SceneElement::Cursor(
+                    MemoryRenderBufferRenderElement::from_buffer(
+                        renderer,
+                        location,
+                        &memory,
+                        None,
+                        None,
+                        None,
+                        Kind::Cursor,
+                    )
+                    .unwrap(),
+                )
+            });
+            let windows = server.sample_window_captures(&capture_output, renderer, named.as_ref());
+            let mut sync = SyncPoint::signaled();
+            let capture = OutputCapture::prepare(
+                server,
+                &capture_output,
+                renderer,
+                Color32F::BLACK,
+                windows,
+                crate::backend::CursorScene {
+                    named: named.as_ref(),
+                    tablets: &[],
+                    image: None,
+                },
+                &mut sync,
+            );
+            if regions.is_empty() {
+                assert!(
+                    capture.is_none(),
+                    "stationary cursor should not submit a capture"
+                );
+            } else {
+                let mut capture = capture.unwrap();
+                assert_eq!(capture.shm_readback_regions().collect::<Vec<_>>(), regions);
+                sync.wait().unwrap();
+                capture.gpu_ready();
+                assert!(
+                    capture
+                        .completed(server, renderer, Duration::from_secs(10))
+                        .is_none()
+                );
+            }
+        };
+        let full = Rectangle::from_size((4, 2).into());
+        sample(&mut server, (2., 2.), &[full; 2]);
         peer.sync(&mut server);
-        for (index, buffer) in buffers.iter().enumerate() {
-            let mut actual = [0; 32];
-            buffer.file.read_exact_at(&mut actual, 0).unwrap();
+        let mut pending = Vec::new();
+        for (index, (session, frame, buffer)) in captures.iter().enumerate() {
             let mut expected = [0xffff0000u32; 8];
             if index == 1 {
                 expected[5] = 0xffffff00;
             }
             assert_eq!(
-                actual.as_slice(),
+                bytes(buffer),
                 expected.map(u32::to_ne_bytes).concat(),
                 "client cursor={client_cursor}, paint={index}"
             );
+            frame.destroy();
+            let next = session.create_frame(&peer.queue.handle(), log.clone());
+            next.attach_buffer(&buffer.proxy);
+            next.capture();
+            pending.push(next);
         }
+        peer.sync(&mut server);
+        sample(&mut server, (2., 2.), &[]);
+        server.take_output_update();
+        server.pointer_motion((33., 22.).into(), smithay::backend::input::InputTime::now());
+        assert!(server.take_output_update());
+        sample(
+            &mut server,
+            (3., 2.),
+            &[Rectangle::new((1, 1).into(), (2, 1).into())],
+        );
+        peer.sync(&mut server);
+        let red_pixels = [0xffff0000u32; 8];
+        let mut moved = red_pixels;
+        moved[6] = 0xffffff00;
+        assert_eq!(bytes(&captures[1].2), moved.map(u32::to_ne_bytes).concat());
+        assert_eq!(
+            bytes(&captures[0].2),
+            red_pixels.map(u32::to_ne_bytes).concat()
+        );
+        assert_eq!(log.lock().unwrap().ready, 3);
+
+        pending[1].destroy();
+        let after_leave = captures[1]
+            .0
+            .create_frame(&peer.queue.handle(), log.clone());
+        after_leave.attach_buffer(&captures[1].2.proxy);
+        after_leave.capture();
+        peer.sync(&mut server);
+        server.pointer_motion((37., 24.).into(), smithay::backend::input::InputTime::now());
+        sample(&mut server, (7., 4.), &[full]);
+        peer.sync(&mut server);
+        assert_eq!(
+            bytes(&captures[1].2),
+            red_pixels.map(u32::to_ne_bytes).concat()
+        );
         let log = log.lock().unwrap();
-        assert_eq!((log.ready, log.failed), (2, 0));
+        assert_eq!((log.ready, log.failed), (4, 0));
     }
 }

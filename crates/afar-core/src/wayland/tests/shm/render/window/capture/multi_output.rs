@@ -38,7 +38,7 @@ fn capture_outputs_render_the_requested_scene_at_its_own_scale_and_origin() {
     for (identity, opposite) in [(&first, &second), (&second, &first)] {
         server.state.outputs.focus(opposite);
         let mut sync = SyncPoint::signaled();
-        let windows = server.sample_window_captures(identity, renderer);
+        let windows = server.sample_window_captures(identity, renderer, None);
         let mut capture = OutputCapture::prepare(
             &mut server,
             identity,

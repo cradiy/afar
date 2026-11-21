@@ -101,7 +101,7 @@ impl Server {
                     .unwrap();
                 let clear = Color32F::new(0., 0., 0., 1.);
                 server.update_capture_damage(&capture_output, &elements, clear);
-                let windows = server.sample_window_captures(&capture_output, renderer);
+                let windows = server.sample_window_captures(&capture_output, renderer, None);
                 if server.output_capture_pending(&capture_output) {
                     let mut sync = SyncPoint::signaled();
                     let mut capture = OutputCapture::prepare(

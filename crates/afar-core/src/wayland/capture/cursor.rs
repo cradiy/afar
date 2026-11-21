@@ -318,6 +318,10 @@ impl WaylandServer {
             .is_some_and(|export| export.paint_cursor(identity))
             || self.state.capture.as_ref().is_some_and(|capture| {
                 capture.cursors.active(&self.state, identity)
+                    || capture
+                        .pending
+                        .iter()
+                        .any(|request| request.paint_cursor && request.output == *identity)
                     || capture.sessions.iter().any(|entry| {
                         entry.session.draw_cursor()
                             && super::source_output(&entry.session.source(), &self.state.windows)
