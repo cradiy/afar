@@ -63,6 +63,7 @@ fn offscreen_scrolling_resumes_before_commit_and_old_ack_cannot_restore_suspensi
 fn outgoing_animation_stays_awake_and_incoming_placement_resumes_without_waiting_for_new_pixels() {
     let mut server = WaylandServer::new().unwrap();
     server.publish_output(OutputDescription::nested(), configuration());
+    let output = server.output_identity().unwrap();
     let mut client = TestClient::connect(&mut server);
     let (native, id, _image) = app(&mut client, &mut server);
     server.enable_motion();
@@ -84,13 +85,24 @@ fn outgoing_animation_stays_awake_and_incoming_placement_resumes_without_waiting
     client.request_frame(&native.surface, 1, &frames);
     native.surface.commit();
     client.sync(&mut server);
-    canvas.draw_frame(&mut server);
+    let (_, _, states) = canvas.render_on(&server, Some(&output));
+    assert!(
+        server
+            .capture_scene_frame_callbacks(Some(&output), &states)
+            .is_empty()
+    );
     client.sync(&mut server);
     assert!(frames.lock().unwrap().is_empty());
     server.advance_motion(start + Duration::from_secs(4));
-    assert_eq!(canvas.draw_frame(&mut server)[0], 0xffff0000);
+    // The client is waiting on its outstanding callback and makes no commit
+    // as the compositor moves its last buffer back onto the display.
+    let (pixels, _, states) = canvas.render_on(&server, Some(&output));
+    assert_eq!(pixels[0], 0xffff0000);
+    for callbacks in server.capture_scene_frame_callbacks(Some(&output), &states) {
+        server.send_frame_callbacks(callbacks, Duration::from_millis(50));
+    }
     client.sync(&mut server);
-    assert_eq!(frames.lock().unwrap().len(), 1);
+    assert_eq!(*frames.lock().unwrap(), [(1, 50)]);
     assert_suspended(&native, false);
     assert!(!canvas.draw(&server).1);
     scroll(&mut server, &id, 20);

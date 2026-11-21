@@ -157,6 +157,12 @@ pub(super) struct SceneOutput {
 }
 
 impl SceneOutput {
+    pub(super) fn contains_tree_surface(&self, root: &ObjectId, surface: &ObjectId) -> bool {
+        self.trees
+            .get(root)
+            .is_some_and(|tree| tree.contains_key(surface))
+    }
+
     pub(super) fn readback_configuration(&self) -> Option<OutputConfiguration> {
         if !self.power.enabled() {
             return None;
@@ -611,12 +617,9 @@ impl State {
             root = parent;
         }
         let root = root.id();
-        self.outputs.iter().filter(move |output| {
-            output
-                .trees
-                .get(&root)
-                .is_some_and(|tree| tree.contains_key(&id))
-        })
+        self.outputs
+            .iter()
+            .filter(move |output| output.contains_tree_surface(&root, &id))
     }
 
     pub(super) fn window_output(&self, window: &super::Window) -> Option<&SceneOutput> {

@@ -17,7 +17,9 @@ use smithay::{
     },
 };
 
-use super::{CursorImage, ObjectId, PopupId, WaylandServer, WindowId, WlSurface};
+use super::{
+    CursorImage, ObjectId, PopupId, WaylandServer, WindowId, WlSurface, output::SceneOutput,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum FrameOwner {
@@ -57,28 +59,18 @@ impl WaylandServer {
                 let Some(current) = self.state.outputs.get(identity) else {
                     return Vec::new();
                 };
-                Some((identity.clone(), current.frame_generation))
+                Some((identity, current))
             }
             None => None,
         };
         let mut callbacks = Vec::new();
         let mut capture = |surface: &WlSurface| {
-            let mut requests = self.capture_frame_callbacks(&surface.id(), visibility);
-            if let Some((identity, generation)) = &output {
-                requests.boundaries.retain(|(id, _)| {
-                    self.surface(id).is_some_and(|surface| {
-                        self.state
-                            .surface_outputs(surface)
-                            .any(|output| output.output == *identity)
-                    })
-                });
-                requests.output = Some((identity.clone(), *generation));
-            }
+            let requests = self.capture_tree_frame_callbacks(Some(surface), visibility, output);
             if !requests.boundaries.is_empty() {
                 callbacks.push(requests);
             }
         };
-        self.for_each_scene_root(output.as_ref().map(|(identity, _)| identity), &mut capture);
+        self.for_each_scene_root(output.map(|(identity, _)| identity), &mut capture);
         callbacks
     }
 
@@ -115,18 +107,28 @@ impl WaylandServer {
         root: &ObjectId,
         visibility: &RenderElementStates,
     ) -> FrameCallbacks {
+        self.capture_tree_frame_callbacks(self.surface(root), visibility, None)
+    }
+
+    fn capture_tree_frame_callbacks(
+        &self,
+        root: Option<&WlSurface>,
+        visibility: &RenderElementStates,
+        output: Option<(&WeakOutput, &SceneOutput)>,
+    ) -> FrameCallbacks {
         let mut callbacks = FrameCallbacks {
             owner: FrameOwner::Unmanaged,
-            output: None,
+            output: output.map(|(identity, output)| (identity.clone(), output.frame_generation)),
             boundaries: Vec::new(),
         };
-        let Some(root) = self.surface(root) else {
+        let Some(root) = root else {
             return callbacks;
         };
         let Some(owner) = frame_owner(self, root) else {
             return callbacks;
         };
         callbacks.owner = owner;
+        let root_id = root.id();
         with_surface_tree_downward(
             root,
             (),
@@ -138,14 +140,9 @@ impl WaylandServer {
                 }
             },
             |surface, states, _| {
-                if !mapped(states)
-                    || (!visibility.element_was_presented(Id::from_wayland_resource(surface))
-                        && !self.state.dmabuf.unavailable(states))
-                {
+                if !mapped(states) {
                     return;
                 }
-                // An unavailable old GPU buffer has no presented pixels, but
-                // still needs pacing so a client can submit a replacement.
                 if let Some(last) = states
                     .cached_state
                     .get::<SurfaceAttributes>()
@@ -153,7 +150,21 @@ impl WaylandServer {
                     .frame_callbacks
                     .last()
                 {
-                    callbacks.boundaries.push((surface.id(), last.id()));
+                    let id = surface.id();
+                    // The composed scene reflects placement motion even when
+                    // the surface's output membership still reflects an older position.
+                    let presented =
+                        visibility.element_was_presented(Id::from_wayland_resource(surface));
+                    // Pace unavailable old GPU buffers on a member output so
+                    // the client can submit a replacement.
+                    if presented
+                        || (self.state.dmabuf.unavailable(states)
+                            && output.is_none_or(|(_, output)| {
+                                output.contains_tree_surface(&root_id, &id)
+                            }))
+                    {
+                        callbacks.boundaries.push((id, last.id()));
+                    }
                 }
             },
             |_, _, _| true,
