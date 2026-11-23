@@ -301,6 +301,79 @@ fn panel_can_transfer_activation_from_its_own_click_or_tap_without_keyboard_focu
 }
 
 #[test]
+fn launcher_activation_waits_until_the_layer_releases_exclusive_keyboard_focus() {
+    use super::layer as shell;
+    use crate::wayland::{OperationOutcome, WindowOperation};
+    use wayland_protocols_wlr::layer_shell::v1::client::{
+        zwlr_layer_shell_v1::Layer,
+        zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity},
+    };
+
+    for destroy in [false, true] {
+        let mut server = server();
+        let mut previous = App::new(&mut server, Some((0, 12)));
+        previous.focus(&mut server);
+        let mut shell = shell::Shell::new(&mut server);
+        let manager = bind_manager(&mut shell.client, &mut server);
+        let launcher = shell.layer(
+            Layer::Overlay,
+            (80, 6),
+            Anchor::Top | Anchor::Left | Anchor::Right,
+            0,
+            KeyboardInteractivity::Exclusive,
+        );
+        let _image = launcher.map(&mut shell, &mut server, (80, 6), 0xffdddddd);
+        let (_keyboard, keys) = keyboard::bind(&mut shell.client, &mut server);
+        keyboard::key(&mut server, 28, KeyState::Pressed, 1);
+        keyboard::key(&mut server, 28, KeyState::Released, 2);
+        shell.client.sync(&mut server);
+        let serial = keyboard::take(&keys)
+            .into_iter()
+            .rev()
+            .find_map(|event| match event {
+                keyboard::Event::Key(_, _, serial, _) => Some(serial),
+                _ => None,
+            })
+            .unwrap();
+        let token = request_token(
+            &mut shell.client,
+            &mut server,
+            &manager,
+            Some(&launcher.surface),
+            Some(serial),
+        );
+        let mut target = App::new(&mut server, Some((16, 12)));
+        target.activate(&mut server, &token);
+        assert!(server.take_placement_update());
+        assert!(server.has_keyboard_focus());
+        assert!(server.keyboard_focus().is_none());
+        assert!(
+            server.take_activation_request().is_none(),
+            "activation must wait for the launcher to release exclusivity"
+        );
+
+        if destroy {
+            launcher.role.destroy();
+        } else {
+            launcher
+                .role
+                .set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
+            launcher.surface.commit();
+        }
+        shell.client.sync(&mut server);
+        assert!(server.take_placement_update(), "handoff must wake policy");
+        let id = server.take_activation_request().unwrap();
+        assert_eq!(id, target.id);
+        assert_eq!(
+            server.execute_window_operation(&id, WindowOperation::Focus),
+            Ok(OperationOutcome::Applied)
+        );
+        assert_eq!(server.keyboard_focus(), Some(&id));
+        assert!(server.take_activation_request().is_none());
+    }
+}
+
+#[test]
 fn activation_waits_for_mapping_and_grabs_without_surviving_target_unmap() {
     let mut server = server();
     let mut a = App::new(&mut server, Some((0, 0)));

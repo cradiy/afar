@@ -45,6 +45,10 @@ impl Activation {
         self.pending = None;
     }
 
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn forget_target(&mut self, target: &WindowId) {
         if self
             .pending
@@ -58,7 +62,8 @@ impl Activation {
 
 impl WaylandServer {
     /// Takes the latest authorized native activation once its captured role is
-    /// mapped and placed. Pointer, popup and touch grabs defer it until release.
+    /// mapped and placed. An exclusive layer or a pointer, popup or touch grab
+    /// defers the handoff.
     /// The owner applies the returned target through its shared focus command.
     pub fn take_activation_request(&mut self) -> Option<WindowId> {
         let pending = self.state.activation.pending.as_ref()?;
@@ -74,6 +79,7 @@ impl WaylandServer {
         let window = window.unwrap();
         if !window.is_mapped()
             || window.location().is_none()
+            || self.state.exclusive_layer().is_some()
             || self.pointer_grabbed()
             || self.touch_grabbed()
         {

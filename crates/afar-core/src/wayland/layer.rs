@@ -361,6 +361,9 @@ impl State {
             self.refresh_root_popups(&root.id());
         }
         self.refresh_layer_focus();
+        if self.activation.has_pending() && self.exclusive_layer().is_none() {
+            self.placement_update = true;
+        }
         self.refresh_input_popup();
         self.refresh_pointer(InputTime::now());
         self.output_update = true;
