@@ -1,28 +1,47 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, io};
 
-use afar_core::wayland::{WaylandServer, WindowId};
+use afar_control::{Failure, Publisher, Reply, Request, json};
+use afar_core::wayland::{WaylandServer, Window, WindowId, WindowMapping, WindowOperation};
+use smithay::output::WeakOutput;
 
-use crate::commands::{self, Command, Shortcuts};
+use crate::commands::Shortcuts;
 
 #[derive(Default)]
 pub(super) struct Switching {
-    recent: Vec<WindowId>,
+    recent: Vec<WindowMapping>,
     active: Option<Session>,
-    restore: HashSet<WindowId>,
+    next_id: u64,
+    presenter: Option<u64>,
+    published: Option<(u64, u64, u64)>,
 }
 
 struct Session {
-    origin: Option<WindowId>,
-    selected: Option<WindowId>,
-    targets: Vec<WindowId>,
-    index: Option<usize>,
-    restored: HashSet<WindowId>,
+    id: u64,
+    revision: u64,
+    origin: Option<WindowMapping>,
+    output: WeakOutput,
+    targets: Vec<WindowMapping>,
+    index: usize,
+    presenter: Option<u64>,
 }
 
-fn available(server: &WaylandServer, id: &WindowId) -> bool {
+fn candidate(server: &WaylandServer, id: &WindowId) -> Option<WindowMapping> {
+    server.window_switcher_target(id)?.mapping()
+}
+
+fn admitted(server: &WaylandServer) -> bool {
+    server.input_active()
+        && !server.session_locked()
+        && !server.window_interacting()
+        && !server.pointer_grabbed()
+        && !server.touch_grabbed()
+        && (server.keyboard_focus().is_some() || !server.has_keyboard_focus())
+}
+
+fn current_focus(server: &WaylandServer) -> Option<WindowMapping> {
     server
-        .window(id)
-        .is_some_and(|window| window.is_mapped() && window.location().is_some())
+        .keyboard_focus()
+        .and_then(|id| server.window(id)?.mapping())
 }
 
 pub(super) fn in_branch(
@@ -35,7 +54,7 @@ pub(super) fn in_branch(
         if id == ancestor {
             return true;
         }
-        current = server.window(id).and_then(|window| window.parent());
+        current = server.window(id).and_then(Window::parent);
     }
     false
 }
@@ -45,76 +64,125 @@ impl Switching {
         self.active.is_some()
     }
 
-    pub fn prune(&mut self, server: &WaylandServer) {
-        self.recent.retain(|id| available(server, id));
+    pub(super) fn selected(&self) -> Option<&WindowMapping> {
+        self.active
+            .as_ref()
+            .map(|session| &session.targets[session.index])
+    }
+
+    fn prune(&mut self, server: &WaylandServer) {
+        self.recent.retain(|mapping| {
+            server
+                .window(mapping.id())
+                .is_some_and(|window| window.matches_mapping(mapping))
+        });
+    }
+
+    pub fn reconcile(&mut self, server: &mut WaylandServer, shortcuts: &Shortcuts) {
+        self.prune(server);
+        if let Some(session) = &mut self.active {
+            let selected = session.targets[session.index].clone();
+            let count = session.targets.len();
+            session.targets.retain(|mapping| {
+                server
+                    .window_switcher_target(mapping.id())
+                    .is_some_and(|window| window.matches_mapping(mapping))
+            });
+            if session.targets.len() != count {
+                let Some(index) = session.targets.iter().position(|id| *id == selected) else {
+                    self.cancel(server, shortcuts);
+                    return;
+                };
+                session.index = index;
+                if session.targets.len() == 1 && session.origin.as_ref() == Some(&selected) {
+                    self.cancel(server, shortcuts);
+                    return;
+                }
+                session.revision += 1;
+                self.present(server);
+            }
+        }
+        self.refresh(server, shortcuts);
     }
 
     fn record(&mut self, server: &WaylandServer) {
-        if let Some(focused) = server.keyboard_focus()
-            && self.recent.first() != Some(focused)
+        if let Some(focused) = current_focus(server)
+            && self.recent.first() != Some(&focused)
         {
-            self.recent.retain(|id| id != focused);
-            self.recent.insert(0, focused.clone());
+            self.recent.retain(|id| id != &focused);
+            self.recent.insert(0, focused);
         }
     }
 
-    fn finish(&mut self, server: &mut WaylandServer, shortcuts: &Shortcuts) -> bool {
-        if let Some(session) = self.active.take() {
-            for id in session.restored {
-                if !in_branch(server, server.keyboard_focus(), &id) {
-                    self.restore.insert(id);
-                }
+    fn present(&self, server: &mut WaylandServer) {
+        match &self.active {
+            Some(session) if session.presenter.is_none() => {
+                server.show_window_switcher(&session.output, &session.targets, session.index);
+            }
+            _ => {
+                server.hide_window_switcher();
             }
         }
-        shortcuts.set_switching(false);
-        self.record(server);
-        self.restore_minimization(server)
-    }
-
-    fn restore_minimization(&mut self, server: &mut WaylandServer) -> bool {
-        if server.session_locked() {
-            return false;
-        }
-        let mut changed = false;
-        // A paused seat can reject restoration. Keep only these bounded,
-        // concrete window identities until the next owner lifecycle callback.
-        self.restore.retain(|id| {
-            if !available(server, id) || server.window(id).unwrap().is_minimized_independently() {
-                return false;
-            }
-            let applied = commands::execute(server, Command::SetMinimized(id.clone(), true));
-            changed |= applied;
-            !applied
-        });
-        changed
     }
 
     pub fn refresh(&mut self, server: &mut WaylandServer, shortcuts: &Shortcuts) -> bool {
-        if self.active.as_ref().is_some_and(|session| {
-            (!shortcuts.has_pending() && !shortcuts.switch_held(server))
-                || server.session_locked()
-                || server.window_interacting()
-                || server.output_work_area().is_none()
-                || server.keyboard_focus() != session.selected.as_ref()
-        }) {
-            return self.finish(server, shortcuts);
-        }
-        if self.active.is_none() {
+        let pressed = server.take_window_switcher_press();
+        let Some(session) = &mut self.active else {
             self.record(server);
+            return false;
+        };
+        if !admitted(server)
+            || current_focus(server) != session.origin
+            || !server
+                .outputs()
+                .any(|(output, _)| output.downgrade() == session.output)
+        {
+            return self.cancel(server, shortcuts);
         }
-        self.restore_minimization(server)
+
+        if let Some(target) = pressed {
+            return self
+                .confirm(server, shortcuts, Some(&target))
+                .unwrap_or(false);
+        }
+        if !shortcuts.has_pending() && !shortcuts.switch_held(server) {
+            return self
+                .confirm(server, shortcuts, None)
+                .unwrap_or_else(|_| self.cancel(server, shortcuts));
+        }
+        false
     }
 
     pub fn cancel(&mut self, server: &mut WaylandServer, shortcuts: &Shortcuts) -> bool {
-        let Some(session) = &self.active else {
+        if self.active.take().is_none() {
             return false;
-        };
-        let changed = if let Some(origin) = &session.origin {
-            commands::execute(server, Command::Focus(origin.clone()))
-        } else {
-            commands::execute(server, Command::ClearFocus)
-        };
-        self.finish(server, shortcuts) || changed
+        }
+        shortcuts.set_switching(false);
+        self.present(server);
+        self.record(server);
+        true
+    }
+
+    fn confirm(
+        &mut self,
+        server: &mut WaylandServer,
+        shortcuts: &Shortcuts,
+        target: Option<&WindowMapping>,
+    ) -> Result<bool, Failure> {
+        let session = self.active.as_ref().ok_or_else(stale)?;
+        let target = target.or_else(|| self.selected()).ok_or_else(stale)?;
+        if !session.targets.contains(target)
+            || candidate(server, target.id()).as_ref() != Some(target)
+            || !admitted(server)
+        {
+            return Err(stale());
+        }
+        if session.origin.as_ref() != Some(target) {
+            server
+                .execute_window_operation(target.id(), WindowOperation::Focus)
+                .map_err(|_| stale())?;
+        }
+        Ok(self.cancel(server, shortcuts))
     }
 
     pub fn step(
@@ -124,89 +192,218 @@ impl Switching {
         previous: bool,
         shortcuts: &Shortcuts,
     ) -> bool {
-        // X11 focus handoff can deliver several admitted keys before the owner
-        // drains commands. Their captured focus can be an earlier live choice
-        // in this same switch, while the switch still owns the current focus.
-        let owned = self.active.as_ref().is_some_and(|session| {
-            server.keyboard_focus() == session.selected.as_ref()
-                && origin.as_ref().map_or(session.origin.is_none(), |id| {
-                    available(server, id) && session.targets.contains(id)
-                })
-        });
-        if (server.keyboard_focus() != origin.as_ref() && !owned)
-            || server.window_interacting()
-            || server.session_locked()
-            || server.output_work_area().is_none()
-        {
+        if !admitted(server) || server.keyboard_focus() != origin.as_ref() {
             return false;
         }
-        if self.active.is_none() {
-            self.recent.retain(|id| available(server, id));
-            let mut targets = self.recent.clone();
-            let mut resolved: HashSet<_> = targets.iter().cloned().collect();
-            for window in server.stacked_windows() {
-                if resolved.insert(window.id().clone()) {
-                    targets.push(window.id().clone());
-                }
+        if let Some(session) = &mut self.active {
+            let count = session.targets.len();
+            if count == 1 {
+                return false;
             }
-            resolved.clear();
-            targets.retain(|id| {
-                available(server, id)
-                    && resolved.insert(
-                        server
-                            .keyboard_focus_target(id)
-                            .unwrap_or_else(|| id.clone()),
-                    )
-            });
-            let index = targets.iter().position(|id| Some(id) == origin.as_ref());
+            session.index = if previous {
+                (session.index + count - 1) % count
+            } else {
+                (session.index + 1) % count
+            };
+            session.revision += 1;
+        } else {
+            let Some(output) = server.output_identity() else {
+                return false;
+            };
+            self.prune(server);
+            let origin = current_focus(server);
+            let mut seen = HashSet::new();
+            let targets: Vec<_> = self
+                .recent
+                .iter()
+                .map(WindowMapping::id)
+                .chain(server.stacked_windows().map(Window::id))
+                .filter_map(|id| candidate(server, id))
+                .filter(|id| seen.insert(id.clone()))
+                .collect();
+            let count = targets.len();
+            let start = targets.iter().position(|id| Some(id) == origin.as_ref());
+            let index = match (count, start, previous) {
+                (0, _, _) | (1, Some(_), _) => return false,
+                (_, Some(index), true) => (index + count - 1) % count,
+                (_, Some(index), false) => (index + 1) % count,
+                (_, None, true) => count - 1,
+                (_, None, false) => 0,
+            };
+            self.next_id = self
+                .next_id
+                .checked_add(1)
+                .expect("switcher session identity exhausted");
             self.active = Some(Session {
-                selected: origin.clone(),
+                id: self.next_id,
+                revision: 0,
                 origin,
+                output,
                 targets,
                 index,
-                restored: HashSet::new(),
+                presenter: self.presenter,
             });
+            shortcuts.set_switching(true);
         }
-        let session = self.active.as_mut().unwrap();
-        let count = session.targets.len();
-        for step in usize::from(session.index.is_some())..count {
-            let next = match (session.index, previous) {
-                (Some(index), true) => (index + count - step) % count,
-                (Some(index), false) => (index + step) % count,
-                (None, true) => count - 1 - step,
-                (None, false) => step,
-            };
-            let target = &session.targets[next];
-            if !available(server, target)
-                || server
-                    .keyboard_focus_target(target)
-                    .as_ref()
-                    .is_some_and(|target| Some(target) == session.selected.as_ref())
-            {
-                continue;
-            }
-            let mut restores = Vec::new();
-            let mut ancestor = Some(target);
-            while let Some(id) = ancestor {
-                let window = server.window(id).unwrap();
-                if window.is_minimized_independently() {
-                    restores.push(id.clone());
-                }
-                ancestor = window.parent();
-            }
-            let changed = commands::execute(server, Command::Focus(target.clone()));
-            if server.keyboard_focus().is_some()
-                && server.keyboard_focus() != session.selected.as_ref()
-            {
-                session.index = Some(next);
-                session.selected = server.keyboard_focus().cloned();
-                for id in restores {
-                    session.restored.insert(id);
-                }
-                shortcuts.set_switching(true);
-                return changed;
-            }
-        }
-        false
+        self.present(server);
+        true
     }
+
+    fn release(&mut self, server: &mut WaylandServer) {
+        self.presenter = None;
+        if let Some(session) = &mut self.active
+            && session.presenter.take().is_some()
+        {
+            self.present(server);
+        }
+    }
+
+    pub fn request(
+        &mut self,
+        server: &mut WaylandServer,
+        shortcuts: &Shortcuts,
+        publisher: &Publisher,
+        connection: u64,
+        request: Request,
+    ) -> Reply {
+        if self
+            .presenter
+            .is_some_and(|owner| !publisher.connection_is_live(owner))
+        {
+            self.release(server);
+        }
+        let params = &request.params;
+        if request.method == "switcher.set_presenter" {
+            let enabled = params
+                .get("enabled")
+                .and_then(|value| value.as_bool())
+                .filter(|_| params.len() == 1)
+                .ok_or_else(|| {
+                    Failure::new("invalid_params", "Expected only an enabled boolean")
+                })?;
+            if enabled {
+                if self.presenter.is_some_and(|owner| owner != connection) {
+                    return Err(Failure::new("busy", "The switcher already has a presenter"));
+                }
+                self.presenter = Some(connection);
+            } else if self.presenter == Some(connection) {
+                self.release(server);
+            }
+            return Ok(json!({"enabled": enabled}));
+        }
+        let parsed = (|| {
+            let wire_id = params.get("session")?.as_str()?;
+            let id = wire_id
+                .parse::<u64>()
+                .ok()
+                .filter(|id| *id > 0 && id.to_string() == wire_id)?;
+            let action = params.get("action")?.as_str()?;
+            let window = match (action, params.len()) {
+                ("confirm" | "cancel", 2) => None,
+                ("confirm", 3) => Some(params.get("window")?.as_str()?),
+                _ => return None,
+            };
+            Some((id, action, window))
+        })()
+        .ok_or_else(|| Failure::new("invalid_params", "Expected a switcher session and action"))?;
+        if self.presenter != Some(connection) {
+            return Err(Failure::new(
+                "not_presenter",
+                "Connection does not own the switcher",
+            ));
+        }
+        self.refresh(server, shortcuts);
+        let (id, action, window) = parsed;
+        let session = self
+            .active
+            .as_ref()
+            .filter(|session| session.id == id && session.presenter == Some(connection))
+            .ok_or_else(stale)?;
+        if action == "confirm" {
+            let target = window
+                .map(|identifier| {
+                    session
+                        .targets
+                        .iter()
+                        .find(|mapping| {
+                            server
+                                .window(mapping.id())
+                                .and_then(Window::foreign_identifier)
+                                .as_deref()
+                                == Some(identifier)
+                        })
+                        .cloned()
+                        .ok_or_else(stale)
+                })
+                .transpose()?;
+            self.confirm(server, shortcuts, target.as_ref())?;
+        } else {
+            self.cancel(server, shortcuts);
+        }
+        Ok(json!({}))
+    }
+
+    pub fn publish(
+        &mut self,
+        server: &mut WaylandServer,
+        publisher: &Publisher,
+    ) -> io::Result<bool> {
+        let mut fallback = false;
+        if self
+            .presenter
+            .is_some_and(|owner| !publisher.connection_is_live(owner))
+        {
+            fallback = self
+                .active
+                .as_ref()
+                .is_some_and(|session| session.presenter.is_some());
+            self.release(server);
+        }
+        let current = self
+            .active
+            .as_ref()
+            .and_then(|session| Some((session.presenter?, session.id, session.revision)));
+        if current == self.published {
+            return Ok(fallback);
+        }
+        if let Some((owner, id, _)) = self.published
+            && !current.is_some_and(|(next, next_id, _)| next == owner && next_id == id)
+        {
+            publisher.send_to(
+                owner,
+                &json!({"v":1, "event":"switcher.changed", "data":{"session":null}}),
+            )?;
+        }
+        if let Some((owner, _, _)) = current {
+            let session = self.active.as_ref().unwrap();
+            let windows: Vec<_> = session
+                .targets
+                .iter()
+                .map(|mapping| {
+                    server
+                        .window(mapping.id())
+                        .and_then(Window::foreign_identifier)
+                        .expect("a switcher candidate has a foreign toplevel identifier")
+                })
+                .collect();
+            let output = session
+                .output
+                .upgrade()
+                .expect("switcher output is live")
+                .name();
+            publisher.send_to(
+                owner,
+                &json!({"v":1, "event":"switcher.changed", "data":{"session":{
+                    "id":session.id.to_string(), "output":output, "windows":windows,
+                    "selected":windows[session.index]
+                }}}),
+            )?;
+        }
+        self.published = current;
+        Ok(fallback)
+    }
+}
+
+fn stale() -> Failure {
+    Failure::new("stale_target", "The switcher session or window has expired")
 }

@@ -1290,6 +1290,7 @@ fn main() {
         &mut state,
         &windows[0].0,
         &windows[1].0,
+        &control_socket,
     );
     windows[1].2.set_minimized();
     let second_top = windows[1].2.id().protocol_id();

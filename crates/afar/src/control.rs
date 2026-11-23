@@ -81,6 +81,7 @@ pub(crate) enum Processed {
     Snapshot(Value),
     Mutation(Result<OperationOutcome, Failure>),
     OutputScale(Reply),
+    Switcher(Reply),
     Spawn(std::sync::Arc<[String]>),
 }
 
@@ -141,6 +142,24 @@ impl Observations {
             replies: Vec::new(),
             finished: Vec::new(),
         }
+    }
+
+    pub fn switcher_request(
+        &self,
+        request: Request,
+        connection: u64,
+        server: &mut WaylandServer,
+        policy: &mut DesktopPolicy,
+    ) -> Processed {
+        Processed::Switcher(policy.switcher_request(server, &self.publisher, connection, request))
+    }
+
+    pub fn publish_switcher(
+        &self,
+        server: &mut WaylandServer,
+        policy: &mut DesktopPolicy,
+    ) -> io::Result<bool> {
+        policy.publish_window_switcher(server, &self.publisher)
     }
 
     pub fn sync(

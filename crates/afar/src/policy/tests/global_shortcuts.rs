@@ -1,7 +1,8 @@
 use super::switching::{Keys, key};
 use super::*;
 use afar_control::{
-    Client as ControlClient, ClientError, Endpoint, Publisher, ShortcutEvent, Source, Value, json,
+    Client as ControlClient, ClientError, Endpoint, Notification, Publisher, ShortcutEvent, Source,
+    SwitcherEvent, Value, json,
 };
 use calloop::EventLoop;
 use std::{path::PathBuf, sync::mpsc, thread};
@@ -31,6 +32,15 @@ impl Harness {
         loop_
             .handle()
             .insert_source(source, |incoming, _, owner| {
+                if incoming.request.method.starts_with("switcher.") {
+                    let reply = owner.policy.switcher_request(
+                        &mut owner.server,
+                        &owner.publisher,
+                        incoming.responder.connection(),
+                        incoming.request,
+                    );
+                    return incoming.responder.respond(reply);
+                }
                 owner
                     .policy
                     .shortcut_request(incoming.request, incoming.responder)
@@ -54,6 +64,10 @@ impl Harness {
         self.owner
             .policy
             .publish_shortcuts(&self.owner.server, &self.owner.publisher)
+            .unwrap();
+        self.owner
+            .policy
+            .publish_window_switcher(&mut self.owner.server, &self.owner.publisher)
             .unwrap();
     }
     fn exchange<T: Send + 'static>(
@@ -97,12 +111,149 @@ impl Harness {
         let (client, result) = self.exchange(client, |client| client.next_shortcut_event());
         (client, result.unwrap())
     }
+
+    fn switcher_event(&mut self, client: ControlClient) -> (ControlClient, SwitcherEvent) {
+        let (client, result) = self.exchange(client, ControlClient::next_notification);
+        let Notification::Switcher(event) = result.unwrap() else {
+            panic!("Expected a switcher notification");
+        };
+        (client, event)
+    }
 }
 fn error(reply: Result<Value, ClientError>) -> String {
     match reply.unwrap_err() {
         ClientError::Server(error) => error.code,
         other => panic!("{other}"),
     }
+}
+
+#[test]
+fn shell_switcher_uses_foreign_identifiers_and_falls_back_when_its_owner_leaves() {
+    let mut h = Harness::new();
+    let mut apps = Client::new(&mut h.owner.server);
+    let a = apps.window(&mut h.owner.server, (100, 80));
+    let b = apps.window(&mut h.owner.server, (100, 80));
+    let c = apps.window(&mut h.owner.server, (100, 80));
+    h.owner.policy.reconcile_windows(&mut h.owner.server, true);
+    for window in [&a, &b, &c] {
+        commands::execute(&mut h.owner.server, Command::Focus(window.id.clone()));
+        h.owner
+            .policy
+            .dispatch_shortcuts(&mut h.owner.server)
+            .unwrap();
+    }
+    let identifiers = [&a, &b, &c].map(|window| {
+        h.owner
+            .server
+            .window(&window.id)
+            .unwrap()
+            .foreign_identifier()
+            .unwrap()
+    });
+    let shell = ControlClient::connect(&h.path).unwrap();
+    let other = ControlClient::connect(&h.path).unwrap();
+    let (shell, enabled) = h.call(shell, "switcher.set_presenter", json!({"enabled":true}));
+    assert_eq!(enabled.unwrap(), json!({"enabled":true}));
+    let (other, occupied) = h.call(other, "switcher.set_presenter", json!({"enabled":true}));
+    assert_eq!(error(occupied), "busy");
+
+    h.key(56, KeyState::Pressed);
+    h.key(15, KeyState::Pressed);
+    h.key(15, KeyState::Released);
+    let (shell, event) = h.switcher_event(shell);
+    let session = event.session.unwrap();
+    assert_eq!(
+        session.windows,
+        [
+            identifiers[2].clone(),
+            identifiers[1].clone(),
+            identifiers[0].clone()
+        ]
+    );
+    assert_eq!(session.selected, identifiers[1]);
+    assert_eq!(h.owner.server.keyboard_focus(), Some(&c.id));
+    let (_, rejected) = h.call(
+        other,
+        "switcher.action",
+        json!({"session":session.id,"action":"cancel"}),
+    );
+    assert_eq!(error(rejected), "not_presenter");
+    let (shell, rejected) = h.call(
+        shell,
+        "switcher.action",
+        json!({"session":session.id,"action":"confirm","window":"unknown"}),
+    );
+    assert_eq!(error(rejected), "stale_target");
+    let (shell, confirmed) = h.call(
+        shell,
+        "switcher.action",
+        json!({"session":session.id,"action":"confirm","window":identifiers[0]}),
+    );
+    assert_eq!(confirmed.unwrap(), json!({}));
+    assert_eq!(h.owner.server.keyboard_focus(), Some(&a.id));
+    let (shell, event) = h.switcher_event(shell);
+    assert!(event.session.is_none());
+    h.key(56, KeyState::Released);
+    assert_eq!(h.owner.server.keyboard_focus(), Some(&a.id));
+
+    h.key(56, KeyState::Pressed);
+    h.key(15, KeyState::Pressed);
+    h.key(15, KeyState::Released);
+    let (shell, event) = h.switcher_event(shell);
+    assert_eq!(event.session.unwrap().selected, identifiers[2]);
+    let owner = &mut h.owner;
+    owner
+        .server
+        .pointer_motion((550.0, 300.0).into(), InputTime::now());
+    assert!(!owner.server.window_switcher_press(0x110));
+    drop(shell);
+    h.turn();
+    assert_eq!(h.owner.server.keyboard_focus(), Some(&a.id));
+    assert!(
+        h.owner
+            .policy
+            .pointer_press(&mut h.owner.server, 0x110, InputTime::now())
+    );
+    h.owner
+        .policy
+        .dispatch_shortcuts(&mut h.owner.server)
+        .unwrap();
+    assert_eq!(h.owner.server.keyboard_focus(), Some(&b.id));
+    h.key(56, KeyState::Released);
+
+    h.owner.server.enable_session_lock();
+    let global = super::spawn::LockGlobal::default();
+    let _registry = apps
+        .connection
+        .display()
+        .get_registry(&apps.queue.handle(), global.clone());
+    apps.sync(&mut h.owner.server);
+    let shell = ControlClient::connect(&h.path).unwrap();
+    let (shell, enabled) = h.call(shell, "switcher.set_presenter", json!({"enabled":true}));
+    enabled.unwrap();
+    h.key(56, KeyState::Pressed);
+    h.key(15, KeyState::Pressed);
+    h.key(15, KeyState::Released);
+    let (shell, event) = h.switcher_event(shell);
+    let session = event.session.unwrap();
+    let _lock = global
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .lock(&apps.queue.handle(), ());
+    apps.sync(&mut h.owner.server);
+    assert!(h.owner.server.session_locked());
+    h.owner.policy.reconcile_windows(&mut h.owner.server, true);
+    let (shell, event) = h.switcher_event(shell);
+    assert!(event.session.is_none());
+    let (_, reply) = h.call(
+        shell,
+        "switcher.action",
+        json!({"session":session.id,"action":"confirm"}),
+    );
+    assert_eq!(error(reply), "stale_target");
+    assert!(h.owner.server.keyboard_focus().is_none());
 }
 
 fn isolated_bus(test: &str, marker: &str) -> bool {

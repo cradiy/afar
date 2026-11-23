@@ -6,6 +6,7 @@ pub(super) fn run(
     state: &mut Probe,
     first: &wl_surface::WlSurface,
     second: &wl_surface::WlSurface,
+    control_socket: &std::path::Path,
 ) {
     let presses = state.keys.len();
     let releases = state.key_releases.len();
@@ -23,21 +24,45 @@ pub(super) fn run(
             s.focus == Some(target) && s.key_releases[before..].contains(&(target, 56))
         });
     }
+    let mut switcher = afar_control::Client::connect(control_socket).unwrap();
+    switcher
+        .call(
+            "switcher.set_presenter",
+            afar_control::json!({"enabled":true}),
+        )
+        .unwrap();
+    let mut session = || {
+        let afar_control::Notification::Switcher(event) = switcher.next_notification().unwrap()
+        else {
+            panic!("Expected a window switcher event");
+        };
+        event.session
+    };
     marker("ALT_TAB_PREVIEW");
-    until(connection, queue, state, |s| s.focus == Some(first));
+    let preview = session().unwrap();
+    queue.roundtrip(state).unwrap();
+    assert_eq!(state.focus, Some(second));
     marker("ALT_TAB_CANCEL");
-    until(connection, queue, state, |s| s.focus == Some(second));
+    assert!(session().is_none());
+    queue.roundtrip(state).unwrap();
+    assert_eq!(state.focus, Some(second));
     marker("ALT_TAB_REVERSE");
-    until(connection, queue, state, |s| s.focus == Some(first));
+    let reversed = session().unwrap();
+    assert_ne!(preview.id, reversed.id);
+    assert_eq!(preview.selected, reversed.selected);
     let before = state.key_releases.len();
     marker("ALT_TAB_COMMIT");
+    assert!(session().is_none());
     until(connection, queue, state, |s| {
-        s.focus == Some(first) && s.key_releases[before..].contains(&(first, 56))
+        s.focus == Some(first) && s.key_releases[before..].contains(&(second, 56))
     });
     let before = state.key_releases.len();
     marker("ALT_TAB_RETURN");
+    let returned = session().unwrap();
+    assert_ne!(returned.selected, preview.selected);
+    assert!(session().is_none());
     until(connection, queue, state, |s| {
-        s.focus == Some(second) && s.key_releases[before..].contains(&(second, 56))
+        s.focus == Some(second) && s.key_releases[before..].contains(&(first, 56))
     });
     assert!(
         !state.keys[presses..]
@@ -50,7 +75,7 @@ pub(super) fn run(
             .any(|&(_, key)| key == 15 || key == 1)
     );
     println!(
-        "native session: physical Alt+Tab previews and cancels, Shift reverses, Alt release commits recent-use order and binding edges stay consumed"
+        "native session: Alt+Tab moves the selection without changing focus, Escape cancels, Alt release activates and binding edges stay consumed"
     );
     assert!(
         !state.keys[presses..]

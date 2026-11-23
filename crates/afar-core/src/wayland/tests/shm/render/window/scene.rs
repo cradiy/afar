@@ -14,6 +14,84 @@ const BLUE: u32 = 0xff0000ff;
 const WHITE: u32 = 0xffffffff;
 const BLACK: u32 = 0xff000000;
 
+#[test]
+fn switcher_renders_real_pixels_for_minimized_and_offscreen_windows() {
+    let mut canvas = Canvas::new((800, 500), (100, -40), 1.25);
+    assert_switcher_pixels(|server, output| {
+        let (pixels, changed, _) = canvas.render_on(server, Some(output));
+        (pixels, changed)
+    });
+}
+
+#[test]
+#[ignore = "requires AFAR_BLUR_RENDER_NODE; verifies switcher pixels on the GLES display path"]
+fn gles_switcher_renders_real_pixels_for_minimized_and_offscreen_windows() {
+    let mut canvas = super::background::Canvas::new((800, 500), 1.25, Transform::Normal);
+    assert_switcher_pixels(|server, output| {
+        let (pixels, changed, _) = canvas.render_on(server, Some(output), (100, -40).into());
+        (pixels, changed)
+    });
+}
+
+fn assert_switcher_pixels(
+    mut draw: impl FnMut(&WaylandServer, &smithay::output::WeakOutput) -> (Vec<u32>, bool),
+) {
+    let mut server = WaylandServer::new().unwrap();
+    let configuration = OutputConfiguration {
+        size: (800, 500).into(),
+        location: (100, -40).into(),
+        scale: 1.25,
+        transform: Transform::Normal,
+        refresh_millihertz: 60_000,
+    };
+    server.publish_output(OutputDescription::nested(), configuration);
+    let output = server.output_identity().unwrap();
+    let mut app = TestClient::connect(&mut server);
+    let red = Native::new(&app);
+    let green = Native::new(&app);
+    let red_buffer = solid(&app, (200, 100), RED);
+    let green_buffer = solid(&app, (120, 100), GREEN);
+    red.map(&mut app, &mut server, &red_buffer);
+    green.map(&mut app, &mut server, &green_buffer);
+    let red_id = red.id(&server, &app);
+    let green_id = green.id(&server, &app);
+    assert!(server.place_window(&red_id, (100, -40).into()));
+    assert!(server.place_window(&green_id, (4200, 0).into()));
+    assert!(server.set_window_minimized(&red_id, true));
+    let mappings = [&red_id, &green_id].map(|id| server.window(id).unwrap().mapping().unwrap());
+    let (desktop, _) = draw(&server, &output);
+    assert!(!desktop.contains(&RED) && !desktop.contains(&GREEN));
+
+    server.show_window_switcher(&output, &mappings, 1);
+    let (pixels, changed) = draw(&server, &output);
+    assert!(changed);
+    assert!(pixels.contains(&RED));
+    let green_pixel = pixels.iter().position(|pixel| *pixel == GREEN).unwrap();
+    assert!(!draw(&server, &output).1);
+
+    let point = (
+        100.0 + (green_pixel % 800) as f64 / 1.25,
+        -40.0 + (green_pixel / 800) as f64 / 1.25,
+    );
+    server.pointer_motion(point.into(), smithay::backend::input::InputTime::now());
+    assert!(server.window_switcher_press(0x110));
+    assert_eq!(
+        server.take_window_switcher_press(),
+        Some(mappings[1].clone())
+    );
+
+    let blue_buffer = solid(&app, (200, 100), BLUE);
+    blue_buffer.attach(&red.surface);
+    red.surface.commit();
+    app.sync(&mut server);
+    let (pixels, changed) = draw(&server, &output);
+    assert!(changed && pixels.contains(&BLUE) && !pixels.contains(&RED));
+    assert!(server.window(&red_id).unwrap().is_minimized());
+    assert!(server.hide_window_switcher());
+    let (restored, changed) = draw(&server, &output);
+    assert!(changed && restored == desktop);
+}
+
 pub(super) struct Canvas {
     renderer: PixmanRenderer,
     image: Image<'static, 'static>,

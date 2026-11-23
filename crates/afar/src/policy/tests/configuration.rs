@@ -219,7 +219,8 @@ fn reload_defers_active_moves_and_switches_then_uses_the_new_steps_and_modifier(
     );
     key(&mut server, &mut policy, 125, KeyState::Pressed);
     tap(&mut server, &mut policy, 15);
-    assert_eq!(server.keyboard_focus(), Some(&a.id));
+    assert_eq!(policy.switching.selected().unwrap().id(), &a.id);
+    assert_eq!(server.keyboard_focus(), Some(&b.id));
     assert!(
         !policy
             .offer_configuration(&mut server, floating_settings())

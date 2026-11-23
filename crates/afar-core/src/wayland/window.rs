@@ -127,6 +127,14 @@ impl Window {
         })
     }
 
+    pub fn matches_mapping(&self, mapping: &WindowMapping) -> bool {
+        self.mapped && self.mapping_order == mapping.sequence && self.id == mapping.id
+    }
+
+    pub fn foreign_identifier(&self) -> Option<String> {
+        self.foreign.as_ref().map(|handle| handle.identifier())
+    }
+
     pub fn output_identity(&self) -> Option<smithay::output::WeakOutput> {
         self.output.as_ref().map(smithay::output::Output::downgrade)
     }

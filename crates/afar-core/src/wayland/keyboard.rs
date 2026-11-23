@@ -162,6 +162,18 @@ impl WaylandServer {
         self.state.keyboard_focus.is_some() || self.state.keyboard.current_focus().is_some()
     }
 
+    /// Resolves the window to preview without restoring a minimized branch.
+    pub fn window_switcher_target(&self, id: &WindowId) -> Option<&super::Window> {
+        let window = self.window(id)?;
+        if !self.state.keyboard_focusable(window) {
+            return None;
+        }
+        if window.is_minimized() {
+            return Some(window);
+        }
+        self.window(&self.state.keyboard_target(id)?)
+    }
+
     /// Changes keyboard focus without changing placement or stacking. Only a
     /// mapped, placed role accepting keyboard input is eligible. X11 delivery
     /// waits for its asynchronous XWM handshake. A stale or ineligible target
@@ -198,9 +210,12 @@ impl WaylandServer {
 
 impl State {
     pub(super) fn keyboard_eligible(&self, window: &Window) -> bool {
+        !window.is_minimized() && self.keyboard_focusable(window)
+    }
+
+    fn keyboard_focusable(&self, window: &Window) -> bool {
         (self.outputs.is_empty() || self.window_output(window).is_some())
             && window.mapped
-            && !window.is_minimized()
             && window.location.is_some()
             && window.surface().is_alive()
             && window

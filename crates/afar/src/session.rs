@@ -356,7 +356,15 @@ impl Session {
         let configuration = self.configuration.clone();
         let configuration = configuration.as_source_ref();
         self.observations
-            .sync(source.server_mut(), &self.policy, &configuration)
+            .sync(source.server_mut(), &self.policy, &configuration)?;
+        let fallback = self
+            .observations
+            .publish_switcher(source.server_mut(), &mut self.policy)?;
+        drop(source);
+        if fallback {
+            self.redraw();
+        }
+        Ok(())
     }
 
     fn dispatch_control(
@@ -389,7 +397,7 @@ impl Session {
             }
             return Ok(());
         }
-        match self.control_request(request) {
+        match self.control_request(request, responder.connection()) {
             Ok(crate::control::Response::Immediate(value)) => responder.respond(Ok(value)),
             Ok(crate::control::Response::Spawn(argv)) => {
                 self.launcher.as_source_mut().request(argv, Some(responder))
@@ -401,11 +409,18 @@ impl Session {
     fn control_request(
         &mut self,
         request: afar_control::Request,
+        connection: u64,
     ) -> std::result::Result<crate::control::Response, afar_control::Failure> {
         let source = self.wayland.clone();
         let mut source = source.as_source_mut();
         let server = source.server_mut();
-        let processed = {
+        let processed = if matches!(
+            request.method.as_str(),
+            "switcher.set_presenter" | "switcher.action"
+        ) {
+            self.observations
+                .switcher_request(request, connection, server, &mut self.policy)
+        } else {
             let configuration = self.configuration.clone();
             let configuration = configuration.as_source_ref();
             self.observations
@@ -418,7 +433,9 @@ impl Session {
             crate::control::Processed::Spawn(argv) => {
                 return Ok(crate::control::Response::Spawn(argv));
             }
-            crate::control::Processed::Mutation(_) | crate::control::Processed::OutputScale(_) => {}
+            crate::control::Processed::Mutation(_)
+            | crate::control::Processed::OutputScale(_)
+            | crate::control::Processed::Switcher(_) => {}
         };
         let settle = (|| -> Result<()> {
             if server.take_placement_update() {
@@ -448,7 +465,8 @@ impl Session {
         }
         match processed {
             crate::control::Processed::Mutation(result) => self.observations.finish(result),
-            crate::control::Processed::OutputScale(reply) => reply,
+            crate::control::Processed::OutputScale(reply)
+            | crate::control::Processed::Switcher(reply) => reply,
             _ => unreachable!("non-mutating requests returned before settling output state"),
         }
         .map(crate::control::Response::Immediate)

@@ -93,6 +93,7 @@ mod shortcut_inhibit;
 mod size_constraints;
 mod source;
 mod suspension;
+mod switcher;
 mod syncobj;
 mod tablet;
 mod toplevel_icon;
@@ -264,6 +265,7 @@ impl WaylandServer {
                 &display.handle(),
             ),
             bell: bell::Bell::new(&display.handle()),
+            switcher: switcher::Switcher::default(),
             rendering_active: true,
             motion_enabled: false,
             animations: Animations::default(),
@@ -612,6 +614,7 @@ struct State {
     _content_type: smithay::wayland::content_type::ContentTypeState,
     _input_timestamps: smithay::wayland::input_timestamps::InputTimestampsState,
     bell: bell::Bell,
+    switcher: switcher::Switcher,
     rendering_active: bool,
     motion_enabled: bool,
     animations: Animations,

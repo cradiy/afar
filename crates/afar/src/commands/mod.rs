@@ -26,7 +26,6 @@ pub(super) enum Command {
     Close(WindowId),
     Mode(WindowId, WindowModeAction),
     SetMinimized(WindowId, bool),
-    ClearFocus,
     ReleasePointer(WindowId),
     KeyboardInteraction {
         target: WindowId,
@@ -78,7 +77,6 @@ pub(super) fn execute(server: &mut WaylandServer, command: Command) -> bool {
         Command::SetMinimized(target, minimized) => {
             execute_window(server, &target, WindowOperation::SetMinimized(minimized))
         }
-        Command::ClearFocus => server.set_keyboard_focus(None),
     }
 }
 
@@ -213,8 +211,21 @@ impl Shortcuts {
                 }
                 return KeyboardAction::Consume;
             }
-            if active_switch.get() && symbol.modified_sym().raw() == keysyms::KEY_Escape {
-                captured.borrow_mut().push_back(Invocation::CancelSwitch);
+            let chord = Chord::current(mods, binding_sym(&symbol));
+            if active_switch.get() {
+                let invocation = match settings.bindings.get(&chord) {
+                    Some(Action::Switch { previous }) => Some(Invocation::Switch {
+                        origin: target.cloned(),
+                        previous: *previous,
+                    }),
+                    _ if symbol.modified_sym().raw() == keysyms::KEY_Escape => {
+                        Some(Invocation::CancelSwitch)
+                    }
+                    _ => None,
+                };
+                if let Some(invocation) = invocation {
+                    captured.borrow_mut().push_back(invocation);
+                }
                 return KeyboardAction::Consume;
             }
             let first = Chord::current(mods, 0);
@@ -226,7 +237,6 @@ impl Shortcuts {
             if !configured_modifiers && globals.borrow().is_empty() {
                 return KeyboardAction::Forward;
             }
-            let chord = Chord::current(mods, binding_sym(&symbol));
             let Some(action) = settings.bindings.get(&chord) else {
                 if !inhibited && let Some(binding) = globals.borrow().find(&chord) {
                     captured.borrow_mut().push_back(Invocation::Global {
@@ -260,9 +270,7 @@ impl Shortcuts {
                     previous: *previous,
                 },
                 Action::Switch { previous } => {
-                    if !active_switch.get() {
-                        switch_modifiers.set(Some(chord.modifiers));
-                    }
+                    switch_modifiers.set(Some(chord.modifiers));
                     Invocation::Switch {
                         origin: target.cloned(),
                         previous: *previous,

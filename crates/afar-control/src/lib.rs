@@ -5,7 +5,10 @@ mod protocol;
 mod publisher;
 mod source;
 
-pub use client::{Client, ClientError, DesktopEvent, Notification, ShortcutEvent, select_endpoint};
+pub use client::{
+    Client, ClientError, DesktopEvent, Notification, ShortcutEvent, SwitcherEvent, SwitcherSession,
+    select_endpoint,
+};
 pub use command::{
     ACTIONS, Action, Direction, HorizontalDirection, Invocation, Mode, validate_spawn,
 };

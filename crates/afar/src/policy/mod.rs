@@ -85,6 +85,25 @@ impl DesktopPolicy {
             .borrow_mut()
             .flush(server, &self.settings.borrow(), publisher)
     }
+
+    pub fn publish_window_switcher(
+        &mut self,
+        server: &mut WaylandServer,
+        publisher: &afar_control::Publisher,
+    ) -> io::Result<bool> {
+        self.switching.publish(server, publisher)
+    }
+
+    pub fn switcher_request(
+        &mut self,
+        server: &mut WaylandServer,
+        publisher: &afar_control::Publisher,
+        connection: u64,
+        request: afar_control::Request,
+    ) -> afar_control::Reply {
+        self.switching
+            .request(server, &self.shortcuts, publisher, connection, request)
+    }
     pub fn new(server: &mut WaylandServer, settings: Settings) -> io::Result<Self> {
         let default_keymap = server.physical_keyboard_keymap();
         server.configure_keyboard(
@@ -251,8 +270,7 @@ impl DesktopPolicy {
     }
 
     pub fn reconcile_windows(&mut self, server: &mut WaylandServer, active: bool) {
-        self.switching.prune(server);
-        self.switching.refresh(server, &self.shortcuts);
+        self.switching.reconcile(server, &self.shortcuts);
         self.initial_rules.observe(server, &self.settings.borrow());
         if server.outputs().len() == 0 {
             self.bounds.clear();
@@ -911,6 +929,9 @@ fn pointer_press(
     settings: &Pointer,
     layout: crate::config::Layout,
 ) -> bool {
+    if server.window_switcher_press(button) {
+        return true;
+    }
     log::info!(target: "afar::interaction", "Pointer press button={button:#x} position={:?} modifiers={:?} active={} grabbed={} inhibited={}",
         server.cursor_position(), server.physical_keyboard_modifiers(), server.input_active(), server.pointer_grabbed(), server.keyboard_shortcuts_inhibited());
     if let Some((target, _)) = server.keyboard_window_interaction() {

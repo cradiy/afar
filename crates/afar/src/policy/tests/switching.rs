@@ -64,12 +64,14 @@ fn alt_tab_freezes_recent_order_while_held_and_commits_only_the_final_choice() {
     }
     key(&mut server, &mut policy, 56, KeyState::Pressed);
     tap(&mut server, &mut policy, 15);
-    assert_eq!(server.keyboard_focus(), Some(&b.id));
+    assert_eq!(server.keyboard_focus(), Some(&c.id));
+    assert_eq!(policy.switching.selected().unwrap().id(), &b.id);
     tap(&mut server, &mut policy, 15);
-    assert_eq!(server.keyboard_focus(), Some(&a.id));
+    assert_eq!(server.keyboard_focus(), Some(&c.id));
+    assert_eq!(policy.switching.selected().unwrap().id(), &a.id);
     key(&mut server, &mut policy, 42, KeyState::Pressed);
     tap(&mut server, &mut policy, 15);
-    assert_eq!(server.keyboard_focus(), Some(&b.id));
+    assert_eq!(policy.switching.selected().unwrap().id(), &b.id);
     key(&mut server, &mut policy, 42, KeyState::Released);
     key(&mut server, &mut policy, 56, KeyState::Released);
     chord(&mut server, &mut policy, &[56, 15]);
@@ -83,7 +85,7 @@ fn alt_tab_freezes_recent_order_while_held_and_commits_only_the_final_choice() {
 }
 
 #[test]
-fn cancelling_restores_minimization_and_confirming_keeps_only_the_selected_branch_visible() {
+fn preview_keeps_minimized_windows_hidden_until_confirmation() {
     let (mut server, mut policy) = server();
     let mut client = Client::new(&mut server);
     let origin = client.window(&mut server, (100, 80));
@@ -96,12 +98,18 @@ fn cancelling_restores_minimization_and_confirming_keeps_only_the_selected_branc
     focus(&mut server, &mut policy, &origin);
     key(&mut server, &mut policy, 56, KeyState::Pressed);
     tap(&mut server, &mut policy, 15);
-    let first = server.keyboard_focus().unwrap().clone();
+    let first = policy.switching.selected().unwrap().id().clone();
     assert_ne!(first, origin.id);
     tap(&mut server, &mut policy, 15);
-    let second = server.keyboard_focus().unwrap().clone();
+    let second = policy.switching.selected().unwrap().id().clone();
     assert_ne!(first, second);
     assert_ne!(second, origin.id);
+    assert_eq!(server.keyboard_focus(), Some(&origin.id));
+    assert!(
+        [&b, &c]
+            .iter()
+            .all(|window| server.window(&window.id).unwrap().is_minimized())
+    );
     tap(&mut server, &mut policy, 1);
     assert_eq!(server.keyboard_focus(), Some(&origin.id));
     for window in [&b, &c] {
@@ -111,7 +119,7 @@ fn cancelling_restores_minimization_and_confirming_keeps_only_the_selected_branc
     key(&mut server, &mut policy, 56, KeyState::Pressed);
     tap(&mut server, &mut policy, 15);
     tap(&mut server, &mut policy, 15);
-    let selected = server.keyboard_focus().unwrap().clone();
+    let selected = policy.switching.selected().unwrap().id().clone();
     key(&mut server, &mut policy, 56, KeyState::Released);
     for window in [&b, &c] {
         assert_eq!(
@@ -126,7 +134,8 @@ fn cancelling_restores_minimization_and_confirming_keeps_only_the_selected_branc
     assert!(server.keyboard_focus().is_none());
     key(&mut server, &mut policy, 56, KeyState::Pressed);
     tap(&mut server, &mut policy, 15);
-    assert!(server.keyboard_focus().is_some());
+    assert!(policy.switching.selected().is_some());
+    assert!(server.keyboard_focus().is_none());
     tap(&mut server, &mut policy, 1);
     assert!(server.keyboard_focus().is_none());
     for window in [&origin, &b, &c] {
@@ -177,8 +186,9 @@ fn inhibition_applies_to_start_but_cannot_split_an_owned_switch_or_leak_binding_
     keys.lock().unwrap().clear();
     key(&mut server, &mut policy, 56, KeyState::Pressed);
     tap(&mut server, &mut policy, 15);
-    assert_eq!(server.keyboard_focus(), Some(&b.id));
-    assert!(server.keyboard_shortcuts_inhibited());
+    assert_eq!(policy.switching.selected().unwrap().id(), &b.id);
+    assert_eq!(server.keyboard_focus(), Some(&a.id));
+    assert!(!server.keyboard_shortcuts_inhibited());
     tap(&mut server, &mut policy, 1);
     assert_eq!(server.keyboard_focus(), Some(&a.id));
     key(&mut server, &mut policy, 56, KeyState::Released);
@@ -212,17 +222,19 @@ fn losing_the_selected_window_retires_the_switch_without_targeting_a_replacement
     focus(&mut server, &mut policy, &origin);
     key(&mut server, &mut policy, 56, KeyState::Pressed);
     tap(&mut server, &mut policy, 15);
-    assert_eq!(server.keyboard_focus(), Some(&other.id));
+    assert_eq!(policy.switching.selected().unwrap().id(), &other.id);
     other.top.destroy();
     other._xdg.destroy();
     other.surface.destroy();
     client.sync(&mut server);
+    assert_eq!(server.keyboard_focus(), Some(&origin.id));
     let replacement = client.window(&mut server, (100, 80));
     policy.reconcile_windows(&mut server, true);
+    assert!(!policy.switching.is_active());
     assert_eq!(server.keyboard_focus(), Some(&replacement.id));
     tap(&mut server, &mut policy, 1);
-    assert_eq!(server.keyboard_focus(), Some(&replacement.id));
     key(&mut server, &mut policy, 56, KeyState::Released);
+    assert_eq!(server.keyboard_focus(), Some(&replacement.id));
 }
 
 #[test]
@@ -245,7 +257,8 @@ fn modal_parent_minimization_and_paused_seats_preserve_the_original_visibility_r
     focus(&mut server, &mut policy, &origin);
     key(&mut server, &mut policy, 56, KeyState::Pressed);
     tap(&mut server, &mut policy, 15);
-    assert_eq!(server.keyboard_focus(), Some(&dialog.id));
+    assert!(policy.switching.selected().is_some());
+    assert_eq!(server.keyboard_focus(), Some(&origin.id));
     tap(&mut server, &mut policy, 1);
     assert_eq!(server.keyboard_focus(), Some(&origin.id));
     assert!(
@@ -263,7 +276,8 @@ fn modal_parent_minimization_and_paused_seats_preserve_the_original_visibility_r
     key(&mut server, &mut policy, 56, KeyState::Released);
     key(&mut server, &mut policy, 56, KeyState::Pressed);
     tap(&mut server, &mut policy, 15);
-    assert_eq!(server.keyboard_focus(), Some(&dialog.id));
+    assert!(policy.switching.selected().is_some());
+    assert_eq!(server.keyboard_focus(), Some(&origin.id));
     server.set_input_active(false);
     policy.reconcile_windows(&mut server, false);
     assert!(server.keyboard_focus().is_none());

@@ -31,6 +31,7 @@ pub enum SceneElement<R: AppearanceRenderer> {
     Ring(RingElement<R>),
     Window(super::transition::WindowElement<R>),
     Blur(super::background::BlurElement<R>),
+    Preview(super::switcher::PreviewElement<R>),
 }
 
 macro_rules! scene_dispatch {
@@ -44,6 +45,7 @@ macro_rules! scene_dispatch {
             Self::Ring($element) => $body,
             Self::Window($element) => $body,
             Self::Blur($element) => $body,
+            Self::Preview($element) => $body,
         }
     };
 }
@@ -384,7 +386,11 @@ impl WaylandServer {
         } else {
             None
         };
+        let mut switcher = self.switcher_elements(renderer, output, output_origin, scale)?;
         let result = self.state.visit_scene_with_cursor(output, cursor, |node| {
+            if !matches!(node, SceneNode::Tree { cursor: true, .. }) {
+                elements.append(&mut switcher);
+            }
             match node {
                 SceneNode::Closing(closing) => {
                     elements.extend(
@@ -616,6 +622,7 @@ impl WaylandServer {
         if let ControlFlow::Break(result) = result {
             result?;
         }
+        elements.append(&mut switcher);
 
         Ok(elements)
     }
