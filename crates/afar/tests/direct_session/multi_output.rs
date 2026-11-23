@@ -297,7 +297,12 @@ pub(super) fn run(automatic: bool) {
     } else {
         ("drm-226-0-Virtual-2", "drm-226-0-Virtual-1", "o1")
     };
-    std::fs::write(&config, format!("layout {{ default \"floating\"; }}\noutput {first:?} {{ scale 1.5; }}\noutput {second:?} {{ scale 2; }}\n")).unwrap();
+    let desktop = "animations { enabled #false; }\nlayout { default \"floating\"; }";
+    std::fs::write(
+        &config,
+        format!("{desktop}\noutput {first:?} {{ scale 1.5; }}\noutput {second:?} {{ scale 2; }}\n"),
+    )
+    .unwrap();
     let listener = UnixListener::bind(&seat_socket).unwrap();
     let broker = thread::spawn(move || broker(listener, Arc::new(AtomicUsize::new(0))));
     let mut command = Command::new(executable);
@@ -532,7 +537,7 @@ pub(super) fn run(automatic: bool) {
 
     for (left_scale, right_scale) in [(1.25, 1.5), (1.5, 2.)] {
         let source = format!(
-            "layout {{ default \"floating\"; }}\noutput {first:?} {{ scale {left_scale}; }}\noutput {second:?} {{ scale {right_scale}; }}\n"
+            "{desktop}\noutput {first:?} {{ scale {left_scale}; }}\noutput {second:?} {{ scale {right_scale}; }}\n"
         );
         control
             .call("config.apply", json!({"kdl":source,"persist":false}))
@@ -660,6 +665,44 @@ pub(super) fn run(automatic: bool) {
                 .unwrap(),
         );
         let crtcs = device.resource_handles().unwrap();
+        let framebuffers = || {
+            crtcs
+                .crtcs()
+                .iter()
+                .map(|id| device.get_crtc(*id).unwrap().framebuffer())
+                .collect::<Vec<_>>()
+        };
+        let capture_output = state
+            .output_heads
+            .values()
+            .find(|head| head.name == second)
+            .unwrap()
+            .output
+            .clone();
+        let mut static_image = None;
+        let mut previous = framebuffers();
+        let mut replaced = 0;
+        for id in 100..108 {
+            let image = capture::snapshot_output(
+                &connection,
+                &mut queue,
+                &mut state,
+                &qh,
+                &capture_output,
+                id,
+            );
+            let current = framebuffers();
+            if id >= 102 {
+                assert!(static_image.as_ref() == Some(&image));
+                replaced += usize::from(current != previous);
+            }
+            static_image = Some(image);
+            previous = current;
+        }
+        assert_eq!(
+            replaced, 0,
+            "static captures replaced the scanout framebuffer"
+        );
         let active_crtcs = || {
             crtcs
                 .crtcs()

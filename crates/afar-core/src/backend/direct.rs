@@ -327,9 +327,6 @@ impl DirectOutput {
         }
         let window_captures = identity
             .map(|identity| server.sample_window_captures(identity, graphics.renderer(), pointer));
-        if identity.is_some_and(|identity| server.output_capture_pending(identity)) {
-            self.output.invalidate();
-        }
         let (rendered, mut sync, callbacks, presentation, visibility, fifo) =
             match self.output.render(graphics, &mut target, &elements, clear) {
                 Ok(rendered) => (
@@ -461,6 +458,7 @@ impl DirectOutput {
             && presentation.is_none()
             && lock.is_none()
             && visibility.is_none()
+            && capture.is_none()
             && fifo.is_none()
         {
             return Ok(self.finish());
