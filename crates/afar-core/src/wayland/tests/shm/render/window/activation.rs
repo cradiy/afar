@@ -57,13 +57,7 @@ struct App {
 impl App {
     fn new(server: &mut WaylandServer, position: Option<(i32, i32)>) -> Self {
         let mut client = TestClient::connect(server);
-        let managers = Managers::default();
-        client
-            .connection
-            .display()
-            .get_registry(&client.queue.handle(), managers.clone());
-        client.sync(server);
-        let manager = managers.lock().unwrap().clone().unwrap();
+        let manager = bind_manager(&mut client, server);
         let native = Native::new(&client);
         let image = pixels(&client, 8);
         if let Some(position) = position {
@@ -118,27 +112,53 @@ impl App {
     }
 
     fn token(&mut self, server: &mut WaylandServer, serial: Option<u32>) -> String {
-        let result = Token::default();
-        let token = self
-            .manager
-            .get_activation_token(&self.client.queue.handle(), result.clone());
-        if let Some(serial) = serial {
-            token.set_serial(serial, self.client.probe.seat.as_ref().unwrap());
-        }
-        token.set_surface(&self.native.surface);
-        token.set_app_id("dev.activation.destination".into());
-        token.commit();
-        self.client.sync(server);
-        let value = result.lock().unwrap().clone().unwrap();
-        token.destroy();
-        self.client.sync(server);
-        value
+        request_token(
+            &mut self.client,
+            server,
+            &self.manager,
+            Some(&self.native.surface),
+            serial,
+        )
     }
 
     fn activate(&mut self, server: &mut WaylandServer, token: &str) {
         self.manager.activate(token.into(), &self.native.surface);
         self.client.sync(server);
     }
+}
+
+fn bind_manager(client: &mut TestClient, server: &mut WaylandServer) -> Manager {
+    let managers = Managers::default();
+    client
+        .connection
+        .display()
+        .get_registry(&client.queue.handle(), managers.clone());
+    client.sync(server);
+    managers.lock().unwrap().clone().unwrap()
+}
+
+fn request_token(
+    client: &mut TestClient,
+    server: &mut WaylandServer,
+    manager: &Manager,
+    surface: Option<&wl_surface::WlSurface>,
+    serial: Option<u32>,
+) -> String {
+    let result = Token::default();
+    let token = manager.get_activation_token(&client.queue.handle(), result.clone());
+    if let Some(serial) = serial {
+        token.set_serial(serial, client.probe.seat.as_ref().unwrap());
+    }
+    if let Some(surface) = surface {
+        token.set_surface(surface);
+    }
+    token.set_app_id("dev.activation.destination".into());
+    token.commit();
+    client.sync(server);
+    let value = result.lock().unwrap().clone().unwrap();
+    token.destroy();
+    client.sync(server);
+    value
 }
 
 fn server() -> WaylandServer {
@@ -193,6 +213,91 @@ fn activation_requires_delivered_input_and_grants_are_transferable_and_single_us
     wait_for_pool_cleanup(&a.image.file);
     b.activate(&mut server, &token);
     assert_eq!(server.take_activation_request(), Some(b.id));
+}
+
+#[test]
+fn panel_can_transfer_activation_from_its_own_click_or_tap_without_keyboard_focus() {
+    use super::{layer as shell, touch as input};
+    use wayland_protocols_wlr::layer_shell::v1::client::{
+        zwlr_layer_shell_v1::Layer,
+        zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity},
+    };
+
+    let mut server = server();
+    server.state.set_touch_available(true);
+    let mut focused = App::new(&mut server, Some((0, 12)));
+    let mut target = App::new(&mut server, Some((16, 12)));
+    focused.focus(&mut server);
+    let mut shell = shell::Shell::new(&mut server);
+    let manager = bind_manager(&mut shell.client, &mut server);
+    let panel = shell.layer(
+        Layer::Top,
+        (80, 6),
+        Anchor::Top | Anchor::Left | Anchor::Right,
+        0,
+        KeyboardInteractivity::None,
+    );
+    let _image = panel.map(&mut shell, &mut server, (80, 6), 0xffdddddd);
+    let (_pointer, buttons) = pointer::bind(&mut shell.client, &mut server);
+    let (_touch, touches) = input::bind(&mut shell.client, &mut server);
+    server.pointer_motion((5., 3.).into(), InputTime::now());
+    server.pointer_button(0x110, ButtonState::Pressed, InputTime::now());
+    server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+    shell.client.sync(&mut server);
+    let click = pointer::take(&buttons)
+        .into_iter()
+        .rev()
+        .find_map(|event| match event {
+            pointer::Event::Button(.., serial) => Some(serial),
+            _ => None,
+        })
+        .unwrap();
+    let borrowed = focused.token(&mut server, Some(click));
+    target.activate(&mut server, &borrowed);
+    assert!(server.take_activation_request().is_none());
+    let unrelated = shell.client.create_surface();
+    let wrong_source = request_token(
+        &mut shell.client,
+        &mut server,
+        &manager,
+        Some(&unrelated),
+        Some(click),
+    );
+    target.activate(&mut server, &wrong_source);
+    assert!(server.take_activation_request().is_none());
+    server.pointer_motion((1., 13.).into(), InputTime::now());
+    let token = request_token(
+        &mut shell.client,
+        &mut server,
+        &manager,
+        Some(&panel.surface),
+        Some(click),
+    );
+    target.activate(&mut server, &token);
+    assert_eq!(server.take_activation_request(), Some(target.id.clone()));
+
+    input::down(&mut server, 0, 5., 3.);
+    server.state.touch_frame();
+    input::up(&mut server, 0);
+    server.state.touch_frame();
+    shell.client.sync(&mut server);
+    let tap = input::take(&touches)
+        .into_iter()
+        .find_map(|event| match event {
+            input::Event::Down(.., serial) => Some(serial),
+            _ => None,
+        })
+        .unwrap();
+    let token = request_token(&mut shell.client, &mut server, &manager, None, Some(tap));
+    target.activate(&mut server, &token);
+    assert_eq!(server.take_activation_request(), Some(target.id.clone()));
+    assert_eq!(server.keyboard_focus(), Some(&focused.id));
+
+    panel.role.destroy();
+    shell.client.sync(&mut server);
+    let retired = request_token(&mut shell.client, &mut server, &manager, None, Some(tap));
+    target.activate(&mut server, &retired);
+    assert!(server.take_activation_request().is_none());
 }
 
 #[test]

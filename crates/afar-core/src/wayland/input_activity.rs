@@ -59,6 +59,14 @@ impl InputSerials {
                 .then_some(record.when)
         })
     }
+
+    pub fn pointer_or_touch(&self, serial: Serial) -> Option<(&ObjectId, Instant)> {
+        self.0[2..6]
+            .iter()
+            .flatten()
+            .find(|record| record.serial == serial)
+            .map(|record| (&record.surface, record.when))
+    }
 }
 
 impl WaylandServer {

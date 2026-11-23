@@ -2,13 +2,17 @@ use std::time::{Duration, Instant};
 
 use smithay::{
     input::Seat,
-    reexports::wayland_server::DisplayHandle,
+    reexports::wayland_server::{DisplayHandle, backend::ClientId},
+    utils::Serial,
     wayland::xdg_activation::{
         XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
     },
 };
 
-use super::{ClientState, InputActivity, Resource, State, WaylandServer, WindowId, WlSurface};
+use super::{
+    ClientState, InputActivity, Resource, State, WaylandServer, WindowId, WlSurface,
+    scene::SceneOwner,
+};
 
 const INPUT_LIFETIME: Duration = Duration::from_secs(10);
 const MAX_TOKENS: usize = 128;
@@ -79,6 +83,32 @@ impl WaylandServer {
     }
 }
 
+impl State {
+    fn layer_activation_input(
+        &self,
+        client: &ClientId,
+        serial: Serial,
+        source: Option<&WlSurface>,
+    ) -> Option<Instant> {
+        let (surface, when) = self.input_serials.pointer_or_touch(serial)?;
+        let surface = self.surfaces.get(surface)?;
+        if surface.client()?.id() != *client {
+            return None;
+        }
+        let owner = self.surface_owner(surface)?;
+        if !matches!(owner, SceneOwner::Layer(_))
+            || !self.eligible_scene_owner(&owner)
+            || self.surface_outputs(surface).next().is_none()
+            || source.is_some_and(|source| {
+                !source.is_alive() || self.surface_owner(source).as_ref() != Some(&owner)
+            })
+        {
+            return None;
+        }
+        Some(when)
+    }
+}
+
 impl XdgActivationHandler for State {
     fn activation_state(&mut self) -> &mut XdgActivationState {
         &mut self.activation.state
@@ -97,18 +127,19 @@ impl XdgActivationHandler for State {
         if Seat::<Self>::from_resource(seat).as_ref() != Some(&self.seat) {
             return false;
         }
-        let Some(focus) = self.keyboard.current_focus() else {
+        let Some(client) = data.client_id.as_ref() else {
             return false;
         };
-        let Some(client) = focus.client() else {
-            return false;
-        };
-        if client.get_data::<ClientState>().is_none()
-            || data.client_id.as_ref() != Some(&client.id())
-        {
-            return false;
-        }
-        let Some(delivered) = self.input_serials.delivered(*serial, &focus.id()) else {
+        let focused_input = self.keyboard.current_focus().and_then(|focus| {
+            let focused = focus.client()?;
+            if focused.id() != *client || focused.get_data::<ClientState>().is_none() {
+                return None;
+            }
+            self.input_serials.delivered(*serial, &focus.id())
+        });
+        let Some(delivered) = focused_input
+            .or_else(|| self.layer_activation_input(client, *serial, data.surface.as_ref()))
+        else {
             return false;
         };
         let deadline = delivered + INPUT_LIFETIME;
