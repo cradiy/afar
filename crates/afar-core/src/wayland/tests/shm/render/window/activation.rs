@@ -374,6 +374,41 @@ fn launcher_activation_waits_until_the_layer_releases_exclusive_keyboard_focus()
 }
 
 #[test]
+fn activation_during_keyboard_resize_is_applied_when_the_operation_ends() {
+    use crate::wayland::{KeyboardWindowOperation, OperationOutcome, WindowOperation};
+
+    let mut server = server();
+    let mut foreground = App::new(&mut server, Some((0, 0)));
+    let mut target = App::new(&mut server, Some((16, 0)));
+    let serial = foreground.input(&mut server);
+    let token = foreground.token(&mut server, Some(serial));
+    let resizing = &foreground.id;
+    assert!(server.begin_keyboard_window_interaction(resizing, KeyboardWindowOperation::Resize));
+    assert!(server.step_keyboard_window_interaction(resizing, (4, 2).into()));
+
+    target.activate(&mut server, &token);
+    assert!(server.take_placement_update());
+    assert!(server.take_activation_request().is_none());
+    assert_eq!(
+        server.keyboard_window_interaction(),
+        Some((resizing, KeyboardWindowOperation::Resize))
+    );
+    assert_eq!(server.keyboard_focus(), Some(resizing));
+
+    assert!(server.finish_keyboard_window_interaction(resizing));
+    assert!(server.take_placement_update(), "finishing must wake policy");
+    // The old client has yet to ack or commit the final resize configure.
+    let activated = server.take_activation_request().unwrap();
+    assert_eq!(activated, target.id);
+    assert_eq!(
+        server.execute_window_operation(&activated, WindowOperation::Focus),
+        Ok(OperationOutcome::Applied)
+    );
+    assert_eq!(server.keyboard_focus(), Some(&activated));
+    assert!(server.take_activation_request().is_none());
+}
+
+#[test]
 fn activation_waits_for_mapping_and_grabs_without_surviving_target_unmap() {
     let mut server = server();
     let mut a = App::new(&mut server, Some((0, 0)));

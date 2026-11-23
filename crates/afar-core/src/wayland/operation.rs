@@ -55,6 +55,10 @@ impl fmt::Display for OperationError {
 impl std::error::Error for OperationError {}
 
 impl WaylandServer {
+    pub(super) fn focus_change_busy(&self) -> bool {
+        self.window_interacting() || self.pointer_grabbed() || self.touch_grabbed()
+    }
+
     /// Owner operations share admission with keyboard and automation callers.
     /// No operation forces an active user interaction to finish. Standard client
     /// requests retain their own protocol admission and lifecycle behavior.
@@ -110,7 +114,7 @@ impl WaylandServer {
                 }
                 let resolved = self.keyboard_focus_target(id);
                 if (window.is_minimized() || resolved.as_ref() != self.keyboard_focus())
-                    && (self.window_interacting() || self.pointer_grabbed() || self.touch_grabbed())
+                    && self.focus_change_busy()
                 {
                     return Err(Error::Busy);
                 }
