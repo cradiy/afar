@@ -77,6 +77,7 @@ pub struct Window {
     pub(super) management: Option<super::toplevel_management::Managed>,
     pub(super) visibility: super::minimize::Visibility,
     pub(super) icon: Option<std::sync::Arc<super::WindowIcon>>,
+    pub(super) native_app_menu: Option<Box<super::app_menu::NativeMenu>>,
 }
 
 impl Window {
@@ -488,6 +489,7 @@ impl State {
         }
         let window = self.windows.get_mut(&surface.id()).unwrap();
         if was_mapped && !window.mapped {
+            window.revoke_app_menu_presentation();
             if let Some(native) = window.native()
                 && let Some(manager) = &mut self.data_device.toplevel_drag
             {
@@ -570,6 +572,7 @@ impl XdgShellHandler for State {
                 management: None,
                 visibility: Default::default(),
                 icon: None,
+                native_app_menu: None,
             },
         );
     }

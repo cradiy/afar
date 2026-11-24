@@ -85,6 +85,7 @@ version = "0.1.0"
 dependencies = [
  "wayland-backend",
  "wayland-client",
+ "wayland-protocols",
  "wayland-scanner",
  "wayland-server",
 ]

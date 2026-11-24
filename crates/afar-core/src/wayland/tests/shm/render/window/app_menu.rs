@@ -1,4 +1,8 @@
 use super::*;
+use afar_protocols::afar_appmenu::client::{
+    afar_appmenu_manager_v1::AfarAppmenuManagerV1,
+    afar_appmenu_v1::{self, AfarAppmenuV1, Mode},
+};
 use afar_protocols::appmenu::client::{
     org_kde_kwin_appmenu::OrgKdeKwinAppmenu, org_kde_kwin_appmenu_manager::OrgKdeKwinAppmenuManager,
 };
@@ -48,6 +52,119 @@ fn address(service: &str, path: &str) -> AppMenuAddress {
         service_name: service.into(),
         object_path: path.into(),
     }
+}
+
+type NativeGlobal = Arc<Mutex<Option<AfarAppmenuManagerV1>>>;
+type Presentation = Arc<Mutex<Vec<(u32, Mode)>>>;
+
+delegate_noop!(Probe: AfarAppmenuManagerV1);
+
+impl Dispatch<wl_registry::WlRegistry, NativeGlobal> for Probe {
+    fn event(
+        _: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        manager: &NativeGlobal,
+        _: &Connection,
+        queue: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+            && interface == "afar_appmenu_manager_v1"
+        {
+            assert_eq!(version, 1);
+            *manager.lock().unwrap() = Some(registry.bind(name, 1, queue, ()));
+        }
+    }
+}
+
+impl Dispatch<AfarAppmenuV1, Presentation> for Probe {
+    fn event(
+        _: &mut Self,
+        _: &AfarAppmenuV1,
+        event: afar_appmenu_v1::Event,
+        presentation: &Presentation,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let afar_appmenu_v1::Event::Presentation { serial, mode } = event {
+            presentation
+                .lock()
+                .unwrap()
+                .push((serial, mode.into_result().unwrap()));
+        }
+    }
+}
+
+#[test]
+fn native_app_menu_keeps_local_fallback_across_replacement_and_remapping() {
+    let mut server = WaylandServer::new().unwrap();
+    server.enable_native_app_menu();
+    let mut client = TestClient::connect(&mut server);
+    let manager = NativeGlobal::default();
+    let _registry = client
+        .connection
+        .display()
+        .get_registry(&client.queue.handle(), manager.clone());
+    client.sync(&mut server);
+    let manager = manager.lock().unwrap().take().unwrap();
+    let native = Native::new(&client);
+    let updates = Presentation::default();
+    let menu = manager.get_menu(&native.top, &client.queue.handle(), updates.clone());
+    manager.destroy();
+    menu.set_address(1, ":1.42".into(), "/First".into());
+    client.sync(&mut server);
+    let buffer = client.buffer(8, 6, wl_shm::Format::Xrgb8888);
+    native.map(&mut client, &mut server, &buffer);
+    let id = native.id(&server, &client);
+    let window = server.window(&id).unwrap();
+    let mapping = window.mapping().unwrap();
+    let (first, generation) = window.native_app_menu().unwrap();
+    assert_eq!(first, &address(":1.42", "/First"));
+    assert!(server.set_app_menu_presented(&mapping, generation, true));
+    client.sync(&mut server);
+    assert_eq!(
+        *updates.lock().unwrap(),
+        [(1, Mode::Local), (1, Mode::Global)]
+    );
+
+    menu.set_address(2, ":1.42".into(), "/Second".into());
+    client.sync(&mut server);
+    let (second, current) = server.window(&id).unwrap().native_app_menu().unwrap();
+    assert_eq!(second, &address(":1.42", "/Second"));
+    assert!(!server.set_app_menu_presented(&mapping, generation, true));
+    assert!(server.set_app_menu_presented(&mapping, current, true));
+    native.surface.attach(None, 0, 0);
+    native.surface.commit();
+    client.sync(&mut server);
+    native.map(&mut client, &mut server, &buffer);
+    let remapped = server.window(&id).unwrap().mapping().unwrap();
+    assert!(!server.set_app_menu_presented(&mapping, current, true));
+    assert!(server.set_app_menu_presented(&remapped, current, true));
+    server.revoke_app_menu_presentations();
+    menu.clear(3);
+    client.sync(&mut server);
+    assert_eq!(
+        *updates.lock().unwrap(),
+        [
+            (1, Mode::Local),
+            (1, Mode::Global),
+            (2, Mode::Local),
+            (2, Mode::Global),
+            (2, Mode::Local),
+            (2, Mode::Global),
+            (2, Mode::Local),
+            (3, Mode::Local)
+        ]
+    );
+    assert!(server.window(&id).unwrap().native_app_menu().is_none());
+    menu.set_address(4, ":1.42".into(), "/Third".into());
+    menu.destroy();
+    client.sync(&mut server);
+    assert!(server.window(&id).unwrap().native_app_menu().is_none());
 }
 
 #[test]

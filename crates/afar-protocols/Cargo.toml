@@ -6,14 +6,15 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-client = ["dep:wayland-client"]
-server = ["dep:wayland-server"]
+client = ["dep:wayland-client", "wayland-protocols/client"]
+server = ["dep:wayland-server", "wayland-protocols/server"]
 
 [dependencies]
 wayland-backend.workspace = true
 wayland-scanner.workspace = true
 wayland-client = { workspace = true, optional = true }
 wayland-server = { workspace = true, optional = true }
+wayland-protocols = { workspace = true, optional = true }
 
 # wayland-scanner generates FFI; handwritten compositor crates forbid unsafe code.
 [lints.rust]
