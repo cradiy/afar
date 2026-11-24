@@ -219,6 +219,7 @@ impl WaylandServer {
     /// Xdg-activation v1 grants single-use native activation from delivered input,
     /// expiring ten seconds after that input. Seat/output loss revokes these grants.
     /// KDE AppMenu manager v2 associates native surfaces with session-bus menu addresses.
+    /// Afar AppMenu manager v1 associates xdg toplevels with session-bus menu addresses.
     /// Xdg-toplevel-icon v1 snapshots names and SHM pixels at assignment and applies them on commit.
     /// Xdg-system-bell v1 provides a short visual border pulse without changing focus.
     pub fn new() -> Result<Self, InitError> {

@@ -102,7 +102,6 @@ impl Dispatch<AfarAppmenuV1, Presentation> for Probe {
 #[test]
 fn native_app_menu_keeps_local_fallback_across_replacement_and_remapping() {
     let mut server = WaylandServer::new().unwrap();
-    server.enable_native_app_menu();
     let mut client = TestClient::connect(&mut server);
     let manager = NativeGlobal::default();
     let _registry = client

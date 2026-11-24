@@ -67,6 +67,7 @@ impl NativeMenu {
 
 pub(super) fn register(display: &DisplayHandle) {
     display.create_global::<State, OrgKdeKwinAppmenuManager, _>(2, ());
+    display.create_global::<State, AfarAppmenuManagerV1, _>(1, ());
 }
 
 impl Window {
@@ -95,13 +96,6 @@ impl Window {
 }
 
 impl WaylandServer {
-    /// Advertise the app menu manager once the session owner can broker presentation.
-    pub fn enable_native_app_menu(&mut self) {
-        self.display
-            .handle()
-            .create_global::<State, AfarAppmenuManagerV1, _>(1, ());
-    }
-
     pub fn set_app_menu_presented(
         &mut self,
         mapping: &WindowMapping,
