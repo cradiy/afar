@@ -4,7 +4,7 @@ use smithay::{
 };
 
 pub(super) const HEIGHT: i32 = 26;
-pub(super) const ACTIVE_WIDTH: i32 = 48;
+pub(super) const ACTIVE_WIDTH: i32 = 36;
 const SCALE: i32 = 2;
 
 pub(super) fn width(selected: bool) -> i32 {

@@ -69,18 +69,19 @@ fn window_tabs_render_one_client_and_damage_the_highlight_on_selection() {
     let (before, _, _) = canvas.render_on(&server, Some(&output));
     let pixel = |x: usize, y: usize| y * 128 + x;
     assert_eq!(before[pixel(90, 36)], RED);
-    assert_eq!(before[pixel(28, 21)], BLACK);
-    assert_eq!(before[pixel(52, 50)], BLACK);
-    assert_eq!(before[pixel(33, 34)], 0xffc098f7);
-    assert!((before[pixel(51, 34)] >> 16) & 0xff < 130);
+    assert_eq!(before[pixel(40, 21)], BLACK);
+    assert_eq!(before[pixel(58, 50)], BLACK);
+    assert_eq!(before[pixel(39, 34)], BLACK);
+    assert_eq!(before[pixel(42, 34)], 0xffc098f7);
+    assert!((before[pixel(57, 34)] >> 16) & 0xff < 130);
     assert!(!before.contains(&BLUE));
     assert!(server.set_keyboard_focus(Some(&second)));
     let (after, changed, _) = canvas.render_on(&server, Some(&output));
     assert!(changed);
     assert_eq!(after[pixel(90, 36)], BLUE);
     assert!(!after.contains(&RED));
-    assert_eq!(after[pixel(33, 34)], BLACK);
-    assert_eq!(after[pixel(33, 66)], before[pixel(33, 34)]);
+    assert_eq!(after[pixel(42, 34)], BLACK);
+    assert_eq!(after[pixel(42, 66)], before[pixel(42, 34)]);
     assert!(!canvas.render_on(&server, Some(&output)).1);
 }
 
