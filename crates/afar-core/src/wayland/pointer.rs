@@ -354,6 +354,7 @@ impl State {
         }
         self.refresh_drag();
         if self.pointer_drag_active() {
+            self.set_hovered_tab_strip(None);
             self.drag_motion(location, time, moved);
             return;
         }
@@ -382,6 +383,7 @@ impl State {
             old = None;
         }
         let focus = if pointer.is_grabbed() {
+            self.set_hovered_tab_strip(None);
             old.clone().map(|surface| {
                 let origin = self
                     .surface_transform(&surface)
@@ -390,7 +392,7 @@ impl State {
                 (surface, origin)
             })
         } else {
-            self.surface_under(location).map(|hit| {
+            self.pointer_hit(location).map(|hit| {
                 let origin = hit.transform().input_origin(location);
                 (hit.surface, origin)
             })
@@ -434,6 +436,7 @@ impl State {
         }
         let pointer = self.pointer.clone();
         self.pointer_present = false;
+        self.set_hovered_tab_strip(None);
         self.release_pointer_buttons(time);
         pointer.motion(
             self,

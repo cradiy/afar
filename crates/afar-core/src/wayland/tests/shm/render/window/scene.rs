@@ -1,4 +1,5 @@
 use crate::composition::{OutputCompositor, OutputGeometry};
+use smithay::backend::input::InputTime;
 use smithay::utils::{Logical, Point, Scale};
 use wayland_client::protocol::wl_region;
 
@@ -15,7 +16,7 @@ const WHITE: u32 = 0xffffffff;
 const BLACK: u32 = 0xff000000;
 
 #[test]
-fn window_tabs_render_one_client_and_damage_the_highlight_on_selection() {
+fn window_tabs_reveal_on_hover_and_damage_the_highlight_on_selection() {
     let mut server = WaylandServer::new().unwrap();
     server.publish_output(
         OutputDescription::nested(),
@@ -66,8 +67,16 @@ fn window_tabs_render_one_client_and_damage_the_highlight_on_selection() {
         }],
     );
     let mut canvas = Canvas::new((128, 100), (0, 0), 1.);
-    let (before, _, _) = canvas.render_on(&server, Some(&output));
     let pixel = |x: usize, y: usize| y * 128 + x;
+    let (hidden, _, _) = canvas.render_on(&server, Some(&output));
+    assert_eq!(hidden[pixel(42, 34)], BLACK);
+    assert_eq!(hidden[pixel(90, 36)], RED);
+    server.take_output_update();
+
+    server.pointer_motion((58., 20.).into(), InputTime::now());
+    assert!(server.take_output_update());
+    let (before, changed, _) = canvas.render_on(&server, Some(&output));
+    assert!(changed);
     assert_eq!(before[pixel(90, 36)], RED);
     assert_eq!(before[pixel(40, 21)], BLACK);
     assert_eq!(before[pixel(58, 50)], BLACK);
@@ -83,6 +92,14 @@ fn window_tabs_render_one_client_and_damage_the_highlight_on_selection() {
     assert_eq!(after[pixel(42, 34)], BLACK);
     assert_eq!(after[pixel(42, 66)], before[pixel(42, 34)]);
     assert!(!canvas.render_on(&server, Some(&output)).1);
+
+    server.take_output_update();
+    server.pointer_motion((90., 36.).into(), InputTime::now());
+    assert!(server.take_output_update());
+    let (hidden, changed, _) = canvas.render_on(&server, Some(&output));
+    assert!(changed);
+    assert_eq!(hidden[pixel(42, 66)], BLACK);
+    assert_eq!(hidden[pixel(90, 36)], BLUE);
 }
 
 #[test]

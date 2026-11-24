@@ -110,6 +110,13 @@ impl WaylandServer {
 }
 
 impl State {
+    pub(super) fn set_hovered_tab_strip(&mut self, window: Option<WindowId>) {
+        if self.hovered_tab_strip != window {
+            self.hovered_tab_strip = window;
+            self.output_update = true;
+        }
+    }
+
     fn tabs_changed(&mut self) {
         self.output_update = true;
         self.refresh_window_suspensions();
