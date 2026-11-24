@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 
 use crate::Failure;
 
-pub const ACTIONS: [&str; 21] = [
+pub const ACTIONS: [&str; 23] = [
     "app.spawn",
     "window.focus",
     "window.close",
@@ -23,6 +23,8 @@ pub const ACTIONS: [&str; 21] = [
     "layout.move",
     "layout.join",
     "layout.split",
+    "layout.set_tabbed",
+    "layout.toggle_tabbed",
     "layout.toggle_full_width",
     "layout.cycle_width",
     "layout.center_column",
@@ -70,6 +72,15 @@ pub enum Action {
     #[serde(rename = "layout.toggle_full_width")]
     #[command(name = "layout.toggle_full_width")]
     LayoutToggleFullWidth {},
+    #[serde(rename = "layout.set_tabbed")]
+    #[command(name = "layout.set_tabbed")]
+    LayoutSetTabbed {
+        #[arg(long, required = true, action = clap::ArgAction::Set)]
+        enabled: bool,
+    },
+    #[serde(rename = "layout.toggle_tabbed")]
+    #[command(name = "layout.toggle_tabbed")]
+    LayoutToggleTabbed {},
     #[serde(rename = "layout.move")]
     #[command(name = "layout.move")]
     LayoutMove {

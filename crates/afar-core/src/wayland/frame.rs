@@ -92,7 +92,9 @@ impl WaylandServer {
                 } if bounds.is_some_and(|bounds| area.contains_rect(bounds)) => {
                     return std::ops::ControlFlow::Break(());
                 }
-                super::scene::SceneNode::Backdrop { .. } | super::scene::SceneNode::Closing(_) => {}
+                super::scene::SceneNode::Backdrop { .. }
+                | super::scene::SceneNode::Closing(_)
+                | super::scene::SceneNode::Tabs { .. } => {}
             }
             std::ops::ControlFlow::Continue(())
         });

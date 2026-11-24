@@ -96,6 +96,7 @@ mod suspension;
 mod switcher;
 mod syncobj;
 mod tablet;
+mod tabs;
 mod toplevel_icon;
 mod toplevel_management;
 mod toplevel_tag;
@@ -135,6 +136,7 @@ pub(crate) use session_lock::LockFrame;
 pub use size_constraints::WindowSizeConstraints;
 pub use source::{WaylandEvent, WaylandSource};
 pub use syncobj::ExplicitSyncCapabilities;
+pub use tabs::WindowTabGroup;
 pub use toplevel_icon::{IconImage, WindowIcon};
 pub use window::{Window, WindowId, WindowMapping};
 pub use window_mode::{WindowMode, WindowModeAction, WindowPending};
@@ -267,6 +269,7 @@ impl WaylandServer {
             ),
             bell: bell::Bell::new(&display.handle()),
             switcher: switcher::Switcher::default(),
+            tabs: HashMap::new(),
             rendering_active: true,
             motion_enabled: false,
             animations: Animations::default(),
@@ -617,6 +620,7 @@ struct State {
     _input_timestamps: smithay::wayland::input_timestamps::InputTimestampsState,
     bell: bell::Bell,
     switcher: switcher::Switcher,
+    tabs: HashMap<smithay::output::WeakOutput, tabs::OutputTabs>,
     rendering_active: bool,
     motion_enabled: bool,
     animations: Animations,

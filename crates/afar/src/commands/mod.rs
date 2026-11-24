@@ -114,6 +114,7 @@ pub(super) enum Shortcut {
     Join(afar_control::HorizontalDirection),
     Split(afar_control::HorizontalDirection),
     ToggleFullWidth,
+    Tabbed(Option<bool>),
     CycleWidth,
     CenterColumn,
     KeyboardOperation(KeyboardWindowOperation),

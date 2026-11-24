@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use afar_core::wayland::{WindowLayoutResize, WindowMapping};
+use afar_core::wayland::{WindowLayoutResize, WindowMapping, WindowTabGroup};
 use smithay::output::WeakOutput;
 use smithay::utils::{Logical, Rectangle, Serial, Size};
 
@@ -21,6 +21,7 @@ struct Column {
     full_width: bool,
     height: Option<i32>,
     focused: Option<WindowMapping>,
+    tabbed: Option<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -69,6 +70,7 @@ pub(super) struct Scrolling {
     next_column: u64,
     heights: HashMap<WindowMapping, i32>,
     resizing: Option<Resize>,
+    tabbed_apps: std::rc::Rc<std::collections::HashSet<String>>,
 }
 
 struct Resize {
@@ -80,6 +82,7 @@ struct Resize {
 
 struct Projection {
     placements: Vec<WindowPlacement>,
+    tabs: Vec<WindowTabGroup>,
     offset: i64,
     centered: Option<Centered>,
     waiting: bool,
@@ -105,6 +108,7 @@ impl Scrolling {
             next_column: 0,
             heights: HashMap::new(),
             resizing: None,
+            tabbed_apps: Default::default(),
         }
     }
 
@@ -215,7 +219,7 @@ impl Scrolling {
 
     fn committed(
         &mut self,
-        server: &WaylandServer,
+        server: &mut WaylandServer,
         layout: Layout,
         projection: Projection,
         outcome: OperationOutcome,
@@ -228,6 +232,7 @@ impl Scrolling {
         {
             log::warn!("No scrolling area remains after padding; windows retained as floating");
         }
+        server.set_window_tabs(&self.output, projection.tabs);
         let focused = self.focused_mapping(server);
         if focused != self.focused {
             log::info!(target: "afar::layout", "Scrolling focus={focused:?} viewport_offset={}", projection.offset);
@@ -259,6 +264,7 @@ impl Scrolling {
         request: Option<(&WindowId, Option<Rectangle<i32, Logical>>)>,
     ) -> Result<Projection, LayoutError> {
         let mut placements = Vec::new();
+        let mut tabs = Vec::new();
         for window in view
             .windows()
             .filter(|window| window.parent().is_some() && window.tiled_geometry().is_some())
@@ -279,6 +285,7 @@ impl Scrolling {
             }
             return Ok(Projection {
                 placements,
+                tabs,
                 offset: self.offset,
                 centered: None,
                 waiting: false,
@@ -291,6 +298,7 @@ impl Scrolling {
             placements.extend(without_layout_area(view, request.map(|(target, _)| target)));
             return Ok(Projection {
                 placements,
+                tabs,
                 offset: 0,
                 centered: None,
                 waiting: false,
@@ -318,9 +326,14 @@ impl Scrolling {
             if windows.is_empty() {
                 continue;
             }
+            let tabbed = self.is_tabbed(column, &windows);
             let sizes = self.sizes(column, &windows, layout, area.size)?;
             let extent = match windows[0].mode() {
-                WindowMode::Normal => sizes[0].w,
+                WindowMode::Normal => {
+                    sizes[0]
+                        .w
+                        .saturating_add(if tabbed { WindowTabGroup::WIDTH } else { 0 })
+                }
                 WindowMode::Maximized => work_area.size.w,
                 WindowMode::Fullscreen => output.size.w,
             };
@@ -330,11 +343,13 @@ impl Scrolling {
                 .zip(sizes)
                 .map(|(window, size)| {
                     let row = (window, top, size);
-                    top += i64::from(size.h) + i64::from(layout.column_gap);
+                    if !tabbed {
+                        top += i64::from(size.h) + i64::from(layout.column_gap);
+                    }
                     row
                 })
                 .collect();
-            columns.push((column.id, rows, x, extent));
+            columns.push((column, rows, x, extent, tabbed));
             x += i64::from(extent) + i64::from(layout.column_gap);
         }
         let total = (x - i64::from(layout.column_gap)).max(0);
@@ -347,26 +362,26 @@ impl Scrolling {
         {
             root = view.window(parent);
         }
-        let focused = columns.iter().find(|(_, rows, _, _)| {
+        let focused = columns.iter().find(|(_, rows, _, _, _)| {
             rows.iter()
                 .any(|(window, _, _)| root.is_some_and(|root| root.id() == window.id()))
         });
-        let centered = self
-            .centered
-            .filter(|centered| centered.focus_column == focused.map(|(id, _, _, _)| *id));
+        let centered = self.centered.filter(|centered| {
+            centered.focus_column == focused.map(|(column, _, _, _, _)| column.id)
+        });
         let center = centered.and_then(|centered| {
-            columns.iter().find(|(id, rows, _, _)| {
-                *id == centered.column
+            columns.iter().find(|(column, rows, _, _, _)| {
+                column.id == centered.column
                     && rows.iter().all(|(window, _, _)| {
                         window.mode() == WindowMode::Normal && !window.is_changing_mode()
                     })
             })
         });
-        let centered = if let Some((_, _, left, extent)) = center {
+        let centered = if let Some((_, _, left, extent, _)) = center {
             offset = *left - (i64::from(area.size.w) - i64::from(*extent)).max(0) / 2;
             centered
         } else {
-            if let Some((_, rows, left, extent)) = focused {
+            if let Some((_, rows, left, extent, _)) = focused {
                 let right = *left + i64::from(*extent);
                 if rows[0].0.mode() != WindowMode::Normal {
                     let target = if rows[0].0.mode() == WindowMode::Fullscreen {
@@ -402,10 +417,40 @@ impl Scrolling {
             }
         }
         let mut waiting = false;
-        for (_, rows, left, extent) in &columns {
+        for (column, rows, left, extent, tabbed) in &columns {
+            if *tabbed {
+                let members: Vec<_> = rows
+                    .iter()
+                    .map(|(window, _, _)| window.mapping().unwrap())
+                    .collect();
+                let selected = root
+                    .and_then(|window| members.iter().position(|id| id.id() == window.id()))
+                    .or_else(|| {
+                        column
+                            .focused
+                            .as_ref()
+                            .and_then(|id| members.iter().position(|member| member == id))
+                    })
+                    .or_else(|| {
+                        column.focused.as_ref().and_then(|id| {
+                            let index = column.members.iter().position(|member| member == id)?;
+                            column.members[index..]
+                                .iter()
+                                .chain(column.members[..index].iter().rev())
+                                .find_map(|member| members.iter().position(|id| id == member))
+                        })
+                    })
+                    .unwrap_or(0);
+                tabs.push(WindowTabGroup { members, selected });
+            }
             for (window, top, size) in rows {
                 // Content coordinates remain wide; only far-offscreen scene positions saturate.
-                let x = (i64::from(area.loc.x) + left - offset).clamp(
+                let tab_width = if *tabbed {
+                    i64::from(WindowTabGroup::WIDTH)
+                } else {
+                    0
+                };
+                let x = (i64::from(area.loc.x) + left - offset + tab_width).clamp(
                     i64::from(i32::MIN),
                     i64::from(i32::MAX) - i64::from(size.w.max(*extent)),
                 ) as i32;
@@ -485,6 +530,7 @@ impl Scrolling {
         }
         Ok(Projection {
             placements,
+            tabs,
             offset,
             centered,
             waiting,
@@ -558,7 +604,16 @@ impl Scrolling {
         }
         let old_width = self.columns[column].width;
         if size.w != current_width {
-            self.columns[column].width = Some(ColumnWidth::Fixed(size.w));
+            let windows: Vec<_> = self
+                .visible(server, column)
+                .map(|mapping| server.window(mapping.id()).unwrap())
+                .collect();
+            let strip = if self.is_tabbed(&self.columns[column], &windows) {
+                WindowTabGroup::WIDTH
+            } else {
+                0
+            };
+            self.columns[column].width = Some(ColumnWidth::Fixed(size.w.saturating_add(strip)));
         }
         let old_height = self.columns[column].height;
         let old_heights = self.heights.clone();

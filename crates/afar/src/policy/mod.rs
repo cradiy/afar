@@ -123,6 +123,8 @@ impl DesktopPolicy {
             let settings = pointer_settings.borrow();
             pointer_press(server, button, time, &settings.pointer, settings.layout)
         });
+        let mut layout = layout::Arrangement::default();
+        layout.set_tabbed_apps(tabbed_apps(&settings.borrow()));
         let policy = Self {
             last_mapping: 0,
             initial_rules: rules::InitialRules::default(),
@@ -138,7 +140,7 @@ impl DesktopPolicy {
             configuration_revision: 1,
             configuration_rejection: RefCell::new(None),
             layout_pending: false,
-            layout: layout::Arrangement::default(),
+            layout,
             tile_drop: None,
             spawns: Default::default(),
         };
@@ -217,6 +219,8 @@ impl DesktopPolicy {
         // A completed pointer grab still has one drop decision belonging to
         // its original settings before the replacement can affect new gestures.
         self.finish_pointer_move(server);
+        let tabbed = tabbed_apps(&settings);
+        let previous_tabbed = tabbed_apps(&self.settings.borrow());
         if settings.layout != self.settings.borrow().layout {
             let progress = self.layout.configure(server, settings.layout);
             if progress != layout::Progress::Applied {
@@ -248,6 +252,10 @@ impl DesktopPolicy {
         server.set_animations(settings.animations);
         server.set_appearance(settings.appearance);
         *self.settings.borrow_mut() = settings;
+        if tabbed != previous_tabbed {
+            self.layout.set_tabbed_apps(tabbed);
+            self.reconcile_layout(server);
+        }
         self.configuration_revision = self
             .configuration_revision
             .checked_add(1)
@@ -809,6 +817,7 @@ impl DesktopPolicy {
                 | Shortcut::Join(_)
                 | Shortcut::Split(_)
                 | Shortcut::ToggleFullWidth
+                | Shortcut::Tabbed(_)
                 | Shortcut::CycleWidth
                 | Shortcut::CenterColumn => {
                     let operation = match operation {
@@ -818,6 +827,7 @@ impl DesktopPolicy {
                         Shortcut::CenterColumn => layout::LayoutOperation::CenterColumn,
                         Shortcut::CycleWidth => layout::LayoutOperation::CycleWidth,
                         Shortcut::ToggleFullWidth => layout::LayoutOperation::ToggleFullWidth,
+                        Shortcut::Tabbed(enabled) => layout::LayoutOperation::Tabbed(enabled),
                         _ => unreachable!(),
                     };
                     changed |= self
@@ -922,6 +932,17 @@ fn reachable_position(
         .into()
 }
 
+fn tabbed_apps(settings: &Settings) -> Rc<HashSet<String>> {
+    Rc::new(
+        settings
+            .window_rules
+            .iter()
+            .filter(|(_, rule)| rule.tabbed == Some(true))
+            .map(|(id, _)| id.clone())
+            .collect(),
+    )
+}
+
 fn pointer_press(
     server: &mut WaylandServer,
     button: u32,
@@ -929,7 +950,7 @@ fn pointer_press(
     settings: &Pointer,
     layout: crate::config::Layout,
 ) -> bool {
-    if server.window_switcher_press(button) {
+    if server.window_switcher_press(button) || server.window_tab_press(button) {
         return true;
     }
     log::info!(target: "afar::interaction", "Pointer press button={button:#x} position={:?} modifiers={:?} active={} grabbed={} inhibited={}",

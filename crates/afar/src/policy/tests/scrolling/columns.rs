@@ -668,3 +668,107 @@ fn a_fullscreen_return_keeps_relative_row_order_after_the_preceding_window_close
     assert_eq!(slot(&server, &b).loc.x, slot(&server, &c).loc.x);
     assert!(slot(&server, &b).loc.y < slot(&server, &c).loc.y);
 }
+
+#[test]
+fn same_app_tabs_switch_by_keyboard_and_pointer_and_runtime_overrides_the_rule() {
+    let mut server = WaylandServer::new().unwrap();
+    let settings = unpadded_settings();
+    let mut policy = DesktopPolicy::new(&mut server, settings.clone()).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (100, 80));
+    let b = client.window(&mut server, (100, 80));
+    for window in [&a, &b] {
+        window.top.set_app_id("org.example.Editor".into());
+    }
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&a, &b]);
+    invoke(&mut policy, &mut server, &b, "layout.join", "left").unwrap();
+    settle(&mut client, &mut server, &[&a, &b]);
+    let rows = [slot(&server, &a), slot(&server, &b)];
+    assert!(rows[0].loc.y < rows[1].loc.y);
+
+    let mut configured = settings.clone();
+    let rules = Settings::parse(
+        std::path::Path::new("tabs.kdl"),
+        r#"window-rules { rule app-id="org.example.Editor" { tabbed #true; } }"#,
+    )
+    .unwrap();
+    configured.window_rules = rules.window_rules;
+    assert!(
+        policy
+            .offer_configuration(&mut server, configured.clone())
+            .unwrap()
+    );
+    settle(&mut client, &mut server, &[&a, &b]);
+    let tab = slot(&server, &a);
+    assert_eq!(tab, slot(&server, &b));
+    let content = (f64::from(tab.loc.x + 20), f64::from(tab.loc.y + 20)).into();
+    assert_eq!(server.window_under(content).unwrap().window, b.id);
+    chord(&mut server, &mut policy, &[125, 37]);
+    assert_eq!(server.keyboard_focus(), Some(&a.id));
+    assert_eq!(server.window_under(content).unwrap().window, a.id);
+    chord(&mut server, &mut policy, &[125, 37]);
+    assert_eq!(server.keyboard_focus(), Some(&a.id));
+    chord(&mut server, &mut policy, &[125, 36]);
+    assert_eq!(server.keyboard_focus(), Some(&b.id));
+    chord(&mut server, &mut policy, &[125, 37]);
+    server.pointer_motion(
+        (
+            f64::from(tab.loc.x - 6),
+            f64::from(tab.loc.y + tab.size.h * 3 / 4),
+        )
+            .into(),
+        InputTime::now(),
+    );
+    assert!(policy.pointer_press(&mut server, 0x110, InputTime::now()));
+    assert_eq!(server.keyboard_focus(), Some(&b.id));
+    assert_eq!(server.window_under(content).unwrap().window, b.id);
+    assert!(!server.window(&a.id).unwrap().is_minimized());
+
+    chord(&mut server, &mut policy, &[125, 29, 20]);
+    settle(&mut client, &mut server, &[&a, &b]);
+    assert_eq!([slot(&server, &a), slot(&server, &b)], rows);
+    assert_eq!(server.keyboard_focus(), Some(&b.id));
+    assert!(policy.offer_configuration(&mut server, settings).unwrap());
+    assert!(policy.offer_configuration(&mut server, configured).unwrap());
+    assert_eq!([slot(&server, &a), slot(&server, &b)], rows);
+
+    let invocation = afar_control::Invocation::parse(
+        afar_control::json!({
+            "action": "layout.set_tabbed", "target": "focused", "args": {"enabled": true}
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    )
+    .unwrap();
+    policy
+        .execute_window_control(&mut server, invocation)
+        .unwrap();
+    settle(&mut client, &mut server, &[&a, &b]);
+    assert_eq!(slot(&server, &a), slot(&server, &b));
+    assert!(server.set_window_minimized(&b.id, true));
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(server.keyboard_focus(), Some(&a.id));
+    assert_eq!(slot(&server, &a).size, (496, 600).into());
+    assert!(server.set_window_minimized(&b.id, false));
+    policy.reconcile_windows(&mut server, true);
+    chord(&mut server, &mut policy, &[125, 36]);
+    assert_eq!(server.keyboard_focus(), Some(&b.id));
+    b.surface.attach(None, 0, 0);
+    b.surface.commit();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(server.keyboard_focus(), Some(&a.id));
+    settle(&mut client, &mut server, &[&a]);
+    assert_eq!(slot(&server, &a).size, (496, 600).into());
+    b.top.set_app_id("org.example.Editor".into());
+    b.surface.commit();
+    client.sync(&mut server);
+    client.commit(&mut server, &b.surface, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&a, &b]);
+    assert_ne!(slot(&server, &a).loc.x, slot(&server, &b).loc.x);
+}

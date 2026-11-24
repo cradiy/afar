@@ -136,6 +136,24 @@ impl DesktopPolicy {
                     )
                     .map_err(layout_failure);
             }
+            Action::LayoutSetTabbed { enabled } => {
+                return self
+                    .request_layout(
+                        server,
+                        &target,
+                        super::layout::LayoutOperation::Tabbed(Some(enabled)),
+                    )
+                    .map_err(layout_failure);
+            }
+            Action::LayoutToggleTabbed {} => {
+                return self
+                    .request_layout(
+                        server,
+                        &target,
+                        super::layout::LayoutOperation::Tabbed(None),
+                    )
+                    .map_err(layout_failure);
+            }
             Action::LayoutMove { direction } => {
                 let direction = match direction {
                     Direction::Left => crate::commands::Direction::Left,

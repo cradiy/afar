@@ -104,9 +104,15 @@ impl State {
             return;
         }
         self.dialog_focus_dirty = true;
+        let replacement = self
+            .windows
+            .get(root)
+            .and_then(|window| self.tab_focus_replacement(window));
         for (id, hidden) in &changes {
             if *hidden {
-                self.minimize_window_visual(&id.surface);
+                if !self.tab_hidden(&self.windows[&id.surface]) {
+                    self.minimize_window_visual(&id.surface);
+                }
             } else {
                 self.restore_window_visual(&id.surface);
             }
@@ -140,6 +146,7 @@ impl State {
             .is_some_and(|id| self.windows[&id.surface].is_minimized())
         {
             self.cancel_keyboard();
+            self.restore_parent_focus(replacement);
         }
         self.refresh_input_popup();
         self.refresh_pointer(InputTime::now());

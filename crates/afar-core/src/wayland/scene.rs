@@ -174,6 +174,11 @@ impl SceneOwner {
 
 /// A scene hit owns its exact surface and desktop origin. Some input targets,
 /// such as lock surfaces, do not belong to a managed window.
+enum SceneHit {
+    Surface(SurfaceHit),
+    Tab(super::WindowMapping),
+}
+
 pub(super) struct SurfaceHit {
     pub surface: WlSurface,
     pub origin: Point<f64, Logical>,
@@ -213,6 +218,10 @@ impl SurfaceHit {
 
 pub(super) enum SceneNode<'a> {
     Closing(&'a super::transition::Closing),
+    Tabs {
+        group: &'a super::tabs::Group,
+        area: Rectangle<f64, Logical>,
+    },
     Tree {
         surface: &'a WlSurface,
         origin: Point<f64, Logical>,
@@ -392,6 +401,13 @@ impl WaylandServer {
                 elements.append(&mut switcher);
             }
             match node {
+                SceneNode::Tabs { group, area } => {
+                    elements.extend(
+                        group
+                            .elements(area, output_origin, scale)
+                            .map(SceneElement::Backdrop),
+                    );
+                }
                 SceneNode::Closing(closing) => {
                     elements.extend(
                         closing
@@ -690,6 +706,24 @@ impl State {
         point: Point<f64, Logical>,
         excluded: Option<&WindowId>,
     ) -> Option<SurfaceHit> {
+        match self.scene_hit(point, excluded)? {
+            SceneHit::Surface(hit) => Some(hit),
+            SceneHit::Tab(_) => None,
+        }
+    }
+
+    pub(super) fn tab_under(&self, point: Point<f64, Logical>) -> Option<super::WindowMapping> {
+        match self.scene_hit(point, None)? {
+            SceneHit::Tab(mapping) => Some(mapping),
+            SceneHit::Surface(_) => None,
+        }
+    }
+
+    fn scene_hit(
+        &self,
+        point: Point<f64, Logical>,
+        excluded: Option<&WindowId>,
+    ) -> Option<SceneHit> {
         let output = self
             .outputs
             .iter()
@@ -727,13 +761,18 @@ impl State {
                         (0, 0),
                         WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE,
                     ) {
-                        return ControlFlow::Break(Some(SurfaceHit {
+                        return ControlFlow::Break(Some(SceneHit::Surface(SurfaceHit {
                             surface,
                             origin: origin + offset.to_f64().upscale(scale),
                             window: window.cloned(),
                             scale,
-                        }));
+                        })));
                     }
+                }
+                SceneNode::Tabs { group, area } if area.contains(point) => {
+                    return ControlFlow::Break(
+                        group.tab_at(area, point).cloned().map(SceneHit::Tab),
+                    );
                 }
                 SceneNode::Backdrop {
                     area, input: true, ..
@@ -942,6 +981,7 @@ impl State {
                 visit(SceneNode::Closing(closing))?;
             }
             if window.is_minimized()
+                || self.tab_hidden(window)
                 || (window.output.is_none() && !self.outputs.is_empty())
                 || output.is_some_and(|identity| {
                     window
@@ -958,6 +998,9 @@ impl State {
                 Some(&window.id),
                 &mut visit,
             )?;
+            if let Some((group, area)) = self.tab_strip(window) {
+                visit(SceneNode::Tabs { group, area })?;
+            }
             if let Some(buffer) = &window.mode.backdrop
                 && let Some(output) = self.window_output(window)
             {

@@ -15,6 +15,71 @@ const WHITE: u32 = 0xffffffff;
 const BLACK: u32 = 0xff000000;
 
 #[test]
+fn window_tabs_render_one_client_and_damage_the_highlight_on_selection() {
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            size: (64, 40).into(),
+            location: (0, 0).into(),
+            scale: 1.,
+            transform: Transform::Normal,
+            refresh_millihertz: 60_000,
+        },
+    );
+    let output = server.output_identity().unwrap();
+    let mut client = TestClient::connect(&mut server);
+    let first = Native::new(&client);
+    let second = Native::new(&client);
+    let red = solid(&client, (40, 28), RED);
+    let blue = solid(&client, (40, 28), BLUE);
+    first.map(&mut client, &mut server, &red);
+    second.map(&mut client, &mut server, &blue);
+    let first = first.id(&server, &client);
+    let second = second.id(&server, &client);
+    let geometry = Rectangle::new((16, 4).into(), (40, 28).into());
+    let members: Vec<_> = [&first, &second]
+        .into_iter()
+        .map(|id| {
+            server.place_window(id, geometry.loc);
+            server.window(id).unwrap().mapping().unwrap()
+        })
+        .collect();
+    server
+        .arrange_output_windows(&output, |_| {
+            members
+                .iter()
+                .cloned()
+                .map(|target| crate::wayland::WindowPlacement::Scrolling {
+                    target,
+                    geometry,
+                    mode_origin: geometry.loc,
+                })
+                .collect()
+        })
+        .unwrap();
+    server.set_window_tabs(
+        &output,
+        vec![crate::wayland::WindowTabGroup {
+            members,
+            selected: 0,
+        }],
+    );
+    let mut canvas = Canvas::new((64, 40), (0, 0), 1.);
+    let (before, _, _) = canvas.render_on(&server, Some(&output));
+    assert_eq!(before[12 * 64 + 30], RED);
+    assert!(!before.contains(&BLUE));
+    assert!(server.set_keyboard_focus(Some(&second)));
+    let (after, changed, _) = canvas.render_on(&server, Some(&output));
+    assert!(changed);
+    assert_eq!(after[12 * 64 + 30], BLUE);
+    assert!(!after.contains(&RED));
+    assert_ne!(before[12 * 64 + 8], after[12 * 64 + 8]);
+    assert_eq!(before[12 * 64 + 8], after[26 * 64 + 8]);
+    assert!(!canvas.render_on(&server, Some(&output)).1);
+}
+
+#[test]
 fn switcher_renders_real_pixels_for_minimized_and_offscreen_windows() {
     let mut canvas = Canvas::new((800, 500), (100, -40), 1.25);
     assert_switcher_pixels(|server, output| {

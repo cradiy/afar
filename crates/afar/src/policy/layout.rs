@@ -54,6 +54,7 @@ pub(super) enum LayoutOperation {
     Join(afar_control::HorizontalDirection),
     Split(afar_control::HorizontalDirection),
     ToggleFullWidth,
+    Tabbed(Option<bool>),
     CycleWidth,
     CenterColumn,
 }
@@ -65,6 +66,10 @@ pub(super) struct Arrangement {
 }
 
 impl Arrangement {
+    pub(super) fn set_tabbed_apps(&mut self, apps: std::rc::Rc<std::collections::HashSet<String>>) {
+        self.scrolling.tabbed_apps = apps;
+    }
+
     pub(super) fn update_edge_scroll(
         &mut self,
         server: &mut WaylandServer,
@@ -183,6 +188,7 @@ impl Arrangement {
         let progress = self.master_stack.apply(server, layout, strict);
         if progress == Progress::Applied {
             self.scrolling.clear_center();
+            server.clear_window_tabs();
         }
         progress
     }

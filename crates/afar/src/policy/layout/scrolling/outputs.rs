@@ -5,6 +5,7 @@ use afar_core::wayland::OutputLayoutId;
 #[derive(Default)]
 pub(in super::super) struct Scrollings {
     outputs: HashMap<OutputLayoutId, Scrolling>,
+    pub(in crate::policy) tabbed_apps: std::rc::Rc<std::collections::HashSet<String>>,
 }
 
 fn window_output(server: &WaylandServer, id: &WindowId) -> Option<OutputLayoutId> {
@@ -34,7 +35,8 @@ impl Scrollings {
             let id = server.output_layout_id(&identity).unwrap();
             self.outputs
                 .entry(id)
-                .or_insert_with(|| Scrolling::new(identity));
+                .or_insert_with(|| Scrolling::new(identity))
+                .tabbed_apps = self.tabbed_apps.clone();
         }
     }
 

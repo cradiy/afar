@@ -549,6 +549,9 @@ impl State {
             SceneOwner::Layer(id) => self.layer(id).unwrap().native.wl_surface().clone(),
         });
         self.keyboard_focus = target.clone();
+        if let Some(window) = target.as_ref().and_then(SceneOwner::window) {
+            self.select_tab(window);
+        }
         if let Some(x11) = x11 {
             keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
             self.selection_focus(&self.seat.clone(), None);

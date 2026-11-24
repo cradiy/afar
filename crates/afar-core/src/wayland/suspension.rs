@@ -50,7 +50,9 @@ impl State {
         };
         let changed = self.prepare_toplevel_suspension(
             native,
-            window.is_minimized() || self.scrolling_window_offscreen(window),
+            window.is_minimized()
+                || self.tab_hidden(window)
+                || self.scrolling_window_offscreen(window),
         );
         // Before the initial empty commit, only prepare the state. Unmapping
         // resets xdg state, so each fresh handshake prepares it again.

@@ -224,6 +224,7 @@ impl Scrolling {
             full_width: false,
             height: None,
             focused: None,
+            tabbed: None,
         }
     }
 
@@ -326,7 +327,25 @@ impl Scrolling {
         let previous = self.columns.clone();
         let heights = self.heights.clone();
         let centered = self.centered;
+        let mut strict = true;
         match operation {
+            LayoutOperation::Tabbed(enabled) => {
+                self.normal_column(server, column)?;
+                let windows: Vec<_> = self
+                    .visible(server, column)
+                    .map(|mapping| server.window(mapping.id()).unwrap())
+                    .collect();
+                let entry = &self.columns[column];
+                let enabled = enabled.unwrap_or_else(|| !self.is_tabbed(entry, &windows));
+                if enabled && self.tab_group_app(&windows).is_none() {
+                    return Err(OperationError::Unsupported.into());
+                }
+                if entry.tabbed == Some(enabled) {
+                    return Ok(OperationOutcome::Unchanged);
+                }
+                self.columns[column].tabbed = Some(enabled);
+                strict = enabled;
+            }
             LayoutOperation::CenterColumn => {
                 self.normal_column(server, column)?;
                 layout
@@ -346,7 +365,14 @@ impl Scrolling {
                     .visible(server, column)
                     .map(|mapping| server.window(mapping.id()).unwrap())
                     .collect();
-                let current = self.sizes(&self.columns[column], &windows, layout, area.size)?[0].w;
+                let strip = if self.is_tabbed(&self.columns[column], &windows) {
+                    WindowTabGroup::WIDTH
+                } else {
+                    0
+                };
+                let current = self.sizes(&self.columns[column], &windows, layout, area.size)?[0]
+                    .w
+                    .saturating_add(strip);
                 let start = width_presets.partition_point(|ratio| {
                     ColumnWidth::Proportion(*ratio).resolve(area.size.w, layout.column_gap)
                         <= current
@@ -356,7 +382,8 @@ impl Scrolling {
                     .chain(&width_presets[..start])
                     .find(|ratio| {
                         let width = ColumnWidth::Proportion(**ratio)
-                            .resolve(area.size.w, layout.column_gap);
+                            .resolve(area.size.w, layout.column_gap)
+                            .saturating_sub(strip);
                         windows.iter().all(|window| {
                             window.size_constraints().constrain((width, 1).into()).w == width
                         })
@@ -374,7 +401,14 @@ impl Scrolling {
                     .visible(server, column)
                     .map(|mapping| server.window(mapping.id()).unwrap())
                     .collect();
-                let current = self.sizes(&self.columns[column], &windows, layout, area.size)?[0].w;
+                let strip = if self.is_tabbed(&self.columns[column], &windows) {
+                    WindowTabGroup::WIDTH
+                } else {
+                    0
+                };
+                let current = self.sizes(&self.columns[column], &windows, layout, area.size)?[0]
+                    .w
+                    .saturating_add(strip);
                 if self.columns[column].full_width || current == area.size.w {
                     let saved = self.columns[column]
                         .width
@@ -384,16 +418,18 @@ impl Scrolling {
                     }
                     self.columns[column].full_width = false;
                 } else {
-                    let width = area.size.w;
-                    if self.visible(server, column).any(|mapping| {
-                        let window = server.window(mapping.id()).unwrap();
-                        let height = window.tiled_geometry().unwrap().size.h;
-                        window
-                            .size_constraints()
-                            .constrain((width, height).into())
-                            .w
-                            != width
-                    }) {
+                    let width = area.size.w.saturating_sub(strip);
+                    if width < 1
+                        || self.visible(server, column).any(|mapping| {
+                            let window = server.window(mapping.id()).unwrap();
+                            let height = window.tiled_geometry().unwrap().size.h;
+                            window
+                                .size_constraints()
+                                .constrain((width, height).into())
+                                .w
+                                != width
+                        })
+                    {
                         return Err(LayoutError::ConstraintConflict);
                     }
                     self.columns[column].full_width = true;
@@ -440,7 +476,7 @@ impl Scrolling {
             }
         }
         self.prune_columns();
-        match self.apply(server, layout, None, None, true) {
+        match self.apply(server, layout, None, None, strict) {
             Ok(applied) => Ok(if applied.outcome == OperationOutcome::Unchanged {
                 OperationOutcome::Applied
             } else {

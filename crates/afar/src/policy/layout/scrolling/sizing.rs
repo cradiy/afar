@@ -1,6 +1,29 @@
 use super::*;
 
 impl Scrolling {
+    pub(super) fn tab_group_app(&self, windows: &[&Window]) -> Option<String> {
+        let (first, rest) = windows.split_first()?;
+        let app = first.app_id().filter(|app| !app.is_empty())?;
+        (!rest.is_empty()
+            && windows.iter().all(|window| {
+                window.x11_window_id().is_none() && window.mode() == WindowMode::Normal
+            })
+            && rest
+                .iter()
+                .all(|window| window.app_id().as_deref() == Some(&app)))
+        .then_some(app)
+    }
+
+    pub(super) fn is_tabbed(&self, column: &Column, windows: &[&Window]) -> bool {
+        match column.tabbed {
+            Some(false) => false,
+            None if self.tabbed_apps.is_empty() => false,
+            enabled => self
+                .tab_group_app(windows)
+                .is_some_and(|app| enabled == Some(true) || self.tabbed_apps.contains(&app)),
+        }
+    }
+
     pub(super) fn sizes(
         &self,
         column: &Column,
@@ -38,6 +61,16 @@ impl Scrolling {
         } else {
             base
         };
+        if self.is_tabbed(column, windows) {
+            let width = desired
+                .saturating_sub(WindowTabGroup::WIDTH)
+                .clamp(lower, upper);
+            let height = column.height.unwrap_or(area.h).min(area.h);
+            return Ok(windows
+                .iter()
+                .map(|window| window.size_constraints().constrain((width, height).into()))
+                .collect());
+        }
         let width = desired.clamp(lower, upper);
         if windows.len() == 1 {
             let mapping = windows[0].mapping().unwrap();
@@ -171,8 +204,10 @@ impl Scrolling {
             .visible(server, column)
             .map(|mapping| server.window(mapping.id()).unwrap())
             .collect();
-        if windows.len() == 1 {
-            self.heights.remove(target);
+        if windows.len() == 1 || self.is_tabbed(&self.columns[column], &windows) {
+            if windows.len() == 1 {
+                self.heights.remove(target);
+            }
             self.columns[column].height = None;
             if self
                 .view(server)

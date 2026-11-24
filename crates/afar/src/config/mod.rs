@@ -115,6 +115,7 @@ pub(crate) struct Settings {
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub(crate) struct WindowRule {
     pub open_floating: Option<bool>,
+    pub tabbed: Option<bool>,
     pub column_width: Option<f64>,
     pub focus_on_open: Option<bool>,
     pub floating_size: Option<Size<i32, Logical>>,
@@ -335,6 +336,7 @@ impl Settings {
                                 "open-floating" => {
                                     value.open_floating = Some(reader.boolean(parameter)?)
                                 }
+                                "tabbed" => value.tabbed = Some(reader.boolean(parameter)?),
                                 "focus-on-open" => {
                                     value.focus_on_open = Some(reader.boolean(parameter)?)
                                 }
@@ -808,6 +810,7 @@ impl Reader<'_> {
             | "layout.center_column"
             | "layout.cycle_width"
             | "layout.toggle_full_width"
+            | "layout.toggle_tabbed"
             | "pointer.release"
             | "shortcuts.toggle_inhibition" => {
                 self.shape(node, 0, &[], false)?;
@@ -817,6 +820,7 @@ impl Reader<'_> {
                     "layout.center_column" => window(Shortcut::CenterColumn),
                     "layout.cycle_width" => window(Shortcut::CycleWidth),
                     "layout.toggle_full_width" => window(Shortcut::ToggleFullWidth),
+                    "layout.toggle_tabbed" => window(Shortcut::Tabbed(None)),
                     "window.toggle_floating" => window(Shortcut::ToggleFloating),
                     "window.toggle_always_on_top" => window(Shortcut::SetAlwaysOnTop(None)),
                     "window.toggle_fullscreen" => {
@@ -834,6 +838,10 @@ impl Reader<'_> {
                     "pointer.release" => window(Shortcut::ReleasePointer),
                     _ => Ok(Action::ToggleInhibition),
                 }
+            }
+            "layout.set_tabbed" => {
+                self.shape(node, 0, &["enabled"], false)?;
+                window(Shortcut::Tabbed(Some(self.property_bool(node, "enabled")?)))
             }
             "window.set_floating" => {
                 self.shape(node, 0, &["floating"], false)?;

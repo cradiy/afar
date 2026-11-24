@@ -334,15 +334,21 @@ impl State {
     }
 
     pub(super) fn remove_window(&mut self, surface: &ObjectId) {
-        self.close_window_visual(surface);
+        if !self
+            .windows
+            .get(surface)
+            .is_some_and(|window| self.tab_hidden(window))
+        {
+            self.close_window_visual(surface);
+        }
         if self.windows.contains_key(surface) {
             self.observe_surface(surface, super::WindowChange::Full);
             self.observe_order();
         }
-        let restore = self
-            .windows
-            .get(surface)
-            .and_then(|window| self.focused_parent(window));
+        let restore = self.windows.get(surface).and_then(|window| {
+            self.focused_parent(window)
+                .or_else(|| self.tab_focus_replacement(window))
+        });
         self.retire_foreign_toplevel(surface);
         if let Some(window) = self.windows.get(surface) {
             let owner = window.id.clone();
@@ -411,26 +417,37 @@ impl State {
     }
 
     pub(super) fn commit_window(&mut self, surface: &WlSurface) -> bool {
-        let restore = self
-            .windows
-            .get(&surface.id())
-            .and_then(|window| self.focused_parent(window));
-        let assignment = self
-            .windows
-            .get(&surface.id())
-            .filter(|window| !window.mapped)
-            .and_then(|window| {
-                window
-                    .parent
-                    .as_ref()
-                    .and_then(|parent| self.window(parent))
-                    .and_then(|parent| parent.output.clone())
-                    .or_else(|| self.outputs.focused().map(|output| output.output.clone()))
-            });
-        let Some(window) = self.windows.get_mut(&surface.id()) else {
+        let surface_id = surface.id();
+        let Some(window) = self.windows.get(&surface_id) else {
             return false;
         };
         let was_mapped = window.mapped;
+        let mapped = match &window.protocol {
+            WindowProtocol::Native(native) => {
+                native.with_cached_state(|state| state.last_acked.is_some())
+            }
+            WindowProtocol::X11 { window, .. } => window.alive() && window.is_mapped(),
+        } && with_renderer_surface_state(surface, |state| state.buffer().is_some())
+            .unwrap_or(false);
+        let unmapping = was_mapped && !mapped;
+        let restore = if unmapping {
+            self.focused_parent(window)
+                .or_else(|| self.tab_focus_replacement(window))
+        } else {
+            None
+        };
+        let tab_was_hidden = unmapping && self.tab_hidden(window);
+        let assignment = if mapped && !was_mapped {
+            window
+                .parent
+                .as_ref()
+                .and_then(|parent| self.window(parent))
+                .and_then(|parent| parent.output.clone())
+                .or_else(|| self.outputs.focused().map(|output| output.output.clone()))
+        } else {
+            None
+        };
+        let window = self.windows.get_mut(&surface_id).unwrap();
         if window.native().is_some() {
             let limits = with_states(surface, |states| {
                 let mut cached = states.cached_state.get::<SurfaceCachedState>();
@@ -441,13 +458,7 @@ impl State {
                 self.placement_update = true;
             }
         }
-        window.mapped = match &window.protocol {
-            WindowProtocol::Native(native) => {
-                native.with_cached_state(|state| state.last_acked.is_some())
-            }
-            WindowProtocol::X11 { window, .. } => window.alive() && window.is_mapped(),
-        } && with_renderer_surface_state(surface, |state| state.buffer().is_some())
-            .unwrap_or(false);
+        window.mapped = mapped;
         if was_mapped != window.mapped {
             if let Some(changes) = &mut self.observations {
                 changes
@@ -480,15 +491,15 @@ impl State {
             && !native.is_initial_configure_sent()
         {
             self.prepare_toplevel_bounds(&native);
-            self.refresh_window_suspension(&self.windows[&surface.id()]);
+            self.refresh_window_suspension(&self.windows[&surface_id]);
             let serial = native.send_configure();
             self.initial_mode_configure(surface, serial);
         }
-        if was_mapped && !self.windows[&surface.id()].mapped {
-            self.close_window_visual(&surface.id());
+        if unmapping && !tab_was_hidden {
+            self.close_window_visual(&surface_id);
         }
-        let window = self.windows.get_mut(&surface.id()).unwrap();
-        if was_mapped && !window.mapped {
+        let window = self.windows.get_mut(&surface_id).unwrap();
+        if unmapping {
             window.revoke_app_menu_presentation();
             if let Some(native) = window.native()
                 && let Some(manager) = &mut self.data_device.toplevel_drag
@@ -522,14 +533,14 @@ impl State {
         }
         if self
             .windows
-            .get(&surface.id())
+            .get(&surface_id)
             .is_some_and(|window| window.x11().is_some() && window.mapped != was_mapped)
         {
             self.refresh_x11_parents();
         }
-        let changed = self.windows[&surface.id()].mapped != was_mapped;
+        let changed = self.windows[&surface_id].mapped != was_mapped;
         if changed {
-            self.refresh_minimized_branch(&surface.id());
+            self.refresh_minimized_branch(&surface_id);
         }
         if changed && was_mapped {
             self.restore_parent_focus(restore);
@@ -632,7 +643,9 @@ impl XdgShellHandler for State {
     }
 
     fn app_id_changed(&mut self, native: ToplevelSurface) {
-        self.refresh_foreign_toplevel(&native.wl_surface().id());
+        let surface = native.wl_surface().id();
+        self.refresh_foreign_toplevel(&surface);
+        self.placement_update |= self.windows.get(&surface).is_some_and(Window::is_mapped);
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
