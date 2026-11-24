@@ -132,6 +132,9 @@ impl Scrolling {
             .ok_or(OperationError::Unsupported)?;
         self.normal_column(server, from)?;
         self.normal_column(server, to)?;
+        if matches!(target, Target::Row(..)) && !self.accepts_tab_member(server, to, source.id()) {
+            return Err(OperationError::Unsupported.into());
+        }
         let saved = Saved {
             columns: self.columns.clone(),
             heights: self.heights.clone(),
@@ -144,6 +147,9 @@ impl Scrolling {
                     self.columns.remove(from)
                 } else {
                     self.columns[from].members.remove(row);
+                    if let Some(collection) = &mut self.columns[from].collection {
+                        collection.forget(source);
+                    }
                     self.heights.remove(source);
                     let mut next = self.new_column(vec![source.clone()], self.columns[from].width);
                     next.full_width = self.columns[from].full_width;
@@ -158,6 +164,9 @@ impl Scrolling {
             Target::Row(anchor, below) => {
                 self.columns[from].members.remove(row);
                 if from != to {
+                    if let Some(collection) = &mut self.columns[from].collection {
+                        collection.forget(source);
+                    }
                     self.heights.remove(source);
                 }
                 let (to, row) = self.position(anchor.id()).unwrap();

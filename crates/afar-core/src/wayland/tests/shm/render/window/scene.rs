@@ -20,7 +20,7 @@ fn window_tabs_render_one_client_and_damage_the_highlight_on_selection() {
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
-            size: (64, 40).into(),
+            size: (128, 100).into(),
             location: (0, 0).into(),
             scale: 1.,
             transform: Transform::Normal,
@@ -31,13 +31,13 @@ fn window_tabs_render_one_client_and_damage_the_highlight_on_selection() {
     let mut client = TestClient::connect(&mut server);
     let first = Native::new(&client);
     let second = Native::new(&client);
-    let red = solid(&client, (40, 28), RED);
-    let blue = solid(&client, (40, 28), BLUE);
+    let red = solid(&client, (40, 84), RED);
+    let blue = solid(&client, (40, 84), BLUE);
     first.map(&mut client, &mut server, &red);
     second.map(&mut client, &mut server, &blue);
     let first = first.id(&server, &client);
     let second = second.id(&server, &client);
-    let geometry = Rectangle::new((16, 4).into(), (40, 28).into());
+    let geometry = Rectangle::new((80, 8).into(), (40, 84).into());
     let members: Vec<_> = [&first, &second]
         .into_iter()
         .map(|id| {
@@ -65,17 +65,22 @@ fn window_tabs_render_one_client_and_damage_the_highlight_on_selection() {
             selected: 0,
         }],
     );
-    let mut canvas = Canvas::new((64, 40), (0, 0), 1.);
+    let mut canvas = Canvas::new((128, 100), (0, 0), 1.);
     let (before, _, _) = canvas.render_on(&server, Some(&output));
-    assert_eq!(before[12 * 64 + 30], RED);
+    let pixel = |x: usize, y: usize| y * 128 + x;
+    assert_eq!(before[pixel(90, 36)], RED);
+    assert_eq!(before[pixel(28, 21)], BLACK);
+    assert_eq!(before[pixel(52, 50)], BLACK);
+    assert_eq!(before[pixel(33, 34)], 0xffc098f7);
+    assert!((before[pixel(51, 34)] >> 16) & 0xff < 130);
     assert!(!before.contains(&BLUE));
     assert!(server.set_keyboard_focus(Some(&second)));
     let (after, changed, _) = canvas.render_on(&server, Some(&output));
     assert!(changed);
-    assert_eq!(after[12 * 64 + 30], BLUE);
+    assert_eq!(after[pixel(90, 36)], BLUE);
     assert!(!after.contains(&RED));
-    assert_ne!(before[12 * 64 + 8], after[12 * 64 + 8]);
-    assert_eq!(before[12 * 64 + 8], after[26 * 64 + 8]);
+    assert_eq!(after[pixel(33, 34)], BLACK);
+    assert_eq!(after[pixel(33, 66)], before[pixel(33, 34)]);
     assert!(!canvas.render_on(&server, Some(&output)).1);
 }
 

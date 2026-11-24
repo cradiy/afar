@@ -45,9 +45,6 @@ impl Scrolling {
             .collect();
         let lower = minimum.iter().map(|size| size.w).max().unwrap();
         let upper = maximum.iter().map(|size| size.w).min().unwrap();
-        if lower > upper {
-            return Err(LayoutError::ConstraintConflict);
-        }
         let base = ColumnWidth::Proportion(layout.column_width).resolve(area.w, layout.column_gap);
         let desired = if column.full_width {
             area.w
@@ -62,14 +59,15 @@ impl Scrolling {
             base
         };
         if self.is_tabbed(column, windows) {
-            let width = desired
-                .saturating_sub(WindowTabGroup::WIDTH)
-                .clamp(lower, upper);
+            let width = desired.saturating_sub(WindowTabGroup::WIDTH).max(1);
             let height = column.height.unwrap_or(area.h).min(area.h);
             return Ok(windows
                 .iter()
                 .map(|window| window.size_constraints().constrain((width, height).into()))
                 .collect());
+        }
+        if lower > upper {
+            return Err(LayoutError::ConstraintConflict);
         }
         let width = desired.clamp(lower, upper);
         if windows.len() == 1 {

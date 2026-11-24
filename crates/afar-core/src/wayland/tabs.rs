@@ -1,18 +1,23 @@
-use std::collections::HashMap;
+use std::{cell::OnceCell, collections::HashMap};
 
 use smithay::{
     backend::{
         input::InputTime,
-        renderer::{
-            element::{Id, Kind, solid::SolidColorRenderElement},
-            utils::CommitCounter,
+        renderer::element::{
+            Kind,
+            memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
         },
     },
     output::WeakOutput,
     utils::{Logical, Point, Rectangle, Scale},
 };
 
-use super::{State, WaylandServer, Window, WindowId, WindowMapping, WindowOperation};
+use super::{
+    SceneElement, State, WaylandServer, Window, WindowId, WindowMapping, WindowOperation,
+    appearance::AppearanceRenderer,
+};
+
+mod badge;
 
 #[derive(PartialEq, Eq)]
 pub struct WindowTabGroup {
@@ -21,12 +26,12 @@ pub struct WindowTabGroup {
 }
 
 impl WindowTabGroup {
-    pub const WIDTH: i32 = 12;
+    pub const WIDTH: i32 = badge::ACTIVE_WIDTH + 8;
 }
 
 pub(super) struct Group {
     layout: WindowTabGroup,
-    elements: Vec<(Id, Id)>,
+    badges: Vec<[OnceCell<MemoryRenderBuffer>; 2]>,
 }
 
 #[derive(Default)]
@@ -57,10 +62,10 @@ impl WaylandServer {
                     for (member, mapping) in layout.members.iter().enumerate() {
                         by_window.insert(mapping.id().clone(), (index, member));
                     }
-                    let elements = (0..layout.members.len())
-                        .map(|_| (Id::new(), Id::new()))
+                    let badges = (0..layout.members.len())
+                        .map(|_| Default::default())
                         .collect();
-                    Group { layout, elements }
+                    Group { layout, badges }
                 })
                 .collect();
             *current = OutputTabs { groups, by_window };
@@ -196,6 +201,46 @@ impl State {
     }
 }
 
+struct Rail {
+    center_x: f64,
+    top: f64,
+    first: usize,
+    count: usize,
+    height: i32,
+}
+
+impl Rail {
+    const GAP: i32 = 6;
+
+    fn new(area: Rectangle<f64, Logical>, total: usize, selected: usize) -> Self {
+        let height = badge::HEIGHT.min(area.size.h.floor().max(1.0) as i32);
+        let stride = f64::from(height + Self::GAP);
+        let count = (((area.size.h + f64::from(Self::GAP)) / stride) as usize).clamp(1, total);
+        let first = selected.saturating_sub(count / 2).min(total - count);
+        let stack = count as f64 * stride - f64::from(Self::GAP);
+        Self {
+            center_x: area.loc.x + area.size.w / 2.0,
+            top: area.loc.y + (area.size.h - stack) / 2.0,
+            first,
+            count,
+            height,
+        }
+    }
+
+    fn rect(&self, index: usize, selected: bool) -> Rectangle<f64, Logical> {
+        let y = self.top + (index - self.first) as f64 * f64::from(self.height + Self::GAP);
+        let width = (badge::width(selected) - badge::HEIGHT + self.height).max(1);
+        Rectangle::new(
+            (self.center_x - f64::from(width) / 2.0, y).into(),
+            (f64::from(width), f64::from(self.height)).into(),
+        )
+    }
+
+    fn range(&self) -> std::ops::Range<usize> {
+        self.first..self.first + self.count
+    }
+}
+
 impl Group {
     pub(super) fn tab_at(
         &self,
@@ -205,43 +250,45 @@ impl Group {
         if !area.contains(point) {
             return None;
         }
-        let fraction = (point.y - area.loc.y) / area.size.h;
-        self.layout
-            .members
-            .get((fraction * self.layout.members.len() as f64) as usize)
+        let rail = Rail::new(area, self.layout.members.len(), self.layout.selected);
+        rail.range()
+            .find(|&index| {
+                let rect = rail.rect(index, index == self.layout.selected);
+                super::appearance::Shape::contains(rect, badge::HEIGHT as u32, point)
+            })
+            .map(|index| &self.layout.members[index])
     }
 
-    pub(super) fn elements(
+    pub(super) fn append_elements<R: AppearanceRenderer>(
         &self,
+        renderer: &mut R,
+        elements: &mut Vec<SceneElement<R>>,
         area: Rectangle<f64, Logical>,
         origin: Point<i32, Logical>,
         scale: Scale<f64>,
-    ) -> impl Iterator<Item = SolidColorRenderElement> + '_ {
-        let height = area.size.h / self.elements.len() as f64;
-        let gap = (height / 4.0).min(2.0);
-        self.elements
-            .iter()
-            .enumerate()
-            .map(move |(index, (idle, active))| {
-                let offset = area.loc - origin.to_f64();
-                let top = offset.y + index as f64 * height;
-                let rect = Rectangle::<f64, Logical>::new(
-                    (offset.x + 2.0, top + gap / 2.0).into(),
-                    (area.size.w - 4.0, height - gap).into(),
-                )
-                .to_physical_precise_round(scale);
-                let (id, color) = if index == self.layout.selected {
-                    (active, [0.77, 0.61, 1.0, 1.0])
-                } else {
-                    (idle, [0.25, 0.24, 0.31, 1.0])
-                };
-                SolidColorRenderElement::new(
-                    id.clone(),
-                    rect,
-                    CommitCounter::default(),
-                    color,
-                    Kind::Unspecified,
-                )
-            })
+    ) -> Result<(), R::Error>
+    where
+        R::TextureId: Send + Clone,
+    {
+        let rail = Rail::new(area, self.layout.members.len(), self.layout.selected);
+        for index in rail.range() {
+            let selected = index == self.layout.selected;
+            let rect = rail.rect(index, selected);
+            let badge = self.badges[index][usize::from(selected)]
+                .get_or_init(|| badge::rasterize(index + 1, selected));
+            let icon = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                (rect.loc - origin.to_f64()).to_physical(scale),
+                badge,
+                None,
+                Some(Rectangle::from_size(
+                    (f64::from(badge::width(selected)), f64::from(badge::HEIGHT)).into(),
+                )),
+                Some(rect.size.to_i32_round()),
+                Kind::Unspecified,
+            )?;
+            elements.push(SceneElement::Decoration(icon));
+        }
+        Ok(())
     }
 }

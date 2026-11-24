@@ -716,8 +716,8 @@ fn same_app_tabs_switch_by_keyboard_and_pointer_and_runtime_overrides_the_rule()
     chord(&mut server, &mut policy, &[125, 37]);
     server.pointer_motion(
         (
-            f64::from(tab.loc.x - 6),
-            f64::from(tab.loc.y + tab.size.h * 3 / 4),
+            f64::from(tab.loc.x - afar_core::wayland::WindowTabGroup::WIDTH / 2),
+            f64::from(tab.loc.y + tab.size.h / 2 + 16),
         )
             .into(),
         InputTime::now(),
@@ -770,5 +770,66 @@ fn same_app_tabs_switch_by_keyboard_and_pointer_and_runtime_overrides_the_rule()
     client.commit(&mut server, &b.surface, (100, 80));
     policy.reconcile_windows(&mut server, true);
     settle(&mut client, &mut server, &[&a, &b]);
-    assert_ne!(slot(&server, &a).loc.x, slot(&server, &b).loc.x);
+    assert_eq!(slot(&server, &a), slot(&server, &b));
+}
+
+#[test]
+fn tab_toggle_collects_an_app_restores_its_columns_and_remembers_singletons() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut settings = unpadded_settings();
+    settings.layout.column_width = 0.25;
+    let mut policy = DesktopPolicy::new(&mut server, settings).unwrap();
+    output(&mut server, (1600, 720), 1.);
+    let mut client = Client::new(&mut server);
+    let editor = |top: &xdg_toplevel::XdgToplevel| top.set_app_id("org.example.Editor".into());
+    let a = client.window_with(&mut server, (140, 100), editor);
+    let other = client.window_with(&mut server, (140, 100), |top| {
+        top.set_app_id("org.example.Other".into())
+    });
+    let b = client.window_with(&mut server, (140, 100), editor);
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&a, &other, &b]);
+    let originals = [&a, &other, &b].map(|window| slot(&server, window));
+    assert_eq!(server.keyboard_focus(), Some(&b.id));
+    chord(&mut server, &mut policy, &[125, 29, 20]);
+    settle(&mut client, &mut server, &[&a, &other, &b]);
+    assert_eq!(slot(&server, &a), slot(&server, &b));
+    assert_ne!(slot(&server, &a).loc.x, slot(&server, &other).loc.x);
+    assert_eq!(server.keyboard_focus(), Some(&b.id));
+
+    let late = client.window(&mut server, (140, 100));
+    policy.reconcile_windows(&mut server, true);
+    assert_ne!(slot(&server, &late).loc.x, slot(&server, &b).loc.x);
+    editor(&late.top);
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&a, &other, &b, &late]);
+    assert_eq!(slot(&server, &late), slot(&server, &b));
+    chord(&mut server, &mut policy, &[125, 29, 20]);
+    settle(&mut client, &mut server, &[&a, &other, &b, &late]);
+    let restored = [&a, &other, &b].map(|window| slot(&server, window));
+    let pan = restored[0].loc.x - originals[0].loc.x;
+    for (old, current) in originals.into_iter().zip(restored) {
+        assert_eq!(
+            current,
+            Rectangle::new((old.loc.x + pan, old.loc.y).into(), old.size)
+        );
+    }
+    assert_ne!(slot(&server, &late).loc.x, slot(&server, &b).loc.x);
+    assert_eq!(server.keyboard_focus(), Some(&late.id));
+
+    for window in [&b, &late] {
+        window.top.destroy();
+        window._xdg.destroy();
+        window.surface.destroy();
+    }
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    commands::execute(&mut server, Command::Focus(a.id.clone()));
+    assert_eq!(server.keyboard_focus(), Some(&a.id));
+    chord(&mut server, &mut policy, &[125, 29, 20]);
+    let fresh = client.window_with(&mut server, (140, 100), editor);
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&a, &other, &fresh]);
+    assert_eq!(slot(&server, &a), slot(&server, &fresh));
 }

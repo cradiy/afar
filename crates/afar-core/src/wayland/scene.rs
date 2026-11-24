@@ -27,6 +27,7 @@ pub enum SceneElement<R: AppearanceRenderer> {
     CursorSurface(WaylandSurfaceRenderElement<R>),
     Backdrop(SolidColorRenderElement),
     Cursor(MemoryRenderBufferRenderElement<R>),
+    Decoration(MemoryRenderBufferRenderElement<R>),
     Rounded(RoundedSurface<R>),
     Ring(RingElement<R>),
     Window(super::transition::WindowElement<R>),
@@ -41,6 +42,7 @@ macro_rules! scene_dispatch {
             Self::CursorSurface($element) => $body,
             Self::Backdrop($element) => $body,
             Self::Cursor($element) => $body,
+            Self::Decoration($element) => $body,
             Self::Rounded($element) => $body,
             Self::Ring($element) => $body,
             Self::Window($element) => $body,
@@ -347,7 +349,7 @@ impl WaylandServer {
     ) -> Result<Vec<SceneElement<R>>, R::Error>
     where
         R: AppearanceRenderer,
-        R::TextureId: Clone + 'static,
+        R::TextureId: Send + Clone + 'static,
     {
         self.scene_render_elements_with_cursor(renderer, output, output_origin, scale, true)
     }
@@ -362,7 +364,7 @@ impl WaylandServer {
     ) -> Result<Vec<SceneElement<R>>, R::Error>
     where
         R: AppearanceRenderer,
-        R::TextureId: Clone + 'static,
+        R::TextureId: Send + Clone + 'static,
     {
         let target = output.map(|identity| {
             self.state
@@ -402,11 +404,11 @@ impl WaylandServer {
             }
             match node {
                 SceneNode::Tabs { group, area } => {
-                    elements.extend(
-                        group
-                            .elements(area, output_origin, scale)
-                            .map(SceneElement::Backdrop),
-                    );
+                    if let Err(error) =
+                        group.append_elements(renderer, &mut elements, area, output_origin, scale)
+                    {
+                        return ControlFlow::Break(Err(error));
+                    }
                 }
                 SceneNode::Closing(closing) => {
                     elements.extend(
@@ -769,10 +771,8 @@ impl State {
                         })));
                     }
                 }
-                SceneNode::Tabs { group, area } if area.contains(point) => {
-                    return ControlFlow::Break(
-                        group.tab_at(area, point).cloned().map(SceneHit::Tab),
-                    );
+                SceneNode::Tabs { group, area } if let Some(tab) = group.tab_at(area, point) => {
+                    return ControlFlow::Break(Some(SceneHit::Tab(tab.clone())));
                 }
                 SceneNode::Backdrop {
                     area, input: true, ..

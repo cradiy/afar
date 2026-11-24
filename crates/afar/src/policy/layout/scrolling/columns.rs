@@ -22,7 +22,12 @@ impl Scrolling {
                 continue;
             }
             let (column, _) = self.position(mapping.id()).unwrap();
-            self.columns[column].width = Some(ColumnWidth::Proportion(*width));
+            let origin = self.columns[column]
+                .collection
+                .as_ref()
+                .and_then(|collection| collection.origin_column(mapping))
+                .and_then(|id| self.columns.iter().position(|entry| entry.id == id));
+            self.columns[origin.unwrap_or(column)].width = Some(ColumnWidth::Proportion(*width));
         }
     }
 
@@ -37,6 +42,9 @@ impl Scrolling {
         };
         for column in &mut self.columns {
             column.members.retain(live);
+            if let Some(collection) = &mut column.collection {
+                collection.retain(live);
+            }
             if column
                 .focused
                 .as_ref()
@@ -45,6 +53,9 @@ impl Scrolling {
                 column.focused = None;
             }
         }
+        self.retire_changed_tab_members(server);
+        self.pending_tab_identity.retain(live);
+        self.resolve_tab_arrivals(server);
         self.prune_columns();
         self.heights.retain(|mapping, _| live(mapping));
         self.returns.retain(|mapping, _| live(mapping));
@@ -159,6 +170,7 @@ impl Scrolling {
                 let index = insertion.unwrap_or_else(|| self.insertion_position(server));
                 let column = self.new_column(vec![mapping], None);
                 self.columns.insert(index, column);
+                self.admit_tab_arrival(window, index, 0);
                 insertion = Some(index + 1);
             }
         }
@@ -203,7 +215,17 @@ impl Scrolling {
     }
 
     pub(super) fn prune_columns(&mut self) {
-        let returning: HashSet<_> = self.returns.values().map(|slot| slot.column).collect();
+        let returning: HashSet<_> = self
+            .returns
+            .values()
+            .map(|slot| slot.column)
+            .chain(
+                self.columns
+                    .iter()
+                    .filter_map(|column| column.collection.as_ref())
+                    .flat_map(|collection| collection.origin_columns()),
+            )
+            .collect();
         self.columns
             .retain(|column| !column.members.is_empty() || returning.contains(&column.id));
     }
@@ -225,6 +247,7 @@ impl Scrolling {
             height: None,
             focused: None,
             tabbed: None,
+            collection: None,
         }
     }
 
@@ -330,20 +353,9 @@ impl Scrolling {
         let mut strict = true;
         match operation {
             LayoutOperation::Tabbed(enabled) => {
-                self.normal_column(server, column)?;
-                let windows: Vec<_> = self
-                    .visible(server, column)
-                    .map(|mapping| server.window(mapping.id()).unwrap())
-                    .collect();
-                let entry = &self.columns[column];
-                let enabled = enabled.unwrap_or_else(|| !self.is_tabbed(entry, &windows));
-                if enabled && self.tab_group_app(&windows).is_none() {
-                    return Err(OperationError::Unsupported.into());
-                }
-                if entry.tabbed == Some(enabled) {
+                let Some(enabled) = self.configure_tabs(server, column, source, enabled)? else {
                     return Ok(OperationOutcome::Unchanged);
-                }
-                self.columns[column].tabbed = Some(enabled);
+                };
                 strict = enabled;
             }
             LayoutOperation::CenterColumn => {
@@ -458,7 +470,13 @@ impl Scrolling {
                     return Ok(OperationOutcome::Unchanged);
                 };
                 self.normal_column(server, other)?;
+                if !self.accepts_tab_member(server, other, source) {
+                    return Err(OperationError::Unsupported.into());
+                }
                 let mapping = self.columns[column].members.remove(row);
+                if let Some(collection) = &mut self.columns[column].collection {
+                    collection.forget(&mapping);
+                }
                 self.heights.remove(&mapping);
                 self.columns[other].members.push(mapping);
             }
@@ -468,6 +486,9 @@ impl Scrolling {
                     return Ok(OperationOutcome::Unchanged);
                 }
                 let mapping = self.columns[column].members.remove(row);
+                if let Some(collection) = &mut self.columns[column].collection {
+                    collection.forget(&mapping);
+                }
                 let next = self.new_column(vec![mapping], self.columns[column].width);
                 self.columns.insert(
                     column + usize::from(matches!(direction, HorizontalDirection::Right)),

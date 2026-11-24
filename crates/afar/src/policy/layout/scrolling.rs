@@ -11,6 +11,7 @@ mod drop;
 mod outputs;
 mod pan;
 mod sizing;
+mod tab_group;
 pub(super) use outputs::Scrollings;
 
 #[derive(Clone)]
@@ -22,6 +23,7 @@ struct Column {
     height: Option<i32>,
     focused: Option<WindowMapping>,
     tabbed: Option<bool>,
+    collection: Option<tab_group::TabCollection>,
 }
 
 #[derive(Clone, Copy)]
@@ -71,6 +73,7 @@ pub(super) struct Scrolling {
     heights: HashMap<WindowMapping, i32>,
     resizing: Option<Resize>,
     tabbed_apps: std::rc::Rc<std::collections::HashSet<String>>,
+    pending_tab_identity: std::collections::HashSet<WindowMapping>,
 }
 
 struct Resize {
@@ -109,6 +112,7 @@ impl Scrolling {
             heights: HashMap::new(),
             resizing: None,
             tabbed_apps: Default::default(),
+            pending_tab_identity: Default::default(),
         }
     }
 
@@ -329,11 +333,12 @@ impl Scrolling {
             let tabbed = self.is_tabbed(column, &windows);
             let sizes = self.sizes(column, &windows, layout, area.size)?;
             let extent = match windows[0].mode() {
-                WindowMode::Normal => {
-                    sizes[0]
-                        .w
-                        .saturating_add(if tabbed { WindowTabGroup::WIDTH } else { 0 })
-                }
+                WindowMode::Normal => sizes
+                    .iter()
+                    .map(|size| size.w)
+                    .max()
+                    .unwrap()
+                    .saturating_add(if tabbed { WindowTabGroup::WIDTH } else { 0 }),
                 WindowMode::Maximized => work_area.size.w,
                 WindowMode::Fullscreen => output.size.w,
             };
