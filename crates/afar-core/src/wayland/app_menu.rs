@@ -71,9 +71,12 @@ pub(super) fn register(display: &DisplayHandle) {
 }
 
 impl Window {
-    /// Menu metadata belongs to this native toplevel's wl_surface, independently
-    /// of mapping. It is not inherited from a parent, popup or subsurface.
+    /// The advertised menu for this toplevel. Prefer its role-scoped publication
+    /// over a KDE AppMenu address associated with the root surface.
     pub fn app_menu(&self) -> Option<AppMenuAddress> {
+        if let Some((address, _)) = self.native_app_menu() {
+            return Some(address.clone());
+        }
         self.native()?;
         with_states(self.surface(), |states| {
             states

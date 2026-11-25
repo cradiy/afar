@@ -75,6 +75,8 @@ struct Probe {
     app_menus: Option<
         afar_protocols::appmenu::client::org_kde_kwin_appmenu_manager::OrgKdeKwinAppmenuManager,
     >,
+    native_app_menus:
+        Option<afar_protocols::afar_appmenu::client::afar_appmenu_manager_v1::AfarAppmenuManagerV1>,
     closed: usize,
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
@@ -108,6 +110,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
         } = event
         {
             match interface.as_str() {
+                "afar_appmenu_manager_v1" => {
+                    probe.native_app_menus = Some(registry.bind(name, 1, queue, ()))
+                }
                 "org_kde_kwin_appmenu_manager" => {
                     probe.app_menus = Some(registry.bind(name, version.min(2), queue, ()))
                 }

@@ -4,6 +4,9 @@ use crate::{
     control::Observations,
 };
 use afar_control::{Client as ControlClient, Endpoint, Source, Value, json};
+use afar_protocols::afar_appmenu::client::{
+    afar_appmenu_manager_v1::AfarAppmenuManagerV1, afar_appmenu_v1::AfarAppmenuV1,
+};
 use afar_protocols::appmenu::client::{
     org_kde_kwin_appmenu::OrgKdeKwinAppmenu, org_kde_kwin_appmenu_manager::OrgKdeKwinAppmenuManager,
 };
@@ -12,6 +15,8 @@ use std::{cell::RefCell, rc::Rc, sync::mpsc, thread};
 
 delegate_noop!(Probe: OrgKdeKwinAppmenuManager);
 delegate_noop!(Probe: OrgKdeKwinAppmenu);
+delegate_noop!(Probe: AfarAppmenuManagerV1);
+delegate_noop!(Probe: ignore AfarAppmenuV1);
 
 fn receive(loop_: &mut EventLoop<()>, messages: &mpsc::Receiver<Value>) -> Value {
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -79,7 +84,7 @@ fn app_menu_updates_share_the_snapshot_and_subscription_window_record() {
         let mut client = ControlClient::connect(&socket).unwrap();
         let mut queries = ControlClient::connect(&socket).unwrap();
         send.send(client.subscribe().unwrap()).unwrap();
-        for _ in 0..2 {
+        for _ in 0..4 {
             let event = client.next_event().unwrap();
             send.send(json!({"revision":event.revision,"changes":event.changes}))
                 .unwrap();
@@ -93,44 +98,48 @@ fn app_menu_updates_share_the_snapshot_and_subscription_window_record() {
         initial["windows"][0]["app_menu"],
         json!({"service_name":"org.example.Initial","object_path":"/InitialMenu"})
     );
+    let mut observe_address = |client: &mut Client, server: &mut WaylandServer, address: Value| {
+        client.sync(server);
+        observations
+            .borrow_mut()
+            .sync(server, &policy, &reload)
+            .unwrap();
+        let event = receive(&mut loop_, &messages);
+        let snapshot = receive(&mut loop_, &messages);
+        assert_eq!(event["revision"], snapshot["revision"]);
+        assert_eq!(
+            event["changes"],
+            json!([{"type":"window.upsert","window":snapshot["windows"][0]}])
+        );
+        assert_eq!(snapshot["windows"][0]["id"], id);
+        assert_eq!(snapshot["focused_window"], initial["focused_window"]);
+        assert_eq!(
+            snapshot["windows"][0]["geometry"],
+            initial["windows"][0]["geometry"]
+        );
+        assert_eq!(snapshot["windows"][0]["app_menu"], address);
+    };
+
     menu.set_address("org.example.MenuApp".into(), "/MenuBar".into());
-    native.sync(&mut server);
-    observations
-        .borrow_mut()
-        .sync(&mut server, &policy, &reload)
-        .unwrap();
-    let event = receive(&mut loop_, &messages);
-    let snapshot = receive(&mut loop_, &messages);
-    assert_eq!(event["revision"], snapshot["revision"]);
-    assert_eq!(
-        event["changes"],
-        json!([{"type":"window.upsert","window":snapshot["windows"][0]}])
+    let kde_address = json!({"service_name":"org.example.MenuApp","object_path":"/MenuBar"});
+    observe_address(&mut native, &mut server, kde_address.clone());
+
+    let native_menu = native.probe.native_app_menus.as_ref().unwrap().get_menu(
+        &window.top,
+        &native.queue.handle(),
+        (),
     );
-    assert_eq!(snapshot["windows"][0]["id"], id);
-    assert_eq!(snapshot["focused_window"], initial["focused_window"]);
-    assert_eq!(
-        snapshot["windows"][0]["geometry"],
-        initial["windows"][0]["geometry"]
-    );
-    assert_eq!(
-        snapshot["windows"][0]["app_menu"],
-        json!({"service_name":"org.example.MenuApp","object_path":"/MenuBar"})
+    native_menu.set_address(1, ":1.42".into(), "/NativeMenu".into());
+    observe_address(
+        &mut native,
+        &mut server,
+        json!({"service_name":":1.42","object_path":"/NativeMenu"}),
     );
 
+    native_menu.clear(2);
+    observe_address(&mut native, &mut server, kde_address);
+
     menu.release();
-    native.sync(&mut server);
-    observations
-        .borrow_mut()
-        .sync(&mut server, &policy, &reload)
-        .unwrap();
-    let event = receive(&mut loop_, &messages);
-    let snapshot = receive(&mut loop_, &messages);
-    assert_eq!(event["revision"], snapshot["revision"]);
-    assert_eq!(
-        event["changes"],
-        json!([{"type":"window.upsert","window":snapshot["windows"][0]}])
-    );
-    assert_eq!(snapshot["windows"][0]["id"], id);
-    assert!(snapshot["windows"][0]["app_menu"].is_null());
+    observe_address(&mut native, &mut server, Value::Null);
     worker.join().unwrap();
 }
