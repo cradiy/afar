@@ -53,7 +53,7 @@ fn snapshots_preserve_mapped_identity_order_parent_visibility_and_remapping() {
     assert_eq!(
         before["windows"][1],
         json!({
-            "id":child_handle,"backend":"wayland","title":"Child","app_id":"snapshot.test",
+            "id":child_handle,"backend":"wayland","x11_window_id":null,"title":"Child","app_id":"snapshot.test",
             "parent":parent_handle,"geometry":{"x":30,"y":40,"width":80,"height":60},
             "mode":"normal","minimized":false,"minimized_requested":false,"pending":null,"app_menu":null,"output":"afar-nested-0","always_on_top":false
         })

@@ -588,12 +588,13 @@ fn geometry_record(server: &WaylandServer, window: &Window) -> [(&'static str, V
 }
 
 fn window_record(server: &WaylandServer, window: &Window) -> Value {
+    let x11_window_id = window.x11_window_id();
     let parent = window
         .parent()
         .and_then(|id| server.window(id))
         .filter(|window| window.is_mapped())
         .map(handle);
-    let mut record = json!({"id":handle(window),"backend":if window.x11_window_id().is_some(){"xwayland"}else{"wayland"},
+    let mut record = json!({"id":handle(window),"backend":if x11_window_id.is_some(){"xwayland"}else{"wayland"},"x11_window_id":x11_window_id,
         "title":window.title(),"app_id":window.app_id(),"parent":parent,"output":window.output_name(),"minimized":window.is_minimized(),"minimized_requested":window.is_minimized_independently(),"always_on_top":server.window_always_on_top(window.id())});
     record.as_object_mut().unwrap().insert(
         "app_menu".into(),
