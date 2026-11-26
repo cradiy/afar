@@ -137,6 +137,7 @@ pub(super) fn run(
     log::info!("Selected DRM device {} on seat {seat_name}", path.display());
     let cursor = NativeCursor::load()?;
     let mut server = WaylandServer::new()?;
+    crate::startup::enable_window_sessions(&mut server, "direct");
     server.initialize_background_effects();
     server.enable_output_management();
     server.enable_output_positioning();

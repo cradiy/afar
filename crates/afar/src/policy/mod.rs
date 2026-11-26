@@ -292,6 +292,7 @@ impl DesktopPolicy {
         let mut focus = Vec::new();
         let mut initialized = Vec::new();
         let mut widths = Vec::new();
+        let mut restored = Vec::new();
         let result = server.arrange_windows(|view| {
             let mut placements = Vec::new();
             let mut staged = HashMap::new();
@@ -312,7 +313,33 @@ impl DesktopPolicy {
                         widths.push((window.mapping().unwrap(), width));
                     }
                 }
-                if let Some(rule) = initial.filter(|rule| rule.open_floating == Some(true)) {
+                let restore = view.session_window_placement(window.id());
+                let saved = restore.filter(|placement| {
+                    window.parent().is_none()
+                        && (placement.overrides_layout()
+                            || self.settings.borrow().layout.selected
+                                == crate::config::LayoutKind::Floating)
+                });
+                if let Some(placement) = saved {
+                    let mut geometry = placement.geometry(bounds);
+                    geometry.size = window.size_constraints().constrain(geometry.size);
+                    let requested = (i64::from(geometry.loc.x), i64::from(geometry.loc.y)).into();
+                    geometry.loc = reachable_position(bounds, geometry.size, requested);
+                    staged.insert(window.id(), geometry.loc);
+                    let target = window.mapping().unwrap();
+                    placements.push(if placement.overrides_layout() {
+                        WindowPlacement::FloatingOverride {
+                            target,
+                            geometry: Some(geometry),
+                        }
+                    } else {
+                        WindowPlacement::Floating {
+                            target,
+                            location: geometry.loc,
+                            size: Some(geometry.size),
+                        }
+                    });
+                } else if let Some(rule) = initial.filter(|rule| rule.open_floating == Some(true)) {
                     let geometry = control::floating_geometry(window, bounds, rule.floating_size);
                     staged.insert(
                         window.id(),
@@ -355,11 +382,17 @@ impl DesktopPolicy {
                 if active && !window.is_minimized() && self.initial_rules.allows_focus(window) {
                     focus.push(window.id().clone());
                 }
+                if restore.is_some() {
+                    restored.push(window.id().clone());
+                }
             }
             placements
         });
         if !accepted_layout(result) {
             return;
+        }
+        for id in restored {
+            server.finish_session_window_placement(&id);
         }
         self.initial_rules.placed(&initialized);
         self.layout.initialize_widths(server, &widths);

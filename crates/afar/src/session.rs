@@ -81,6 +81,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
         selection,
     } = configuration;
     let mut server = WaylandServer::new()?;
+    crate::startup::enable_window_sessions(&mut server, "nested");
     server.initialize_background_effects();
     server.enable_output_management();
     server.enable_motion();

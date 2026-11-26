@@ -9,6 +9,7 @@ use smithay::{
 
 use super::{
     OperationError, OperationOutcome, Resource, WaylandServer, Window, WindowId, WindowMapping,
+    session_management::SavedWindowPlacement,
 };
 
 /// Read-only input for synchronous built-in geometry planning. The owner cannot
@@ -47,6 +48,10 @@ impl<'a> LayoutView<'a> {
         self.server
             .window(id)
             .filter(|window| window.is_mapped() && self.contains(window))
+    }
+
+    pub fn session_window_placement(&self, id: &WindowId) -> Option<&SavedWindowPlacement> {
+        self.server.session_window_placement(id)
     }
 
     pub fn work_area(&self) -> Option<Rectangle<i32, Logical>> {

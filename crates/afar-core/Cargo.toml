@@ -25,6 +25,8 @@ rustix.workspace = true
 getrandom.workspace = true
 tempfile.workspace = true
 log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 afar-protocols = { workspace = true, features = ["client"] }

@@ -1,5 +1,25 @@
 use std::path::PathBuf;
 
+pub(crate) fn enable_window_sessions(
+    server: &mut afar_core::wayland::WaylandServer,
+    backend: &str,
+) {
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|path| path.join(".local/state"))
+        });
+    if let Some(state) = state
+        && let Err(error) = server.enable_session_management(&state.join("afar").join(backend))
+    {
+        log::warn!("Application window sessions unavailable: {error}");
+    }
+}
+
 pub(crate) struct SessionOptions {
     pub socket: PathBuf,
     pub xwayland: bool,

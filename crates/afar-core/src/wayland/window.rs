@@ -352,6 +352,7 @@ impl State {
         self.retire_foreign_toplevel(surface);
         if let Some(window) = self.windows.get(surface) {
             let owner = window.id.clone();
+            self.forget_tracked_session_window(&owner);
             self.activation.forget_target(&owner);
             self.dismiss_root_popups(&owner.surface);
         }
@@ -430,6 +431,11 @@ impl State {
         } && with_renderer_surface_state(surface, |state| state.buffer().is_some())
             .unwrap_or(false);
         let unmapping = was_mapped && !mapped;
+        if unmapping {
+            let id = window.id.clone();
+            self.remember_session_window(&id);
+        }
+        let window = &self.windows[&surface_id];
         let restore = if unmapping {
             self.focused_parent(window)
                 .or_else(|| self.tab_focus_replacement(window))
@@ -443,6 +449,7 @@ impl State {
                 .as_ref()
                 .and_then(|parent| self.window(parent))
                 .and_then(|parent| parent.output.clone())
+                .or_else(|| self.restored_window_output(&window.id))
                 .or_else(|| self.outputs.focused().map(|output| output.output.clone()))
         } else {
             None
@@ -490,6 +497,11 @@ impl State {
             && let Some(native) = window.native().cloned()
             && !native.is_initial_configure_sent()
         {
+            if let Some(size) =
+                self.configure_restored_session_window(&self.windows[&surface_id].id)
+            {
+                native.with_pending_state(|pending| pending.size = Some(size));
+            }
             self.prepare_toplevel_bounds(&native);
             self.refresh_window_suspension(&self.windows[&surface_id]);
             let serial = native.send_configure();

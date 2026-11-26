@@ -51,6 +51,8 @@ dependencies = [
  "getrandom",
  "log",
  "rustix 1.1.6",
+ "serde",
+ "serde_json",
  "smithay",
  "tempfile",
  "wayland-client",

@@ -89,6 +89,7 @@ mod scene;
 mod screencopy;
 mod security_context;
 mod session_lock;
+mod session_management;
 mod shortcut_inhibit;
 mod size_constraints;
 mod source;
@@ -270,6 +271,7 @@ impl WaylandServer {
             bell: bell::Bell::new(&display.handle()),
             switcher: switcher::Switcher::default(),
             tabs: HashMap::new(),
+            window_sessions: session_management::Sessions::default(),
             hovered_tab_strip: None,
             rendering_active: true,
             motion_enabled: false,
@@ -483,6 +485,11 @@ impl WaylandServer {
     /// teardown, without dispatching queued requests. Existing consumer buffer
     /// holds remain valid. Repeated shutdown is harmless; it cannot be resumed.
     pub fn shutdown(&mut self) -> io::Result<()> {
+        if self.accepting_clients
+            && let Err(error) = self.state.save_window_sessions()
+        {
+            log::warn!("Could not save application window sessions: {error}");
+        }
         self.accepting_clients = false;
         self.close_input();
         self.stop_xwayland()?;
@@ -622,6 +629,7 @@ struct State {
     bell: bell::Bell,
     switcher: switcher::Switcher,
     tabs: HashMap<smithay::output::WeakOutput, tabs::OutputTabs>,
+    window_sessions: session_management::Sessions,
     hovered_tab_strip: Option<WindowId>,
     rendering_active: bool,
     motion_enabled: bool,

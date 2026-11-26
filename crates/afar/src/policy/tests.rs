@@ -66,6 +66,7 @@ mod repeat;
 mod resizing;
 mod rules;
 mod scrolling;
+mod session_management;
 mod spawn;
 mod switching;
 mod top_edge;
@@ -77,6 +78,10 @@ struct Probe {
     >,
     native_app_menus:
         Option<afar_protocols::afar_appmenu::client::afar_appmenu_manager_v1::AfarAppmenuManagerV1>,
+    sessions: Option<session_management::XdgSessionManagerV1>,
+    session_id: Option<String>,
+    session_restored: bool,
+    toplevel_restored: bool,
     closed: usize,
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
@@ -121,6 +126,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                 }
                 "wl_shm" => probe.shm = Some(registry.bind(name, 1, queue, ())),
                 "xdg_wm_base" => probe.shell = Some(registry.bind(name, version.min(7), queue, ())),
+                "xdg_session_manager_v1" => {
+                    probe.sessions = Some(registry.bind(name, 1, queue, ()))
+                }
                 "xdg_wm_dialog_v1" => probe.dialogs = Some(registry.bind(name, 1, queue, ())),
                 "wl_seat" => probe.seat = Some(registry.bind(name, version.min(9), queue, ())),
                 "zwp_keyboard_shortcuts_inhibit_manager_v1" => {
