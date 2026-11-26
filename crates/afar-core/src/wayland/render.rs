@@ -52,7 +52,7 @@ impl WaylandServer {
             return Ok(None);
         };
         with_states(surface, |states| {
-            self.render_surface_element(renderer, surface, states, location)
+            self.render_surface_element(renderer, surface, states, location, 1.0)
         })
     }
 
@@ -78,8 +78,8 @@ impl WaylandServer {
         self.append_surface_tree_render_elements(
             root,
             renderer,
-            location,
-            scale,
+            (location, scale),
+            1.0,
             &mut elements,
             |_, element, _| element,
         )?;
@@ -90,8 +90,8 @@ impl WaylandServer {
         &self,
         root: &WlSurface,
         renderer: &mut R,
-        location: Point<f64, Physical>,
-        scale: Scale<f64>,
+        (location, scale): (Point<f64, Physical>, Scale<f64>),
+        opacity: f32,
         elements: &mut Vec<E>,
         mut map: impl FnMut(&SurfaceData, WaylandSurfaceRenderElement<R>, Point<f64, Physical>) -> E,
     ) -> Result<(), R::Error>
@@ -117,7 +117,7 @@ impl WaylandServer {
                 let Some(location) = surface_location(states, *location, scale) else {
                     return;
                 };
-                match self.render_surface_element(renderer, surface, states, location) {
+                match self.render_surface_element(renderer, surface, states, location, opacity) {
                     Ok(Some(element)) => elements.push(map(states, element, location)),
                     Ok(None) => {}
                     Err(err) => {
@@ -140,6 +140,7 @@ impl WaylandServer {
         surface: &WlSurface,
         states: &SurfaceData,
         location: Point<f64, Physical>,
+        opacity: f32,
     ) -> Result<Option<WaylandSurfaceRenderElement<R>>, R::Error>
     where
         R: Renderer + ImportAll,
@@ -164,7 +165,7 @@ impl WaylandServer {
             surface,
             states,
             location,
-            1.0,
+            opacity,
             Kind::Unspecified,
         )
     }

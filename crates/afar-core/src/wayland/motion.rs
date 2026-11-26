@@ -329,6 +329,7 @@ impl WaylandServer {
         if !settings.enabled {
             self.state.output_update = true;
             self.state.finish_visuals();
+            self.state.switcher.settle(None);
         }
         self.state.animations = settings;
         self.state.refresh_window_suspensions();
@@ -349,6 +350,7 @@ impl WaylandServer {
         let mut changed = false;
         let mut active = self.state.advance_bell(now);
         let speed = self.state.animations.speed();
+        active |= self.state.switcher.advance(now, speed);
         let had_closing = !self.state.closing.is_empty();
         self.state
             .closing
@@ -428,6 +430,7 @@ impl State {
 
     pub(super) fn finish_output_motion(&mut self, identity: &smithay::output::WeakOutput) {
         self.bell.clear_output(identity);
+        self.switcher.settle(Some(identity));
         self.closing
             .retain(|closing| closing.output.as_ref() != Some(identity));
         for window in self.windows.values_mut().filter(|window| {
@@ -442,6 +445,7 @@ impl State {
     }
 
     pub(super) fn finish_motion(&mut self) {
+        self.switcher = Default::default();
         self.update_animated_windows(|window| {
             window.motion = None;
             window.visual.opening = None;

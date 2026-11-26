@@ -490,8 +490,11 @@ impl WaylandServer {
                         self.append_surface_tree_render_elements(
                             surface,
                             renderer,
-                            (origin - output_origin.to_f64()).to_physical(scale),
-                            physical_scale,
+                            (
+                                (origin - output_origin.to_f64()).to_physical(scale),
+                                physical_scale,
+                            ),
+                            1.0,
                             &mut tree,
                             |states, element, location| {
                                 let view = element.view();

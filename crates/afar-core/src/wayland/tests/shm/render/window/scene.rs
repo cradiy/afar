@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use crate::composition::{OutputCompositor, OutputGeometry};
 use smithay::backend::input::InputTime;
 use smithay::utils::{Logical, Point, Scale};
@@ -105,7 +107,16 @@ fn window_tabs_reveal_on_hover_and_damage_the_highlight_on_selection() {
 #[test]
 fn switcher_renders_real_pixels_for_minimized_and_offscreen_windows() {
     let mut canvas = Canvas::new((800, 500), (100, -40), 1.25);
-    assert_switcher_pixels(|server, output| {
+    assert_switcher_pixels(false, |server, output| {
+        let (pixels, changed, _) = canvas.render_on(server, Some(output));
+        (pixels, changed)
+    });
+}
+
+#[test]
+fn switcher_animates_previews_and_keeps_a_retargeted_highlight_continuous() {
+    let mut canvas = Canvas::new((800, 500), (100, -40), 1.25);
+    assert_switcher_pixels(true, |server, output| {
         let (pixels, changed, _) = canvas.render_on(server, Some(output));
         (pixels, changed)
     });
@@ -115,13 +126,14 @@ fn switcher_renders_real_pixels_for_minimized_and_offscreen_windows() {
 #[ignore = "requires AFAR_BLUR_RENDER_NODE; verifies switcher pixels on the GLES display path"]
 fn gles_switcher_renders_real_pixels_for_minimized_and_offscreen_windows() {
     let mut canvas = super::background::Canvas::new((800, 500), 1.25, Transform::Normal);
-    assert_switcher_pixels(|server, output| {
+    assert_switcher_pixels(true, |server, output| {
         let (pixels, changed, _) = canvas.render_on(server, Some(output), (100, -40).into());
         (pixels, changed)
     });
 }
 
 fn assert_switcher_pixels(
+    animated: bool,
     mut draw: impl FnMut(&WaylandServer, &smithay::output::WeakOutput) -> (Vec<u32>, bool),
 ) {
     let mut server = WaylandServer::new().unwrap();
@@ -150,7 +162,18 @@ fn assert_switcher_pixels(
     let (desktop, _) = draw(&server, &output);
     assert!(!desktop.contains(&RED) && !desktop.contains(&GREEN));
 
+    if animated {
+        server.enable_motion();
+    }
     server.show_window_switcher(&output, &mappings, 1);
+    if animated {
+        let start = Instant::now();
+        assert_eq!(draw(&server, &output).0, desktop);
+        assert!(server.advance_motion(start + Duration::from_millis(25)));
+        let (entering, changed) = draw(&server, &output);
+        assert!(changed && entering != desktop && !entering.contains(&RED));
+        assert!(!server.advance_motion(start + Duration::from_secs(1)));
+    }
     let (pixels, changed) = draw(&server, &output);
     assert!(changed);
     assert!(pixels.contains(&RED));
@@ -168,6 +191,20 @@ fn assert_switcher_pixels(
         Some(mappings[1].clone())
     );
 
+    if animated {
+        server.show_window_switcher(&output, &mappings, 0);
+        let start = Instant::now();
+        assert_eq!(draw(&server, &output).0, pixels);
+        assert!(server.advance_motion(start + Duration::from_millis(30)));
+        let moving = draw(&server, &output).0;
+        assert_ne!(moving, pixels);
+        server.show_window_switcher(&output, &mappings, 1);
+        assert_eq!(draw(&server, &output).0, moving);
+        assert!(!server.advance_motion(start + Duration::from_secs(1)));
+        assert_eq!(draw(&server, &output).0, pixels);
+        assert!(!draw(&server, &output).1);
+    }
+
     let blue_buffer = solid(&app, (200, 100), BLUE);
     blue_buffer.attach(&red.surface);
     red.surface.commit();
@@ -176,8 +213,20 @@ fn assert_switcher_pixels(
     assert!(changed && pixels.contains(&BLUE) && !pixels.contains(&RED));
     assert!(server.window(&red_id).unwrap().is_minimized());
     assert!(server.hide_window_switcher());
+    assert!(!server.window_switcher_press(0x110));
+    if animated {
+        let start = Instant::now();
+        assert!(server.advance_motion(start + Duration::from_millis(30)));
+        let leaving = draw(&server, &output).0;
+        assert!(leaving != desktop && leaving != pixels);
+        server.show_window_switcher(&output, &mappings, 1);
+        assert_eq!(draw(&server, &output).0, leaving);
+        assert!(server.hide_window_switcher());
+        assert!(!server.advance_motion(start + Duration::from_secs(1)));
+    }
     let (restored, changed) = draw(&server, &output);
     assert!(changed && restored == desktop);
+    assert!(!draw(&server, &output).1);
 }
 
 pub(super) struct Canvas {

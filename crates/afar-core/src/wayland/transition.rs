@@ -106,7 +106,7 @@ impl Opening {
     }
 }
 
-fn interpolate_rect<K>(
+pub(super) fn interpolate_rect<K>(
     from: Rectangle<f64, K>,
     to: Rectangle<f64, K>,
     amount: f64,

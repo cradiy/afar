@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use smithay::{
     backend::renderer::{
         element::{
@@ -14,7 +16,11 @@ use smithay::{
     },
 };
 
-use super::{SceneElement, WaylandServer, WindowMapping, appearance::AppearanceRenderer};
+use super::{
+    SceneElement, WaylandServer, WindowMapping,
+    appearance::AppearanceRenderer,
+    transition::{Fade, interpolate_rect},
+};
 
 #[derive(Default)]
 pub(super) struct Switcher {
@@ -27,7 +33,73 @@ struct View {
     windows: Vec<WindowMapping>,
     selected: usize,
     panel: Id,
-    cards: [(Id, Id); 15],
+    cards: [Id; 15],
+    highlight: Id,
+    open: bool,
+    opacity: f32,
+    fade: Option<(f32, Fade)>,
+    selection_motion: Option<SelectionMotion>,
+}
+
+struct SelectionMotion {
+    from: Rectangle<f64, Logical>,
+    to: Rectangle<f64, Logical>,
+    fade: Fade,
+}
+
+impl SelectionMotion {
+    fn geometry(&self) -> Rectangle<f64, Logical> {
+        interpolate_rect(self.to, self.from, self.fade.rendered)
+    }
+}
+
+fn start_fade(now: Instant) -> Fade {
+    let mut fade = Fade::default();
+    fade.integrate(now, 1.0);
+    fade
+}
+
+impl Switcher {
+    pub(super) fn advance(&mut self, now: Instant, speed: f64) -> bool {
+        let Some(view) = &mut self.view else {
+            return false;
+        };
+        if let Some((from, fade)) = &mut view.fade {
+            let target = if view.open { 1. } else { 0. };
+            if fade.sample(now, speed) {
+                view.opacity = target + (*from - target) * fade.rendered as f32;
+            } else if view.open {
+                view.opacity = 1.;
+                view.fade = None;
+            } else {
+                self.view = None;
+                return false;
+            }
+        }
+        if let Some(selection) = &mut view.selection_motion
+            && !selection.fade.sample(now, speed)
+        {
+            view.selection_motion = None;
+        }
+        view.fade.is_some() || view.selection_motion.is_some()
+    }
+
+    pub(super) fn settle(&mut self, output: Option<&WeakOutput>) {
+        let Some(view) = self
+            .view
+            .as_mut()
+            .filter(|view| output.is_none_or(|output| view.output == *output))
+        else {
+            return;
+        };
+        if view.open {
+            view.opacity = 1.;
+            view.fade = None;
+            view.selection_motion = None;
+        } else {
+            self.view = None;
+        }
+    }
 }
 
 struct Grid {
@@ -81,6 +153,12 @@ impl Grid {
             (self.first + slot, Rectangle::new(origin, self.card))
         })
     }
+
+    fn selected_card(&self, selected: usize) -> Rectangle<f64, Logical> {
+        self.cards()
+            .find_map(|(index, card)| (index == selected).then_some(card.to_f64()))
+            .unwrap()
+    }
 }
 
 impl WaylandServer {
@@ -90,6 +168,16 @@ impl WaylandServer {
         windows: &[WindowMapping],
         selected: usize,
     ) {
+        let animate = self.state.animate_placements();
+        let now = Instant::now();
+        let area = self
+            .state
+            .outputs
+            .get(output)
+            .unwrap()
+            .configuration
+            .bounds()
+            .to_i32_round();
         if let Some(view) = self
             .state
             .switcher
@@ -97,12 +185,33 @@ impl WaylandServer {
             .as_mut()
             .filter(|view| view.output == *output)
         {
-            if view.windows == windows && view.selected == selected {
+            if view.open && view.windows == windows && view.selected == selected {
                 return;
+            }
+            if animate && view.windows == windows && view.selected != selected {
+                let previous = Grid::new(area, windows.len(), view.selected);
+                let next = Grid::new(area, windows.len(), selected);
+                view.selection_motion = (previous.first == next.first).then(|| SelectionMotion {
+                    from: view.selection_motion.as_ref().map_or_else(
+                        || previous.selected_card(view.selected),
+                        SelectionMotion::geometry,
+                    ),
+                    to: next.selected_card(selected),
+                    fade: start_fade(now),
+                });
+            } else if view.windows != windows || !animate {
+                view.selection_motion = None;
             }
             if view.windows != windows {
                 view.windows.clear();
                 view.windows.extend_from_slice(windows);
+            }
+            if !view.open {
+                view.open = true;
+                view.fade = animate.then(|| (view.opacity, start_fade(now)));
+                if !animate {
+                    view.opacity = 1.;
+                }
             }
             view.selected = selected;
         } else {
@@ -111,7 +220,12 @@ impl WaylandServer {
                 windows: windows.to_vec(),
                 selected,
                 panel: Id::new(),
-                cards: std::array::from_fn(|_| (Id::new(), Id::new())),
+                cards: std::array::from_fn(|_| Id::new()),
+                highlight: Id::new(),
+                open: true,
+                opacity: if animate { 0. } else { 1. },
+                fade: animate.then(|| (0., start_fade(now))),
+                selection_motion: None,
             });
         }
         self.state.output_update = true;
@@ -119,16 +233,41 @@ impl WaylandServer {
 
     pub fn hide_window_switcher(&mut self) -> bool {
         self.state.switcher.pressed = None;
-        let changed = self.state.switcher.view.take().is_some();
-        self.state.output_update |= changed;
-        changed
+        let animate = self.state.animate_placements();
+        let Some(view) = &mut self.state.switcher.view else {
+            return false;
+        };
+        if !view.open {
+            return false;
+        }
+        if animate && view.opacity > 0. {
+            view.open = false;
+            view.fade = Some((view.opacity, start_fade(Instant::now())));
+        } else {
+            self.state.switcher.view = None;
+        }
+        self.state.output_update = true;
+        true
+    }
+
+    /// Drop the compositor's visual immediately when a separate presenter owns
+    /// the switcher.
+    pub fn clear_window_switcher(&mut self) {
+        self.state.switcher.pressed = None;
+        self.state.output_update |= self.state.switcher.view.take().is_some();
     }
 
     pub fn window_switcher_press(&mut self, button: u32) -> bool {
         if !self.input_active() || self.session_locked() || self.pointer_grabbed() {
             return false;
         }
-        let Some(view) = &self.state.switcher.view else {
+        let Some(view) = self
+            .state
+            .switcher
+            .view
+            .as_ref()
+            .filter(|view| view.open && view.opacity > 0.)
+        else {
             return false;
         };
         let Some((point, output)) = self
@@ -168,13 +307,9 @@ impl WaylandServer {
     where
         R::TextureId: Clone + 'static,
     {
-        let Some(view) = self
-            .state
-            .switcher
-            .view
-            .as_ref()
-            .filter(|view| !self.session_locked() && output == Some(&view.output))
-        else {
+        let Some(view) = self.state.switcher.view.as_ref().filter(|view| {
+            view.opacity > 0. && !self.session_locked() && output == Some(&view.output)
+        }) else {
             return Ok(Vec::new());
         };
         let area = self
@@ -185,14 +320,14 @@ impl WaylandServer {
             .configuration
             .bounds();
         let grid = Grid::new(area.to_i32_round(), view.windows.len(), view.selected);
-        let physical = |mut rect: Rectangle<i32, Logical>| {
-            rect.loc -= origin;
-            rect.to_f64().to_physical(scale).to_i32_round::<i32>()
+        let physical = |mut rect: Rectangle<f64, Logical>| {
+            rect.loc -= origin.to_f64();
+            rect.to_physical(scale).to_i32_round::<i32>()
         };
+        let shade = |color: [f32; 4]| color.map(|component| component * view.opacity);
         let mut elements = Vec::new();
-        for (slot, (index, card)) in grid.cards().enumerate() {
-            let selected = index == view.selected;
-            let card = physical(card);
+        for (index, card) in grid.cards() {
+            let card = physical(card.to_f64());
             let padding = (4.0 * scale.x).round() as i32;
             let inset = padding.min((card.size.w.min(card.size.h) - 1) / 2);
             let content = Rectangle::new(
@@ -220,8 +355,8 @@ impl WaylandServer {
                 self.append_surface_tree_render_elements(
                     window.surface(),
                     renderer,
-                    offset,
-                    scale,
+                    (offset, scale),
+                    view.opacity,
                     &mut tree,
                     |states, element, _| {
                         let id = states
@@ -238,18 +373,23 @@ impl WaylandServer {
                         .map(|image| SceneElement::Preview(PreviewElement { id, image }))
                 }));
             }
-            let (ordinary, selected_id) = &view.cards[slot];
-            let (id, color) = if selected {
-                (selected_id, [0.60, 0.49, 0.88, 1.0])
-            } else {
-                (ordinary, [0.17, 0.18, 0.22, 1.0])
-            };
-            elements.push(solid(id, card, color));
         }
+        let highlight = view.selection_motion.as_ref().map_or_else(
+            || grid.selected_card(view.selected),
+            SelectionMotion::geometry,
+        );
+        elements.push(solid(
+            &view.highlight,
+            physical(highlight),
+            shade([0.60, 0.49, 0.88, 1.0]),
+        ));
+        elements.extend(grid.cards().zip(&view.cards).map(|((_, card), id)| {
+            solid(id, physical(card.to_f64()), shade([0.17, 0.18, 0.22, 1.0]))
+        }));
         elements.push(solid(
             &view.panel,
-            physical(grid.panel),
-            [0.08, 0.09, 0.11, 1.0],
+            physical(grid.panel.to_f64()),
+            shade([0.08, 0.09, 0.11, 1.0]),
         ));
         Ok(elements)
     }
@@ -304,6 +444,9 @@ impl<R: AppearanceRenderer> Element for PreviewElement<R> {
     }
     fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
         self.image.opaque_regions(scale)
+    }
+    fn alpha(&self) -> f32 {
+        self.image.alpha()
     }
 }
 

@@ -119,7 +119,8 @@ impl Switching {
             Some(session) if session.presenter.is_none() => {
                 server.show_window_switcher(&session.output, &session.targets, session.index);
             }
-            _ => {
+            Some(_) => server.clear_window_switcher(),
+            None => {
                 server.hide_window_switcher();
             }
         }
