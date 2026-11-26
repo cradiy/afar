@@ -184,6 +184,14 @@ fn per_output_appearance_and_closing_images_survive_rendering_another_head() {
     left.map(&mut client, &mut server, &red);
     let left_id = left.id(&server, &client);
     server.place_window(&left_id, (-50, 20).into());
+    server
+        .arrange_windows(|view| {
+            vec![crate::wayland::WindowPlacement::Tiled {
+                target: view.window(&left_id).unwrap().mapping().unwrap(),
+                geometry: Rectangle::new((-50, 20).into(), (20, 20).into()),
+            }]
+        })
+        .unwrap();
     server.state.outputs.focus(&second);
     let right = Native::new(&client);
     let green = solid(&client, (20, 20), GREEN);

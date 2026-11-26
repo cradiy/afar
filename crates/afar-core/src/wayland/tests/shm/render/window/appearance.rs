@@ -1,6 +1,7 @@
 use super::scene::{Canvas, solid};
 use super::*;
-use crate::wayland::Appearance;
+use crate::wayland::{Appearance, WindowPlacement};
+use smithay::utils::Rectangle;
 
 #[test]
 fn rounded_pixels_input_and_focus_damage_agree_and_idle_frames_remain_clean() {
@@ -27,6 +28,27 @@ fn rounded_pixels_input_and_focus_damage_agree_and_idle_frames_remain_clean() {
     }
     let first_id = first.id(&server, &client);
     let second_id = second.id(&server, &client);
+    let tile = |server: &mut WaylandServer, id: &WindowId, position| {
+        server
+            .arrange_windows(|view| {
+                vec![WindowPlacement::Tiled {
+                    target: view.window(id).unwrap().mapping().unwrap(),
+                    geometry: Rectangle::new(position, (40, 32).into()),
+                }]
+            })
+            .unwrap();
+    };
+    tile(&mut server, &first_id, (12, 12).into());
+    tile(&mut server, &second_id, (62, 12).into());
+    client.sync(&mut server);
+    let ack = |window: &Native| {
+        let serial = *window.events.lock().unwrap().serials.last().unwrap();
+        window.xdg.ack_configure(serial);
+        window.surface.commit();
+    };
+    ack(&first);
+    ack(&second);
+    client.sync(&mut server);
     server.set_keyboard_focus(Some(&first_id));
     let mut canvas = Canvas::new((120, 80), (0, 0), 1.);
     let (pixels, _) = canvas.draw(&server);
@@ -60,7 +82,7 @@ fn rounded_pixels_input_and_focus_damage_agree_and_idle_frames_remain_clean() {
         "the old focus ring was not erased"
     );
     assert_eq!(at(&pixels, 82, 10), 0xffc49bff);
-    server.place_window(&second_id, (70, 40).into());
+    tile(&mut server, &second_id, (70, 40).into());
     let (pixels, _) = canvas.draw(&server);
     assert_eq!(
         at(&pixels, 82, 10),
@@ -68,6 +90,21 @@ fn rounded_pixels_input_and_focus_damage_agree_and_idle_frames_remain_clean() {
         "moving a window left an old ring behind"
     );
     assert_eq!(at(&pixels, 90, 38), 0xffc49bff);
+    server
+        .arrange_windows(|view| {
+            vec![WindowPlacement::FloatingOverride {
+                target: view.window(&second_id).unwrap().mapping().unwrap(),
+                geometry: Some(Rectangle::new((70, 40).into(), (40, 32).into())),
+            }]
+        })
+        .unwrap();
+    let (pixels, _) = canvas.draw(&server);
+    assert_eq!(
+        at(&pixels, 90, 38),
+        0xff0000ff,
+        "floating retained a focus ring"
+    );
+    assert_eq!(at(&pixels, 90, 50), 0xff00ff00);
     server.set_appearance(Appearance::default());
     let (pixels, _) = canvas.draw(&server);
     assert_eq!(

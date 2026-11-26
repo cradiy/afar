@@ -151,6 +151,25 @@ fn placement_motion_keeps_pixels_rounding_focus_ring_and_input_on_the_same_snaps
     let bid = b.id(&server, &client);
     server.place_window(&aid, (10, 10).into());
     server.place_window(&bid, (40, 10).into());
+    let slots = |server: &WaylandServer, offset| {
+        [&aid, &bid]
+            .into_iter()
+            .zip([10, 40])
+            .map(|(id, x)| WindowPlacement::Tiled {
+                target: server.window(id).unwrap().mapping().unwrap(),
+                geometry: Rectangle::new((x + offset, 10).into(), (20, 20).into()),
+            })
+            .collect()
+    };
+    let placements = slots(&server, 0);
+    server.arrange_windows(|_| placements).unwrap();
+    client.sync(&mut server);
+    for window in [&a, &b] {
+        let serial = *window.events.lock().unwrap().serials.last().unwrap();
+        window.xdg.ack_configure(serial);
+        window.surface.commit();
+    }
+    client.sync(&mut server);
     server.set_keyboard_focus(Some(&aid));
     server.set_appearance(Appearance {
         corner_radius: 4,
@@ -161,14 +180,7 @@ fn placement_motion_keeps_pixels_rounding_focus_ring_and_input_on_the_same_snaps
     let mut canvas = Canvas::new((300, 120), (0, 0), 1.5);
     let before = canvas.draw(&server).0;
     server.enable_motion();
-    let placements = [&aid, &bid]
-        .into_iter()
-        .map(|id| WindowPlacement::Floating {
-            target: server.window(id).unwrap().mapping().unwrap(),
-            location: (server.window(id).unwrap().location().unwrap().x + 100, 10).into(),
-            size: None,
-        })
-        .collect();
+    let placements = slots(&server, 100);
     server.arrange_windows(|_| placements).unwrap();
     assert_eq!(
         server.window(&aid).unwrap().location(),

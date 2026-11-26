@@ -639,6 +639,62 @@ fn layer_popups_map_above_their_parent_and_retire_with_its_mapping() {
 }
 
 #[test]
+fn an_interactive_floating_move_respects_a_mapped_shell_reservation() {
+    let mut server = server();
+    let mut client = TestClient::connect(&mut server);
+    let native = Native::new(&client);
+    let buffer = client.buffer(3, 2, wl_shm::Format::Xrgb8888);
+    native.map(&mut client, &mut server, &buffer);
+    let id = native.id(&server, &client);
+    server.place_window(&id, (12, 24).into());
+    let mut shell = Shell::new(&mut server);
+    let panel = shell.layer(
+        shell::Layer::Top,
+        (0, 2),
+        layer::Anchor::Top | layer::Anchor::Left | layer::Anchor::Right,
+        2,
+        layer::KeyboardInteractivity::None,
+    );
+    let _panel = panel.map(&mut shell, &mut server, (12, 2), 0xff00ff00);
+    let dock = shell.layer(
+        shell::Layer::Top,
+        (3, 0),
+        layer::Anchor::Right | layer::Anchor::Top | layer::Anchor::Bottom,
+        3,
+        layer::KeyboardInteractivity::None,
+    );
+    let _dock = dock.map(&mut shell, &mut server, (3, 6), 0xff00ff00);
+    let time = InputTime::now();
+    server.pointer_motion((13., 25.).into(), time);
+    let left = 0x110;
+    assert!(server.begin_pointer_window_interaction(&id, left, time, None));
+    server.pointer_motion((21., 20.).into(), time);
+    assert_eq!(
+        server.window(&id).unwrap().location(),
+        Some((16, 22).into())
+    );
+    server.pointer_button(left, ButtonState::Released, time);
+    assert_eq!(
+        server.window(&id).unwrap().location(),
+        Some((16, 22).into())
+    );
+
+    panel.role.destroy();
+    panel.surface.destroy();
+    dock.role.destroy();
+    dock.surface.destroy();
+    shell.client.sync(&mut server);
+    server.pointer_motion((17., 23.).into(), time);
+    assert!(server.begin_pointer_window_interaction(&id, left, time, None));
+    server.pointer_motion((21., 21.).into(), time);
+    server.pointer_button(left, ButtonState::Released, time);
+    assert_eq!(
+        server.window(&id).unwrap().location(),
+        Some((20, 20).into())
+    );
+}
+
+#[test]
 fn layer_reservations_reconfigure_maximized_windows_while_fullscreen_uses_the_whole_output() {
     let mut server = server();
     let (mut app, native, _image, id) = app(&mut server);

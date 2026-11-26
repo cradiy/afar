@@ -256,7 +256,7 @@ impl WaylandServer {
         }
         let native = window.native().unwrap();
         native.with_pending_state(|state| {
-            super::layout::set_tiled_states(state, window.tiled.is_some());
+            super::layout::set_layout_states(state, window.tiled.is_some());
             state.size = Some(size);
         });
         native
@@ -504,6 +504,9 @@ impl State {
             }
             self.prepare_toplevel_bounds(&native);
             self.refresh_window_suspension(&self.windows[&surface_id]);
+            native.with_pending_state(|pending| {
+                super::decoration::update_mode(pending, false);
+            });
             let serial = native.send_configure();
             self.initial_mode_configure(surface, serial);
         }

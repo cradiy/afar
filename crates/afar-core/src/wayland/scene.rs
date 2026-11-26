@@ -594,6 +594,7 @@ impl WaylandServer {
                         && window == self.keyboard_focus()
                         && style.focus_width > 0
                         && style.focus_color[3] > 0.
+                        && self.window(window.unwrap()).unwrap().tiled.is_some()
                     {
                         let mut ring_style = style;
                         for channel in &mut ring_style.focus_color {

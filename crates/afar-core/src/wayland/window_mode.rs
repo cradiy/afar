@@ -577,7 +577,11 @@ impl State {
                     fraction.y * f64::from(geometry.size.h),
                 )
                     .into();
-                Some(((*cursor - offset).to_i32_round(), *cursor))
+                let requested = (*cursor - offset).to_i32_round();
+                Some((
+                    window.floating_move_location(&self.outputs, requested),
+                    *cursor,
+                ))
             }
             Some(RestoreMove::Keyboard { delta }) => {
                 let origin = window.location.unwrap();

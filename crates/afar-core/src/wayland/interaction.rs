@@ -610,7 +610,8 @@ impl State {
                 resize.in_flight = native.send_pending_configure();
             }
         } else {
-            window.location = Some((interaction.initial.loc.to_f64() + delta).to_i32_round());
+            let requested = (interaction.initial.loc.to_f64() + delta).to_i32_round();
+            window.location = Some(window.floating_move_location(&self.outputs, requested));
             let surface = window.surface().clone();
             let owner = window.id.clone();
             self.refresh_root_popups(&owner.surface);
@@ -861,6 +862,47 @@ impl State {
                 resize.in_flight = native.send_pending_configure();
             }
         }
+    }
+}
+
+impl super::Window {
+    pub(super) fn floating_move_location(
+        &self,
+        outputs: &super::output::Outputs,
+        mut location: Point<i32, Logical>,
+    ) -> Point<i32, Logical> {
+        let Some(output) = self
+            .output
+            .as_ref()
+            .filter(|_| self.tiled.is_none())
+            .and_then(|output| outputs.get(&output.downgrade()))
+        else {
+            return location;
+        };
+        let bounds = output.configuration.bounds().to_i32_round();
+        let area = output.work_area;
+        let far = area.loc + area.size.to_point();
+        let bounds_far = bounds.loc + bounds.size.to_point();
+        let right_reserved = far.x < bounds_far.x;
+        let bottom_reserved = far.y < bounds_far.y;
+        if right_reserved || bottom_reserved {
+            let size = self.geometry().unwrap().size;
+            if right_reserved {
+                location.x = location.x.min(far.x.saturating_sub(size.w));
+            }
+            if bottom_reserved {
+                location.y = location.y.min(far.y.saturating_sub(size.h));
+            }
+        }
+        // Keep the titlebar reachable when both sides reserve space and
+        // the window is already larger than the work area.
+        if area.loc.x > bounds.loc.x {
+            location.x = location.x.max(area.loc.x);
+        }
+        if area.loc.y > bounds.loc.y {
+            location.y = location.y.max(area.loc.y);
+        }
+        location
     }
 }
 

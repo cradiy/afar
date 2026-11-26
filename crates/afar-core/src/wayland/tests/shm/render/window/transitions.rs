@@ -20,7 +20,7 @@ fn server() -> WaylandServer {
 }
 
 #[test]
-fn opening_blends_client_and_subsurface_pixels_and_keeps_pointer_touch_and_ring_aligned() {
+fn floating_opening_blends_client_and_subsurface_pixels_without_a_focus_ring() {
     let mut server = server();
     server.state.set_touch_available(true);
     let mut client = TestClient::connect(&mut server);
@@ -79,11 +79,7 @@ fn opening_blends_client_and_subsurface_pixels_and_keeps_pointer_touch_and_ring_
     assert!(pointer::take(&pointer_log).iter().any(|event| matches!(event, pointer::Event::Enter(_, x, y, _) if (*x-30.).abs()<0.01 && (*y-20.).abs()<0.01)));
     assert!(touch::take(&touch_log).iter().any(|event| matches!(event, touch::Event::Down(_, 0, x, y, _) if (*x-30.).abs()<0.01 && (*y-20.).abs()<0.01)));
     let ring = (origin.x - 1., origin.y + 20.);
-    let blue = pixel(ring.into()) & 255;
-    assert!(
-        blue > 0 && blue < 255,
-        "focus ring did not share opening opacity and position"
-    );
+    assert_eq!(pixel(ring.into()), 0xff000000);
     touch::up(&mut server, 0);
     assert!(!server.advance_motion(start + Duration::from_secs(2)));
     assert_eq!(
