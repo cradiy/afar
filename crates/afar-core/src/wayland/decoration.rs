@@ -1,45 +1,64 @@
-//! Floating toplevels use client decorations. Tiled toplevels use desktop
-//! bindings and compositor styling without a titlebar.
+//! Decoration negotiation follows the selected desktop layout.
 
 use smithay::{
     reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode,
-    wayland::shell::xdg::{ToplevelState, ToplevelSurface, decoration::XdgDecorationHandler},
+    wayland::shell::xdg::{ToplevelSurface, decoration::XdgDecorationHandler},
 };
 
-use super::{Resource, State};
+use super::{Resource, State, WaylandServer};
 
-fn mode(tiled: bool) -> Mode {
-    if tiled {
-        Mode::ServerSide
-    } else {
+fn mode(client_decorations: bool) -> Mode {
+    if client_decorations {
         Mode::ClientSide
+    } else {
+        Mode::ServerSide
     }
 }
 
-pub(super) fn update_mode(state: &mut ToplevelState, tiled: bool) -> bool {
-    let desired = mode(tiled);
-    if state
-        .decoration_mode
-        .is_some_and(|current| current != desired)
-    {
-        state.decoration_mode = Some(desired);
-        true
-    } else {
-        false
+impl WaylandServer {
+    /// Select client-side titlebars and suppress the compositor's focus ring
+    /// for the floating desktop as a whole.
+    pub fn set_client_window_decorations(&mut self, enabled: bool) {
+        if self.state.client_window_decorations == enabled {
+            return;
+        }
+        self.state.client_window_decorations = enabled;
+        let desired = mode(enabled);
+        for native in self
+            .state
+            .windows
+            .values()
+            .filter_map(super::Window::native)
+        {
+            let changed = native.with_pending_state(|state| {
+                let Some(current) = &mut state.decoration_mode else {
+                    return false;
+                };
+                if *current == desired {
+                    return false;
+                }
+                *current = desired;
+                true
+            });
+            if changed && native.is_initial_configure_sent() {
+                native.send_pending_configure();
+            }
+        }
+        self.state.output_update = true;
     }
 }
 
 impl State {
     fn configure_decoration(&self, surface: &ToplevelSurface) {
-        let Some(window) = self
+        if !self
             .windows
             .get(&surface.wl_surface().id())
-            .filter(|window| window.native() == Some(surface))
-        else {
+            .is_some_and(|window| window.native() == Some(surface))
+        {
             return;
-        };
-        let tiled = window.tiled.is_some();
-        surface.with_pending_state(|state| state.decoration_mode = Some(mode(tiled)));
+        }
+        let desired = mode(self.client_window_decorations);
+        surface.with_pending_state(|state| state.decoration_mode = Some(desired));
         if surface.is_initial_configure_sent() {
             surface.send_pending_configure();
         }

@@ -1,5 +1,4 @@
 use super::*;
-use crate::wayland::WindowPlacement;
 use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
     zxdg_toplevel_decoration_v1::{self, Mode},
@@ -25,8 +24,9 @@ impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, Arc<Mutex<V
 }
 
 #[test]
-fn decoration_negotiation_tracks_floating_and_tiled_placement() {
+fn decoration_negotiation_retains_the_desktop_mode_through_remapping() {
     let mut server = WaylandServer::new().unwrap();
+    server.set_client_window_decorations(true);
     let mut client = TestClient::connect(&mut server);
     let native = Native::new(&client);
     let modes = Arc::new(Mutex::new(Vec::new()));
@@ -46,49 +46,17 @@ fn decoration_negotiation_tracks_floating_and_tiled_placement() {
     client.sync(&mut server);
     let id = native.id(&server, &client);
     server.place_window(&id, (0, 0).into());
-    let tile = |server: &mut WaylandServer| {
-        server
-            .arrange_windows(|view| {
-                vec![WindowPlacement::Tiled {
-                    target: view.window(&id).unwrap().mapping().unwrap(),
-                    geometry: Rectangle::new((0, 0).into(), (3, 1).into()),
-                }]
-            })
-            .unwrap();
-    };
-    tile(&mut server);
+    server.set_client_window_decorations(false);
     client.sync(&mut server);
     assert_eq!(*modes.lock().unwrap(), [Mode::ClientSide, Mode::ServerSide]);
     decoration.set_mode(Mode::ClientSide);
     decoration.unset_mode();
     client.sync(&mut server);
     assert_eq!(*modes.lock().unwrap(), [Mode::ClientSide, Mode::ServerSide]);
-    let serial = *native.events.lock().unwrap().serials.last().unwrap();
-    native.xdg.ack_configure(serial);
-    native.surface.commit();
-    client.sync(&mut server);
-    server
-        .arrange_windows(|view| {
-            vec![WindowPlacement::RestoreFloating {
-                target: view.window(&id).unwrap().mapping().unwrap(),
-            }]
-        })
-        .unwrap();
-    client.sync(&mut server);
-    assert_eq!(
-        *modes.lock().unwrap(),
-        [Mode::ClientSide, Mode::ServerSide, Mode::ClientSide]
-    );
-    let serial = *native.events.lock().unwrap().serials.last().unwrap();
-    native.xdg.ack_configure(serial);
-    native.surface.commit();
-    client.sync(&mut server);
-    tile(&mut server);
-    client.sync(&mut server);
-    assert_eq!(modes.lock().unwrap().last(), Some(&Mode::ServerSide));
     native.surface.attach(None, 0, 0);
     native.surface.commit();
     client.sync(&mut server);
+    server.set_client_window_decorations(true);
     native.map(&mut client, &mut server, &buffer);
     assert!(server.window(&id).unwrap().is_mapped());
     assert_eq!(modes.lock().unwrap().last(), Some(&Mode::ClientSide));

@@ -259,6 +259,7 @@ impl WaylandServer {
             .map_err(InitError::Keyboard)?;
         let state = State {
             appearance: Appearance::default(),
+            client_window_decorations: false,
             compositor: CompositorState::new_v6::<State>(&display.handle()),
             _fixes: FixesState::new::<State>(&display.handle()),
             shm: ShmState::new::<State>(&display.handle(), []),
@@ -623,6 +624,7 @@ enum InputActivity {
 struct State {
     _fixes: FixesState,
     appearance: Appearance,
+    client_window_decorations: bool,
     compositor: CompositorState,
     shm: ShmState,
     _single_pixel: SinglePixelBufferState,

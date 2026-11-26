@@ -101,10 +101,19 @@ fn rounded_pixels_input_and_focus_damage_agree_and_idle_frames_remain_clean() {
     let (pixels, _) = canvas.draw(&server);
     assert_eq!(
         at(&pixels, 90, 38),
+        0xffc49bff,
+        "a floating override lost its focus ring outside the floating desktop"
+    );
+    server.set_client_window_decorations(true);
+    let (pixels, _) = canvas.draw(&server);
+    assert_eq!(
+        at(&pixels, 90, 38),
         0xff0000ff,
-        "floating retained a focus ring"
+        "the floating desktop retained a focus ring"
     );
     assert_eq!(at(&pixels, 90, 50), 0xff00ff00);
+    server.set_client_window_decorations(false);
+    assert_eq!(at(&canvas.draw(&server).0, 90, 38), 0xffc49bff);
     server.set_appearance(Appearance::default());
     let (pixels, _) = canvas.draw(&server);
     assert_eq!(

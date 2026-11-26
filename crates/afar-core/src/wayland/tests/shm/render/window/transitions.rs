@@ -20,8 +20,9 @@ fn server() -> WaylandServer {
 }
 
 #[test]
-fn floating_opening_blends_client_and_subsurface_pixels_without_a_focus_ring() {
+fn floating_desktop_opening_blends_client_and_subsurface_pixels_without_a_focus_ring() {
     let mut server = server();
+    server.set_client_window_decorations(true);
     server.state.set_touch_available(true);
     let mut client = TestClient::connect(&mut server);
     let (_pointer, pointer_log) = pointer::bind(&mut client, &mut server);

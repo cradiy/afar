@@ -375,12 +375,14 @@ impl WaylandServer {
         });
         let mut elements = Vec::new();
         let style = self.state.appearance;
-        let programs =
-            if style.corner_radius > 0 || style.focus_width > 0 || self.state.bell.active() {
-                Some(renderer.appearance_programs()?)
-            } else {
-                None
-            };
+        let focus_ring = !self.state.client_window_decorations
+            && style.focus_width > 0
+            && style.focus_color[3] > 0.;
+        let programs = if style.corner_radius > 0 || focus_ring || self.state.bell.active() {
+            Some(renderer.appearance_programs()?)
+        } else {
+            None
+        };
         if let Some(ring) =
             self.state
                 .bell_element::<R>(None, programs.as_ref(), output_origin, scale, output)
@@ -596,9 +598,7 @@ impl WaylandServer {
                     }
                     if let Some(rect) = rect
                         && window == self.keyboard_focus()
-                        && style.focus_width > 0
-                        && style.focus_color[3] > 0.
-                        && self.window(window.unwrap()).unwrap().tiled.is_some()
+                        && focus_ring
                     {
                         let mut ring_style = style;
                         for channel in &mut ring_style.focus_color {

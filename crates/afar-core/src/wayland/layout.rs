@@ -211,11 +211,6 @@ pub(super) fn set_tiled_states(state: &mut ToplevelState, tiled: bool) {
     }
 }
 
-pub(super) fn set_layout_states(state: &mut ToplevelState, tiled: bool) {
-    set_tiled_states(state, tiled);
-    super::decoration::update_mode(state, tiled);
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutError {
     Operation(OperationError),
@@ -672,16 +667,6 @@ impl WaylandServer {
                 window.floating_override = checked.floating_override;
                 if let Some(normal) = checked.normal {
                     window.set_normal_geometry(normal);
-                }
-                // Special window modes can defer the normal size while the
-                // accepted placement already changes between tiled and floating.
-                if checked.size.is_none()
-                    && let Some(native) = window.native()
-                    && native.with_pending_state(|state| {
-                        super::decoration::update_mode(state, checked.tiled.is_some())
-                    })
-                {
-                    native.send_pending_configure();
                 }
                 applied = true;
             }

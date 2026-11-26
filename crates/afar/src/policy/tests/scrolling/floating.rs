@@ -1,4 +1,25 @@
 use super::*;
+use std::sync::Mutex;
+use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::{self, Mode};
+
+delegate_noop!(Probe: ZxdgDecorationManagerV1);
+
+impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, Arc<Mutex<Vec<Mode>>>>
+    for Probe
+{
+    fn event(
+        _: &mut Self,
+        _: &zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
+        event: zxdg_toplevel_decoration_v1::Event,
+        modes: &Arc<Mutex<Vec<Mode>>>,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zxdg_toplevel_decoration_v1::Event::Configure { mode } = event {
+            modes.lock().unwrap().push(mode.into_result().unwrap());
+        }
+    }
+}
 
 fn rules(width: i32, height: i32) -> Settings {
     Settings::parse(
@@ -59,6 +80,44 @@ fn commit_float(
             .unwrap()
             .tiled_geometry()
             .is_none()
+    );
+}
+
+#[test]
+fn client_decorations_follow_the_desktop_layout_instead_of_super_v() {
+    let mut server = WaylandServer::new().unwrap();
+    let scrolling = rules(160, 100);
+    let mut policy = DesktopPolicy::new(&mut server, scrolling.clone()).unwrap();
+    output(&mut server, (800, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let manager = client.probe.decorations.clone().unwrap();
+    let queue = client.queue.handle();
+    let modes = Arc::new(Mutex::new(Vec::new()));
+    let window = client.window_with(&mut server, (160, 100), |top| {
+        let decoration = manager.get_toplevel_decoration(top, &queue, modes.clone());
+        decoration.set_mode(Mode::ClientSide);
+    });
+    assert_eq!(*modes.lock().unwrap(), [Mode::ServerSide]);
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&window]);
+    chord(&mut server, &mut policy, &[125, 47]);
+    commit_float(&mut client, &mut server, &window, (160, 100));
+    assert!(server.window(&window.id).unwrap().has_floating_override());
+    assert_eq!(*modes.lock().unwrap(), [Mode::ServerSide]);
+
+    assert!(
+        policy
+            .offer_configuration(&mut server, floating_settings())
+            .unwrap()
+    );
+    client.sync(&mut server);
+    assert_eq!(*modes.lock().unwrap(), [Mode::ServerSide, Mode::ClientSide]);
+
+    assert!(policy.offer_configuration(&mut server, scrolling).unwrap());
+    client.sync(&mut server);
+    assert_eq!(
+        *modes.lock().unwrap(),
+        [Mode::ServerSide, Mode::ClientSide, Mode::ServerSide]
     );
 }
 

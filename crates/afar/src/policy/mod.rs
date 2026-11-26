@@ -119,6 +119,9 @@ impl DesktopPolicy {
         );
         server.set_animations(settings.animations);
         server.set_appearance(settings.appearance);
+        server.set_client_window_decorations(
+            settings.layout.selected == crate::config::LayoutKind::Floating,
+        );
         let settings = Rc::new(RefCell::new(settings));
         let pointer_settings = settings.clone();
         server.enable_virtual_pointer(move |server, button, time| {
@@ -254,6 +257,9 @@ impl DesktopPolicy {
         );
         server.set_animations(settings.animations);
         server.set_appearance(settings.appearance);
+        server.set_client_window_decorations(
+            settings.layout.selected == crate::config::LayoutKind::Floating,
+        );
         *self.settings.borrow_mut() = settings;
         if tabbed != previous_tabbed {
             self.layout.set_tabbed_apps(tabbed);

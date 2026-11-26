@@ -34,6 +34,7 @@ use wayland_protocols::{
         zwp_keyboard_shortcuts_inhibitor_v1 as inhibitor,
     },
     xdg::{
+        decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
         dialog::v1::client::{xdg_dialog_v1 as dialog_surface, xdg_wm_dialog_v1 as dialog_manager},
         shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
     },
@@ -86,6 +87,7 @@ struct Probe {
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
     shell: Option<xdg_wm_base::XdgWmBase>,
+    decorations: Option<ZxdgDecorationManagerV1>,
     dialogs: Option<dialog_manager::XdgWmDialogV1>,
     seat: Option<wl_seat::WlSeat>,
     button_serial: Option<u32>,
@@ -126,6 +128,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                 }
                 "wl_shm" => probe.shm = Some(registry.bind(name, 1, queue, ())),
                 "xdg_wm_base" => probe.shell = Some(registry.bind(name, version.min(7), queue, ())),
+                "zxdg_decoration_manager_v1" => {
+                    probe.decorations = Some(registry.bind(name, 1, queue, ()))
+                }
                 "xdg_session_manager_v1" => {
                     probe.sessions = Some(registry.bind(name, 1, queue, ()))
                 }

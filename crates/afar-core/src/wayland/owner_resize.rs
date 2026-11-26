@@ -187,7 +187,7 @@ impl State {
         }
         let native = window.native().unwrap();
         native.with_pending_state(|state| {
-            super::layout::set_layout_states(state, resize.desired_tiled);
+            super::layout::set_tiled_states(state, resize.desired_tiled);
             state.size = Some(size);
         });
         window.owner_resize = Some(OwnerResize {
