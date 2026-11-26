@@ -26,6 +26,7 @@ pub(crate) use control::ControlEffect;
 mod layout;
 mod navigation;
 mod rules;
+mod snap;
 mod switching;
 
 #[cfg(test)]
@@ -39,6 +40,7 @@ pub(super) struct DesktopPolicy {
     bounds: HashMap<OutputLayoutId, Rectangle<i32, Logical>>,
     recovery: Vec<WindowId>,
     switching: switching::Switching,
+    snap: snap::Snap,
     settings: Rc<RefCell<Settings>>,
     pending_settings: Option<Settings>,
     default_keymap: smithay::input::keyboard::KeymapFile,
@@ -133,6 +135,7 @@ impl DesktopPolicy {
             bounds: HashMap::new(),
             recovery: Vec::new(),
             switching: switching::Switching::default(),
+            snap: snap::Snap::default(),
             settings,
             pending_settings: None,
             default_keymap,
@@ -279,6 +282,7 @@ impl DesktopPolicy {
 
     pub fn reconcile_windows(&mut self, server: &mut WaylandServer, active: bool) {
         self.switching.reconcile(server, &self.shortcuts);
+        self.snap.refresh(server, &self.shortcuts);
         self.initial_rules.observe(server, &self.settings.borrow());
         if server.outputs().len() == 0 {
             self.bounds.clear();
@@ -558,16 +562,17 @@ impl DesktopPolicy {
     }
 
     fn finish_pointer_move(&mut self, server: &mut WaylandServer) -> bool {
-        let mut completed = false;
-        if let Some(drop) = server.take_window_move_drop() {
-            completed = true;
+        let completed = if let Some(drop) = server.take_window_move_drop() {
             let window = server.window(&drop.window).unwrap();
             if window.tiled_geometry().is_some() {
                 self.tile_drop = Some(drop);
-            } else {
+            } else if !self.snap.drop(server, &drop) {
                 self.maximize_floating_drop(server, drop);
             }
-        }
+            true
+        } else {
+            self.snap.track_drag(server, &self.shortcuts)
+        };
         let Some(drop) = self.tile_drop.take() else {
             return completed;
         };
@@ -710,6 +715,8 @@ impl DesktopPolicy {
 
     pub fn dispatch_shortcuts(&mut self, server: &mut WaylandServer) -> io::Result<bool> {
         let mut changed = self.finish_pointer_move(server);
+        changed |= self.snap.refresh(server, &self.shortcuts);
+        changed |= self.snap.press(server, &self.shortcuts);
         changed |= self.switching.refresh(server, &self.shortcuts);
         changed |= self.update_layout_resize(server);
         changed |= self.apply_configuration(server)?;
@@ -745,6 +752,10 @@ impl DesktopPolicy {
                     changed |= self.switching.cancel(server, &self.shortcuts);
                     continue;
                 }
+                commands::Invocation::Snap(key) => {
+                    changed |= self.snap.key(server, key, &self.shortcuts);
+                    continue;
+                }
                 commands::Invocation::Cycle { origin, previous } => {
                     changed |= self
                         .cycle_focus(server, origin.as_ref(), previous)
@@ -753,6 +764,11 @@ impl DesktopPolicy {
                 }
             };
             match operation {
+                Shortcut::SnapPicker => {
+                    changed |= self
+                        .request_snap_picker(server, &target)
+                        .is_ok_and(|outcome| outcome != OperationOutcome::Unchanged);
+                }
                 Shortcut::ToggleFloating | Shortcut::SetFloating(_) => {
                     let enabled = match operation {
                         Shortcut::SetFloating(enabled) => Some(enabled),
@@ -983,7 +999,10 @@ fn pointer_press(
     settings: &Pointer,
     layout: crate::config::Layout,
 ) -> bool {
-    if server.window_switcher_press(button) || server.window_tab_press(button) {
+    if server.window_switcher_press(button)
+        || server.snap_picker_press(button)
+        || server.window_tab_press(button)
+    {
         return true;
     }
     log::info!(target: "afar::interaction", "Pointer press button={button:#x} position={:?} modifiers={:?} active={} grabbed={} inhibited={}",

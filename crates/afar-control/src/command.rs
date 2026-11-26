@@ -4,10 +4,11 @@ use serde_json::{Map, Value};
 
 use crate::Failure;
 
-pub const ACTIONS: [&str; 23] = [
+pub const ACTIONS: [&str; 24] = [
     "app.spawn",
     "window.focus",
     "window.close",
+    "window.snap_picker",
     "window.move",
     "window.resize",
     "window.set_minimized",
@@ -105,6 +106,9 @@ pub enum Action {
     #[serde(rename = "window.close")]
     #[command(name = "window.close")]
     Close {},
+    #[serde(rename = "window.snap_picker")]
+    #[command(name = "window.snap_picker")]
+    SnapPicker,
     #[serde(rename = "window.move")]
     #[command(name = "window.move")]
     Move {
@@ -191,6 +195,7 @@ impl Invocation {
                 ));
             }
         };
+        let has_args = params.contains_key("args");
         let action = serde_json::from_value(Value::Object(params))
             .map_err(|error| Failure::new("invalid_params", error.to_string()))?;
         if let Action::Spawn { argv } = &action {
@@ -198,6 +203,9 @@ impl Invocation {
             if target.is_some() {
                 return Err(invalid("app.spawn does not accept a window target"));
             }
+        }
+        if matches!(action, Action::SnapPicker) && (has_args || target.is_some()) {
+            return Err(invalid("window.snap_picker does not accept args or target"));
         }
         Ok(Self { action, target })
     }

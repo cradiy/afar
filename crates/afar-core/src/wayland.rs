@@ -92,9 +92,11 @@ mod session_lock;
 mod session_management;
 mod shortcut_inhibit;
 mod size_constraints;
+mod snap_picker;
 mod source;
 mod suspension;
 mod switcher;
+pub use snap_picker::{SnapCell, SnapPickerView};
 mod syncobj;
 mod tablet;
 mod tabs;
@@ -270,6 +272,7 @@ impl WaylandServer {
             ),
             bell: bell::Bell::new(&display.handle()),
             switcher: switcher::Switcher::default(),
+            snap_overlay: snap_picker::SnapOverlay::default(),
             tabs: HashMap::new(),
             window_sessions: session_management::Sessions::default(),
             hovered_tab_strip: None,
@@ -628,6 +631,7 @@ struct State {
     _input_timestamps: smithay::wayland::input_timestamps::InputTimestampsState,
     bell: bell::Bell,
     switcher: switcher::Switcher,
+    snap_overlay: snap_picker::SnapOverlay,
     tabs: HashMap<smithay::output::WeakOutput, tabs::OutputTabs>,
     window_sessions: session_management::Sessions,
     hovered_tab_strip: Option<WindowId>,

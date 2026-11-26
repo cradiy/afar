@@ -38,6 +38,7 @@ bindings {
     bind "Super+Shift+F" { window.toggle_fullscreen; }
     bind "Super+M" { window.toggle_maximized; }
     bind "Super+V" { window.toggle_floating; }
+    bind "Super+Z" { window.snap_picker; }
     bind "Super+N" { window.minimize; }
     bind "Alt+Tab" { focus.switch; }
     bind "Alt+Shift+Tab" { focus.switch previous=#true; }

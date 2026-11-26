@@ -257,6 +257,27 @@ struct CheckedPlacement {
 }
 
 impl WaylandServer {
+    /// Apply an explicit floating placement and replace its recovery anchor.
+    pub fn place_floating_snap(
+        &mut self,
+        output: &WeakOutput,
+        target: WindowMapping,
+        geometry: Rectangle<i32, Logical>,
+    ) -> Result<OperationOutcome, LayoutError> {
+        let id = target.id().clone();
+        let outcome = self.arrange_output_windows(output, |_| {
+            vec![WindowPlacement::Floating {
+                target,
+                location: geometry.loc,
+                size: Some(geometry.size),
+            }]
+        })?;
+        let window = self.state.windows.get_mut(&id.surface).unwrap();
+        window.floating.position_recovered = false;
+        window.floating.location = Some(geometry.loc);
+        Ok(outcome)
+    }
+
     pub fn layout_view(&self) -> LayoutView<'_> {
         LayoutView {
             server: self,

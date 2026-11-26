@@ -44,6 +44,167 @@ impl Dispatch<layer::ZwlrLayerSurfaceV1, Log> for Probe {
     }
 }
 
+fn top_panel(server: &mut WaylandServer) -> Client {
+    let log = Log::default();
+    let (server_socket, socket) = UnixStream::pair().unwrap();
+    let identity = server.insert_client(server_socket).unwrap();
+    let mut shell = Client::connected(server, identity, socket);
+    shell
+        .connection
+        .display()
+        .get_registry(&shell.queue.handle(), log.clone());
+    shell.sync(server);
+    let surface = shell
+        .probe
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&shell.queue.handle(), ());
+    let role = log
+        .lock()
+        .unwrap()
+        .shell
+        .as_ref()
+        .unwrap()
+        .get_layer_surface(
+            &surface,
+            None,
+            shell::Layer::Top,
+            "top-panel".into(),
+            &shell.queue.handle(),
+            log.clone(),
+        );
+    role.set_size(0, 32);
+    role.set_anchor(layer::Anchor::Top | layer::Anchor::Left | layer::Anchor::Right);
+    role.set_exclusive_zone(32);
+    surface.commit();
+    shell.sync(server);
+    shell.commit(server, &surface, (600, 32));
+    shell
+}
+
+#[test]
+fn snap_picker_keyboard_captures_its_keys_and_cancels_when_focus_moves() {
+    use wayland_client::protocol::wl_keyboard::KeyState as ClientKey;
+
+    let mut server = WaylandServer::new().unwrap();
+    let settings = Settings::parse(
+        std::path::Path::new("snap.kdl"),
+        "layout { default \"floating\"; }",
+    )
+    .unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, settings).unwrap();
+    output(&mut server, (600, 400), 1.);
+    let _panel = top_panel(&mut server);
+    let mut client = Client::new(&mut server);
+    let first = client.window(&mut server, (100, 80));
+    let second = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    assert!(server.set_keyboard_focus(Some(&first.id)));
+    let keys = super::switching::Keys::default();
+    let _keyboard = client
+        .probe
+        .seat
+        .as_ref()
+        .unwrap()
+        .get_keyboard(&client.queue.handle(), keys.clone());
+    client.sync(&mut server);
+    chord(&mut server, &mut policy, &[125, 44]);
+    super::switching::tap(&mut server, &mut policy, 106);
+    super::switching::tap(&mut server, &mut policy, 28);
+    client.sync(&mut server);
+    assert_eq!(client.probe.sizes.last(), Some(&(300, 368)));
+    assert_eq!(
+        server.window(&first.id).unwrap().location(),
+        Some((300, 32).into())
+    );
+    assert!(
+        !keys
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(code, _)| [44, 106, 28].contains(code))
+    );
+    client.commit(&mut server, &first.surface, (300, 368));
+
+    let parse = |params: afar_control::Value| {
+        afar_control::Invocation::parse(params.as_object().unwrap().clone())
+    };
+    assert!(
+        parse(afar_control::json!({"action":"window.snap_picker","target":"focused"})).is_err()
+    );
+    assert!(parse(afar_control::json!({"action":"window.snap_picker","args":null})).is_err());
+    let open = || parse(afar_control::json!({"action":"window.snap_picker"})).unwrap();
+    server
+        .arrange_windows(|view| {
+            vec![WindowPlacement::FloatingOverride {
+                target: view.window(&first.id).unwrap().mapping().unwrap(),
+                geometry: Some(Rectangle::new((420, 32).into(), (300, 368).into())),
+            }]
+        })
+        .unwrap();
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(
+        server.window(&first.id).unwrap().location(),
+        Some((300, 32).into())
+    );
+    policy.execute_control(&mut server, open()).unwrap();
+    super::switching::tap(&mut server, &mut policy, 28);
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(
+        server.window(&first.id).unwrap().location(),
+        Some((0, 32).into())
+    );
+    assert!(matches!(
+        policy.execute_control(&mut server, open()).unwrap(),
+        super::super::ControlEffect::Window(OperationOutcome::Applied)
+    ));
+    assert!(server.set_keyboard_focus(Some(&second.id)));
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    super::switching::tap(&mut server, &mut policy, 28);
+    client.sync(&mut server);
+    assert!(keys.lock().unwrap().contains(&(28, ClientKey::Pressed)));
+    assert_eq!(
+        server.window(&first.id).unwrap().location(),
+        Some((0, 32).into())
+    );
+    assert_eq!(
+        server.window(&second.id).unwrap().geometry().unwrap().size,
+        (100, 80).into()
+    );
+}
+
+#[test]
+fn dragging_into_a_snap_tile_commits_the_preview_area_inside_the_panel_reservation() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, interaction_settings()).unwrap();
+    output(&mut server, (600, 400), 1.);
+    let _panel = top_panel(&mut server);
+    let mut app = Client::new(&mut server);
+    let window = app.window(&mut server, (180, 120));
+    policy.reconcile_windows(&mut server, true);
+    server.place_window(&window.id, (100, 100).into());
+    let time = InputTime::now();
+    server.pointer_motion((120., 120.).into(), time);
+    server.keyboard_key(Keycode::new(64), KeyState::Pressed, time);
+    assert!(super::pointer::press(&mut server, &policy, 0x110));
+    server.pointer_motion((200., 1.).into(), time);
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    server.pointer_motion((210., 65.).into(), time);
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    app.sync(&mut server);
+    assert_ne!(app.probe.sizes.last(), Some(&(300, 368)));
+    server.pointer_button(0x110, ButtonState::Released, time);
+    policy.recover_windows(&mut server);
+    app.sync(&mut server);
+    assert_eq!(app.probe.sizes.last(), Some(&(300, 368)));
+    app.commit(&mut server, &window.surface, (300, 368));
+    let window = server.window(&window.id).unwrap();
+    assert_eq!(window.location(), Some((300, 32).into()));
+    assert_eq!(window.geometry().unwrap().size, (300, 368).into());
+    assert_eq!(window.mode(), WindowMode::Normal);
+}
+
 #[test]
 fn keyboard_cycle_leaves_on_demand_shell_focus_without_overriding_an_exclusive_layer() {
     let mut server = WaylandServer::new().unwrap();

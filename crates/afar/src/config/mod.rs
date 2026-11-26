@@ -801,6 +801,7 @@ impl Reader<'_> {
             "app.spawn" => Ok(Action::Spawn(self.spawn(node)?)),
             "window.close"
             | "window.minimize"
+            | "window.snap_picker"
             | "window.toggle_fullscreen"
             | "window.toggle_maximized"
             | "window.toggle_floating"
@@ -817,6 +818,7 @@ impl Reader<'_> {
                 match node.name().value() {
                     "window.close" => window(Shortcut::Close),
                     "window.minimize" => window(Shortcut::Minimize),
+                    "window.snap_picker" => window(Shortcut::SnapPicker),
                     "layout.center_column" => window(Shortcut::CenterColumn),
                     "layout.cycle_width" => window(Shortcut::CycleWidth),
                     "layout.toggle_full_width" => window(Shortcut::ToggleFullWidth),

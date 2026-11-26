@@ -18,6 +18,56 @@ const WHITE: u32 = 0xffffffff;
 const BLACK: u32 = 0xff000000;
 
 #[test]
+fn snap_picker_highlights_the_selected_tile_and_only_its_destination() {
+    use crate::wayland::{SnapCell, SnapPickerView};
+
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            size: (200, 120).into(),
+            location: (0, 0).into(),
+            scale: 1.,
+            transform: Transform::Normal,
+            refresh_millihertz: 60_000,
+        },
+    );
+    let output = server.output_identity().unwrap();
+    let left = SnapCell {
+        tile: Rectangle::new((62, 28).into(), (36, 36).into()),
+        destination: Some(Rectangle::new((0, 20).into(), (100, 100).into())),
+    };
+    let right = SnapCell {
+        tile: Rectangle::new((102, 28).into(), (36, 36).into()),
+        destination: Some(Rectangle::new((100, 20).into(), (100, 100).into())),
+    };
+    let mut view = SnapPickerView {
+        output: output.clone(),
+        panel: Rectangle::new((58, 24).into(), (84, 44).into()),
+        cells: vec![left, right],
+        selected: None,
+        keyboard: false,
+    };
+    let mut canvas = Canvas::new((200, 120), (0, 0), 1.);
+    let desktop = canvas.render_on(&server, Some(&output)).0;
+    server.set_snap_picker(Some(view.clone()));
+    let neutral = canvas.render_on(&server, Some(&output)).0;
+    view.selected = Some(1);
+    server.set_snap_picker(Some(view));
+    let (preview, changed, _) = canvas.render_on(&server, Some(&output));
+    assert!(changed);
+    let pixel = |x, y| (y * 200 + x) as usize;
+    assert_ne!(preview[pixel(110, 42)], neutral[pixel(110, 42)]);
+    assert_eq!(preview[pixel(72, 42)], neutral[pixel(72, 42)]);
+    assert_ne!(preview[pixel(170, 90)], desktop[pixel(170, 90)]);
+    assert_eq!(preview[pixel(20, 90)], desktop[pixel(20, 90)]);
+    assert_eq!(preview[pixel(170, 10)], desktop[pixel(170, 10)]);
+    assert!(!canvas.render_on(&server, Some(&output)).1);
+    server.set_snap_picker(None);
+    assert_eq!(canvas.render_on(&server, Some(&output)).0, desktop);
+}
+
+#[test]
 fn window_tabs_reveal_on_hover_and_damage_the_highlight_on_selection() {
     let mut server = WaylandServer::new().unwrap();
     server.publish_output(

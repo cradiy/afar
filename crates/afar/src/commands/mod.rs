@@ -98,6 +98,13 @@ pub(super) enum Direction {
     Right,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum SnapKey {
+    Move(Direction),
+    Confirm,
+    Cancel,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Shortcut {
     ReleasePointer,
@@ -117,6 +124,7 @@ pub(super) enum Shortcut {
     Tabbed(Option<bool>),
     CycleWidth,
     CenterColumn,
+    SnapPicker,
     KeyboardOperation(KeyboardWindowOperation),
     KeyboardStep(Point<i32, Logical>),
     FinishKeyboardOperation,
@@ -143,6 +151,7 @@ pub(super) enum Invocation {
         previous: bool,
     },
     CancelSwitch,
+    Snap(SnapKey),
 }
 
 pub(super) struct Shortcuts {
@@ -150,6 +159,7 @@ pub(super) struct Shortcuts {
     pending: Rc<RefCell<VecDeque<Invocation>>>,
     repeat: repeat::Repeat,
     switching: Rc<Cell<bool>>,
+    snap_picker: Rc<Cell<bool>>,
     switch_modifiers: Rc<Cell<Option<Modifiers>>>,
     settings: Rc<RefCell<Settings>>,
 }
@@ -164,6 +174,7 @@ impl Shortcuts {
             pending: Rc::new(RefCell::new(VecDeque::new())),
             repeat: repeat::Repeat::new()?,
             switching: Rc::new(Cell::new(false)),
+            snap_picker: Rc::new(Cell::new(false)),
             switch_modifiers: Rc::new(Cell::new(None)),
             settings,
         };
@@ -174,11 +185,27 @@ impl Shortcuts {
     fn install_filter(&mut self, server: &mut WaylandServer) {
         let captured = self.pending.clone();
         let active_switch = self.switching.clone();
+        let snap_picker = self.snap_picker.clone();
         let switch_modifiers = self.switch_modifiers.clone();
         let settings = self.settings.clone();
         let globals = self.globals.clone();
         server.set_keyboard_filter(move |mods, symbol, target, inhibited, owned_operation| {
             let settings = settings.borrow();
+            if snap_picker.get() {
+                let action = match symbol.modified_sym().raw() {
+                    keysyms::KEY_Left => Some(SnapKey::Move(Direction::Left)),
+                    keysyms::KEY_Right => Some(SnapKey::Move(Direction::Right)),
+                    keysyms::KEY_Up => Some(SnapKey::Move(Direction::Up)),
+                    keysyms::KEY_Down => Some(SnapKey::Move(Direction::Down)),
+                    keysyms::KEY_Return | keysyms::KEY_KP_Enter => Some(SnapKey::Confirm),
+                    keysyms::KEY_Escape => Some(SnapKey::Cancel),
+                    _ => None,
+                };
+                if let Some(action) = action {
+                    captured.borrow_mut().push_back(Invocation::Snap(action));
+                }
+                return KeyboardAction::Consume;
+            }
             if owned_operation.is_some() {
                 let step = settings.steps.size(mods);
                 let operation = match binding_sym(&symbol) {
@@ -313,6 +340,10 @@ impl Shortcuts {
         if !active {
             self.switch_modifiers.set(None);
         }
+    }
+
+    pub fn set_snap_picker(&self, active: bool) {
+        self.snap_picker.set(active);
     }
 
     pub fn has_pending(&self) -> bool {

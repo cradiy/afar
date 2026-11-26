@@ -399,6 +399,7 @@ impl WaylandServer {
             None
         };
         let mut switcher = self.switcher_elements(renderer, output, output_origin, scale)?;
+        switcher.extend(self.snap_picker_elements(output, output_origin, scale));
         let result = self.state.visit_scene_with_cursor(output, cursor, |node| {
             if !matches!(node, SceneNode::Tree { cursor: true, .. }) {
                 elements.append(&mut switcher);

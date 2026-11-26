@@ -110,6 +110,7 @@ impl DesktopPolicy {
             };
         };
         let operation = match invocation.action {
+            Action::SnapPicker => return self.request_snap_picker(server, &target),
             Action::Spawn { .. } => {
                 unreachable!("application launch does not resolve a window target")
             }
@@ -262,6 +263,17 @@ impl DesktopPolicy {
             }
         };
         self.request_window(server, &target, operation)
+            .map_err(failure)
+    }
+
+    pub(super) fn request_snap_picker(
+        &mut self,
+        server: &mut WaylandServer,
+        target: &WindowId,
+    ) -> Result<OperationOutcome, Failure> {
+        self.control_focus_admission(server)?;
+        self.snap
+            .show(server, target, &self.shortcuts)
             .map_err(failure)
     }
 
