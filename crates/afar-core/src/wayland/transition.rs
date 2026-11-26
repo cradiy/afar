@@ -85,6 +85,13 @@ struct RestoreStart {
 }
 
 impl Opening {
+    pub(super) fn from_geometry(geometry: Rectangle<f64, Logical>, opacity: f32) -> Self {
+        Self {
+            fade: Fade::default(),
+            restore: Some(RestoreStart { geometry, opacity }),
+        }
+    }
+
     pub(super) fn geometry(&self, target: Rectangle<f64, Logical>) -> Rectangle<f64, Logical> {
         if let Some(restore) = &self.restore {
             return interpolate_rect(target, restore.geometry, self.fade.rendered);

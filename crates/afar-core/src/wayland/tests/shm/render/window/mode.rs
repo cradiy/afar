@@ -99,6 +99,65 @@ fn floating(client: &mut TestClient, server: &mut WaylandServer) -> (Native, Win
 }
 
 #[test]
+fn maximization_and_immediate_restore_animate_from_the_last_presented_geometry() {
+    use std::time::{Duration, Instant};
+
+    let mut server = WaylandServer::new().unwrap();
+    output(&mut server, (140, 100), 1., (0, 0));
+    let mut client = TestClient::connect(&mut server);
+    let native = Native::new(&client);
+    let initial = native.initial(&mut client, &mut server);
+    let _normal = commit(&native, &mut client, &mut server, initial, (46, 34));
+    let id = native.id(&server, &client);
+    assert!(server.place_window(&id, (32, 24).into()));
+    server.enable_motion();
+    let visual = |server: &WaylandServer| {
+        let window = server.window(&id).unwrap();
+        Rectangle::new(
+            window.displayed_location().unwrap(),
+            window.displayed_size().unwrap(),
+        )
+    };
+    let mut canvas = super::scene::Canvas::new((140, 100), (0, 0), 1.);
+    let before = visual(&server);
+    let pixels = canvas.draw(&server).0;
+
+    native.top.set_maximized();
+    client.sync(&mut server);
+    let (serial, size, _) = latest(&native);
+    assert_eq!(visual(&server), before);
+    let _maximized = commit(&native, &mut client, &mut server, serial, size);
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Maximized);
+    assert_eq!(visual(&server), before);
+    let start = Instant::now();
+    assert!(server.advance_motion(start));
+    assert!(server.advance_motion(start + Duration::from_millis(60)));
+    let midway = visual(&server);
+    assert!(midway.loc.x < before.loc.x && midway.loc.x > 0.);
+    assert!(midway.size.w > before.size.w && midway.size.w < 140.);
+    let (during, changed) = canvas.draw(&server);
+    assert!(changed && during != pixels);
+    let highlighted = midway.loc + smithay::utils::Point::from((2., 2.));
+    assert_eq!(server.window_under(highlighted).unwrap().window, id);
+
+    native.top.unset_maximized();
+    client.sync(&mut server);
+    let (serial, size, _) = latest(&native);
+    let _restored = commit(&native, &mut client, &mut server, serial, size);
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Normal);
+    let reversed = visual(&server);
+    assert!((reversed.loc.x - midway.loc.x).abs() < 0.01);
+    assert!((reversed.loc.y - midway.loc.y).abs() < 0.01);
+    assert!((reversed.size.w - midway.size.w).abs() < 0.01);
+    assert!((reversed.size.h - midway.size.h).abs() < 0.01);
+    assert!(server.advance_motion(start + Duration::from_millis(80)));
+    assert!(!server.advance_motion(start + Duration::from_secs(1)));
+    assert_eq!(visual(&server), before);
+    assert_eq!(canvas.draw(&server).0, pixels);
+    assert!(!canvas.draw(&server).1);
+}
+
+#[test]
 fn maximize_fullscreen_and_restore_apply_only_the_committed_configuration() {
     let mut server = WaylandServer::new().unwrap();
     output(&mut server, (12, 9), 1.5, (5, 7));

@@ -8,7 +8,7 @@ use smithay::{
     },
 };
 
-use super::{Resource, State, WaylandServer, Window, WindowId, WlSurface};
+use super::{Resource, State, WaylandServer, Window, WindowId, WlSurface, transition::Opening};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum WindowMode {
@@ -457,6 +457,7 @@ impl State {
     }
 
     pub(super) fn commit_mode(&mut self, surface: &WlSurface) {
+        let animate = self.animate_placements();
         let mut root = surface.clone();
         while let Some(parent) = get_parent(&root) {
             root = parent;
@@ -531,10 +532,27 @@ impl State {
             .as_ref()
             .is_some_and(|transition| transition.first.is_some_and(|first| serial >= first));
         let mut restore_move = None;
+        let mut visual_from = None;
         if applies {
             log::info!(target: "afar::window", "Mode commit window={:?} serial={serial:?} geometry={geometry:?} maximized={maximized} fullscreen={fullscreen}", window.id);
             self.placement_update = true;
             let transition = window.mode.transition.take().unwrap();
+            let from = window.mode.applied;
+            let to = transition.target.mode;
+            if animate
+                && transition.restore_move.is_none()
+                && matches!(
+                    (from, to),
+                    (WindowMode::Normal, WindowMode::Maximized)
+                        | (WindowMode::Maximized, WindowMode::Normal)
+                        | (WindowMode::Maximized, WindowMode::Maximized)
+                )
+                && !window.is_minimized()
+                && let Some(previous_size) = previous_size
+                && let Some(geometry) = window.visual_geometry_before_commit(previous_size)
+            {
+                visual_from = Some((geometry, window.visual.opacity()));
+            }
             restore_move = transition.restore_move;
             window.mode.applied = transition.target.mode;
             window.mode.area = transition.target.area;
@@ -569,6 +587,12 @@ impl State {
                 .is_some_and(|interaction| interaction.window == window.id))
         {
             window.position_mode(geometry.size);
+        }
+        if let Some((previous, opacity)) = visual_from {
+            let target = Rectangle::new(window.location.unwrap(), geometry.size).to_f64();
+            window.motion = None;
+            window.visual.opening = (previous != target || opacity < 1.)
+                .then(|| Opening::from_geometry(previous, opacity));
         }
         let placement = match restore_move.as_ref() {
             Some(RestoreMove::Pointer { fraction, cursor }) => {

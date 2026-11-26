@@ -191,21 +191,35 @@ impl Window {
     }
 
     pub(super) fn layout_displayed_size(&self) -> Option<Size<f64, Logical>> {
-        if let Some(extent) = self
-            .motion
-            .as_ref()
-            .and_then(|motion| motion.extent.as_ref())
-        {
-            Some(
-                (
-                    (f64::from(extent.target.w) + extent.rendered.x).max(1.),
-                    (f64::from(extent.target.h) + extent.rendered.y).max(1.),
-                )
-                    .into(),
+        self.animated_extent()
+            .or_else(|| self.geometry().map(|geometry| geometry.size.to_f64()))
+    }
+
+    fn animated_extent(&self) -> Option<Size<f64, Logical>> {
+        let extent = self.motion.as_ref()?.extent.as_ref()?;
+        Some(
+            (
+                (f64::from(extent.target.w) + extent.rendered.x).max(1.),
+                (f64::from(extent.target.h) + extent.rendered.y).max(1.),
             )
-        } else {
-            Some(self.geometry()?.size.to_f64())
-        }
+                .into(),
+        )
+    }
+
+    pub(super) fn visual_geometry_before_commit(
+        &self,
+        previous_size: Size<i32, Logical>,
+    ) -> Option<Rectangle<f64, Logical>> {
+        let target = Rectangle::new(
+            self.location?.to_f64() + self.motion_offset(),
+            self.animated_extent().unwrap_or(previous_size.to_f64()),
+        );
+        Some(
+            self.visual
+                .opening
+                .as_ref()
+                .map_or(target, |opening| opening.geometry(target)),
+        )
     }
 
     pub(super) fn content_scale(&self) -> Scale<f64> {
