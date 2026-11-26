@@ -168,6 +168,13 @@ pub trait AppearanceRenderer: Renderer + ImportAll + ImportMem + Sized + 'static
         ring: &Ring,
         draw: Draw<'_>,
     ) -> Result<(), Self::Error>;
+    fn draw_shape(
+        frame: &mut Self::Frame<'_, '_>,
+        programs: &Self::Programs,
+        shape: Shape,
+        color: [f32; 4],
+        draw: Draw<'_>,
+    ) -> Result<(), Self::Error>;
 }
 
 struct SurfaceAppearance {
@@ -477,6 +484,22 @@ pub struct Ring {
 }
 
 impl Ring {
+    pub(super) fn overlay(
+        id: Id,
+        commit: CommitCounter,
+        shape: Shape,
+        width: f64,
+        color: [f32; 4],
+    ) -> Self {
+        Self {
+            id,
+            commit,
+            shape,
+            width,
+            color,
+        }
+    }
+
     pub(super) fn new(states: &SurfaceData, shape: Shape, style: Appearance) -> Self {
         states
             .data_map

@@ -158,6 +158,26 @@ impl AppearanceRenderer for GlesRenderer {
             }
         }
     }
+    fn draw_shape(
+        frame: &mut Self::Frame<'_, '_>,
+        programs: &Programs,
+        shape: Shape,
+        color: [f32; 4],
+        draw: Draw<'_>,
+    ) -> Result<(), Self::Error> {
+        let [a, b, c] = shape_uniforms(frame, shape);
+        let uniforms = [a, b, c, Uniform::new("fill_color", color)];
+        frame.render_pixel_shader_to(
+            &programs.solid,
+            draw.src,
+            draw.dst,
+            (draw.dst.size.w, draw.dst.size.h).into(),
+            Some(draw.damage),
+            draw.alpha,
+            &uniforms,
+        )
+    }
+
     fn draw_ring(
         frame: &mut Self::Frame<'_, '_>,
         programs: &Programs,

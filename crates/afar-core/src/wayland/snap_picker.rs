@@ -1,13 +1,16 @@
 use smithay::{
-    backend::renderer::{
-        element::{Id, Kind, solid::SolidColorRenderElement},
-        utils::CommitCounter,
-    },
+    backend::renderer::{element::Id, utils::CommitCounter},
     output::WeakOutput,
-    utils::{Logical, Point, Rectangle, Scale},
+    utils::{Logical, Point, Rectangle},
 };
+use std::time::Instant;
 
-use super::{SceneElement, WaylandServer, appearance::AppearanceRenderer};
+use super::{
+    SceneElement, WaylandServer,
+    appearance::AppearanceRenderer,
+    overlay::{self, Overlay, OverlayGeometry, start_fade},
+    transition::{Fade, interpolate_rect},
+};
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct SnapCell {
@@ -19,6 +22,7 @@ pub struct SnapCell {
 pub struct SnapPickerView {
     pub output: WeakOutput,
     pub panel: Rectangle<i32, Logical>,
+    pub groups: Vec<Rectangle<i32, Logical>>,
     pub cells: Vec<SnapCell>,
     pub selected: Option<usize>,
     pub keyboard: bool,
@@ -27,16 +31,122 @@ pub struct SnapPickerView {
 pub(super) struct SnapOverlay {
     view: Option<SnapPickerView>,
     panel: Id,
+    edge: Id,
+    shadow: Id,
     preview: Id,
-    cells: Vec<Id>,
+    preview_edge: Id,
+    groups: Vec<Id>,
+    cells: Vec<[Id; 2]>,
     revision: CommitCounter,
     pressed: Option<(Point<f64, Logical>, u32)>,
+    open: bool,
+    opacity: f32,
+    fade: Option<(f32, Fade)>,
+    destination: Option<Rectangle<f64, Logical>>,
+    preview_motion: Option<PreviewMotion>,
+}
+
+struct PreviewMotion {
+    from: (Rectangle<f64, Logical>, f32),
+    to: (Rectangle<f64, Logical>, f32),
+    from_weights: Vec<f32>,
+    fade: Fade,
+}
+
+impl PreviewMotion {
+    fn sample(&self) -> (Rectangle<f64, Logical>, f32) {
+        let t = self.fade.rendered;
+        (
+            interpolate_rect(self.to.0, self.from.0, t),
+            self.to.1 + (self.from.1 - self.to.1) * t as f32,
+        )
+    }
 }
 
 impl SnapOverlay {
+    pub(super) fn visible_on(&self, output: Option<&WeakOutput>) -> bool {
+        self.opacity > 0.
+            && self
+                .view
+                .as_ref()
+                .is_some_and(|view| output == Some(&view.output))
+    }
+
     pub(super) fn clear(&mut self) -> bool {
         self.pressed = None;
+        self.open = false;
+        self.opacity = 0.;
+        self.fade = None;
+        self.destination = None;
+        self.preview_motion = None;
         self.view.take().is_some()
+    }
+
+    pub(super) fn settle(&mut self, output: Option<&WeakOutput>) {
+        if self
+            .view
+            .as_ref()
+            .is_none_or(|view| output.is_some_and(|head| &view.output != head))
+        {
+            return;
+        }
+        self.preview_motion = None;
+        self.fade = None;
+        if self.open {
+            self.opacity = 1.;
+            self.revision.increment();
+        } else {
+            self.clear();
+        }
+    }
+
+    fn preview(&self) -> Option<(Rectangle<f64, Logical>, f32)> {
+        self.preview_motion
+            .as_ref()
+            .map(PreviewMotion::sample)
+            .or_else(|| self.destination.map(|rect| (rect, 1.)))
+    }
+
+    fn cell_emphasis(&self, index: usize) -> f32 {
+        let target = if self.view.as_ref().is_some_and(|view| {
+            view.selected == Some(index)
+                && view
+                    .cells
+                    .get(index)
+                    .is_some_and(|cell| cell.destination.is_some())
+        }) {
+            1.
+        } else {
+            0.
+        };
+        self.preview_motion.as_ref().map_or(target, |motion| {
+            let from = motion.from_weights.get(index).copied().unwrap_or(0.);
+            target + (from - target) * motion.fade.rendered as f32
+        })
+    }
+
+    pub(super) fn advance(&mut self, now: Instant, speed: f64) -> bool {
+        if self.fade.is_some() || self.preview_motion.is_some() {
+            self.revision.increment();
+        }
+        if let Some((from, fade)) = &mut self.fade {
+            let target = if self.open { 1. } else { 0. };
+            if fade.sample(now, speed) {
+                self.opacity = target + (*from - target) * fade.rendered as f32;
+            } else if self.open {
+                self.opacity = 1.;
+                self.fade = None;
+            } else {
+                self.clear();
+                return false;
+            }
+        }
+        if let Some(motion) = &mut self.preview_motion
+            && !motion.fade.sample(now, speed)
+        {
+            self.preview_motion = None;
+        }
+        self.fade.is_some() || self.preview_motion.is_some()
     }
 }
 
@@ -45,28 +155,82 @@ impl Default for SnapOverlay {
         Self {
             view: None,
             panel: Id::new(),
+            edge: Id::new(),
+            shadow: Id::new(),
             preview: Id::new(),
+            preview_edge: Id::new(),
+            groups: Vec::new(),
             cells: Vec::new(),
             revision: CommitCounter::default(),
             pressed: None,
+            open: false,
+            opacity: 0.,
+            fade: None,
+            destination: None,
+            preview_motion: None,
         }
     }
 }
 
 impl WaylandServer {
     pub fn set_snap_picker(&mut self, view: Option<SnapPickerView>) -> bool {
-        if self.state.snap_overlay.view == view {
+        let animate = self.state.animate_placements();
+        let state = &mut self.state.snap_overlay;
+        if (state.open && state.view == view) || (!state.open && view.is_none()) {
             return false;
         }
-        if let Some(view) = &view {
-            self.state
-                .snap_overlay
+        let now = Instant::now();
+        state.pressed = None;
+        if let Some(view) = view {
+            let same_head = state
+                .view
+                .as_ref()
+                .is_some_and(|shown| shown.output == view.output);
+            if !same_head {
+                state.clear();
+            }
+            if !state.open {
+                state.open = true;
+                if animate {
+                    state.fade = Some((state.opacity, start_fade(now)));
+                } else {
+                    state.opacity = 1.;
+                }
+            }
+            state
                 .cells
-                .resize_with(view.cells.len(), Id::new);
+                .resize_with(view.cells.len(), || [Id::new(), Id::new()]);
+            state.groups.resize_with(view.groups.len(), Id::new);
+            let destination = view
+                .selected
+                .and_then(|index| view.cells[index].destination)
+                .map(|area| area.to_f64());
+            if state.destination != destination {
+                let current = state.preview();
+                state.preview_motion = if animate {
+                    current
+                        .or_else(|| destination.map(|area| (area, 0.)))
+                        .map(|from| PreviewMotion {
+                            from,
+                            to: destination.map_or((from.0, 0.), |area| (area, 1.)),
+                            from_weights: (0..view.cells.len())
+                                .map(|index| state.cell_emphasis(index))
+                                .collect(),
+                            fade: start_fade(now),
+                        })
+                } else {
+                    None
+                };
+                state.destination = destination;
+            }
+            state.view = Some(view);
+        } else if animate && state.opacity > 0. {
+            state.open = false;
+            state.fade = Some((state.opacity, start_fade(now)));
+        } else {
+            state.clear();
         }
-        self.state.snap_overlay.revision.increment();
-        self.state.snap_overlay.view = view;
-        self.state.snap_overlay.pressed = None;
+        state.revision.increment();
         self.state.output_update = true;
         true
     }
@@ -77,7 +241,7 @@ impl WaylandServer {
             .snap_overlay
             .view
             .as_ref()
-            .filter(|view| view.keyboard)
+            .filter(|view| view.keyboard && self.state.snap_overlay.open)
         else {
             return false;
         };
@@ -96,44 +260,74 @@ impl WaylandServer {
     pub(super) fn snap_picker_elements<R: AppearanceRenderer>(
         &self,
         output: Option<&WeakOutput>,
-        origin: Point<i32, Logical>,
-        scale: Scale<f64>,
-    ) -> impl Iterator<Item = SceneElement<R>> + '_ {
-        let overlay = &self.state.snap_overlay;
-        let view = overlay
-            .view
-            .as_ref()
-            .filter(|view| output == Some(&view.output) && !self.session_locked());
-        view.into_iter().flat_map(move |view| {
-            let solid = move |id: &Id, area: Rectangle<i32, Logical>, color| {
-                SolidColorRenderElement::new(
-                    id.clone(),
-                    Rectangle::new(area.loc.to_f64() - origin.to_f64(), area.size.to_f64())
-                        .to_physical(scale)
-                        .to_i32_round(),
-                    overlay.revision,
-                    color,
-                    Kind::Unspecified,
-                )
-                .into()
+        geometry: OverlayGeometry,
+        programs: Option<&R::Programs>,
+    ) -> Vec<SceneElement<R>> {
+        let state = &self.state.snap_overlay;
+        if !state.visible_on(output) || self.session_locked() {
+            return Vec::new();
+        }
+        let view = state.view.as_ref().unwrap();
+        let overlay = Overlay::<R> {
+            programs: programs.unwrap(),
+            revision: state.revision,
+        };
+        let shade = |color| overlay::color(color, state.opacity);
+        let mut elements = Vec::with_capacity(view.cells.len() + view.groups.len() + 6);
+        for (index, (cell, [fill, outline])) in view.cells.iter().zip(&state.cells).enumerate() {
+            let shape = geometry.shape(cell.tile.to_f64(), 5);
+            let active = state.cell_emphasis(index);
+            let base = if cell.destination.is_some() {
+                [0.26, 0.27, 0.35, 1.]
+            } else {
+                [0.17, 0.17, 0.23, 0.8]
             };
-            let tiles = view.cells.iter().zip(&overlay.cells).enumerate().map(
-                move |(index, (cell, id))| {
-                    let color = match (view.selected == Some(index), cell.destination.is_some()) {
-                        (true, true) => [0.58, 0.46, 0.84, 1.],
-                        (false, true) => [0.24, 0.26, 0.32, 1.],
-                        (_, false) => [0.13, 0.14, 0.17, 1.],
-                    };
-                    solid(id, cell.tile, color)
-                },
-            );
-            let preview = view
-                .selected
-                .and_then(|index| view.cells.get(index)?.destination)
-                .map(|area| solid(&overlay.preview, area, [0.13, 0.10, 0.23, 0.29]));
-            tiles
-                .chain([solid(&overlay.panel, view.panel, [0.08, 0.09, 0.12, 1.])])
-                .chain(preview)
-        })
+            let accent = [0.51, 0.40, 0.80, 1.];
+            let color = std::array::from_fn(|channel| {
+                base[channel] + (accent[channel] - base[channel]) * active
+            });
+            if active > 0. {
+                elements.push(overlay.stroke(
+                    outline,
+                    shape,
+                    1.5,
+                    overlay::color(overlay::ACCENT, state.opacity * active),
+                ));
+            }
+            elements.push(overlay.fill(fill, shape, shade(color)));
+        }
+        elements.extend(view.groups.iter().zip(&state.groups).map(|(group, id)| {
+            overlay.fill(id, geometry.shape(group.to_f64(), 10), shade(overlay::CARD))
+        }));
+        let mut shadow = view.panel.to_f64();
+        shadow.loc.y += 7.;
+        let panel = geometry.shape(view.panel.to_f64(), 19);
+        elements.push(overlay.stroke(&state.edge, panel, 1., shade(overlay::OUTLINE)));
+        elements.push(overlay.fill(&state.panel, panel, shade(overlay::PANEL)));
+        elements.push(overlay.fill(
+            &state.shadow,
+            geometry.shape(shadow, 19),
+            shade([0.01, 0.012, 0.025, 0.3]),
+        ));
+        if let Some((mut area, strength)) = state.preview()
+            && strength > 0.
+        {
+            area.loc += Point::from((3., 3.));
+            area.size -= (6., 6.).into();
+            let shape = geometry.shape(area, 13);
+            let alpha = state.opacity * strength;
+            elements.push(overlay.stroke(
+                &state.preview_edge,
+                shape,
+                2.,
+                overlay::color([0.71, 0.62, 1., 0.88], alpha),
+            ));
+            elements.push(overlay.fill(
+                &state.preview,
+                shape,
+                overlay::color([0.48, 0.37, 0.82, 0.26], alpha),
+            ));
+        }
+        elements
     }
 }

@@ -6,11 +6,12 @@ use std::collections::BTreeMap;
 
 // Pixman's software path groups equal-coverage runs; the GLES path evaluates the mask in its shader.
 fn spans(
-    draw: &Draw<'_>,
+    dst: Rectangle<i32, Physical>,
+    damage: &[Rectangle<i32, Physical>],
     coverage: impl Fn(Point<f64, Physical>) -> f64,
 ) -> BTreeMap<u8, Vec<Rectangle<i32, Physical>>> {
     let mut spans = BTreeMap::<u8, Vec<_>>::new();
-    for rect in draw.damage {
+    for rect in damage {
         for y in rect.loc.y..rect.loc.y + rect.size.h {
             let mut start = rect.loc.x;
             let mut previous = 0;
@@ -20,8 +21,8 @@ fn spans(
                 } else {
                     (coverage(
                         (
-                            f64::from(draw.dst.loc.x + x) + 0.5,
-                            f64::from(draw.dst.loc.y + y) + 0.5,
+                            f64::from(dst.loc.x + x) + 0.5,
+                            f64::from(dst.loc.y + y) + 0.5,
                         )
                             .into(),
                     ) * 255.)
@@ -39,6 +40,49 @@ fn spans(
                 }
             }
         }
+    }
+    spans
+}
+
+fn shape_spans(
+    draw: &Draw<'_>,
+    shape: Shape,
+    fill: bool,
+    coverage: impl Fn(Point<f64, Physical>) -> f64,
+) -> BTreeMap<u8, Vec<Rectangle<i32, Physical>>> {
+    let rect = shape.rect;
+    let rx = shape.radius * shape.scale.x;
+    let ry = shape.radius * shape.scale.y;
+    // The straight bands are entirely inside the mask. Only rasterize the
+    // damage along the curved corners and subpixel edges.
+    let bands = [
+        Rectangle::new(
+            (rect.loc.x + rx, rect.loc.y).into(),
+            ((rect.size.w - 2. * rx).max(0.), rect.size.h).into(),
+        ),
+        Rectangle::new(
+            (rect.loc.x, rect.loc.y + ry).into(),
+            (rect.size.w, (rect.size.h - 2. * ry).max(0.)).into(),
+        ),
+    ];
+    let bands = bands
+        .into_iter()
+        .filter_map(inward_opaque_region)
+        .map(|mut band| {
+            band.loc -= draw.dst.loc;
+            band
+        });
+    let mut edges = draw.damage.to_vec();
+    let mut center = Vec::new();
+    for band in bands {
+        if fill {
+            center.extend(edges.iter().filter_map(|damage| damage.intersection(band)));
+        }
+        edges = Rectangle::subtract_rects_many_in_place(edges, [band]);
+    }
+    let mut spans = spans(draw.dst, &edges, coverage);
+    if !center.is_empty() {
+        spans.entry(255).or_default().append(&mut center);
     }
     spans
 }
@@ -103,7 +147,7 @@ impl AppearanceRenderer for PixmanRenderer {
     ) -> Result<(), Self::Error> {
         let spans = shape.map_or_else(
             || BTreeMap::from([(255, draw.damage.to_vec())]),
-            |shape| spans(&draw, |point| shape.coverage(point)),
+            |shape| shape_spans(&draw, shape, true, |point| shape.coverage(point)),
         );
         for (alpha, damage) in spans {
             let alpha = surface.alpha() * draw.alpha * f32::from(alpha) / 255.;
@@ -124,13 +168,30 @@ impl AppearanceRenderer for PixmanRenderer {
         }
         Ok(())
     }
+    fn draw_shape(
+        frame: &mut Self::Frame<'_, '_>,
+        _: &(),
+        shape: Shape,
+        color: [f32; 4],
+        draw: Draw<'_>,
+    ) -> Result<(), Self::Error> {
+        for (alpha, damage) in shape_spans(&draw, shape, true, |point| shape.coverage(point)) {
+            frame.draw_solid(
+                draw.dst,
+                &damage,
+                Color32F::from(color) * (draw.alpha * f32::from(alpha) / 255.),
+            )?;
+        }
+        Ok(())
+    }
+
     fn draw_ring(
         frame: &mut Self::Frame<'_, '_>,
         _: &(),
         ring: &Ring,
         draw: Draw<'_>,
     ) -> Result<(), Self::Error> {
-        for (alpha, damage) in spans(&draw, |point| ring.coverage(point)) {
+        for (alpha, damage) in shape_spans(&draw, ring.shape, false, |point| ring.coverage(point)) {
             frame.draw_solid(
                 draw.dst,
                 &damage,

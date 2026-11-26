@@ -1,14 +1,17 @@
-use std::time::Instant;
+use std::{cell::RefCell, sync::Mutex, time::Instant};
 
 use smithay::{
-    backend::renderer::{
-        element::{
-            Element, Id, Kind, RenderElement,
-            solid::SolidColorRenderElement,
-            surface::WaylandSurfaceRenderElement,
-            utils::{CropRenderElement, Relocate, RelocateRenderElement, RescaleRenderElement},
+    backend::{
+        allocator::Fourcc,
+        renderer::{
+            element::{
+                Element, Id, Kind, RenderElement,
+                memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
+                surface::WaylandSurfaceRenderElement,
+                utils::{CropRenderElement, Relocate, RelocateRenderElement, RescaleRenderElement},
+            },
+            utils::{CommitCounter, DamageSet, OpaqueRegions},
         },
-        utils::{CommitCounter, DamageSet, OpaqueRegions},
     },
     output::WeakOutput,
     utils::{
@@ -18,7 +21,8 @@ use smithay::{
 
 use super::{
     SceneElement, WaylandServer, WindowMapping,
-    appearance::AppearanceRenderer,
+    appearance::{AppearanceRenderer, Draw, Shape},
+    overlay::{self, Overlay, OverlayGeometry, start_fade},
     transition::{Fade, interpolate_rect},
 };
 
@@ -33,12 +37,39 @@ struct View {
     windows: Vec<WindowMapping>,
     selected: usize,
     panel: Id,
+    panel_edge: Id,
+    shadow: Id,
+    dim: Id,
     cards: [Id; 15],
+    icons: RefCell<[Option<PreviewIcon>; 15]>,
     highlight: Id,
     open: bool,
     opacity: f32,
     fade: Option<(f32, Fade)>,
     selection_motion: Option<SelectionMotion>,
+    revision: CommitCounter,
+}
+
+struct PreviewIcon {
+    source: u64,
+    buffer: MemoryRenderBuffer,
+    size: i32,
+}
+
+impl View {
+    fn display_rect(
+        &self,
+        panel: Rectangle<i32, Logical>,
+        rect: Rectangle<f64, Logical>,
+    ) -> Rectangle<f64, Logical> {
+        let center = panel.loc.to_f64() + (panel.size.to_f64() / 2.).to_point();
+        let progress = f64::from(self.opacity);
+        let zoom = 0.94 + 0.06 * progress;
+        Rectangle::new(
+            center + (rect.loc - center).upscale(zoom) + Point::from((0., 14. * (1. - progress))),
+            rect.size.upscale(zoom),
+        )
+    }
 }
 
 struct SelectionMotion {
@@ -53,17 +84,20 @@ impl SelectionMotion {
     }
 }
 
-fn start_fade(now: Instant) -> Fade {
-    let mut fade = Fade::default();
-    fade.integrate(now, 1.0);
-    fade
-}
-
 impl Switcher {
+    pub(super) fn visible_on(&self, output: Option<&WeakOutput>) -> bool {
+        self.view
+            .as_ref()
+            .is_some_and(|view| view.opacity > 0. && output == Some(&view.output))
+    }
+
     pub(super) fn advance(&mut self, now: Instant, speed: f64) -> bool {
         let Some(view) = &mut self.view else {
             return false;
         };
+        if view.fade.is_some() || view.selection_motion.is_some() {
+            view.revision.increment();
+        }
         if let Some((from, fade)) = &mut view.fade {
             let target = if view.open { 1. } else { 0. };
             if fade.sample(now, speed) {
@@ -96,6 +130,7 @@ impl Switcher {
             view.opacity = 1.;
             view.fade = None;
             view.selection_motion = None;
+            view.revision.increment();
         } else {
             self.view = None;
         }
@@ -113,7 +148,7 @@ struct Grid {
 
 impl Grid {
     fn new(area: Rectangle<i32, Logical>, count: usize, selected: usize) -> Self {
-        let gap = 12.min(area.size.w.min(area.size.h) / 8);
+        let gap = 16.min(area.size.w.min(area.size.h) / 8);
         let available = area.size - Size::from((gap * 2, gap * 2));
         let columns = (available.w / 216).clamp(1, 5) as usize;
         let rows = (available.h / 152).clamp(1, 3) as usize;
@@ -214,18 +249,24 @@ impl WaylandServer {
                 }
             }
             view.selected = selected;
+            view.revision.increment();
         } else {
             self.state.switcher.view = Some(View {
                 output: output.clone(),
                 windows: windows.to_vec(),
                 selected,
                 panel: Id::new(),
+                panel_edge: Id::new(),
+                shadow: Id::new(),
+                dim: Id::new(),
                 cards: std::array::from_fn(|_| Id::new()),
+                icons: RefCell::new(Default::default()),
                 highlight: Id::new(),
                 open: true,
                 opacity: if animate { 0. } else { 1. },
                 fade: animate.then(|| (0., start_fade(now))),
                 selection_motion: None,
+                revision: CommitCounter::default(),
             });
         }
         self.state.output_update = true;
@@ -281,13 +322,19 @@ impl WaylandServer {
             view.windows.len(),
             view.selected,
         );
-        if !grid.panel.to_f64().contains(point) {
+        if !Shape::contains(
+            view.display_rect(grid.panel, grid.panel.to_f64()),
+            22,
+            point,
+        ) {
             return false;
         }
         if button == 0x110 {
             self.state.switcher.pressed = grid
                 .cards()
-                .find(|(_, card)| card.to_f64().contains(point))
+                .find(|(_, card)| {
+                    Shape::contains(view.display_rect(grid.panel, card.to_f64()), 15, point)
+                })
                 .map(|(index, _)| view.windows[index].clone());
         }
         true
@@ -301,11 +348,11 @@ impl WaylandServer {
         &self,
         renderer: &mut R,
         output: Option<&WeakOutput>,
-        origin: Point<i32, Logical>,
-        scale: Scale<f64>,
+        geometry: OverlayGeometry,
+        programs: Option<&R::Programs>,
     ) -> Result<Vec<SceneElement<R>>, R::Error>
     where
-        R::TextureId: Clone + 'static,
+        R::TextureId: Send + Clone + 'static,
     {
         let Some(view) = self.state.switcher.view.as_ref().filter(|view| {
             view.opacity > 0. && !self.session_locked() && output == Some(&view.output)
@@ -320,31 +367,74 @@ impl WaylandServer {
             .configuration
             .bounds();
         let grid = Grid::new(area.to_i32_round(), view.windows.len(), view.selected);
-        let physical = |mut rect: Rectangle<f64, Logical>| {
-            rect.loc -= origin.to_f64();
-            rect.to_physical(scale).to_i32_round::<i32>()
+        let overlay = Overlay::<R> {
+            programs: programs.unwrap(),
+            revision: view.revision,
         };
-        let shade = |color: [f32; 4]| color.map(|component| component * view.opacity);
+        let scale = geometry.scale;
+        let shape = |rect, radius| geometry.shape(view.display_rect(grid.panel, rect), radius);
+        let shade = |color| overlay::color(color, view.opacity);
         let mut elements = Vec::new();
-        for (index, card) in grid.cards() {
-            let card = physical(card.to_f64());
-            let padding = (4.0 * scale.x).round() as i32;
-            let inset = padding.min((card.size.w.min(card.size.h) - 1) / 2);
-            let content = Rectangle::new(
-                card.loc + Point::from((inset, inset)),
-                card.size - Size::from((2 * inset, 2 * inset)),
-            );
+        let highlight = view.selection_motion.as_ref().map_or_else(
+            || grid.selected_card(view.selected),
+            SelectionMotion::geometry,
+        );
+        let highlight_center = highlight.loc + (highlight.size / 2.).to_point();
+        for (slot, (index, card)) in grid.cards().enumerate() {
+            let card = card.to_f64();
+            let center = card.loc + (card.size / 2.).to_point();
+            let delta = highlight_center - center;
+            let selected =
+                (1. - (delta.x / card.size.w).hypot(delta.y / card.size.h)).clamp(0., 1.);
+            let padding = (13. - 5. * selected).min((card.size.w.min(card.size.h) - 1.) / 2.);
+            let content = shape(inset(card, padding), 10);
+            let bounds = content.rect.to_i32_round::<i32>();
             let mapping = &view.windows[index];
             if let Some(window) = self
                 .window(mapping.id())
                 .filter(|window| window.matches_mapping(mapping))
                 && let Some(geometry) = window.geometry().filter(|geometry| !geometry.is_empty())
+                && !bounds.is_empty()
             {
+                if let Some(icon) = window.icon()
+                    && let Some(image) = icon
+                        .images()
+                        .iter()
+                        .min_by_key(|image| image.size().abs_diff(48))
+                    && card.size.w >= 96.
+                    && card.size.h >= 64.
+                {
+                    let mut icons = view.icons.borrow_mut();
+                    let buffer =
+                        icons[slot].get_or_insert_with(|| PreviewIcon::new(icon.id(), image));
+                    if buffer.source != icon.id() {
+                        *buffer = PreviewIcon::new(icon.id(), image);
+                    }
+                    let position = inset(card, 12.);
+                    let badge = Rectangle::new(
+                        (position.loc.x, position.loc.y + position.size.h - 26.).into(),
+                        (26., 26.).into(),
+                    );
+                    let area = shape(badge, 0).rect;
+                    elements.push(SceneElement::Decoration(
+                        MemoryRenderBufferRenderElement::from_buffer(
+                            renderer,
+                            area.loc,
+                            &buffer.buffer,
+                            Some(view.opacity),
+                            Some(Rectangle::from_size(
+                                (f64::from(buffer.size), f64::from(buffer.size)).into(),
+                            )),
+                            Some(area.size.to_logical(scale).to_i32_round()),
+                            Kind::Unspecified,
+                        )?,
+                    ));
+                }
                 let size = geometry.size.to_f64().to_physical(scale);
                 let fit =
-                    (f64::from(content.size.w) / size.w).min(f64::from(content.size.h) / size.h);
+                    (f64::from(bounds.size.w) / size.w).min(f64::from(bounds.size.h) / size.h);
                 let size = size.upscale(fit).to_i32_round();
-                let corner = content.loc + ((content.size - size) / 2).to_point();
+                let corner = bounds.loc + ((bounds.size - size) / 2).to_point();
                 let bounds = Rectangle::new(corner, size);
                 let offset = Point::<f64, Logical>::from((
                     -f64::from(geometry.loc.x),
@@ -359,64 +449,132 @@ impl WaylandServer {
                     view.opacity,
                     &mut tree,
                     |states, element, _| {
-                        let id = states
-                            .data_map
-                            .get_or_insert_threadsafe(|| PreviewId(Id::new()));
-                        (id.0.clone(), element)
+                        let preview = states.data_map.get_or_insert_threadsafe(PreviewId::default);
+                        let (id, revision) =
+                            preview.sample(element.current_commit(), view.revision);
+                        (id, revision, element)
                     },
                 )?;
-                elements.extend(tree.into_iter().filter_map(|(id, element)| {
-                    let scaled = RescaleRenderElement::from_element(element, (0, 0).into(), fit);
+                elements.extend(tree.into_iter().filter_map(|(id, revision, element)| {
+                    let scaled = RescaleRenderElement::from_element(&element, (0, 0).into(), fit);
                     let placed =
                         RelocateRenderElement::from_element(scaled, corner, Relocate::Relative);
-                    CropRenderElement::from_element(placed, scale, bounds)
-                        .map(|image| SceneElement::Preview(PreviewElement { id, image }))
+                    let cropped = CropRenderElement::from_element(placed, scale, bounds)?;
+                    let (area, src) = (cropped.geometry(scale), cropped.src());
+                    let mut clip = content;
+                    clip.rect = bounds.to_f64();
+                    clip.radius = clip.radius.min(
+                        (clip.rect.size.w / clip.scale.x).min(clip.rect.size.h / clip.scale.y) / 2.,
+                    );
+                    Some(SceneElement::Preview(PreviewElement {
+                        id,
+                        image: element,
+                        area,
+                        src,
+                        clip,
+                        programs: overlay.programs.clone(),
+                        revision,
+                    }))
                 }));
             }
         }
-        let highlight = view.selection_motion.as_ref().map_or_else(
-            || grid.selected_card(view.selected),
-            SelectionMotion::geometry,
-        );
-        elements.push(solid(
-            &view.highlight,
-            physical(highlight),
-            shade([0.60, 0.49, 0.88, 1.0]),
-        ));
+        let accent = [0.72, 0.61, 1., 0.95];
+        elements.push(overlay.stroke(&view.highlight, shape(highlight, 15), 2., shade(accent)));
         elements.extend(grid.cards().zip(&view.cards).map(|((_, card), id)| {
-            solid(id, physical(card.to_f64()), shade([0.17, 0.18, 0.22, 1.0]))
+            overlay.fill(id, shape(card.to_f64(), 15), shade(overlay::CARD))
         }));
-        elements.push(solid(
-            &view.panel,
-            physical(grid.panel.to_f64()),
-            shade([0.08, 0.09, 0.11, 1.0]),
+        let panel = grid.panel.to_f64();
+        elements.push(overlay.stroke(
+            &view.panel_edge,
+            shape(panel, 22),
+            1.,
+            shade(overlay::OUTLINE),
+        ));
+        elements.push(overlay.fill(&view.panel, shape(panel, 22), shade(overlay::PANEL)));
+        let mut shadow = inset(panel, -5.);
+        shadow.loc.y += 9.;
+        elements.push(overlay.fill(
+            &view.shadow,
+            shape(shadow, 27),
+            shade([0.01, 0.012, 0.025, 0.30]),
+        ));
+        elements.push(overlay.fill(
+            &view.dim,
+            geometry.shape(area, 0),
+            shade([0.035, 0.033, 0.058, 0.31]),
         ));
         Ok(elements)
     }
 }
 
-fn solid<R: AppearanceRenderer>(
-    id: &Id,
-    area: Rectangle<i32, Physical>,
-    color: [f32; 4],
-) -> SceneElement<R> {
-    SolidColorRenderElement::new(
-        id.clone(),
-        area,
-        CommitCounter::default(),
-        color,
-        Kind::Unspecified,
+fn inset(rect: Rectangle<f64, Logical>, margin: f64) -> Rectangle<f64, Logical> {
+    Rectangle::new(
+        rect.loc + Point::from((margin, margin)),
+        (rect.size.w - margin * 2., rect.size.h - margin * 2.).into(),
     )
-    .into()
 }
 
-struct PreviewId(Id);
+impl PreviewIcon {
+    fn new(source: u64, image: &super::IconImage) -> Self {
+        let source_size = image.size() as usize;
+        let size = source_size.min(64);
+        let mut bytes = Vec::with_capacity(size * size * 4);
+        for y in 0..size {
+            let row = (y * source_size / size) * source_size;
+            for x in 0..size {
+                bytes
+                    .extend_from_slice(&image.pixels()[row + x * source_size / size].to_ne_bytes());
+            }
+        }
+        Self {
+            source,
+            size: size as i32,
+            buffer: MemoryRenderBuffer::from_slice(
+                &bytes,
+                Fourcc::Argb8888,
+                (size as i32, size as i32),
+                1,
+                Transform::Normal,
+                None,
+            ),
+        }
+    }
+}
+
+struct PreviewId {
+    id: Id,
+    revisions: Mutex<(CommitCounter, CommitCounter, CommitCounter)>,
+}
+
+impl Default for PreviewId {
+    fn default() -> Self {
+        Self {
+            id: Id::new(),
+            revisions: Mutex::new(Default::default()),
+        }
+    }
+}
+
+impl PreviewId {
+    fn sample(&self, content: CommitCounter, layout: CommitCounter) -> (Id, CommitCounter) {
+        let mut revisions = self.revisions.lock().unwrap();
+        if (revisions.0, revisions.1) != (content, layout) {
+            revisions.0 = content;
+            revisions.1 = layout;
+            revisions.2.increment();
+        }
+        (self.id.clone(), revisions.2)
+    }
+}
 
 pub struct PreviewElement<R: AppearanceRenderer> {
     id: Id,
-    image: CropRenderElement<
-        RelocateRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<R>>>,
-    >,
+    image: WaylandSurfaceRenderElement<R>,
+    area: Rectangle<i32, Physical>,
+    src: Rectangle<f64, Buffer>,
+    clip: Shape,
+    programs: R::Programs,
+    revision: CommitCounter,
 }
 
 impl<R: AppearanceRenderer> Element for PreviewElement<R> {
@@ -424,26 +582,30 @@ impl<R: AppearanceRenderer> Element for PreviewElement<R> {
         &self.id
     }
     fn current_commit(&self) -> CommitCounter {
-        self.image.current_commit()
+        self.revision
     }
-    fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
-        self.image.geometry(scale)
+    fn geometry(&self, _: Scale<f64>) -> Rectangle<i32, Physical> {
+        self.area
     }
     fn src(&self) -> Rectangle<f64, Buffer> {
-        self.image.src()
+        self.src
     }
     fn transform(&self) -> Transform {
         self.image.transform()
     }
     fn damage_since(
         &self,
-        scale: Scale<f64>,
+        _: Scale<f64>,
         commit: Option<CommitCounter>,
     ) -> DamageSet<i32, Physical> {
-        self.image.damage_since(scale, commit)
+        if commit == Some(self.current_commit()) {
+            DamageSet::default()
+        } else {
+            [Rectangle::from_size(self.area.size)].into_iter().collect()
+        }
     }
-    fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
-        self.image.opaque_regions(scale)
+    fn opaque_regions(&self, _: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+        OpaqueRegions::default()
     }
     fn alpha(&self) -> f32 {
         self.image.alpha()
@@ -458,8 +620,20 @@ impl<R: AppearanceRenderer> RenderElement<R> for PreviewElement<R> {
         dst: Rectangle<i32, Physical>,
         damage: &[Rectangle<i32, Physical>],
         opaque: &[Rectangle<i32, Physical>],
-        cache: Option<&UserDataMap>,
+        _: Option<&UserDataMap>,
     ) -> Result<(), R::Error> {
-        self.image.draw(frame, src, dst, damage, opaque, cache)
+        R::draw_surface(
+            frame,
+            Some(&self.programs),
+            &self.image,
+            Some(self.clip),
+            Draw {
+                src,
+                dst,
+                damage,
+                opaque,
+                alpha: 1.,
+            },
+        )
     }
 }

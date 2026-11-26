@@ -61,15 +61,18 @@ impl Picker {
             area.loc + Point::from(((area.size.w - panel_size.0) / 2, padding)),
             panel_size.into(),
         );
+        let groups: Vec<_> = (0..3)
+            .map(|column| {
+                Rectangle::new(
+                    panel.loc + Point::from((padding + column * (card_width + gap), padding)),
+                    (card_width, card_height).into(),
+                )
+            })
+            .collect();
         let cells = TEMPLATES
             .iter()
-            .enumerate()
-            .flat_map(|(column, template)| {
-                let card = Rectangle::new(
-                    panel.loc
-                        + Point::from((padding + column as i32 * (card_width + gap), padding)),
-                    (card_width, card_height).into(),
-                );
+            .zip(groups.iter().copied())
+            .flat_map(|(template, card)| {
                 template.iter().map(move |&part| {
                     let mut tile = cell(card, part);
                     tile.loc += Point::from((2, 2));
@@ -84,6 +87,7 @@ impl Picker {
         SnapPickerView {
             output,
             panel,
+            groups,
             cells,
             selected: None,
             keyboard,

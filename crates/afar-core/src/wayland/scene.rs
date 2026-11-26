@@ -33,6 +33,7 @@ pub enum SceneElement<R: AppearanceRenderer> {
     Window(super::transition::WindowElement<R>),
     Blur(super::background::BlurElement<R>),
     Preview(super::switcher::PreviewElement<R>),
+    Overlay(super::overlay::OverlayQuad<R>),
 }
 
 macro_rules! scene_dispatch {
@@ -48,6 +49,7 @@ macro_rules! scene_dispatch {
             Self::Window($element) => $body,
             Self::Blur($element) => $body,
             Self::Preview($element) => $body,
+            Self::Overlay($element) => $body,
         }
     };
 }
@@ -378,7 +380,14 @@ impl WaylandServer {
         let focus_ring = !self.state.client_window_decorations
             && style.focus_width > 0
             && style.focus_color[3] > 0.;
-        let programs = if style.corner_radius > 0 || focus_ring || self.state.bell.active() {
+        let overlays_visible = !self.session_locked()
+            && (self.state.switcher.visible_on(output)
+                || self.state.snap_overlay.visible_on(output));
+        let programs = if style.corner_radius > 0
+            || focus_ring
+            || self.state.bell.active()
+            || overlays_visible
+        {
             Some(renderer.appearance_programs()?)
         } else {
             None
@@ -400,8 +409,12 @@ impl WaylandServer {
         } else {
             None
         };
-        let mut switcher = self.switcher_elements(renderer, output, output_origin, scale)?;
-        switcher.extend(self.snap_picker_elements(output, output_origin, scale));
+        let geometry = super::overlay::OverlayGeometry {
+            origin: output_origin,
+            scale,
+        };
+        let mut switcher = self.switcher_elements(renderer, output, geometry, programs.as_ref())?;
+        switcher.extend(self.snap_picker_elements(output, geometry, programs.as_ref()));
         let result = self.state.visit_scene_with_cursor(output, cursor, |node| {
             if !matches!(node, SceneNode::Tree { cursor: true, .. }) {
                 elements.append(&mut switcher);

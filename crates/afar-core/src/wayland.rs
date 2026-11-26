@@ -75,6 +75,7 @@ mod output;
 mod output_management;
 mod output_power;
 mod output_scale;
+mod overlay;
 mod owner_resize;
 mod physical_input;
 mod pointer;

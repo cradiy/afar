@@ -19,6 +19,26 @@ const BLACK: u32 = 0xff000000;
 
 #[test]
 fn snap_picker_highlights_the_selected_tile_and_only_its_destination() {
+    let mut canvas = Canvas::new((200, 120), (0, 0), 1.);
+    assert_snap_picker_pixels(|server, output| {
+        let (pixels, changed, _) = canvas.render_on(server, Some(output));
+        (pixels, changed)
+    });
+}
+
+#[test]
+#[ignore = "requires AFAR_BLUR_RENDER_NODE; verifies snap picker motion on the GLES display path"]
+fn gles_snap_picker_animates_its_destination() {
+    let mut canvas = super::background::Canvas::new((200, 120), 1., Transform::Normal);
+    assert_snap_picker_pixels(|server, output| {
+        let (pixels, changed, _) = canvas.render_on(server, Some(output), (0, 0).into());
+        (pixels, changed)
+    });
+}
+
+fn assert_snap_picker_pixels(
+    mut draw: impl FnMut(&WaylandServer, &smithay::output::WeakOutput) -> (Vec<u32>, bool),
+) {
     use crate::wayland::{SnapCell, SnapPickerView};
 
     let mut server = WaylandServer::new().unwrap();
@@ -44,17 +64,17 @@ fn snap_picker_highlights_the_selected_tile_and_only_its_destination() {
     let mut view = SnapPickerView {
         output: output.clone(),
         panel: Rectangle::new((58, 24).into(), (84, 44).into()),
+        groups: vec![Rectangle::new((60, 26).into(), (80, 40).into())],
         cells: vec![left, right],
         selected: None,
         keyboard: false,
     };
-    let mut canvas = Canvas::new((200, 120), (0, 0), 1.);
-    let desktop = canvas.render_on(&server, Some(&output)).0;
+    let desktop = draw(&server, &output).0;
     server.set_snap_picker(Some(view.clone()));
-    let neutral = canvas.render_on(&server, Some(&output)).0;
+    let neutral = draw(&server, &output).0;
     view.selected = Some(1);
-    server.set_snap_picker(Some(view));
-    let (preview, changed, _) = canvas.render_on(&server, Some(&output));
+    server.set_snap_picker(Some(view.clone()));
+    let (preview, changed) = draw(&server, &output);
     assert!(changed);
     let pixel = |x, y| (y * 200 + x) as usize;
     assert_ne!(preview[pixel(110, 42)], neutral[pixel(110, 42)]);
@@ -62,9 +82,30 @@ fn snap_picker_highlights_the_selected_tile_and_only_its_destination() {
     assert_ne!(preview[pixel(170, 90)], desktop[pixel(170, 90)]);
     assert_eq!(preview[pixel(20, 90)], desktop[pixel(20, 90)]);
     assert_eq!(preview[pixel(170, 10)], desktop[pixel(170, 10)]);
-    assert!(!canvas.render_on(&server, Some(&output)).1);
+    assert!(!draw(&server, &output).1);
     server.set_snap_picker(None);
-    assert_eq!(canvas.render_on(&server, Some(&output)).0, desktop);
+    assert_eq!(draw(&server, &output).0, desktop);
+
+    server.enable_motion();
+    view.selected = Some(0);
+    server.set_snap_picker(Some(view.clone()));
+    assert_eq!(draw(&server, &output).0, desktop);
+    assert!(!server.advance_motion(Instant::now() + Duration::from_secs(1)));
+    let left = draw(&server, &output).0;
+    view.selected = Some(1);
+    server.set_snap_picker(Some(view.clone()));
+    let start = Instant::now();
+    assert!(server.advance_motion(start + Duration::from_millis(32)));
+    let between = draw(&server, &output).0;
+    let crossing = pixel(110, 90);
+    assert_eq!(left[crossing], desktop[crossing]);
+    assert_ne!(between[crossing], desktop[crossing]);
+    assert_eq!(between[pixel(170, 90)], desktop[pixel(170, 90)]);
+    view.selected = Some(0);
+    server.set_snap_picker(Some(view));
+    assert_eq!(draw(&server, &output).0[crossing], between[crossing]);
+    assert!(!server.advance_motion(start + Duration::from_secs(1)));
+    assert_eq!(draw(&server, &output).0, left);
 }
 
 #[test]
