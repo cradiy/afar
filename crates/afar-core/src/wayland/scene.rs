@@ -180,7 +180,7 @@ impl SceneOwner {
 /// such as lock surfaces, do not belong to a managed window.
 enum SceneHit {
     Surface(SurfaceHit),
-    Tab(super::WindowMapping),
+    Tab(Option<super::WindowMapping>),
 }
 
 pub(super) struct SurfaceHit {
@@ -225,7 +225,7 @@ pub(super) enum SceneNode<'a> {
     Tabs {
         window: &'a WindowId,
         group: &'a super::tabs::Group,
-        area: Rectangle<f64, Logical>,
+        window_rect: Rectangle<f64, Logical>,
     },
     Tree {
         surface: &'a WlSurface,
@@ -387,6 +387,7 @@ impl WaylandServer {
             || focus_ring
             || self.state.bell.active()
             || overlays_visible
+            || !self.state.tabs.is_empty()
         {
             Some(renderer.appearance_programs()?)
         } else {
@@ -450,17 +451,18 @@ impl WaylandServer {
                 SceneNode::Tabs {
                     window,
                     group,
-                    area,
+                    window_rect,
                 } => {
-                    if self.state.hovered_tab_strip.as_ref() == Some(window)
-                        && let Err(error) = group.append_elements(
-                            renderer,
-                            &mut elements,
-                            area,
-                            output_origin,
-                            scale,
-                        )
-                    {
+                    if let Err(error) = group.append_elements(
+                        &self.state,
+                        renderer,
+                        &mut elements,
+                        window,
+                        window_rect,
+                        geometry,
+                        programs.as_ref().unwrap(),
+                        blur_programs.as_ref(),
+                    ) {
                         return ControlFlow::Break(Err(error));
                     }
                 }
@@ -814,7 +816,10 @@ impl State {
         }
     }
 
-    pub(super) fn tab_under(&self, point: Point<f64, Logical>) -> Option<super::WindowMapping> {
+    pub(super) fn tab_under(
+        &self,
+        point: Point<f64, Logical>,
+    ) -> Option<Option<super::WindowMapping>> {
         match self.scene_hit(point, None, false).0? {
             SceneHit::Tab(mapping) => Some(mapping),
             SceneHit::Surface(_) => None,
@@ -826,7 +831,7 @@ impl State {
         point: Point<f64, Logical>,
         excluded: Option<&WindowId>,
         track_tab_hover: bool,
-    ) -> (Option<SceneHit>, Option<WindowId>) {
+    ) -> (Option<SceneHit>, Option<(WindowId, Option<usize>)>) {
         let output = self
             .outputs
             .iter()
@@ -876,15 +881,18 @@ impl State {
                 SceneNode::Tabs {
                     window,
                     group,
-                    area,
-                } if excluded != Some(window) && area.contains(point) => {
-                    let visible = if track_tab_hover {
-                        hovered.get_or_insert_with(|| window.clone()) == window
-                    } else {
-                        self.hovered_tab_strip.as_ref() == Some(window)
-                    };
-                    if visible && let Some(tab) = group.tab_at(area, point) {
-                        return ControlFlow::Break(Some(SceneHit::Tab(tab.clone())));
+                    window_rect,
+                } if excluded != Some(window) => {
+                    let was_open = self
+                        .hovered_tab_strip
+                        .as_ref()
+                        .is_some_and(|(id, _)| id == window);
+                    if let Some(row) = group.hit_test(window_rect, was_open, point) {
+                        if track_tab_hover {
+                            hovered.get_or_insert_with(|| (window.clone(), row));
+                        }
+                        let target = row.map(|idx| group.member(idx).clone());
+                        return ControlFlow::Break(Some(SceneHit::Tab(target)));
                     }
                 }
                 SceneNode::Backdrop {
@@ -1110,13 +1118,6 @@ impl State {
                 Some(&window.id),
                 &mut visit,
             )?;
-            if let Some((group, area)) = self.tab_strip(window) {
-                visit(SceneNode::Tabs {
-                    window: &window.id,
-                    group,
-                    area,
-                })?;
-            }
             if let Some(buffer) = &window.mode.backdrop
                 && let Some(output) = self.window_output(window)
             {
@@ -1171,6 +1172,15 @@ impl State {
                 input: true,
                 decorate: false,
                 cursor: false,
+            })?;
+        }
+        if let Some(id) = window
+            && let Some((group, window_rect)) = self.tab_strip(&self.windows[&id.surface])
+        {
+            visit(SceneNode::Tabs {
+                window: id,
+                group,
+                window_rect,
             })?;
         }
         visit(SceneNode::Tree {

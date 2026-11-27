@@ -114,7 +114,7 @@ fn window_tabs_reveal_on_hover_and_damage_the_highlight_on_selection() {
     server.publish_output(
         OutputDescription::nested(),
         OutputConfiguration {
-            size: (128, 100).into(),
+            size: (320, 180).into(),
             location: (0, 0).into(),
             scale: 1.,
             transform: Transform::Normal,
@@ -125,13 +125,17 @@ fn window_tabs_reveal_on_hover_and_damage_the_highlight_on_selection() {
     let mut client = TestClient::connect(&mut server);
     let first = Native::new(&client);
     let second = Native::new(&client);
-    let red = solid(&client, (40, 84), RED);
-    let blue = solid(&client, (40, 84), BLUE);
+    first.top.set_app_id("org.example.Editor".into());
+    first.top.set_title("main.rs — afar".into());
+    second.top.set_app_id("org.example.Editor".into());
+    second.top.set_title("lib.rs — molon".into());
+    let red = solid(&client, (230, 150), RED);
+    let blue = solid(&client, (230, 150), BLUE);
     first.map(&mut client, &mut server, &red);
     second.map(&mut client, &mut server, &blue);
     let first = first.id(&server, &client);
     let second = second.id(&server, &client);
-    let geometry = Rectangle::new((80, 8).into(), (40, 84).into());
+    let geometry = Rectangle::new((80, 15).into(), (230, 150).into());
     let members: Vec<_> = [&first, &second]
         .into_iter()
         .map(|id| {
@@ -159,40 +163,93 @@ fn window_tabs_reveal_on_hover_and_damage_the_highlight_on_selection() {
             selected: 0,
         }],
     );
-    let mut canvas = Canvas::new((128, 100), (0, 0), 1.);
-    let pixel = |x: usize, y: usize| y * 128 + x;
-    let (hidden, _, _) = canvas.render_on(&server, Some(&output));
-    assert_eq!(hidden[pixel(42, 34)], BLACK);
-    assert_eq!(hidden[pixel(90, 36)], RED);
+    let mut canvas = Canvas::new((320, 180), (0, 0), 1.);
+    let pixel = |x: usize, y: usize| y * 320 + x;
+
+    // 1. Collapsed state: 6px luminous pill rail is visible in [70, 80), active tick brighter than inactive.
+    let (collapsed, _, _) = canvas.render_on(&server, Some(&output));
+    assert_eq!(collapsed[pixel(60, 80)], BLACK);
+    assert_eq!(collapsed[pixel(295, 40)], RED);
+    assert!(!collapsed.contains(&BLUE));
+    assert_ne!(
+        collapsed[pixel(75, 80)],
+        BLACK,
+        "active collapsed pill tick must render"
+    );
+    assert_ne!(
+        collapsed[pixel(75, 103)],
+        BLACK,
+        "inactive collapsed pill tick must render"
+    );
+    assert!(
+        (collapsed[pixel(75, 80)] >> 16) & 0xff > (collapsed[pixel(75, 103)] >> 16) & 0xff,
+        "active tick must use brighter accent tint than inactive tick"
+    );
+    assert!(!canvas.render_on(&server, Some(&output)).1);
     server.take_output_update();
 
-    server.pointer_motion((58., 20.).into(), InputTime::now());
+    // 2. Hovering the rail opens the floating frosted drawer over the left edge while keeping right content visible.
+    server.pointer_motion((75., 80.).into(), InputTime::now());
     assert!(server.take_output_update());
-    let (before, changed, _) = canvas.render_on(&server, Some(&output));
+    let (expanded, changed, _) = canvas.render_on(&server, Some(&output));
     assert!(changed);
-    assert_eq!(before[pixel(90, 36)], RED);
-    assert_eq!(before[pixel(40, 21)], BLACK);
-    assert_eq!(before[pixel(58, 50)], BLACK);
-    assert_eq!(before[pixel(39, 34)], BLACK);
-    assert_eq!(before[pixel(42, 34)], 0xffc098f7);
-    assert!((before[pixel(57, 34)] >> 16) & 0xff < 130);
-    assert!(!before.contains(&BLUE));
-    assert!(server.set_keyboard_focus(Some(&second)));
-    let (after, changed, _) = canvas.render_on(&server, Some(&output));
-    assert!(changed);
-    assert_eq!(after[pixel(90, 36)], BLUE);
-    assert!(!after.contains(&RED));
-    assert_eq!(after[pixel(42, 34)], BLACK);
-    assert_eq!(after[pixel(42, 66)], before[pixel(42, 34)]);
+    assert_eq!(expanded[pixel(295, 40)], RED);
+    assert_ne!(
+        expanded[pixel(130, 85)],
+        RED,
+        "floating drawer must composite above the left side of the window"
+    );
+    assert!(!expanded.contains(&BLUE));
     assert!(!canvas.render_on(&server, Some(&output)).1);
 
-    server.take_output_update();
-    server.pointer_motion((90., 36.).into(), InputTime::now());
-    assert!(server.take_output_update());
-    let (hidden, changed, _) = canvas.render_on(&server, Some(&output));
+    // 3. Moving eastward inside the open drawer keeps it open and allows scroll-wheel tab switching.
+    server.pointer_motion((140., 112.).into(), InputTime::now());
+    server.pointer_axis(
+        smithay::input::pointer::AxisFrame::new(InputTime::now())
+            .value(smithay::backend::input::Axis::Vertical, 15.0),
+    );
+    assert_eq!(server.keyboard_focus(), Some(&second));
+    let (after_wheel, changed, _) = canvas.render_on(&server, Some(&output));
     assert!(changed);
-    assert_eq!(hidden[pixel(42, 66)], BLACK);
-    assert_eq!(hidden[pixel(90, 36)], BLUE);
+    assert_eq!(after_wheel[pixel(295, 40)], BLUE);
+    assert!(!after_wheel.contains(&RED));
+    assert_ne!(
+        after_wheel[pixel(130, 85)],
+        BLUE,
+        "drawer must stay open while cursor remains inside it"
+    );
+    assert!(!canvas.render_on(&server, Some(&output)).1);
+
+    // 4. Leaving the drawer collapses back to the slim pill rail with the second tick now highlighted.
+    server.take_output_update();
+    server.pointer_motion((295., 40.).into(), InputTime::now());
+    assert!(server.take_output_update());
+    let (recollapsed, changed, _) = canvas.render_on(&server, Some(&output));
+    assert!(changed);
+    assert_eq!(recollapsed[pixel(130, 85)], BLUE);
+    assert_eq!(recollapsed[pixel(295, 40)], BLUE);
+    assert!(
+        (recollapsed[pixel(75, 98)] >> 16) & 0xff > (recollapsed[pixel(75, 76)] >> 16) & 0xff,
+        "second collapsed tick must now hold the active accent highlight"
+    );
+    assert!(!canvas.render_on(&server, Some(&output)).1);
+
+    // 5. Keyboard focus switch with motion enabled triggers an animated drawer peek that settles cleanly.
+    server.enable_motion();
+    let t0 = std::time::Instant::now();
+    assert!(server.set_keyboard_focus(Some(&first)));
+    assert!(server.advance_motion(t0 + Duration::from_millis(90)));
+    let (peeking, _, _) = canvas.render_on(&server, Some(&output));
+    assert_ne!(
+        peeking[pixel(130, 85)],
+        RED,
+        "keyboard tab switch must briefly peek the frosted drawer"
+    );
+    assert!(server.advance_motion(t0 + Duration::from_millis(1200)));
+    assert!(!server.advance_motion(t0 + Duration::from_secs(3)));
+    let (settled, _, _) = canvas.render_on(&server, Some(&output));
+    assert_eq!(settled[pixel(130, 85)], RED);
+    assert!(!canvas.render_on(&server, Some(&output)).1);
 }
 
 #[test]

@@ -103,6 +103,21 @@ impl Window {
         self.x11().map(smithay::xwayland::X11Surface::window_id)
     }
 
+    pub fn accepts_tab_collection(&self) -> bool {
+        if let Some(x11) = self.x11() {
+            use smithay::xwayland::xwm::WmWindowType;
+            !x11.is_override_redirect()
+                && !x11.is_skip_taskbar()
+                && !x11.is_skip_pager()
+                && matches!(
+                    x11.window_type(),
+                    None | Some(WmWindowType::Normal | WmWindowType::Dialog)
+                )
+        } else {
+            true
+        }
+    }
+
     pub fn id(&self) -> &WindowId {
         &self.id
     }

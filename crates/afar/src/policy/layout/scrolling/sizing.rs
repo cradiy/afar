@@ -6,7 +6,7 @@ impl Scrolling {
         let app = first.app_id().filter(|app| !app.is_empty())?;
         (!rest.is_empty()
             && windows.iter().all(|window| {
-                window.x11_window_id().is_none() && window.mode() == WindowMode::Normal
+                window.accepts_tab_collection() && window.mode() == WindowMode::Normal
             })
             && rest
                 .iter()

@@ -345,6 +345,7 @@ impl WaylandServer {
             self.state.finish_visuals();
             self.state.switcher.settle(None);
             self.state.snap_overlay.settle(None);
+            self.state.settle_tabs(None);
         }
         self.state.animations = settings;
         self.state.refresh_window_suspensions();
@@ -367,6 +368,7 @@ impl WaylandServer {
         let speed = self.state.animations.speed();
         active |= self.state.switcher.advance(now, speed);
         active |= self.state.snap_overlay.advance(now, speed);
+        active |= self.state.advance_tabs(now, speed);
         let had_closing = !self.state.closing.is_empty();
         self.state
             .closing
@@ -448,6 +450,7 @@ impl State {
         self.bell.clear_output(identity);
         self.switcher.settle(Some(identity));
         self.snap_overlay.settle(Some(identity));
+        self.settle_tabs(Some(identity));
         self.closing
             .retain(|closing| closing.output.as_ref() != Some(identity));
         for window in self.windows.values_mut().filter(|window| {
@@ -463,6 +466,7 @@ impl State {
 
     pub(super) fn finish_motion(&mut self) {
         self.switcher = Default::default();
+        self.settle_tabs(None);
         self.update_animated_windows(|window| {
             window.motion = None;
             window.visual.opening = None;

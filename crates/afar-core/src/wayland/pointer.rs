@@ -191,7 +191,7 @@ impl WaylandServer {
         }
         self.state.notify_activity();
         self.state.refresh_pointer(frame.time);
-        if self.switcher_axis(&frame) {
+        if self.switcher_axis(&frame) || self.window_tab_axis(&frame) {
             return;
         }
         let pointer = self.state.pointer.clone();

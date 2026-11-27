@@ -31,7 +31,7 @@ impl TabCollection {
 }
 
 fn can_collect(window: &Window) -> bool {
-    window.x11_window_id().is_none()
+    window.accepts_tab_collection()
         && window.parent().is_none()
         && !window.has_floating_override()
         && !window.is_constraint_floating()
