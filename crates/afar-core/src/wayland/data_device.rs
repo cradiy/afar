@@ -22,7 +22,7 @@ pub(super) struct DataDevice {
     primary: PrimarySelectionState,
     control: DataControlState,
     wlr_control: WlrDataControlState,
-    display: DisplayHandle,
+    pub(super) display: DisplayHandle,
     pub drag: Option<drag::Drag>,
     next_drag: u64,
     pub(super) toplevel_drag: Option<smithay::wayland::xdg_toplevel_drag::XdgToplevelDragManager>,
@@ -112,11 +112,11 @@ impl DataDeviceHandler for State {
     }
 
     fn allow_selection(&mut self, seat: &Seat<Self>, serial: Serial) -> bool {
-        if self.session_lock.active()
-            || seat != &self.seat
-            || self.input_activity != InputActivity::Enabled
-        {
+        if self.session_lock.active() || self.input_activity != InputActivity::Enabled {
             return false;
+        }
+        if seat != &self.seat {
+            return self.allow_agent_selection(seat, serial);
         }
         let Some(focus) = self.keyboard.current_focus().filter(|surface| {
             surface

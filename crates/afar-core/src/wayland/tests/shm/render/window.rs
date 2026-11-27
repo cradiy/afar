@@ -4,6 +4,7 @@ use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surfa
 use super::*;
 
 mod activation;
+mod agent_space;
 mod alpha_modifier;
 mod always_on_top;
 mod app_menu;

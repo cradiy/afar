@@ -1,0 +1,633 @@
+use std::{
+    collections::HashSet,
+    io::{Read, Write},
+    os::unix::net::UnixStream,
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use smithay::backend::input::{ButtonState, InputTime, KeyState};
+use smithay::input::keyboard::Keycode;
+use wayland_client::{
+    Connection, Dispatch, QueueHandle, event_created_child,
+    protocol::{
+        wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_output,
+        wl_registry, wl_seat,
+    },
+};
+
+use super::scene::{Canvas, solid};
+use super::*;
+
+#[derive(Default)]
+struct DataManagerOnly {
+    manager: Option<wl_data_device_manager::WlDataDeviceManager>,
+}
+type ClipboardRegistry = Arc<Mutex<DataManagerOnly>>;
+
+impl Dispatch<wl_registry::WlRegistry, ClipboardRegistry> for Probe {
+    fn event(
+        _: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        data: &ClipboardRegistry,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+            && interface == "wl_data_device_manager"
+        {
+            data.lock().unwrap().manager = Some(registry.bind(name, version.min(3), qh, ()));
+        }
+    }
+}
+
+#[derive(Default)]
+struct RegistrySnapshot {
+    interfaces: HashSet<String>,
+    seat_names: Vec<String>,
+    output_names: Vec<String>,
+}
+type AgentRegistry = Arc<Mutex<RegistrySnapshot>>;
+
+#[derive(Default)]
+struct SeatNameCollector(AgentRegistry);
+
+#[derive(Default)]
+struct OutputNameCollector(AgentRegistry);
+
+impl Dispatch<wl_registry::WlRegistry, AgentRegistry> for Probe {
+    fn event(
+        _: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        data: &AgentRegistry,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            data.lock().unwrap().interfaces.insert(interface.clone());
+            match interface.as_str() {
+                "wl_seat" => {
+                    let _seat: wl_seat::WlSeat =
+                        registry.bind(name, version.min(9), qh, SeatNameCollector(data.clone()));
+                }
+                "wl_output" => {
+                    let _output: wl_output::WlOutput =
+                        registry.bind(name, version.min(4), qh, OutputNameCollector(data.clone()));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, SeatNameCollector> for Probe {
+    fn event(
+        _: &mut Self,
+        _: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        data: &SeatNameCollector,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Name { name } = event {
+            data.0.lock().unwrap().seat_names.push(name);
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, OutputNameCollector> for Probe {
+    fn event(
+        _: &mut Self,
+        _: &wl_output::WlOutput,
+        event: wl_output::Event,
+        data: &OutputNameCollector,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Name { name } = event {
+            data.0.lock().unwrap().output_names.push(name);
+        }
+    }
+}
+
+#[derive(Default)]
+struct AgentDeviceState {
+    selection: Option<wl_data_offer::WlDataOffer>,
+}
+type AgentDeviceLog = Arc<Mutex<AgentDeviceState>>;
+
+#[derive(Default)]
+struct AgentOfferState {
+    mimes: Vec<String>,
+}
+type AgentOfferLog = Arc<Mutex<AgentOfferState>>;
+
+#[derive(Default)]
+struct AgentSourceState {
+    sends: Vec<(String, std::os::fd::OwnedFd)>,
+}
+type AgentSourceLog = Arc<Mutex<AgentSourceState>>;
+
+impl Dispatch<wl_data_device::WlDataDevice, AgentDeviceLog> for Probe {
+    fn event(
+        _: &mut Self,
+        _: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        data: &AgentDeviceLog,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_data_device::Event::Selection { id } = event {
+            data.lock().unwrap().selection = id;
+        }
+    }
+
+    event_created_child!(Probe, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, AgentOfferLog::default()),
+    ]);
+}
+
+impl Dispatch<wl_data_offer::WlDataOffer, AgentOfferLog> for Probe {
+    fn event(
+        _: &mut Self,
+        _: &wl_data_offer::WlDataOffer,
+        event: wl_data_offer::Event,
+        data: &AgentOfferLog,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_data_offer::Event::Offer { mime_type } = event {
+            data.lock().unwrap().mimes.push(mime_type);
+        }
+    }
+}
+
+impl Dispatch<wl_data_source::WlDataSource, AgentSourceLog> for Probe {
+    fn event(
+        _: &mut Self,
+        _: &wl_data_source::WlDataSource,
+        event: wl_data_source::Event,
+        data: &AgentSourceLog,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_data_source::Event::Send { mime_type, fd } = event {
+            data.lock().unwrap().sends.push((mime_type, fd));
+        }
+    }
+}
+
+fn connect_agent_socket(server: &mut WaylandServer, sock_path: &Path) -> TestClient {
+    let mut existing = HashSet::new();
+    server
+        .display
+        .handle()
+        .backend_handle()
+        .with_all_clients(|id| {
+            existing.insert(id);
+        });
+    let stream = UnixStream::connect(sock_path).unwrap();
+    server.accept_agent_space_clients().unwrap();
+    let mut new_id = None;
+    server
+        .display
+        .handle()
+        .backend_handle()
+        .with_all_clients(|id| {
+            if !existing.contains(&id) {
+                new_id = Some(id);
+            }
+        });
+    let id = new_id.expect("agent socket connection created a server client");
+    let data = Arc::downgrade(
+        &server
+            .display
+            .handle()
+            .backend_handle()
+            .get_client_data(id.clone())
+            .unwrap(),
+    );
+    let connection = Connection::from_socket(stream.try_clone().unwrap()).unwrap();
+    let queue = connection.new_event_queue();
+    connection.display().get_registry(&queue.handle(), ());
+    let mut client = TestClient {
+        connection,
+        queue,
+        probe: Probe::default(),
+        socket: stream,
+        id,
+        data,
+        server_socket: PathBuf::new(),
+    };
+    client.sync(server);
+    client
+}
+
+fn inspect_registry(client: &mut TestClient, server: &mut WaylandServer) -> AgentRegistry {
+    let snapshot = AgentRegistry::default();
+    client
+        .connection
+        .display()
+        .get_registry(&client.queue.handle(), snapshot.clone());
+    client.sync(server);
+    client.sync(server);
+    snapshot
+}
+
+fn clipboard_pair(
+    client: &mut TestClient,
+    server: &mut WaylandServer,
+) -> (
+    wl_data_device_manager::WlDataDeviceManager,
+    wl_data_device::WlDataDevice,
+    AgentDeviceLog,
+    wayland_client::protocol::wl_keyboard::WlKeyboard,
+    keyboard::Events,
+) {
+    let reg = ClipboardRegistry::default();
+    client
+        .connection
+        .display()
+        .get_registry(&client.queue.handle(), reg.clone());
+    client.sync(server);
+    let manager = reg.lock().unwrap().manager.clone().unwrap();
+    let log = AgentDeviceLog::default();
+    let device = manager.get_data_device(
+        client.probe.seat.as_ref().unwrap(),
+        &client.queue.handle(),
+        log.clone(),
+    );
+    let (keyboard, keys) = keyboard::bind(client, server);
+    (manager, device, log, keyboard, keys)
+}
+
+fn read_offer(
+    offer: &wl_data_offer::WlDataOffer,
+    mime: &str,
+    receiver: &mut TestClient,
+    sender: &mut TestClient,
+    source_log: &AgentSourceLog,
+    server: &mut WaylandServer,
+    payload: &[u8],
+) -> Vec<u8> {
+    let (mut reader, writer) = UnixStream::pair().unwrap();
+    reader
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    offer.receive(mime.into(), writer.as_fd());
+    drop(writer);
+    receiver.sync(server);
+    sender.sync(server);
+    let (requested, fd) = source_log.lock().unwrap().sends.pop().unwrap();
+    assert_eq!(requested, mime);
+    let mut pipe = File::from(fd);
+    pipe.write_all(payload).unwrap();
+    drop(pipe);
+    let mut actual = Vec::new();
+    reader.read_to_end(&mut actual).unwrap();
+    actual
+}
+
+fn setup_server() -> WaylandServer {
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            size: (120, 80).into(),
+            location: (0, 0).into(),
+            scale: 1.0,
+            transform: Transform::Normal,
+            refresh_millihertz: 60_000,
+        },
+    );
+    server
+}
+
+#[test]
+fn socket_birth_attribution_isolates_registries_and_outputs_per_agent_space() {
+    let mut server = setup_server();
+    let agent_a = server.create_agent_space_with_output("agent-a", (120, 80).into(), 1.0);
+    let agent_b = server.create_agent_space_with_output("agent-b", (120, 80).into(), 1.0);
+    let dir = tempfile::tempdir().unwrap();
+    let sock_a = dir.path().join("agent-a.sock");
+    let sock_b = dir.path().join("agent-b.sock");
+    server
+        .bind_agent_space_socket(agent_a, sock_a.clone())
+        .unwrap();
+    server
+        .bind_agent_space_socket(agent_b, sock_b.clone())
+        .unwrap();
+
+    let mut client_a = connect_agent_socket(&mut server, &sock_a);
+    let mut client_b = connect_agent_socket(&mut server, &sock_b);
+
+    let win_a = Native::new(&client_a);
+    let buf_a = solid(&client_a, (30, 30), 0xff0000ff);
+    win_a.map(&mut client_a, &mut server, &buf_a);
+    let id_a = win_a.id(&server, &client_a);
+
+    let win_b = Native::new(&client_b);
+    let buf_b = solid(&client_b, (30, 30), 0xff00ff00);
+    win_b.map(&mut client_b, &mut server, &buf_b);
+    let id_b = win_b.id(&server, &client_b);
+
+    assert_eq!(server.window(&id_a).unwrap().space(), agent_a);
+    assert_eq!(
+        server.window(&id_a).unwrap().output.as_ref().map(|o| o.downgrade()),
+        server.agent_space_output(agent_a)
+    );
+    assert_eq!(server.window(&id_b).unwrap().space(), agent_b);
+    assert_eq!(
+        server.window(&id_b).unwrap().output.as_ref().map(|o| o.downgrade()),
+        server.agent_space_output(agent_b)
+    );
+
+    let mut desktop_probe = TestClient::connect(&mut server);
+    let mut probe_a = connect_agent_socket(&mut server, &sock_a);
+    let mut probe_b = connect_agent_socket(&mut server, &sock_b);
+    let desktop_reg = inspect_registry(&mut desktop_probe, &mut server);
+    let reg_a = inspect_registry(&mut probe_a, &mut server);
+    let reg_b = inspect_registry(&mut probe_b, &mut server);
+
+    {
+        let desktop_snap = desktop_reg.lock().unwrap();
+        assert_eq!(desktop_snap.seat_names, vec!["afar-seat0"]);
+        assert_eq!(desktop_snap.output_names, vec!["afar-nested-0"]);
+        assert!(
+            desktop_snap
+                .interfaces
+                .contains("zwlr_data_control_manager_v1")
+        );
+        assert!(
+            desktop_snap
+                .interfaces
+                .contains("wp_security_context_manager_v1")
+        );
+        assert!(desktop_snap.interfaces.contains("zwlr_layer_shell_v1"));
+    }
+
+    let expected_seat_a = format!("afar-agent-seat-{}", agent_a.raw());
+    let expected_output_a = format!("afar-agent-output-{}", agent_a.raw());
+    let expected_seat_b = format!("afar-agent-seat-{}", agent_b.raw());
+    let expected_output_b = format!("afar-agent-output-{}", agent_b.raw());
+
+    for (reg, seat_name, output_name) in [
+        (&reg_a, &expected_seat_a, &expected_output_a),
+        (&reg_b, &expected_seat_b, &expected_output_b),
+    ] {
+        let snap = reg.lock().unwrap();
+        assert_eq!(snap.seat_names, vec![seat_name.clone()]);
+        assert_eq!(snap.output_names, vec![output_name.clone()]);
+        assert!(!snap.interfaces.contains("zwlr_data_control_manager_v1"));
+        assert!(!snap.interfaces.contains("ext_session_lock_manager_v1"));
+        assert!(!snap.interfaces.contains("zwlr_layer_shell_v1"));
+        assert!(!snap.interfaces.contains("wp_security_context_manager_v1"));
+    }
+}
+
+#[test]
+fn agent_space_renders_offscreen_and_routes_input_and_frames_without_disturbing_desktop() {
+    let mut canvas = Canvas::new((120, 80), (0, 0), 1.0);
+    let mut agent_canvas = Canvas::new((120, 80), (0, 0), 1.0);
+    let mut server = setup_server();
+    let desktop_output = server.output_identity().unwrap();
+    let agent = server.create_agent_space_with_output("agent-render", (120, 80).into(), 1.0);
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("agent.sock");
+    server.bind_agent_space_socket(agent, sock.clone()).unwrap();
+
+    let mut desktop = TestClient::connect(&mut server);
+    let (_, desktop_ptr_events) = pointer::bind(&mut desktop, &mut server);
+    let (_, desktop_kbd_events) = keyboard::bind(&mut desktop, &mut server);
+    let desktop_win = Native::new(&desktop);
+    let red_buf = solid(&desktop, (40, 40), 0xffff0000);
+    desktop_win.map(&mut desktop, &mut server, &red_buf);
+    let desktop_id = desktop_win.id(&server, &desktop);
+    assert!(server.place_window(&desktop_id, (10, 10).into()));
+    assert!(server.set_keyboard_focus(Some(&desktop_id)));
+    server.pointer_motion((20.0, 20.0).into(), InputTime::from_millis(10));
+    desktop.sync(&mut server);
+    let _ = pointer::take(&desktop_ptr_events);
+    let _ = keyboard::take(&desktop_kbd_events);
+
+    let mut agent_client = connect_agent_socket(&mut server, &sock);
+    let (_, agent_ptr_events) = pointer::bind(&mut agent_client, &mut server);
+    let (_, agent_kbd_events) = keyboard::bind(&mut agent_client, &mut server);
+    let agent_win = Native::new(&agent_client);
+    let blue_buf = solid(&agent_client, (40, 40), 0xff0000ff);
+    agent_win.map(&mut agent_client, &mut server, &blue_buf);
+    let agent_id = agent_win.id(&server, &agent_client);
+    assert!(server.place_window(&agent_id, (10, 10).into()));
+    agent_client.sync(&mut server);
+    let _ = pointer::take(&agent_ptr_events);
+    let _ = keyboard::take(&agent_kbd_events);
+
+    // Inject pointer + keyboard events strictly into the Agent space.
+    assert!(server.agent_space_pointer_motion(agent, (25.0, 25.0).into(), InputTime::from_millis(20)));
+    assert!(server.agent_space_pointer_button(
+        agent,
+        0x110,
+        ButtonState::Pressed,
+        InputTime::from_millis(21),
+    ));
+    assert!(server.agent_space_pointer_button(
+        agent,
+        0x110,
+        ButtonState::Released,
+        InputTime::from_millis(22),
+    ));
+    assert!(server.agent_space_keyboard_key(
+        agent,
+        Keycode::new(38),
+        KeyState::Pressed,
+        InputTime::from_millis(23),
+    ));
+    assert!(server.agent_space_keyboard_key(
+        agent,
+        Keycode::new(38),
+        KeyState::Released,
+        InputTime::from_millis(24),
+    ));
+    agent_client.sync(&mut server);
+    desktop.sync(&mut server);
+
+    assert_eq!(server.agent_space_keyboard_focus(agent), Some(&agent_id));
+    assert_eq!(server.keyboard_focus(), Some(&desktop_id));
+
+    let agent_ptr = pointer::take(&agent_ptr_events);
+    assert!(agent_ptr.iter().any(|e| matches!(e, pointer::Event::Enter(..))));
+    assert!(agent_ptr.iter().any(|e| matches!(
+        e,
+        pointer::Event::Button(0x110, wayland_client::protocol::wl_pointer::ButtonState::Pressed, _)
+    )));
+    let agent_kbd = keyboard::take(&agent_kbd_events);
+    assert!(agent_kbd.iter().any(|e| matches!(e, keyboard::Event::Enter(..))));
+    assert!(agent_kbd.iter().any(|e| matches!(
+        e,
+        keyboard::Event::Key(30, wayland_client::protocol::wl_keyboard::KeyState::Pressed, _, _)
+    )));
+
+    // Desktop client saw zero leaked input events.
+    assert!(pointer::take(&desktop_ptr_events).is_empty());
+    assert!(keyboard::take(&desktop_kbd_events).is_empty());
+
+    // Desktop canvas shows only RED; offscreen agent canvas shows only BLUE.
+    let (desktop_pixels, _, _) = canvas.render_on(&server, Some(&desktop_output));
+    assert!(desktop_pixels.contains(&0xffff0000));
+    assert!(!desktop_pixels.contains(&0xff0000ff));
+
+    let (agent_pixels, damaged) = agent_canvas.draw_agent_space(&server, agent);
+    assert!(damaged);
+    assert!(agent_pixels.contains(&0xff0000ff));
+    assert!(!agent_pixels.contains(&0xffff0000));
+
+    // On-demand frame callback advances the agent window without touching desktop output.
+    let frame_done = Arc::new(AtomicBool::new(false));
+    agent_win
+        .surface
+        .frame(&agent_client.queue.handle(), frame_done.clone());
+    agent_win.surface.commit();
+    agent_client.sync(&mut server);
+    assert!(!frame_done.load(Ordering::Relaxed));
+    assert!(server.send_agent_space_frame_callbacks(agent, Duration::from_millis(16)) >= 1);
+    agent_client.sync(&mut server);
+    assert!(frame_done.load(Ordering::Relaxed));
+}
+
+#[test]
+fn agent_space_clipboard_and_teardown_are_isolated_from_desktop() {
+    let mut server = setup_server();
+    let agent = server.create_agent_space_with_output("agent-clip", (120, 80).into(), 1.0);
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("agent-clip.sock");
+    server.bind_agent_space_socket(agent, sock.clone()).unwrap();
+
+    let mut d1 = TestClient::connect(&mut server);
+    let mut d2 = TestClient::connect(&mut server);
+    let (d1_mgr, d1_dev, _, _d1_kbd, d1_keys) = clipboard_pair(&mut d1, &mut server);
+    let (_d2_mgr, _d2_dev, d2_log, _d2_kbd, _d2_keys) = clipboard_pair(&mut d2, &mut server);
+
+    let d1_win = Native::new(&d1);
+    let d1_buf = solid(&d1, (20, 20), 0xffff0000);
+    d1_win.map(&mut d1, &mut server, &d1_buf);
+    let d1_id = d1_win.id(&server, &d1);
+    assert!(server.place_window(&d1_id, (0, 0).into()));
+
+    let d2_win = Native::new(&d2);
+    let d2_buf = solid(&d2, (20, 20), 0xff00ff00);
+    d2_win.map(&mut d2, &mut server, &d2_buf);
+    let d2_id = d2_win.id(&server, &d2);
+    assert!(server.place_window(&d2_id, (30, 0).into()));
+
+    let mut a1 = connect_agent_socket(&mut server, &sock);
+    let mut a2 = connect_agent_socket(&mut server, &sock);
+    let (a1_mgr, a1_dev, _, _a1_kbd, a1_keys) = clipboard_pair(&mut a1, &mut server);
+    let (_a2_mgr, _a2_dev, a2_log, _a2_kbd, _a2_keys) = clipboard_pair(&mut a2, &mut server);
+
+    let a1_win = Native::new(&a1);
+    let a1_buf = solid(&a1, (20, 20), 0xff0000ff);
+    a1_win.map(&mut a1, &mut server, &a1_buf);
+    let a1_id = a1_win.id(&server, &a1);
+    assert!(server.place_window(&a1_id, (0, 0).into()));
+
+    let a2_win = Native::new(&a2);
+    let a2_buf = solid(&a2, (20, 20), 0xffffff00);
+    a2_win.map(&mut a2, &mut server, &a2_buf);
+    let a2_id = a2_win.id(&server, &a2);
+    assert!(server.place_window(&a2_id, (30, 0).into()));
+
+    // Desktop selection by d1.
+    assert!(server.set_keyboard_focus(Some(&d1_id)));
+    d1.sync(&mut server);
+    let d1_serial = d1_keys
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            keyboard::Event::Enter(_, _, serial) => Some(*serial),
+            _ => None,
+        })
+        .unwrap();
+    let d_src_log = AgentSourceLog::default();
+    let d_src = d1_mgr.create_data_source(&d1.queue.handle(), d_src_log.clone());
+    d_src.offer("text/plain".into());
+    d1_dev.set_selection(Some(&d_src), d1_serial);
+    d1.sync(&mut server);
+
+    // Agent selection by a1.
+    assert!(server.agent_space_focus_window(agent, Some(&a1_id)));
+    a1.sync(&mut server);
+    let a1_serial = a1_keys
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            keyboard::Event::Enter(_, _, serial) => Some(*serial),
+            _ => None,
+        })
+        .unwrap();
+    let a_src_log = AgentSourceLog::default();
+    let a_src = a1_mgr.create_data_source(&a1.queue.handle(), a_src_log.clone());
+    a_src.offer("text/plain".into());
+    a1_dev.set_selection(Some(&a_src), a1_serial);
+    a1.sync(&mut server);
+
+    // Desktop client d2 receives only human-secret.
+    assert!(server.set_keyboard_focus(Some(&d2_id)));
+    d2.sync(&mut server);
+    let d2_offer = d2_log.lock().unwrap().selection.clone().unwrap();
+    let d2_bytes = read_offer(
+        &d2_offer,
+        "text/plain",
+        &mut d2,
+        &mut d1,
+        &d_src_log,
+        &mut server,
+        b"human-secret",
+    );
+    assert_eq!(d2_bytes, b"human-secret");
+
+    // Agent client a2 receives only agent-secret.
+    assert!(server.agent_space_focus_window(agent, Some(&a2_id)));
+    a2.sync(&mut server);
+    let a2_offer = a2_log.lock().unwrap().selection.clone().unwrap();
+    let a2_bytes = read_offer(
+        &a2_offer,
+        "text/plain",
+        &mut a2,
+        &mut a1,
+        &a_src_log,
+        &mut server,
+        b"agent-secret",
+    );
+    assert_eq!(a2_bytes, b"agent-secret");
+
+    // Clean teardown removes the socket, disconnects agent clients, and preserves desktop state.
+    let a1_data = a1.data.clone();
+    let a2_data = a2.data.clone();
+    assert!(server.destroy_agent_space(agent));
+    assert!(!sock.exists());
+    assert!(a1_data.upgrade().is_none());
+    assert!(a2_data.upgrade().is_none());
+    assert!(server.space(agent).is_none());
+    assert_eq!(server.keyboard_focus(), Some(&d2_id));
+    assert!(server.window(&d2_id).is_some());
+}

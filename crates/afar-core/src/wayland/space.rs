@@ -1,4 +1,8 @@
-use smithay::{backend::input::InputTime, output::WeakOutput};
+use smithay::{
+    backend::input::InputTime,
+    output::WeakOutput,
+    utils::{Physical, Size},
+};
 
 use super::{State, WaylandServer, Window, WindowId, WindowMapping, scene::window_in_branch};
 
@@ -74,6 +78,14 @@ impl Spaces {
 
     pub(super) fn is_agent(&self, id: SpaceId) -> bool {
         self.kind(id) == Some(SpaceKind::Agent)
+    }
+
+    pub(super) fn first_interactive(&self) -> Option<SpaceId> {
+        self.spaces
+            .iter()
+            .filter(|space| space.kind == SpaceKind::Interactive)
+            .min_by_key(|space| space.slot.unwrap_or(u32::MAX))
+            .map(|space| space.id)
     }
 
     fn get(&self, id: SpaceId) -> Option<&Space> {
@@ -212,7 +224,24 @@ impl WaylandServer {
     }
 
     pub fn create_agent_space(&mut self, name: impl Into<String>) -> SpaceId {
-        self.state.spaces.create_agent(name)
+        self.create_agent_space_with_output(name, (1280, 720).into(), 1.0)
+    }
+
+    pub fn create_agent_space_with_output(
+        &mut self,
+        name: impl Into<String>,
+        size: Size<i32, Physical>,
+        scale: f64,
+    ) -> SpaceId {
+        let id = self.state.spaces.create_agent(name);
+        self.state.agent_spaces.create_runtime(
+            &mut self.state.seats,
+            id,
+            size,
+            scale,
+            self.state.keyboard_repeat,
+        );
+        id
     }
 
     pub fn remove_empty_space(&mut self, id: SpaceId) -> bool {
@@ -221,7 +250,13 @@ impl WaylandServer {
             .windows
             .values()
             .any(|window| window.mapped && window.space == id);
-        self.state.spaces.remove_empty(id, has_windows)
+        if has_windows || id == self.state.spaces.active() {
+            return false;
+        }
+        if self.state.spaces.is_agent(id) {
+            return self.destroy_agent_space(id);
+        }
+        self.state.spaces.remove_empty(id, false)
     }
 
     pub fn switch_space(&mut self, target: SpaceId) -> bool {
@@ -267,13 +302,38 @@ impl State {
             .windows
             .values()
             .filter(|window| window_in_branch(&self.windows, &window.id, root))
-            .map(|window| window.id.surface.clone())
+            .map(|window| (window.id.clone(), window.space, window.surface().clone()))
             .collect();
-        for surface in surfaces {
-            if let Some(window) = self.windows.get_mut(&surface) {
+        let target_is_agent = self.spaces.is_agent(target);
+        let agent_output = target_is_agent
+            .then(|| self.agent_spaces.output(target))
+            .flatten();
+        let desktop_output = (!target_is_agent)
+            .then(|| self.outputs.focused().map(|output| output.output.clone()))
+            .flatten();
+        for (id, old_space, surface) in surfaces {
+            if old_space != target && self.spaces.is_agent(old_space) {
+                self.agent_spaces.retire_window(old_space, &id, &surface);
+            }
+            if let Some(window) = self.windows.get_mut(&id.surface) {
                 window.space = target;
                 window.motion = None;
+                if window.mapped {
+                    window.output = if target_is_agent {
+                        agent_output.clone()
+                    } else {
+                        desktop_output.clone()
+                    };
+                }
             }
+            if let Some(out) = agent_output.as_ref().filter(|_| target_is_agent) {
+                out.enter(&surface);
+            }
+        }
+        if !target_is_agent
+            && let Some(surface) = self.surfaces.get(root).cloned()
+        {
+            self.refresh_output_tree(&surface);
         }
     }
 

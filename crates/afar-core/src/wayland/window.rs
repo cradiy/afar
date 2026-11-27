@@ -355,7 +355,10 @@ impl State {
             .windows
             .get(&native.wl_surface().id())
             .and_then(|window| {
-                let mut area = self.window_output(window)?.work_area.size;
+                let mut area = self
+                    .window_output(window)
+                    .map(|output| output.work_area.size)
+                    .or_else(|| self.agent_spaces.work_area(window.space))?;
                 area.h = area.h.saturating_sub(window.titlebar_height).max(1);
                 Some(area)
             })
@@ -406,9 +409,12 @@ impl State {
         self.retire_foreign_toplevel(surface);
         if let Some(window) = self.windows.get(surface) {
             let owner = window.id.clone();
+            let space = window.space;
+            let surf = window.surface().clone();
             self.forget_tracked_session_window(&owner);
             self.activation.forget_target(&owner);
             self.dismiss_root_popups(&owner.surface);
+            self.agent_spaces.retire_window(space, &owner, &surf);
         }
         self.clear_output_tree(surface);
         if self
@@ -511,13 +517,17 @@ impl State {
                         self.spaces.active()
                     }
                 });
-            let output = window
-                .parent
-                .as_ref()
-                .and_then(|parent| self.window(parent))
-                .and_then(|parent| parent.output.clone())
-                .or_else(|| self.restored_window_output(&window.id))
-                .or_else(|| self.outputs.focused().map(|output| output.output.clone()));
+            let output = if self.spaces.is_agent(space) {
+                self.agent_spaces.output(space)
+            } else {
+                window
+                    .parent
+                    .as_ref()
+                    .and_then(|parent| self.window(parent))
+                    .and_then(|parent| parent.output.clone())
+                    .or_else(|| self.restored_window_output(&window.id))
+                    .or_else(|| self.outputs.focused().map(|output| output.output.clone()))
+            };
             Some((space, output))
         } else {
             None
@@ -546,7 +556,12 @@ impl State {
             if window.mapped {
                 let (space, output) = assignment.expect("mapped assignment prepared");
                 window.space = space;
-                window.output = output;
+                window.output = output.clone();
+                if self.spaces.is_agent(space)
+                    && let Some(out) = &output
+                {
+                    out.enter(surface);
+                }
                 if window.x11().is_some() {
                     window.floating.natural_size = window.geometry().map(|geometry| geometry.size);
                 }
@@ -557,8 +572,13 @@ impl State {
                 window.mapping_order = self.mapping_sequence;
                 self.mapped_order.push(window.id.clone());
             } else {
+                let space = window.space;
+                let id = window.id.clone();
                 window.output = None;
-                self.mapped_order.retain(|id| id != &window.id);
+                self.mapped_order.retain(|item| item != &id);
+                if self.spaces.is_agent(space) {
+                    self.agent_spaces.retire_window(space, &id, surface);
+                }
             }
         }
         // A null-buffer unmap is not the fresh initial commit of a remap.
@@ -645,6 +665,11 @@ impl XdgShellHandler for State {
     }
 
     fn new_toplevel(&mut self, native: ToplevelSurface) {
+        let client_space = native
+            .wl_surface()
+            .client()
+            .and_then(|client| super::ClientState::space(&client))
+            .filter(|&space| self.spaces.is_agent(space));
         let id = WindowId {
             surface: native.wl_surface().id(),
             role: WindowRole::Native(native.xdg_toplevel().id()),
@@ -654,7 +679,7 @@ impl XdgShellHandler for State {
             Window {
                 id,
                 protocol: WindowProtocol::Native(native),
-                space: self.spaces.active(),
+                space: client_space.unwrap_or_else(|| self.spaces.active()),
                 mapped: false,
                 mapping_order: 0,
                 parent: None,

@@ -341,6 +341,11 @@ impl Window {
     }
 }
 
+type ScenePrograms<R> = (
+    Option<<R as AppearanceRenderer>::Programs>,
+    Option<<R as AppearanceRenderer>::BlurPrograms>,
+);
+
 impl WaylandServer {
     /// Placed windows in the front-to-back activation order.
     pub fn stacked_windows(&self) -> impl DoubleEndedIterator<Item = &Window> + ExactSizeIterator {
@@ -425,59 +430,27 @@ impl WaylandServer {
                 .outputs
                 .get(identity)
                 .expect("render target is a registered output")
+                .configuration
         });
-        let mut elements = Vec::new();
-        let style = self.state.appearance;
-        let focus_ring = !self.state.client_window_decorations
-            && style.focus_width > 0
-            && style.focus_color[3] > 0.;
         let overlays_visible = !self.session_locked()
             && (self.state.switcher.visible_on(output)
                 || self.state.overview.visible_on(output)
                 || self.state.snap_overlay.visible_on(output));
-        let has_genie = !self.state.closing.is_empty()
-            || self.state.windows.values().any(Window::has_genie_opening);
-        let programs = if style.corner_radius > 0
-            || focus_ring
-            || self.state.shadow.enabled
-            || self.state.bell.active()
-            || overlays_visible
-            || !self.state.tabs.is_empty()
-            || has_genie
-        {
-            Some(renderer.appearance_programs()?)
-        } else {
-            None
-        };
+        let (programs, blur_programs) = self.scene_programs(renderer, overlays_visible)?;
+        let mut elements = Vec::new();
         if let Some(ring) =
             self.state
                 .bell_element::<R>(None, programs.as_ref(), output_origin, scale, output)
         {
             elements.push(SceneElement::Ring(ring));
         }
-        let blur_programs = if self
-            .state
-            .background
-            .as_ref()
-            .is_some_and(super::background::Background::available)
-            && !self.session_locked()
-        {
-            renderer.blur_programs()?
-        } else {
-            None
-        };
-        let output_bounds = target.map(|output| {
+        let output_bounds = target.map(|config| {
             Rectangle::new(
-                (output.configuration.location - output_origin)
+                (config.location - output_origin)
                     .to_f64()
                     .to_physical(scale)
                     .to_i32_round(),
-                output
-                    .configuration
-                    .bounds()
-                    .size
-                    .to_physical(scale)
-                    .to_i32_round(),
+                config.bounds().size.to_physical(scale).to_i32_round(),
             )
         });
         let geometry = super::overlay::OverlayGeometry {
@@ -506,7 +479,101 @@ impl WaylandServer {
             programs.as_ref(),
             blur_programs.as_ref(),
         )?);
-        let result = self.state.visit_scene_with_cursor(output, cursor, |node| {
+        self.render_windows_elements(
+            renderer,
+            target,
+            output,
+            output_origin,
+            scale,
+            self.keyboard_focus().cloned(),
+            programs,
+            blur_programs,
+            elements,
+            switcher,
+            |visit| self.state.visit_scene_with_cursor(output, cursor, visit),
+        )
+    }
+
+    pub(super) fn scene_programs<R: AppearanceRenderer>(
+        &self,
+        renderer: &mut R,
+        overlays_visible: bool,
+    ) -> Result<ScenePrograms<R>, R::Error>
+    where
+        R::TextureId: Send + Clone + 'static,
+    {
+        let style = self.state.appearance;
+        let focus_ring = !self.state.client_window_decorations
+            && style.focus_width > 0
+            && style.focus_color[3] > 0.;
+        let has_genie = !self.state.closing.is_empty()
+            || self.state.windows.values().any(Window::has_genie_opening);
+        let programs = if style.corner_radius > 0
+            || focus_ring
+            || self.state.shadow.enabled
+            || self.state.bell.active()
+            || overlays_visible
+            || !self.state.tabs.is_empty()
+            || has_genie
+        {
+            Some(renderer.appearance_programs()?)
+        } else {
+            None
+        };
+        let blur_programs = if self
+            .state
+            .background
+            .as_ref()
+            .is_some_and(super::background::Background::available)
+            && !self.session_locked()
+        {
+            renderer.blur_programs()?
+        } else {
+            None
+        };
+        Ok((programs, blur_programs))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_windows_elements<R>(
+        &self,
+        renderer: &mut R,
+        target: Option<super::OutputConfiguration>,
+        output_identity: Option<&WeakOutput>,
+        output_origin: Point<i32, Logical>,
+        scale: Scale<f64>,
+        focused_window: Option<WindowId>,
+        programs: Option<R::Programs>,
+        blur_programs: Option<R::BlurPrograms>,
+        mut elements: Vec<SceneElement<R>>,
+        mut switcher: Vec<SceneElement<R>>,
+        visit_scene: impl FnOnce(
+            &mut dyn FnMut(SceneNode<'_>) -> ControlFlow<Result<(), R::Error>>,
+        ) -> ControlFlow<Result<(), R::Error>>,
+    ) -> Result<Vec<SceneElement<R>>, R::Error>
+    where
+        R: AppearanceRenderer,
+        R::TextureId: Send + Clone + 'static,
+    {
+        let style = self.state.appearance;
+        let focus_ring = !self.state.client_window_decorations
+            && style.focus_width > 0
+            && style.focus_color[3] > 0.;
+        let output_bounds = target.map(|config| {
+            Rectangle::new(
+                (config.location - output_origin)
+                    .to_f64()
+                    .to_physical(scale)
+                    .to_i32_round(),
+                config.bounds().size.to_physical(scale).to_i32_round(),
+            )
+        });
+        let geometry = super::overlay::OverlayGeometry {
+            origin: output_origin,
+            scale,
+            output: output_bounds,
+        };
+        let mut visit = |node: SceneNode<'_>| -> ControlFlow<Result<(), R::Error>> {
             if !matches!(node, SceneNode::Tree { cursor: true, .. }) {
                 elements.append(&mut switcher);
             }
@@ -561,7 +628,7 @@ impl WaylandServer {
                             programs.as_ref(),
                             output_origin,
                             scale,
-                            output,
+                            output_identity,
                         )
                     {
                         elements.push(SceneElement::Ring(ring));
@@ -597,23 +664,18 @@ impl WaylandServer {
                         .map(|rect| Shape::new(rect, style.corner_radius, output_origin, scale));
                     let physical_scale: Scale<f64> =
                         (scale.x * resize.x, scale.y * resize.y).into();
-                    let tree_output = target.or_else(|| {
+                    let tree_config = target.or_else(|| {
                         self.state
                             .surface_owner(surface)
-                            .and_then(|owner| self.state.scene_owner_output(&owner))
+                            .and_then(|owner| self.state.scene_owner_configuration(&owner))
                     });
-                    let output = tree_output.map(|output| {
+                    let output = tree_config.map(|config| {
                         Rectangle::new(
-                            (output.configuration.location - output_origin)
+                            (config.location - output_origin)
                                 .to_f64()
                                 .to_physical(scale)
                                 .to_i32_round(),
-                            output
-                                .configuration
-                                .bounds()
-                                .size
-                                .to_physical(scale)
-                                .to_i32_round(),
+                            config.bounds().size.to_physical(scale).to_i32_round(),
                         )
                     });
                     let animated_layer = layer.and_then(|id| self.state.layer(id)).filter(|ls| {
@@ -808,15 +870,15 @@ impl WaylandServer {
                         }
                     }
                     if let Some(rect) = rect {
-                        let output_phys = tree_output.map(|output| {
-                            let bounds = output.configuration.bounds();
+                        let output_phys = tree_config.map(|config| {
+                            let bounds = config.bounds();
                             Rectangle::new(
                                 (bounds.loc - output_origin.to_f64()).to_physical(scale),
                                 bounds.size.to_physical(scale),
                             )
                         });
                         let window_shape = Shape::new(rect, style.corner_radius, output_origin, scale);
-                        if window == self.keyboard_focus() && focus_ring {
+                        if window.is_some() && window == focused_window.as_ref() && focus_ring {
                             let mut ring_style = style;
                             for channel in &mut ring_style.focus_color {
                                 *channel *= opacity;
@@ -845,7 +907,7 @@ impl WaylandServer {
                                     .content_geometry()
                                     .is_some_and(|g| g.loc.x > 0 || g.loc.y > 0);
                             if !has_csd_margin {
-                                let focused = window == self.keyboard_focus();
+                                let focused = window.is_some() && window == focused_window.as_ref();
                                 let (blur, mut color) = if focused {
                                     (shadow_cfg.radius, shadow_cfg.color)
                                 } else {
@@ -901,15 +963,15 @@ impl WaylandServer {
                         .into(),
                     );
                     if occludes_output
-                        && target
-                            .is_some_and(|target| area.contains_rect(target.configuration.bounds()))
+                        && target.is_some_and(|config| area.contains_rect(config.bounds()))
                     {
                         return ControlFlow::Break(Ok(()));
                     }
                 }
             }
             ControlFlow::Continue(())
-        });
+        };
+        let result = visit_scene(&mut visit);
         if let ControlFlow::Break(result) = result {
             result?;
         }
@@ -1065,7 +1127,20 @@ impl State {
             .map(|output| output.output.downgrade());
         let mut hovered = None;
         let hit = self.visit_scene(output.as_ref(), |node| {
-            match node {
+            self.hit_test_tree(node, point, excluded, track_tab_hover, &mut hovered)
+        });
+        (hit.break_value().flatten(), hovered)
+    }
+
+    pub(super) fn hit_test_tree(
+        &self,
+        node: SceneNode<'_>,
+        point: Point<f64, Logical>,
+        excluded: Option<&WindowId>,
+        track_tab_hover: bool,
+        hovered: &mut Option<(WindowId, Option<usize>)>,
+    ) -> ControlFlow<Option<SceneHit>> {
+        match node {
                 SceneNode::Tree {
                     surface,
                     origin,
@@ -1149,8 +1224,6 @@ impl State {
                 _ => (),
             }
             ControlFlow::Continue(())
-        });
-        (hit.break_value().flatten(), hovered)
     }
 
     pub(super) fn visit_scene<B>(
@@ -1366,6 +1439,15 @@ impl State {
     fn visit_windows<B>(
         &self,
         output: Option<&WeakOutput>,
+        visit: impl FnMut(SceneNode<'_>) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
+        self.visit_windows_in_space(self.spaces.active(), output, visit)
+    }
+
+    pub(super) fn visit_windows_in_space<B>(
+        &self,
+        space: super::SpaceId,
+        output: Option<&WeakOutput>,
         mut visit: impl FnMut(SceneNode<'_>) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
         for window in self.scene_windows(output) {
@@ -1381,7 +1463,7 @@ impl State {
                 visit(SceneNode::Closing(closing))?;
             }
             if window.is_minimized()
-                || !self.window_space_visible(window, output)
+                || window.space != space
                 || self.tab_hidden(window)
                 || (window.output.is_none() && !self.outputs.is_empty())
                 || output.is_some_and(|identity| {

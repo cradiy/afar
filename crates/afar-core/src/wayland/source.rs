@@ -142,6 +142,7 @@ impl EventSource for WaylandSource {
         let server = &mut self.server;
         self.readiness.process_events(readiness, token, |_, _| {
             server.accept_security_context_clients()?;
+            server.accept_agent_space_clients()?;
             let dispatched = server.display.dispatch_clients(&mut server.state)?;
             server.drive_xwayland()?;
             server.resolve_acquires()?;

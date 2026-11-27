@@ -45,6 +45,7 @@ use smithay::{
 };
 
 mod activation;
+mod agent_space;
 mod always_on_top;
 mod app_menu;
 pub mod background;
@@ -270,8 +271,14 @@ impl WaylandServer {
         transport
             .watch(security_context.as_fd())
             .map_err(InitError::Io)?;
+        let agent_spaces =
+            agent_space::AgentSpaces::new(&display.handle()).map_err(InitError::Io)?;
+        transport
+            .watch(agent_spaces.as_fd())
+            .map_err(InitError::Io)?;
         let mut seats = SeatState::new();
-        let mut seat = seats.new_wl_seat(&display.handle(), "afar-seat0");
+        let mut seat =
+            seats.new_wl_seat_with_filter(&display.handle(), "afar-seat0", ClientState::is_desktop);
         let pointer = seat.add_pointer();
         let keyboard = seat
             .add_keyboard(keymap, 600, 25)
@@ -367,6 +374,7 @@ impl WaylandServer {
             cursor_output_dirty: false,
             surfaces: HashMap::new(),
             spaces: space::Spaces::new(),
+            agent_spaces,
             windows: HashMap::new(),
             mapping_sequence: 0,
             app_menu_sequence: 0,
@@ -437,13 +445,22 @@ impl WaylandServer {
 
     /// Takes ownership of an already accepted client connection.
     pub fn insert_client(&mut self, stream: UnixStream) -> io::Result<Client> {
-        self.insert_client_in_context(stream, None)
+        self.insert_client_with_state(stream, None, None)
     }
 
     fn insert_client_in_context(
         &mut self,
         stream: UnixStream,
         security_context: Option<Arc<smithay::wayland::security_context::SecurityContext>>,
+    ) -> io::Result<Client> {
+        self.insert_client_with_state(stream, security_context, None)
+    }
+
+    fn insert_client_with_state(
+        &mut self,
+        stream: UnixStream,
+        security_context: Option<Arc<smithay::wayland::security_context::SecurityContext>>,
+        space: Option<space::SpaceId>,
     ) -> io::Result<Client> {
         if !self.accepting_clients {
             return Err(io::Error::new(
@@ -457,6 +474,7 @@ impl WaylandServer {
             Arc::new(ClientState {
                 compositor: CompositorClientState::default(),
                 security_context,
+                space,
                 disconnected_clients: self.disconnected_clients.clone(),
             }),
         )?;
@@ -467,6 +485,7 @@ impl WaylandServer {
     /// Dispatches readable requests and disconnects, then flushes outgoing events.
     pub fn dispatch(&mut self) -> io::Result<usize> {
         self.accept_security_context_clients()?;
+        self.accept_agent_space_clients()?;
         let dispatched = self.display.dispatch_clients(&mut self.state)?;
         self.flush()?;
         Ok(dispatched)
@@ -541,6 +560,11 @@ impl WaylandServer {
         // Generic unregisters the descriptor before the socket removes its paths.
         self.listener.take();
         self.state.security_context.stop(&self.transport)?;
+        self.state.agent_spaces.stop(&self.transport)?;
+        let spaces: Vec<_> = self.state.agent_spaces.runtimes.keys().copied().collect();
+        for space in spaces {
+            self.destroy_agent_space(space);
+        }
         let backend = self.display.handle().backend_handle();
         let mut clients = Vec::new();
         backend.with_all_clients(|id| clients.push(id));
@@ -586,6 +610,7 @@ impl WaylandServer {
         }
         if !disconnected.is_empty() {
             self.state.icons.retire(&disconnected);
+            self.state.agent_spaces.retire_clients(&disconnected);
             self.retire_output_clients(&disconnected);
         }
         self.resolve_acquires()?;
@@ -705,6 +730,7 @@ struct State {
     xwm_error: Option<String>,
     surfaces: HashMap<ObjectId, WlSurface>,
     spaces: space::Spaces,
+    agent_spaces: agent_space::AgentSpaces,
     windows: HashMap<ObjectId, Window>,
     mapping_sequence: u64,
     app_menu_sequence: u64,
@@ -778,6 +804,7 @@ struct State {
 
 struct ClientState {
     security_context: Option<Arc<smithay::wayland::security_context::SecurityContext>>,
+    space: Option<space::SpaceId>,
     compositor: CompositorClientState,
     disconnected_clients: Arc<Mutex<Vec<ClientId>>>,
 }
@@ -786,10 +813,18 @@ impl ClientState {
     fn is_unrestricted(client: &Client) -> bool {
         client
             .get_data::<Self>()
-            .is_some_and(|data| data.security_context.is_none())
+            .is_some_and(|data| data.security_context.is_none() && data.space.is_none())
     }
     fn is_native(client: &Client) -> bool {
         client.get_data::<Self>().is_some()
+    }
+    fn is_desktop(client: &Client) -> bool {
+        client
+            .get_data::<Self>()
+            .is_none_or(|data| data.space.is_none())
+    }
+    pub(super) fn space(client: &Client) -> Option<space::SpaceId> {
+        client.get_data::<Self>().and_then(|data| data.space)
     }
 }
 

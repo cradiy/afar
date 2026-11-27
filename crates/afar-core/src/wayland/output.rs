@@ -189,9 +189,13 @@ impl SceneOutput {
 
 impl WaylandServer {
     fn retire_output_global(&mut self, registration: OutputGlobal) {
+        registration.disable::<State>(&self.display.handle());
+        self.retire_global(registration.global());
+    }
+
+    pub(super) fn retire_global(&mut self, global: GlobalId) {
         let handle = self.display.handle();
-        registration.disable::<State>(&handle);
-        let global = registration.global();
+        handle.disable_global::<State>(global.clone());
         let mut clients = HashSet::new();
         handle.backend_handle().with_all_clients(|id| {
             clients.insert(id);
@@ -351,7 +355,10 @@ impl WaylandServer {
             Some(Scale::Fractional(configuration.scale)),
             Some(configuration.location),
         );
-        let global = output.create_global_with_handle::<State>(&self.display.handle());
+        let global = output.create_global_with_handle_and_filter::<State, _>(
+            &self.display.handle(),
+            super::ClientState::is_desktop,
+        );
         self.state.outputs.insert(SceneOutput {
             output: output.clone(),
             management_head: None,
@@ -641,6 +648,26 @@ impl State {
                 .output
                 .as_ref()
                 .and_then(|output| self.outputs.get(output)),
+        }
+    }
+
+    pub(super) fn scene_owner_configuration(
+        &self,
+        owner: &super::scene::SceneOwner,
+    ) -> Option<OutputConfiguration> {
+        match owner {
+            super::scene::SceneOwner::Window(id) => {
+                let window = self.window(id)?;
+                self.window_output(window)
+                    .map(|output| output.configuration)
+                    .or_else(|| self.agent_spaces.configuration(window.space))
+            }
+            super::scene::SceneOwner::Layer(id) => self
+                .layer(id)?
+                .output
+                .as_ref()
+                .and_then(|output| self.outputs.get(output))
+                .map(|output| output.configuration),
         }
     }
 

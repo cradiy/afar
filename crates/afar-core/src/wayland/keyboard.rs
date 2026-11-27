@@ -621,7 +621,7 @@ impl State {
         true
     }
 
-    fn set_window_activation(&mut self, id: &WindowId, active: bool) {
+    pub(super) fn set_window_activation(&mut self, id: &WindowId, active: bool) {
         let window = &self.windows[&id.surface];
         if let Some(x11) = window.x11().filter(|window| window.alive()).cloned() {
             self.xwm_result(x11.set_activated(active));
@@ -683,31 +683,36 @@ impl SeatHandler for State {
 
     fn led_state_changed(
         &mut self,
-        _: &smithay::input::Seat<Self>,
+        seat: &smithay::input::Seat<Self>,
         leds: smithay::input::keyboard::LedState,
     ) {
-        if !self.input_method.virtual_state {
+        if *seat == self.seat && !self.input_method.virtual_state {
             self.physical_leds = leds;
         }
     }
 
     fn cursor_image(
         &mut self,
-        _seat: &smithay::input::Seat<Self>,
+        seat: &smithay::input::Seat<Self>,
         image: smithay::input::pointer::CursorImageStatus,
     ) {
-        self.change_cursor(image);
+        if *seat == self.seat {
+            self.change_cursor(image);
+        }
     }
 
     fn seat_state(&mut self) -> &mut SeatState<Self> {
         &mut self.seats
     }
 
-    fn allow_input_method(&self, _: &KeyboardHandle<Self>) -> bool {
-        !self.session_lock.active()
+    fn allow_input_method(&self, keyboard: &KeyboardHandle<Self>) -> bool {
+        !self.session_lock.active() && self.keyboard == *keyboard
     }
 
-    fn focus_changed(&mut self, _: &smithay::input::Seat<Self>, focused: Option<&WlSurface>) {
+    fn focus_changed(&mut self, seat: &smithay::input::Seat<Self>, focused: Option<&WlSurface>) {
+        if *seat != self.seat {
+            return;
+        }
         self.input_method.focus = focused
             .filter(|surface| {
                 !self.session_lock.active()

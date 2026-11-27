@@ -533,6 +533,32 @@ impl Canvas {
             result.states,
         )
     }
+
+    pub(super) fn draw_agent_space(
+        &mut self,
+        server: &WaylandServer,
+        space: crate::wayland::SpaceId,
+    ) -> (Vec<u32>, bool) {
+        let elements = server
+            .render_agent_space_elements(&mut self.renderer, space)
+            .unwrap();
+        let mut target = self.renderer.bind(&mut self.image).unwrap();
+        let result = self
+            .output
+            .render(
+                &mut self.renderer,
+                &mut target,
+                self.age,
+                &elements,
+                Color32F::new(0.0, 0.0, 0.0, 1.0),
+            )
+            .unwrap();
+        let changed = result.damage.is_some();
+        result.sync.wait().unwrap();
+        drop(target);
+        self.age = 1;
+        (read_pixels(&mut self.renderer, &mut self.image), changed)
+    }
 }
 
 pub(super) fn solid(client: &TestClient, size: (i32, i32), color: u32) -> TestBuffer {
