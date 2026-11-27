@@ -370,11 +370,32 @@ impl WaylandServer {
         active |= self.state.snap_overlay.advance(now, speed);
         active |= self.state.advance_tabs(now, speed);
         let had_closing = !self.state.closing.is_empty();
+        for index in 0..self.state.closing.len() {
+            if let Some(surface) = self.state.closing[index].minimizing_surface().cloned()
+                && let Some(destination) = self.state.minimize_destination(&surface)
+            {
+                self.state.closing[index].update_destination(destination);
+            }
+        }
         self.state
             .closing
             .retain_mut(|closing| closing.fade.sample(now, speed));
         changed |= had_closing;
         active |= !self.state.closing.is_empty();
+        for index in 0..self.state.stacking.len() {
+            let surface = self.state.stacking[index].surface.clone();
+            if self.state.windows[&surface]
+                .visual
+                .opening
+                .as_ref()
+                .is_some_and(super::transition::Opening::tracks_dock)
+                && let Some(destination) = self.state.minimize_destination(&surface)
+                && let Some(opening) =
+                    &mut self.state.windows.get_mut(&surface).unwrap().visual.opening
+            {
+                opening.update_dock_origin(destination);
+            }
+        }
         self.state.update_animated_windows(|window| {
             if window.is_changing_mode() || window.mode() != super::WindowMode::Normal {
                 window.stop_size_motion();
@@ -451,6 +472,7 @@ impl State {
         self.switcher.settle(Some(identity));
         self.snap_overlay.settle(Some(identity));
         self.settle_tabs(Some(identity));
+        self.dock_targets.remove_output(identity);
         self.closing
             .retain(|closing| closing.output.as_ref() != Some(identity));
         for window in self.windows.values_mut().filter(|window| {

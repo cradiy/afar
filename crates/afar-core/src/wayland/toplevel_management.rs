@@ -245,6 +245,9 @@ impl State {
         target: &ObjectId,
     ) -> Option<Rectangle<f64, Logical>> {
         let window = self.windows.get(target)?;
+        if let Some(shell_rect) = self.shell_window_destination(window) {
+            return Some(shell_rect);
+        }
         let output = self.window_output(window)?;
         let hint = window.management.as_ref()?.rectangle.as_ref()?;
         let surface = self.surfaces.get(&hint.surface)?;

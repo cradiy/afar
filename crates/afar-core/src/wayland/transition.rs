@@ -82,18 +82,52 @@ pub(super) struct Opening {
 struct RestoreStart {
     geometry: Rectangle<f64, Logical>,
     opacity: f32,
+    parabolic: bool,
+    track_dock: bool,
 }
 
 impl Opening {
     pub(super) fn from_geometry(geometry: Rectangle<f64, Logical>, opacity: f32) -> Self {
         Self {
             fade: Fade::default(),
-            restore: Some(RestoreStart { geometry, opacity }),
+            restore: Some(RestoreStart {
+                geometry,
+                opacity,
+                parabolic: false,
+                track_dock: false,
+            }),
+        }
+    }
+
+    pub(super) fn from_dock(geometry: Rectangle<f64, Logical>) -> Self {
+        Self {
+            fade: Fade::default(),
+            restore: Some(RestoreStart {
+                geometry,
+                opacity: 0.,
+                parabolic: true,
+                track_dock: false,
+            }),
+        }
+    }
+
+    pub(super) fn tracks_dock(&self) -> bool {
+        self.restore.as_ref().is_some_and(|r| r.track_dock)
+    }
+
+    pub(super) fn update_dock_origin(&mut self, geometry: Rectangle<f64, Logical>) {
+        if let Some(restore) = &mut self.restore
+            && restore.track_dock
+        {
+            restore.geometry = geometry;
         }
     }
 
     pub(super) fn geometry(&self, target: Rectangle<f64, Logical>) -> Rectangle<f64, Logical> {
         if let Some(restore) = &self.restore {
+            if restore.parabolic {
+                return dock_interpolate_rect(restore.geometry, target, 1. - self.fade.rendered);
+            }
             return interpolate_rect(target, restore.geometry, self.fade.rendered);
         }
         let inset = target.size.to_point().upscale(0.02 * self.fade.rendered);
@@ -108,9 +142,45 @@ impl Opening {
     }
 
     fn opacity(&self) -> f32 {
+        if let Some(restore) = &self.restore
+            && restore.parabolic
+        {
+            return dock_opacity(1. - self.fade.rendered);
+        }
         let start = self.restore.as_ref().map_or(0., |restore| restore.opacity);
         1. - (1. - start) * self.fade.rendered as f32
     }
+}
+
+pub(super) fn dock_opacity(u: f64) -> f32 {
+    let t = (u / 0.30).clamp(0., 1.) as f32;
+    t * t * (3. - 2. * t)
+}
+
+pub(super) fn dock_interpolate_rect<K>(
+    dock: Rectangle<f64, K>,
+    window: Rectangle<f64, K>,
+    u: f64,
+) -> Rectangle<f64, K> {
+    let u = u.clamp(0., 1.);
+    if u <= 0. {
+        return dock;
+    }
+    if u >= 1. {
+        return window;
+    }
+    let u_x = u.powf(1.25);
+    let u_y = u.powf(0.85);
+    let u_size = u.powf(1.10);
+    let dock_cx = dock.loc.x + dock.size.w * 0.5;
+    let dock_cy = dock.loc.y + dock.size.h * 0.5;
+    let win_cx = window.loc.x + window.size.w * 0.5;
+    let win_cy = window.loc.y + window.size.h * 0.5;
+    let cx = dock_cx + (win_cx - dock_cx) * u_x;
+    let cy = dock_cy + (win_cy - dock_cy) * u_y;
+    let w = dock.size.w + (window.size.w - dock.size.w) * u_size;
+    let h = dock.size.h + (window.size.h - dock.size.h) * u_size;
+    Rectangle::new((cx - w * 0.5, cy - h * 0.5).into(), (w, h).into())
 }
 
 pub(super) fn interpolate_rect<K>(
@@ -437,10 +507,23 @@ impl Closing {
         self.minimizing.is_none() && self.visual.fullscreen.get()
     }
 
+    pub(super) fn minimizing_surface(&self) -> Option<&ObjectId> {
+        self.minimizing.as_ref().map(|m| &m.surface)
+    }
+
+    pub(super) fn update_destination(&mut self, destination: Rectangle<f64, Logical>) {
+        if let Some(minimizing) = &mut self.minimizing
+            && minimizing.destination != destination
+        {
+            minimizing.destination = destination;
+            self.fade.revision.increment();
+        }
+    }
+
     fn restore_start(&self) -> Option<RestoreStart> {
         let picture = self.visual.picture.get()?;
         let destination = self.minimizing.as_ref()?.destination;
-        let sampled = interpolate_rect(destination, picture.bounds, self.fade.rendered);
+        let sampled = dock_interpolate_rect(destination, picture.bounds, self.fade.rendered);
         // Recover the live window geometry from the clipped output snapshot.
         let scale = Scale::from((
             sampled.size.w / picture.bounds.size.w,
@@ -451,7 +534,9 @@ impl Closing {
                 sampled.loc + (picture.window.loc - picture.bounds.loc).upscale(scale),
                 picture.window.size.upscale(scale),
             ),
-            opacity: picture.opacity * self.fade.rendered as f32,
+            opacity: picture.opacity * dock_opacity(self.fade.rendered),
+            parabolic: false,
+            track_dock: false,
         })
     }
 
@@ -476,10 +561,15 @@ impl Closing {
                 (destination.loc - origin.to_f64()).to_physical(scale),
                 destination.size.to_physical(scale),
             );
-            interpolate_rect(target, image.bounds.to_f64(), self.fade.rendered).to_i32_round()
+            dock_interpolate_rect(target, image.bounds.to_f64(), self.fade.rendered).to_i32_round()
         });
+        let alpha = if self.minimizing.is_some() {
+            dock_opacity(self.fade.rendered)
+        } else {
+            self.fade.rendered as f32
+        };
         let sample = ClosingSample {
-            alpha: self.fade.rendered as f32,
+            alpha,
             revision: self.fade.revision,
             geometry,
         };
@@ -724,7 +814,7 @@ impl State {
         if !self.animate_placements()
             || window.location.is_none()
             || window.mode() == super::WindowMode::Fullscreen
-            || window.native().is_none()
+            || !window.accepts_tab_collection()
         {
             return;
         }
@@ -736,6 +826,8 @@ impl State {
                     .map(|geometry| RestoreStart {
                         geometry,
                         opacity: 0.,
+                        parabolic: true,
+                        track_dock: true,
                     })
             });
         if let Some(restore) = restore {

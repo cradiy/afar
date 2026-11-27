@@ -82,6 +82,7 @@ pub(crate) enum Processed {
     Mutation(Result<OperationOutcome, Failure>),
     OutputScale(Reply),
     Switcher(Reply),
+    Shell(Reply),
     Spawn(std::sync::Arc<[String]>),
 }
 
@@ -154,6 +155,15 @@ impl Observations {
         Processed::Switcher(policy.switcher_request(server, &self.publisher, connection, request))
     }
 
+    pub fn shell_request(
+        &self,
+        request: Request,
+        connection: u64,
+        server: &mut WaylandServer,
+    ) -> Processed {
+        Processed::Shell(set_dock_targets(server, connection, request))
+    }
+
     pub fn publish_switcher(
         &self,
         server: &mut WaylandServer,
@@ -168,6 +178,9 @@ impl Observations {
         policy: &DesktopPolicy,
         reload: &ReloadSource,
     ) -> io::Result<()> {
+        server.retain_shell_dock_connections(|connection| {
+            self.publisher.connection_is_live(connection)
+        });
         policy.publish_shortcuts(server, &self.publisher)?;
         server.observe_desktop(|server, changes| -> io::Result<()> {
             let emit = self.publisher.has_subscribers();
@@ -654,4 +667,151 @@ fn set_output_scale(server: &mut WaylandServer, request: Request) -> Reply {
         )
     })?;
     Ok(json!({"name":name,"scale":scale}))
+}
+
+fn parse_rect_fields(
+    entry: &Value,
+) -> Result<smithay::utils::Rectangle<i32, smithay::utils::Logical>, Failure> {
+    fn invalid(msg: impl Into<String>) -> Failure {
+        Failure::new("invalid_params", msg)
+    }
+    let int_field = |name| {
+        entry
+            .get(name)
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+            .ok_or_else(|| invalid(format!("{name} must be a 32-bit integer")))
+    };
+    let x = int_field("x")?;
+    let y = int_field("y")?;
+    let width = int_field("width")?;
+    let height = int_field("height")?;
+    if width <= 0 || height <= 0 {
+        return Err(invalid("width and height must be positive"));
+    }
+    Ok(smithay::utils::Rectangle::new(
+        (x, y).into(),
+        (width, height).into(),
+    ))
+}
+
+fn parse_window_handle(raw: &str) -> Option<u64> {
+    let digits = raw.strip_prefix('w')?;
+    if digits.is_empty() || digits.starts_with('0') {
+        return None;
+    }
+    let parsed: u64 = digits.parse().ok()?;
+    (parsed > 0).then_some(parsed)
+}
+
+fn set_dock_targets(server: &mut WaylandServer, connection: u64, request: Request) -> Reply {
+    use afar_core::wayland::{DockAppTarget, DockTargetError, DockWindowTarget};
+    let invalid = |message: &str| Failure::new("invalid_params", message);
+    for key in request.params.keys() {
+        if !matches!(key.as_str(), "output" | "windows" | "apps") {
+            return Err(invalid("Expected only output, windows, and apps"));
+        }
+    }
+    let output_name = match request.params.get("output") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) if !name.is_empty() && !name.contains('\0') => {
+            Some(name.as_str())
+        }
+        _ => {
+            return Err(invalid(
+                "output must be a nonempty string without NUL or null",
+            ));
+        }
+    };
+
+    let mut windows = Vec::new();
+    if let Some(raw_windows) = request.params.get("windows") {
+        let list = raw_windows
+            .as_array()
+            .ok_or_else(|| invalid("windows must be an array"))?;
+        if list.len() > 256 {
+            return Err(Failure::new(
+                "resource_limit",
+                "Connection exceeded the 256 dock target limit",
+            ));
+        }
+        windows.reserve(list.len());
+        for item in list {
+            let obj = item
+                .as_object()
+                .ok_or_else(|| invalid("Each windows entry must be an object"))?;
+            if obj.len() != 5
+                || !["id", "x", "y", "width", "height"]
+                    .iter()
+                    .all(|k| obj.contains_key(*k))
+            {
+                return Err(invalid(
+                    "Each windows entry requires id, x, y, width, and height",
+                ));
+            }
+            let id_str = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid("id must be a window handle string"))?;
+            let mapping_order =
+                parse_window_handle(id_str).ok_or_else(|| invalid("Invalid window handle"))?;
+            let rect = parse_rect_fields(item)?;
+            windows.push(DockWindowTarget {
+                mapping_order,
+                rect,
+            });
+        }
+    }
+
+    let mut apps = Vec::new();
+    if let Some(raw_apps) = request.params.get("apps") {
+        let list = raw_apps
+            .as_array()
+            .ok_or_else(|| invalid("apps must be an array"))?;
+        if windows.len() + list.len() > 256 {
+            return Err(Failure::new(
+                "resource_limit",
+                "Connection exceeded the 256 dock target limit",
+            ));
+        }
+        apps.reserve(list.len());
+        for item in list {
+            let obj = item
+                .as_object()
+                .ok_or_else(|| invalid("Each apps entry must be an object"))?;
+            if obj.len() != 5
+                || !["app_id", "x", "y", "width", "height"]
+                    .iter()
+                    .all(|k| obj.contains_key(*k))
+            {
+                return Err(invalid(
+                    "Each apps entry requires app_id, x, y, width, and height",
+                ));
+            }
+            let app_id = obj
+                .get("app_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && s.len() <= 256 && !s.contains('\0'))
+                .ok_or_else(|| invalid("app_id must be 1..=256 bytes without NUL"))?;
+            let rect = parse_rect_fields(item)?;
+            apps.push(DockAppTarget {
+                app_id: app_id.to_owned(),
+                rect,
+            });
+        }
+    }
+
+    server
+        .set_shell_dock_targets(connection, output_name, windows, apps)
+        .map_err(|error| {
+            Failure::new(
+                match error {
+                    DockTargetError::NoOutput => "no_output",
+                    DockTargetError::OutputNotFound => "not_found",
+                    DockTargetError::ResourceLimit => "resource_limit",
+                },
+                error.to_string(),
+            )
+        })?;
+    Ok(json!({"applied": true}))
 }

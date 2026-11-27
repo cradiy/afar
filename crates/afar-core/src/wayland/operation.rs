@@ -91,11 +91,10 @@ impl WaylandServer {
                 .then_some(Outcome::Accepted)
                 .ok_or(Error::Failed);
         }
-        if matches!(
-            operation,
-            Operation::SetMinimized(_) | Operation::SetMode(_)
-        ) && window.x11().is_some()
-        {
+        if matches!(operation, Operation::SetMode(_)) && window.x11().is_some() {
+            return Err(Error::Unsupported);
+        }
+        if matches!(operation, Operation::SetMinimized(_)) && !window.accepts_tab_collection() {
             return Err(Error::Unsupported);
         }
         if matches!(operation, Operation::Focus | Operation::SetMinimized(_))

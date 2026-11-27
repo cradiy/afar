@@ -731,3 +731,95 @@ fn deferred_configuration_completions_survive_supersession_and_activation_before
         ]
     );
 }
+
+#[test]
+fn shell_set_dock_targets_validates_schema_enforces_limits_and_retires_disconnected_peers() {
+    let directory = tempfile::tempdir().unwrap();
+    let reload = ReloadSource::new(
+        FileSelection::resolve(Some(directory.path().join("config.kdl"))).unwrap(),
+    )
+    .unwrap();
+    let mut server = WaylandServer::new().unwrap();
+    let publisher = afar_control::Publisher::new().unwrap();
+    let mut observations = Observations::new(&mut server, publisher);
+    let policy = DesktopPolicy::new(&mut server, floating_settings()).unwrap();
+
+    let call = |obs: &Observations, srv: &mut WaylandServer, conn: u64, params: Value| {
+        let req = afar_control::Request {
+            id: "r1".into(),
+            method: "shell.set_dock_targets".into(),
+            params: params.as_object().unwrap().clone(),
+        };
+        match obs.shell_request(req, conn, srv) {
+            crate::control::Processed::Shell(reply) => reply,
+            _ => unreachable!(),
+        }
+    };
+
+    assert_eq!(
+        call(&observations, &mut server, 1, json!({}))
+            .unwrap_err()
+            .code,
+        "no_output"
+    );
+    output(&mut server, (1280, 720), 1.0);
+    assert_eq!(
+        call(&observations, &mut server, 1, json!({"output": "missing"}))
+            .unwrap_err()
+            .code,
+        "not_found"
+    );
+    assert_eq!(
+        call(&observations, &mut server, 1, json!({"extra": true}))
+            .unwrap_err()
+            .code,
+        "invalid_params"
+    );
+    assert_eq!(
+        call(
+            &observations,
+            &mut server,
+            1,
+            json!({"windows": [{"id": "w0", "x": 0, "y": 0, "width": 10, "height": 10}]})
+        )
+        .unwrap_err()
+        .code,
+        "invalid_params"
+    );
+    assert_eq!(
+        call(
+            &observations,
+            &mut server,
+            1,
+            json!({"apps": [{"app_id": "kitty", "x": 0, "y": 0, "width": 0, "height": 10}]})
+        )
+        .unwrap_err()
+        .code,
+        "invalid_params"
+    );
+
+    let too_many: Vec<Value> = (1..=257)
+        .map(|i| json!({"id": format!("w{i}"), "x": 10, "y": 10, "width": 20, "height": 20}))
+        .collect();
+    assert_eq!(
+        call(&observations, &mut server, 1, json!({"windows": too_many}))
+            .unwrap_err()
+            .code,
+        "resource_limit"
+    );
+
+    let ok = call(
+        &observations,
+        &mut server,
+        99,
+        json!({
+            "windows": [{"id": "w1", "x": 400, "y": 660, "width": 44, "height": 44}],
+            "apps": [{"app_id": "kitty", "x": 460, "y": 660, "width": 44, "height": 44}]
+        }),
+    )
+    .unwrap();
+    assert_eq!(ok, json!({"applied": true}));
+
+    // Connection 99 is not attached to `publisher`, so `sync` retires its targets automatically.
+    observations.sync(&mut server, &policy, &reload).unwrap();
+}

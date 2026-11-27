@@ -591,7 +591,10 @@ impl WaylandServer {
                         return ControlFlow::Break(Err(error));
                     }
                     if decorate
-                        && self.window(window.unwrap()).unwrap().native().is_some()
+                        && self
+                            .window(window.unwrap())
+                            .unwrap()
+                            .accepts_tab_collection()
                         && self.state.animate_placements()
                         && !tree.is_empty()
                     {
@@ -1327,12 +1330,21 @@ impl State {
     ) {
         self.observe_window(id, super::WindowChange::Geometry);
         let animate = self.animate_placements();
+        let inserted = self.windows[&id.surface].location.is_none();
+        let launch_origin =
+            if inserted && animate && self.windows[&id.surface].accepts_tab_collection() {
+                self.launch_origin_for_surface(&id.surface)
+            } else {
+                None
+            };
         let window = self.windows.get_mut(&id.surface).unwrap();
-        let inserted = window.location.is_none();
         window.place_mode(location);
         if inserted {
-            if animate && window.native().is_some() {
-                window.visual.opening = Some(Default::default());
+            if animate && window.accepts_tab_collection() {
+                window.visual.opening = Some(
+                    launch_origin
+                        .map_or_else(Default::default, super::transition::Opening::from_dock),
+                );
             }
             self.dialog_focus_dirty = true;
             // Insert below descendants that may already have placements.

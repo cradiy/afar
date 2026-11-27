@@ -56,6 +56,7 @@ mod decoration;
 mod desktop_icon;
 mod dialog;
 mod dmabuf;
+mod dock_targets;
 mod export_dmabuf;
 mod fifo;
 mod foreign_toplevel;
@@ -122,6 +123,7 @@ pub use app_menu::AppMenuAddress;
 pub(crate) use capture::{CaptureContent, CaptureRequest, ShmReadback, WindowCaptureScene};
 pub use capture::{CaptureDmabufCapabilities, WindowCaptureScenes};
 pub use dmabuf::DmabufCapabilities;
+pub use dock_targets::{DockAppTarget, DockTargetError, DockWindowTarget};
 pub(crate) use fifo::SceneFifo;
 pub use frame::FrameCallbacks;
 pub use idle::SceneVisibility;
@@ -281,6 +283,7 @@ impl WaylandServer {
             switcher: switcher::Switcher::default(),
             snap_overlay: snap_picker::SnapOverlay::default(),
             tabs: HashMap::new(),
+            dock_targets: dock_targets::DockTargets::default(),
             window_sessions: session_management::Sessions::default(),
             hovered_tab_strip: None,
             tab_scroll_accum: 0.0,
@@ -642,6 +645,7 @@ struct State {
     switcher: switcher::Switcher,
     snap_overlay: snap_picker::SnapOverlay,
     tabs: HashMap<smithay::output::WeakOutput, tabs::OutputTabs>,
+    dock_targets: dock_targets::DockTargets,
     window_sessions: session_management::Sessions,
     hovered_tab_strip: Option<(WindowId, Option<usize>)>,
     tab_scroll_accum: f64,

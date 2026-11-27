@@ -421,6 +421,8 @@ impl Session {
         ) {
             self.observations
                 .switcher_request(request, connection, server, &mut self.policy)
+        } else if request.method == "shell.set_dock_targets" {
+            self.observations.shell_request(request, connection, server)
         } else {
             let configuration = self.configuration.clone();
             let configuration = configuration.as_source_ref();
@@ -436,7 +438,8 @@ impl Session {
             }
             crate::control::Processed::Mutation(_)
             | crate::control::Processed::OutputScale(_)
-            | crate::control::Processed::Switcher(_) => {}
+            | crate::control::Processed::Switcher(_)
+            | crate::control::Processed::Shell(_) => {}
         };
         let settle = (|| -> Result<()> {
             if server.take_placement_update() {
@@ -467,7 +470,8 @@ impl Session {
         match processed {
             crate::control::Processed::Mutation(result) => self.observations.finish(result),
             crate::control::Processed::OutputScale(reply)
-            | crate::control::Processed::Switcher(reply) => reply,
+            | crate::control::Processed::Switcher(reply)
+            | crate::control::Processed::Shell(reply) => reply,
             _ => unreachable!("non-mutating requests returned before settling output state"),
         }
         .map(crate::control::Response::Immediate)

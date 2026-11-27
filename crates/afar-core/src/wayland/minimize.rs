@@ -45,7 +45,7 @@ impl State {
         }
         let Some(window) = self
             .window(id)
-            .filter(|window| window.mapped && window.native().is_some())
+            .filter(|window| window.mapped && window.accepts_tab_collection())
         else {
             return false;
         };

@@ -651,3 +651,89 @@ fn invalid_rectangles_isolate_the_offender() {
             .is_mapped()
     );
 }
+
+#[test]
+fn shell_dock_targets_retarget_live_parabolic_minimize_and_launch_from_app_icon() {
+    use crate::wayland::{DockAppTarget, DockWindowTarget};
+    use std::time::Instant;
+
+    let mut server = WaylandServer::new().unwrap();
+    mode::output(&mut server, (360, 240), 1.0, (10, 20));
+    let output = server.output_identity().unwrap();
+    server.enable_motion();
+
+    server
+        .set_shell_dock_targets(
+            7,
+            None,
+            Vec::new(),
+            vec![DockAppTarget {
+                app_id: "kitty".into(),
+                rect: Rectangle::new((160, 200).into(), (24, 24).into()),
+            }],
+        )
+        .unwrap();
+
+    // 1. Newly launched window matching Dock `apps` emerges from the Dock icon slot.
+    let mut app = TestClient::connect(&mut server);
+    let win = Native::new(&app);
+    win.top.set_app_id("org.kovidgoyal.kitty".into());
+    let red = scene::solid(&app, (80, 50), 0xffff0000);
+    win.map(&mut app, &mut server, &red);
+    let id = win.id(&server, &app);
+    server.place_window(&id, (40, 50).into());
+    assert_eq!(
+        server.window(&id).unwrap().displayed_location(),
+        Some((170., 220.).into()),
+        "new window must start its launch pop-out at the registered Dock app icon"
+    );
+    let t0 = Instant::now();
+    assert!(server.advance_motion(t0 + Duration::from_millis(60)));
+    assert!(!server.advance_motion(t0 + Duration::from_secs(2)));
+    let mut canvas = scene::Canvas::new((360, 240), (10, 20), 1.0);
+    let _ = canvas.render_on(&server, Some(&output));
+
+    // 2. Minimize live-tracks a moving Dock window icon mid-flight.
+    let mapping_order = server.window(&id).unwrap().mapping_order().unwrap();
+    server
+        .set_shell_dock_targets(
+            7,
+            Some("afar-nested-0"),
+            vec![DockWindowTarget {
+                mapping_order,
+                rect: Rectangle::new((40, 205).into(), (24, 24).into()),
+            }],
+            Vec::new(),
+        )
+        .unwrap();
+    assert!(server.set_window_minimized(&id, true));
+    let t1 = t0 + Duration::from_secs(3);
+    assert!(server.advance_motion(t1));
+    assert!(server.advance_motion(t1 + Duration::from_millis(50)));
+    let left_flight = red_bounds(&canvas.render_on(&server, Some(&output)).0);
+    assert!(!left_flight.is_empty());
+
+    // Shift Dock icon far to the right while the window is still minimizing!
+    server
+        .set_shell_dock_targets(
+            7,
+            Some("afar-nested-0"),
+            vec![DockWindowTarget {
+                mapping_order,
+                rect: Rectangle::new((310, 205).into(), (24, 24).into()),
+            }],
+            Vec::new(),
+        )
+        .unwrap();
+    assert!(server.advance_motion(t1 + Duration::from_millis(95)));
+    let right_flight = red_bounds(&canvas.render_on(&server, Some(&output)).0);
+    assert!(
+        !right_flight.is_empty() && right_flight.loc.x > left_flight.loc.x + 80,
+        "parabolic minimize must dynamically track a shifted Dock icon"
+    );
+    assert!(!server.advance_motion(t1 + Duration::from_secs(2)));
+
+    // 3. Disconnecting the shell connection clears its Dock targets.
+    server.retain_shell_dock_connections(|conn| conn != 7);
+    assert!(server.state.minimize_destination(&id.surface).is_none());
+}
