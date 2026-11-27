@@ -416,8 +416,6 @@ fn scrolling_modes_minimization_floating_switch_and_unmapping_preserve_window_li
     policy.reconcile_windows(&mut server, true);
     assert!(server.window(&c.id).unwrap().is_minimized());
     chord(&mut server, &mut policy, &[56, 15]);
-    assert!(server.window(&c.id).unwrap().is_minimized());
-    assert!(server.activate_window(&c.id));
     policy.reconcile_windows(&mut server, true);
     assert_eq!(server.keyboard_focus(), Some(&c.id));
     assert!(!server.window(&c.id).unwrap().is_minimized());

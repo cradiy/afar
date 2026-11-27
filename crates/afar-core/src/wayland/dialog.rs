@@ -76,6 +76,27 @@ impl State {
         Some(target)
     }
 
+    pub(super) fn switcher_target(&self, target: &WindowId) -> Option<WindowId> {
+        if !self
+            .window(target)
+            .is_some_and(|window| self.keyboard_focusable(window))
+        {
+            return None;
+        }
+        let mut target = target.clone();
+        while let Some(dialog) = self.stacking.iter().rev().find_map(|id| {
+            let window = &self.windows[&id.surface];
+            (window.parent.as_ref() == Some(&target)
+                && window.is_modal()
+                && !window.is_minimized_independently()
+                && self.keyboard_focusable(window))
+            .then(|| id.clone())
+        }) {
+            target = dialog;
+        }
+        Some(target)
+    }
+
     pub(super) fn refresh_dialog_focus(&mut self) {
         let Some(focused) = self.focused_window().cloned() else {
             return;

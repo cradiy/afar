@@ -85,12 +85,11 @@ fn alt_tab_freezes_recent_order_while_held_and_commits_only_the_final_choice() {
 }
 
 #[test]
-fn minimized_and_unbuffered_windows_are_excluded_from_switcher() {
+fn switcher_includes_and_restores_minimized_windows_while_excluding_unbuffered_surfaces() {
     let (mut server, mut policy) = server();
     let mut client = Client::new(&mut server);
     let origin = client.window(&mut server, (100, 80));
     let b = client.window(&mut server, (100, 80));
-    let c = client.window(&mut server, (100, 80));
     // Create an unmapped/bufferless toplevel role that must never appear in the switcher.
     let ghost_surface = client
         .probe
@@ -108,33 +107,44 @@ fn minimized_and_unbuffered_windows_are_excluded_from_switcher() {
     client.sync(&mut server);
 
     policy.reconcile_windows(&mut server, true);
-    for window in [&b, &c] {
-        server.set_window_minimized(&window.id, true);
-    }
+    server.set_window_minimized(&b.id, true);
     focus(&mut server, &mut policy, &origin);
-
-    // With only `origin` visible and normal, Alt+Tab does not start a switcher session.
-    key(&mut server, &mut policy, 56, KeyState::Pressed);
-    tap(&mut server, &mut policy, 15);
-    assert!(!policy.switching.is_active());
-    key(&mut server, &mut policy, 56, KeyState::Released);
     assert!(server.window(&b.id).unwrap().is_minimized());
-    assert!(server.window(&c.id).unwrap().is_minimized());
 
-    // Restoring `b` admits exactly [origin, b]; `c` (minimized) and `ghost` (unbuffered) stay excluded.
-    server.set_window_minimized(&b.id, false);
-    policy.reconcile_windows(&mut server, true);
-    focus(&mut server, &mut policy, &origin);
+    // Minimized window `b` appears in Switcher while bufferless `ghost` is excluded:
+    // cycling wraps across exactly [origin, b] and confirming `b` restores and focuses it.
     key(&mut server, &mut policy, 56, KeyState::Pressed);
     tap(&mut server, &mut policy, 15);
+    assert!(policy.switching.is_active());
     assert_eq!(policy.switching.selected().unwrap().id(), &b.id);
+    // While held, `b` remains minimized until selection is confirmed.
+    assert!(server.window(&b.id).unwrap().is_minimized());
     tap(&mut server, &mut policy, 15);
     assert_eq!(policy.switching.selected().unwrap().id(), &origin.id);
     tap(&mut server, &mut policy, 15);
     assert_eq!(policy.switching.selected().unwrap().id(), &b.id);
     key(&mut server, &mut policy, 56, KeyState::Released);
+    assert!(!server.window(&b.id).unwrap().is_minimized());
     assert_eq!(server.keyboard_focus(), Some(&b.id));
-    assert!(server.window(&c.id).unwrap().is_minimized());
+
+    // When all real windows except one focused window are closed and only `ghost` remains alongside `b`,
+    // Alt+Tab does not admit `ghost`.
+    origin.top.destroy();
+    origin._xdg.destroy();
+    origin.surface.destroy();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    key(&mut server, &mut policy, 56, KeyState::Pressed);
+    tap(&mut server, &mut policy, 15);
+    assert!(!policy.switching.is_active());
+    key(&mut server, &mut policy, 56, KeyState::Released);
+
+    // Even if the single remaining real window `b` is minimized, Alt+Tab can still surface and restore it.
+    server.set_window_minimized(&b.id, true);
+    assert!(server.keyboard_focus().is_none());
+    chord(&mut server, &mut policy, &[56, 15]);
+    assert!(!server.window(&b.id).unwrap().is_minimized());
+    assert_eq!(server.keyboard_focus(), Some(&b.id));
 }
 
 #[test]

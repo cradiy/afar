@@ -162,11 +162,11 @@ impl WaylandServer {
         self.state.keyboard_focus.is_some() || self.state.keyboard.current_focus().is_some()
     }
 
-    /// Resolves a visible, non-minimized normal application window with committed
-    /// surface content. Minimized windows, bufferless surfaces, and X11 helper,
-    /// menu, tray, or skip-taskbar/pager windows are excluded.
+    /// Resolves an application window (including minimized windows) with committed
+    /// surface content. Bufferless or unmapped surfaces and X11 helper, menu, tray,
+    /// or skip-taskbar/pager windows are excluded.
     pub fn window_switcher_target(&self, id: &WindowId) -> Option<&super::Window> {
-        let target = self.state.keyboard_target(id)?;
+        let target = self.state.switcher_target(id)?;
         let window = self.window(&target)?;
         let geometry = window.geometry()?;
         let has_buffer = smithay::backend::renderer::utils::with_renderer_surface_state(
@@ -234,7 +234,7 @@ impl State {
         !window.is_minimized() && self.keyboard_focusable(window)
     }
 
-    fn keyboard_focusable(&self, window: &Window) -> bool {
+    pub(super) fn keyboard_focusable(&self, window: &Window) -> bool {
         (self.outputs.is_empty() || self.window_output(window).is_some())
             && window.mapped
             && window.location.is_some()

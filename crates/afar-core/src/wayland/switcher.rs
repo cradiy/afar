@@ -811,7 +811,14 @@ impl WaylandServer {
                         .title()
                         .filter(|t| !t.trim().is_empty())
                         .or_else(|| window.app_id().filter(|id| !id.trim().is_empty()));
-                    let title_str = raw_title.as_deref().unwrap_or("Window");
+                    let base_title = raw_title.as_deref().unwrap_or("Window");
+                    let decorated_title;
+                    let title_str = if window.is_minimized() {
+                        decorated_title = format!("{base_title}  ·  Minimized");
+                        decorated_title.as_str()
+                    } else {
+                        base_title
+                    };
                     let font_px = (14.5 * stage_card.scale.sqrt()).clamp(12.5, 15.5) as f32;
                     if let Some(label) = cache.title.render_glow(
                         title_str,
@@ -890,13 +897,18 @@ impl WaylandServer {
                 let well_shape = geometry.shape(placed_well, well_radius);
                 let well_bounds = well_shape.rect.to_i32_round::<i32>();
                 if !well_bounds.is_empty() {
+                    let preview_opacity = if window.is_minimized() {
+                        view.opacity * 0.88
+                    } else {
+                        view.opacity
+                    };
                     self.push_window_preview(
                         renderer,
                         window,
                         well_shape,
                         well_bounds,
                         scale,
-                        view.opacity,
+                        preview_opacity,
                         &overlay,
                         0,
                         &mut elements,
