@@ -5,6 +5,7 @@ use super::*;
 
 mod activation;
 mod alpha_modifier;
+mod always_on_top;
 mod app_menu;
 mod appearance;
 mod background;

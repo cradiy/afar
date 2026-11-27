@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="afar_always_on_top_v1">
+  <copyright><![CDATA[
+    SPDX-License-Identifier: MIT
+  ]]></copyright>
+
+  <interface name="afar_always_on_top_manager_v1" version="1">
+    <description summary="request and observe always-on-top state for xdg toplevels">
+      This global allows a client to request always-on-top stacking for its
+      xdg_toplevel and receive authoritative state updates from the compositor.
+    </description>
+
+    <enum name="error">
+      <entry name="already_exists" value="0" summary="the toplevel already has an always-on-top object"/>
+      <entry name="invalid_toplevel" value="1" summary="the toplevel is no longer available"/>
+    </enum>
+
+    <request name="get_always_on_top">
+      <description summary="create an always-on-top controller for a toplevel">
+        There can be at most one live afar_always_on_top_v1 per xdg_toplevel.
+        Creating a second object raises already_exists. May be created before
+        initial mapping. The compositor immediately sends the current state.
+      </description>
+      <arg name="id" type="new_id" interface="afar_always_on_top_v1"/>
+      <arg name="toplevel" type="object" interface="xdg_toplevel"/>
+    </request>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the manager proxy">
+        Objects created by this manager remain valid.
+      </description>
+    </request>
+  </interface>
+
+  <interface name="afar_always_on_top_v1" version="1">
+    <description summary="per-toplevel always-on-top request and state">
+      Scoped to the xdg_toplevel role. Destroying the toplevel makes this
+      object inert until the client destroys it. Destroying this object stops
+      receiving events without altering the window's current stacking state.
+    </description>
+
+    <enum name="state">
+      <entry name="normal" value="0" summary="window is not pinned above normal windows"/>
+      <entry name="always_on_top" value="1" summary="window is pinned above normal windows"/>
+    </enum>
+
+    <request name="set_always_on_top">
+      <description summary="request always-on-top stacking">
+        Requests that the compositor pin this toplevel (and its window branch)
+        above normal windows. The compositor retains final policy authority
+        (for example, restricting pinning to normal floating windows and keeping
+        foreground fullscreen windows on the same output above pinned windows).
+
+        If called before initial mapping, the request is recorded and evaluated
+        when the window is mapped and placed. The compositor responds with a
+        state event reflecting the authoritative outcome.
+      </description>
+    </request>
+
+    <request name="unset_always_on_top">
+      <description summary="clear always-on-top stacking">
+        Requests that the compositor remove always-on-top stacking from this
+        toplevel's window branch and emits the updated state event.
+      </description>
+    </request>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy this object"/>
+    </request>
+
+    <event name="state">
+      <description summary="report authoritative always-on-top state">
+        Sent immediately after get_always_on_top, whenever the window's
+        always-on-top state changes (from client requests, user shortcuts,
+        or compositor control), and when a set/unset request is rejected or
+        results in no change so the client does not stay out of sync.
+      </description>
+      <arg name="state" type="uint" enum="state"/>
+    </event>
+  </interface>
+</protocol>

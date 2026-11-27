@@ -81,6 +81,8 @@ pub struct Window {
     pub(super) visibility: super::minimize::Visibility,
     pub(super) icon: Option<std::sync::Arc<super::WindowIcon>>,
     pub(super) native_app_menu: Option<Box<super::app_menu::NativeMenu>>,
+    pub(super) always_on_top_control: Option<Box<super::always_on_top::AlwaysOnTopControl>>,
+    pub(super) pending_always_on_top: bool,
 }
 
 impl Window {
@@ -582,6 +584,7 @@ impl State {
             window.titlebar_height = 0;
             *window.titlebar_cache.borrow_mut() = None;
             window.visibility = Default::default();
+            window.pending_always_on_top = false;
             let id = window.id.clone();
             let parent = window.parent.take();
             self.clear_window_titlebar_state(&id);
@@ -593,6 +596,7 @@ impl State {
                 self.pinned_windows.remove(&id);
                 self.refresh_stacking_order();
             }
+            self.sync_always_on_top_window(&id.surface, false);
             if self.focused_window() == Some(&id) {
                 self.cancel_keyboard();
             }
@@ -653,6 +657,8 @@ impl XdgShellHandler for State {
                 visibility: Default::default(),
                 icon: None,
                 native_app_menu: None,
+                always_on_top_control: None,
+                pending_always_on_top: false,
             },
         );
     }

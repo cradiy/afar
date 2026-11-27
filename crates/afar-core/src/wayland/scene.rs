@@ -1597,6 +1597,7 @@ impl State {
         inserted: bool,
     ) {
         let mut changed = false;
+        let mut inserted_windows = Vec::new();
         for id in windows {
             changed = true;
             self.refresh_root_popups(&id.surface);
@@ -1604,6 +1605,12 @@ impl State {
             self.placed_x11(id);
             let surface = self.window(id).unwrap().surface().clone();
             self.refresh_output_tree(&surface);
+            if inserted {
+                inserted_windows.push(id.clone());
+            }
+        }
+        for id in &inserted_windows {
+            self.apply_pending_always_on_top(id);
         }
         if changed {
             self.refresh_input_popup();

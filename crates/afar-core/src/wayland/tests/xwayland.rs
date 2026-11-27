@@ -857,6 +857,10 @@ fn installed_x11_windows_share_scene_and_retire_each_surface_association() {
             b"_NET_ACTIVE_WINDOW",
             b"_NET_WM_STATE",
             b"_NET_WM_STATE_FOCUSED",
+            b"_NET_WM_STATE_MAXIMIZED_VERT",
+            b"_NET_WM_STATE_MAXIMIZED_HORZ",
+            b"_NET_WM_STATE_FULLSCREEN",
+            b"_NET_WM_STATE_ABOVE",
         ]
         .into_iter()
         .map(atom)

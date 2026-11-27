@@ -58,6 +58,7 @@ impl Runtime {
                         "_NET_WM_STATE_MAXIMIZED_VERT",
                         "_NET_WM_STATE_MAXIMIZED_HORZ",
                         "_NET_WM_STATE_FULLSCREEN",
+                        "_NET_WM_STATE_ABOVE",
                     ]),
                     true,
                 )
@@ -215,6 +216,34 @@ impl State {
             }
         }
     }
+    fn request_x11_above(&mut self, x11: &X11Surface, above: bool) {
+        if x11.is_override_redirect() {
+            return;
+        }
+        let id = self
+            .windows
+            .values()
+            .find(|record| record.x11() == Some(x11))
+            .map(|record| record.id.clone());
+        if let Some(id) = id {
+            if self.windows[&id.surface].location.is_none() {
+                self.windows.get_mut(&id.surface).unwrap().pending_always_on_top = above;
+                if !above && x11.is_above() {
+                    let result = x11.set_above(false);
+                    self.xwm_result(result);
+                }
+            } else {
+                self.windows.get_mut(&id.surface).unwrap().pending_always_on_top = false;
+                let outcome = self.set_always_on_top(&id, Some(above));
+                if !matches!(outcome, Ok(super::OperationOutcome::Applied)) {
+                    self.sync_always_on_top_window(&id.surface, false);
+                }
+            }
+        } else {
+            let result = x11.set_above(above);
+            self.xwm_result(result);
+        }
+    }
     fn retire_x11_window(&mut self, window: &X11Surface) {
         let surface = self
             .windows
@@ -238,6 +267,7 @@ impl XWaylandShellHandler for State {
         if window.is_override_redirect() {
             return;
         }
+        let initial_above = window.is_above();
         let id = WindowId {
             surface: surface.id(),
             role: WindowRole::X11(window.window_id()),
@@ -273,6 +303,8 @@ impl XWaylandShellHandler for State {
                 visibility: Default::default(),
                 icon: None,
                 native_app_menu: None,
+                always_on_top_control: None,
+                pending_always_on_top: initial_above,
             },
         );
         // Either channel may arrive first. If this is the X11 notification after
@@ -463,6 +495,12 @@ impl XwmHandler for State {
     }
     fn unfullscreen_request(&mut self, _: XwmId, window: X11Surface) {
         self.request_x11_mode(&window, None, Some(false));
+    }
+    fn above_request(&mut self, _: XwmId, window: X11Surface) {
+        self.request_x11_above(&window, true);
+    }
+    fn unabove_request(&mut self, _: XwmId, window: X11Surface) {
+        self.request_x11_above(&window, false);
     }
     fn disconnected(&mut self, _: XwmId) {
         if self.xwm_error.is_none() {

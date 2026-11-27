@@ -408,6 +408,7 @@ impl WaylandServer {
             placement_update: false,
         };
         app_menu::register(&display.handle());
+        always_on_top::register(&display.handle());
         Ok(Self {
             transport,
             listener: None,
