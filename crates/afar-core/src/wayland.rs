@@ -122,6 +122,7 @@ mod xwm;
 pub use app_menu::AppMenuAddress;
 pub(crate) use capture::{CaptureContent, CaptureRequest, ShmReadback, WindowCaptureScene};
 pub use capture::{CaptureDmabufCapabilities, WindowCaptureScenes};
+pub use decoration::EffectiveDecoration;
 pub use dmabuf::DmabufCapabilities;
 pub use dock_targets::{DockAppTarget, DockTargetError, DockWindowTarget};
 pub(crate) use fifo::SceneFifo;
@@ -268,6 +269,8 @@ impl WaylandServer {
         let state = State {
             appearance: Appearance::default(),
             client_window_decorations: false,
+            titlebars_enabled: true,
+            titlebar_overrides: HashMap::new(),
             compositor: CompositorState::new_v6::<State>(&display.handle()),
             _fixes: FixesState::new::<State>(&display.handle()),
             shm: ShmState::new::<State>(&display.handle(), []),
@@ -635,6 +638,8 @@ struct State {
     _fixes: FixesState,
     appearance: Appearance,
     client_window_decorations: bool,
+    titlebars_enabled: bool,
+    titlebar_overrides: HashMap<String, bool>,
     compositor: CompositorState,
     shm: ShmState,
     _single_pixel: SinglePixelBufferState,

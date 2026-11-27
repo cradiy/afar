@@ -259,6 +259,7 @@ impl XWaylandShellHandler for State {
                 floating_override: false,
                 floating: Default::default(),
                 layout_limits: None,
+                decoration: Default::default(),
                 foreign: None,
                 management: None,
                 visibility: Default::default(),
@@ -269,6 +270,7 @@ impl XWaylandShellHandler for State {
         // Either channel may arrive first. If this is the X11 notification after
         // the Wayland commit, the buffer is already effective.
         let mapping_changed = self.commit_window(&surface);
+        self.refresh_window_decoration(&surface.id(), false);
         self.refresh_x11_parents();
         if mapping_changed {
             self.refresh_foreign_toplevel(&surface.id());
@@ -412,6 +414,17 @@ impl XwmHandler for State {
                 .is_some_and(|id| self.windows[&id.surface].x11() == Some(&window))
         {
             self.cancel_keyboard();
+        }
+        if matches!(
+            property,
+            WmWindowProperty::MotifHints | WmWindowProperty::WindowType | WmWindowProperty::Class
+        ) && let Some(surface) = self
+            .windows
+            .values()
+            .find(|record| record.x11() == Some(&window))
+            .map(|record| record.id.surface.clone())
+        {
+            self.refresh_window_decoration(&surface, false);
         }
         if property == WmWindowProperty::TransientFor {
             self.update_x11_parent_intent(&window);

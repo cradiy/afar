@@ -626,6 +626,7 @@ impl State {
             self.commit_restored_move(&id, Rectangle::new(location, geometry.size), start);
         }
         if applies {
+            self.refresh_window_decoration(&root.id(), false);
             self.configure_mode(&root.id(), false, None);
             if let Some(RestoreMove::Cancelled(original)) = restore_move {
                 self.restore_normal_record(&root.id(), original);

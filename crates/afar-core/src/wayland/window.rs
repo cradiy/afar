@@ -73,6 +73,7 @@ pub struct Window {
     pub(super) floating_override: bool,
     pub(super) floating: super::layout::FloatingState,
     pub(super) layout_limits: Option<(Size<i32, Logical>, Size<i32, Logical>)>,
+    pub(super) decoration: super::decoration::DecorationState,
     pub(super) foreign: Option<smithay::wayland::foreign_toplevel_list::ForeignToplevelHandle>,
     pub(super) management: Option<super::toplevel_management::Managed>,
     pub(super) visibility: super::minimize::Visibility,
@@ -519,6 +520,8 @@ impl State {
             }
             self.prepare_toplevel_bounds(&native);
             self.refresh_window_suspension(&self.windows[&surface_id]);
+            self.refresh_window_decoration(&surface_id, false);
+            let native = self.windows[&surface_id].native().unwrap().clone();
             let serial = native.send_configure();
             self.initial_mode_configure(surface, serial);
         }
@@ -606,6 +609,7 @@ impl XdgShellHandler for State {
                 floating_override: false,
                 floating: Default::default(),
                 layout_limits: None,
+                decoration: Default::default(),
                 foreign: None,
                 management: None,
                 visibility: Default::default(),
@@ -672,6 +676,7 @@ impl XdgShellHandler for State {
     fn app_id_changed(&mut self, native: ToplevelSurface) {
         let surface = native.wl_surface().id();
         self.refresh_foreign_toplevel(&surface);
+        self.refresh_window_decoration(&surface, true);
         self.placement_update |= self.windows.get(&surface).is_some_and(Window::is_mapped);
     }
 
