@@ -20,8 +20,8 @@ use super::{
     WlSurface,
     appearance::{AppearanceRenderer, Shape},
     background::OverlayBlur,
+    desktop_icon::AppIconSlot,
     overlay::{self, Overlay, OverlayGeometry, start_fade},
-    switcher::PreviewIcon,
     text::{LabelCache, MonogramCache},
     transition::{Fade, interpolate_rect},
 };
@@ -91,7 +91,7 @@ struct AssistCardCache {
     card: Id,
     edge: Id,
     well: Id,
-    icon: Option<PreviewIcon>,
+    icon: AppIconSlot,
     monogram: MonogramCache,
     title: LabelCache,
 }
@@ -102,7 +102,7 @@ impl Default for AssistCardCache {
             card: Id::new(),
             edge: Id::new(),
             well: Id::new(),
-            icon: None,
+            icon: AppIconSlot::default(),
             monogram: MonogramCache::default(),
             title: LabelCache::default(),
         }

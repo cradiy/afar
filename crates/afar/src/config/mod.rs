@@ -71,6 +71,11 @@ pub(crate) struct Pointer {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Switcher {
+    pub wrap: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LayoutKind {
     Floating,
     MasterStack,
@@ -107,6 +112,7 @@ pub(crate) struct Settings {
     pub keyboard: Keyboard,
     pub input: std::sync::Arc<afar_core::backend::InputConfiguration>,
     pub pointer: Pointer,
+    pub switcher: Switcher,
     pub layout: Layout,
     pub width_presets: Vec<f64>,
     pub window_rules: BTreeMap<String, WindowRule>,
@@ -170,6 +176,7 @@ impl Settings {
             .children(section("keyboard").get("operation").unwrap())
             .unwrap();
         let pointer = section("pointer");
+        let switcher = section("switcher");
         let layout = section("layout");
         let master_stack = reader
             .children(layout.get("master-stack").unwrap())
@@ -228,6 +235,9 @@ impl Settings {
                 edge_threshold: reader
                     .positive(pointer.get("edge-threshold").unwrap())
                     .unwrap(),
+            },
+            switcher: Switcher {
+                wrap: reader.boolean(switcher.get("wrap").unwrap()).unwrap(),
             },
             layout: Layout {
                 selected: reader.layout_kind(layout.get("default").unwrap()).unwrap(),
@@ -431,6 +441,15 @@ impl Settings {
                                 self.pointer.edge_threshold = reader.positive(node)?
                             }
                             _ => return reader.fail(node, "unknown pointer setting"),
+                        }
+                    }
+                }
+                "switcher" => {
+                    reader.unique(children)?;
+                    for node in children.nodes() {
+                        match node.name().value() {
+                            "wrap" => self.switcher.wrap = reader.boolean(node)?,
+                            _ => return reader.fail(node, "unknown switcher setting"),
                         }
                     }
                 }

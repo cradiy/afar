@@ -256,7 +256,7 @@ fn assert_switcher_pixels(
     if animated {
         server.enable_motion();
     }
-    server.show_window_switcher(&output, &mappings, 1);
+    server.show_window_switcher(&output, &mappings, 1, true);
     if animated {
         let start = Instant::now();
         assert_eq!(draw(&server, &output).0, desktop);
@@ -283,13 +283,13 @@ fn assert_switcher_pixels(
     );
 
     if animated {
-        server.show_window_switcher(&output, &mappings, 0);
+        server.show_window_switcher(&output, &mappings, 0, true);
         let start = Instant::now();
         assert_eq!(draw(&server, &output).0, pixels);
         assert!(server.advance_motion(start + Duration::from_millis(30)));
         let moving = draw(&server, &output).0;
         assert_ne!(moving, pixels);
-        server.show_window_switcher(&output, &mappings, 1);
+        server.show_window_switcher(&output, &mappings, 1, true);
         assert_eq!(draw(&server, &output).0, moving);
         assert!(!server.advance_motion(start + Duration::from_secs(1)));
         assert_eq!(draw(&server, &output).0, pixels);
@@ -310,7 +310,7 @@ fn assert_switcher_pixels(
         assert!(server.advance_motion(start + Duration::from_millis(30)));
         let leaving = draw(&server, &output).0;
         assert!(leaving != desktop && leaving != pixels);
-        server.show_window_switcher(&output, &mappings, 1);
+        server.show_window_switcher(&output, &mappings, 1, true);
         assert_eq!(draw(&server, &output).0, leaving);
         assert!(server.hide_window_switcher());
         assert!(!server.advance_motion(start + Duration::from_secs(1)));

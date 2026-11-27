@@ -153,7 +153,6 @@ pub(super) enum Invocation {
         key: Option<Keycode>,
     },
     SwitchSelect(usize),
-    CloseSwitchSelected,
     ConfirmSwitch,
     CancelSwitch,
     Snap(SnapKey),
@@ -303,12 +302,6 @@ impl Shortcuts {
                         keysyms::KEY_1..=keysyms::KEY_9 => {
                             Some(Invocation::SwitchSelect((sym - keysyms::KEY_1) as usize))
                         }
-                        keysyms::KEY_d
-                        | keysyms::KEY_D
-                        | keysyms::KEY_x
-                        | keysyms::KEY_X
-                        | keysyms::KEY_Delete
-                        | keysyms::KEY_BackSpace => Some(Invocation::CloseSwitchSelected),
                         _ => None,
                     },
                 };

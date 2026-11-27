@@ -776,17 +776,14 @@ impl DesktopPolicy {
                 commands::Invocation::Switch {
                     origin, previous, ..
                 } => {
+                    let wrap = self.settings.borrow().switcher.wrap;
                     changed |= self
                         .switching
-                        .step(server, origin, previous, &self.shortcuts);
+                        .step(server, origin, previous, wrap, &self.shortcuts);
                     continue;
                 }
                 commands::Invocation::SwitchSelect(index) => {
                     changed |= self.switching.select_index(server, index);
-                    continue;
-                }
-                commands::Invocation::CloseSwitchSelected => {
-                    changed |= self.switching.close_selected(server);
                     continue;
                 }
                 commands::Invocation::ConfirmSwitch => {

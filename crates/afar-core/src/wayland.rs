@@ -53,6 +53,7 @@ mod capture;
 mod commit_timing;
 mod data_device;
 mod decoration;
+mod desktop_icon;
 mod dialog;
 mod dmabuf;
 mod export_dmabuf;

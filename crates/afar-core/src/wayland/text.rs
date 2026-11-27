@@ -120,6 +120,7 @@ struct LabelKey {
     font_tenths: u16,
     scale_milli: u32,
     color: [u8; 4],
+    glow: bool,
 }
 
 pub(super) struct LabelImage {
@@ -173,6 +174,32 @@ impl LabelCache {
         scale: Scale<f64>,
         color: [u8; 4],
     ) -> Option<&LabelImage> {
+        self.render_inner(text, max_width, height, font_px, scale, color, false)
+    }
+
+    pub fn render_glow(
+        &mut self,
+        text: &str,
+        max_width: i32,
+        height: i32,
+        font_px: f32,
+        scale: Scale<f64>,
+        color: [u8; 4],
+    ) -> Option<&LabelImage> {
+        self.render_inner(text, max_width, height, font_px, scale, color, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_inner(
+        &mut self,
+        text: &str,
+        max_width: i32,
+        height: i32,
+        font_px: f32,
+        scale: Scale<f64>,
+        color: [u8; 4],
+        glow: bool,
+    ) -> Option<&LabelImage> {
         let trimmed = text.trim();
         if trimmed.is_empty() || max_width < 8 || height < 8 {
             self.cached = None;
@@ -186,9 +213,10 @@ impl LabelCache {
             font_tenths: (font_px * 10.0).round() as u16,
             scale_milli: (density * 1000.0).round() as u32,
             color,
+            glow,
         };
         if self.cached.as_ref().is_none_or(|(prev, _)| prev != &key) {
-            let image = rasterize_label(trimmed, max_width, height, font_px, density, color)?;
+            let image = rasterize_label(trimmed, max_width, height, font_px, density, color, glow)?;
             self.cached = Some((key, image));
         }
         self.cached.as_ref().map(|(_, image)| image)
@@ -245,13 +273,17 @@ fn rasterize_label(
     font_px: f32,
     density: f64,
     color: [u8; 4],
+    glow: bool,
 ) -> Option<LabelImage> {
     let system = FontSystem::global();
     if system.fonts.is_empty() {
         return rasterize_fallback_ascii(text, max_width, height, density, color);
     }
-    let phys_max_w = ((f64::from(max_width) * density).round() as i32).max(8);
+    let halo_pad_logical = if glow { 6 } else { 0 };
+    let text_max_logical = (max_width - halo_pad_logical * 2).max(8);
+    let phys_max_w = ((f64::from(text_max_logical) * density).round() as i32).max(8);
     let phys_h = ((f64::from(height) * density).round() as i32).max(8);
+    let halo_pad_phys = ((f64::from(halo_pad_logical) * density).round() as i32).max(0);
     let px = PxScale::from((font_px * density as f32).max(8.0));
 
     let mut glyphs = measure_glyphs(system, text, px);
@@ -287,8 +319,10 @@ fn rasterize_label(
         .map_or(0.0, |g| g.x + g.advance)
         .ceil()
         .clamp(4.0, phys_max_w as f32) as i32;
-    let logical_w = ((f64::from(content_w) / density).ceil() as i32).clamp(1, max_width);
+    let logical_w = (((f64::from(content_w) / density).ceil() as i32) + halo_pad_logical * 2)
+        .clamp(1, max_width);
     let phys_w = ((f64::from(logical_w) * density).round() as i32).max(4);
+    let glyph_origin_x = halo_pad_phys as f32 + 1.0;
 
     let primary = system.fonts[glyphs[0].font_index].as_scaled(px);
     let ascent = primary.ascent();
@@ -300,7 +334,7 @@ fn rasterize_label(
         let font = &system.fonts[item.font_index];
         let glyph = item
             .glyph
-            .with_scale_and_position(px, ab_glyph::point(item.x + 1.0, baseline));
+            .with_scale_and_position(px, ab_glyph::point(item.x + glyph_origin_x, baseline));
         if let Some(outlined) = font.outline_glyph(glyph) {
             let bounds = outlined.px_bounds();
             outlined.draw(|gx, gy, coverage| {
@@ -314,16 +348,41 @@ fn rasterize_label(
         }
     }
 
+    let halo = if glow {
+        let radius = ((3.5 * density).round() as i32).clamp(2, 10);
+        let dy = ((1.2 * density).round() as i32).max(1);
+        Some((blur_alpha_mask(&alpha_mask, phys_w, phys_h, radius), dy))
+    } else {
+        None
+    };
+
     let mut bytes = Vec::with_capacity((phys_w * phys_h * 4) as usize);
     let [cr, cg, cb, ca] = color;
     let base_alpha = f32::from(ca) / 255.0;
-    for coverage in alpha_mask {
-        let a = (coverage * base_alpha).clamp(0.0, 1.0);
-        let alpha = (a * 255.0).round() as u32;
-        let red = (f32::from(cr) * a).round() as u32;
-        let green = (f32::from(cg) * a).round() as u32;
-        let blue = (f32::from(cb) * a).round() as u32;
-        bytes.extend_from_slice(&((alpha << 24) | (red << 16) | (green << 8) | blue).to_ne_bytes());
+    for y in 0..phys_h {
+        for x in 0..phys_w {
+            let fg_a = (alpha_mask[(y * phys_w + x) as usize] * base_alpha).clamp(0.0, 1.0);
+            let shadow_a = if let Some((ref blurred, dy)) = halo {
+                let sy = (y - dy).clamp(0, phys_h - 1);
+                let raw = blurred[(sy * phys_w + x) as usize];
+                (raw * 1.55).clamp(0.0, 0.86) * base_alpha
+            } else {
+                0.0
+            };
+            let out_a = fg_a + shadow_a * (1.0 - fg_a);
+            let mix = |fg_c: u8, bg_c: f32| -> u32 {
+                (f32::from(fg_c) * fg_a + bg_c * shadow_a * (1.0 - fg_a))
+                    .round()
+                    .clamp(0.0, 255.0) as u32
+            };
+            let alpha = (out_a * 255.0).round() as u32;
+            let red = mix(cr, 6.0);
+            let green = mix(cg, 8.0);
+            let blue = mix(cb, 16.0);
+            bytes.extend_from_slice(
+                &((alpha << 24) | (red << 16) | (green << 8) | blue).to_ne_bytes(),
+            );
+        }
     }
 
     Some(LabelImage {
@@ -338,6 +397,36 @@ fn rasterize_label(
         physical: (phys_w, phys_h).into(),
         logical: (logical_w, height).into(),
     })
+}
+
+fn blur_alpha_mask(mask: &[f32], w: i32, h: i32, radius: i32) -> Vec<f32> {
+    let mut temp = vec![0.0_f32; mask.len()];
+    let mut out = mask.to_vec();
+    let norm = 1.0 / (2 * radius + 1) as f32;
+    for _ in 0..2 {
+        for y in 0..h {
+            let row = (y * w) as usize;
+            for x in 0..w {
+                let mut sum = 0.0_f32;
+                for k in -radius..=radius {
+                    let sx = (x + k).clamp(0, w - 1) as usize;
+                    sum += out[row + sx];
+                }
+                temp[row + x as usize] = sum * norm;
+            }
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let mut sum = 0.0_f32;
+                for k in -radius..=radius {
+                    let sy = (y + k).clamp(0, h - 1);
+                    sum += temp[(sy * w + x) as usize];
+                }
+                out[(y * w + x) as usize] = sum * norm;
+            }
+        }
+    }
+    out
 }
 
 fn rasterize_fallback_ascii(
@@ -588,79 +677,6 @@ fn rasterize_monogram(key: &MonogramKey, density: f64) -> LabelImage {
         physical: (size, size).into(),
         logical: (key.logical_size, key.logical_size).into(),
     }
-}
-
-#[derive(Default)]
-pub(super) struct CloseIconCache {
-    cached: Option<((i32, u32, bool), LabelImage)>,
-}
-
-impl CloseIconCache {
-    pub fn render(&mut self, logical_size: i32, scale: Scale<f64>, hovered: bool) -> &LabelImage {
-        let density = scale.x.max(scale.y).clamp(0.5, 4.0);
-        let key = (
-            logical_size.max(14),
-            (density * 1000.0).round() as u32,
-            hovered,
-        );
-        if self.cached.as_ref().is_none_or(|(prev, _)| prev != &key) {
-            let size = ((f64::from(key.0) * density).round() as i32).max(14);
-            let center = f64::from(size) * 0.5;
-            let radius = center - 0.5;
-            let arm = center * 0.36;
-            let stroke = (1.25 * density).max(1.0);
-            let bg = if hovered {
-                [226.0, 88.0, 98.0, 0.92]
-            } else {
-                [255.0, 255.0, 255.0, 0.14]
-            };
-            let mut bytes = Vec::with_capacity((size * size * 4) as usize);
-            for y in 0..size {
-                let dy = f64::from(y) + 0.5 - center;
-                for x in 0..size {
-                    let dx = f64::from(x) + 0.5 - center;
-                    let circle_cov = (0.5 - (dx.hypot(dy) - radius)).clamp(0.0, 1.0);
-                    let d1 = segment_dist(dx, dy, -arm, -arm, arm, arm);
-                    let d2 = segment_dist(dx, dy, -arm, arm, arm, -arm);
-                    let cross_cov = (0.5 - (d1.min(d2) - stroke * 0.5)).clamp(0.0, 1.0);
-                    let bg_a = bg[3] * circle_cov;
-                    let fg_a = (if hovered { 0.98 } else { 0.82 }) * cross_cov * circle_cov;
-                    let out_a = fg_a + bg_a * (1.0 - fg_a);
-                    let mix = |bg_c: f64| -> u32 {
-                        (250.0 * fg_a + bg_c * bg_a * (1.0 - fg_a)).round() as u32
-                    };
-                    let alpha = (out_a * 255.0).round() as u32;
-                    bytes.extend_from_slice(
-                        &((alpha << 24) | (mix(bg[0]) << 16) | (mix(bg[1]) << 8) | mix(bg[2]))
-                            .to_ne_bytes(),
-                    );
-                }
-            }
-            let image = LabelImage {
-                buffer: MemoryRenderBuffer::from_slice(
-                    &bytes,
-                    Fourcc::Argb8888,
-                    (size, size),
-                    1,
-                    Transform::Normal,
-                    None,
-                ),
-                physical: (size, size).into(),
-                logical: (key.0, key.0).into(),
-            };
-            self.cached = Some((key, image));
-        }
-        &self.cached.as_ref().unwrap().1
-    }
-}
-
-fn segment_dist(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
-    let vx = bx - ax;
-    let vy = by - ay;
-    let wx = px - ax;
-    let wy = py - ay;
-    let t = ((wx * vx + wy * vy) / (vx * vx + vy * vy)).clamp(0.0, 1.0);
-    (px - (ax + t * vx)).hypot(py - (ay + t * vy))
 }
 
 #[cfg(test)]

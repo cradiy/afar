@@ -37,6 +37,8 @@ tempfile = "3.27.0"
 pipewire = { version = "0.10.1", features = ["v0_3_65"] }
 ab_glyph = { version = "0.2.32", default-features = false, features = ["std"] }
 fontdb = { version = "0.24.0", default-features = false, features = ["fs"] }
+png = "0.18.1"
+resvg = { version = "0.49.0", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

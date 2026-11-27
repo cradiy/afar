@@ -85,63 +85,56 @@ fn alt_tab_freezes_recent_order_while_held_and_commits_only_the_final_choice() {
 }
 
 #[test]
-fn preview_keeps_minimized_windows_hidden_until_confirmation() {
+fn minimized_and_unbuffered_windows_are_excluded_from_switcher() {
     let (mut server, mut policy) = server();
     let mut client = Client::new(&mut server);
     let origin = client.window(&mut server, (100, 80));
     let b = client.window(&mut server, (100, 80));
     let c = client.window(&mut server, (100, 80));
+    // Create an unmapped/bufferless toplevel role that must never appear in the switcher.
+    let ghost_surface = client
+        .probe
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&client.queue.handle(), ());
+    let ghost_xdg = client.probe.shell.as_ref().unwrap().get_xdg_surface(
+        &ghost_surface,
+        &client.queue.handle(),
+        (),
+    );
+    let _ghost_top = ghost_xdg.get_toplevel(&client.queue.handle(), ());
+    ghost_surface.commit();
+    client.sync(&mut server);
+
     policy.reconcile_windows(&mut server, true);
     for window in [&b, &c] {
         server.set_window_minimized(&window.id, true);
     }
     focus(&mut server, &mut policy, &origin);
+
+    // With only `origin` visible and normal, Alt+Tab does not start a switcher session.
     key(&mut server, &mut policy, 56, KeyState::Pressed);
     tap(&mut server, &mut policy, 15);
-    let first = policy.switching.selected().unwrap().id().clone();
-    assert_ne!(first, origin.id);
-    tap(&mut server, &mut policy, 15);
-    let second = policy.switching.selected().unwrap().id().clone();
-    assert_ne!(first, second);
-    assert_ne!(second, origin.id);
-    assert_eq!(server.keyboard_focus(), Some(&origin.id));
-    assert!(
-        [&b, &c]
-            .iter()
-            .all(|window| server.window(&window.id).unwrap().is_minimized())
-    );
-    tap(&mut server, &mut policy, 1);
-    assert_eq!(server.keyboard_focus(), Some(&origin.id));
-    for window in [&b, &c] {
-        assert!(server.window(&window.id).unwrap().is_minimized());
-    }
+    assert!(!policy.switching.is_active());
     key(&mut server, &mut policy, 56, KeyState::Released);
-    key(&mut server, &mut policy, 56, KeyState::Pressed);
-    tap(&mut server, &mut policy, 15);
-    tap(&mut server, &mut policy, 15);
-    let selected = policy.switching.selected().unwrap().id().clone();
-    key(&mut server, &mut policy, 56, KeyState::Released);
-    for window in [&b, &c] {
-        assert_eq!(
-            server.window(&window.id).unwrap().is_minimized(),
-            window.id != selected
-        );
-    }
-    for window in [&origin, &b, &c] {
-        server.set_window_minimized(&window.id, true);
-    }
+    assert!(server.window(&b.id).unwrap().is_minimized());
+    assert!(server.window(&c.id).unwrap().is_minimized());
+
+    // Restoring `b` admits exactly [origin, b]; `c` (minimized) and `ghost` (unbuffered) stay excluded.
+    server.set_window_minimized(&b.id, false);
     policy.reconcile_windows(&mut server, true);
-    assert!(server.keyboard_focus().is_none());
+    focus(&mut server, &mut policy, &origin);
     key(&mut server, &mut policy, 56, KeyState::Pressed);
     tap(&mut server, &mut policy, 15);
-    assert!(policy.switching.selected().is_some());
-    assert!(server.keyboard_focus().is_none());
-    tap(&mut server, &mut policy, 1);
-    assert!(server.keyboard_focus().is_none());
-    for window in [&origin, &b, &c] {
-        assert!(server.window(&window.id).unwrap().is_minimized());
-    }
+    assert_eq!(policy.switching.selected().unwrap().id(), &b.id);
+    tap(&mut server, &mut policy, 15);
+    assert_eq!(policy.switching.selected().unwrap().id(), &origin.id);
+    tap(&mut server, &mut policy, 15);
+    assert_eq!(policy.switching.selected().unwrap().id(), &b.id);
     key(&mut server, &mut policy, 56, KeyState::Released);
+    assert_eq!(server.keyboard_focus(), Some(&b.id));
+    assert!(server.window(&c.id).unwrap().is_minimized());
 }
 
 #[test]
@@ -242,6 +235,7 @@ fn modal_parent_minimization_and_paused_seats_preserve_the_original_visibility_r
     let (mut server, mut policy) = server();
     let mut client = Client::new(&mut server);
     let origin = client.window(&mut server, (100, 80));
+    let other = client.window(&mut server, (100, 80));
     let parent = client.window(&mut server, (100, 80));
     let dialog = client.window(&mut server, (100, 80));
     dialog.top.set_parent(Some(&parent.top));
@@ -254,10 +248,11 @@ fn modal_parent_minimization_and_paused_seats_preserve_the_original_visibility_r
     client.sync(&mut server);
     policy.reconcile_windows(&mut server, true);
     server.set_window_minimized(&parent.id, true);
+    focus(&mut server, &mut policy, &other);
     focus(&mut server, &mut policy, &origin);
     key(&mut server, &mut policy, 56, KeyState::Pressed);
     tap(&mut server, &mut policy, 15);
-    assert!(policy.switching.selected().is_some());
+    assert_eq!(policy.switching.selected().unwrap().id(), &other.id);
     assert_eq!(server.keyboard_focus(), Some(&origin.id));
     tap(&mut server, &mut policy, 1);
     assert_eq!(server.keyboard_focus(), Some(&origin.id));
@@ -328,7 +323,7 @@ fn batched_handoff_keys_drain_before_modifier_release_commits_the_switch() {
 }
 
 #[test]
-fn held_modifier_hl_navigation_and_in_place_close_preserve_switcher_continuity() {
+fn held_modifier_hl_navigation_respects_wrap_setting_and_is_read_only() {
     let (mut server, mut policy) = server();
     let mut client = Client::new(&mut server);
     let a = client.window(&mut server, (120, 90));
@@ -340,32 +335,59 @@ fn held_modifier_hl_navigation_and_in_place_close_preserve_switcher_continuity()
         focus(&mut server, &mut policy, window);
     }
 
-    // Recent order is [d, c, b, a]; Alt+Tab selects c (index 1).
+    // 1. Default `switcher { wrap #true }`: recent order is [d, c, b, a].
     key(&mut server, &mut policy, 56, KeyState::Pressed);
     tap(&mut server, &mut policy, 15);
     assert_eq!(policy.switching.selected().unwrap().id(), &c.id);
 
-    // Pressing 'l' (evdev 38) steps right to b; 'h' (evdev 35) steps left back to c.
+    // 'l' steps right and wraps past the end; 'h' steps left and wraps back.
     tap(&mut server, &mut policy, 38);
     assert_eq!(policy.switching.selected().unwrap().id(), &b.id);
     tap(&mut server, &mut policy, 38);
     assert_eq!(policy.switching.selected().unwrap().id(), &a.id);
+    tap(&mut server, &mut policy, 38);
+    assert_eq!(policy.switching.selected().unwrap().id(), &d.id);
     tap(&mut server, &mut policy, 35);
-    assert_eq!(policy.switching.selected().unwrap().id(), &b.id);
-
-    // Pressing 'd' (evdev 32) requests closing 'b'; when 'b' unmaps, switcher stays
-    // active and selects the surviving neighbor ('a') rather than aborting.
-    tap(&mut server, &mut policy, 32);
-    b.top.destroy();
-    b._xdg.destroy();
-    b.surface.destroy();
-    client.sync(&mut server);
-    policy.reconcile_windows(&mut server, true);
-    assert!(policy.switching.is_active());
     assert_eq!(policy.switching.selected().unwrap().id(), &a.id);
 
-    // Releasing Alt commits 'a'.
+    // Switcher is strictly read-only: 'd', 'x', and Delete do not close or mutate windows.
+    for code in [32, 45, 111] {
+        tap(&mut server, &mut policy, code);
+    }
+    client.sync(&mut server);
+    assert_eq!(client.probe.closed, 0);
+    assert_eq!(policy.switching.selected().unwrap().id(), &a.id);
+
     key(&mut server, &mut policy, 56, KeyState::Released);
     assert!(!policy.switching.is_active());
     assert_eq!(server.keyboard_focus(), Some(&a.id));
+
+    // 2. Reload `switcher { wrap #false }`: recent order is now [a, d, c, b].
+    let mut no_wrap = interaction_settings();
+    no_wrap.switcher.wrap = false;
+    assert!(policy.offer_configuration(&mut server, no_wrap).unwrap());
+
+    key(&mut server, &mut policy, 56, KeyState::Pressed);
+    tap(&mut server, &mut policy, 15);
+    assert_eq!(policy.switching.selected().unwrap().id(), &d.id);
+    tap(&mut server, &mut policy, 38);
+    assert_eq!(policy.switching.selected().unwrap().id(), &c.id);
+    tap(&mut server, &mut policy, 38);
+    assert_eq!(policy.switching.selected().unwrap().id(), &b.id);
+    // Clamps at the right boundary instead of wrapping back to `a`.
+    tap(&mut server, &mut policy, 38);
+    assert_eq!(policy.switching.selected().unwrap().id(), &b.id);
+
+    // Step all the way left and verify clamping at index 0 (`a`).
+    tap(&mut server, &mut policy, 35);
+    tap(&mut server, &mut policy, 35);
+    tap(&mut server, &mut policy, 35);
+    assert_eq!(policy.switching.selected().unwrap().id(), &a.id);
+    tap(&mut server, &mut policy, 35);
+    assert_eq!(policy.switching.selected().unwrap().id(), &a.id);
+
+    tap(&mut server, &mut policy, 38);
+    assert_eq!(policy.switching.selected().unwrap().id(), &d.id);
+    key(&mut server, &mut policy, 56, KeyState::Released);
+    assert_eq!(server.keyboard_focus(), Some(&d.id));
 }

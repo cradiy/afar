@@ -8,6 +8,7 @@ allow = [
     "Apache-2.0",
     # The LLVM exception adds redistribution permissions to Apache-2.0.
     "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
     "BSD-3-Clause",
     "ISC",
     "MIT",

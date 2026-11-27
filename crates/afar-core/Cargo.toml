@@ -29,6 +29,8 @@ serde.workspace = true
 serde_json.workspace = true
 ab_glyph.workspace = true
 fontdb.workspace = true
+png.workspace = true
+resvg.workspace = true
 
 [dev-dependencies]
 afar-protocols = { workspace = true, features = ["client"] }

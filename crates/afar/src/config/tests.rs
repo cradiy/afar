@@ -247,6 +247,17 @@ fn keyboard_configuration_rejects_invalid_mappings_and_ambiguous_fields_with_loc
     assert_eq!(settings.keyboard.repeat_rate, 0);
     assert_eq!(settings.keyboard.repeat_delay, 0);
     assert_eq!(settings.steps.normal, 8);
+
+    assert!(Settings::defaults().switcher.wrap);
+    let no_wrap = Settings::parse(Path::new("switcher.kdl"), "switcher { wrap #false; }").unwrap();
+    assert!(!no_wrap.switcher.wrap);
+    for invalid in [
+        "switcher { wrap \"false\"; }",
+        "switcher { wrap #true; wrap #false; }",
+        "switcher { unknown #true; }",
+    ] {
+        assert!(Settings::parse(Path::new("switcher.kdl"), invalid).is_err());
+    }
 }
 
 #[test]

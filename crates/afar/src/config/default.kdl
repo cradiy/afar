@@ -67,6 +67,9 @@ pointer {
     top-edge-maximize #true
     edge-threshold 8
 }
+switcher {
+    wrap #true
+}
 layout {
     default "scrolling"
     padding {

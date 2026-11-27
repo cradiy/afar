@@ -517,7 +517,9 @@ fn tile_pointer_drag_and_keyboard_reorder_preserve_restore_geometry_and_minimize
     policy.reconcile_windows(&mut server, true);
     assert!(server.window(&a.id).unwrap().is_minimized());
     assert_eq!(slot(&server, &b), Rectangle::from_size((1000, 600).into()));
-    chord(&mut server, &mut policy, &[125, 15]); // Super+Tab restores a minimized member.
+    chord(&mut server, &mut policy, &[125, 15]);
+    assert!(server.window(&a.id).unwrap().is_minimized());
+    assert!(server.activate_window(&a.id));
     policy.reconcile_windows(&mut server, true);
     assert_eq!(server.keyboard_focus(), Some(&a.id));
     assert!(!server.window(&a.id).unwrap().is_minimized());

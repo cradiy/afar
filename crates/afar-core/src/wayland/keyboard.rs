@@ -162,16 +162,37 @@ impl WaylandServer {
         self.state.keyboard_focus.is_some() || self.state.keyboard.current_focus().is_some()
     }
 
-    /// Resolves the window to preview without restoring a minimized branch.
+    /// Resolves a visible, non-minimized normal application window with committed
+    /// surface content. Minimized windows, bufferless surfaces, and X11 helper,
+    /// menu, tray, or skip-taskbar/pager windows are excluded.
     pub fn window_switcher_target(&self, id: &WindowId) -> Option<&super::Window> {
-        let window = self.window(id)?;
-        if !self.state.keyboard_focusable(window) {
+        let target = self.state.keyboard_target(id)?;
+        let window = self.window(&target)?;
+        let geometry = window.geometry()?;
+        let has_buffer = smithay::backend::renderer::utils::with_renderer_surface_state(
+            window.surface(),
+            |state| state.buffer().is_some(),
+        )
+        .unwrap_or(false);
+        if !has_buffer || geometry.size.w <= 0 || geometry.size.h <= 0 {
             return None;
         }
-        if window.is_minimized() {
-            return Some(window);
+        if let Some(x11) = window.x11() {
+            use smithay::xwayland::xwm::WmWindowType;
+            let normal_x11 = !x11.is_override_redirect()
+                && !x11.is_skip_taskbar()
+                && !x11.is_skip_pager()
+                && matches!(
+                    x11.window_type(),
+                    None | Some(WmWindowType::Normal | WmWindowType::Dialog)
+                )
+                && geometry.size.w > 1
+                && geometry.size.h > 1;
+            if !normal_x11 {
+                return None;
+            }
         }
-        self.window(&self.state.keyboard_target(id)?)
+        Some(window)
     }
 
     /// Changes keyboard focus without changing placement or stacking. Only a

@@ -1,31 +1,26 @@
 use std::{cell::RefCell, collections::HashMap, sync::Mutex, time::Instant};
 
 use smithay::{
-    backend::{
-        allocator::Fourcc,
-        renderer::{
-            element::{
-                Element, Id, Kind, RenderElement,
-                memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
-                surface::WaylandSurfaceRenderElement,
-                utils::{CropRenderElement, Relocate, RelocateRenderElement, RescaleRenderElement},
-            },
-            utils::{CommitCounter, DamageSet, OpaqueRegions},
+    backend::renderer::{
+        element::{
+            Element, Id, RenderElement,
+            surface::WaylandSurfaceRenderElement,
+            utils::{CropRenderElement, Relocate, RelocateRenderElement, RescaleRenderElement},
         },
+        utils::{CommitCounter, DamageSet, OpaqueRegions},
     },
     input::pointer::AxisFrame,
     output::WeakOutput,
-    utils::{
-        Buffer, Logical, Physical, Point, Rectangle, Scale, Transform, user_data::UserDataMap,
-    },
+    utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, user_data::UserDataMap},
 };
 
 use super::{
     SceneElement, WaylandServer, Window, WindowMapping,
     appearance::{AppearanceRenderer, Draw, Shape},
     background::OverlayBlur,
+    desktop_icon::AppIconSlot,
     overlay::{self, Overlay, OverlayGeometry, start_fade},
-    text::{CloseIconCache, LabelCache, MonogramCache},
+    text::{LabelCache, MonogramCache},
     transition::Fade,
 };
 
@@ -33,7 +28,6 @@ use super::{
 pub(super) struct Switcher {
     view: Option<View>,
     pressed: Option<WindowMapping>,
-    closed: Option<WindowMapping>,
     cancelled: bool,
     scroll_accum: f64,
     scroll_steps: i32,
@@ -44,12 +38,13 @@ struct CardCache {
     hero_edge: Id,
     hero_shadow: Id,
     hero_well: Id,
-    pill: Id,
-    pill_edge: Id,
+    badge_bg: Id,
+    badge_edge: Id,
+    badge_shadow: Id,
     dock_card: Id,
     dock_edge: Id,
-    hero_icon: Option<PreviewIcon>,
-    dock_icon: Option<PreviewIcon>,
+    hero_icon: AppIconSlot,
+    dock_icon: AppIconSlot,
     hero_monogram: MonogramCache,
     dock_monogram: MonogramCache,
     title: LabelCache,
@@ -62,12 +57,13 @@ impl Default for CardCache {
             hero_edge: Id::new(),
             hero_shadow: Id::new(),
             hero_well: Id::new(),
-            pill: Id::new(),
-            pill_edge: Id::new(),
+            badge_bg: Id::new(),
+            badge_edge: Id::new(),
+            badge_shadow: Id::new(),
             dock_card: Id::new(),
             dock_edge: Id::new(),
-            hero_icon: None,
-            dock_icon: None,
+            hero_icon: AppIconSlot::default(),
+            dock_icon: AppIconSlot::default(),
             hero_monogram: MonogramCache::default(),
             dock_monogram: MonogramCache::default(),
             title: LabelCache::default(),
@@ -91,6 +87,7 @@ struct View {
     output: WeakOutput,
     windows: Vec<WindowMapping>,
     selected: usize,
+    wrap: bool,
     backdrop_blur: OverlayBlur,
     dim: Id,
     dock_panel: Id,
@@ -98,21 +95,13 @@ struct View {
     dock_shadow: Id,
     dock_highlight: Id,
     caches: RefCell<HashMap<WindowMapping, CardCache>>,
-    close_icon: RefCell<CloseIconCache>,
     hovered_stage: Option<usize>,
     hovered_dock: Option<usize>,
-    hovered_close: Option<usize>,
     open: bool,
     opacity: f32,
     fade: Option<(f32, Fade)>,
     track_motion: Option<TrackMotion>,
     revision: CommitCounter,
-}
-
-pub(super) struct PreviewIcon {
-    source: u64,
-    buffer: MemoryRenderBuffer,
-    size: i32,
 }
 
 impl View {
@@ -148,8 +137,7 @@ struct StageCard {
     rel: f64,
     card: Rectangle<f64, Logical>,
     well: Rectangle<f64, Logical>,
-    pill: Rectangle<f64, Logical>,
-    close: Option<Rectangle<f64, Logical>>,
+    badge: Rectangle<f64, Logical>,
     scale: f64,
 }
 
@@ -164,8 +152,8 @@ struct SpatialLayout {
     dock: DockLayout,
 }
 
-fn wrapped_delta(raw: f64, count: usize) -> f64 {
-    if count <= 2 {
+fn relative_delta(raw: f64, count: usize, wrap: bool) -> f64 {
+    if !wrap || count <= 2 {
         return raw;
     }
     let span = count as f64;
@@ -179,7 +167,7 @@ fn wrapped_delta(raw: f64, count: usize) -> f64 {
 }
 
 impl SpatialLayout {
-    fn compute(area: Rectangle<i32, Logical>, count: usize, focus_pos: f64) -> Self {
+    fn compute(area: Rectangle<i32, Logical>, count: usize, focus_pos: f64, wrap: bool) -> Self {
         let aw = f64::from(area.size.w).max(120.0);
         let ah = f64::from(area.size.h).max(100.0);
         let ox = f64::from(area.loc.x);
@@ -194,11 +182,10 @@ impl SpatialLayout {
 
         let ideal_mini_w = (mini_h * 1.52).round();
         let visible_slots = count.clamp(1, 12);
-        let fit_mini_w = ((max_dock_w - dock_pad * 2.0 - dock_gap * (visible_slots as f64 - 1.0))
+        let mini_w = ((max_dock_w - dock_pad * 2.0 - dock_gap * (visible_slots as f64 - 1.0))
             / visible_slots as f64)
             .floor()
             .clamp(38.0, ideal_mini_w);
-        let mini_w = fit_mini_w;
 
         let total_strip_w = count as f64 * mini_w + (count.saturating_sub(1) as f64) * dock_gap;
         let inner_dock_w = total_strip_w.min(max_dock_w - dock_pad * 2.0);
@@ -207,10 +194,12 @@ impl SpatialLayout {
         let dock_y = oy + ah - dock_bottom - dock_h;
         let dock_panel = Rectangle::new((dock_x, dock_y).into(), (dock_w, dock_h).into());
 
-        let normalized_focus = if count > 0 {
+        let normalized_focus = if count == 0 {
+            0.0
+        } else if wrap {
             focus_pos.rem_euclid(count as f64)
         } else {
-            0.0
+            focus_pos.clamp(0.0, (count - 1) as f64)
         };
         let strip_scroll = if total_strip_w > inner_dock_w {
             let center_target = normalized_focus * (mini_w + dock_gap) + mini_w * 0.5;
@@ -229,7 +218,7 @@ impl SpatialLayout {
                 continue;
             }
             let proximity =
-                (1.0 - wrapped_delta(index as f64 - focus_pos, count).abs()).clamp(0.0, 1.0);
+                (1.0 - relative_delta(index as f64 - focus_pos, count, wrap).abs()).clamp(0.0, 1.0);
             let lift = 3.5 * proximity;
             let rect = Rectangle::new(
                 (x, dock_y + dock_pad - lift).into(),
@@ -247,10 +236,10 @@ impl SpatialLayout {
             (mini_w, mini_h).into(),
         );
 
-        let top_margin = (ah * 0.055).clamp(14.0, 38.0);
-        let pill_space = (ah * 0.085).clamp(28.0, 44.0);
-        let stage_top = oy + top_margin + pill_space;
-        let stage_bottom = (dock_y - (ah * 0.04).clamp(10.0, 26.0)).max(stage_top + 64.0);
+        let top_margin = (ah * 0.05).clamp(14.0, 34.0);
+        let caption_space = (ah * 0.075).clamp(26.0, 40.0);
+        let stage_top = oy + top_margin + caption_space;
+        let stage_bottom = (dock_y - (ah * 0.055).clamp(16.0, 34.0)).max(stage_top + 64.0);
         let stage_h = stage_bottom - stage_top;
 
         let hero_w = (aw * 0.36).clamp(160.0, 740.0).min(aw - 28.0);
@@ -261,7 +250,7 @@ impl SpatialLayout {
 
         let mut stage = Vec::new();
         for index in 0..count {
-            let rel = wrapped_delta(index as f64 - focus_pos, count);
+            let rel = relative_delta(index as f64 - focus_pos, count, wrap);
             if rel.abs() > 2.35 {
                 continue;
             }
@@ -274,38 +263,26 @@ impl SpatialLayout {
             let cx = stage_center_x + compressed * pitch;
             let cy = stage_center_y + dist.min(2.0) * 6.0;
             let card = Rectangle::new((cx - w * 0.5, cy - h * 0.5).into(), (w, h).into());
-            let pad = (10.0 * scale).clamp(5.0, 12.0);
+            let pad = (9.0 * scale).clamp(5.0, 11.0);
             let well = inset(card, pad);
 
-            let pill_w = (w * 0.68).clamp(120.0, 380.0).min(w);
-            let pill_h = (30.0 * scale.sqrt()).clamp(22.0, 32.0);
-            let pill = Rectangle::new(
+            // Straddling oversized 3D app icon badge across the bottom border of the card
+            let badge_dim = (38.0 * scale).round().clamp(24.0, 40.0);
+            let badge = Rectangle::new(
                 (
-                    cx - pill_w * 0.5,
-                    card.loc.y - pill_h - (8.0 * scale).max(4.0),
+                    cx - badge_dim * 0.5,
+                    card.loc.y + card.size.h - badge_dim * 0.56,
                 )
                     .into(),
-                (pill_w, pill_h).into(),
+                (badge_dim, badge_dim).into(),
             );
-            let close = (dist < 0.45 && pill_w >= 96.0).then(|| {
-                let cs = (pill_h - 8.0).clamp(16.0, 22.0);
-                Rectangle::new(
-                    (
-                        pill.loc.x + pill.size.w - cs - 6.0,
-                        pill.loc.y + (pill_h - cs) * 0.5,
-                    )
-                        .into(),
-                    (cs, cs).into(),
-                )
-            });
 
             stage.push(StageCard {
                 index,
                 rel,
                 card,
                 well,
-                pill,
-                close,
+                badge,
                 scale,
             });
         }
@@ -340,7 +317,11 @@ impl Switcher {
         let Some(view) = &mut self.view else {
             return false;
         };
+        let mut dirty = false;
         if view.fade.is_some() || view.track_motion.is_some() {
+            dirty = true;
+        }
+        if dirty {
             view.revision.increment();
         }
         if let Some((from, fade)) = &mut view.fade {
@@ -388,6 +369,7 @@ impl WaylandServer {
         output: &WeakOutput,
         windows: &[WindowMapping],
         selected: usize,
+        wrap: bool,
     ) {
         let animate = self.state.animate_placements();
         let now = Instant::now();
@@ -398,16 +380,21 @@ impl WaylandServer {
             .as_mut()
             .filter(|view| view.output == *output)
         {
-            if view.open && view.windows == windows && view.selected == selected {
+            if view.open
+                && view.windows == windows
+                && view.selected == selected
+                && view.wrap == wrap
+            {
                 return;
             }
+            view.wrap = wrap;
             if animate
                 && !windows.is_empty()
                 && view.windows == windows
                 && view.selected != selected
             {
                 let current = view.focus_position();
-                let delta = wrapped_delta(selected as f64 - current, windows.len());
+                let delta = relative_delta(selected as f64 - current, windows.len(), wrap);
                 view.track_motion = Some(TrackMotion {
                     from: selected as f64 - delta,
                     to: selected as f64,
@@ -424,7 +411,6 @@ impl WaylandServer {
                     .retain(|mapping, _| windows.contains(mapping));
                 view.hovered_stage = None;
                 view.hovered_dock = None;
-                view.hovered_close = None;
             }
             if !view.open {
                 view.open = true;
@@ -436,19 +422,18 @@ impl WaylandServer {
             if view.selected != selected {
                 view.hovered_stage = None;
                 view.hovered_dock = None;
-                view.hovered_close = None;
             }
             view.selected = selected;
             view.revision.increment();
         } else {
             self.state.switcher.scroll_accum = 0.0;
             self.state.switcher.scroll_steps = 0;
-            self.state.switcher.closed = None;
             self.state.switcher.cancelled = false;
             self.state.switcher.view = Some(View {
                 output: output.clone(),
                 windows: windows.to_vec(),
                 selected,
+                wrap,
                 backdrop_blur: OverlayBlur::default(),
                 dim: Id::new(),
                 dock_panel: Id::new(),
@@ -456,10 +441,8 @@ impl WaylandServer {
                 dock_shadow: Id::new(),
                 dock_highlight: Id::new(),
                 caches: RefCell::new(HashMap::new()),
-                close_icon: RefCell::new(CloseIconCache::default()),
                 hovered_stage: None,
                 hovered_dock: None,
-                hovered_close: None,
                 open: true,
                 opacity: if animate { 0. } else { 1. },
                 fade: animate.then(|| (0., start_fade(now))),
@@ -472,7 +455,6 @@ impl WaylandServer {
 
     pub fn hide_window_switcher(&mut self) -> bool {
         self.state.switcher.pressed = None;
-        self.state.switcher.closed = None;
         self.state.switcher.cancelled = false;
         self.state.switcher.scroll_accum = 0.0;
         self.state.switcher.scroll_steps = 0;
@@ -485,7 +467,6 @@ impl WaylandServer {
         }
         view.hovered_stage = None;
         view.hovered_dock = None;
-        view.hovered_close = None;
         if animate && view.opacity > 0. {
             view.open = false;
             view.fade = Some((view.opacity, start_fade(Instant::now())));
@@ -500,7 +481,6 @@ impl WaylandServer {
     /// the switcher.
     pub fn clear_window_switcher(&mut self) {
         self.state.switcher.pressed = None;
-        self.state.switcher.closed = None;
         self.state.switcher.cancelled = false;
         self.state.switcher.scroll_accum = 0.0;
         self.state.switcher.scroll_steps = 0;
@@ -519,19 +499,16 @@ impl WaylandServer {
             return;
         };
         let Some((point, output)) = pointer.zip(self.state.outputs.get(&view.output)) else {
-            if view.hovered_stage.take().is_some()
-                || view.hovered_dock.take().is_some()
-                || view.hovered_close.take().is_some()
-            {
+            if view.hovered_stage.take().is_some() || view.hovered_dock.take().is_some() {
                 view.revision.increment();
                 self.state.output_update = true;
             }
             return;
         };
         let bounds = output.configuration.bounds().to_i32_round();
-        let layout = SpatialLayout::compute(bounds, view.windows.len(), view.focus_position());
+        let layout =
+            SpatialLayout::compute(bounds, view.windows.len(), view.focus_position(), view.wrap);
 
-        let mut next_close = None;
         let mut next_stage = None;
         let mut next_dock = None;
 
@@ -545,13 +522,10 @@ impl WaylandServer {
                 .filter(|&index| index != view.selected);
         } else {
             for card in &layout.stage {
-                if let Some(close) = card.close
-                    && Shape::contains(view.stage_rect(bounds, close), 11, point)
+                let badge_radius = (card.badge.size.w * 0.30).round() as u32;
+                if Shape::contains(view.stage_rect(bounds, card.card), 16, point)
+                    || Shape::contains(view.stage_rect(bounds, card.badge), badge_radius, point)
                 {
-                    next_close = Some(card.index);
-                    break;
-                }
-                if Shape::contains(view.stage_rect(bounds, card.card), 16, point) {
                     if card.index != view.selected {
                         next_stage = Some(card.index);
                     }
@@ -560,12 +534,9 @@ impl WaylandServer {
             }
         }
 
-        if (view.hovered_stage, view.hovered_dock, view.hovered_close)
-            != (next_stage, next_dock, next_close)
-        {
+        if (view.hovered_stage, view.hovered_dock) != (next_stage, next_dock) {
             view.hovered_stage = next_stage;
             view.hovered_dock = next_dock;
-            view.hovered_close = next_close;
             view.revision.increment();
             self.state.output_update = true;
         }
@@ -638,41 +609,29 @@ impl WaylandServer {
             return false;
         }
         let area = bounds.to_i32_round();
-        let layout = SpatialLayout::compute(area, view.windows.len(), view.focus_position());
+        let layout =
+            SpatialLayout::compute(area, view.windows.len(), view.focus_position(), view.wrap);
 
         if Shape::contains(view.dock_rect(layout.dock.panel), 18, point) {
-            if let Some((index, _)) = layout
-                .dock
-                .cards
-                .iter()
-                .find(|(_, card)| Shape::contains(view.dock_rect(*card), 8, point))
+            if button == 0x110
+                && let Some((index, _)) = layout
+                    .dock
+                    .cards
+                    .iter()
+                    .find(|(_, card)| Shape::contains(view.dock_rect(*card), 8, point))
             {
-                let target = view.windows[*index].clone();
-                if button == 0x110 {
-                    self.state.switcher.pressed = Some(target);
-                } else if button == 0x112 {
-                    self.state.switcher.closed = Some(target);
-                }
+                self.state.switcher.pressed = Some(view.windows[*index].clone());
             }
             return true;
         }
 
         for card in &layout.stage {
-            if button == 0x110
-                && let Some(close) = card.close
-                && Shape::contains(view.stage_rect(area, close), 11, point)
-            {
-                self.state.switcher.closed = Some(view.windows[card.index].clone());
-                return true;
-            }
+            let badge_radius = (card.badge.size.w * 0.30).round() as u32;
             if Shape::contains(view.stage_rect(area, card.card), 16, point)
-                || Shape::contains(view.stage_rect(area, card.pill), 15, point)
+                || Shape::contains(view.stage_rect(area, card.badge), badge_radius, point)
             {
-                let target = view.windows[card.index].clone();
                 if button == 0x110 {
-                    self.state.switcher.pressed = Some(target);
-                } else if button == 0x112 {
-                    self.state.switcher.closed = Some(target);
+                    self.state.switcher.pressed = Some(view.windows[card.index].clone());
                 }
                 return true;
             }
@@ -686,10 +645,6 @@ impl WaylandServer {
 
     pub fn take_window_switcher_press(&mut self) -> Option<WindowMapping> {
         self.state.switcher.pressed.take()
-    }
-
-    pub fn take_window_switcher_close(&mut self) -> Option<WindowMapping> {
-        self.state.switcher.closed.take()
     }
 
     pub fn take_window_switcher_cancel(&mut self) -> bool {
@@ -724,7 +679,8 @@ impl WaylandServer {
             .configuration
             .bounds();
         let bounds = area.to_i32_round();
-        let layout = SpatialLayout::compute(bounds, view.windows.len(), view.focus_position());
+        let layout =
+            SpatialLayout::compute(bounds, view.windows.len(), view.focus_position(), view.wrap);
         let overlay = Overlay::<R> {
             programs: programs.unwrap(),
             blur: blur_programs,
@@ -759,11 +715,11 @@ impl WaylandServer {
                     if placed_mini.size.w >= 44.0 && placed_mini.size.h >= 30.0 {
                         let badge_rect = Rectangle::new(
                             (
-                                placed_mini.loc.x + placed_mini.size.w - 18.0,
-                                placed_mini.loc.y + placed_mini.size.h - 18.0,
+                                placed_mini.loc.x + placed_mini.size.w - 19.0,
+                                placed_mini.loc.y + placed_mini.size.h - 19.0,
                             )
                                 .into(),
-                            (15.0, 15.0).into(),
+                            (16.0, 16.0).into(),
                         );
                         self.push_window_icon(
                             renderer,
@@ -771,7 +727,7 @@ impl WaylandServer {
                             &mut cache.dock_icon,
                             &mut cache.dock_monogram,
                             geometry.shape(badge_rect, 4).rect,
-                            15,
+                            16,
                             scale,
                             view.opacity,
                             &mut elements,
@@ -829,7 +785,7 @@ impl WaylandServer {
             ));
         }
 
-        // 2. Main Panoramic Spatial Carousel (ordered front-to-back from center hero outward)
+        // 2. Main Panoramic Spatial Carousel (Option D: Clean Caption + Straddling 3D App Badge)
         for stage_card in &layout.stage {
             let mapping = &view.windows[stage_card.index];
             let cache = caches.entry(mapping.clone()).or_default();
@@ -839,109 +795,93 @@ impl WaylandServer {
 
             let placed_card = view.stage_rect(bounds, stage_card.card);
             let placed_well = view.stage_rect(bounds, stage_card.well);
-            let placed_pill = view.stage_rect(bounds, stage_card.pill);
+            let placed_badge = view.stage_rect(bounds, stage_card.badge);
 
             if let Some(window) = self
                 .window(mapping.id())
                 .filter(|window| window.matches_mapping(mapping))
             {
-                // Floating Title & Icon Pill above Hero / adjacent windows
-                if focus_weight > 0.15 && placed_pill.size.w >= 72.0 && placed_pill.size.h >= 18.0 {
-                    let pill_alpha = view.opacity * (0.35 + 0.65 * focus_weight);
-                    if let Some(close_rect) = stage_card.close {
-                        let close_placed = view.stage_rect(bounds, close_rect);
-                        let close_phys = geometry.shape(close_placed, 0).rect;
-                        let hovered = view.hovered_close == Some(stage_card.index);
-                        let logical_cs = close_placed.size.w.round() as i32;
-                        let mut close_cache = view.close_icon.borrow_mut();
-                        let close_img = close_cache.render(logical_cs, scale, hovered);
-                        elements.push(close_img.element(renderer, close_phys.loc, pill_alpha)?);
+                // Frameless pure-white caption with soft dark halo above the Hero window
+                if focus_weight > 0.35 && placed_card.size.w >= 96.0 {
+                    let caption_alpha =
+                        view.opacity * ((focus_weight - 0.35) / 0.65).clamp(0.0, 1.0);
+                    let max_caption_w = (placed_card.size.w * 0.96).floor() as i32;
+                    let caption_h = 28;
+                    let raw_title = window
+                        .title()
+                        .filter(|t| !t.trim().is_empty())
+                        .or_else(|| window.app_id().filter(|id| !id.trim().is_empty()));
+                    let title_str = raw_title.as_deref().unwrap_or("Window");
+                    let font_px = (14.5 * stage_card.scale.sqrt()).clamp(12.5, 15.5) as f32;
+                    if let Some(label) = cache.title.render_glow(
+                        title_str,
+                        max_caption_w,
+                        caption_h,
+                        font_px,
+                        scale,
+                        [248, 250, 255, 252],
+                    ) {
+                        let lw = f64::from(label.logical_size().w);
+                        let lh = f64::from(label.logical_size().h);
+                        let caption_rect = Rectangle::new(
+                            (
+                                placed_card.loc.x + (placed_card.size.w - lw) * 0.5,
+                                placed_card.loc.y - lh - 9.0,
+                            )
+                                .into(),
+                            (lw, lh).into(),
+                        );
+                        let phys = geometry.shape(caption_rect, 0).rect;
+                        elements.push(label.element(renderer, phys.loc, caption_alpha)?);
                     }
+                }
 
-                    let icon_pad = 6.0;
-                    let icon_dim = (placed_pill.size.h - icon_pad * 2.0).clamp(14.0, 20.0);
-                    let icon_rect = Rectangle::new(
-                        (
-                            placed_pill.loc.x + icon_pad + 2.0,
-                            placed_pill.loc.y + (placed_pill.size.h - icon_dim) * 0.5,
-                        )
-                            .into(),
-                        (icon_dim, icon_dim).into(),
-                    );
+                // Straddling oversized 3D application icon badge on the bottom edge
+                let badge_dim = placed_badge.size.w;
+                if badge_dim >= 18.0 {
+                    let badge_radius = (badge_dim * 0.30).round().max(6.0) as u32;
+                    let badge_shape = geometry.shape(placed_badge, badge_radius);
+                    let icon_inset = (badge_dim * 0.11).clamp(2.5, 4.5);
+                    let icon_rect = inset(placed_badge, icon_inset);
+                    let icon_logical = icon_rect.size.w.round().max(14.0) as i32;
+
                     self.push_window_icon(
                         renderer,
                         window,
                         &mut cache.hero_icon,
                         &mut cache.hero_monogram,
-                        geometry.shape(icon_rect, 4).rect,
-                        icon_dim.round() as i32,
+                        geometry
+                            .shape(icon_rect, badge_radius.saturating_sub(2))
+                            .rect,
+                        icon_logical,
                         scale,
-                        pill_alpha,
+                        chrome_opacity,
                         &mut elements,
                     )?;
 
-                    let right_reserve = if stage_card.close.is_some() {
-                        placed_pill.size.h + 4.0
-                    } else {
-                        10.0
-                    };
-                    let text_left = icon_rect.loc.x + icon_dim + 7.0;
-                    let text_max_w = (placed_pill.loc.x + placed_pill.size.w
-                        - right_reserve
-                        - text_left)
-                        .floor() as i32;
-                    let text_h = (placed_pill.size.h - 4.0).floor() as i32;
-                    let raw_title = window
-                        .title()
-                        .filter(|t| !t.trim().is_empty())
-                        .or_else(|| window.app_id().filter(|id| !id.trim().is_empty()));
-                    let base_title = raw_title.as_deref().unwrap_or("Window");
-                    let display_title = if window.is_minimized() {
-                        format!("{base_title}  ·  Minimized")
-                    } else {
-                        base_title.to_owned()
-                    };
-                    let font_px = (13.5 * stage_card.scale.sqrt()) as f32;
-                    if let Some(label) = cache.title.render(
-                        &display_title,
-                        text_max_w,
-                        text_h,
-                        font_px,
-                        scale,
-                        [242, 244, 252, 248],
-                    ) {
-                        let text_rect = Rectangle::new(
-                            (
-                                text_left,
-                                placed_pill.loc.y
-                                    + (placed_pill.size.h - f64::from(label.logical_size().h))
-                                        * 0.5,
-                            )
-                                .into(),
-                            label.logical_size().to_f64(),
-                        );
-                        let phys = geometry.shape(text_rect, 0).rect;
-                        elements.push(label.element(renderer, phys.loc, pill_alpha)?);
-                    }
-
-                    let pill_radius = (placed_pill.size.h * 0.5).round() as u32;
-                    let pill_shape = geometry.shape(placed_pill, pill_radius);
-                    let mut pill_border = if focus_weight > 0.6 {
+                    let mut badge_ring = if focus_weight > 0.5 {
                         theme_accent
                     } else {
                         overlay::OUTLINE
                     };
-                    pill_border[3] = if focus_weight > 0.6 { 0.55 } else { 0.18 };
+                    badge_ring[3] = if focus_weight > 0.5 { 0.65 } else { 0.28 };
                     elements.push(overlay.stroke(
-                        &cache.pill_edge,
-                        pill_shape,
-                        1.0,
-                        overlay::color(pill_border, pill_alpha),
+                        &cache.badge_edge,
+                        badge_shape,
+                        if focus_weight > 0.5 { 1.5 } else { 1.0 },
+                        overlay::color(badge_ring, chrome_opacity),
                     ));
                     elements.push(overlay.fill(
-                        &cache.pill,
-                        pill_shape,
-                        overlay::color(overlay::PANEL_GLASS, pill_alpha),
+                        &cache.badge_bg,
+                        badge_shape,
+                        overlay::color([0.072, 0.078, 0.118, 0.96], chrome_opacity),
+                    ));
+                    let mut badge_shadow = inset(placed_badge, -2.5);
+                    badge_shadow.loc.y += 4.0 * stage_card.scale;
+                    elements.push(overlay.fill(
+                        &cache.badge_shadow,
+                        geometry.shape(badge_shadow, badge_radius + 3),
+                        overlay::color([0.006, 0.008, 0.018, 0.42], chrome_opacity),
                     ));
                 }
 
@@ -1032,7 +972,7 @@ impl WaylandServer {
         &self,
         renderer: &mut R,
         window: &Window,
-        icon_slot: &mut Option<PreviewIcon>,
+        icon_slot: &mut AppIconSlot,
         monogram_slot: &mut MonogramCache,
         phys_rect: Rectangle<f64, Physical>,
         logical_size: i32,
@@ -1043,29 +983,10 @@ impl WaylandServer {
     where
         R::TextureId: Send + Clone + 'static,
     {
-        if let Some(icon) = window.icon()
-            && let Some(image) = icon
-                .images()
-                .iter()
-                .min_by_key(|image| image.size().abs_diff(48))
+        if let Some(real_icon) =
+            icon_slot.render(renderer, window, phys_rect, logical_size, scale, opacity)?
         {
-            let entry = icon_slot.get_or_insert_with(|| PreviewIcon::new(icon.id(), image));
-            if entry.source != icon.id() {
-                *entry = PreviewIcon::new(icon.id(), image);
-            }
-            elements.push(SceneElement::Decoration(
-                MemoryRenderBufferRenderElement::from_buffer(
-                    renderer,
-                    phys_rect.loc,
-                    &entry.buffer,
-                    Some(opacity),
-                    Some(Rectangle::from_size(
-                        (f64::from(entry.size), f64::from(entry.size)).into(),
-                    )),
-                    Some(phys_rect.size.to_logical(scale).to_i32_round()),
-                    Kind::Unspecified,
-                )?,
-            ));
+            elements.push(real_icon);
         } else {
             let app_id = window.app_id();
             let title = window.title();
@@ -1164,33 +1085,6 @@ fn inset(rect: Rectangle<f64, Logical>, margin: f64) -> Rectangle<f64, Logical> 
     )
 }
 
-impl PreviewIcon {
-    fn new(source: u64, image: &super::IconImage) -> Self {
-        let source_size = image.size() as usize;
-        let size = source_size.min(64);
-        let mut bytes = Vec::with_capacity(size * size * 4);
-        for y in 0..size {
-            let row = (y * source_size / size) * source_size;
-            for x in 0..size {
-                bytes
-                    .extend_from_slice(&image.pixels()[row + x * source_size / size].to_ne_bytes());
-            }
-        }
-        Self {
-            source,
-            size: size as i32,
-            buffer: MemoryRenderBuffer::from_slice(
-                &bytes,
-                Fourcc::Argb8888,
-                (size as i32, size as i32),
-                1,
-                Transform::Normal,
-                None,
-            ),
-        }
-    }
-}
-
 struct PreviewPlane {
     id: Id,
     revisions: Mutex<(CommitCounter, CommitCounter, CommitCounter)>,
@@ -1245,21 +1139,18 @@ impl<R: AppearanceRenderer> Element for PreviewElement<R> {
     fn current_commit(&self) -> CommitCounter {
         self.revision
     }
-    fn geometry(&self, _: Scale<f64>) -> Rectangle<i32, Physical> {
-        self.area
-    }
     fn src(&self) -> Rectangle<f64, Buffer> {
         self.src
     }
-    fn transform(&self) -> Transform {
-        self.image.transform()
+    fn geometry(&self, _: Scale<f64>) -> Rectangle<i32, Physical> {
+        self.area
     }
     fn damage_since(
         &self,
         _: Scale<f64>,
         commit: Option<CommitCounter>,
     ) -> DamageSet<i32, Physical> {
-        if commit == Some(self.current_commit()) {
+        if commit == Some(self.revision) {
             DamageSet::default()
         } else {
             [Rectangle::from_size(self.area.size)].into_iter().collect()

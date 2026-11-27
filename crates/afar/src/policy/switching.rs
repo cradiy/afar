@@ -22,7 +22,7 @@ struct Session {
     output: WeakOutput,
     targets: Vec<WindowMapping>,
     index: usize,
-    closing: HashSet<WindowMapping>,
+    wrap: bool,
     presenter: Option<u64>,
 }
 
@@ -98,19 +98,11 @@ impl Switching {
                     self.cancel(server, shortcuts);
                     return;
                 }
-                let index =
-                    if let Some(index) = session.targets.iter().position(|id| *id == selected) {
-                        index
-                    } else if session.closing.remove(&selected) {
-                        session.index.min(session.targets.len() - 1)
-                    } else {
-                        self.cancel(server, shortcuts);
-                        return;
-                    };
+                let Some(index) = session.targets.iter().position(|id| *id == selected) else {
+                    self.cancel(server, shortcuts);
+                    return;
+                };
                 session.index = index;
-                session
-                    .closing
-                    .retain(|mapping| session.targets.contains(mapping));
                 if session.targets.len() == 1
                     && session.origin.as_ref() == Some(&session.targets[0])
                 {
@@ -136,7 +128,12 @@ impl Switching {
     fn present(&self, server: &mut WaylandServer) {
         match &self.active {
             Some(session) if session.presenter.is_none() => {
-                server.show_window_switcher(&session.output, &session.targets, session.index);
+                server.show_window_switcher(
+                    &session.output,
+                    &session.targets,
+                    session.index,
+                    session.wrap,
+                );
             }
             Some(_) => server.clear_window_switcher(),
             None => {
@@ -147,7 +144,6 @@ impl Switching {
 
     pub fn refresh(&mut self, server: &mut WaylandServer, shortcuts: &Shortcuts) -> bool {
         let pressed = server.take_window_switcher_press();
-        let closed = server.take_window_switcher_close();
         let cancelled = server.take_window_switcher_cancel();
         let scroll = server.take_window_switcher_scroll();
         let Some(session) = &mut self.active else {
@@ -164,9 +160,6 @@ impl Switching {
             return self.cancel(server, shortcuts);
         }
 
-        if let Some(target) = closed {
-            return self.close_target(server, Some(&target));
-        }
         if let Some(target) = pressed {
             return self
                 .confirm(server, shortcuts, Some(&target))
@@ -174,10 +167,19 @@ impl Switching {
         }
         if scroll != 0 && session.targets.len() > 1 {
             let count = session.targets.len() as isize;
-            session.index = (session.index as isize + scroll as isize).rem_euclid(count) as usize;
-            session.revision += 1;
-            self.present(server);
-            return true;
+            let raw = session.index as isize + scroll as isize;
+            let next = if session.wrap {
+                raw.rem_euclid(count) as usize
+            } else {
+                raw.clamp(0, count - 1) as usize
+            };
+            if next != session.index {
+                session.index = next;
+                session.revision += 1;
+                self.present(server);
+                return true;
+            }
+            return false;
         }
         if !shortcuts.has_pending() && !shortcuts.switch_held(server) {
             return self
@@ -198,39 +200,6 @@ impl Switching {
         session.revision += 1;
         self.present(server);
         true
-    }
-
-    pub fn close_selected(&mut self, server: &mut WaylandServer) -> bool {
-        self.close_target(server, None)
-    }
-
-    fn close_target(
-        &mut self,
-        server: &mut WaylandServer,
-        explicit: Option<&WindowMapping>,
-    ) -> bool {
-        let Some(session) = &mut self.active else {
-            return false;
-        };
-        if !admitted(server) {
-            return false;
-        }
-        let target = explicit
-            .cloned()
-            .unwrap_or_else(|| session.targets[session.index].clone());
-        if !session.targets.contains(&target)
-            || candidate(server, target.id()).as_ref() != Some(&target)
-        {
-            return false;
-        }
-        if server
-            .execute_window_operation(target.id(), WindowOperation::Close)
-            .is_ok()
-        {
-            session.closing.insert(target);
-            return true;
-        }
-        false
     }
 
     pub fn confirm_selected(&mut self, server: &mut WaylandServer, shortcuts: &Shortcuts) -> bool {
@@ -275,21 +244,36 @@ impl Switching {
         server: &mut WaylandServer,
         origin: Option<WindowId>,
         previous: bool,
+        wrap: bool,
         shortcuts: &Shortcuts,
     ) -> bool {
         if !admitted(server) || server.keyboard_focus() != origin.as_ref() {
             return false;
         }
         if let Some(session) = &mut self.active {
+            session.wrap = wrap;
             let count = session.targets.len();
-            if count == 1 {
+            if count <= 1 {
                 return false;
             }
-            session.index = if previous {
-                (session.index + count - 1) % count
+            let next = if wrap {
+                if previous {
+                    (session.index + count - 1) % count
+                } else {
+                    (session.index + 1) % count
+                }
+            } else if previous {
+                if session.index == 0 {
+                    return false;
+                }
+                session.index - 1
             } else {
-                (session.index + 1) % count
+                if session.index + 1 >= count {
+                    return false;
+                }
+                session.index + 1
             };
+            session.index = next;
             session.revision += 1;
         } else {
             let Some(output) = server.output_identity() else {
@@ -310,9 +294,29 @@ impl Switching {
             let start = targets.iter().position(|id| Some(id) == origin.as_ref());
             let index = match (count, start, previous) {
                 (0, _, _) | (1, Some(_), _) => return false,
-                (_, Some(index), true) => (index + count - 1) % count,
-                (_, Some(index), false) => (index + 1) % count,
-                (_, None, true) => count - 1,
+                (_, Some(index), true) => {
+                    if wrap {
+                        (index + count - 1) % count
+                    } else {
+                        index.saturating_sub(1)
+                    }
+                }
+                (_, Some(index), false) => {
+                    if wrap {
+                        (index + 1) % count
+                    } else if index + 1 < count {
+                        index + 1
+                    } else {
+                        index
+                    }
+                }
+                (_, None, true) => {
+                    if wrap {
+                        count - 1
+                    } else {
+                        0
+                    }
+                }
                 (_, None, false) => 0,
             };
             self.next_id = self
@@ -326,7 +330,7 @@ impl Switching {
                 output,
                 targets,
                 index,
-                closing: HashSet::new(),
+                wrap,
                 presenter: self.presenter,
             });
             shortcuts.set_switching(true);
