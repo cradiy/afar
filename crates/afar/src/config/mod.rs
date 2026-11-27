@@ -43,6 +43,8 @@ pub(crate) enum Action {
     Window(Shortcut),
     Cycle { previous: bool },
     Switch { previous: bool },
+    SwitchSpace(u32),
+    StepSpace { previous: bool },
     ToggleOverview,
     ToggleInhibition,
 }
@@ -1162,6 +1164,8 @@ impl Reader<'_> {
             | "layout.toggle_tabbed"
             | "pointer.release"
             | "overview.toggle"
+            | "space.next"
+            | "space.previous"
             | "shortcuts.toggle_inhibition" => {
                 self.shape(node, 0, &[], false)?;
                 match node.name().value() {
@@ -1188,7 +1192,22 @@ impl Reader<'_> {
                     }
                     "pointer.release" => window(Shortcut::ReleasePointer),
                     "overview.toggle" => Ok(Action::ToggleOverview),
+                    "space.next" => Ok(Action::StepSpace { previous: false }),
+                    "space.previous" => Ok(Action::StepSpace { previous: true }),
                     _ => Ok(Action::ToggleInhibition),
+                }
+            }
+            "space.switch" | "window.move_to_space" => {
+                let slot = self.int_range(
+                    node,
+                    1,
+                    9,
+                    "workspace slot must be an integer from 1 to 9",
+                )? as u32;
+                if node.name().value() == "space.switch" {
+                    Ok(Action::SwitchSpace(slot))
+                } else {
+                    window(Shortcut::MoveToSpace(slot))
                 }
             }
             "layout.set_tabbed" => {

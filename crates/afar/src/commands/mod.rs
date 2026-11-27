@@ -126,6 +126,7 @@ pub(super) enum Shortcut {
     CycleWidth,
     CenterColumn,
     SnapPicker,
+    MoveToSpace(u32),
     KeyboardOperation(KeyboardWindowOperation),
     KeyboardStep(Point<i32, Logical>),
     FinishKeyboardOperation,
@@ -165,6 +166,10 @@ pub(super) enum Invocation {
     SwitchSelect(usize),
     ConfirmSwitch,
     CancelSwitch,
+    SwitchSpace(u32),
+    StepSpace {
+        previous: bool,
+    },
     ToggleOverview,
     Overview(OverviewKey),
     Snap(SnapKey),
@@ -411,8 +416,26 @@ impl Shortcuts {
             if !configured_modifiers && globals.borrow().is_empty() {
                 return KeyboardAction::Forward;
             }
-            let Some(action) = settings.bindings.get(&chord) else {
-                if !inhibited && let Some(binding) = globals.borrow().find(&chord) {
+            let raw_chord = (mods.shift && !settings.bindings.contains_key(&chord))
+                .then(|| {
+                    symbol
+                        .raw_syms()
+                        .first()
+                        .map(|raw| Chord::current(mods, raw.raw()))
+                })
+                .flatten();
+            let action = settings
+                .bindings
+                .get(&chord)
+                .or_else(|| raw_chord.and_then(|fallback| settings.bindings.get(&fallback)));
+            let Some(action) = action else {
+                let fallback_chord = raw_chord.unwrap_or(chord);
+                if !inhibited
+                    && let Some(binding) = globals
+                        .borrow()
+                        .find(&chord)
+                        .or_else(|| globals.borrow().find(&fallback_chord))
+                {
                     captured.borrow_mut().push_back(Invocation::Global {
                         binding,
                         key: symbol.raw_code(),
@@ -451,6 +474,10 @@ impl Shortcuts {
                         key: Some(symbol.raw_code()),
                     }
                 }
+                Action::SwitchSpace(slot) => Invocation::SwitchSpace(*slot),
+                Action::StepSpace { previous } => Invocation::StepSpace {
+                    previous: *previous,
+                },
                 Action::ToggleOverview => Invocation::ToggleOverview,
                 Action::ToggleInhibition => unreachable!(),
             };

@@ -1255,6 +1255,7 @@ impl State {
                     }) && window.is_mapped()
                         && window.location.is_some()
                         && !window.is_minimized()
+                        && self.window_space_visible(window, identity)
                 })
                 .count()
                 + self
@@ -1380,6 +1381,7 @@ impl State {
                 visit(SceneNode::Closing(closing))?;
             }
             if window.is_minimized()
+                || !self.window_space_visible(window, output)
                 || self.tab_hidden(window)
                 || (window.output.is_none() && !self.outputs.is_empty())
                 || output.is_some_and(|identity| {

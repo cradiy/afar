@@ -98,6 +98,7 @@ mod shortcut_inhibit;
 mod size_constraints;
 mod snap_picker;
 mod source;
+mod space;
 mod suspension;
 mod switcher;
 pub use snap_picker::{
@@ -139,6 +140,7 @@ pub use operation::{OperationError, OperationOutcome, WindowOperation};
 pub use output::{OutputConfiguration, OutputDescription, OutputLayoutId, OutputModeSet};
 pub use output_management::OutputHardwareChange;
 pub use pointer_gestures::{CompositorGestureEvent, SwipeAxis, TouchpadGestureConfig};
+pub use space::{SpaceId, SpaceInfo, SpaceKind};
 pub use output_scale::{OutputScale, OutputScaleError};
 pub use overview::OverviewAction;
 pub use pointer::CursorImage;
@@ -364,6 +366,7 @@ impl WaylandServer {
             output_management: None,
             cursor_output_dirty: false,
             surfaces: HashMap::new(),
+            spaces: space::Spaces::new(),
             windows: HashMap::new(),
             mapping_sequence: 0,
             app_menu_sequence: 0,
@@ -701,6 +704,7 @@ struct State {
     xwm_setup: Option<Result<smithay::xwayland::xwm::PreparedX11Wm, String>>,
     xwm_error: Option<String>,
     surfaces: HashMap<ObjectId, WlSurface>,
+    spaces: space::Spaces,
     windows: HashMap<ObjectId, Window>,
     mapping_sequence: u64,
     app_menu_sequence: u64,

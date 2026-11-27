@@ -249,7 +249,11 @@ pub(super) fn frame_owner(server: &WaylandServer, surface: &WlSurface) -> Option
                     .state
                     .windows
                     .get(&current.id())
-                    .filter(|window| window.is_mapped() && !window.is_minimized())?;
+                    .filter(|window| {
+                        window.is_mapped()
+                            && !window.is_minimized()
+                            && server.state.window_space_rendered(window)
+                    })?;
                 owner = FrameOwner::Window(
                     window.id().clone(),
                     window.mapping_order().unwrap(),

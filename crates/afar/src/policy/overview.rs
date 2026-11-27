@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use afar_core::wayland::{
-    OverviewAction, WaylandServer, Window, WindowId, WindowMapping, WindowOperation,
+    OverviewAction, SpaceId, WaylandServer, Window, WindowId, WindowMapping, WindowOperation,
 };
 use smithay::output::WeakOutput;
 
@@ -14,6 +14,7 @@ pub(super) struct Overview {
 
 struct Session {
     output: WeakOutput,
+    space: SpaceId,
     targets: Vec<WindowMapping>,
     filtered: Vec<WindowMapping>,
     selected: usize,
@@ -30,7 +31,10 @@ fn admitted(server: &WaylandServer) -> bool {
 }
 
 fn candidate(server: &WaylandServer, id: &WindowId) -> Option<WindowMapping> {
-    server.window_switcher_target(id)?.mapping()
+    server
+        .window_switcher_target(id)
+        .filter(|window| window.space() == server.active_space())?
+        .mapping()
 }
 
 fn collect_targets(server: &WaylandServer, recent: &[WindowMapping]) -> Vec<WindowMapping> {
@@ -124,6 +128,7 @@ impl Overview {
         let filtered = targets.clone();
         self.active = Some(Session {
             output,
+            space: server.active_space(),
             targets,
             filtered,
             selected: 0,
@@ -214,9 +219,15 @@ impl Overview {
             return;
         }
         let previous_selected = session.filtered.get(session.selected).cloned();
+        let active_space = server.active_space();
+        let space_changed = session.space != active_space;
         let next_targets = collect_targets(server, recent);
         let next_filtered = filter_targets(server, &next_targets, &session.query);
-        if next_targets.is_empty() && !session.targets.is_empty() && !session.gesture_active {
+        if next_targets.is_empty()
+            && !session.targets.is_empty()
+            && !session.gesture_active
+            && !space_changed
+        {
             self.close(server, shortcuts);
             return;
         }
@@ -230,10 +241,12 @@ impl Overview {
                     session.selected.min(next_filtered.len() - 1)
                 }
             });
-        if next_targets != session.targets
+        if space_changed
+            || next_targets != session.targets
             || next_filtered != session.filtered
             || next_selected != session.selected
         {
+            session.space = active_space;
             session.targets = next_targets;
             session.filtered = next_filtered;
             session.selected = next_selected;

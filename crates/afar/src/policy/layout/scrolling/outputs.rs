@@ -1,21 +1,25 @@
 use super::*;
 use crate::policy::edge_scroll::EdgeScroll;
-use afar_core::wayland::OutputLayoutId;
+use afar_core::wayland::{OutputLayoutId, SpaceId};
 
 #[derive(Default)]
 pub(in super::super) struct Scrollings {
-    outputs: HashMap<OutputLayoutId, Scrolling>,
+    outputs: HashMap<(SpaceId, OutputLayoutId), Scrolling>,
     pub(in crate::policy) tabbed_apps: std::rc::Rc<std::collections::HashSet<String>>,
 }
 
-fn window_output(server: &WaylandServer, id: &WindowId) -> Option<OutputLayoutId> {
-    let output = server.window(id)?.output_identity()?;
-    server.output_layout_id(&output)
+fn window_key(server: &WaylandServer, id: &WindowId) -> Option<(SpaceId, OutputLayoutId)> {
+    let window = server.window(id)?;
+    let output = window.output_identity()?;
+    Some((window.space(), server.output_layout_id(&output)?))
 }
 
 impl Scrollings {
     fn synchronize(&mut self, server: &WaylandServer) {
-        self.outputs.retain(|id, state| {
+        self.outputs.retain(|(space, id), state| {
+            if server.space(*space).is_none() {
+                return false;
+            }
             if server.output_layout_id(&state.output).as_ref() == Some(id) {
                 return true;
             }
@@ -30,12 +34,13 @@ impl Scrollings {
                 false
             }
         });
+        let active_space = server.active_space();
         for (output, _) in server.outputs() {
             let identity = output.downgrade();
             let id = server.output_layout_id(&identity).unwrap();
             self.outputs
-                .entry(id)
-                .or_insert_with(|| Scrolling::new(identity))
+                .entry((active_space, id))
+                .or_insert_with(|| Scrolling::new(active_space, identity))
                 .tabbed_apps = self.tabbed_apps.clone();
         }
     }
@@ -46,8 +51,8 @@ impl Scrollings {
         target: &WindowId,
     ) -> Result<&mut Scrolling, OperationError> {
         self.synchronize(server);
-        if let Some(id) = window_output(server, target) {
-            return Ok(self.outputs.get_mut(&id).unwrap());
+        if let Some(key) = window_key(server, target) {
+            return Ok(self.outputs.get_mut(&key).unwrap());
         }
         Err(if server.session_locked() {
             OperationError::Locked
@@ -82,12 +87,16 @@ impl Scrollings {
             return Err(OperationError::Busy.into());
         }
         self.synchronize(server);
-        let mut plans = Vec::with_capacity(self.outputs.len());
+        let active_space = server.active_space();
+        let mut plans = Vec::new();
         let mut waiting = false;
-        for (id, state) in &mut self.outputs {
+        for (key @ (space, _), state) in &mut self.outputs {
+            if *space != active_space {
+                continue;
+            }
             let plan = state.prepare(server, layout, None, strict)?;
             waiting |= plan.waiting;
-            plans.push((id.clone(), plan));
+            plans.push((key.clone(), plan));
         }
         if strict && waiting {
             return Err(OperationError::Busy.into());
@@ -98,9 +107,9 @@ impl Scrollings {
                 .flat_map(|(_, plan)| std::mem::take(&mut plan.placements))
                 .collect()
         })?;
-        for (id, plan) in plans {
+        for (key, plan) in plans {
             self.outputs
-                .get_mut(&id)
+                .get_mut(&key)
                 .unwrap()
                 .committed(server, layout, plan, outcome);
         }
@@ -133,8 +142,8 @@ impl Scrollings {
     pub(in super::super) fn focus_changed(&self, server: &WaylandServer) -> bool {
         server
             .keyboard_focus()
-            .and_then(|id| window_output(server, id))
-            .and_then(|id| self.outputs.get(&id))
+            .and_then(|id| window_key(server, id))
+            .and_then(|key| self.outputs.get(&key))
             .is_some_and(|state| state.focus_changed(server))
     }
 
@@ -145,7 +154,7 @@ impl Scrollings {
         source: &WindowId,
         target: &WindowId,
     ) -> bool {
-        if window_output(server, source) != window_output(server, target) {
+        if window_key(server, source) != window_key(server, target) {
             return false;
         }
         self.state(server, source)
@@ -213,10 +222,10 @@ impl Scrollings {
         self.synchronize(server);
         let active = server
             .window_pointer_move()
-            .and_then(|sample| window_output(server, &sample.window));
+            .and_then(|sample| window_key(server, &sample.window));
         let mut changed = false;
-        for (id, state) in &mut self.outputs {
-            if Some(id) != active.as_ref() {
+        for (key, state) in &mut self.outputs {
+            if Some(key) != active.as_ref() {
                 changed |= state.restore_pan();
             }
         }
@@ -241,9 +250,9 @@ impl Scrollings {
         self.synchronize(server);
         let active = server
             .window_pointer_move()
-            .and_then(|sample| window_output(server, &sample.window));
-        for (id, state) in &mut self.outputs {
-            if Some(id) != active.as_ref() {
+            .and_then(|sample| window_key(server, &sample.window));
+        for (key, state) in &mut self.outputs {
+            if Some(key) != active.as_ref() {
                 state.drop_preview = None;
             }
         }

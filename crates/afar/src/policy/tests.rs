@@ -69,6 +69,7 @@ mod resizing;
 mod rules;
 mod scrolling;
 mod session_management;
+mod spaces;
 mod spawn;
 mod switching;
 mod top_edge;

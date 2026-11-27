@@ -17,6 +17,7 @@ use super::{
 pub struct LayoutView<'a> {
     server: &'a WaylandServer,
     output: Option<WeakOutput>,
+    space: Option<super::SpaceId>,
 }
 
 impl<'a> LayoutView<'a> {
@@ -26,16 +27,28 @@ impl<'a> LayoutView<'a> {
         Some(LayoutView {
             server: self.server,
             output: Some(identity.clone()),
+            space: self.space,
+        })
+    }
+
+    /// Select one live space without changing the seat's active space.
+    pub fn for_space(&self, space: super::SpaceId) -> Option<LayoutView<'a>> {
+        self.server.space(space)?;
+        Some(LayoutView {
+            server: self.server,
+            output: self.output.clone(),
+            space: Some(space),
         })
     }
 
     fn contains(&self, window: &Window) -> bool {
-        self.output.as_ref().is_none_or(|identity| {
-            window
-                .output
-                .as_ref()
-                .is_some_and(|output| output == identity)
-        })
+        self.space.is_none_or(|space| window.space == space)
+            && self.output.as_ref().is_none_or(|identity| {
+                window
+                    .output
+                    .as_ref()
+                    .is_some_and(|output| output == identity)
+            })
     }
 
     pub fn windows(&self) -> impl DoubleEndedIterator<Item = &Window> {
@@ -570,6 +583,7 @@ impl WaylandServer {
         LayoutView {
             server: self,
             output: None,
+            space: Some(self.state.spaces.active()),
         }
     }
 
@@ -714,6 +728,7 @@ impl WaylandServer {
         let placements = propose(&LayoutView {
             server: self,
             output: output.cloned(),
+            space: Some(self.state.spaces.active()),
         });
         if placements.is_empty() {
             return Ok(OperationOutcome::Unchanged);
@@ -739,12 +754,14 @@ impl WaylandServer {
                         && window.x11().is_none_or(|window| window.alive())
                 })
                 .ok_or(OperationError::StaleTarget)?;
-            if output.is_some_and(|identity| {
-                window
-                    .output
-                    .as_ref()
-                    .is_none_or(|output| output != identity)
-            }) {
+            if window.space != self.state.spaces.active()
+                || output.is_some_and(|identity| {
+                    window
+                        .output
+                        .as_ref()
+                        .is_none_or(|output| output != identity)
+                })
+            {
                 return Err(OperationError::BlockedTarget.into());
             }
             if resizing.is_some()

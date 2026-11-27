@@ -1,5 +1,5 @@
 use super::*;
-use afar_core::wayland::WindowLayoutResize;
+use afar_core::wayland::{SpaceId, WindowLayoutResize};
 use smithay::output::WeakOutput;
 use std::collections::{HashMap, HashSet};
 
@@ -8,6 +8,7 @@ mod resize;
 pub(super) use outputs::MasterStacks;
 
 struct MasterStack {
+    space: SpaceId,
     output: WeakOutput,
     order: Vec<WindowMapping>,
     adjustments: resize::Adjustments,
@@ -22,8 +23,9 @@ struct Projection {
 }
 
 impl MasterStack {
-    fn new(output: WeakOutput) -> Self {
+    fn new(space: SpaceId, output: WeakOutput) -> Self {
         Self {
+            space,
             output,
             order: Vec::new(),
             adjustments: resize::Adjustments::default(),
@@ -34,8 +36,9 @@ impl MasterStack {
     fn view<'a>(&self, server: &'a WaylandServer) -> LayoutView<'a> {
         server
             .layout_view()
-            .for_output(&self.output)
-            .expect("master-stack state belongs to a live output")
+            .for_space(self.space)
+            .and_then(|view| view.for_output(&self.output))
+            .expect("master-stack state belongs to a live space and output")
     }
 
     fn prepare(&mut self, server: &WaylandServer, layout: Layout) -> Projection {
@@ -104,20 +107,22 @@ impl MasterStack {
 
     fn refresh(&mut self, server: &WaylandServer) {
         self.adjustments.retain(server, &self.output);
+        let space = self.space;
         let output = self.output.clone();
         self.order.retain(|mapping| {
             server
                 .window(mapping.id())
-                .filter(|window| window.output_identity().as_ref() == Some(&output))
+                .filter(|window| {
+                    window.space() == space && window.output_identity().as_ref() == Some(&output)
+                })
                 .and_then(Window::mapping)
                 .as_ref()
                 == Some(mapping)
         });
         let mut present: HashSet<_> = self.order.iter().cloned().collect();
-        for window in server
-            .mapped_windows()
-            .filter(|window| window.output_identity().as_ref() == Some(&output))
-        {
+        for window in server.mapped_windows().filter(|window| {
+            window.space() == space && window.output_identity().as_ref() == Some(&output)
+        }) {
             let mapping = window.mapping().unwrap();
             if present.insert(mapping.clone()) {
                 self.order.push(mapping);

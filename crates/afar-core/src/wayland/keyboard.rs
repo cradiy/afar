@@ -235,7 +235,8 @@ impl State {
     }
 
     pub(super) fn keyboard_focusable(&self, window: &Window) -> bool {
-        (self.outputs.is_empty() || self.window_output(window).is_some())
+        self.window_in_active_space(window)
+            && (self.outputs.is_empty() || self.window_output(window).is_some())
             && window.mapped
             && window.location.is_some()
             && window.surface().is_alive()
@@ -253,6 +254,20 @@ impl State {
             || self.input_activity != InputActivity::Enabled
         {
             return false;
+        }
+        if let Some(window) = self
+            .window(target)
+            .filter(|window| window.mapped && window.location.is_some())
+        {
+            let target_space = window.space;
+            if target_space != self.spaces.active() {
+                if self.spaces.is_agent(target_space) {
+                    return false;
+                }
+                if !self.switch_space(target_space) {
+                    return false;
+                }
+            }
         }
         if self.window(target).is_some_and(|window| {
             window.mapped && window.location.is_some() && window.is_minimized()
@@ -294,7 +309,7 @@ impl State {
         self.focus_keyboard_target(target)
     }
 
-    fn focus_keyboard_target(&mut self, target: Option<WindowId>) -> bool {
+    pub(super) fn focus_keyboard_target(&mut self, target: Option<WindowId>) -> bool {
         let previous = self.keyboard_focus.clone();
         self.layers.restore = None;
         if self.popup_grab.is_some() && self.focused_window() != target.as_ref() {

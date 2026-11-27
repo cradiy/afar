@@ -27,7 +27,10 @@ struct Session {
 }
 
 fn candidate(server: &WaylandServer, id: &WindowId) -> Option<WindowMapping> {
-    server.window_switcher_target(id)?.mapping()
+    server
+        .window_switcher_target(id)
+        .filter(|window| window.space() == server.active_space())?
+        .mapping()
 }
 
 fn admitted(server: &WaylandServer) -> bool {

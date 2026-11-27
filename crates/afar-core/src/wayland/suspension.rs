@@ -51,6 +51,7 @@ impl State {
         let changed = self.prepare_toplevel_suspension(
             native,
             window.is_minimized()
+                || !self.window_space_rendered(window)
                 || self.tab_hidden(window)
                 || self.scrolling_window_offscreen(window),
         );

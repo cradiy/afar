@@ -1,7 +1,7 @@
 use afar_core::wayland::{
     CompositorGestureEvent, KeyboardWindowOperation, LayoutError, LayoutView, OperationError,
-    OperationOutcome, OutputLayoutId, SwipeAxis, WaylandServer, Window, WindowId, WindowMode,
-    WindowMove, WindowOperation, WindowPlacement,
+    OperationOutcome, OutputLayoutId, SpaceId, SwipeAxis, WaylandServer, Window, WindowId,
+    WindowMode, WindowMove, WindowOperation, WindowPlacement,
 };
 use smithay::{
     backend::input::InputTime,
@@ -483,9 +483,14 @@ impl DesktopPolicy {
         }
         self.recover_windows(server);
         if active && !server.has_keyboard_focus() {
+            let active_space = server.active_space();
             let candidates: Vec<_> = server
                 .stacked_windows()
-                .filter(|window| !window.is_minimized() && self.initial_rules.allows_focus(window))
+                .filter(|window| {
+                    window.space() == active_space
+                        && !window.is_minimized()
+                        && self.initial_rules.allows_focus(window)
+                })
                 .map(|window| window.id().clone())
                 .collect();
             for id in candidates {
@@ -867,6 +872,16 @@ impl DesktopPolicy {
                         .is_ok_and(|outcome| outcome != OperationOutcome::Unchanged);
                     continue;
                 }
+                commands::Invocation::SwitchSpace(slot) => {
+                    let target = server.ensure_interactive_space(slot);
+                    changed |= self.switch_to_space(server, target);
+                    continue;
+                }
+                commands::Invocation::StepSpace { previous } => {
+                    let target = server.step_interactive_space(previous);
+                    changed |= self.switch_to_space(server, target);
+                    continue;
+                }
             };
             match operation {
                 Shortcut::SnapPicker => {
@@ -1015,6 +1030,15 @@ impl DesktopPolicy {
                 Shortcut::Minimize => {
                     changed |= commands::execute(server, Command::SetMinimized(target, true))
                 }
+                Shortcut::MoveToSpace(slot) => {
+                    if let Some(space) = server.ensure_interactive_space(slot)
+                        && server.move_window_to_space(&target, space)
+                    {
+                        changed = true;
+                        self.layout_pending = true;
+                        changed |= self.reconcile_layout(server);
+                    }
+                }
             }
         }
         changed |= self.update_layout_resize(server);
@@ -1045,6 +1069,31 @@ impl DesktopPolicy {
 impl DesktopPolicy {
     pub fn take_spawn(&mut self) -> Option<std::sync::Arc<[String]>> {
         self.spawns.pop_front()
+    }
+
+    fn switch_to_space(&mut self, server: &mut WaylandServer, target: Option<SpaceId>) -> bool {
+        let Some(target) = target else {
+            return false;
+        };
+        if target == server.active_space() {
+            return false;
+        }
+        let mut changed = false;
+        if self.overview.is_active() {
+            changed |= self.overview.close(server, &self.shortcuts);
+        }
+        if self.switching.is_active() {
+            changed |= self.switching.cancel(server, &self.shortcuts);
+        }
+        if self.snap.picker_active() || self.snap.assist_active() {
+            changed |= self.snap.cancel_overlays(server, &self.shortcuts);
+        }
+        if server.switch_space(target) {
+            changed = true;
+            self.layout_pending = true;
+            changed |= self.reconcile_layout(server);
+        }
+        changed
     }
 
     fn dispatch_gestures(&mut self, server: &mut WaylandServer) -> bool {

@@ -66,6 +66,26 @@ bindings {
     bind "Super+Tab" { focus.switch; }
     bind "Super+Shift+Tab" { focus.switch previous=#true; }
     bind "Super+O" { overview.toggle; }
+    bind "Super+Page_Down" { space.next; }
+    bind "Super+Page_Up" { space.previous; }
+    bind "Super+1" { space.switch 1; }
+    bind "Super+2" { space.switch 2; }
+    bind "Super+3" { space.switch 3; }
+    bind "Super+4" { space.switch 4; }
+    bind "Super+5" { space.switch 5; }
+    bind "Super+6" { space.switch 6; }
+    bind "Super+7" { space.switch 7; }
+    bind "Super+8" { space.switch 8; }
+    bind "Super+9" { space.switch 9; }
+    bind "Super+Shift+1" { window.move_to_space 1; }
+    bind "Super+Shift+2" { window.move_to_space 2; }
+    bind "Super+Shift+3" { window.move_to_space 3; }
+    bind "Super+Shift+4" { window.move_to_space 4; }
+    bind "Super+Shift+5" { window.move_to_space 5; }
+    bind "Super+Shift+6" { window.move_to_space 6; }
+    bind "Super+Shift+7" { window.move_to_space 7; }
+    bind "Super+Shift+8" { window.move_to_space 8; }
+    bind "Super+Shift+9" { window.move_to_space 9; }
     bind "Super+Ctrl+M" { window.begin_move; }
     bind "Super+Ctrl+R" { window.begin_resize; }
     bind "Super+minus" { window.resize dx=-16 dy=0; }

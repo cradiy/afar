@@ -44,6 +44,7 @@ mod screencopy;
 mod security_context;
 mod session_lock;
 mod shortcut_inhibit;
+mod space;
 mod suspension;
 mod tablet;
 mod toplevel_icon;

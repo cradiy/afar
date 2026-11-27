@@ -435,11 +435,16 @@ impl DesktopPolicy {
         origin: Option<&WindowId>,
         previous: bool,
     ) -> Result<OperationOutcome, OperationError> {
+        let active = server.active_space();
         let index = origin
             .map(|origin| {
                 server
                     .mapped_windows()
-                    .position(|window| window.id() == origin && window.location().is_some())
+                    .position(|window| {
+                        window.id() == origin
+                            && window.space() == active
+                            && window.location().is_some()
+                    })
                     .ok_or(OperationError::StaleTarget)
             })
             .transpose()?;
@@ -452,7 +457,7 @@ impl DesktopPolicy {
                 (None, false) => step,
             };
             let window = server.mapped_windows().nth(next).unwrap();
-            if window.location().is_none() {
+            if window.space() != active || window.location().is_none() {
                 continue;
             }
             let target = window.id().clone();

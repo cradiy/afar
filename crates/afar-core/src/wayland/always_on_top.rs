@@ -209,7 +209,11 @@ impl State {
             .iter()
             .rev()
             .map(|id| &self.windows[&id.surface])
-            .find(|window| window.output.as_ref() == Some(output) && !window.is_minimized())
+            .find(|window| {
+                window.output.as_ref() == Some(output)
+                    && !window.is_minimized()
+                    && self.window_space_visible(window, Some(&output.downgrade()))
+            })
         else {
             return false;
         };

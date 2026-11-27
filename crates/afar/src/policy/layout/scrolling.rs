@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use afar_core::wayland::{WindowLayoutResize, WindowMapping, WindowTabGroup};
+use afar_core::wayland::{SpaceId, WindowLayoutResize, WindowMapping, WindowTabGroup};
 use smithay::output::WeakOutput;
 use smithay::utils::{Logical, Rectangle, Serial, Size};
 
@@ -60,6 +60,7 @@ struct Centered {
 }
 
 pub(super) struct Scrolling {
+    space: SpaceId,
     output: WeakOutput,
     offset: i64,
     centered: Option<Centered>,
@@ -97,8 +98,9 @@ pub(super) struct Applied {
 }
 
 impl Scrolling {
-    fn new(output: WeakOutput) -> Self {
+    fn new(space: SpaceId, output: WeakOutput) -> Self {
         Self {
+            space,
             output,
             offset: 0,
             centered: None,
@@ -119,12 +121,13 @@ impl Scrolling {
     fn view<'a>(&self, server: &'a WaylandServer) -> LayoutView<'a> {
         server
             .layout_view()
-            .for_output(&self.output)
-            .expect("scrolling state belongs to a live output")
+            .for_space(self.space)
+            .and_then(|view| view.for_output(&self.output))
+            .expect("scrolling state belongs to a live space and output")
     }
 
     fn owns(&self, window: &Window) -> bool {
-        window.output_identity().as_ref() == Some(&self.output)
+        window.space() == self.space && window.output_identity().as_ref() == Some(&self.output)
     }
 
     fn focused_mapping(&self, server: &WaylandServer) -> Option<WindowMapping> {

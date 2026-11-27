@@ -280,6 +280,7 @@ impl XWaylandShellHandler for State {
                     surface: surface.clone(),
                     window: Box::new(window),
                 },
+                space: self.spaces.active(),
                 mapped: false,
                 mapping_order: 0,
                 parent: None,

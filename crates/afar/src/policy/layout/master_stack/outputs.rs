@@ -1,19 +1,23 @@
 use super::*;
-use afar_core::wayland::OutputLayoutId;
+use afar_core::wayland::{OutputLayoutId, SpaceId};
 
 #[derive(Default)]
 pub(in super::super) struct MasterStacks {
-    outputs: HashMap<OutputLayoutId, MasterStack>,
+    outputs: HashMap<(SpaceId, OutputLayoutId), MasterStack>,
 }
 
-fn window_output(server: &WaylandServer, id: &WindowId) -> Option<OutputLayoutId> {
-    let output = server.window(id)?.output_identity()?;
-    server.output_layout_id(&output)
+fn window_key(server: &WaylandServer, id: &WindowId) -> Option<(SpaceId, OutputLayoutId)> {
+    let window = server.window(id)?;
+    let output = window.output_identity()?;
+    Some((window.space(), server.output_layout_id(&output)?))
 }
 
 impl MasterStacks {
     fn synchronize(&mut self, server: &WaylandServer) {
-        self.outputs.retain(|id, state| {
+        self.outputs.retain(|(space, id), state| {
+            if server.space(*space).is_none() {
+                return false;
+            }
             if server.output_layout_id(&state.output).as_ref() == Some(id) {
                 return true;
             }
@@ -28,12 +32,13 @@ impl MasterStacks {
                 false
             }
         });
+        let active_space = server.active_space();
         for (output, _) in server.outputs() {
             let identity = output.downgrade();
             let id = server.output_layout_id(&identity).unwrap();
             self.outputs
-                .entry(id)
-                .or_insert_with(|| MasterStack::new(identity));
+                .entry((active_space, id))
+                .or_insert_with(|| MasterStack::new(active_space, identity));
         }
     }
 
@@ -43,8 +48,8 @@ impl MasterStacks {
         target: &WindowId,
     ) -> Result<&mut MasterStack, OperationError> {
         self.synchronize(server);
-        if let Some(id) = window_output(server, target) {
-            return Ok(self.outputs.get_mut(&id).unwrap());
+        if let Some(key) = window_key(server, target) {
+            return Ok(self.outputs.get_mut(&key).unwrap());
         }
         Err(if server.session_locked() {
             OperationError::Locked
@@ -74,9 +79,13 @@ impl MasterStacks {
             return Progress::Input;
         }
         self.synchronize(server);
-        let mut projections = Vec::with_capacity(self.outputs.len());
+        let active_space = server.active_space();
+        let mut projections = Vec::new();
         let mut waiting = false;
-        for state in self.outputs.values_mut() {
+        for ((space, _), state) in &mut self.outputs {
+            if *space != active_space {
+                continue;
+            }
             let projection = state.prepare(server, layout);
             waiting |= projection.waiting;
             projections.push(projection);
@@ -107,8 +116,10 @@ impl MasterStacks {
                 if waiting {
                     Progress::Commit
                 } else {
-                    for state in self.outputs.values_mut() {
-                        state.adjustments.configuration_applied(layout);
+                    for ((space, _), state) in &mut self.outputs {
+                        if *space == active_space {
+                            state.adjustments.configuration_applied(layout);
+                        }
                     }
                     Progress::Applied
                 }
@@ -138,7 +149,7 @@ impl MasterStacks {
         source: &WindowId,
         target: &WindowId,
     ) -> bool {
-        if window_output(server, source) != window_output(server, target) {
+        if window_key(server, source) != window_key(server, target) {
             return false;
         }
         self.state(server, source)

@@ -58,6 +58,7 @@ impl WindowMapping {
 pub struct Window {
     pub(super) id: WindowId,
     pub(super) protocol: WindowProtocol,
+    pub(super) space: super::SpaceId,
     pub(super) mapped: bool,
     pub(super) mapping_order: u64,
     pub(super) parent: Option<WindowId>,
@@ -158,6 +159,10 @@ impl Window {
 
     pub fn output_identity(&self) -> Option<smithay::output::WeakOutput> {
         self.output.as_ref().map(smithay::output::Output::downgrade)
+    }
+
+    pub fn space(&self) -> super::SpaceId {
+        self.space
     }
 
     /// Assigned output, including while minimized or not yet placed.
@@ -494,13 +499,26 @@ impl State {
         };
         let tab_was_hidden = unmapping && self.tab_hidden(window);
         let assignment = if mapped && !was_mapped {
-            window
+            let space = window
+                .parent
+                .as_ref()
+                .and_then(|parent| self.window(parent))
+                .map(|parent| parent.space)
+                .unwrap_or_else(|| {
+                    if self.spaces.is_agent(window.space) {
+                        window.space
+                    } else {
+                        self.spaces.active()
+                    }
+                });
+            let output = window
                 .parent
                 .as_ref()
                 .and_then(|parent| self.window(parent))
                 .and_then(|parent| parent.output.clone())
                 .or_else(|| self.restored_window_output(&window.id))
-                .or_else(|| self.outputs.focused().map(|output| output.output.clone()))
+                .or_else(|| self.outputs.focused().map(|output| output.output.clone()));
+            Some((space, output))
         } else {
             None
         };
@@ -526,7 +544,9 @@ impl State {
             self.dialog_focus_dirty = true;
             self.placement_update = true;
             if window.mapped {
-                window.output = assignment;
+                let (space, output) = assignment.expect("mapped assignment prepared");
+                window.space = space;
+                window.output = output;
                 if window.x11().is_some() {
                     window.floating.natural_size = window.geometry().map(|geometry| geometry.size);
                 }
@@ -634,6 +654,7 @@ impl XdgShellHandler for State {
             Window {
                 id,
                 protocol: WindowProtocol::Native(native),
+                space: self.spaces.active(),
                 mapped: false,
                 mapping_order: 0,
                 parent: None,
@@ -701,11 +722,18 @@ impl XdgShellHandler for State {
                     .parent = None;
             });
         }
+        let parent_space = parent
+            .as_ref()
+            .and_then(|parent| self.windows.get(&parent.surface))
+            .map(|parent| parent.space);
         let window = self.windows.get_mut(&native.wl_surface().id()).unwrap();
         let id = window.id.clone();
         if window.parent != parent {
             window.parent = parent;
             self.inherit_parent_pin(&id);
+        }
+        if let Some(space) = parent_space {
+            self.set_branch_space(&id.surface, space);
         }
         self.raise_window_branch(&id.surface);
         self.refresh_minimized_branch(&id.surface);

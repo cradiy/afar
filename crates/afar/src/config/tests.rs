@@ -531,3 +531,56 @@ fn gestures_configuration_parses_defaults_custom_values_and_rejects_invalid_rang
         );
     }
 }
+
+#[test]
+fn space_actions_parse_slots_steps_and_reject_out_of_range() {
+    let parsed = Settings::parse(
+        Path::new("spaces.kdl"),
+        r#"
+        bindings {
+            bind "Super+3" { space.switch 3; }
+            bind "Super+Shift+4" { window.move_to_space 4; }
+            bind "Super+bracketright" { space.next; }
+            bind "Super+bracketleft" { space.previous; }
+        }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        parsed
+            .bindings
+            .get(&Chord::parse("Super+3").unwrap()),
+        Some(&Action::SwitchSpace(3))
+    );
+    assert_eq!(
+        parsed
+            .bindings
+            .get(&Chord::parse("Super+Shift+4").unwrap()),
+        Some(&Action::Window(Shortcut::MoveToSpace(4)))
+    );
+    assert_eq!(
+        parsed
+            .bindings
+            .get(&Chord::parse("Super+bracketright").unwrap()),
+        Some(&Action::StepSpace { previous: false })
+    );
+    assert_eq!(
+        parsed
+            .bindings
+            .get(&Chord::parse("Super+bracketleft").unwrap()),
+        Some(&Action::StepSpace { previous: true })
+    );
+
+    for invalid in [
+        "bindings { bind \"Super+0\" { space.switch 0; } }",
+        "bindings { bind \"Super+1\" { space.switch 10; } }",
+        "bindings { bind \"Super+Shift+0\" { window.move_to_space 0; } }",
+        "bindings { bind \"Super+Shift+1\" { window.move_to_space 10; } }",
+        "bindings { bind \"Super+n\" { space.next 1; } }",
+    ] {
+        assert!(
+            Settings::parse(Path::new("invalid-space.kdl"), invalid).is_err(),
+            "expected failure for {invalid}"
+        );
+    }
+}
