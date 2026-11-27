@@ -7,7 +7,7 @@ use std::{
 };
 
 use afar_core::wayland::{
-    Animations, Appearance, KeyboardWindowOperation, OutputScale, TitlebarAlign,
+    Animations, Appearance, KeyboardWindowOperation, OutputScale, ShadowStyle, TitlebarAlign,
     TitlebarButtonKind, TitlebarButtonSide, TitlebarButtonStyle, TitlebarColors, TitlebarIconSource,
     TitlebarStyle, TitlebarTheme, WindowModeAction,
 };
@@ -109,6 +109,7 @@ pub(crate) struct Settings {
     pub output_scales: BTreeMap<String, OutputScale>,
     pub animations: Animations,
     pub appearance: Appearance,
+    pub shadow: ShadowStyle,
     pub titlebar: TitlebarStyle,
     pub bindings: BTreeMap<Chord, Action>,
     pub steps: Steps,
@@ -191,11 +192,13 @@ impl Settings {
             .padding(layout.get("padding").unwrap(), &mut padding)
             .unwrap();
         let mut appearance = Appearance::default();
+        let mut shadow = ShadowStyle::default();
         let mut titlebar = TitlebarStyle::default();
         reader
             .appearance(
                 document.get("appearance").unwrap(),
                 &mut appearance,
+                &mut shadow,
                 &mut titlebar,
             )
             .unwrap();
@@ -211,6 +214,7 @@ impl Settings {
                 .width_presets(scrolling.get("width-presets").unwrap())
                 .unwrap(),
             appearance,
+            shadow,
             titlebar,
             bindings: BTreeMap::new(),
             input: Default::default(),
@@ -397,9 +401,12 @@ impl Settings {
                     }
                 }
                 "animations" => self.animations = reader.animations(node, self.animations)?,
-                "appearance" => {
-                    reader.appearance(node, &mut self.appearance, &mut self.titlebar)?
-                }
+                "appearance" => reader.appearance(
+                    node,
+                    &mut self.appearance,
+                    &mut self.shadow,
+                    &mut self.titlebar,
+                )?,
                 "bindings" => self.bindings(&reader, children)?,
                 "keyboard" => {
                     reader.unique(children)?;
@@ -721,6 +728,7 @@ impl Reader<'_> {
         &self,
         node: &KdlNode,
         appearance: &mut Appearance,
+        shadow: &mut ShadowStyle,
         titlebar: &mut TitlebarStyle,
     ) -> Result<(), Error> {
         self.shape(node, 0, &[], true)?;
@@ -741,8 +749,74 @@ impl Reader<'_> {
                         }
                     }
                 }
+                "shadow" => self.shadow(node, shadow)?,
                 "titlebar" => self.titlebar(node, titlebar)?,
                 _ => return self.fail(node, "unknown appearance setting"),
+            }
+        }
+        Ok(())
+    }
+
+    fn int_range(&self, node: &KdlNode, min: i32, max: i32, message: &str) -> Result<i32, Error> {
+        self.shape(node, 1, &[], false)?;
+        node.get(0)
+            .and_then(KdlValue::as_integer)
+            .and_then(|value| i32::try_from(value).ok())
+            .filter(|value| (min..=max).contains(value))
+            .ok_or_else(|| self.error(node, message))
+    }
+
+    fn shadow(&self, node: &KdlNode, shadow: &mut ShadowStyle) -> Result<(), Error> {
+        self.shape(node, 0, &[], true)?;
+        let children = self.children(node)?;
+        self.unique(children)?;
+        for node in children.nodes() {
+            match node.name().value() {
+                "enabled" => shadow.enabled = self.boolean(node)?,
+                "radius" => {
+                    shadow.radius = self.int_range(
+                        node,
+                        0,
+                        96,
+                        "shadow radius must be an integer from 0 to 96",
+                    )? as u32;
+                }
+                "unfocused-radius" => {
+                    shadow.unfocused_radius = self.int_range(
+                        node,
+                        0,
+                        96,
+                        "shadow unfocused-radius must be an integer from 0 to 96",
+                    )? as u32;
+                }
+                "spread" => {
+                    shadow.spread = self.int_range(
+                        node,
+                        -32,
+                        32,
+                        "shadow spread must be an integer from -32 to 32",
+                    )?;
+                }
+                "offset-x" => {
+                    shadow.offset_x = self.int_range(
+                        node,
+                        -64,
+                        64,
+                        "shadow offset-x must be an integer from -64 to 64",
+                    )?;
+                }
+                "offset-y" => {
+                    shadow.offset_y = self.int_range(
+                        node,
+                        -64,
+                        64,
+                        "shadow offset-y must be an integer from -64 to 64",
+                    )?;
+                }
+                "color" => shadow.color = self.color(node)?,
+                "unfocused-color" => shadow.unfocused_color = self.color(node)?,
+                "floating-only" => shadow.floating_only = self.boolean(node)?,
+                _ => return self.fail(node, "unknown shadow setting"),
             }
         }
         Ok(())

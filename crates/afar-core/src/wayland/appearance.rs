@@ -29,6 +29,36 @@ pub struct Appearance {
     pub focus_color: [f32; 4],
 }
 
+/// Compositor-owned drop shadow styling. Colors are premultiplied RGBA.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShadowStyle {
+    pub enabled: bool,
+    pub radius: u32,
+    pub unfocused_radius: u32,
+    pub spread: i32,
+    pub offset_x: i32,
+    pub offset_y: i32,
+    pub color: [f32; 4],
+    pub unfocused_color: [f32; 4],
+    pub floating_only: bool,
+}
+
+impl Default for ShadowStyle {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            radius: 24,
+            unfocused_radius: 14,
+            spread: 0,
+            offset_x: 0,
+            offset_y: 8,
+            color: [0., 0., 0., 102. / 255.],
+            unfocused_color: [0., 0., 0., 56. / 255.],
+            floating_only: true,
+        }
+    }
+}
+
 impl WaylandServer {
     pub fn set_appearance(&mut self, appearance: Appearance) -> bool {
         if self.state.appearance == appearance {
@@ -38,6 +68,15 @@ impl WaylandServer {
         self.state.output_update = true;
         self.state
             .refresh_pointer(smithay::backend::input::InputTime::now());
+        true
+    }
+
+    pub fn set_shadow(&mut self, shadow: ShadowStyle) -> bool {
+        if self.state.shadow == shadow {
+            return false;
+        }
+        self.state.shadow = shadow;
+        self.state.output_update = true;
         true
     }
 }
@@ -168,6 +207,12 @@ pub trait AppearanceRenderer: Renderer + ImportAll + ImportMem + Sized + 'static
         ring: &Ring,
         draw: Draw<'_>,
     ) -> Result<(), Self::Error>;
+    fn draw_shadow(
+        frame: &mut Self::Frame<'_, '_>,
+        programs: &Self::Programs,
+        shadow: &Shadow,
+        draw: Draw<'_>,
+    ) -> Result<(), Self::Error>;
     fn draw_shape(
         frame: &mut Self::Frame<'_, '_>,
         programs: &Self::Programs,
@@ -187,6 +232,7 @@ pub trait AppearanceRenderer: Renderer + ImportAll + ImportMem + Sized + 'static
 
 struct SurfaceAppearance {
     ring_id: Id,
+    shadow_id: Id,
     original: Option<CommitCounter>,
     shape: Option<Shape>,
     resize: Option<Scale<f64>>,
@@ -194,6 +240,8 @@ struct SurfaceAppearance {
     opacity: f32,
     ring_style: Option<(Shape, Appearance)>,
     ring_commit: CommitCounter,
+    shadow_style: Option<(Shape, ShadowSpec)>,
+    shadow_commit: CommitCounter,
     damage: DamageBag<i32, Physical>,
 }
 
@@ -201,6 +249,7 @@ impl Default for SurfaceAppearance {
     fn default() -> Self {
         Self {
             ring_id: Id::new(),
+            shadow_id: Id::new(),
             original: None,
             shape: None,
             resize: None,
@@ -208,6 +257,8 @@ impl Default for SurfaceAppearance {
             opacity: 1.,
             ring_style: None,
             ring_commit: Default::default(),
+            shadow_style: None,
+            shadow_commit: Default::default(),
             damage: DamageBag::default(),
         }
     }
@@ -608,6 +659,191 @@ impl<R: AppearanceRenderer> RenderElement<R> for RingElement<R> {
             frame,
             &self.programs,
             &self.ring,
+            Draw {
+                src,
+                dst,
+                damage,
+                opaque,
+                alpha: 1.,
+            },
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ShadowSpec {
+    pub blur: f64,
+    pub spread: f64,
+    pub offset_x: f64,
+    pub offset_y: f64,
+    pub color: [f32; 4],
+}
+
+#[derive(Debug)]
+pub struct Shadow {
+    pub(super) id: Id,
+    pub(super) commit: CommitCounter,
+    pub window_shape: Shape,
+    pub caster: Shape,
+    pub blur: f64,
+    pub color: [f32; 4],
+}
+
+impl Shadow {
+    pub(super) fn new(states: &SurfaceData, window_shape: Shape, spec: ShadowSpec) -> Self {
+        states
+            .data_map
+            .insert_if_missing(|| RefCell::new(SurfaceAppearance::default()));
+        let mut cache = states
+            .data_map
+            .get::<RefCell<SurfaceAppearance>>()
+            .unwrap()
+            .borrow_mut();
+        if cache.shadow_style != Some((window_shape, spec)) {
+            cache.shadow_style = Some((window_shape, spec));
+            cache.shadow_commit.increment();
+        }
+        let scale = window_shape.scale;
+        let caster_w = (window_shape.rect.size.w + 2. * spec.spread * scale.x).max(0.);
+        let caster_h = (window_shape.rect.size.h + 2. * spec.spread * scale.y).max(0.);
+        let logical_w = caster_w / scale.x.max(1e-6);
+        let logical_h = caster_h / scale.y.max(1e-6);
+        let caster_radius = if window_shape.radius > 0. {
+            (window_shape.radius + spec.spread).max(0.)
+        } else {
+            0.
+        }
+        .min(logical_w / 2.)
+        .min(logical_h / 2.);
+        let caster = Shape {
+            rect: Rectangle::new(
+                (
+                    window_shape.rect.loc.x + (spec.offset_x - spec.spread) * scale.x,
+                    window_shape.rect.loc.y + (spec.offset_y - spec.spread) * scale.y,
+                )
+                    .into(),
+                (caster_w, caster_h).into(),
+            ),
+            scale,
+            radius: caster_radius,
+        };
+        Self {
+            id: cache.shadow_id.clone(),
+            commit: cache.shadow_commit,
+            window_shape,
+            caster,
+            blur: spec.blur.max(0.),
+            color: spec.color,
+        }
+    }
+
+    pub fn outer_rect(&self) -> Rectangle<f64, Physical> {
+        let margin_x = self.blur * self.caster.scale.x + 1.;
+        let margin_y = self.blur * self.caster.scale.y + 1.;
+        Rectangle::new(
+            (
+                self.caster.rect.loc.x - margin_x,
+                self.caster.rect.loc.y - margin_y,
+            )
+                .into(),
+            (
+                self.caster.rect.size.w + 2. * margin_x,
+                self.caster.rect.size.h + 2. * margin_y,
+            )
+                .into(),
+        )
+    }
+
+    pub fn coverage(&self, point: Point<f64, Physical>) -> f64 {
+        let inner = self.window_shape.coverage(point);
+        if inner >= 1. {
+            return 0.;
+        }
+        let falloff = if self.blur <= 0. {
+            self.caster.coverage(point)
+        } else {
+            let p = point - self.caster.rect.loc;
+            let qx = ((p.x - self.caster.rect.size.w / 2.) / self.caster.scale.x).abs()
+                - self.caster.rect.size.w / self.caster.scale.x / 2.
+                + self.caster.radius;
+            let qy = ((p.y - self.caster.rect.size.h / 2.) / self.caster.scale.y).abs()
+                - self.caster.rect.size.h / self.caster.scale.y / 2.
+                + self.caster.radius;
+            let dist = qx.max(0.).hypot(qy.max(0.)) + qx.max(qy).min(0.) - self.caster.radius;
+            if dist >= self.blur {
+                0.
+            } else if dist <= 0. {
+                1.
+            } else {
+                let t = 1. - dist / self.blur;
+                t * t * t
+            }
+        };
+        (falloff * (1. - inner)).clamp(0., 1.)
+    }
+}
+
+#[derive(Debug)]
+pub struct ShadowElement<R: AppearanceRenderer> {
+    pub shadow: Shadow,
+    pub programs: R::Programs,
+    area: Rectangle<i32, Physical>,
+}
+
+impl<R: AppearanceRenderer> ShadowElement<R> {
+    pub(super) fn new(
+        shadow: Shadow,
+        programs: R::Programs,
+        output: Option<Rectangle<f64, Physical>>,
+    ) -> Option<Self> {
+        let outer = shadow.outer_rect();
+        if outer.is_empty() || shadow.color[3] <= 0. {
+            return None;
+        }
+        let area = match output {
+            Some(output) => outer.intersection(output)?,
+            None => outer,
+        };
+        Some(Self {
+            shadow,
+            programs,
+            area: area.to_i32_up(),
+        })
+    }
+}
+
+impl<R: AppearanceRenderer> Element for ShadowElement<R> {
+    fn id(&self) -> &Id {
+        &self.shadow.id
+    }
+    fn current_commit(&self) -> CommitCounter {
+        self.shadow.commit
+    }
+    fn src(&self) -> Rectangle<f64, BufferCoord> {
+        Rectangle::from_size(smithay::utils::Size::from((
+            self.area.size.w as f64,
+            self.area.size.h as f64,
+        )))
+    }
+    fn geometry(&self, _: Scale<f64>) -> Rectangle<i32, Physical> {
+        self.area
+    }
+}
+
+impl<R: AppearanceRenderer> RenderElement<R> for ShadowElement<R> {
+    fn draw(
+        &self,
+        frame: &mut R::Frame<'_, '_>,
+        src: Rectangle<f64, BufferCoord>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        opaque: &[Rectangle<i32, Physical>],
+        _: Option<&UserDataMap>,
+    ) -> Result<(), R::Error> {
+        R::draw_shadow(
+            frame,
+            &self.programs,
+            &self.shadow,
             Draw {
                 src,
                 dst,

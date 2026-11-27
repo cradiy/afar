@@ -420,3 +420,61 @@ window-rules {
         );
     }
 }
+
+#[test]
+fn shadow_configuration_parses_defaults_custom_values_and_rejects_invalid_settings() {
+    let defaults = Settings::defaults();
+    assert!(defaults.shadow.enabled);
+    assert_eq!(defaults.shadow.radius, 24);
+    assert_eq!(defaults.shadow.unfocused_radius, 14);
+    assert_eq!(defaults.shadow.spread, 0);
+    assert_eq!(defaults.shadow.offset_x, 0);
+    assert_eq!(defaults.shadow.offset_y, 8);
+    assert!(defaults.shadow.floating_only);
+
+    let custom = Settings::parse(
+        Path::new("shadow.kdl"),
+        r##"
+appearance {
+    shadow {
+        enabled #true
+        radius 32
+        unfocused-radius 8
+        spread -4
+        offset-x 3
+        offset-y 12
+        color "#00000080"
+        unfocused-color "#11223340"
+        floating-only #false
+    }
+}
+"##,
+    )
+    .unwrap();
+    assert!(custom.shadow.enabled);
+    assert_eq!(custom.shadow.radius, 32);
+    assert_eq!(custom.shadow.unfocused_radius, 8);
+    assert_eq!(custom.shadow.spread, -4);
+    assert_eq!(custom.shadow.offset_x, 3);
+    assert_eq!(custom.shadow.offset_y, 12);
+    assert!(!custom.shadow.floating_only);
+    assert!((custom.shadow.color[3] - 128. / 255.).abs() < 1e-6);
+
+    for invalid in [
+        "appearance { shadow { radius 97; } }",
+        "appearance { shadow { radius -1; } }",
+        "appearance { shadow { unfocused-radius 97; } }",
+        "appearance { shadow { spread -33; } }",
+        "appearance { shadow { spread 33; } }",
+        "appearance { shadow { offset-x -65; } }",
+        "appearance { shadow { offset-y 65; } }",
+        "appearance { shadow { color \"#123\"; } }",
+        "appearance { shadow { unknown #true; } }",
+        "appearance { shadow { enabled #true; enabled #false; } }",
+    ] {
+        assert!(
+            Settings::parse(Path::new("invalid-shadow.kdl"), invalid).is_err(),
+            "expected failure for {invalid}"
+        );
+    }
+}

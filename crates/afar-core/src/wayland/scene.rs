@@ -17,7 +17,8 @@ use smithay::{
 };
 
 use super::appearance::{
-    AppearanceRenderer, Ring, RingElement, RoundedSurface, Shape, SurfaceStyle,
+    AppearanceRenderer, Ring, RingElement, RoundedSurface, Shadow, ShadowElement, ShadowSpec, Shape,
+    SurfaceStyle,
 };
 use super::{ObjectId, Resource, State, WaylandServer, Window, WindowId, WlSurface};
 use smithay::output::WeakOutput;
@@ -30,6 +31,7 @@ pub enum SceneElement<R: AppearanceRenderer> {
     Decoration(MemoryRenderBufferRenderElement<R>),
     Rounded(RoundedSurface<R>),
     Ring(RingElement<R>),
+    Shadow(ShadowElement<R>),
     Window(super::transition::WindowElement<R>),
     Blur(super::background::BlurElement<R>),
     Preview(super::switcher::PreviewElement<R>),
@@ -46,6 +48,7 @@ macro_rules! scene_dispatch {
             Self::Decoration($element) => $body,
             Self::Rounded($element) => $body,
             Self::Ring($element) => $body,
+            Self::Shadow($element) => $body,
             Self::Window($element) => $body,
             Self::Blur($element) => $body,
             Self::Preview($element) => $body,
@@ -435,6 +438,7 @@ impl WaylandServer {
             || self.state.windows.values().any(Window::has_genie_opening);
         let programs = if style.corner_radius > 0
             || focus_ring
+            || self.state.shadow.enabled
             || self.state.bell.active()
             || overlays_visible
             || !self.state.tabs.is_empty()
@@ -795,32 +799,78 @@ impl WaylandServer {
                             }
                         }
                     }
-                    if let Some(rect) = rect
-                        && window == self.keyboard_focus()
-                        && focus_ring
-                    {
-                        let mut ring_style = style;
-                        for channel in &mut ring_style.focus_color {
-                            *channel *= opacity;
-                        }
-                        let ring = with_states(surface, |states| {
-                            Ring::new(
-                                states,
-                                Shape::new(rect, style.corner_radius, output_origin, scale),
-                                ring_style,
-                            )
-                        });
-                        let output = tree_output.map(|output| {
+                    if let Some(rect) = rect {
+                        let output_phys = tree_output.map(|output| {
                             let bounds = output.configuration.bounds();
                             Rectangle::new(
                                 (bounds.loc - output_origin.to_f64()).to_physical(scale),
                                 bounds.size.to_physical(scale),
                             )
                         });
-                        if let Some(ring) =
-                            RingElement::new(ring, programs.as_ref().unwrap().clone(), output)
+                        let window_shape = Shape::new(rect, style.corner_radius, output_origin, scale);
+                        if window == self.keyboard_focus() && focus_ring {
+                            let mut ring_style = style;
+                            for channel in &mut ring_style.focus_color {
+                                *channel *= opacity;
+                            }
+                            let ring = with_states(surface, |states| {
+                                Ring::new(states, window_shape, ring_style)
+                            });
+                            if let Some(ring) = RingElement::new(
+                                ring,
+                                programs.as_ref().unwrap().clone(),
+                                output_phys,
+                            ) {
+                                elements.push(SceneElement::Ring(ring));
+                            }
+                        }
+                        let shadow_cfg = self.state.shadow;
+                        if shadow_cfg.enabled
+                            && !genie_opening
+                            && let Some(win_id) = window
+                            && let Some(win) = self.window(win_id)
+                            && win.mode() == super::WindowMode::Normal
+                            && !(shadow_cfg.floating_only && win.tiled.is_some())
                         {
-                            elements.push(SceneElement::Ring(ring));
+                            let has_csd_margin = win.native().is_some()
+                                && win
+                                    .content_geometry()
+                                    .is_some_and(|g| g.loc.x > 0 || g.loc.y > 0);
+                            if !has_csd_margin {
+                                let focused = window == self.keyboard_focus();
+                                let (blur, mut color) = if focused {
+                                    (shadow_cfg.radius, shadow_cfg.color)
+                                } else {
+                                    (shadow_cfg.unfocused_radius, shadow_cfg.unfocused_color)
+                                };
+                                for channel in &mut color {
+                                    *channel *= opacity;
+                                }
+                                if color[3] > 0.
+                                    && (blur > 0
+                                        || shadow_cfg.spread > 0
+                                        || shadow_cfg.offset_x != 0
+                                        || shadow_cfg.offset_y != 0)
+                                {
+                                    let spec = ShadowSpec {
+                                        blur: f64::from(blur),
+                                        spread: f64::from(shadow_cfg.spread),
+                                        offset_x: f64::from(shadow_cfg.offset_x),
+                                        offset_y: f64::from(shadow_cfg.offset_y),
+                                        color,
+                                    };
+                                    let shadow = with_states(surface, |states| {
+                                        Shadow::new(states, window_shape, spec)
+                                    });
+                                    if let Some(shadow) = ShadowElement::new(
+                                        shadow,
+                                        programs.as_ref().unwrap().clone(),
+                                        output_phys,
+                                    ) {
+                                        elements.push(SceneElement::Shadow(shadow));
+                                    }
+                                }
+                            }
                         }
                     }
                 }

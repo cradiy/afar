@@ -144,7 +144,7 @@ pub use presentation::ScenePresentation;
 pub use scene::{SceneElement, WindowHit};
 pub use smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1::Type as ContentType;
 pub mod appearance;
-pub use appearance::{Appearance, AppearanceRenderer};
+pub use appearance::{Appearance, AppearanceRenderer, ShadowStyle};
 pub(crate) use session_lock::LockFrame;
 pub use size_constraints::WindowSizeConstraints;
 pub use source::{WaylandEvent, WaylandSource};
@@ -273,6 +273,7 @@ impl WaylandServer {
             .map_err(InitError::Keyboard)?;
         let state = State {
             appearance: Appearance::default(),
+            shadow: ShadowStyle::default(),
             client_window_decorations: false,
             titlebar_style: titlebar::TitlebarStyle::default(),
             titlebar_style_revision: 1,
@@ -648,6 +649,7 @@ enum InputActivity {
 struct State {
     _fixes: FixesState,
     appearance: Appearance,
+    shadow: ShadowStyle,
     client_window_decorations: bool,
     titlebar_style: titlebar::TitlebarStyle,
     titlebar_style_revision: u64,

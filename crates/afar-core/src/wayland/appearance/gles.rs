@@ -12,6 +12,7 @@ pub struct Programs {
     genie: GlesTexProgram,
     solid: GlesPixelProgram,
     ring: GlesPixelProgram,
+    shadow: GlesPixelProgram,
 }
 
 pub(in crate::wayland) fn shape_uniforms(
@@ -115,11 +116,23 @@ impl AppearanceRenderer for GlesRenderer {
         uniforms.push(UniformName::new("border_width", UniformType::_1f));
         let ring =
             self.compile_custom_pixel_shader(source(include_str!("ring.frag")), &uniforms)?;
+        let shadow_uniforms = [
+            UniformName::new("mask_rect", UniformType::_4f),
+            UniformName::new("mask_scale", UniformType::_2f),
+            UniformName::new("corner_radius", UniformType::_1f),
+            UniformName::new("fill_color", UniformType::_4f),
+            UniformName::new("shadow_rect", UniformType::_4f),
+            UniformName::new("shadow_radius", UniformType::_1f),
+            UniformName::new("blur_radius", UniformType::_1f),
+        ];
+        let shadow = self
+            .compile_custom_pixel_shader(source(include_str!("shadow.frag")), &shadow_uniforms)?;
         let programs = Programs {
             texture,
             genie,
             solid,
             ring,
+            shadow,
         };
         self.egl_context()
             .user_data()
@@ -208,6 +221,44 @@ impl AppearanceRenderer for GlesRenderer {
         ];
         frame.render_pixel_shader_to(
             &programs.ring,
+            draw.src,
+            draw.dst,
+            smithay::utils::Size::from((draw.dst.size.w, draw.dst.size.h)),
+            Some(draw.damage),
+            1.,
+            &uniforms,
+        )
+    }
+
+    fn draw_shadow(
+        frame: &mut Self::Frame<'_, '_>,
+        programs: &Programs,
+        shadow: &Shadow,
+        draw: Draw<'_>,
+    ) -> Result<(), Self::Error> {
+        let [a, b, c] = shape_uniforms(frame, shadow.window_shape);
+        let caster_rect = frame
+            .transformation()
+            .transform_rect_in(shadow.caster.rect, &frame.output_size().to_f64());
+        let uniforms = [
+            a,
+            b,
+            c,
+            Uniform::new("fill_color", shadow.color),
+            Uniform::new(
+                "shadow_rect",
+                [
+                    caster_rect.loc.x as f32,
+                    caster_rect.loc.y as f32,
+                    caster_rect.size.w as f32,
+                    caster_rect.size.h as f32,
+                ],
+            ),
+            Uniform::new("shadow_radius", shadow.caster.radius as f32),
+            Uniform::new("blur_radius", shadow.blur as f32),
+        ];
+        frame.render_pixel_shader_to(
+            &programs.shadow,
             draw.src,
             draw.dst,
             smithay::utils::Size::from((draw.dst.size.w, draw.dst.size.h)),

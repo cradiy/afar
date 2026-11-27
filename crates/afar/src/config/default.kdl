@@ -8,6 +8,17 @@ appearance {
         width 3
         color "#c49bff"
     }
+    shadow {
+        enabled #true
+        radius 24
+        unfocused-radius 14
+        spread 0
+        offset-x 0
+        offset-y 8
+        color "#00000066"
+        unfocused-color "#00000038"
+        floating-only #true
+    }
     titlebar {
         enabled #true
         height 34

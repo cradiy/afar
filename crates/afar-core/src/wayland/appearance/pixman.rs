@@ -201,6 +201,26 @@ impl AppearanceRenderer for PixmanRenderer {
         Ok(())
     }
 
+    fn draw_shadow(
+        frame: &mut Self::Frame<'_, '_>,
+        _: &(),
+        shadow: &Shadow,
+        draw: Draw<'_>,
+    ) -> Result<(), Self::Error> {
+        for (alpha, damage) in
+            shape_spans(&draw, shadow.window_shape, false, |point| {
+                shadow.coverage(point)
+            })
+        {
+            frame.draw_solid(
+                draw.dst,
+                &damage,
+                Color32F::from(shadow.color) * (f32::from(alpha) / 255.),
+            )?;
+        }
+        Ok(())
+    }
+
     fn draw_genie(
         frame: &mut Self::Frame<'_, '_>,
         _: Option<&()>,
