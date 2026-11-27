@@ -1063,6 +1063,7 @@ fn pointer_press(
         || server.snap_assist_press(button)
         || server.begin_snap_divider_press(button, time)
         || server.window_tab_press(button)
+        || server.titlebar_press(button, time)
     {
         return true;
     }

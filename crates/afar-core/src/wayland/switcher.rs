@@ -1164,9 +1164,11 @@ impl WaylandServer {
         }
         let corner = bounds.loc + ((bounds.size - fitted) / 2).to_point();
         let dst_bounds = Rectangle::new(corner, fitted);
-        let offset =
-            Point::<f64, Logical>::from((-f64::from(geometry.loc.x), -f64::from(geometry.loc.y)))
-                .to_physical(scale);
+        let offset = Point::<f64, Logical>::from((
+            -f64::from(geometry.loc.x),
+            -f64::from(geometry.loc.y) + f64::from(window.titlebar_height()),
+        ))
+        .to_physical(scale);
         let mut tree = Vec::new();
         self.append_surface_tree_render_elements(
             window.surface(),
@@ -1183,6 +1185,19 @@ impl WaylandServer {
                 (id, revision, element)
             },
         )?;
+        if window.titlebar_height() > 0
+            && let Some(titlebar) = self.state.window_titlebar_element(
+                renderer,
+                window,
+                corner.to_f64(),
+                Scale::from(fit),
+                scale,
+                opacity,
+                self.state.appearance.corner_radius,
+            )?
+        {
+            elements.push(SceneElement::Decoration(titlebar));
+        }
         elements.extend(tree.into_iter().filter_map(|(id, revision, element)| {
             let scaled = RescaleRenderElement::from_element(&element, (0, 0).into(), fit);
             let placed = RelocateRenderElement::from_element(scaled, corner, Relocate::Relative);

@@ -266,6 +266,21 @@ fn measure_glyphs(system: &FontSystem, text: &str, px: PxScale) -> Vec<Positione
     out
 }
 
+pub(super) fn rasterize_text_argb(
+    text: &str,
+    max_width: i32,
+    height: i32,
+    font_px: f32,
+    density: f64,
+    color: [u8; 4],
+) -> Option<(i32, i32, i32, Vec<u8>)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || max_width < 8 || height < 8 {
+        return None;
+    }
+    rasterize_label_raw(trimmed, max_width, height, font_px, density, color, false)
+}
+
 fn rasterize_label(
     text: &str,
     max_width: i32,
@@ -275,9 +290,34 @@ fn rasterize_label(
     color: [u8; 4],
     glow: bool,
 ) -> Option<LabelImage> {
+    let (logical_w, phys_w, phys_h, bytes) =
+        rasterize_label_raw(text, max_width, height, font_px, density, color, glow)?;
+    Some(LabelImage {
+        buffer: MemoryRenderBuffer::from_slice(
+            &bytes,
+            Fourcc::Argb8888,
+            (phys_w, phys_h),
+            1,
+            Transform::Normal,
+            None,
+        ),
+        physical: (phys_w, phys_h).into(),
+        logical: (logical_w, height).into(),
+    })
+}
+
+fn rasterize_label_raw(
+    text: &str,
+    max_width: i32,
+    height: i32,
+    font_px: f32,
+    density: f64,
+    color: [u8; 4],
+    glow: bool,
+) -> Option<(i32, i32, i32, Vec<u8>)> {
     let system = FontSystem::global();
     if system.fonts.is_empty() {
-        return rasterize_fallback_ascii(text, max_width, height, density, color);
+        return rasterize_fallback_ascii_raw(text, max_width, height, density, color);
     }
     let halo_pad_logical = if glow { 6 } else { 0 };
     let text_max_logical = (max_width - halo_pad_logical * 2).max(8);
@@ -288,7 +328,7 @@ fn rasterize_label(
 
     let mut glyphs = measure_glyphs(system, text, px);
     if glyphs.is_empty() {
-        return rasterize_fallback_ascii(text, max_width, height, density, color);
+        return rasterize_fallback_ascii_raw(text, max_width, height, density, color);
     }
 
     let total_width = glyphs.last().map_or(0.0, |g| g.x + g.advance);
@@ -385,18 +425,7 @@ fn rasterize_label(
         }
     }
 
-    Some(LabelImage {
-        buffer: MemoryRenderBuffer::from_slice(
-            &bytes,
-            Fourcc::Argb8888,
-            (phys_w, phys_h),
-            1,
-            Transform::Normal,
-            None,
-        ),
-        physical: (phys_w, phys_h).into(),
-        logical: (logical_w, height).into(),
-    })
+    Some((logical_w, phys_w, phys_h, bytes))
 }
 
 fn blur_alpha_mask(mask: &[f32], w: i32, h: i32, radius: i32) -> Vec<f32> {
@@ -429,13 +458,13 @@ fn blur_alpha_mask(mask: &[f32], w: i32, h: i32, radius: i32) -> Vec<f32> {
     out
 }
 
-fn rasterize_fallback_ascii(
+fn rasterize_fallback_ascii_raw(
     text: &str,
     max_width: i32,
     height: i32,
     density: f64,
     color: [u8; 4],
-) -> Option<LabelImage> {
+) -> Option<(i32, i32, i32, Vec<u8>)> {
     let unit = (density * 1.6).max(1.0);
     let step = (6.0 * unit).ceil() as i32;
     let phys_max_w = ((f64::from(max_width) * density).round() as i32).max(8);
@@ -473,18 +502,7 @@ fn rasterize_fallback_ascii(
             );
         }
     }
-    Some(LabelImage {
-        buffer: MemoryRenderBuffer::from_slice(
-            &bytes,
-            Fourcc::Argb8888,
-            (phys_w, phys_h),
-            1,
-            Transform::Normal,
-            None,
-        ),
-        physical: (phys_w, phys_h).into(),
-        logical: (logical_w, height).into(),
-    })
+    Some((logical_w, phys_w, phys_h, bytes))
 }
 
 fn mini_glyph(ch: char) -> [u8; 7] {

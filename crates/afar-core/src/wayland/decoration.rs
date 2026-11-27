@@ -14,8 +14,6 @@ use smithay::{
 
 use super::{ObjectId, Resource, State, WaylandServer, Window, WindowMode};
 
-pub(super) const DEFAULT_TITLEBAR_HEIGHT: i32 = 34;
-
 /// Final decoration provider resolved for one managed window.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum EffectiveDecoration {
@@ -72,10 +70,11 @@ impl WaylandServer {
 
     /// Enable or disable compositor-drawn fallback titlebars in the Floating layout.
     pub fn set_titlebars_enabled(&mut self, enabled: bool) {
-        if self.state.titlebars_enabled == enabled {
+        if self.state.titlebar_style.enabled == enabled {
             return;
         }
-        self.state.titlebars_enabled = enabled;
+        self.state.titlebar_style.enabled = enabled;
+        self.state.titlebar_style_revision = self.state.titlebar_style_revision.wrapping_add(1);
         self.state.refresh_all_decorations();
     }
 }
@@ -108,7 +107,7 @@ impl State {
 
         let (protocol_mode, base_effective) = match app_override {
             Some(true) => {
-                if self.titlebars_enabled {
+                if self.titlebar_style.enabled {
                     (
                         window
                             .decoration
@@ -139,7 +138,7 @@ impl State {
                         (None, EffectiveDecoration::ClientSide)
                     } else if window.decoration.client_requested == Some(Mode::ClientSide) {
                         (Some(Mode::ClientSide), EffectiveDecoration::ClientSide)
-                    } else if self.titlebars_enabled {
+                    } else if self.titlebar_style.enabled {
                         (
                             Some(Mode::ServerSide),
                             EffectiveDecoration::ServerSideTitlebar,
@@ -150,7 +149,7 @@ impl State {
                 } else if let Some(x11) = window.x11() {
                     // Smithay's `X11Surface::is_decorated()` returns `true` when
                     // `_MOTIF_WM_HINTS` disables WM decorations (client-side decorated).
-                    if x11.is_decorated() || !self.titlebars_enabled {
+                    if x11.is_decorated() || !self.titlebar_style.enabled {
                         (None, EffectiveDecoration::ClientSide)
                     } else {
                         (None, EffectiveDecoration::ServerSideTitlebar)
@@ -174,7 +173,7 @@ impl State {
             self.resolve_decoration(window, mode).1,
             EffectiveDecoration::ServerSideTitlebar
         ) {
-            self.titlebar_bar_height.max(1)
+            self.titlebar_style.height.max(1)
         } else {
             0
         }
@@ -190,7 +189,7 @@ impl State {
         };
         let (desired_mode, desired_effective) = self.resolve_decoration(window, window.mode());
         let desired_height = if desired_effective == EffectiveDecoration::ServerSideTitlebar {
-            self.titlebar_bar_height.max(1)
+            self.titlebar_style.height.max(1)
         } else {
             0
         };

@@ -75,6 +75,7 @@ pub struct Window {
     pub(super) layout_limits: Option<(Size<i32, Logical>, Size<i32, Logical>)>,
     pub(super) decoration: super::decoration::DecorationState,
     pub(super) titlebar_height: i32,
+    pub(super) titlebar_cache: std::cell::RefCell<Option<super::titlebar::TitlebarCache>>,
     pub(super) foreign: Option<smithay::wayland::foreign_toplevel_list::ForeignToplevelHandle>,
     pub(super) management: Option<super::toplevel_management::Managed>,
     pub(super) visibility: super::minimize::Visibility,
@@ -410,6 +411,7 @@ impl State {
             self.cancel_keyboard();
         }
         if let Some(window) = self.windows.remove(surface) {
+            self.clear_window_titlebar_state(&window.id);
             if window.mapped {
                 self.mapped_order.retain(|id| id != &window.id);
             }
@@ -578,9 +580,11 @@ impl State {
             window.floating = Default::default();
             window.layout_limits = None;
             window.titlebar_height = 0;
+            *window.titlebar_cache.borrow_mut() = None;
             window.visibility = Default::default();
             let id = window.id.clone();
             let parent = window.parent.take();
+            self.clear_window_titlebar_state(&id);
             self.activation.forget_target(&id);
             self.dismiss_root_popups(&id.surface);
             self.stacking.retain(|entry| entry != &id);
@@ -643,6 +647,7 @@ impl XdgShellHandler for State {
                 layout_limits: None,
                 decoration: Default::default(),
                 titlebar_height: 0,
+                titlebar_cache: Default::default(),
                 foreign: None,
                 management: None,
                 visibility: Default::default(),

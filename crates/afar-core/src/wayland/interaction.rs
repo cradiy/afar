@@ -281,6 +281,60 @@ impl State {
         Ok(())
     }
 
+    pub(super) fn begin_titlebar_interaction(
+        &mut self,
+        target: &WindowId,
+        button: u32,
+        location: Point<f64, Logical>,
+        time: InputTime,
+        edge: Option<xdg_toplevel::ResizeEdge>,
+    ) -> Result<(), &'static str> {
+        if !self.interaction_allowed(edge)
+            || !self.pointer_present
+            || self.pointer_grabbed()
+            || self.touch_grabbed()
+            || self.pointer_constraints.is_active()
+            || self.exclusive_layer().is_some()
+        {
+            return Err("input disabled, grab, constraint, lock or exclusive layer owns input");
+        }
+        let Some(window) = self.window(target).filter(|window| {
+            (window.native().is_some() || window.x11().is_some())
+                && window.mapped
+                && !window.is_minimized()
+                && window.location.is_some()
+                && ((window.accepts_normal_operation() && edge.is_some())
+                    || window.accepts_floating_operation()
+                    || (edge.is_none()
+                        && (window.accepts_maximized_move() || window.accepts_normal_operation())))
+        }) else {
+            return Err("window lifecycle or mode does not allow this operation");
+        };
+        let initial = Rectangle::new(window.location.unwrap(), window.geometry().unwrap().size);
+        let interaction = Interaction {
+            input: Input::Pointer,
+            serial: SERIAL_COUNTER.next_serial(),
+            window: target.clone(),
+            start: location,
+            initial,
+            edges: edge.map(Edges),
+            restore: None,
+            unsnap: None,
+            layout_resize: None,
+            last_motion: None,
+        };
+        self.cancel_gesture(time);
+        self.start_interaction(
+            interaction,
+            Some(GrabStartData {
+                focus: None,
+                button,
+                location,
+            }),
+        );
+        Ok(())
+    }
+
     pub(super) fn begin_interaction(
         &mut self,
         native: ToplevelSurface,
@@ -370,11 +424,7 @@ impl State {
         );
     }
 
-    fn start_interaction(
-        &mut self,
-        mut interaction: Interaction,
-        pointer_start: Option<GrabStartData<Self>>,
-    ) {
+    fn setup_interaction_state(&mut self, interaction: &mut Interaction) {
         let window = self.windows.get_mut(&interaction.window.surface).unwrap();
         let visual = window.visual_location().to_i32_round();
         let opening = window.visual.opening.take().is_some();
@@ -400,15 +450,10 @@ impl State {
         let serial = interaction.serial;
         self.move_drop = None;
         self.clear_move_preview();
-        let Interaction {
-            input,
-            ref window,
-            initial,
-            edges,
-            ..
-        } = interaction;
-        let id = window.clone();
-        log::info!(target: "afar::interaction", "Operation started target={id:?} pointer={} edges={:?} initial={initial:?}", matches!(input, Input::Pointer), edges.map(|edge| edge.0));
+        let id = interaction.window.clone();
+        let edges = interaction.edges;
+        let initial = interaction.initial;
+        log::info!(target: "afar::interaction", "Operation started target={id:?} pointer={} edges={:?} initial={initial:?}", matches!(interaction.input, Input::Pointer), edges.map(|edge| edge.0));
         self.observe_window(&id, super::WindowChange::Geometry);
         let native = self.windows[&id.surface].native().cloned();
         let titlebar_height = self.windows[&id.surface].titlebar_height;
@@ -460,6 +505,17 @@ impl State {
                 }
             }
         });
+    }
+
+    fn start_interaction(
+        &mut self,
+        mut interaction: Interaction,
+        pointer_start: Option<GrabStartData<Self>>,
+    ) {
+        self.setup_interaction_state(&mut interaction);
+        let input = interaction.input;
+        let serial = interaction.serial;
+        let edges = interaction.edges;
         self.key_filter.cancel_press();
         self.interaction = Some(interaction);
         match input {

@@ -10,7 +10,7 @@ use std::{
 use smithay::{
     backend::renderer::{
         ErasedContextId, Frame,
-        element::{Element, Id, Kind, RenderElement},
+        element::{Element, Id, Kind, RenderElement, memory::MemoryRenderBufferRenderElement},
         utils::{CommitCounter, DamageSet, OpaqueRegions},
     },
     utils::{
@@ -270,7 +270,7 @@ impl Visual {
             image
                 .elements
                 .iter()
-                .map(|entry| entry.surface.texels())
+                .map(|entry| entry.layer.texels())
                 .sum::<u64>()
                 + (2 + u64::from(image.has_blur())) * capacity.w as u64 * capacity.h as u64
                 + image
@@ -314,8 +314,113 @@ struct Minimizing {
     destination: Rectangle<f64, Logical>,
 }
 
+pub(super) enum WindowLayer<R: AppearanceRenderer> {
+    Surface(RoundedSurface<R>),
+    Decoration(MemoryRenderBufferRenderElement<R>),
+}
+
+impl<R: AppearanceRenderer> WindowLayer<R> {
+    pub fn id(&self) -> &Id {
+        match self {
+            Self::Surface(surface) => surface.id(),
+            Self::Decoration(decoration) => decoration.id(),
+        }
+    }
+    pub fn current_commit(&self) -> CommitCounter {
+        match self {
+            Self::Surface(surface) => surface.current_commit(),
+            Self::Decoration(decoration) => decoration.current_commit(),
+        }
+    }
+    pub fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        match self {
+            Self::Surface(surface) => surface.geometry(scale),
+            Self::Decoration(decoration) => decoration.geometry(scale),
+        }
+    }
+    pub fn src(&self) -> Rectangle<f64, Buffer> {
+        match self {
+            Self::Surface(surface) => surface.src(),
+            Self::Decoration(decoration) => decoration.src(),
+        }
+    }
+    pub fn transform(&self) -> Transform {
+        match self {
+            Self::Surface(surface) => surface.transform(),
+            Self::Decoration(decoration) => decoration.transform(),
+        }
+    }
+    pub fn alpha(&self) -> f32 {
+        match self {
+            Self::Surface(surface) => surface.alpha(),
+            Self::Decoration(decoration) => decoration.alpha(),
+        }
+    }
+    pub fn kind(&self) -> Kind {
+        match self {
+            Self::Surface(surface) => surface.kind(),
+            Self::Decoration(decoration) => decoration.kind(),
+        }
+    }
+    pub fn damage_since(&self, scale: Scale<f64>, commit: Option<CommitCounter>) -> DamageSet<i32, Physical> {
+        match self {
+            Self::Surface(surface) => surface.damage_since(scale, commit),
+            Self::Decoration(decoration) => decoration.damage_since(scale, commit),
+        }
+    }
+    pub fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+        match self {
+            Self::Surface(surface) => surface.opaque_regions(scale),
+            Self::Decoration(_) => OpaqueRegions::default(),
+        }
+    }
+    pub fn texels(&self) -> u64 {
+        match self {
+            Self::Surface(surface) => surface.texels(),
+            Self::Decoration(decoration) => {
+                let src = decoration.src();
+                (src.size.w.max(1.0) as u64) * (src.size.h.max(1.0) as u64)
+            }
+        }
+    }
+    pub fn draw_translated(
+        &self,
+        frame: &mut R::Frame<'_, '_>,
+        src: Rectangle<f64, Buffer>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        offset: Point<i32, Physical>,
+    ) -> Result<(), R::Error>
+    where
+        R::TextureId: 'static,
+    {
+        match self {
+            Self::Surface(surface) => surface.draw_translated(frame, src, dst, damage, offset),
+            Self::Decoration(decoration) => {
+                RenderElement::<R>::draw(decoration, frame, src, dst, damage, &[], None)
+            }
+        }
+    }
+    pub fn draw_with_opacity(
+        &self,
+        frame: &mut R::Frame<'_, '_>,
+        draw: super::appearance::Draw<'_>,
+        cache: Option<&UserDataMap>,
+    ) -> Result<(), R::Error>
+    where
+        R::TextureId: 'static,
+    {
+        match self {
+            Self::Surface(surface) => surface.draw_with_opacity(frame, draw, cache),
+            Self::Decoration(decoration) => {
+                RenderElement::<R>::draw(decoration, frame, draw.src, draw.dst, draw.damage, draw.opaque, cache)
+            }
+        }
+    }
+}
+
 pub(super) struct WindowSurface<R: AppearanceRenderer> {
-    pub surface: RoundedSurface<R>,
+    pub layer: WindowLayer<R>,
     pub blur: Option<BlurElement<R>>,
 }
 
@@ -354,7 +459,7 @@ impl<R: AppearanceRenderer> WindowImage<R> {
     ) -> Rc<Self> {
         let bounds = elements
             .iter()
-            .map(|entry| entry.surface.geometry(scale))
+            .map(|entry| entry.layer.geometry(scale))
             .chain(
                 elements
                     .iter()
@@ -386,7 +491,7 @@ impl<R: AppearanceRenderer> WindowImage<R> {
         self.bounds == previous.bounds
             && self.elements.len() == previous.elements.len()
             && self.elements.iter().zip(&previous.elements).all(|(a, b)| {
-                let (left, right) = (&a.surface, &b.surface);
+                let (left, right) = (&a.layer, &b.layer);
                 left.id() == right.id()
                     && left.current_commit() == right.current_commit()
                     && left.geometry(self.scale) == right.geometry(previous.scale)
@@ -479,7 +584,7 @@ impl<R: AppearanceRenderer> WindowImage<R> {
                         Some(&cache.data),
                     )?;
                 }
-                let surface = &entry.surface;
+                let surface = &entry.layer;
                 let geometry = surface.geometry(self.scale);
                 let Some(visible) = geometry.intersection(self.bounds) else {
                     continue;
@@ -682,8 +787,8 @@ impl<R: AppearanceRenderer> WindowElement<R> {
             .as_ref()
             .map(|blur| blur.translated((0, 0).into()))
     }
-    fn surface(&self) -> &RoundedSurface<R> {
-        &self.image.elements[self.index].surface
+    fn surface(&self) -> &WindowLayer<R> {
+        &self.image.elements[self.index].layer
     }
     fn grouped(&self) -> bool {
         (self.closing.is_some() || self.genie.is_some() || self.image.opacity < 1.)
@@ -799,7 +904,7 @@ impl<R: AppearanceRenderer> Element for WindowElement<R> {
             .elements
             .iter()
             .flat_map(|entry| {
-                let surface = &entry.surface;
+                let surface = &entry.layer;
                 let origin = surface.geometry(scale).loc - self.image.bounds.loc;
                 surface
                     .opaque_regions(scale)

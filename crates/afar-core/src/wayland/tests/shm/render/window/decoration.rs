@@ -306,3 +306,119 @@ fn outer_size_constraints_preserve_x11_increments_and_aspect_with_titlebar() {
     // Requested outer (143, 115) -> content (143, 81) -> constrained content (140, 70) -> outer (140, 104).
     assert_eq!(outer_constraints.constrain((143, 115).into()), (140, 104).into());
 }
+
+#[test]
+fn ssd_titlebar_renders_and_routes_drag_double_click_resize_and_buttons() {
+    use smithay::backend::input::{ButtonState, InputTime};
+
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            size: (400, 300).into(),
+            scale: 1.0,
+            refresh_millihertz: 0,
+            location: (0, 0).into(),
+        },
+    );
+    server.set_client_window_decorations(true);
+    server.set_appearance(Appearance {
+        corner_radius: 10,
+        focus_width: 0,
+        focus_color: [0.0; 4],
+    });
+
+    let mut client = TestClient::connect(&mut server);
+    let native = Native::new(&client);
+    native.top.set_title("My Term".into());
+    let modes = Arc::new(Mutex::new(Vec::new()));
+    let _decoration = client
+        .probe
+        .decorations
+        .as_ref()
+        .unwrap()
+        .get_toplevel_decoration(&native.top, &client.queue.handle(), modes.clone());
+    let buffer = scene::solid(&client, (160, 80), 0xff224488);
+    native.map(&mut client, &mut server, &buffer);
+    let id = native.id(&server, &client);
+    server.place_window(&id, (40, 30).into());
+
+    // Render with Pixman: top-left corner at (40, 30) is rounded (background pixel),
+    // titlebar interior at (40 + 80, 30 + 17) has the dark titlebar background,
+    // and client interior at (40 + 80, 30 + 34 + 10) has client blue (0xff224488).
+    let mut canvas = scene::Canvas::new((400, 300), (0, 0), 1.0);
+    let (pixels, _) = canvas.draw(&server);
+    let at = |x: usize, y: usize| pixels[y * 400 + x];
+    assert_eq!(at(40, 30), 0xff000000);
+    let bar_pixel = at(120, 47);
+    assert_ne!(bar_pixel, 0xff000000);
+    assert_ne!(bar_pixel, 0xff224488);
+    assert_eq!(at(120, 74), 0xff224488);
+
+    // 1. Drag blank titlebar > 4px moves the window without notifying client.
+    server.pointer_motion((70.0, 47.0).into(), InputTime::now());
+    assert!(server.titlebar_press(0x110, InputTime::now()));
+    server.pointer_motion((100.0, 62.0).into(), InputTime::now());
+    server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+    assert_eq!(server.window(&id).unwrap().location(), Some((70, 45).into()));
+
+    // 2. Top 4px edge drag resizes the window height/width.
+    server.pointer_motion((150.0, 46.5).into(), InputTime::now());
+    assert!(server.titlebar_press(0x110, InputTime::now()));
+    server.pointer_motion((150.0, 36.5).into(), InputTime::now());
+    server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+    client.sync(&mut server);
+    let (_, resize_cfg, _) = mode::latest(&native);
+    assert_eq!(resize_cfg.1, 90);
+    let taller = scene::solid(&client, (160, 90), 0xff224488);
+    let (serial, _, _) = mode::latest(&native);
+    native.xdg.ack_configure(serial);
+    taller.attach(&native.surface);
+    native.surface.commit();
+    client.sync(&mut server);
+    assert_eq!(server.window(&id).unwrap().location(), Some((70, 35).into()));
+    assert_eq!(server.window(&id).unwrap().geometry().unwrap().size, (160, 124).into());
+
+    // 3. Pressing Close button and dragging outside before releasing must NOT close.
+    let close_x = f64::from(70 + 160 - 8 - 14);
+    let close_y = f64::from(35 + 17);
+    server.pointer_motion((close_x, close_y).into(), InputTime::now());
+    assert!(server.titlebar_press(0x110, InputTime::now()));
+    server.pointer_motion((close_x - 60.0, close_y).into(), InputTime::now());
+    server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+    client.sync(&mut server);
+    assert_eq!(native.events.lock().unwrap().closes, 0);
+
+    // 4. Double-clicking blank titlebar maximizes.
+    server.pointer_motion((95.0, 52.0).into(), InputTime::now());
+    assert!(server.titlebar_press(0x110, InputTime::now()));
+    server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+    assert!(server.titlebar_press(0x110, InputTime::now()));
+    client.sync(&mut server);
+    let (max_serial, max_size, _) = mode::latest(&native);
+    assert_eq!(max_size, (400, 266));
+    let max_buf = scene::solid(&client, (400, 266), 0xff224488);
+    native.xdg.ack_configure(max_serial);
+    max_buf.attach(&native.surface);
+    native.surface.commit();
+    client.sync(&mut server);
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Maximized);
+
+    // 5. Clicking Minimize button minimizes, and restoring allows clicking Close.
+    let max_min_x = f64::from(400 - 8 - 28 * 3 - 8 + 14);
+    server.pointer_motion((max_min_x, 2.0).into(), InputTime::now());
+    assert!(server.titlebar_press(0x110, InputTime::now()));
+    server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+    assert!(server.window(&id).unwrap().is_minimized());
+    server.set_window_minimized(&id, false);
+    assert!(!server.window(&id).unwrap().is_minimized());
+
+    // 6. Clicking Close inside button executes Close.
+    let max_close_x = f64::from(400 - 8 - 14);
+    server.pointer_motion((max_close_x, 2.0).into(), InputTime::now());
+    assert!(server.titlebar_press(0x110, InputTime::now()));
+    server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+    client.sync(&mut server);
+    assert_eq!(native.events.lock().unwrap().closes, 1);
+}

@@ -178,9 +178,13 @@ impl SceneOwner {
 
 /// A scene hit owns its exact surface and desktop origin. Some input targets,
 /// such as lock surfaces, do not belong to a managed window.
-enum SceneHit {
+pub(super) enum SceneHit {
     Surface(SurfaceHit),
     Tab(Option<super::WindowMapping>),
+    Titlebar {
+        window: WindowId,
+        part: super::titlebar::TitlebarPart,
+    },
 }
 
 pub(super) struct SurfaceHit {
@@ -227,6 +231,11 @@ pub(super) enum SceneNode<'a> {
         window: &'a WindowId,
         group: &'a super::tabs::Group,
         window_rect: Rectangle<f64, Logical>,
+    },
+    Titlebar {
+        window: &'a WindowId,
+        rect: Rectangle<f64, Logical>,
+        maximized: bool,
     },
     Tree {
         surface: &'a WlSurface,
@@ -524,6 +533,7 @@ impl WaylandServer {
                             .map(SceneElement::Window),
                     );
                 }
+                SceneNode::Titlebar { .. } => {}
                 SceneNode::Tree {
                     surface,
                     origin,
@@ -607,6 +617,33 @@ impl WaylandServer {
                         1.
                     };
                     let mut tree = Vec::new();
+                    if decorate
+                        && let Some(win) = window.and_then(|id| self.window(id))
+                        && win.titlebar_height > 0
+                    {
+                        let outer_origin = if genie_opening {
+                            win.location.expect("scene window is placed").to_f64()
+                                + win.motion_offset()
+                        } else {
+                            win.visual_location()
+                        };
+                        let titlebar_loc = (outer_origin - output_origin.to_f64()).to_physical(scale);
+                        match self.state.window_titlebar_element(
+                            renderer,
+                            win,
+                            titlebar_loc,
+                            resize,
+                            scale,
+                            opacity,
+                            style.corner_radius,
+                        ) {
+                            Ok(Some(element)) => {
+                                tree.push((SceneElement::Decoration(element), None));
+                            }
+                            Ok(None) => {}
+                            Err(error) => return ControlFlow::Break(Err(error)),
+                        }
+                    }
                     if let Err(error) =
                         self.append_surface_tree_render_elements(
                             surface,
@@ -678,10 +715,16 @@ impl WaylandServer {
                         let surfaces = tree
                             .into_iter()
                             .map(|(surface, blur)| {
-                                let SceneElement::Rounded(surface) = surface else {
-                                    unreachable!("a grouped root contains only rounded surfaces")
+                                let layer = match surface {
+                                    SceneElement::Rounded(surface) => {
+                                        super::transition::WindowLayer::Surface(surface)
+                                    }
+                                    SceneElement::Decoration(decoration) => {
+                                        super::transition::WindowLayer::Decoration(decoration)
+                                    }
+                                    _ => unreachable!("a grouped root contains only rounded surfaces and titlebar decorations"),
                                 };
-                                super::transition::WindowSurface { surface, blur }
+                                super::transition::WindowSurface { layer, blur }
                             })
                             .collect();
                         let image = super::transition::WindowImage::new(
@@ -882,7 +925,7 @@ impl State {
     ) -> Option<SurfaceHit> {
         match self.scene_hit(point, excluded, false).0? {
             SceneHit::Surface(hit) => Some(hit),
-            SceneHit::Tab(_) => None,
+            SceneHit::Tab(_) | SceneHit::Titlebar { .. } => None,
         }
     }
 
@@ -893,7 +936,7 @@ impl State {
     ) -> bool {
         match self.scene_hit(point, None, false).0 {
             None => true,
-            Some(SceneHit::Tab(_)) => false,
+            Some(SceneHit::Tab(_) | SceneHit::Titlebar { .. }) => false,
             Some(SceneHit::Surface(hit)) => {
                 if let Some(window) = &hit.window {
                     let mut root = hit.surface;
@@ -920,13 +963,24 @@ impl State {
     pub(super) fn pointer_hit(&mut self, point: Point<f64, Logical>) -> Option<SurfaceHit> {
         if !self.pointer_grabbed() && self.snap_divider_blocks_pointer(point) {
             self.set_hovered_tab_strip(None);
+            self.set_hovered_titlebar(None);
             return None;
         }
         let (hit, hovered) = self.scene_hit(point, None, !self.pointer_grabbed());
         self.set_hovered_tab_strip(hovered);
         match hit? {
-            SceneHit::Surface(hit) => Some(hit),
-            SceneHit::Tab(_) => None,
+            SceneHit::Surface(hit) => {
+                self.set_hovered_titlebar(None);
+                Some(hit)
+            }
+            SceneHit::Tab(_) => {
+                self.set_hovered_titlebar(None);
+                None
+            }
+            SceneHit::Titlebar { window, part } => {
+                self.set_hovered_titlebar(Some((window, part)));
+                None
+            }
         }
     }
 
@@ -936,11 +990,11 @@ impl State {
     ) -> Option<Option<super::WindowMapping>> {
         match self.scene_hit(point, None, false).0? {
             SceneHit::Tab(mapping) => Some(mapping),
-            SceneHit::Surface(_) => None,
+            SceneHit::Surface(_) | SceneHit::Titlebar { .. } => None,
         }
     }
 
-    fn scene_hit(
+    pub(super) fn scene_hit(
         &self,
         point: Point<f64, Logical>,
         excluded: Option<&WindowId>,
@@ -990,6 +1044,26 @@ impl State {
                             window: window.cloned(),
                             scale,
                         })));
+                    }
+                }
+                SceneNode::Titlebar {
+                    window,
+                    rect,
+                    maximized,
+                } if excluded != Some(window) => {
+                    if self.appearance.corner_radius > 0
+                        && let Some(outer_rect) = self.windows[&window.surface].appearance_rect()
+                        && !Shape::contains(outer_rect, self.appearance.corner_radius, point)
+                    {
+                        return ControlFlow::Continue(());
+                    }
+                    if let Some(part) =
+                        super::titlebar::hit_test(rect, &self.titlebar_style, maximized, point)
+                    {
+                        return ControlFlow::Break(Some(SceneHit::Titlebar {
+                            window: window.clone(),
+                            part,
+                        }));
                     }
                 }
                 SceneNode::Tabs {
@@ -1332,6 +1406,17 @@ impl State {
                 window: id,
                 group,
                 window_rect,
+            })?;
+        }
+        if let Some(id) = window
+            && let Some(win) = self.windows.get(&id.surface)
+            && win.visual.opening.as_ref().is_none_or(super::transition::Opening::accepts_input)
+            && let Some(rect) = win.titlebar_logical_rect()
+        {
+            visit(SceneNode::Titlebar {
+                window: id,
+                rect,
+                maximized: win.mode() == super::WindowMode::Maximized,
             })?;
         }
         visit(SceneNode::Tree {

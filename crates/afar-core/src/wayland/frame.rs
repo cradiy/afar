@@ -95,6 +95,7 @@ impl WaylandServer {
                 super::scene::SceneNode::Backdrop { .. }
                 | super::scene::SceneNode::Closing(_)
                 | super::scene::SceneNode::ClosingLayer(_)
+                | super::scene::SceneNode::Titlebar { .. }
                 | super::scene::SceneNode::Tabs { .. } => {}
             }
             std::ops::ControlFlow::Continue(())

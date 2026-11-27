@@ -93,6 +93,7 @@ impl WaylandServer {
             self.state.refresh_constraints(false);
             if let Some(location) = self.state.constrain_pointer(location) {
                 self.state.sync_pointer(location, time, true);
+                self.drain_pending_titlebar_action();
                 self.refresh_switcher_hover();
                 self.refresh_snap_picker_hover(location);
                 self.refresh_snap_divider_hover(location);
@@ -176,6 +177,7 @@ impl WaylandServer {
             },
         );
         self.state.pointer_frame();
+        self.drain_pending_titlebar_action();
         if interactive && self.state.interaction.is_none() {
             self.state.release_pointer_buttons(time);
         }
@@ -361,6 +363,7 @@ impl State {
         self.refresh_drag();
         if self.pointer_drag_active() {
             self.set_hovered_tab_strip(None);
+            self.set_hovered_titlebar(None);
             self.drag_motion(location, time, moved);
             return;
         }
@@ -388,8 +391,12 @@ impl State {
             pointer.frame(self);
             old = None;
         }
+        let prev_titlebar = self.hovered_titlebar.clone();
         let focus = if pointer.is_grabbed() {
             self.set_hovered_tab_strip(None);
+            if self.titlebar_press.is_none() {
+                self.set_hovered_titlebar(None);
+            }
             old.clone().map(|surface| {
                 let origin = self
                     .surface_transform(&surface)
@@ -409,6 +416,13 @@ impl State {
             self.pointer_trigger = None;
             self.cancel_gesture(time);
             self.set_cursor_image(CursorImage::Named(CursorIcon::Default));
+        }
+        if !pointer.is_grabbed() && (self.hovered_titlebar != prev_titlebar || (!same && self.hovered_titlebar.is_some())) {
+            let icon = self
+                .hovered_titlebar
+                .as_ref()
+                .map_or(CursorIcon::Default, |(_, part)| part.cursor_icon());
+            self.set_cursor_image(CursorImage::Named(icon));
         }
         if moved
             || !same
@@ -443,6 +457,9 @@ impl State {
         let pointer = self.pointer.clone();
         self.pointer_present = false;
         self.set_hovered_tab_strip(None);
+        self.set_hovered_titlebar(None);
+        self.titlebar_press = None;
+        self.pending_titlebar_action = None;
         self.release_pointer_buttons(time);
         pointer.motion(
             self,

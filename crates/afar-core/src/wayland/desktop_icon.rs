@@ -662,6 +662,68 @@ enum ResolvedIconKey {
     ThemeFile { path: PathBuf, phys_px: i32 },
 }
 
+pub(super) fn resolve_window_icon_argb(window: &Window, phys_px: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let phys_px = phys_px.clamp(16, 256);
+    if let Some(icon) = window.icon()
+        && let Some(image) = icon.images().iter().min_by_key(|img| {
+            let effective = (img.size() * img.scale()) as i32;
+            let target = phys_px as i32;
+            if effective >= target {
+                effective - target
+            } else {
+                (target - effective) * 2 + 64
+            }
+        })
+    {
+        let side = image.size();
+        let mut premul_rgba = Vec::with_capacity((side * side * 4) as usize);
+        for &argb in image.pixels() {
+            premul_rgba.push(((argb >> 16) & 0xff) as u8);
+            premul_rgba.push(((argb >> 8) & 0xff) as u8);
+            premul_rgba.push((argb & 0xff) as u8);
+            premul_rgba.push(((argb >> 24) & 0xff) as u8);
+        }
+        let resampled = resample_premul_rgba_to_argb(&premul_rgba, side, side, phys_px);
+        return Some((phys_px, phys_px, resampled));
+    }
+    let catalog = DesktopCatalog::global();
+    let explicit_name = window.icon().and_then(|arc| arc.name().map(str::to_owned));
+    let app_id = window.app_id();
+    let path = catalog.resolve_icon_path(explicit_name.as_deref(), app_id.as_deref())?;
+    catalog.rasterize_file(&path, phys_px)
+}
+
+pub(super) fn resolve_custom_icon_argb(
+    spec: &str,
+    phys_px: u32,
+    tint_rgba: Option<[u8; 4]>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let phys_px = phys_px.clamp(12, 256);
+    let catalog = DesktopCatalog::global();
+    let path = catalog.find_icon_file(spec)?;
+    let (w, h, mut bytes) = catalog.rasterize_file(&path, phys_px)?;
+    let is_symbolic = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem.ends_with("-symbolic"));
+    if is_symbolic && let Some([tr, tg, tb, ta]) = tint_rgba {
+        for chunk in bytes.as_chunks_mut::<4>().0 {
+            let word = u32::from_ne_bytes(*chunk);
+            let src_a = (word >> 24) & 0xff;
+            if src_a == 0 {
+                continue;
+            }
+            let a = ((src_a * u32::from(ta) + 127) / 255).min(255);
+            let r = (u32::from(tr) * a + 127) / 255;
+            let g = (u32::from(tg) * a + 127) / 255;
+            let b = (u32::from(tb) * a + 127) / 255;
+            let out = (a << 24) | (r << 16) | (g << 8) | b;
+            chunk.copy_from_slice(&out.to_ne_bytes());
+        }
+    }
+    Some((w, h, bytes))
+}
+
 #[derive(Default)]
 pub(super) struct AppIconSlot {
     cached: Option<(ResolvedIconKey, MemoryRenderBuffer, Size<i32, Buffer>)>,

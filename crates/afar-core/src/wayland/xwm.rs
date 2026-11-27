@@ -267,6 +267,7 @@ impl XWaylandShellHandler for State {
                 layout_limits: None,
                 decoration: Default::default(),
                 titlebar_height: 0,
+                titlebar_cache: Default::default(),
                 foreign: None,
                 management: None,
                 visibility: Default::default(),

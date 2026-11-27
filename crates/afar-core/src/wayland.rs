@@ -107,6 +107,7 @@ mod syncobj;
 mod tablet;
 mod tabs;
 mod text;
+mod titlebar;
 mod toplevel_icon;
 mod toplevel_management;
 mod toplevel_tag;
@@ -149,6 +150,10 @@ pub use size_constraints::WindowSizeConstraints;
 pub use source::{WaylandEvent, WaylandSource};
 pub use syncobj::ExplicitSyncCapabilities;
 pub use tabs::WindowTabGroup;
+pub use titlebar::{
+    TitlebarAlign, TitlebarButtonIcons, TitlebarButtonKind, TitlebarButtonSide,
+    TitlebarButtonStyle, TitlebarColors, TitlebarIconSource, TitlebarStyle, TitlebarTheme,
+};
 pub use toplevel_icon::{IconImage, WindowIcon};
 pub use window::{Window, WindowId, WindowMapping};
 pub use window_mode::{WindowMode, WindowModeAction, WindowPending};
@@ -269,8 +274,8 @@ impl WaylandServer {
         let state = State {
             appearance: Appearance::default(),
             client_window_decorations: false,
-            titlebars_enabled: true,
-            titlebar_bar_height: decoration::DEFAULT_TITLEBAR_HEIGHT,
+            titlebar_style: titlebar::TitlebarStyle::default(),
+            titlebar_style_revision: 1,
             titlebar_overrides: HashMap::new(),
             compositor: CompositorState::new_v6::<State>(&display.handle()),
             _fixes: FixesState::new::<State>(&display.handle()),
@@ -291,6 +296,10 @@ impl WaylandServer {
             window_sessions: session_management::Sessions::default(),
             hovered_tab_strip: None,
             tab_scroll_accum: 0.0,
+            hovered_titlebar: None,
+            titlebar_press: None,
+            pending_titlebar_action: None,
+            last_titlebar_click: None,
             rendering_active: true,
             motion_enabled: false,
             animations: Animations::default(),
@@ -639,8 +648,8 @@ struct State {
     _fixes: FixesState,
     appearance: Appearance,
     client_window_decorations: bool,
-    titlebars_enabled: bool,
-    titlebar_bar_height: i32,
+    titlebar_style: titlebar::TitlebarStyle,
+    titlebar_style_revision: u64,
     titlebar_overrides: HashMap<String, bool>,
     compositor: CompositorState,
     shm: ShmState,
@@ -656,6 +665,10 @@ struct State {
     window_sessions: session_management::Sessions,
     hovered_tab_strip: Option<(WindowId, Option<usize>)>,
     tab_scroll_accum: f64,
+    hovered_titlebar: Option<(WindowId, titlebar::TitlebarPart)>,
+    titlebar_press: Option<titlebar::TitlebarPress>,
+    pending_titlebar_action: Option<titlebar::PendingTitlebarAction>,
+    last_titlebar_click: Option<(WindowId, std::time::Instant, smithay::utils::Point<f64, smithay::utils::Logical>)>,
     rendering_active: bool,
     motion_enabled: bool,
     animations: Animations,
