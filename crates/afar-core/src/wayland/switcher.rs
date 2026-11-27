@@ -11,7 +11,7 @@ use smithay::{
     },
     input::pointer::AxisFrame,
     output::WeakOutput,
-    utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, user_data::UserDataMap},
+    utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, user_data::UserDataMap},
 };
 
 use super::{
@@ -166,8 +166,49 @@ fn relative_delta(raw: f64, count: usize, wrap: bool) -> f64 {
     d
 }
 
+fn collect_window_sizes(
+    windows: &HashMap<super::ObjectId, Window>,
+    mappings: &[WindowMapping],
+    fallback: Size<f64, Logical>,
+) -> Vec<Size<f64, Logical>> {
+    mappings
+        .iter()
+        .map(|mapping| {
+            windows
+                .get(&mapping.id().surface)
+                .filter(|window| window.matches_mapping(mapping))
+                .and_then(|window| {
+                    window
+                        .layout_displayed_size()
+                        .or_else(|| window.geometry().map(|g| g.size.to_f64()))
+                })
+                .filter(|size| size.w > 1.0 && size.h > 1.0)
+                .unwrap_or_else(|| (fallback.w * 0.5, fallback.h * 0.5).into())
+        })
+        .collect()
+}
+
+fn strip_position(prefix: &[f64], pos: f64) -> f64 {
+    let count = prefix.len().saturating_sub(1);
+    if count == 0 {
+        return 0.0;
+    }
+    let total = prefix[count];
+    let revolutions = pos.div_euclid(count as f64);
+    let rem = pos.rem_euclid(count as f64);
+    let idx = (rem.floor() as usize).min(count - 1);
+    let frac = rem - idx as f64;
+    revolutions * total + prefix[idx] + frac * (prefix[idx + 1] - prefix[idx])
+}
+
 impl SpatialLayout {
-    fn compute(area: Rectangle<i32, Logical>, count: usize, focus_pos: f64, wrap: bool) -> Self {
+    fn compute(
+        area: Rectangle<i32, Logical>,
+        sizes: &[Size<f64, Logical>],
+        focus_pos: f64,
+        wrap: bool,
+    ) -> Self {
+        let count = sizes.len();
         let aw = f64::from(area.size.w).max(120.0);
         let ah = f64::from(area.size.h).max(100.0);
         let ox = f64::from(area.loc.x);
@@ -178,17 +219,38 @@ impl SpatialLayout {
         let dock_pad = 8.0;
         let dock_gap = 8.0;
         let mini_h = (dock_h - dock_pad * 2.0).max(28.0);
+        let mini_inner_h = (mini_h - 7.0).max(16.0);
         let max_dock_w = (aw - 36.0).max(96.0);
 
-        let ideal_mini_w = (mini_h * 1.52).round();
-        let visible_slots = count.clamp(1, 12);
-        let mini_w = ((max_dock_w - dock_pad * 2.0 - dock_gap * (visible_slots as f64 - 1.0))
-            / visible_slots as f64)
-            .floor()
-            .clamp(38.0, ideal_mini_w);
+        let mut mini_widths: Vec<f64> = sizes
+            .iter()
+            .map(|sz| {
+                let aspect = (sz.w / sz.h.max(1.0)).clamp(0.45, 2.6);
+                (mini_inner_h * aspect + 7.0)
+                    .round()
+                    .clamp(32.0, mini_h * 2.5)
+            })
+            .collect();
 
-        let total_strip_w = count as f64 * mini_w + (count.saturating_sub(1) as f64) * dock_gap;
-        let inner_dock_w = total_strip_w.min(max_dock_w - dock_pad * 2.0);
+        let gaps_w = (count.saturating_sub(1) as f64) * dock_gap;
+        let max_inner_dock_w = (max_dock_w - dock_pad * 2.0).max(48.0);
+        let raw_sum_w: f64 = mini_widths.iter().sum();
+        if count > 0 && count <= 12 && raw_sum_w + gaps_w > max_inner_dock_w {
+            let budget = (max_inner_dock_w - gaps_w).max(count as f64 * 32.0);
+            let factor = (budget / raw_sum_w.max(1.0)).clamp(0.5, 1.0);
+            for w in &mut mini_widths {
+                *w = (*w * factor).floor().max(32.0);
+            }
+        }
+
+        let mut dock_x_offsets = Vec::with_capacity(count + 1);
+        dock_x_offsets.push(0.0);
+        for (i, &w) in mini_widths.iter().enumerate() {
+            let sep = if i + 1 < count { dock_gap } else { 0.0 };
+            dock_x_offsets.push(dock_x_offsets[i] + w + sep);
+        }
+        let total_strip_w = *dock_x_offsets.last().unwrap_or(&0.0);
+        let inner_dock_w = total_strip_w.min(max_inner_dock_w);
         let dock_w = inner_dock_w + dock_pad * 2.0;
         let dock_x = ox + (aw - dock_w) * 0.5;
         let dock_y = oy + ah - dock_bottom - dock_h;
@@ -201,8 +263,31 @@ impl SpatialLayout {
         } else {
             focus_pos.clamp(0.0, (count - 1) as f64)
         };
+
+        let (focus_local_x, focus_mini_w) = if count == 0 {
+            (0.0, 48.0)
+        } else {
+            let i0 = (normalized_focus.floor() as usize).min(count - 1);
+            let frac = normalized_focus - i0 as f64;
+            if wrap && i0 + 1 == count && frac > 0.0 {
+                // Smoothly interpolate across wrap seam when wrapping from last to first
+                let x0 = dock_x_offsets[i0];
+                let w0 = mini_widths[i0];
+                let x1 = dock_x_offsets[0];
+                let w1 = mini_widths[0];
+                (x0 + (x1 - x0) * frac, w0 + (w1 - w0) * frac)
+            } else {
+                let i1 = (i0 + 1).min(count - 1);
+                let x0 = dock_x_offsets[i0];
+                let x1 = dock_x_offsets[i1];
+                let w0 = mini_widths[i0];
+                let w1 = mini_widths[i1];
+                (x0 + (x1 - x0) * frac, w0 + (w1 - w0) * frac)
+            }
+        };
+
         let strip_scroll = if total_strip_w > inner_dock_w {
-            let center_target = normalized_focus * (mini_w + dock_gap) + mini_w * 0.5;
+            let center_target = focus_local_x + focus_mini_w * 0.5;
             (center_target - inner_dock_w * 0.5).clamp(0.0, total_strip_w - inner_dock_w)
         } else {
             0.0
@@ -212,28 +297,25 @@ impl SpatialLayout {
         let clip_left = dock_x + dock_pad - 1.0;
         let clip_right = dock_x + dock_w - dock_pad + 1.0;
         let mut dock_cards = Vec::with_capacity(count);
-        for index in 0..count {
-            let x = strip_origin_x + index as f64 * (mini_w + dock_gap);
-            if x + mini_w <= clip_left || x >= clip_right {
+        for (index, &mw) in mini_widths.iter().enumerate() {
+            let x = strip_origin_x + dock_x_offsets[index];
+            if x + mw <= clip_left || x >= clip_right {
                 continue;
             }
             let proximity =
                 (1.0 - relative_delta(index as f64 - focus_pos, count, wrap).abs()).clamp(0.0, 1.0);
             let lift = 3.5 * proximity;
-            let rect = Rectangle::new(
-                (x, dock_y + dock_pad - lift).into(),
-                (mini_w, mini_h).into(),
-            );
+            let rect = Rectangle::new((x, dock_y + dock_pad - lift).into(), (mw, mini_h).into());
             dock_cards.push((index, rect));
         }
 
-        let hl_x = (strip_origin_x + normalized_focus * (mini_w + dock_gap)).clamp(
+        let hl_x = (strip_origin_x + focus_local_x).clamp(
             dock_x + dock_pad,
-            (dock_x + dock_w - dock_pad - mini_w).max(dock_x + dock_pad),
+            (dock_x + dock_w - dock_pad - focus_mini_w).max(dock_x + dock_pad),
         );
         let highlight = Rectangle::new(
             (hl_x, dock_y + dock_pad - 3.5).into(),
-            (mini_w, mini_h).into(),
+            (focus_mini_w, mini_h).into(),
         );
 
         let top_margin = (ah * 0.05).clamp(14.0, 34.0);
@@ -242,14 +324,45 @@ impl SpatialLayout {
         let stage_bottom = (dock_y - (ah * 0.055).clamp(16.0, 34.0)).max(stage_top + 64.0);
         let stage_h = stage_bottom - stage_top;
 
-        let hero_w = (aw * 0.36).clamp(160.0, 740.0).min(aw - 28.0);
-        let hero_h = (stage_h * 0.92).clamp(96.0, 640.0);
+        let base_pad = 9.0;
+        let max_inner_w =
+            ((aw * 0.58).clamp(160.0, 1080.0).min(aw - 32.0) - base_pad * 2.0).max(80.0);
+        let max_inner_h = ((stage_h * 0.92).clamp(96.0, 680.0) - base_pad * 2.0).max(64.0);
+        let output_fit = (max_inner_w / aw).min(max_inner_h / ah);
+        let min_major = (aw.min(ah) * 0.36).clamp(110.0, 280.0);
+
+        let mut base_cards: Vec<(f64, f64)> = Vec::with_capacity(count);
+        for sz in sizes {
+            let mut cw = sz.w.max(1.0) * output_fit;
+            let mut ch = sz.h.max(1.0) * output_fit;
+            let major = cw.max(ch);
+            if major < min_major {
+                let boost = min_major / major;
+                cw *= boost;
+                ch *= boost;
+            }
+            let cap = (max_inner_w / cw).min(max_inner_h / ch).min(1.0);
+            cw = (cw * cap).max(48.0);
+            ch = (ch * cap).max(40.0);
+            base_cards.push((cw + base_pad * 2.0, ch + base_pad * 2.0));
+        }
+
+        let stage_gap = 24.0;
+        let mut stage_prefix = Vec::with_capacity(count + 1);
+        stage_prefix.push(0.0);
+        for i in 0..count {
+            let next = (i + 1) % count;
+            let (wi, wn) = (base_cards[i].0, base_cards[next].0);
+            let step = (wi * 0.5 + wn * 0.395).max(wi * 0.395 + wn * 0.5) + stage_gap;
+            stage_prefix.push(stage_prefix[i] + step);
+        }
+        let camera_x = strip_position(&stage_prefix, focus_pos);
+
         let stage_center_x = ox + aw * 0.5;
         let stage_center_y = stage_top + stage_h * 0.5;
-        let pitch = hero_w * 0.86 + 14.0;
 
         let mut stage = Vec::new();
-        for index in 0..count {
+        for (index, &(hero_w, hero_h)) in base_cards.iter().enumerate() {
             let rel = relative_delta(index as f64 - focus_pos, count, wrap);
             if rel.abs() > 2.35 {
                 continue;
@@ -257,13 +370,20 @@ impl SpatialLayout {
             let dist = rel.abs();
             let scale =
                 (1.0 - 0.21 * dist.min(1.5) - 0.09 * (dist - 1.5).max(0.0)).clamp(0.55, 1.0);
-            let w = hero_w * scale;
-            let h = hero_h * scale;
-            let compressed = rel.signum() * (dist.min(1.0) + (dist - 1.0).max(0.0) * 0.74);
-            let cx = stage_center_x + compressed * pitch;
+            let pad = (base_pad * scale).clamp(5.0, 11.0);
+            let inner_w = (hero_w - base_pad * 2.0) * scale;
+            let inner_h = (hero_h - base_pad * 2.0) * scale;
+            let w = inner_w + pad * 2.0;
+            let h = inner_h + pad * 2.0;
+            let strip_dx = strip_position(&stage_prefix, focus_pos + rel) - camera_x;
+            let compress = if dist <= 1.0 {
+                1.0
+            } else {
+                (1.0 + (dist - 1.0) * 0.78) / dist
+            };
+            let cx = stage_center_x + strip_dx * compress;
             let cy = stage_center_y + dist.min(2.0) * 6.0;
             let card = Rectangle::new((cx - w * 0.5, cy - h * 0.5).into(), (w, h).into());
-            let pad = (9.0 * scale).clamp(5.0, 11.0);
             let well = inset(card, pad);
 
             // Straddling oversized 3D app icon badge across the bottom border of the card
@@ -505,9 +625,10 @@ impl WaylandServer {
             }
             return;
         };
-        let bounds = output.configuration.bounds().to_i32_round();
-        let layout =
-            SpatialLayout::compute(bounds, view.windows.len(), view.focus_position(), view.wrap);
+        let area = output.configuration.bounds();
+        let bounds = area.to_i32_round();
+        let sizes = collect_window_sizes(&self.state.windows, &view.windows, area.size);
+        let layout = SpatialLayout::compute(bounds, &sizes, view.focus_position(), view.wrap);
 
         let mut next_stage = None;
         let mut next_dock = None;
@@ -609,8 +730,8 @@ impl WaylandServer {
             return false;
         }
         let area = bounds.to_i32_round();
-        let layout =
-            SpatialLayout::compute(area, view.windows.len(), view.focus_position(), view.wrap);
+        let sizes = collect_window_sizes(&self.state.windows, &view.windows, bounds.size);
+        let layout = SpatialLayout::compute(area, &sizes, view.focus_position(), view.wrap);
 
         if Shape::contains(view.dock_rect(layout.dock.panel), 18, point) {
             if button == 0x110
@@ -679,8 +800,8 @@ impl WaylandServer {
             .configuration
             .bounds();
         let bounds = area.to_i32_round();
-        let layout =
-            SpatialLayout::compute(bounds, view.windows.len(), view.focus_position(), view.wrap);
+        let sizes = collect_window_sizes(&self.state.windows, &view.windows, area.size);
+        let layout = SpatialLayout::compute(bounds, &sizes, view.focus_position(), view.wrap);
         let overlay = Overlay::<R> {
             programs: programs.unwrap(),
             blur: blur_programs,
@@ -1199,5 +1320,76 @@ impl<R: AppearanceRenderer> RenderElement<R> for PreviewElement<R> {
                 alpha: 1.,
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spatial_layout_preserves_window_aspect_ratios_and_scales_relative_sizes() {
+        let area = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        let sizes: Vec<Size<f64, Logical>> = vec![
+            (1680.0, 720.0).into(),
+            (500.0, 1000.0).into(),
+            (480.0, 320.0).into(),
+        ];
+
+        let layout_wide = SpatialLayout::compute(area, &sizes, 0.0, true);
+        let wide_hero = layout_wide
+            .stage
+            .iter()
+            .find(|c| c.index == 0)
+            .expect("wide hero");
+        let tall_neighbor = layout_wide
+            .stage
+            .iter()
+            .find(|c| c.index == 1)
+            .expect("tall neighbor");
+        let wide_aspect = wide_hero.well.size.w / wide_hero.well.size.h;
+        assert!(
+            (wide_aspect - (1680.0 / 720.0)).abs() < 0.02,
+            "expected well aspect 2.333, got {wide_aspect}"
+        );
+
+        let layout_tall = SpatialLayout::compute(area, &sizes, 1.0, true);
+        let tall_hero = layout_tall
+            .stage
+            .iter()
+            .find(|c| c.index == 1)
+            .expect("tall hero");
+        let tall_aspect = tall_hero.well.size.w / tall_hero.well.size.h;
+        assert!(
+            (tall_aspect - 0.5).abs() < 0.02,
+            "expected vertical well aspect 0.5, got {tall_aspect}"
+        );
+        assert!(wide_hero.card.size.w > tall_hero.card.size.w * 1.8);
+        assert!(tall_hero.card.size.h > wide_hero.card.size.h * 1.15);
+
+        // Adjacent variable-width cards must not overlap horizontally.
+        assert!(
+            wide_hero.card.loc.x + wide_hero.card.size.w < tall_neighbor.card.loc.x,
+            "wide hero overlapped its right-hand neighbor"
+        );
+
+        // Bottom filmstrip cards and highlight also adapt to per-window aspect ratios.
+        let mini_wide = layout_wide
+            .dock
+            .cards
+            .iter()
+            .find(|(i, _)| *i == 0)
+            .unwrap()
+            .1;
+        let mini_tall = layout_wide
+            .dock
+            .cards
+            .iter()
+            .find(|(i, _)| *i == 1)
+            .unwrap()
+            .1;
+        assert!(mini_wide.size.w > mini_tall.size.w * 1.8);
+        assert!((layout_wide.dock.highlight.size.w - mini_wide.size.w).abs() < 0.5);
+        assert!((layout_tall.dock.highlight.size.w - mini_tall.size.w).abs() < 0.5);
     }
 }
