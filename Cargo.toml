@@ -35,6 +35,8 @@ wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 tempfile = "3.27.0"
 pipewire = { version = "0.10.1", features = ["v0_3_65"] }
+ab_glyph = { version = "0.2.32", default-features = false, features = ["std"] }
+fontdb = { version = "0.24.0", default-features = false, features = ["fs"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -748,10 +748,24 @@ impl DesktopPolicy {
                 commands::Invocation::Window {
                     operation, target, ..
                 } => (operation, target),
-                commands::Invocation::Switch { origin, previous } => {
+                commands::Invocation::Switch {
+                    origin, previous, ..
+                } => {
                     changed |= self
                         .switching
                         .step(server, origin, previous, &self.shortcuts);
+                    continue;
+                }
+                commands::Invocation::SwitchSelect(index) => {
+                    changed |= self.switching.select_index(server, index);
+                    continue;
+                }
+                commands::Invocation::CloseSwitchSelected => {
+                    changed |= self.switching.close_selected(server);
+                    continue;
+                }
+                commands::Invocation::ConfirmSwitch => {
+                    changed |= self.switching.confirm_selected(server, &self.shortcuts);
                     continue;
                 }
                 commands::Invocation::CancelSwitch => {

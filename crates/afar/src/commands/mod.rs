@@ -149,7 +149,11 @@ pub(super) enum Invocation {
     Switch {
         origin: Option<WindowId>,
         previous: bool,
+        key: Option<Keycode>,
     },
+    SwitchSelect(usize),
+    CloseSwitchSelected,
+    ConfirmSwitch,
     CancelSwitch,
     Snap(SnapKey),
 }
@@ -239,17 +243,55 @@ impl Shortcuts {
                 }
                 return KeyboardAction::Consume;
             }
-            let chord = Chord::current(mods, binding_sym(&symbol));
+            let sym = binding_sym(&symbol);
+            let chord = Chord::current(mods, sym);
             if active_switch.get() {
                 let invocation = match settings.bindings.get(&chord) {
                     Some(Action::Switch { previous }) => Some(Invocation::Switch {
                         origin: target.cloned(),
                         previous: *previous,
+                        key: Some(symbol.raw_code()),
                     }),
-                    _ if symbol.modified_sym().raw() == keysyms::KEY_Escape => {
-                        Some(Invocation::CancelSwitch)
-                    }
-                    _ => None,
+                    _ => match sym {
+                        keysyms::KEY_Escape => Some(Invocation::CancelSwitch),
+                        keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space => {
+                            Some(Invocation::ConfirmSwitch)
+                        }
+                        keysyms::KEY_h | keysyms::KEY_H | keysyms::KEY_Left => {
+                            Some(Invocation::Switch {
+                                origin: target.cloned(),
+                                previous: true,
+                                key: Some(symbol.raw_code()),
+                            })
+                        }
+                        keysyms::KEY_l | keysyms::KEY_L | keysyms::KEY_Right => {
+                            Some(Invocation::Switch {
+                                origin: target.cloned(),
+                                previous: false,
+                                key: Some(symbol.raw_code()),
+                            })
+                        }
+                        keysyms::KEY_Tab => Some(Invocation::Switch {
+                            origin: target.cloned(),
+                            previous: mods.shift,
+                            key: Some(symbol.raw_code()),
+                        }),
+                        keysyms::KEY_ISO_Left_Tab => Some(Invocation::Switch {
+                            origin: target.cloned(),
+                            previous: true,
+                            key: Some(symbol.raw_code()),
+                        }),
+                        keysyms::KEY_1..=keysyms::KEY_9 => {
+                            Some(Invocation::SwitchSelect((sym - keysyms::KEY_1) as usize))
+                        }
+                        keysyms::KEY_d
+                        | keysyms::KEY_D
+                        | keysyms::KEY_x
+                        | keysyms::KEY_X
+                        | keysyms::KEY_Delete
+                        | keysyms::KEY_BackSpace => Some(Invocation::CloseSwitchSelected),
+                        _ => None,
+                    },
                 };
                 if let Some(invocation) = invocation {
                     captured.borrow_mut().push_back(invocation);
@@ -302,6 +344,7 @@ impl Shortcuts {
                     Invocation::Switch {
                         origin: target.cloned(),
                         previous: *previous,
+                        key: Some(symbol.raw_code()),
                     }
                 }
                 Action::ToggleInhibition => unreachable!(),

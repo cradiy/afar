@@ -27,6 +27,8 @@ tempfile.workspace = true
 log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+ab_glyph.workspace = true
+fontdb.workspace = true
 
 [dev-dependencies]
 afar-protocols = { workspace = true, features = ["client"] }

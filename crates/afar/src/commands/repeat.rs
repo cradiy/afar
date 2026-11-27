@@ -30,6 +30,14 @@ struct Active {
 
 impl Active {
     fn valid(&self, server: &WaylandServer) -> bool {
+        if let Invocation::Switch { origin, .. } = &self.invocation {
+            return server.keyboard_shortcut_held(self.press)
+                && server.input_active()
+                && !server.session_locked()
+                && !server.pointer_grabbed()
+                && !server.touch_grabbed()
+                && server.keyboard_focus() == origin.as_ref();
+        }
         let Invocation::Window {
             operation, target, ..
         } = &self.invocation
@@ -94,6 +102,13 @@ impl Repeat {
                 key,
                 ..
             } => server
+                .keyboard_shortcut_press(*key)
+                .map(|press| Active {
+                    press,
+                    invocation: invocation.clone(),
+                })
+                .filter(|active| active.valid(server)),
+            Invocation::Switch { key: Some(key), .. } => server
                 .keyboard_shortcut_press(*key)
                 .map(|press| Active {
                     press,

@@ -326,3 +326,46 @@ fn batched_handoff_keys_drain_before_modifier_release_commits_the_switch() {
     chord(&mut server, &mut policy, &[56, 15]);
     assert_eq!(server.keyboard_focus(), Some(&c.id));
 }
+
+#[test]
+fn held_modifier_hl_navigation_and_in_place_close_preserve_switcher_continuity() {
+    let (mut server, mut policy) = server();
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (120, 90));
+    let b = client.window(&mut server, (120, 90));
+    let c = client.window(&mut server, (120, 90));
+    let d = client.window(&mut server, (120, 90));
+    policy.reconcile_windows(&mut server, true);
+    for window in [&a, &b, &c, &d] {
+        focus(&mut server, &mut policy, window);
+    }
+
+    // Recent order is [d, c, b, a]; Alt+Tab selects c (index 1).
+    key(&mut server, &mut policy, 56, KeyState::Pressed);
+    tap(&mut server, &mut policy, 15);
+    assert_eq!(policy.switching.selected().unwrap().id(), &c.id);
+
+    // Pressing 'l' (evdev 38) steps right to b; 'h' (evdev 35) steps left back to c.
+    tap(&mut server, &mut policy, 38);
+    assert_eq!(policy.switching.selected().unwrap().id(), &b.id);
+    tap(&mut server, &mut policy, 38);
+    assert_eq!(policy.switching.selected().unwrap().id(), &a.id);
+    tap(&mut server, &mut policy, 35);
+    assert_eq!(policy.switching.selected().unwrap().id(), &b.id);
+
+    // Pressing 'd' (evdev 32) requests closing 'b'; when 'b' unmaps, switcher stays
+    // active and selects the surviving neighbor ('a') rather than aborting.
+    tap(&mut server, &mut policy, 32);
+    b.top.destroy();
+    b._xdg.destroy();
+    b.surface.destroy();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    assert!(policy.switching.is_active());
+    assert_eq!(policy.switching.selected().unwrap().id(), &a.id);
+
+    // Releasing Alt commits 'a'.
+    key(&mut server, &mut policy, 56, KeyState::Released);
+    assert!(!policy.switching.is_active());
+    assert_eq!(server.keyboard_focus(), Some(&a.id));
+}

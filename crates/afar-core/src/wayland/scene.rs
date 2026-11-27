@@ -409,12 +409,38 @@ impl WaylandServer {
         } else {
             None
         };
+        let output_bounds = target.map(|output| {
+            Rectangle::new(
+                (output.configuration.location - output_origin)
+                    .to_f64()
+                    .to_physical(scale)
+                    .to_i32_round(),
+                output
+                    .configuration
+                    .bounds()
+                    .size
+                    .to_physical(scale)
+                    .to_i32_round(),
+            )
+        });
         let geometry = super::overlay::OverlayGeometry {
             origin: output_origin,
             scale,
+            output: output_bounds,
         };
-        let mut switcher = self.switcher_elements(renderer, output, geometry, programs.as_ref())?;
-        switcher.extend(self.snap_picker_elements(output, geometry, programs.as_ref()));
+        let mut switcher = self.switcher_elements(
+            renderer,
+            output,
+            geometry,
+            programs.as_ref(),
+            blur_programs.as_ref(),
+        )?;
+        switcher.extend(self.snap_picker_elements(
+            output,
+            geometry,
+            programs.as_ref(),
+            blur_programs.as_ref(),
+        ));
         let result = self.state.visit_scene_with_cursor(output, cursor, |node| {
             if !matches!(node, SceneNode::Tree { cursor: true, .. }) {
                 elements.append(&mut switcher);

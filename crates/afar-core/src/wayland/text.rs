@@ -1,0 +1,703 @@
+use std::{collections::HashSet, path::PathBuf, sync::OnceLock};
+
+use ab_glyph::{Font, FontVec, GlyphId, PxScale, ScaleFont};
+use smithay::{
+    backend::{
+        allocator::Fourcc,
+        renderer::element::{
+            Kind,
+            memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
+        },
+    },
+    utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, Transform},
+};
+
+use super::{SceneElement, appearance::AppearanceRenderer};
+
+struct FontSystem {
+    fonts: Vec<FontVec>,
+}
+
+static FONTS: OnceLock<FontSystem> = OnceLock::new();
+
+impl FontSystem {
+    fn global() -> &'static Self {
+        FONTS.get_or_init(Self::load)
+    }
+
+    fn load() -> Self {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
+            db.load_fonts_dir(PathBuf::from(data_home).join("fonts"));
+        }
+        let nix_fonts = PathBuf::from("/run/current-system/sw/share/fonts");
+        if nix_fonts.is_dir() {
+            db.load_fonts_dir(nix_fonts);
+        }
+
+        let preferred = [
+            fontdb::Family::Name("Inter"),
+            fontdb::Family::Name("Cantarell"),
+            fontdb::Family::Name("Noto Sans"),
+            fontdb::Family::Name("Ubuntu"),
+            fontdb::Family::Name("DejaVu Sans"),
+            fontdb::Family::Name("Liberation Sans"),
+            fontdb::Family::SansSerif,
+            fontdb::Family::Name("Noto Sans CJK SC"),
+            fontdb::Family::Name("Noto Sans CJK TC"),
+            fontdb::Family::Name("Noto Sans CJK JP"),
+            fontdb::Family::Name("Source Han Sans SC"),
+            fontdb::Family::Name("WenQuanYi Micro Hei"),
+            fontdb::Family::Name("Droid Sans Fallback"),
+            fontdb::Family::Name("Noto Sans Symbols"),
+            fontdb::Family::Name("Noto Sans Symbols 2"),
+        ];
+
+        let mut selected = Vec::new();
+        let mut seen = HashSet::new();
+        for family in preferred {
+            let query = fontdb::Query {
+                families: &[family],
+                weight: fontdb::Weight::MEDIUM,
+                stretch: fontdb::Stretch::Normal,
+                style: fontdb::Style::Normal,
+            };
+            if let Some(id) = db.query(&query)
+                && seen.insert(id)
+            {
+                selected.push(id);
+            }
+            let regular = fontdb::Query {
+                families: &[family],
+                weight: fontdb::Weight::NORMAL,
+                stretch: fontdb::Stretch::Normal,
+                style: fontdb::Style::Normal,
+            };
+            if let Some(id) = db.query(&regular)
+                && seen.insert(id)
+            {
+                selected.push(id);
+            }
+        }
+
+        for face in db.faces() {
+            if selected.len() >= 14 {
+                break;
+            }
+            if face.style == fontdb::Style::Normal && seen.insert(face.id) {
+                selected.push(face.id);
+            }
+        }
+
+        let mut fonts = Vec::new();
+        for id in selected {
+            db.with_face_data(id, |data, index| {
+                if let Ok(font) = FontVec::try_from_vec_and_index(data.to_vec(), index) {
+                    fonts.push(font);
+                }
+            });
+        }
+        Self { fonts }
+    }
+
+    fn resolve(&self, ch: char) -> Option<(usize, GlyphId)> {
+        for (index, font) in self.fonts.iter().enumerate() {
+            let glyph = font.glyph_id(ch);
+            if glyph.0 != 0 {
+                return Some((index, glyph));
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct LabelKey {
+    text: String,
+    max_width: i32,
+    height: i32,
+    font_tenths: u16,
+    scale_milli: u32,
+    color: [u8; 4],
+}
+
+pub(super) struct LabelImage {
+    buffer: MemoryRenderBuffer,
+    physical: Size<i32, Buffer>,
+    logical: Size<i32, Logical>,
+}
+
+impl LabelImage {
+    pub fn logical_size(&self) -> Size<i32, Logical> {
+        self.logical
+    }
+
+    pub fn element<R: AppearanceRenderer>(
+        &self,
+        renderer: &mut R,
+        location: Point<f64, Physical>,
+        opacity: f32,
+    ) -> Result<SceneElement<R>, R::Error>
+    where
+        R::TextureId: Send + Clone + 'static,
+    {
+        Ok(SceneElement::Decoration(
+            MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                location,
+                &self.buffer,
+                Some(opacity),
+                Some(Rectangle::from_size(
+                    (f64::from(self.physical.w), f64::from(self.physical.h)).into(),
+                )),
+                Some(self.logical),
+                Kind::Unspecified,
+            )?,
+        ))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct LabelCache {
+    cached: Option<(LabelKey, LabelImage)>,
+}
+
+impl LabelCache {
+    pub fn render(
+        &mut self,
+        text: &str,
+        max_width: i32,
+        height: i32,
+        font_px: f32,
+        scale: Scale<f64>,
+        color: [u8; 4],
+    ) -> Option<&LabelImage> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || max_width < 8 || height < 8 {
+            self.cached = None;
+            return None;
+        }
+        let density = scale.x.max(scale.y).clamp(0.5, 4.0);
+        let key = LabelKey {
+            text: trimmed.to_owned(),
+            max_width,
+            height,
+            font_tenths: (font_px * 10.0).round() as u16,
+            scale_milli: (density * 1000.0).round() as u32,
+            color,
+        };
+        if self.cached.as_ref().is_none_or(|(prev, _)| prev != &key) {
+            let image = rasterize_label(trimmed, max_width, height, font_px, density, color)?;
+            self.cached = Some((key, image));
+        }
+        self.cached.as_ref().map(|(_, image)| image)
+    }
+}
+
+struct PositionedGlyph {
+    font_index: usize,
+    glyph: GlyphId,
+    x: f32,
+    advance: f32,
+}
+
+fn measure_glyphs(system: &FontSystem, text: &str, px: PxScale) -> Vec<PositionedGlyph> {
+    let mut out = Vec::with_capacity(text.chars().count());
+    let mut cursor = 0.0_f32;
+    let mut previous: Option<(usize, GlyphId)> = None;
+    for ch in text.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        let resolved = system
+            .resolve(ch)
+            .or_else(|| (ch != ' ').then(|| system.resolve('?')).flatten());
+        if let Some((font_index, glyph)) = resolved {
+            let scaled = system.fonts[font_index].as_scaled(px);
+            if let Some((prev_font, prev_glyph)) = previous
+                && prev_font == font_index
+            {
+                cursor += scaled.kern(prev_glyph, glyph);
+            }
+            let advance = scaled.h_advance(glyph);
+            out.push(PositionedGlyph {
+                font_index,
+                glyph,
+                x: cursor,
+                advance,
+            });
+            cursor += advance;
+            previous = Some((font_index, glyph));
+        } else {
+            let space = px.x * 0.34;
+            cursor += space;
+            previous = None;
+        }
+    }
+    out
+}
+
+fn rasterize_label(
+    text: &str,
+    max_width: i32,
+    height: i32,
+    font_px: f32,
+    density: f64,
+    color: [u8; 4],
+) -> Option<LabelImage> {
+    let system = FontSystem::global();
+    if system.fonts.is_empty() {
+        return rasterize_fallback_ascii(text, max_width, height, density, color);
+    }
+    let phys_max_w = ((f64::from(max_width) * density).round() as i32).max(8);
+    let phys_h = ((f64::from(height) * density).round() as i32).max(8);
+    let px = PxScale::from((font_px * density as f32).max(8.0));
+
+    let mut glyphs = measure_glyphs(system, text, px);
+    if glyphs.is_empty() {
+        return rasterize_fallback_ascii(text, max_width, height, density, color);
+    }
+
+    let total_width = glyphs.last().map_or(0.0, |g| g.x + g.advance);
+    let limit = phys_max_w as f32 - 2.0;
+    if total_width > limit {
+        let ellipsis_str = if system.resolve('…').is_some() {
+            "…"
+        } else {
+            "..."
+        };
+        let ellipsis = measure_glyphs(system, ellipsis_str, px);
+        let ellipsis_w = ellipsis.last().map_or(0.0, |g| g.x + g.advance);
+        let budget = (limit - ellipsis_w).max(0.0);
+        let keep = glyphs
+            .iter()
+            .take_while(|g| g.x + g.advance <= budget)
+            .count();
+        glyphs.truncate(keep);
+        let base_x = glyphs.last().map_or(0.0, |g| g.x + g.advance);
+        for mut eg in ellipsis {
+            eg.x += base_x;
+            glyphs.push(eg);
+        }
+    }
+
+    let content_w = glyphs
+        .last()
+        .map_or(0.0, |g| g.x + g.advance)
+        .ceil()
+        .clamp(4.0, phys_max_w as f32) as i32;
+    let logical_w = ((f64::from(content_w) / density).ceil() as i32).clamp(1, max_width);
+    let phys_w = ((f64::from(logical_w) * density).round() as i32).max(4);
+
+    let primary = system.fonts[glyphs[0].font_index].as_scaled(px);
+    let ascent = primary.ascent();
+    let descent = primary.descent();
+    let baseline = ((phys_h as f32 - (ascent - descent)) * 0.5 + ascent).round();
+
+    let mut alpha_mask = vec![0.0_f32; (phys_w * phys_h) as usize];
+    for item in &glyphs {
+        let font = &system.fonts[item.font_index];
+        let glyph = item
+            .glyph
+            .with_scale_and_position(px, ab_glyph::point(item.x + 1.0, baseline));
+        if let Some(outlined) = font.outline_glyph(glyph) {
+            let bounds = outlined.px_bounds();
+            outlined.draw(|gx, gy, coverage| {
+                let x = bounds.min.x as i32 + gx as i32;
+                let y = bounds.min.y as i32 + gy as i32;
+                if x >= 0 && x < phys_w && y >= 0 && y < phys_h {
+                    let slot = &mut alpha_mask[(y * phys_w + x) as usize];
+                    *slot = (*slot + coverage).min(1.0);
+                }
+            });
+        }
+    }
+
+    let mut bytes = Vec::with_capacity((phys_w * phys_h * 4) as usize);
+    let [cr, cg, cb, ca] = color;
+    let base_alpha = f32::from(ca) / 255.0;
+    for coverage in alpha_mask {
+        let a = (coverage * base_alpha).clamp(0.0, 1.0);
+        let alpha = (a * 255.0).round() as u32;
+        let red = (f32::from(cr) * a).round() as u32;
+        let green = (f32::from(cg) * a).round() as u32;
+        let blue = (f32::from(cb) * a).round() as u32;
+        bytes.extend_from_slice(&((alpha << 24) | (red << 16) | (green << 8) | blue).to_ne_bytes());
+    }
+
+    Some(LabelImage {
+        buffer: MemoryRenderBuffer::from_slice(
+            &bytes,
+            Fourcc::Argb8888,
+            (phys_w, phys_h),
+            1,
+            Transform::Normal,
+            None,
+        ),
+        physical: (phys_w, phys_h).into(),
+        logical: (logical_w, height).into(),
+    })
+}
+
+fn rasterize_fallback_ascii(
+    text: &str,
+    max_width: i32,
+    height: i32,
+    density: f64,
+    color: [u8; 4],
+) -> Option<LabelImage> {
+    let unit = (density * 1.6).max(1.0);
+    let step = (6.0 * unit).ceil() as i32;
+    let phys_max_w = ((f64::from(max_width) * density).round() as i32).max(8);
+    let max_chars = (phys_max_w / step.max(1)).max(1) as usize;
+    let chars: Vec<char> = text.chars().take(max_chars).collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let logical_w =
+        (((chars.len() as i32 * step) as f64 / density).ceil() as i32).clamp(1, max_width);
+    let phys_w = ((f64::from(logical_w) * density).round() as i32).max(4);
+    let phys_h = ((f64::from(height) * density).round() as i32).max(8);
+    let glyph_h = (7.0 * unit).round() as i32;
+    let top = ((phys_h - glyph_h) / 2).max(0);
+    let [cr, cg, cb, ca] = color;
+    let base_alpha = f32::from(ca) / 255.0;
+    let mut bytes = Vec::with_capacity((phys_w * phys_h * 4) as usize);
+    for y in 0..phys_h {
+        let row = ((f64::from(y - top) / unit).floor() as isize).clamp(-1, 7);
+        for x in 0..phys_w {
+            let cell = (x / step.max(1)) as usize;
+            let col = ((f64::from(x % step.max(1)) / unit).floor() as isize).clamp(-1, 5);
+            let on = (0..7).contains(&row)
+                && (0..5).contains(&col)
+                && chars
+                    .get(cell)
+                    .is_some_and(|&ch| (mini_glyph(ch)[row as usize] >> (4 - col)) & 1 != 0);
+            let a = if on { base_alpha } else { 0.0 };
+            let alpha = (a * 255.0).round() as u32;
+            let red = (f32::from(cr) * a).round() as u32;
+            let green = (f32::from(cg) * a).round() as u32;
+            let blue = (f32::from(cb) * a).round() as u32;
+            bytes.extend_from_slice(
+                &((alpha << 24) | (red << 16) | (green << 8) | blue).to_ne_bytes(),
+            );
+        }
+    }
+    Some(LabelImage {
+        buffer: MemoryRenderBuffer::from_slice(
+            &bytes,
+            Fourcc::Argb8888,
+            (phys_w, phys_h),
+            1,
+            Transform::Normal,
+            None,
+        ),
+        physical: (phys_w, phys_h).into(),
+        logical: (logical_w, height).into(),
+    })
+}
+
+fn mini_glyph(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        'A' => [14, 17, 17, 31, 17, 17, 17],
+        'B' => [30, 17, 17, 30, 17, 17, 30],
+        'C' => [14, 17, 16, 16, 16, 17, 14],
+        'D' => [30, 17, 17, 17, 17, 17, 30],
+        'E' => [31, 16, 16, 30, 16, 16, 31],
+        'F' => [31, 16, 16, 30, 16, 16, 16],
+        'G' => [14, 17, 16, 23, 17, 17, 15],
+        'H' => [17, 17, 17, 31, 17, 17, 17],
+        'I' => [14, 4, 4, 4, 4, 4, 14],
+        'J' => [7, 2, 2, 2, 18, 18, 12],
+        'K' => [17, 18, 20, 24, 20, 18, 17],
+        'L' => [16, 16, 16, 16, 16, 16, 31],
+        'M' => [17, 27, 21, 21, 17, 17, 17],
+        'N' => [17, 25, 21, 19, 17, 17, 17],
+        'O' | '0' => [14, 17, 17, 17, 17, 17, 14],
+        'P' => [30, 17, 17, 30, 16, 16, 16],
+        'Q' => [14, 17, 17, 17, 21, 18, 13],
+        'R' => [30, 17, 17, 30, 20, 18, 17],
+        'S' => [15, 16, 16, 14, 1, 1, 30],
+        'T' => [31, 4, 4, 4, 4, 4, 4],
+        'U' => [17, 17, 17, 17, 17, 17, 14],
+        'V' => [17, 17, 17, 17, 17, 10, 4],
+        'W' => [17, 17, 17, 21, 21, 27, 17],
+        'X' => [17, 17, 10, 4, 10, 17, 17],
+        'Y' => [17, 17, 10, 4, 4, 4, 4],
+        'Z' => [31, 1, 2, 4, 8, 16, 31],
+        '1' => [4, 12, 4, 4, 4, 4, 14],
+        '2' => [14, 17, 1, 2, 4, 8, 31],
+        '3' => [30, 1, 1, 14, 1, 1, 30],
+        '4' => [2, 6, 10, 18, 31, 2, 2],
+        '5' => [31, 16, 16, 30, 1, 1, 30],
+        '6' => [6, 8, 16, 30, 17, 17, 14],
+        '7' => [31, 1, 2, 4, 8, 8, 8],
+        '8' => [14, 17, 17, 14, 17, 17, 14],
+        '9' => [14, 17, 17, 15, 1, 2, 12],
+        '-' | '—' => [0, 0, 0, 31, 0, 0, 0],
+        '.' | '…' => [0, 0, 0, 0, 0, 0, 21],
+        '_' => [0, 0, 0, 0, 0, 0, 31],
+        '/' => [1, 2, 2, 4, 8, 8, 16],
+        ':' => [0, 4, 0, 0, 0, 4, 0],
+        ' ' => [0; 7],
+        _ => [14, 17, 1, 6, 4, 0, 4],
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct MonogramKey {
+    seed: u64,
+    initial: char,
+    logical_size: i32,
+    scale_milli: u32,
+}
+
+#[derive(Default)]
+pub(super) struct MonogramCache {
+    cached: Option<(MonogramKey, LabelImage)>,
+}
+
+const PALETTE: &[[u8; 3]] = &[
+    [104, 122, 228],
+    [142, 102, 224],
+    [66, 158, 189],
+    [82, 168, 134],
+    [208, 124, 92],
+    [194, 98, 148],
+    [116, 142, 178],
+];
+
+fn hash_seed(seed: &str) -> u64 {
+    let mut hash = 0xcbf29ce484222325_u64;
+    for byte in seed.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+impl MonogramCache {
+    pub fn render(
+        &mut self,
+        seed: &str,
+        label: &str,
+        logical_size: i32,
+        scale: Scale<f64>,
+    ) -> &LabelImage {
+        let density = scale.x.max(scale.y).clamp(0.5, 4.0);
+        let initial = label
+            .chars()
+            .chain(seed.chars())
+            .find(|ch| ch.is_alphanumeric())
+            .map(|ch| ch.to_uppercase().next().unwrap_or(ch))
+            .unwrap_or('W');
+        let key = MonogramKey {
+            seed: hash_seed(if seed.is_empty() { label } else { seed }),
+            initial,
+            logical_size: logical_size.max(12),
+            scale_milli: (density * 1000.0).round() as u32,
+        };
+        if self.cached.as_ref().is_none_or(|(prev, _)| prev != &key) {
+            let image = rasterize_monogram(&key, density);
+            self.cached = Some((key, image));
+        }
+        &self.cached.as_ref().unwrap().1
+    }
+}
+
+fn rasterize_monogram(key: &MonogramKey, density: f64) -> LabelImage {
+    let size = ((f64::from(key.logical_size) * density).round() as i32).max(12);
+    let radius = f64::from(size) * 0.27;
+    let base = PALETTE[(key.seed as usize) % PALETTE.len()];
+
+    let mut glyph_mask = vec![0.0_f32; (size * size) as usize];
+    let system = FontSystem::global();
+    let px = PxScale::from((size as f32 * 0.56).max(8.0));
+    if let Some((font_index, glyph_id)) = system.resolve(key.initial) {
+        let font = &system.fonts[font_index];
+        let scaled = font.as_scaled(px);
+        let glyph = glyph_id.with_scale(px);
+        if let Some(outlined) = font.outline_glyph(glyph) {
+            let bounds = outlined.px_bounds();
+            let gw = bounds.width();
+            let gh = bounds.height();
+            let dx = ((size as f32 - gw) * 0.5 - bounds.min.x).round() as i32;
+            let dy = ((size as f32 - gh) * 0.5 - bounds.min.y).round() as i32;
+            let _ = scaled;
+            outlined.draw(|gx, gy, coverage| {
+                let x = bounds.min.x as i32 + gx as i32 + dx;
+                let y = bounds.min.y as i32 + gy as i32 + dy;
+                if x >= 0 && x < size && y >= 0 && y < size {
+                    glyph_mask[(y * size + x) as usize] = coverage.clamp(0.0, 1.0);
+                }
+            });
+        }
+    } else {
+        let pattern = mini_glyph(key.initial);
+        let unit = (f64::from(size) * 0.52 / 7.0).max(1.0);
+        let gw = 5.0 * unit;
+        let gh = 7.0 * unit;
+        let left = (f64::from(size) - gw) * 0.5;
+        let top = (f64::from(size) - gh) * 0.5;
+        for y in 0..size {
+            let row = ((f64::from(y) - top) / unit).floor() as isize;
+            for x in 0..size {
+                let col = ((f64::from(x) - left) / unit).floor() as isize;
+                if (0..7).contains(&row)
+                    && (0..5).contains(&col)
+                    && (pattern[row as usize] >> (4 - col)) & 1 != 0
+                {
+                    glyph_mask[(y * size + x) as usize] = 1.0;
+                }
+            }
+        }
+    }
+
+    let mut bytes = Vec::with_capacity((size * size * 4) as usize);
+    let extent = f64::from(size);
+    for y in 0..size {
+        let py = f64::from(y) + 0.5;
+        let sheen = 1.12 - 0.24 * (py / extent);
+        for x in 0..size {
+            let px_f = f64::from(x) + 0.5;
+            let cx = px_f.clamp(radius, extent - radius);
+            let cy = py.clamp(radius, extent - radius);
+            let dist = (px_f - cx).hypot(py - cy) - radius;
+            let bg_cov = (0.5 - dist).clamp(0.0, 1.0);
+            let fg_cov = f64::from(glyph_mask[(y * size + x) as usize]);
+            let [r, g, b] = std::array::from_fn(|i| {
+                let bg = (f64::from(base[i]) * sheen).clamp(0.0, 255.0);
+                let mixed = bg * (1.0 - fg_cov * 0.94) + 250.0 * (fg_cov * 0.94);
+                (mixed * bg_cov).round() as u32
+            });
+            let alpha = (bg_cov * 255.0).round() as u32;
+            bytes.extend_from_slice(&((alpha << 24) | (r << 16) | (g << 8) | b).to_ne_bytes());
+        }
+    }
+
+    LabelImage {
+        buffer: MemoryRenderBuffer::from_slice(
+            &bytes,
+            Fourcc::Argb8888,
+            (size, size),
+            1,
+            Transform::Normal,
+            None,
+        ),
+        physical: (size, size).into(),
+        logical: (key.logical_size, key.logical_size).into(),
+    }
+}
+
+#[derive(Default)]
+pub(super) struct CloseIconCache {
+    cached: Option<((i32, u32, bool), LabelImage)>,
+}
+
+impl CloseIconCache {
+    pub fn render(&mut self, logical_size: i32, scale: Scale<f64>, hovered: bool) -> &LabelImage {
+        let density = scale.x.max(scale.y).clamp(0.5, 4.0);
+        let key = (
+            logical_size.max(14),
+            (density * 1000.0).round() as u32,
+            hovered,
+        );
+        if self.cached.as_ref().is_none_or(|(prev, _)| prev != &key) {
+            let size = ((f64::from(key.0) * density).round() as i32).max(14);
+            let center = f64::from(size) * 0.5;
+            let radius = center - 0.5;
+            let arm = center * 0.36;
+            let stroke = (1.25 * density).max(1.0);
+            let bg = if hovered {
+                [226.0, 88.0, 98.0, 0.92]
+            } else {
+                [255.0, 255.0, 255.0, 0.14]
+            };
+            let mut bytes = Vec::with_capacity((size * size * 4) as usize);
+            for y in 0..size {
+                let dy = f64::from(y) + 0.5 - center;
+                for x in 0..size {
+                    let dx = f64::from(x) + 0.5 - center;
+                    let circle_cov = (0.5 - (dx.hypot(dy) - radius)).clamp(0.0, 1.0);
+                    let d1 = segment_dist(dx, dy, -arm, -arm, arm, arm);
+                    let d2 = segment_dist(dx, dy, -arm, arm, arm, -arm);
+                    let cross_cov = (0.5 - (d1.min(d2) - stroke * 0.5)).clamp(0.0, 1.0);
+                    let bg_a = bg[3] * circle_cov;
+                    let fg_a = (if hovered { 0.98 } else { 0.82 }) * cross_cov * circle_cov;
+                    let out_a = fg_a + bg_a * (1.0 - fg_a);
+                    let mix = |bg_c: f64| -> u32 {
+                        (250.0 * fg_a + bg_c * bg_a * (1.0 - fg_a)).round() as u32
+                    };
+                    let alpha = (out_a * 255.0).round() as u32;
+                    bytes.extend_from_slice(
+                        &((alpha << 24) | (mix(bg[0]) << 16) | (mix(bg[1]) << 8) | mix(bg[2]))
+                            .to_ne_bytes(),
+                    );
+                }
+            }
+            let image = LabelImage {
+                buffer: MemoryRenderBuffer::from_slice(
+                    &bytes,
+                    Fourcc::Argb8888,
+                    (size, size),
+                    1,
+                    Transform::Normal,
+                    None,
+                ),
+                physical: (size, size).into(),
+                logical: (key.0, key.0).into(),
+            };
+            self.cached = Some((key, image));
+        }
+        &self.cached.as_ref().unwrap().1
+    }
+}
+
+fn segment_dist(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let vx = bx - ax;
+    let vy = by - ay;
+    let wx = px - ax;
+    let wy = py - ay;
+    let t = ((wx * vx + wy * vy) / (vx * vx + vy * vy)).clamp(0.0, 1.0);
+    (px - (ax + t * vx)).hypot(py - (ay + t * vy))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn label_and_monogram_caches_produce_non_empty_buffers_and_truncate() {
+        let mut labels = LabelCache::default();
+        let scale = Scale::from(2.0);
+        let short = labels
+            .render(
+                "Cargo.toml — afar",
+                180,
+                22,
+                13.0,
+                scale,
+                [245, 246, 252, 255],
+            )
+            .expect("label renders");
+        assert!(short.logical_size().w > 0 && short.logical_size().w <= 180);
+        assert_eq!(short.logical_size().h, 22);
+
+        let long = labels
+            .render(
+                "Very long window title with 中文标题测试 that must truncate cleanly with an ellipsis",
+                96,
+                22,
+                13.0,
+                scale,
+                [245, 246, 252, 255],
+            )
+            .expect("truncated label renders");
+        assert!(long.logical_size().w <= 96);
+
+        let mut monograms = MonogramCache::default();
+        let badge = monograms.render("org.afar.terminal", "终端 Terminal", 24, scale);
+        assert_eq!(badge.logical_size(), (24, 24).into());
+    }
+}

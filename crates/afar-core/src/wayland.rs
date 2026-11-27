@@ -101,6 +101,7 @@ pub use snap_picker::{SnapCell, SnapPickerView};
 mod syncobj;
 mod tablet;
 mod tabs;
+mod text;
 mod toplevel_icon;
 mod toplevel_management;
 mod toplevel_tag;

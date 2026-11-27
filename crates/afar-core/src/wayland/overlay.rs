@@ -9,15 +9,32 @@ use smithay::{
 };
 
 use super::{
-    SceneElement,
+    Appearance, SceneElement,
     appearance::{AppearanceRenderer, Draw, Ring, RingElement, Shape},
+    background::OverlayBlur,
     transition::Fade,
 };
 
-pub(super) const PANEL: [f32; 4] = [0.075, 0.078, 0.108, 0.98];
-pub(super) const CARD: [f32; 4] = [0.124, 0.129, 0.174, 1.];
-pub(super) const OUTLINE: [f32; 4] = [0.8, 0.81, 1., 0.14];
+pub(super) const PANEL: [f32; 4] = [0.075, 0.078, 0.108, 0.96];
+pub(super) const PANEL_GLASS: [f32; 4] = [0.082, 0.088, 0.126, 0.72];
+pub(super) const CARD: [f32; 4] = [0.128, 0.135, 0.184, 0.90];
+pub(super) const CARD_HOVER: [f32; 4] = [0.182, 0.192, 0.258, 0.95];
+pub(super) const OUTLINE: [f32; 4] = [0.85, 0.87, 1., 0.16];
 pub(super) const ACCENT: [f32; 4] = [0.73, 0.64, 0.99, 1.];
+
+pub(super) fn accent_from(appearance: Appearance) -> [f32; 4] {
+    let [r, g, b, a] = appearance.focus_color;
+    if a > 0.01 {
+        [
+            (r / a).clamp(0., 1.),
+            (g / a).clamp(0., 1.),
+            (b / a).clamp(0., 1.),
+            1.,
+        ]
+    } else {
+        ACCENT
+    }
+}
 
 pub(super) fn color(color: [f32; 4], opacity: f32) -> [f32; 4] {
     let [r, g, b, a] = color;
@@ -35,6 +52,7 @@ pub(super) fn start_fade(now: Instant) -> Fade {
 pub(super) struct OverlayGeometry {
     pub origin: Point<i32, Logical>,
     pub scale: Scale<f64>,
+    pub output: Option<Rectangle<i32, Physical>>,
 }
 
 impl OverlayGeometry {
@@ -45,10 +63,22 @@ impl OverlayGeometry {
 
 pub(super) struct Overlay<'a, R: AppearanceRenderer> {
     pub programs: &'a R::Programs,
+    pub blur: Option<&'a R::BlurPrograms>,
+    pub output: Option<Rectangle<i32, Physical>>,
     pub revision: CommitCounter,
 }
 
 impl<R: AppearanceRenderer> Overlay<'_, R> {
+    pub fn has_blur(&self) -> bool {
+        self.blur.is_some() && self.output.is_some()
+    }
+
+    pub fn blur(&self, slot: &OverlayBlur, shape: Shape, opacity: f32) -> Option<SceneElement<R>> {
+        let (programs, output) = self.blur.zip(self.output)?;
+        slot.element(programs, shape, output, opacity)
+            .map(SceneElement::Blur)
+    }
+
     pub fn fill(&self, id: &Id, shape: Shape, color: [f32; 4]) -> SceneElement<R> {
         if shape.radius == 0. {
             return SolidColorRenderElement::new(

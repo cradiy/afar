@@ -93,6 +93,7 @@ impl WaylandServer {
             self.state.refresh_constraints(false);
             if let Some(location) = self.state.constrain_pointer(location) {
                 self.state.sync_pointer(location, time, true);
+                self.refresh_switcher_hover();
             }
             self.state.refresh_constraints(true);
         }
@@ -188,6 +189,9 @@ impl WaylandServer {
         }
         self.state.notify_activity();
         self.state.refresh_pointer(frame.time);
+        if self.switcher_axis(&frame) {
+            return;
+        }
         let pointer = self.state.pointer.clone();
         pointer.axis(&mut self.state, frame);
         self.state.pointer_frame();

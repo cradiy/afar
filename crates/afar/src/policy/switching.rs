@@ -22,6 +22,7 @@ struct Session {
     output: WeakOutput,
     targets: Vec<WindowMapping>,
     index: usize,
+    closing: HashSet<WindowMapping>,
     presenter: Option<u64>,
 }
 
@@ -89,12 +90,26 @@ impl Switching {
                     .is_some_and(|window| window.matches_mapping(mapping))
             });
             if session.targets.len() != count {
-                let Some(index) = session.targets.iter().position(|id| *id == selected) else {
+                if session.targets.is_empty() {
                     self.cancel(server, shortcuts);
                     return;
-                };
+                }
+                let index =
+                    if let Some(index) = session.targets.iter().position(|id| *id == selected) {
+                        index
+                    } else if session.closing.remove(&selected) {
+                        session.index.min(session.targets.len() - 1)
+                    } else {
+                        self.cancel(server, shortcuts);
+                        return;
+                    };
                 session.index = index;
-                if session.targets.len() == 1 && session.origin.as_ref() == Some(&selected) {
+                session
+                    .closing
+                    .retain(|mapping| session.targets.contains(mapping));
+                if session.targets.len() == 1
+                    && session.origin.as_ref() == Some(&session.targets[0])
+                {
                     self.cancel(server, shortcuts);
                     return;
                 }
@@ -128,6 +143,9 @@ impl Switching {
 
     pub fn refresh(&mut self, server: &mut WaylandServer, shortcuts: &Shortcuts) -> bool {
         let pressed = server.take_window_switcher_press();
+        let closed = server.take_window_switcher_close();
+        let cancelled = server.take_window_switcher_cancel();
+        let scroll = server.take_window_switcher_scroll();
         let Some(session) = &mut self.active else {
             self.record(server);
             return false;
@@ -137,14 +155,25 @@ impl Switching {
             || !server
                 .outputs()
                 .any(|(output, _)| output.downgrade() == session.output)
+            || cancelled
         {
             return self.cancel(server, shortcuts);
         }
 
+        if let Some(target) = closed {
+            return self.close_target(server, Some(&target));
+        }
         if let Some(target) = pressed {
             return self
                 .confirm(server, shortcuts, Some(&target))
                 .unwrap_or(false);
+        }
+        if scroll != 0 && session.targets.len() > 1 {
+            let count = session.targets.len() as isize;
+            session.index = (session.index as isize + scroll as isize).rem_euclid(count) as usize;
+            session.revision += 1;
+            self.present(server);
+            return true;
         }
         if !shortcuts.has_pending() && !shortcuts.switch_held(server) {
             return self
@@ -152,6 +181,57 @@ impl Switching {
                 .unwrap_or_else(|_| self.cancel(server, shortcuts));
         }
         false
+    }
+
+    pub fn select_index(&mut self, server: &mut WaylandServer, index: usize) -> bool {
+        let Some(session) = &mut self.active else {
+            return false;
+        };
+        if !admitted(server) || index >= session.targets.len() || session.index == index {
+            return false;
+        }
+        session.index = index;
+        session.revision += 1;
+        self.present(server);
+        true
+    }
+
+    pub fn close_selected(&mut self, server: &mut WaylandServer) -> bool {
+        self.close_target(server, None)
+    }
+
+    fn close_target(
+        &mut self,
+        server: &mut WaylandServer,
+        explicit: Option<&WindowMapping>,
+    ) -> bool {
+        let Some(session) = &mut self.active else {
+            return false;
+        };
+        if !admitted(server) {
+            return false;
+        }
+        let target = explicit
+            .cloned()
+            .unwrap_or_else(|| session.targets[session.index].clone());
+        if !session.targets.contains(&target)
+            || candidate(server, target.id()).as_ref() != Some(&target)
+        {
+            return false;
+        }
+        if server
+            .execute_window_operation(target.id(), WindowOperation::Close)
+            .is_ok()
+        {
+            session.closing.insert(target);
+            return true;
+        }
+        false
+    }
+
+    pub fn confirm_selected(&mut self, server: &mut WaylandServer, shortcuts: &Shortcuts) -> bool {
+        self.confirm(server, shortcuts, None)
+            .unwrap_or_else(|_| self.cancel(server, shortcuts))
     }
 
     pub fn cancel(&mut self, server: &mut WaylandServer, shortcuts: &Shortcuts) -> bool {
@@ -242,6 +322,7 @@ impl Switching {
                 output,
                 targets,
                 index,
+                closing: HashSet::new(),
                 presenter: self.presenter,
             });
             shortcuts.set_switching(true);

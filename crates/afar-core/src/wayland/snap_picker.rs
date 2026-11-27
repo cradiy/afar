@@ -31,9 +31,11 @@ pub struct SnapPickerView {
 pub(super) struct SnapOverlay {
     view: Option<SnapPickerView>,
     panel: Id,
+    panel_blur: super::background::OverlayBlur,
     edge: Id,
     shadow: Id,
     preview: Id,
+    preview_blur: super::background::OverlayBlur,
     preview_edge: Id,
     groups: Vec<Id>,
     cells: Vec<[Id; 2]>,
@@ -155,9 +157,11 @@ impl Default for SnapOverlay {
         Self {
             view: None,
             panel: Id::new(),
+            panel_blur: Default::default(),
             edge: Id::new(),
             shadow: Id::new(),
             preview: Id::new(),
+            preview_blur: Default::default(),
             preview_edge: Id::new(),
             groups: Vec::new(),
             cells: Vec::new(),
@@ -262,6 +266,7 @@ impl WaylandServer {
         output: Option<&WeakOutput>,
         geometry: OverlayGeometry,
         programs: Option<&R::Programs>,
+        blur_programs: Option<&R::BlurPrograms>,
     ) -> Vec<SceneElement<R>> {
         let state = &self.state.snap_overlay;
         if !state.visible_on(output) || self.session_locked() {
@@ -270,10 +275,13 @@ impl WaylandServer {
         let view = state.view.as_ref().unwrap();
         let overlay = Overlay::<R> {
             programs: programs.unwrap(),
+            blur: blur_programs,
+            output: geometry.output,
             revision: state.revision,
         };
+        let theme_accent = overlay::accent_from(self.state.appearance);
         let shade = |color| overlay::color(color, state.opacity);
-        let mut elements = Vec::with_capacity(view.cells.len() + view.groups.len() + 6);
+        let mut elements = Vec::with_capacity(view.cells.len() + view.groups.len() + 8);
         for (index, (cell, [fill, outline])) in view.cells.iter().zip(&state.cells).enumerate() {
             let shape = geometry.shape(cell.tile.to_f64(), 5);
             let active = state.cell_emphasis(index);
@@ -282,7 +290,12 @@ impl WaylandServer {
             } else {
                 [0.17, 0.17, 0.23, 0.8]
             };
-            let accent = [0.51, 0.40, 0.80, 1.];
+            let accent = [
+                theme_accent[0] * 0.72,
+                theme_accent[1] * 0.68,
+                theme_accent[2] * 0.85,
+                1.,
+            ];
             let color = std::array::from_fn(|channel| {
                 base[channel] + (accent[channel] - base[channel]) * active
             });
@@ -291,7 +304,7 @@ impl WaylandServer {
                     outline,
                     shape,
                     1.5,
-                    overlay::color(overlay::ACCENT, state.opacity * active),
+                    overlay::color(theme_accent, state.opacity * active),
                 ));
             }
             elements.push(overlay.fill(fill, shape, shade(color)));
@@ -303,7 +316,15 @@ impl WaylandServer {
         shadow.loc.y += 7.;
         let panel = geometry.shape(view.panel.to_f64(), 19);
         elements.push(overlay.stroke(&state.edge, panel, 1., shade(overlay::OUTLINE)));
-        elements.push(overlay.fill(&state.panel, panel, shade(overlay::PANEL)));
+        let panel_fill = if overlay.has_blur() {
+            overlay::PANEL_GLASS
+        } else {
+            overlay::PANEL
+        };
+        elements.push(overlay.fill(&state.panel, panel, shade(panel_fill)));
+        if let Some(blur) = overlay.blur(&state.panel_blur, panel, state.opacity) {
+            elements.push(blur);
+        }
         elements.push(overlay.fill(
             &state.shadow,
             geometry.shape(shadow, 19),
@@ -316,17 +337,24 @@ impl WaylandServer {
             area.size -= (6., 6.).into();
             let shape = geometry.shape(area, 13);
             let alpha = state.opacity * strength;
+            let mut preview_stroke = theme_accent;
+            preview_stroke[3] = 0.88;
+            let preview_fill = [
+                theme_accent[0] * 0.66,
+                theme_accent[1] * 0.58,
+                theme_accent[2] * 0.84,
+                0.24,
+            ];
             elements.push(overlay.stroke(
                 &state.preview_edge,
                 shape,
                 2.,
-                overlay::color([0.71, 0.62, 1., 0.88], alpha),
+                overlay::color(preview_stroke, alpha),
             ));
-            elements.push(overlay.fill(
-                &state.preview,
-                shape,
-                overlay::color([0.48, 0.37, 0.82, 0.26], alpha),
-            ));
+            elements.push(overlay.fill(&state.preview, shape, overlay::color(preview_fill, alpha)));
+            if let Some(blur) = overlay.blur(&state.preview_blur, shape, alpha) {
+                elements.push(blur);
+            }
         }
         elements
     }

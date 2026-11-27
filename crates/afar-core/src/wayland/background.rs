@@ -120,6 +120,73 @@ struct Placement {
 #[derive(Default)]
 struct Identity(RefCell<Option<(Id, Placement, CommitCounter)>>);
 
+pub(super) struct OverlayBlur {
+    id: Id,
+    cached: RefCell<Option<(Placement, CommitCounter)>>,
+}
+
+impl Default for OverlayBlur {
+    fn default() -> Self {
+        Self {
+            id: Id::new(),
+            cached: RefCell::new(None),
+        }
+    }
+}
+
+impl OverlayBlur {
+    pub(super) fn element<R: AppearanceRenderer>(
+        &self,
+        programs: &R::BlurPrograms,
+        shape: Shape,
+        output: Rectangle<i32, Physical>,
+        opacity: f32,
+    ) -> Option<BlurElement<R>> {
+        if opacity <= 0. || shape.rect.is_empty() || output.is_empty() {
+            return None;
+        }
+        let area = shape.rect.to_i32_round().intersection(output)?;
+        if area.is_empty() {
+            return None;
+        }
+        let margin = (8. * shape.scale.x.max(shape.scale.y)).ceil() as i32 + 2;
+        let bounds = Rectangle::new(
+            (area.loc.x - margin, area.loc.y - margin).into(),
+            (area.size.w + margin * 2, area.size.h + margin * 2).into(),
+        )
+        .intersection(output)?;
+        let placement = Placement {
+            bounds,
+            regions: vec![area],
+            shape: (shape.radius > 0.).then_some(shape),
+            opacity,
+            scale: shape.scale,
+        };
+        let mut cached = self.cached.borrow_mut();
+        let commit = match cached.as_mut() {
+            Some((previous, commit)) => {
+                if previous != &placement {
+                    *previous = placement.clone();
+                    commit.increment();
+                }
+                *commit
+            }
+            None => {
+                let commit = CommitCounter::default();
+                *cached = Some((placement.clone(), commit));
+                commit
+            }
+        };
+        Some(BlurElement {
+            id: self.id.clone(),
+            commit,
+            placement,
+            kind: Kind::Unspecified,
+            programs: programs.clone(),
+        })
+    }
+}
+
 /// A background framebuffer effect. Its geometry includes the filter's sampling
 /// margin; only the committed, clipped region is composited back to the output.
 pub struct BlurElement<R: AppearanceRenderer> {
