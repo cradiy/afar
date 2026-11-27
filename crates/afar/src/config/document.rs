@@ -9,6 +9,7 @@ impl PartialEq for Settings {
             && self.output_scales == other.output_scales
             && self.animations == other.animations
             && self.appearance == other.appearance
+            && self.titlebar == other.titlebar
             && self.bindings == other.bindings
             && self.steps == other.steps
             && self.keyboard == other.keyboard

@@ -8,6 +8,16 @@ appearance {
         width 3
         color "#c49bff"
     }
+    titlebar {
+        enabled #true
+        height 34
+        theme "dark"
+        buttons-side "right"
+        buttons "minimize" "maximize" "close"
+        button-style "symbols"
+        title-align "center"
+        show-icon #true
+    }
 }
 bindings {
     bind "Super+Q" { window.close; }

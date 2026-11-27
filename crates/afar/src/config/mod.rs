@@ -7,7 +7,9 @@ use std::{
 };
 
 use afar_core::wayland::{
-    Animations, Appearance, KeyboardWindowOperation, OutputScale, WindowModeAction,
+    Animations, Appearance, KeyboardWindowOperation, OutputScale, TitlebarAlign,
+    TitlebarButtonKind, TitlebarButtonSide, TitlebarButtonStyle, TitlebarColors, TitlebarIconSource,
+    TitlebarStyle, TitlebarTheme, WindowModeAction,
 };
 use kdl::{KdlDocument, KdlNode, KdlValue};
 use smithay::{
@@ -107,6 +109,7 @@ pub(crate) struct Settings {
     pub output_scales: BTreeMap<String, OutputScale>,
     pub animations: Animations,
     pub appearance: Appearance,
+    pub titlebar: TitlebarStyle,
     pub bindings: BTreeMap<Chord, Action>,
     pub steps: Steps,
     pub keyboard: Keyboard,
@@ -122,6 +125,7 @@ pub(crate) struct Settings {
 pub(crate) struct WindowRule {
     pub open_floating: Option<bool>,
     pub tabbed: Option<bool>,
+    pub titlebar: Option<bool>,
     pub column_width: Option<f64>,
     pub focus_on_open: Option<bool>,
     pub floating_size: Option<Size<i32, Logical>>,
@@ -187,8 +191,13 @@ impl Settings {
             .padding(layout.get("padding").unwrap(), &mut padding)
             .unwrap();
         let mut appearance = Appearance::default();
+        let mut titlebar = TitlebarStyle::default();
         reader
-            .appearance(document.get("appearance").unwrap(), &mut appearance)
+            .appearance(
+                document.get("appearance").unwrap(),
+                &mut appearance,
+                &mut titlebar,
+            )
             .unwrap();
         let mut settings = Self {
             source: DEFAULT.into(),
@@ -202,6 +211,7 @@ impl Settings {
                 .width_presets(scrolling.get("width-presets").unwrap())
                 .unwrap(),
             appearance,
+            titlebar,
             bindings: BTreeMap::new(),
             input: Default::default(),
             keyboard: Keyboard {
@@ -347,6 +357,7 @@ impl Settings {
                                     value.open_floating = Some(reader.boolean(parameter)?)
                                 }
                                 "tabbed" => value.tabbed = Some(reader.boolean(parameter)?),
+                                "titlebar" => value.titlebar = Some(reader.boolean(parameter)?),
                                 "focus-on-open" => {
                                     value.focus_on_open = Some(reader.boolean(parameter)?)
                                 }
@@ -386,7 +397,9 @@ impl Settings {
                     }
                 }
                 "animations" => self.animations = reader.animations(node, self.animations)?,
-                "appearance" => reader.appearance(node, &mut self.appearance)?,
+                "appearance" => {
+                    reader.appearance(node, &mut self.appearance, &mut self.titlebar)?
+                }
                 "bindings" => self.bindings(&reader, children)?,
                 "keyboard" => {
                     reader.unique(children)?;
@@ -704,7 +717,12 @@ impl Reader<'_> {
         Ok(Animations::new(enabled, speed).unwrap())
     }
 
-    fn appearance(&self, node: &KdlNode, appearance: &mut Appearance) -> Result<(), Error> {
+    fn appearance(
+        &self,
+        node: &KdlNode,
+        appearance: &mut Appearance,
+        titlebar: &mut TitlebarStyle,
+    ) -> Result<(), Error> {
         self.shape(node, 0, &[], true)?;
         let children = self.children(node)?;
         self.unique(children)?;
@@ -723,13 +741,193 @@ impl Reader<'_> {
                         }
                     }
                 }
+                "titlebar" => self.titlebar(node, titlebar)?,
                 _ => return self.fail(node, "unknown appearance setting"),
             }
         }
         Ok(())
     }
 
+    fn titlebar(&self, node: &KdlNode, titlebar: &mut TitlebarStyle) -> Result<(), Error> {
+        self.shape(node, 0, &[], true)?;
+        let children = self.children(node)?;
+        self.unique(children)?;
+        let mut color_updates: Vec<(&str, [f32; 4])> = Vec::new();
+        for node in children.nodes() {
+            match node.name().value() {
+                "enabled" => titlebar.enabled = self.boolean(node)?,
+                "height" => {
+                    self.shape(node, 1, &[], false)?;
+                    titlebar.height = node
+                        .get(0)
+                        .and_then(KdlValue::as_integer)
+                        .and_then(|value| i32::try_from(value).ok())
+                        .filter(|value| (20..=64).contains(value))
+                        .ok_or_else(|| {
+                            self.error(node, "titlebar height must be an integer from 20 to 64")
+                        })?;
+                }
+                "theme" => {
+                    let theme = match self.string(node)? {
+                        "dark" => TitlebarTheme::Dark,
+                        "light" => TitlebarTheme::Light,
+                        _ => return self.fail(node, "titlebar theme must be dark or light"),
+                    };
+                    titlebar.theme = theme;
+                    titlebar.colors = TitlebarColors::for_theme(theme);
+                }
+                "buttons-side" => {
+                    titlebar.buttons_side = match self.string(node)? {
+                        "left" => TitlebarButtonSide::Left,
+                        "right" => TitlebarButtonSide::Right,
+                        _ => {
+                            return self.fail(node, "titlebar buttons-side must be left or right");
+                        }
+                    };
+                }
+                "buttons" => {
+                    self.shape(node, node.entries().len(), &[], false)?;
+                    if node.entries().len() > 3 {
+                        return self.fail(node, "titlebar supports at most 3 buttons");
+                    }
+                    let mut buttons = Vec::with_capacity(node.entries().len());
+                    for entry in node.entries() {
+                        let Some(name) = entry.value().as_string() else {
+                            return self.fail(node, "titlebar button names must be strings");
+                        };
+                        let kind = match name {
+                            "minimize" => TitlebarButtonKind::Minimize,
+                            "maximize" => TitlebarButtonKind::Maximize,
+                            "close" => TitlebarButtonKind::Close,
+                            _ => {
+                                return self.fail(
+                                    node,
+                                    "titlebar button must be minimize, maximize or close",
+                                );
+                            }
+                        };
+                        if buttons.contains(&kind) {
+                            return self.fail(node, "duplicate titlebar button");
+                        }
+                        buttons.push(kind);
+                    }
+                    titlebar.buttons = buttons;
+                }
+                "button-style" => {
+                    titlebar.button_style = match self.string(node)? {
+                        "symbols" => TitlebarButtonStyle::Symbols,
+                        "traffic-lights" => TitlebarButtonStyle::TrafficLights,
+                        "minimal" => TitlebarButtonStyle::Minimal,
+                        _ => {
+                            return self.fail(
+                                node,
+                                "titlebar button-style must be symbols, traffic-lights or minimal",
+                            );
+                        }
+                    };
+                }
+                "title-align" => {
+                    titlebar.title_align = match self.string(node)? {
+                        "center" => TitlebarAlign::Center,
+                        "left" => TitlebarAlign::Left,
+                        "right" => TitlebarAlign::Right,
+                        _ => {
+                            return self.fail(
+                                node,
+                                "titlebar title-align must be center, left or right",
+                            );
+                        }
+                    };
+                }
+                "show-icon" => titlebar.show_icon = self.boolean(node)?,
+                name @ ("background"
+                | "unfocused-background"
+                | "title-color"
+                | "unfocused-title-color"
+                | "divider-color"
+                | "button-color"
+                | "unfocused-button-color"
+                | "button-hover-background"
+                | "button-press-background"
+                | "close-hover-background"
+                | "close-press-background"
+                | "close-hover-color") => {
+                    color_updates.push((name, self.straight_color(node)?));
+                }
+                "icons" => self.titlebar_icons(node, &mut titlebar.icons)?,
+                _ => return self.fail(node, "unknown titlebar setting"),
+            }
+        }
+        for (name, color) in color_updates {
+            let target = match name {
+                "background" => &mut titlebar.colors.background,
+                "unfocused-background" => &mut titlebar.colors.unfocused_background,
+                "title-color" => &mut titlebar.colors.title,
+                "unfocused-title-color" => &mut titlebar.colors.unfocused_title,
+                "divider-color" => &mut titlebar.colors.divider,
+                "button-color" => &mut titlebar.colors.button,
+                "unfocused-button-color" => &mut titlebar.colors.unfocused_button,
+                "button-hover-background" => &mut titlebar.colors.button_hover_bg,
+                "button-press-background" => &mut titlebar.colors.button_press_bg,
+                "close-hover-background" => &mut titlebar.colors.close_hover_bg,
+                "close-press-background" => &mut titlebar.colors.close_press_bg,
+                "close-hover-color" => &mut titlebar.colors.close_hover_fg,
+                _ => unreachable!("matched color keys above"),
+            };
+            *target = color;
+        }
+        Ok(())
+    }
+
+    fn titlebar_icons(
+        &self,
+        node: &KdlNode,
+        icons: &mut afar_core::wayland::TitlebarButtonIcons,
+    ) -> Result<(), Error> {
+        self.shape(node, 0, &[], true)?;
+        let children = self.children(node)?;
+        self.unique(children)?;
+        for child in children.nodes() {
+            let source = if let Some(glyph) = child.get("glyph") {
+                self.shape(child, 0, &["glyph"], false)?;
+                let value = glyph
+                    .as_string()
+                    .filter(|value| !value.is_empty() && !value.contains('\0'))
+                    .ok_or_else(|| self.error(child, "icon glyph must be a non-empty string"))?;
+                TitlebarIconSource::Glyph(value.to_owned())
+            } else {
+                let value = self.string(child)?;
+                if value == "default" {
+                    TitlebarIconSource::Default
+                } else if !value.is_empty() && !value.contains('\0') {
+                    TitlebarIconSource::IconNameOrPath(value.to_owned())
+                } else {
+                    return self.fail(
+                        child,
+                        "icon must be \"default\" or a non-empty icon name or file path",
+                    );
+                }
+            };
+            match child.name().value() {
+                "minimize" => icons.minimize = source,
+                "maximize" => icons.maximize = source,
+                "restore" => icons.restore = source,
+                "close" => icons.close = source,
+                _ => return self.fail(child, "unknown titlebar icon button"),
+            }
+        }
+        Ok(())
+    }
+
     fn color(&self, node: &KdlNode) -> Result<[f32; 4], Error> {
+        self.parse_color(node, true)
+    }
+
+    fn straight_color(&self, node: &KdlNode) -> Result<[f32; 4], Error> {
+        self.parse_color(node, false)
+    }
+
+    fn parse_color(&self, node: &KdlNode, premultiply: bool) -> Result<[f32; 4], Error> {
         let value = self.string(node)?;
         let Some(hex) = value.strip_prefix('#').filter(|hex| {
             matches!(hex.len(), 6 | 8) && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -741,8 +939,10 @@ impl Reader<'_> {
             *value =
                 f32::from(u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).unwrap()) / 255.;
         }
-        for index in 0..3 {
-            color[index] *= color[3];
+        if premultiply {
+            for index in 0..3 {
+                color[index] *= color[3];
+            }
         }
         Ok(color)
     }

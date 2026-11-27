@@ -316,3 +316,80 @@ fn a_prepared_replacement_cannot_change_the_drop_policy_of_the_move_just_complet
     assert!(server.window(&window.id).unwrap().is_changing_mode());
     assert!(!policy.settings.borrow().pointer.top_edge_maximize);
 }
+
+#[test]
+fn titlebar_style_and_window_rules_hot_reload_update_floating_windows() {
+    use afar_core::wayland::EffectiveDecoration;
+    use std::sync::Mutex;
+    use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Mode;
+
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, floating_settings()).unwrap();
+    output(&mut server, (800, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let manager = client.probe.decorations.clone().unwrap();
+    let queue = client.queue.handle();
+    let ssd_modes = Arc::new(Mutex::new(Vec::<Mode>::new()));
+
+    let ssd = client.window_with(&mut server, (200, 140), |top| {
+        top.set_app_id("org.example.Ssd".into());
+        let decoration = manager.get_toplevel_decoration(top, &queue, ssd_modes.clone());
+        decoration.set_mode(Mode::ServerSide);
+    });
+    let bare = client.window_with(&mut server, (200, 140), |top| {
+        top.set_app_id("org.example.Bare".into());
+    });
+    policy.reconcile_windows(&mut server, true);
+
+    assert_eq!(
+        server.window(&ssd.id).unwrap().effective_decoration(),
+        EffectiveDecoration::ServerSideTitlebar
+    );
+    assert_eq!(server.window(&ssd.id).unwrap().titlebar_height(), 34);
+    assert_eq!(
+        server.window(&bare.id).unwrap().effective_decoration(),
+        EffectiveDecoration::ClientSide
+    );
+    assert_eq!(server.window(&bare.id).unwrap().titlebar_height(), 0);
+
+    let updated = settings(
+        r#"
+appearance {
+    titlebar {
+        height 28
+        theme "light"
+        buttons-side "left"
+    }
+}
+window-rules {
+    rule app-id="org.example.Ssd" { titlebar #false; }
+    rule app-id="org.example.Bare" { titlebar #true; }
+}
+"#,
+    );
+    assert!(policy.offer_configuration(&mut server, updated).unwrap());
+
+    assert_eq!(
+        server.window(&ssd.id).unwrap().effective_decoration(),
+        EffectiveDecoration::ClientSide
+    );
+    assert_eq!(server.window(&ssd.id).unwrap().titlebar_height(), 0);
+    assert_eq!(
+        server.window(&bare.id).unwrap().effective_decoration(),
+        EffectiveDecoration::ServerSideTitlebar
+    );
+    assert_eq!(server.window(&bare.id).unwrap().titlebar_height(), 28);
+
+    let disabled = settings("appearance { titlebar { enabled #false; } }");
+    assert!(policy.offer_configuration(&mut server, disabled).unwrap());
+    assert_eq!(
+        server.window(&ssd.id).unwrap().effective_decoration(),
+        EffectiveDecoration::ClientSide
+    );
+    assert_eq!(
+        server.window(&bare.id).unwrap().effective_decoration(),
+        EffectiveDecoration::ClientSide
+    );
+    assert_eq!(server.window(&ssd.id).unwrap().titlebar_height(), 0);
+    assert_eq!(server.window(&bare.id).unwrap().titlebar_height(), 0);
+}

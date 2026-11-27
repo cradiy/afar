@@ -305,3 +305,118 @@ fn input_configuration_accepts_device_classes_and_rejects_ambiguous_or_invalid_s
         assert!(error.line >= 2 && error.column > 0, "{error}");
     }
 }
+
+#[test]
+fn titlebar_configuration_and_window_rules_parse_and_validate() {
+    use afar_core::wayland::{
+        TitlebarAlign, TitlebarButtonKind, TitlebarButtonSide, TitlebarButtonStyle, TitlebarColors,
+        TitlebarIconSource, TitlebarTheme,
+    };
+
+    let defaults = Settings::defaults();
+    assert!(defaults.titlebar.enabled);
+    assert_eq!(defaults.titlebar.height, 34);
+    assert_eq!(defaults.titlebar.theme, TitlebarTheme::Dark);
+    assert_eq!(defaults.titlebar.buttons_side, TitlebarButtonSide::Right);
+    assert_eq!(
+        defaults.titlebar.buttons,
+        vec![
+            TitlebarButtonKind::Minimize,
+            TitlebarButtonKind::Maximize,
+            TitlebarButtonKind::Close,
+        ]
+    );
+    assert_eq!(defaults.titlebar.button_style, TitlebarButtonStyle::Symbols);
+    assert_eq!(defaults.titlebar.title_align, TitlebarAlign::Center);
+    assert!(defaults.titlebar.show_icon);
+    assert_eq!(defaults.titlebar.colors, TitlebarColors::dark());
+
+    // Color overrides must apply on top of the selected theme regardless of node order and remain
+    // straight (non-premultiplied) RGBA.
+    let source = r##"
+appearance {
+    titlebar {
+        enabled #true
+        height 28
+        background "#10203080"
+        theme "light"
+        buttons-side "left"
+        buttons "close" "minimize"
+        button-style "traffic-lights"
+        title-align "left"
+        show-icon #false
+        icons {
+            minimize "window-minimize-symbolic"
+            maximize "/tmp/max.png"
+            restore "default"
+            close glyph="×"
+        }
+    }
+}
+window-rules {
+    rule app-id="org.example.Csd" { titlebar #false; }
+    rule app-id="org.example.Bare" { titlebar #true; }
+}
+"##;
+    let custom = Settings::parse(Path::new("titlebar.kdl"), source).unwrap();
+    assert!(custom.titlebar.enabled);
+    assert_eq!(custom.titlebar.height, 28);
+    assert_eq!(custom.titlebar.theme, TitlebarTheme::Light);
+    assert_eq!(custom.titlebar.buttons_side, TitlebarButtonSide::Left);
+    assert_eq!(
+        custom.titlebar.buttons,
+        vec![TitlebarButtonKind::Close, TitlebarButtonKind::Minimize]
+    );
+    assert_eq!(
+        custom.titlebar.button_style,
+        TitlebarButtonStyle::TrafficLights
+    );
+    assert_eq!(custom.titlebar.title_align, TitlebarAlign::Left);
+    assert!(!custom.titlebar.show_icon);
+    assert_eq!(
+        custom.titlebar.colors.background,
+        [16. / 255., 32. / 255., 48. / 255., 128. / 255.]
+    );
+    assert_eq!(
+        custom.titlebar.colors.title,
+        TitlebarColors::light().title
+    );
+    assert_eq!(
+        custom.titlebar.icons.minimize,
+        TitlebarIconSource::IconNameOrPath("window-minimize-symbolic".into())
+    );
+    assert_eq!(
+        custom.titlebar.icons.maximize,
+        TitlebarIconSource::IconNameOrPath("/tmp/max.png".into())
+    );
+    assert_eq!(custom.titlebar.icons.restore, TitlebarIconSource::Default);
+    assert_eq!(
+        custom.titlebar.icons.close,
+        TitlebarIconSource::Glyph("×".into())
+    );
+    assert_eq!(custom.window_rules["org.example.Csd"].titlebar, Some(false));
+    assert_eq!(custom.window_rules["org.example.Bare"].titlebar, Some(true));
+
+    for invalid in [
+        "appearance { titlebar { height 19; } }",
+        "appearance { titlebar { height 65; } }",
+        "appearance { titlebar { theme \"sepia\"; } }",
+        "appearance { titlebar { buttons-side \"top\"; } }",
+        "appearance { titlebar { buttons \"minimize\" \"minimize\"; } }",
+        "appearance { titlebar { buttons \"minimize\" \"maximize\" \"close\" \"close\"; } }",
+        "appearance { titlebar { button-style \"glass\"; } }",
+        "appearance { titlebar { title-align \"justify\"; } }",
+        "appearance { titlebar { background \"#12345\"; } }",
+        "appearance { titlebar { icons { close glyph=\"\"; } } }",
+        "appearance { titlebar { icons { close \"a\" glyph=\"b\"; } } }",
+        "appearance { titlebar { icons { close \"\"; } } }",
+        "appearance { titlebar { icons { unknown \"default\"; } } }",
+        "appearance { titlebar { enabled #true; enabled #false; } }",
+        "window-rules { rule app-id=\"a\" { titlebar \"yes\"; } }",
+    ] {
+        assert!(
+            Settings::parse(Path::new("invalid-titlebar.kdl"), invalid).is_err(),
+            "expected failure for {invalid}"
+        );
+    }
+}

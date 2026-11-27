@@ -119,6 +119,8 @@ impl DesktopPolicy {
         );
         server.set_animations(settings.animations);
         server.set_appearance(settings.appearance);
+        server.set_titlebar_style(settings.titlebar.clone());
+        server.set_titlebar_overrides(titlebar_overrides(&settings));
         server.set_client_window_decorations(
             settings.layout.selected == crate::config::LayoutKind::Floating,
         );
@@ -257,6 +259,8 @@ impl DesktopPolicy {
         );
         server.set_animations(settings.animations);
         server.set_appearance(settings.appearance);
+        server.set_titlebar_style(settings.titlebar.clone());
+        server.set_titlebar_overrides(titlebar_overrides(&settings));
         server.set_client_window_decorations(
             settings.layout.selected == crate::config::LayoutKind::Floating,
         );
@@ -1049,6 +1053,14 @@ fn tabbed_apps(settings: &Settings) -> Rc<HashSet<String>> {
             .map(|(id, _)| id.clone())
             .collect(),
     )
+}
+
+fn titlebar_overrides(settings: &Settings) -> std::collections::HashMap<String, bool> {
+    settings
+        .window_rules
+        .iter()
+        .filter_map(|(id, rule)| rule.titlebar.map(|enabled| (id.clone(), enabled)))
+        .collect()
 }
 
 fn pointer_press(
