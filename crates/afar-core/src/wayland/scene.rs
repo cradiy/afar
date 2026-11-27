@@ -436,11 +436,12 @@ impl WaylandServer {
             blur_programs.as_ref(),
         )?;
         switcher.extend(self.snap_picker_elements(
+            renderer,
             output,
             geometry,
             programs.as_ref(),
             blur_programs.as_ref(),
-        ));
+        )?);
         let result = self.state.visit_scene_with_cursor(output, cursor, |node| {
             if !matches!(node, SceneNode::Tree { cursor: true, .. }) {
                 elements.append(&mut switcher);
@@ -769,7 +770,42 @@ impl State {
         }
     }
 
+    pub(super) fn divider_exposed_at(
+        &self,
+        point: Point<f64, Logical>,
+        windows: &[WindowId],
+    ) -> bool {
+        match self.scene_hit(point, None, false).0 {
+            None => true,
+            Some(SceneHit::Tab(_)) => false,
+            Some(SceneHit::Surface(hit)) => {
+                if let Some(window) = &hit.window {
+                    let mut root = hit.surface;
+                    while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
+                        root = parent;
+                    }
+                    root.id() == window.surface && windows.contains(window)
+                } else {
+                    matches!(
+                        self.surface_owner(&hit.surface),
+                        Some(SceneOwner::Layer(id))
+                            if self.layer(&id).is_some_and(|layer| {
+                                matches!(
+                                    layer.native.with_cached_state(|state| state.layer),
+                                    Layer::Background | Layer::Bottom
+                                )
+                            })
+                    )
+                }
+            }
+        }
+    }
+
     pub(super) fn pointer_hit(&mut self, point: Point<f64, Logical>) -> Option<SurfaceHit> {
+        if !self.pointer_grabbed() && self.snap_divider_blocks_pointer(point) {
+            self.set_hovered_tab_strip(None);
+            return None;
+        }
         let (hit, hovered) = self.scene_hit(point, None, !self.pointer_grabbed());
         self.set_hovered_tab_strip(hovered);
         match hit? {

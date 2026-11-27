@@ -109,7 +109,7 @@ struct View {
     revision: CommitCounter,
 }
 
-struct PreviewIcon {
+pub(super) struct PreviewIcon {
     source: u64,
     buffer: MemoryRenderBuffer,
     size: i32,
@@ -1028,7 +1028,7 @@ impl WaylandServer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn push_window_icon<R: AppearanceRenderer>(
+    pub(super) fn push_window_icon<R: AppearanceRenderer>(
         &self,
         renderer: &mut R,
         window: &Window,
@@ -1081,7 +1081,7 @@ impl WaylandServer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn push_window_preview<R: AppearanceRenderer>(
+    pub(super) fn push_window_preview<R: AppearanceRenderer>(
         &self,
         renderer: &mut R,
         window: &Window,
@@ -1207,7 +1207,7 @@ impl Default for PreviewPlane {
 
 #[derive(Default)]
 struct PreviewIds {
-    planes: [PreviewPlane; 2],
+    planes: [PreviewPlane; 3],
 }
 
 impl PreviewIds {
@@ -1217,7 +1217,7 @@ impl PreviewIds {
         content: CommitCounter,
         layout: CommitCounter,
     ) -> (Id, CommitCounter) {
-        let entry = &self.planes[plane.min(1)];
+        let entry = &self.planes[plane.min(2)];
         let mut revisions = entry.revisions.lock().unwrap();
         if (revisions.0, revisions.1) != (content, layout) {
             revisions.0 = content;

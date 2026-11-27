@@ -468,6 +468,101 @@ impl WaylandServer {
         }
     }
 
+    /// Atomically resize and reposition coupled snapped windows along a shared
+    /// split divider without spring lag while preserving pre-snap restore sizes.
+    pub fn place_floating_snap_coupled(
+        &mut self,
+        output: &WeakOutput,
+        updates: &[(WindowMapping, Rectangle<i32, Logical>)],
+    ) -> Result<OperationOutcome, LayoutError> {
+        if updates.is_empty() {
+            return Ok(OperationOutcome::Unchanged);
+        }
+        if self.session_locked() {
+            return Err(OperationError::Locked.into());
+        }
+        if self.state.outputs.get(output).is_none() {
+            return Err(OperationError::NoOutput.into());
+        }
+        let mut seen = HashSet::with_capacity(updates.len());
+        for (target, geometry) in updates {
+            if !seen.insert(target) {
+                return Err(LayoutError::DuplicateWindow);
+            }
+            if geometry.size.w <= 0 || geometry.size.h <= 0 {
+                return Err(LayoutError::InvalidSize);
+            }
+            let window = self
+                .window(target.id())
+                .filter(|w| w.matches_mapping(target))
+                .ok_or(OperationError::StaleTarget)?;
+            if window.output.as_ref().is_none_or(|o| o != output) || window.is_minimized() {
+                return Err(OperationError::BlockedTarget.into());
+            }
+            if window.tiled.is_some() || !window.accepts_normal_operation() {
+                return Err(OperationError::Unsupported.into());
+            }
+            if window.resize.is_some() || self.state.window_geometry_busy(target.id()) {
+                return Err(OperationError::Busy.into());
+            }
+            if window.size_constraints().constrain(geometry.size) != geometry.size {
+                return Err(LayoutError::ConstraintConflict);
+            }
+        }
+
+        let mut any_resized = false;
+        let mut any_moved = false;
+        let mut moved_ids = Vec::new();
+        for (target, geometry) in updates {
+            let id = target.id().clone();
+            let (base, prev_loc, restore) = {
+                let win = &self.state.windows[&id.surface];
+                let base = if let Some(x11) = win.x11() {
+                    x11.last_configure().size
+                } else {
+                    win.owner_resize
+                        .as_ref()
+                        .map_or_else(|| win.geometry().unwrap().size, |r| r.desired)
+                };
+                let restore = win
+                    .floating
+                    .snap
+                    .map(|s| s.restore)
+                    .or_else(|| win.normal_geometry())
+                    .unwrap_or(*geometry);
+                (base, win.location, restore)
+            };
+            if prev_loc != Some(geometry.loc) {
+                self.state.place_arranged_window_geometry(&id, geometry.loc);
+                any_moved = true;
+                moved_ids.push(id.clone());
+            }
+            {
+                let win = self.state.windows.get_mut(&id.surface).unwrap();
+                win.motion = None;
+                win.stop_size_motion();
+                win.floating.snap = Some(FloatingSnap {
+                    slot: *geometry,
+                    restore,
+                });
+                win.floating.position_recovered = false;
+                win.floating.location = Some(geometry.loc);
+                win.set_normal_geometry(*geometry);
+            }
+            any_resized |= self.apply_window_size(&id, base, geometry.size, false);
+        }
+        if !moved_ids.is_empty() {
+            self.state.finish_window_placements(moved_ids.iter(), false);
+        }
+        Ok(if any_resized {
+            OperationOutcome::Accepted
+        } else if any_moved {
+            OperationOutcome::Applied
+        } else {
+            OperationOutcome::Unchanged
+        })
+    }
+
     pub fn layout_view(&self) -> LayoutView<'_> {
         LayoutView {
             server: self,

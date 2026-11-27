@@ -65,6 +65,10 @@ impl Switching {
         self.active.is_some()
     }
 
+    pub(super) fn recent_order(&self) -> &[WindowMapping] {
+        &self.recent
+    }
+
     pub(super) fn selected(&self) -> Option<&WindowMapping> {
         self.active
             .as_ref()

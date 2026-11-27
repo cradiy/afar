@@ -157,6 +157,7 @@ pub(super) enum Invocation {
     ConfirmSwitch,
     CancelSwitch,
     Snap(SnapKey),
+    SnapAssist(SnapKey),
 }
 
 pub(super) struct Shortcuts {
@@ -165,6 +166,7 @@ pub(super) struct Shortcuts {
     repeat: repeat::Repeat,
     switching: Rc<Cell<bool>>,
     snap_picker: Rc<Cell<bool>>,
+    snap_assist: Rc<Cell<bool>>,
     switch_modifiers: Rc<Cell<Option<Modifiers>>>,
     settings: Rc<RefCell<Settings>>,
 }
@@ -180,6 +182,7 @@ impl Shortcuts {
             repeat: repeat::Repeat::new()?,
             switching: Rc::new(Cell::new(false)),
             snap_picker: Rc::new(Cell::new(false)),
+            snap_assist: Rc::new(Cell::new(false)),
             switch_modifiers: Rc::new(Cell::new(None)),
             settings,
         };
@@ -191,6 +194,7 @@ impl Shortcuts {
         let captured = self.pending.clone();
         let active_switch = self.switching.clone();
         let snap_picker = self.snap_picker.clone();
+        let snap_assist = self.snap_assist.clone();
         let switch_modifiers = self.switch_modifiers.clone();
         let settings = self.settings.clone();
         let globals = self.globals.clone();
@@ -313,6 +317,41 @@ impl Shortcuts {
                 }
                 return KeyboardAction::Consume;
             }
+            if snap_assist.get() {
+                if is_modifier_keysym(sym) {
+                    return KeyboardAction::Forward;
+                }
+                if !mods.ctrl && !mods.alt && !mods.logo {
+                    let assist_action = match sym {
+                        keysyms::KEY_Left => Some(SnapKey::Move(Direction::Left)),
+                        keysyms::KEY_Right => Some(SnapKey::Move(Direction::Right)),
+                        keysyms::KEY_Up => Some(SnapKey::Move(Direction::Up)),
+                        keysyms::KEY_Down => Some(SnapKey::Move(Direction::Down)),
+                        keysyms::KEY_Tab => Some(SnapKey::Move(if mods.shift {
+                            Direction::Left
+                        } else {
+                            Direction::Right
+                        })),
+                        keysyms::KEY_ISO_Left_Tab => Some(SnapKey::Move(Direction::Left)),
+                        keysyms::KEY_Return | keysyms::KEY_KP_Enter => Some(SnapKey::Confirm),
+                        keysyms::KEY_Escape => {
+                            snap_assist.set(false);
+                            Some(SnapKey::Cancel)
+                        }
+                        _ => None,
+                    };
+                    if let Some(action) = assist_action {
+                        captured
+                            .borrow_mut()
+                            .push_back(Invocation::SnapAssist(action));
+                        return KeyboardAction::Consume;
+                    }
+                }
+                snap_assist.set(false);
+                captured
+                    .borrow_mut()
+                    .push_back(Invocation::SnapAssist(SnapKey::Cancel));
+            }
             let first = Chord::current(mods, 0);
             let configured_modifiers = settings
                 .bindings
@@ -404,6 +443,10 @@ impl Shortcuts {
         self.snap_picker.set(active);
     }
 
+    pub fn set_snap_assist(&self, active: bool) {
+        self.snap_assist.set(active);
+    }
+
     pub fn has_pending(&self) -> bool {
         !self.pending.borrow().is_empty()
     }
@@ -437,4 +480,23 @@ fn binding_sym(symbol: &KeysymHandle<'_>) -> u32 {
         }
     }
     modified.raw()
+}
+
+fn is_modifier_keysym(sym: u32) -> bool {
+    matches!(
+        sym,
+        keysyms::KEY_Control_L
+            | keysyms::KEY_Control_R
+            | keysyms::KEY_Shift_L
+            | keysyms::KEY_Shift_R
+            | keysyms::KEY_Alt_L
+            | keysyms::KEY_Alt_R
+            | keysyms::KEY_Meta_L
+            | keysyms::KEY_Meta_R
+            | keysyms::KEY_Super_L
+            | keysyms::KEY_Super_R
+            | keysyms::KEY_Hyper_L
+            | keysyms::KEY_Hyper_R
+            | keysyms::KEY_ISO_Level3_Shift
+    )
 }

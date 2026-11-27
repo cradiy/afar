@@ -320,6 +320,69 @@ fn assert_switcher_pixels(
     assert!(!draw(&server, &output).1);
 }
 
+#[test]
+fn snap_assist_and_divider_render_real_pixels_without_idle_damage() {
+    use crate::wayland::{DividerAxis, SnapAssistView, SnapDivider, SnapDividerView};
+
+    let mut canvas = Canvas::new((600, 400), (0, 0), 1.0);
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            size: (600, 400).into(),
+            location: (0, 0).into(),
+            scale: 1.0,
+            transform: Transform::Normal,
+            refresh_millihertz: 60_000,
+        },
+    );
+    let output = server.output_identity().unwrap();
+    let mut app = TestClient::connect(&mut server);
+    let snapped = Native::new(&app);
+    let candidate = Native::new(&app);
+    let red_buffer = solid(&app, (300, 400), RED);
+    let green_buffer = solid(&app, (160, 120), GREEN);
+    snapped.top.set_title("Snapped".into());
+    candidate.top.set_title("Candidate".into());
+    snapped.map(&mut app, &mut server, &red_buffer);
+    candidate.map(&mut app, &mut server, &green_buffer);
+    let snapped_id = snapped.id(&server, &app);
+    let candidate_id = candidate.id(&server, &app);
+    assert!(server.place_window(&snapped_id, (0, 0).into()));
+    assert!(server.place_window(&candidate_id, (2400, 0).into()));
+    let candidate_mapping = server.window(&candidate_id).unwrap().mapping().unwrap();
+
+    let (baseline, _, _) = canvas.render_on(&server, Some(&output));
+    assert!(!baseline.contains(&GREEN));
+
+    assert!(server.set_snap_assist(Some(SnapAssistView {
+        output: output.clone(),
+        slot: Rectangle::new((300, 0).into(), (300, 400).into()),
+        candidates: vec![candidate_mapping],
+        selected: 0,
+    })));
+    let (assist_pixels, changed, _) = canvas.render_on(&server, Some(&output));
+    assert!(changed && assist_pixels.contains(&GREEN));
+    assert!(!canvas.render_on(&server, Some(&output)).1);
+
+    assert!(server.set_snap_assist(None));
+    assert!(server.set_snap_dividers(vec![SnapDividerView {
+        output: output.clone(),
+        dividers: vec![SnapDivider {
+            hit: Rectangle::new((295, 0).into(), (10, 400).into()),
+            axis: DividerAxis::Vertical,
+            windows: vec![snapped_id],
+        }],
+    }]));
+    server.pointer_motion(
+        (300.0, 200.0).into(),
+        smithay::backend::input::InputTime::now(),
+    );
+    let (divider_pixels, changed, _) = canvas.render_on(&server, Some(&output));
+    assert!(changed && divider_pixels != baseline);
+    assert!(!canvas.render_on(&server, Some(&output)).1);
+}
+
 pub(super) struct Canvas {
     renderer: PixmanRenderer,
     image: Image<'static, 'static>,

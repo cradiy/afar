@@ -288,7 +288,12 @@ impl DesktopPolicy {
 
     pub fn reconcile_windows(&mut self, server: &mut WaylandServer, active: bool) {
         self.switching.reconcile(server, &self.shortcuts);
-        self.snap.refresh(server, &self.shortcuts);
+        self.snap.refresh(
+            server,
+            &self.shortcuts,
+            self.switching.recent_order(),
+            self.switching.is_active(),
+        );
         self.initial_rules.observe(server, &self.settings.borrow());
         if server.outputs().len() == 0 {
             self.bounds.clear();
@@ -471,6 +476,12 @@ impl DesktopPolicy {
         }
         self.reveal_focus(server);
         self.switching.refresh(server, &self.shortcuts);
+        self.snap.refresh(
+            server,
+            &self.shortcuts,
+            self.switching.recent_order(),
+            self.switching.is_active(),
+        );
     }
 
     pub fn recover_windows(&mut self, server: &mut WaylandServer) {
@@ -573,7 +584,13 @@ impl DesktopPolicy {
             let window = server.window(&drop.window).unwrap();
             if window.tiled_geometry().is_some() {
                 self.tile_drop = Some(drop);
-            } else if !self.snap.drop(server, &drop, &pointer) {
+            } else if !self.snap.drop(
+                server,
+                &drop,
+                &pointer,
+                &self.shortcuts,
+                self.switching.recent_order(),
+            ) {
                 self.maximize_floating_drop(server, drop);
             }
             true
@@ -722,8 +739,15 @@ impl DesktopPolicy {
 
     pub fn dispatch_shortcuts(&mut self, server: &mut WaylandServer) -> io::Result<bool> {
         let mut changed = self.finish_pointer_move(server);
-        changed |= self.snap.refresh(server, &self.shortcuts);
-        changed |= self.snap.press(server, &self.shortcuts);
+        changed |= self.snap.refresh(
+            server,
+            &self.shortcuts,
+            self.switching.recent_order(),
+            self.switching.is_active(),
+        );
+        changed |= self
+            .snap
+            .press(server, &self.shortcuts, self.switching.recent_order());
         changed |= self.switching.refresh(server, &self.shortcuts);
         changed |= self.update_layout_resize(server);
         changed |= self.apply_configuration(server)?;
@@ -774,7 +798,18 @@ impl DesktopPolicy {
                     continue;
                 }
                 commands::Invocation::Snap(key) => {
-                    changed |= self.snap.key(server, key, &self.shortcuts);
+                    changed |=
+                        self.snap
+                            .key(server, key, &self.shortcuts, self.switching.recent_order());
+                    continue;
+                }
+                commands::Invocation::SnapAssist(key) => {
+                    changed |= self.snap.assist_key(
+                        server,
+                        key,
+                        &self.shortcuts,
+                        self.switching.recent_order(),
+                    );
                     continue;
                 }
                 commands::Invocation::Cycle { origin, previous } => {
@@ -935,6 +970,12 @@ impl DesktopPolicy {
         }
         changed |= self.update_layout_resize(server);
         changed |= self.switching.refresh(server, &self.shortcuts);
+        changed |= self.snap.refresh(
+            server,
+            &self.shortcuts,
+            self.switching.recent_order(),
+            self.switching.is_active(),
+        );
         changed |= self.apply_configuration(server)?;
         changed |= self.reveal_focus(server);
         let panned = self.layout.update_edge_scroll(
@@ -1022,6 +1063,8 @@ fn pointer_press(
 ) -> bool {
     if server.window_switcher_press(button)
         || server.snap_picker_press(button)
+        || server.snap_assist_press(button)
+        || server.begin_snap_divider_press(button, time)
         || server.window_tab_press(button)
     {
         return true;

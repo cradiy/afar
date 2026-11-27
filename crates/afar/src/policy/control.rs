@@ -304,9 +304,13 @@ impl DesktopPolicy {
                         || window.has_floating_override())
             })
         {
-            let result = self
-                .snap
-                .keyboard_snap(server, target, direction, &mut self.recovery);
+            let result = self.snap.keyboard_snap(
+                server,
+                target,
+                direction,
+                &mut self.recovery,
+                &self.shortcuts,
+            );
             log::info!(target: "afar::layout", "Floating snap operation target={target:?} direction={direction:?} result={result:?}");
             return result;
         }

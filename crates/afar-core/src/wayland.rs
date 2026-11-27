@@ -97,7 +97,10 @@ mod snap_picker;
 mod source;
 mod suspension;
 mod switcher;
-pub use snap_picker::{EdgeSnapView, SnapCell, SnapPickerView};
+pub use snap_picker::{
+    DividerAxis, EdgeSnapView, SnapAssistView, SnapCell, SnapDivider, SnapDividerDrag,
+    SnapDividerView, SnapPickerView,
+};
 mod syncobj;
 mod tablet;
 mod tabs;
