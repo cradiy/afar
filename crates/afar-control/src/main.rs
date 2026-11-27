@@ -70,6 +70,13 @@ enum AgentKeyStateArg {
     Released,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum AgentScrollSourceArg {
+    Wheel,
+    Finger,
+    Continuous,
+}
+
 #[derive(Subcommand)]
 enum AgentCommand {
     Create {
@@ -134,6 +141,32 @@ enum AgentCommand {
         keycode: u32,
         #[arg(long, value_enum, default_value_t = AgentKeyStateArg::Pressed)]
         state: AgentKeyStateArg,
+    },
+    Type {
+        #[arg(long)]
+        space: String,
+        #[arg(long)]
+        text: String,
+    },
+    Combo {
+        #[arg(long)]
+        space: String,
+        #[arg(long)]
+        keys: String,
+    },
+    Scroll {
+        #[arg(long)]
+        space: String,
+        #[arg(long, allow_hyphen_values = true, requires = "y")]
+        x: Option<f64>,
+        #[arg(long, allow_hyphen_values = true, requires = "x")]
+        y: Option<f64>,
+        #[arg(long, allow_hyphen_values = true, default_value_t = 0.0)]
+        dx: f64,
+        #[arg(long, allow_hyphen_values = true, default_value_t = 0.0)]
+        dy: f64,
+        #[arg(long, value_enum, default_value_t = AgentScrollSourceArg::Wheel)]
+        source: AgentScrollSourceArg,
     },
     Focus {
         #[arg(long)]
@@ -408,6 +441,55 @@ fn run_agent(
                 },
             }),
         )?,
+        AgentCommand::Type { space, text } => client.call(
+            "agent.input",
+            afar_control::json!({
+                "space": space,
+                "event": { "type": "text", "text": text },
+            }),
+        )?,
+        AgentCommand::Combo { space, keys } => {
+            let parts: Vec<&str> = keys.split('+').collect();
+            client.call(
+                "agent.input",
+                afar_control::json!({
+                    "space": space,
+                    "event": { "type": "key_combo", "keys": parts },
+                }),
+            )?
+        }
+        AgentCommand::Scroll {
+            space,
+            x,
+            y,
+            dx,
+            dy,
+            source,
+        } => {
+            let mut event = serde_json::Map::new();
+            event.insert("type".into(), afar_control::json!("pointer_scroll"));
+            if let (Some(x), Some(y)) = (x, y) {
+                event.insert("x".into(), afar_control::json!(x));
+                event.insert("y".into(), afar_control::json!(y));
+            }
+            event.insert("dx".into(), afar_control::json!(dx));
+            event.insert("dy".into(), afar_control::json!(dy));
+            event.insert(
+                "source".into(),
+                afar_control::json!(match source {
+                    AgentScrollSourceArg::Wheel => "wheel",
+                    AgentScrollSourceArg::Finger => "finger",
+                    AgentScrollSourceArg::Continuous => "continuous",
+                }),
+            );
+            client.call(
+                "agent.input",
+                afar_control::json!({
+                    "space": space,
+                    "event": serde_json::Value::Object(event),
+                }),
+            )?
+        }
         AgentCommand::Focus { space, window } => client.call(
             "agent.input",
             afar_control::json!({
@@ -572,5 +654,50 @@ mod tests {
                 ..
             }
         ));
+
+        let typed = Arguments::try_parse_from([
+            "afar-ctl", "agent", "type", "--space", "s2", "--text", "hello",
+        ])
+        .unwrap();
+        assert!(matches!(
+            typed.command,
+            Command::Agent {
+                operation: AgentCommand::Type { .. }
+            }
+        ));
+
+        let combo = Arguments::try_parse_from([
+            "afar-ctl", "agent", "combo", "--space", "s2", "--keys", "Ctrl+Shift+t",
+        ])
+        .unwrap();
+        assert!(matches!(
+            combo.command,
+            Command::Agent {
+                operation: AgentCommand::Combo { .. }
+            }
+        ));
+
+        let scroll = Arguments::try_parse_from([
+            "afar-ctl", "agent", "scroll", "--space", "s2", "--x", "10", "--y", "20", "--dy",
+            "-15", "--source", "finger",
+        ])
+        .unwrap();
+        assert!(matches!(
+            scroll.command,
+            Command::Agent {
+                operation: AgentCommand::Scroll {
+                    x: Some(_),
+                    y: Some(_),
+                    source: AgentScrollSourceArg::Finger,
+                    ..
+                }
+            }
+        ));
+        assert!(
+            Arguments::try_parse_from([
+                "afar-ctl", "agent", "scroll", "--space", "s2", "--x", "10", "--dy", "1",
+            ])
+            .is_err()
+        );
     }
 }

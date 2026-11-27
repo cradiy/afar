@@ -1168,7 +1168,7 @@ fn agent_spawn_params(
 
 fn agent_input(server: &mut WaylandServer, request: &Request) -> Reply {
     use smithay::{
-        backend::input::{ButtonState, InputTime, KeyState},
+        backend::input::{AxisSource, ButtonState, InputTime, KeyState},
         input::keyboard::Keycode,
     };
     let invalid = |msg: &str| Failure::new("invalid_params", msg);
@@ -1287,6 +1287,120 @@ fn agent_input(server: &mut WaylandServer, request: &Request) -> Reply {
             };
             server.agent_space_focus_window(space, target.as_ref())
         }
+        "text" => {
+            if event.len() != 2 {
+                return Err(invalid("text expects type and text"));
+            }
+            let text = event
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && s.len() <= 4096 && !s.contains('\0'))
+                .ok_or_else(|| {
+                    invalid("text must be a non-empty string (<= 4096 bytes) without NUL")
+                })?;
+            match server.agent_space_commit_text(space, text, time) {
+                Ok(applied) => applied,
+                Err(afar_core::wayland::OperationError::BlockedTarget) => {
+                    return Err(Failure::new(
+                        "no_focused_window",
+                        "Agent space has no focused window",
+                    ));
+                }
+                Err(afar_core::wayland::OperationError::Unsupported) => {
+                    return Err(Failure::new(
+                        "unsupported_operation",
+                        "Text contains characters requiring an active text-input-v3 target",
+                    ));
+                }
+                Err(afar_core::wayland::OperationError::Locked) => {
+                    return Err(Failure::new("locked", "Session is locked"));
+                }
+                Err(afar_core::wayland::OperationError::Inactive) => {
+                    return Err(Failure::new("inactive", "Input is inactive"));
+                }
+                Err(afar_core::wayland::OperationError::StaleTarget) => {
+                    return Err(Failure::new("not_found", "Agent space not found"));
+                }
+                Err(
+                    error @ (afar_core::wayland::OperationError::NoOutput
+                    | afar_core::wayland::OperationError::Busy
+                    | afar_core::wayland::OperationError::Failed),
+                ) => {
+                    return Err(Failure::new("internal_error", error.to_string()));
+                }
+            }
+        }
+        "key_combo" => {
+            if event.len() != 2 {
+                return Err(invalid("key_combo expects type and keys"));
+            }
+            let raw_keys = event
+                .get("keys")
+                .and_then(Value::as_array)
+                .filter(|keys| !keys.is_empty() && keys.len() <= 8)
+                .ok_or_else(|| invalid("keys must be an array of 1 to 8 key names"))?;
+            let mut codes = Vec::with_capacity(raw_keys.len());
+            for entry in raw_keys {
+                let name = entry
+                    .as_str()
+                    .ok_or_else(|| invalid("keys entries must be strings"))?;
+                let code = parse_named_evdev_key(name)?;
+                if codes.contains(&code) {
+                    return Err(invalid("keys must not contain duplicate entries"));
+                }
+                codes.push(code);
+            }
+            server.agent_space_key_combo(space, &codes, time)
+        }
+        "pointer_scroll" => {
+            for key in event.keys() {
+                if !matches!(key.as_str(), "type" | "x" | "y" | "dx" | "dy" | "source") {
+                    return Err(invalid("Unknown field in pointer_scroll"));
+                }
+            }
+            let pos = match (event.get("x"), event.get("y")) {
+                (None, None) => None,
+                (Some(vx), Some(vy)) => {
+                    let x = vx
+                        .as_f64()
+                        .filter(|v| v.is_finite())
+                        .ok_or_else(|| invalid("x must be finite"))?;
+                    let y = vy
+                        .as_f64()
+                        .filter(|v| v.is_finite())
+                        .ok_or_else(|| invalid("y must be finite"))?;
+                    Some((x, y).into())
+                }
+                _ => return Err(invalid("x and y must both be present or both omitted")),
+            };
+            let dx = match event.get("dx") {
+                None => 0.0,
+                Some(v) => v
+                    .as_f64()
+                    .filter(|n| n.is_finite())
+                    .ok_or_else(|| invalid("dx must be finite"))?,
+            };
+            let dy = match event.get("dy") {
+                None => 0.0,
+                Some(v) => v
+                    .as_f64()
+                    .filter(|n| n.is_finite())
+                    .ok_or_else(|| invalid("dy must be finite"))?,
+            };
+            if dx == 0.0 && dy == 0.0 {
+                return Err(invalid("At least one of dx or dy must be non-zero"));
+            }
+            let source = match event.get("source") {
+                None => AxisSource::Wheel,
+                Some(v) => match v.as_str() {
+                    Some("wheel") => AxisSource::Wheel,
+                    Some("finger") => AxisSource::Finger,
+                    Some("continuous") => AxisSource::Continuous,
+                    _ => return Err(invalid("source must be wheel, finger, or continuous")),
+                },
+            };
+            server.agent_space_pointer_scroll(space, pos, dx, dy, source, time)
+        }
         _ => return Err(invalid("Unknown agent.input event.type")),
     };
     let focused_window = server
@@ -1298,6 +1412,85 @@ fn agent_input(server: &mut WaylandServer, request: &Request) -> Reply {
         "applied": applied,
         "focused_window": focused_window,
     }))
+}
+
+fn parse_named_evdev_key(raw: &str) -> Result<u32, Failure> {
+    let invalid = |msg: &str| Failure::new("invalid_params", msg);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(invalid("Key name must not be empty"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(code_str) = lower.strip_prefix("evdev:") {
+        let code: u32 = code_str
+            .parse()
+            .map_err(|_| invalid("Invalid evdev:<u32> key code"))?;
+        code.checked_add(8)
+            .ok_or_else(|| invalid("evdev key code overflows XKB offset"))?;
+        return Ok(code);
+    }
+    const LETTERS: [u32; 26] = [
+        30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17,
+        45, 21, 44,
+    ];
+    let code = match lower.as_str() {
+        "ctrl" | "control" | "lctrl" | "leftctrl" | "control_l" => 29,
+        "rctrl" | "rightctrl" | "control_r" => 97,
+        "shift" | "lshift" | "leftshift" | "shift_l" => 42,
+        "rshift" | "rightshift" | "shift_r" => 54,
+        "alt" | "lalt" | "leftalt" | "alt_l" => 56,
+        "ralt" | "rightalt" | "alt_r" | "altgr" => 100,
+        "super" | "meta" | "lsuper" | "leftsuper" | "super_l" => 125,
+        "rsuper" | "rightsuper" | "super_r" => 126,
+        "esc" | "escape" => 1,
+        "enter" | "return" => 28,
+        "tab" => 15,
+        "space" => 57,
+        "backspace" => 14,
+        "delete" | "del" => 111,
+        "insert" | "ins" => 110,
+        "home" => 102,
+        "end" => 107,
+        "pageup" | "page_up" | "pgup" => 104,
+        "pagedown" | "page_down" | "pgdn" => 109,
+        "up" => 103,
+        "down" => 108,
+        "left" => 105,
+        "right" => 106,
+        "capslock" | "caps_lock" => 58,
+        "printscreen" | "print_screen" | "sysrq" => 99,
+        "f1" => 59,
+        "f2" => 60,
+        "f3" => 61,
+        "f4" => 62,
+        "f5" => 63,
+        "f6" => 64,
+        "f7" => 65,
+        "f8" => 66,
+        "f9" => 67,
+        "f10" => 68,
+        "f11" => 87,
+        "f12" => 88,
+        "-" | "minus" => 12,
+        "=" | "equal" => 13,
+        "[" | "leftbrace" => 26,
+        "]" | "rightbrace" => 27,
+        ";" | "semicolon" => 39,
+        "'" | "apostrophe" => 40,
+        "`" | "grave" => 41,
+        "\\" | "backslash" => 43,
+        "," | "comma" => 51,
+        "." | "dot" | "period" => 52,
+        "/" | "slash" => 53,
+        s if s.len() == 1 => match s.as_bytes()[0] {
+            b @ b'a'..=b'z' => LETTERS[(b - b'a') as usize],
+            b @ b'1'..=b'9' => u32::from(b - b'1') + 2,
+            b'0' => 11,
+            _ => return Err(invalid("Unknown key name in key_combo")),
+        },
+        _ => return Err(invalid("Unknown key name in key_combo")),
+    };
+    Ok(code)
 }
 
 fn agent_screenshot(server: &mut WaylandServer, request: &Request) -> Reply {

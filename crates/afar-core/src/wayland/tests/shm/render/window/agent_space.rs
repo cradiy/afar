@@ -10,15 +10,16 @@ use std::{
     time::Duration,
 };
 
-use smithay::backend::input::{ButtonState, InputTime, KeyState};
+use smithay::backend::input::{AxisSource, ButtonState, InputTime, KeyState};
 use smithay::input::keyboard::Keycode;
 use wayland_client::{
     Connection, Dispatch, QueueHandle, event_created_child,
     protocol::{
-        wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_output,
-        wl_registry, wl_seat,
+        wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_keyboard,
+        wl_output, wl_pointer, wl_registry, wl_seat,
     },
 };
+use wayland_protocols::wp::text_input::zv3::client::{zwp_text_input_manager_v3, zwp_text_input_v3};
 
 use super::scene::{Canvas, solid};
 use super::*;
@@ -793,4 +794,273 @@ fn agent_space_lifetime_owner_disconnect_and_idle_timeout_with_view_protection()
     assert_eq!(retired, vec![idle_space]);
     assert!(server.space(idle_space).is_none());
     assert!(!sock.exists());
+}
+
+#[derive(Default)]
+struct AgentTextInputMgrSlot {
+    seat: Mutex<Option<wl_seat::WlSeat>>,
+    mgr: Mutex<Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>>,
+}
+type AgentTextInputMgrBind = Arc<AgentTextInputMgrSlot>;
+
+impl Dispatch<wl_registry::WlRegistry, AgentTextInputMgrBind> for Probe {
+    fn event(
+        _: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        slot: &AgentTextInputMgrBind,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            if interface == "wl_seat" {
+                *slot.seat.lock().unwrap() = Some(registry.bind(name, version.min(9), qh, ()));
+            } else if interface == "zwp_text_input_manager_v3" {
+                *slot.mgr.lock().unwrap() = Some(registry.bind(name, version.min(1), qh, ()));
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum AgentTextEvent {
+    Enter(u32),
+    Leave(u32),
+    Commit(Option<String>),
+    Done(u32),
+}
+
+#[derive(Default)]
+struct AgentTextInputEvents(Mutex<Vec<AgentTextEvent>>);
+type AgentTextInputLog = Arc<AgentTextInputEvents>;
+
+impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, AgentTextInputLog> for Probe {
+    fn event(
+        _: &mut Self,
+        _: &zwp_text_input_v3::ZwpTextInputV3,
+        event: zwp_text_input_v3::Event,
+        log: &AgentTextInputLog,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_text_input_v3::Event::Enter { surface } => log
+                .0
+                .lock()
+                .unwrap()
+                .push(AgentTextEvent::Enter(surface.id().protocol_id())),
+            zwp_text_input_v3::Event::Leave { surface } => log
+                .0
+                .lock()
+                .unwrap()
+                .push(AgentTextEvent::Leave(surface.id().protocol_id())),
+            zwp_text_input_v3::Event::CommitString { text } => log
+                .0
+                .lock()
+                .unwrap()
+                .push(AgentTextEvent::Commit(text)),
+            zwp_text_input_v3::Event::Done { serial } => {
+                log.0.lock().unwrap().push(AgentTextEvent::Done(serial))
+            }
+            _ => {}
+        }
+    }
+}
+
+fn bind_text_input_manager(
+    client: &mut TestClient,
+    server: &mut WaylandServer,
+) -> (
+    wl_seat::WlSeat,
+    zwp_text_input_manager_v3::ZwpTextInputManagerV3,
+) {
+    let slot = AgentTextInputMgrBind::default();
+    let _reg = client
+        .connection
+        .display()
+        .get_registry(&client.queue.handle(), slot.clone());
+    client.sync(server);
+    let seat = slot.seat.lock().unwrap().take().unwrap();
+    let mgr = slot.mgr.lock().unwrap().take().unwrap();
+    (seat, mgr)
+}
+
+#[test]
+fn agent_space_text_input_key_combo_and_pointer_scroll_stay_isolated_from_desktop() {
+    use crate::wayland::{OperationError, agent_space::ascii_to_evdev};
+
+    // Printable ASCII 0x20..=0x7e plus \n and \t map cleanly; non-ASCII returns None.
+    for code in 0x20u8..=0x7e {
+        assert!(ascii_to_evdev(code as char).is_some(), "missing ASCII {code}");
+    }
+    assert!(ascii_to_evdev('\n').is_some());
+    assert!(ascii_to_evdev('\t').is_some());
+    assert!(ascii_to_evdev('你').is_none());
+    assert!(ascii_to_evdev('\0').is_none());
+
+    let mut server = setup_server();
+    let agent = server.create_agent_space_with_output("agent-input", (160, 120).into(), 1.0);
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("agent-input.sock");
+    server.bind_agent_space_socket(agent, sock.clone()).unwrap();
+
+    // Desktop client window + seat listeners stay untouched.
+    let mut desktop = TestClient::connect(&mut server);
+    let (d_kbd, d_kbd_events) = keyboard::bind(&mut desktop, &mut server);
+    let (d_ptr, d_ptr_events) = pointer::bind(&mut desktop, &mut server);
+    let (d_seat, d_ti_mgr) = bind_text_input_manager(&mut desktop, &mut server);
+    let d_ti_log = AgentTextInputLog::default();
+    let _d_ti = d_ti_mgr.get_text_input(&d_seat, &desktop.queue.handle(), d_ti_log.clone());
+    let d_win = Native::new(&desktop);
+    let d_buf = solid(&desktop, (40, 40), 0xffff0000);
+    d_win.map(&mut desktop, &mut server, &d_buf);
+    let d_id = d_win.id(&server, &desktop);
+    assert!(server.place_window(&d_id, (0, 0).into()));
+    assert!(server.set_keyboard_focus(Some(&d_id)));
+    desktop.sync(&mut server);
+    let _ = keyboard::take(&d_kbd_events);
+    let _ = pointer::take(&d_ptr_events);
+    d_ti_log.0.lock().unwrap().clear();
+
+    // Agent Space client window + pointer/keyboard/text-input.
+    let mut agent_client = connect_agent_socket(&mut server, &sock);
+    let (a_kbd, a_kbd_events) = keyboard::bind(&mut agent_client, &mut server);
+    let (a_ptr, a_ptr_events) = pointer::bind(&mut agent_client, &mut server);
+    let (a_seat, a_ti_mgr) = bind_text_input_manager(&mut agent_client, &mut server);
+    let a_ti_log = AgentTextInputLog::default();
+    let a_ti = a_ti_mgr.get_text_input(&a_seat, &agent_client.queue.handle(), a_ti_log.clone());
+    let a_win = Native::new(&agent_client);
+    let a_buf = solid(&agent_client, (80, 80), 0xff00ff00);
+    a_win.map(&mut agent_client, &mut server, &a_buf);
+    let a_id = a_win.id(&server, &agent_client);
+    assert!(server.place_window(&a_id, (0, 0).into()));
+    agent_client.sync(&mut server);
+
+    // 1. Text before focus fails with BlockedTarget.
+    assert_eq!(
+        server.agent_space_commit_text(agent, "hello", InputTime::from_millis(1)),
+        Err(OperationError::BlockedTarget)
+    );
+
+    // Focus agent window and enable text-input-v3.
+    assert!(server.agent_space_focus_window(agent, Some(&a_id)));
+    agent_client.sync(&mut server);
+    a_ti.enable();
+    a_ti.commit();
+    agent_client.sync(&mut server);
+    a_ti_log.0.lock().unwrap().clear();
+    let _ = keyboard::take(&a_kbd_events);
+
+    // 2. Active text-input-v3 delivers full UTF-8 string directly via CommitString + Done.
+    assert_eq!(
+        server.agent_space_commit_text(agent, "你好 Afar\n", InputTime::from_millis(2)),
+        Ok(true)
+    );
+    agent_client.sync(&mut server);
+    desktop.sync(&mut server);
+    let ti_events = std::mem::take(&mut *a_ti_log.0.lock().unwrap());
+    assert!(ti_events.iter().any(|e| matches!(
+        e,
+        AgentTextEvent::Commit(Some(text)) if text == "你好 Afar\n"
+    )));
+    assert!(ti_events.iter().any(|e| matches!(e, AgentTextEvent::Done(_))));
+    assert!(d_ti_log.0.lock().unwrap().is_empty());
+
+    // 3. Disabling text-input falls back to US-QWERTY keystrokes; non-ASCII yields Unsupported without partial keys.
+    a_ti.disable();
+    a_ti.commit();
+    agent_client.sync(&mut server);
+    let _ = keyboard::take(&a_kbd_events);
+
+    assert_eq!(
+        server.agent_space_commit_text(agent, "你", InputTime::from_millis(3)),
+        Err(OperationError::Unsupported)
+    );
+    agent_client.sync(&mut server);
+    assert!(keyboard::take(&a_kbd_events).is_empty());
+
+    assert_eq!(
+        server.agent_space_commit_text(agent, "Hi!", InputTime::from_millis(4)),
+        Ok(true)
+    );
+    agent_client.sync(&mut server);
+    let typed_keys: Vec<(u32, wl_keyboard::KeyState)> = keyboard::take(&a_kbd_events)
+        .into_iter()
+        .filter_map(|e| match e {
+            keyboard::Event::Key(code, state, _, _) => Some((code, state)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        typed_keys,
+        vec![
+            (42, wl_keyboard::KeyState::Pressed),
+            (35, wl_keyboard::KeyState::Pressed),
+            (35, wl_keyboard::KeyState::Released),
+            (42, wl_keyboard::KeyState::Released),
+            (23, wl_keyboard::KeyState::Pressed),
+            (23, wl_keyboard::KeyState::Released),
+            (42, wl_keyboard::KeyState::Pressed),
+            (2, wl_keyboard::KeyState::Pressed),
+            (2, wl_keyboard::KeyState::Released),
+            (42, wl_keyboard::KeyState::Released),
+        ]
+    );
+
+    // 4. key_combo presses sequentially and releases in reverse order.
+    assert!(server.agent_space_key_combo(agent, &[29, 42, 20], InputTime::from_millis(5)));
+    agent_client.sync(&mut server);
+    let combo_keys: Vec<(u32, wl_keyboard::KeyState)> = keyboard::take(&a_kbd_events)
+        .into_iter()
+        .filter_map(|e| match e {
+            keyboard::Event::Key(code, state, _, _) => Some((code, state)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        combo_keys,
+        vec![
+            (29, wl_keyboard::KeyState::Pressed),
+            (42, wl_keyboard::KeyState::Pressed),
+            (20, wl_keyboard::KeyState::Pressed),
+            (20, wl_keyboard::KeyState::Released),
+            (42, wl_keyboard::KeyState::Released),
+            (29, wl_keyboard::KeyState::Released),
+        ]
+    );
+
+    // 5. pointer_scroll moves and sends vertical axis + v120 frame on Wheel.
+    assert!(server.agent_space_pointer_scroll(
+        agent,
+        Some((20.0, 20.0).into()),
+        0.0,
+        -15.0,
+        AxisSource::Wheel,
+        InputTime::from_millis(6),
+    ));
+    agent_client.sync(&mut server);
+    desktop.sync(&mut server);
+    let scroll_events = pointer::take(&a_ptr_events);
+    assert!(scroll_events.iter().any(|e| matches!(
+        e,
+        pointer::Event::Axis(wl_pointer::Axis::VerticalScroll, v) if (*v - -15.0).abs() < 1e-6
+    )));
+    assert!(scroll_events
+        .iter()
+        .any(|e| matches!(e, pointer::Event::V120(wl_pointer::Axis::VerticalScroll, -120))));
+    assert!(
+        scroll_events
+            .iter()
+            .any(|e| matches!(e, pointer::Event::Source(wl_pointer::AxisSource::Wheel)))
+    );
+
+    // Desktop keyboard & pointer saw none of the Agent Space events.
+    assert!(keyboard::take(&d_kbd_events).is_empty());
+    assert!(pointer::take(&d_ptr_events).is_empty());
+    drop((d_kbd, d_ptr, a_kbd, a_ptr));
 }

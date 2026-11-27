@@ -9,7 +9,7 @@ use std::{
 use smithay::{
     backend::{
         allocator::Fourcc,
-        input::{ButtonState, InputTime, KeyState},
+        input::{Axis, AxisSource, ButtonState, InputTime, KeyState},
         renderer::{
             Bind, Color32F, ExportMem, Offscreen, element::Id, pixman::PixmanRenderer,
             utils::CommitCounter,
@@ -18,7 +18,7 @@ use smithay::{
     input::{
         Seat, SeatState,
         keyboard::{FilterResult, KeyboardHandle, Keycode, XkbConfig},
-        pointer::{ButtonEvent, MotionEvent, PointerHandle},
+        pointer::{AxisFrame, ButtonEvent, MotionEvent, PointerHandle},
     },
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel, WeakOutput},
     reexports::{
@@ -33,6 +33,7 @@ use smithay::{
         compositor::{SurfaceAttributes, TraversalAction, with_surface_tree_downward},
         output::OutputGlobal,
         selection::{data_device::set_data_device_focus, primary_selection::set_primary_focus},
+        text_input::TextInputSeat,
     },
 };
 
@@ -250,6 +251,7 @@ impl AgentSpaces {
         let keyboard = seat
             .add_keyboard(XkbConfig::default(), repeat.1, repeat.0)
             .expect("default keyboard layout initializes agent seat");
+        seat.text_input().set_compositor_input_method(true);
         self.runtimes.insert(
             space,
             AgentRuntime {
@@ -738,6 +740,9 @@ impl WaylandServer {
         let display = self.state.data_device.display.clone();
         set_data_device_focus::<State>(&display, &runtime.seat, None);
         set_primary_focus::<State>(&display, &runtime.seat, None);
+        let text_input = runtime.seat.text_input();
+        text_input.leave();
+        text_input.set_focus(None);
         runtime
             .keyboard
             .set_focus(&mut self.state, None, SERIAL_COUNTER.next_serial());
@@ -859,7 +864,13 @@ impl WaylandServer {
             runtime.input_serials.focus(surface.as_ref());
             runtime.focused_window = target_id;
         }
-        keyboard.set_focus(&mut self.state, surface, SERIAL_COUNTER.next_serial());
+        keyboard.set_focus(&mut self.state, surface.clone(), SERIAL_COUNTER.next_serial());
+        let text_input = seat.text_input();
+        text_input.leave();
+        text_input.set_focus(surface.clone());
+        if surface.is_some() {
+            text_input.enter();
+        }
         self.state.agent_spaces.touch(space);
         self.state.output_update = true;
         true
@@ -1314,5 +1325,194 @@ impl WaylandServer {
             );
         }
         sent
+    }
+
+    pub fn agent_space_commit_text(
+        &mut self,
+        space: SpaceId,
+        text: &str,
+        time: InputTime,
+    ) -> Result<bool, OperationError> {
+        if text.is_empty() || text.len() > 4096 || text.contains('\0') {
+            return Err(OperationError::Unsupported);
+        }
+        if !self.input_active() || self.session_locked() {
+            return Ok(false);
+        }
+        let Some(runtime) = self.state.agent_spaces.runtimes.get(&space) else {
+            return Err(OperationError::StaleTarget);
+        };
+        let Some(_surface) = runtime.keyboard.current_focus().filter(|s| s.is_alive()) else {
+            return Err(OperationError::BlockedTarget);
+        };
+        let seat = runtime.seat.clone();
+        let text_input = seat.text_input();
+        let mut committed = false;
+        text_input.with_active_text_input(|ti, _| {
+            ti.commit_string(Some(text.to_owned()));
+            committed = true;
+        });
+        if committed {
+            text_input.done(false);
+            self.state.agent_spaces.touch(space);
+            if self
+                .state
+                .agent_spaces
+                .view
+                .is_some_and(|view| view.space == space)
+            {
+                self.state.output_update = true;
+            }
+            return Ok(true);
+        }
+
+        // Validate every character up front so unsupported non-ASCII text produces no partial input.
+        let mut keystrokes = Vec::with_capacity(text.len());
+        for ch in text.chars() {
+            let Some(pair) = ascii_to_evdev(ch) else {
+                return Err(OperationError::Unsupported);
+            };
+            keystrokes.push(pair);
+        }
+        const SHIFT_KEYCODE: u32 = 42 + 8;
+        for (evdev, shift) in keystrokes {
+            if shift {
+                self.agent_space_keyboard_key(
+                    space,
+                    Keycode::new(SHIFT_KEYCODE),
+                    KeyState::Pressed,
+                    time,
+                );
+            }
+            let code = Keycode::new(evdev + 8);
+            self.agent_space_keyboard_key(space, code, KeyState::Pressed, time);
+            self.agent_space_keyboard_key(space, code, KeyState::Released, time);
+            if shift {
+                self.agent_space_keyboard_key(
+                    space,
+                    Keycode::new(SHIFT_KEYCODE),
+                    KeyState::Released,
+                    time,
+                );
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn agent_space_key_combo(
+        &mut self,
+        space: SpaceId,
+        evdev_codes: &[u32],
+        time: InputTime,
+    ) -> bool {
+        if evdev_codes.is_empty() || !self.input_active() || self.session_locked() {
+            return false;
+        }
+        if !self.state.agent_spaces.contains(space) {
+            return false;
+        }
+        for &evdev in evdev_codes {
+            let Some(xkb) = evdev.checked_add(8) else {
+                return false;
+            };
+            if !self.agent_space_keyboard_key(space, Keycode::new(xkb), KeyState::Pressed, time) {
+                return false;
+            }
+        }
+        for &evdev in evdev_codes.iter().rev() {
+            let xkb = evdev + 8;
+            if !self.agent_space_keyboard_key(space, Keycode::new(xkb), KeyState::Released, time) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn agent_space_pointer_scroll(
+        &mut self,
+        space: SpaceId,
+        position: Option<Point<f64, Logical>>,
+        dx: f64,
+        dy: f64,
+        source: AxisSource,
+        time: InputTime,
+    ) -> bool {
+        if !self.input_active()
+            || self.session_locked()
+            || !dx.is_finite()
+            || !dy.is_finite()
+            || (dx == 0.0 && dy == 0.0)
+        {
+            return false;
+        }
+        if let Some(point) = position
+            && !self.agent_space_pointer_motion(space, point, time)
+        {
+            return false;
+        }
+        let mut frame = AxisFrame::new(time).source(source);
+        if dx != 0.0 {
+            frame = frame.value(Axis::Horizontal, dx);
+            if matches!(source, AxisSource::Wheel | AxisSource::WheelTilt) {
+                frame = frame.v120(Axis::Horizontal, (dx * 8.0).round() as i32);
+            }
+        }
+        if dy != 0.0 {
+            frame = frame.value(Axis::Vertical, dy);
+            if matches!(source, AxisSource::Wheel | AxisSource::WheelTilt) {
+                frame = frame.v120(Axis::Vertical, (dy * 8.0).round() as i32);
+            }
+        }
+        self.agent_space_pointer_axis(space, frame)
+    }
+}
+
+/// Maps printable US-QWERTY ASCII plus newline and tab to `(evdev_code, needs_shift)`.
+pub(crate) fn ascii_to_evdev(ch: char) -> Option<(u32, bool)> {
+    const LETTERS: [u32; 26] = [
+        30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17,
+        45, 21, 44,
+    ];
+    match ch {
+        '\n' => Some((28, false)),
+        '\t' => Some((15, false)),
+        ' ' => Some((57, false)),
+        'a'..='z' => Some((LETTERS[(ch as u8 - b'a') as usize], false)),
+        'A'..='Z' => Some((LETTERS[(ch as u8 - b'A') as usize], true)),
+        '1'..='9' => Some((u32::from(ch as u8 - b'1') + 2, false)),
+        '0' => Some((11, false)),
+        '!' => Some((2, true)),
+        '@' => Some((3, true)),
+        '#' => Some((4, true)),
+        '$' => Some((5, true)),
+        '%' => Some((6, true)),
+        '^' => Some((7, true)),
+        '&' => Some((8, true)),
+        '*' => Some((9, true)),
+        '(' => Some((10, true)),
+        ')' => Some((11, true)),
+        '-' => Some((12, false)),
+        '_' => Some((12, true)),
+        '=' => Some((13, false)),
+        '+' => Some((13, true)),
+        '[' => Some((26, false)),
+        '{' => Some((26, true)),
+        ']' => Some((27, false)),
+        '}' => Some((27, true)),
+        ';' => Some((39, false)),
+        ':' => Some((39, true)),
+        '\'' => Some((40, false)),
+        '"' => Some((40, true)),
+        '`' => Some((41, false)),
+        '~' => Some((41, true)),
+        '\\' => Some((43, false)),
+        '|' => Some((43, true)),
+        ',' => Some((51, false)),
+        '<' => Some((51, true)),
+        '.' => Some((52, false)),
+        '>' => Some((52, true)),
+        '/' => Some((53, false)),
+        '?' => Some((53, true)),
+        _ => None,
     }
 }

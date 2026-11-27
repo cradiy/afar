@@ -349,3 +349,213 @@ fn agent_control_lifecycle_view_screenshot_and_space_commands_work_end_to_end() 
     assert!(!std::path::Path::new(&sock_path).exists());
     drop((top, xdg, surface, buf, file));
 }
+
+#[test]
+fn control_agent_input_text_key_combo_and_scroll_validate_and_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let reload =
+        ReloadSource::new(FileSelection::resolve(Some(dir.path().join("config.kdl"))).unwrap())
+            .unwrap();
+    let mut server = WaylandServer::new().unwrap();
+    let mut observations = Observations::new(&mut server, Publisher::new().unwrap());
+    observations.set_agent_socket_dir(dir.path().to_path_buf());
+    let mut policy = DesktopPolicy::new(&mut server, floating_settings()).unwrap();
+    output(&mut server, (200, 120), 1.0);
+
+    let created = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        20,
+        "agent.create",
+        json!({"name": "ergo"}),
+    )
+    .unwrap();
+    let space_handle = created["id"].as_str().unwrap().to_owned();
+    let sock_path = created["socket"].as_str().unwrap().to_owned();
+
+    // Unfocused text input returns no_focused_window.
+    let unfocused = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        20,
+        "agent.input",
+        json!({"space": space_handle, "event": {"type": "text", "text": "hi"}}),
+    )
+    .unwrap_err();
+    assert_eq!(unfocused.code, "no_focused_window");
+
+    // Map an agent client window and focus it.
+    let stream = UnixStream::connect(&sock_path).unwrap();
+    server.dispatch().unwrap();
+    let conn = Connection::from_socket(stream).unwrap();
+    let mut queue: EventQueue<AgentClientProbe> = conn.new_event_queue();
+    let mut probe = AgentClientProbe::default();
+    conn.display().get_registry(&queue.handle(), ());
+    pump_agent_client(&conn, &mut queue, &mut probe, &mut server);
+
+    let surface = probe
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&queue.handle(), ());
+    let xdg = probe
+        .shell
+        .as_ref()
+        .unwrap()
+        .get_xdg_surface(&surface, &queue.handle(), ());
+    let top = xdg.get_toplevel(&queue.handle(), ());
+    surface.commit();
+    pump_agent_client(&conn, &mut queue, &mut probe, &mut server);
+    let serial = *probe.serials.last().unwrap();
+    xdg.ack_configure(serial);
+
+    let file = File::from(
+        rustix::fs::memfd_create(c"agent-ergo-buf", rustix::fs::MemfdFlags::CLOEXEC).unwrap(),
+    );
+    file.set_len(60 * 60 * 4).unwrap();
+    let pixels_raw: Vec<u8> = [0xff0000ff_u32; 60 * 60]
+        .into_iter()
+        .flat_map(u32::to_ne_bytes)
+        .collect();
+    file.write_all_at(&pixels_raw, 0).unwrap();
+    let pool = probe
+        .shm
+        .as_ref()
+        .unwrap()
+        .create_pool(file.as_fd(), 60 * 60 * 4, &queue.handle(), ());
+    let buf = pool.create_buffer(
+        0,
+        60,
+        60,
+        60 * 4,
+        wayland_client::protocol::wl_shm::Format::Xrgb8888,
+        &queue.handle(),
+        (),
+    );
+    pool.destroy();
+    surface.attach(Some(&buf), 0, 0);
+    surface.damage_buffer(0, 0, 60, 60);
+    surface.commit();
+    pump_agent_client(&conn, &mut queue, &mut probe, &mut server);
+    policy.reconcile_windows(&mut server, true);
+    observations.sync(&mut server, &policy, &reload).unwrap();
+
+    let agent_win = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        20,
+        "agent.state",
+        json!({"space": space_handle}),
+    )
+    .unwrap()["windows"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        20,
+        "agent.input",
+        json!({"space": space_handle, "event": {"type": "focus_window", "window": agent_win}}),
+    )
+    .unwrap();
+
+    // ASCII text succeeds via keystroke fallback; non-ASCII without text-input-v3 returns unsupported_operation.
+    let typed = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        20,
+        "agent.input",
+        json!({"space": space_handle, "event": {"type": "text", "text": "ls -la\n"}}),
+    )
+    .unwrap();
+    assert_eq!(typed["applied"], true);
+
+    let unsupported = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        20,
+        "agent.input",
+        json!({"space": space_handle, "event": {"type": "text", "text": "中文"}}),
+    )
+    .unwrap_err();
+    assert_eq!(unsupported.code, "unsupported_operation");
+
+    // Named key_combo succeeds; duplicate key name is rejected with invalid_params.
+    let combo = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        20,
+        "agent.input",
+        json!({"space": space_handle, "event": {"type": "key_combo", "keys": ["Ctrl", "Shift", "t"]}}),
+    )
+    .unwrap();
+    assert_eq!(combo["applied"], true);
+
+    let dup_combo = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        20,
+        "agent.input",
+        json!({"space": space_handle, "event": {"type": "key_combo", "keys": ["Ctrl", "lctrl"]}}),
+    )
+    .unwrap_err();
+    assert_eq!(dup_combo.code, "invalid_params");
+
+    // pointer_scroll succeeds and rejects unpaired x/y or zero deltas.
+    let scroll = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        20,
+        "agent.input",
+        json!({
+            "space": space_handle,
+            "event": {"type": "pointer_scroll", "x": 15.0, "y": 15.0, "dy": -10.0, "source": "wheel"}
+        }),
+    )
+    .unwrap();
+    assert_eq!(scroll["applied"], true);
+
+    let bad_scroll_xy = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        20,
+        "agent.input",
+        json!({"space": space_handle, "event": {"type": "pointer_scroll", "x": 15.0, "dy": -10.0}}),
+    )
+    .unwrap_err();
+    assert_eq!(bad_scroll_xy.code, "invalid_params");
+
+    let bad_scroll_zero = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        20,
+        "agent.input",
+        json!({"space": space_handle, "event": {"type": "pointer_scroll", "dx": 0.0, "dy": 0.0}}),
+    )
+    .unwrap_err();
+    assert_eq!(bad_scroll_zero.code, "invalid_params");
+    drop((top, xdg, surface, buf, file));
+}
