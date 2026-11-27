@@ -9,6 +9,7 @@ use super::*;
 #[derive(Debug, Clone)]
 pub struct Programs {
     texture: GlesTexProgram,
+    genie: GlesTexProgram,
     solid: GlesPixelProgram,
     ring: GlesPixelProgram,
 }
@@ -95,6 +96,18 @@ impl AppearanceRenderer for GlesRenderer {
         let source = |source: &str| source.replace("//_SHAPE_", include_str!("shape.glsl"));
         let texture =
             self.compile_custom_texture_shader(source(include_str!("texture.frag")), &uniforms)?;
+        let genie = self.compile_custom_texture_shader(
+            include_str!("genie.frag"),
+            &[
+                UniformName::new("dst_rect", UniformType::_4f),
+                UniformName::new("genie_y", UniformType::_2f),
+                UniformName::new("genie_x", UniformType::_4f),
+                UniformName::new("genie_params", UniformType::_3f),
+                UniformName::new("uv_span", UniformType::_2f),
+                UniformName::new("uv_min", UniformType::_2f),
+                UniformName::new("uv_max", UniformType::_2f),
+            ],
+        )?;
         let mut uniforms = uniforms.to_vec();
         uniforms.push(UniformName::new("fill_color", UniformType::_4f));
         let solid =
@@ -104,6 +117,7 @@ impl AppearanceRenderer for GlesRenderer {
             self.compile_custom_pixel_shader(source(include_str!("ring.frag")), &uniforms)?;
         let programs = Programs {
             texture,
+            genie,
             solid,
             ring,
         };
@@ -199,6 +213,86 @@ impl AppearanceRenderer for GlesRenderer {
             smithay::utils::Size::from((draw.dst.size.w, draw.dst.size.h)),
             Some(draw.damage),
             1.,
+            &uniforms,
+        )
+    }
+
+    fn draw_genie(
+        frame: &mut Self::Frame<'_, '_>,
+        programs: Option<&Programs>,
+        texture: &Self::TextureId,
+        source_size: smithay::utils::Size<i32, BufferCoord>,
+        spec: super::super::transition::genie::Spec<Physical>,
+        draw: Draw<'_>,
+    ) -> Result<(), Self::Error> {
+        use smithay::backend::renderer::Texture;
+        if draw.alpha <= 0. || draw.dst.is_empty() || source_size.is_empty() {
+            return Ok(());
+        }
+        let Some(programs) = programs else {
+            return frame.render_texture_from_to(
+                texture,
+                draw.src,
+                draw.dst,
+                draw.damage,
+                draw.opaque,
+                Transform::Normal,
+                draw.alpha,
+                None,
+                &[],
+            );
+        };
+        let cap = texture.size();
+        let cap_w = (cap.w as f32).max(1.);
+        let cap_h = (cap.h as f32).max(1.);
+        let span_u = (source_size.w as f32 / cap_w).clamp(0.0001, 1.);
+        let span_v = (source_size.h as f32 / cap_h).clamp(0.0001, 1.);
+        let uv_min = [0.5 / cap_w, 0.5 / cap_h];
+        let uv_max = [
+            ((source_size.w as f32 - 0.5).max(0.5)) / cap_w,
+            ((source_size.h as f32 - 0.5).max(0.5)) / cap_h,
+        ];
+        let uniforms = [
+            Uniform::new(
+                "dst_rect",
+                [
+                    draw.dst.loc.x as f32,
+                    draw.dst.loc.y as f32,
+                    draw.dst.size.w as f32,
+                    draw.dst.size.h as f32,
+                ],
+            ),
+            Uniform::new("genie_y", [spec.y_top as f32, spec.y_bot as f32]),
+            Uniform::new(
+                "genie_x",
+                [
+                    spec.c_trail as f32,
+                    spec.c_lead as f32,
+                    spec.w_trail as f32,
+                    spec.w_lead as f32,
+                ],
+            ),
+            Uniform::new(
+                "genie_params",
+                [
+                    spec.pinch as f32,
+                    spec.stretch as f32,
+                    if spec.bottom_dock { 1. } else { 0. },
+                ],
+            ),
+            Uniform::new("uv_span", [span_u, span_v]),
+            Uniform::new("uv_min", uv_min),
+            Uniform::new("uv_max", uv_max),
+        ];
+        frame.render_texture_from_to(
+            texture,
+            Rectangle::from_size((f64::from(source_size.w), f64::from(source_size.h)).into()),
+            draw.dst,
+            draw.damage,
+            &[],
+            Transform::Normal,
+            draw.alpha,
+            Some(&programs.genie),
             &uniforms,
         )
     }

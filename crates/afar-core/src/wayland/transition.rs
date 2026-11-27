@@ -26,6 +26,7 @@ use super::{
 
 // Closing pictures are optional visual state. Retire oldest pictures under
 // churn rather than retaining unbounded client imports after their windows die.
+pub(in crate::wayland) mod genie;
 pub(super) mod snapshot;
 
 const MAX_CLOSING: usize = 16;
@@ -54,6 +55,17 @@ impl Default for Fade {
 }
 
 impl Fade {
+    pub(super) fn with_state(remaining: f64, velocity: f64) -> Self {
+        let clamped = remaining.clamp(0., 1.);
+        Self {
+            remaining: clamped,
+            velocity,
+            sampled: None,
+            rendered: clamped,
+            revision: Default::default(),
+        }
+    }
+
     pub fn integrate(&mut self, now: Instant, speed: f64) {
         if let Some(previous) = self.sampled.replace(now) {
             let dt = now.duration_since(previous).as_secs_f64();
@@ -76,112 +88,120 @@ impl Fade {
 #[derive(Debug, Default)]
 pub(super) struct Opening {
     pub fade: Fade,
-    restore: Option<RestoreStart>,
+    kind: OpeningKind,
 }
 
-#[derive(Debug)]
-struct RestoreStart {
-    geometry: Rectangle<f64, Logical>,
-    opacity: f32,
-    parabolic: bool,
-    track_dock: bool,
+#[derive(Debug, Default)]
+enum OpeningKind {
+    #[default]
+    PopIn,
+    FromGeometry {
+        geometry: Rectangle<f64, Logical>,
+        opacity: f32,
+    },
+    Genie {
+        dock: Rectangle<f64, Logical>,
+        track_dock: bool,
+    },
 }
 
 impl Opening {
     pub(super) fn from_geometry(geometry: Rectangle<f64, Logical>, opacity: f32) -> Self {
         Self {
             fade: Fade::default(),
-            restore: Some(RestoreStart {
-                geometry,
-                opacity,
-                parabolic: false,
-                track_dock: false,
-            }),
+            kind: OpeningKind::FromGeometry { geometry, opacity },
         }
     }
 
-    pub(super) fn from_dock(geometry: Rectangle<f64, Logical>) -> Self {
+    pub(super) fn from_dock(dock: Rectangle<f64, Logical>) -> Self {
         Self {
             fade: Fade::default(),
-            restore: Some(RestoreStart {
-                geometry,
-                opacity: 0.,
-                parabolic: true,
-                track_dock: false,
-            }),
+            kind: OpeningKind::Genie {
+                dock,
+                track_dock: true,
+            },
+        }
+    }
+
+    pub(super) fn genie_restore(dock: Rectangle<f64, Logical>, progress: f64) -> Self {
+        Self {
+            fade: Fade::with_state(progress, 0.),
+            kind: OpeningKind::Genie {
+                dock,
+                track_dock: true,
+            },
+        }
+    }
+
+    pub(super) fn is_genie(&self) -> bool {
+        matches!(self.kind, OpeningKind::Genie { .. })
+    }
+
+    pub(super) fn genie_dock(&self) -> Option<Rectangle<f64, Logical>> {
+        match self.kind {
+            OpeningKind::Genie { dock, .. } => Some(dock),
+            _ => None,
         }
     }
 
     pub(super) fn tracks_dock(&self) -> bool {
-        self.restore.as_ref().is_some_and(|r| r.track_dock)
+        matches!(
+            self.kind,
+            OpeningKind::Genie {
+                track_dock: true,
+                ..
+            }
+        )
     }
 
-    pub(super) fn update_dock_origin(&mut self, geometry: Rectangle<f64, Logical>) {
-        if let Some(restore) = &mut self.restore
-            && restore.track_dock
+    pub(super) fn update_dock_origin(&mut self, next: Rectangle<f64, Logical>) {
+        if let OpeningKind::Genie {
+            dock,
+            track_dock: true,
+        } = &mut self.kind
+            && *dock != next
         {
-            restore.geometry = geometry;
+            *dock = next;
+            self.fade.revision.increment();
         }
     }
 
     pub(super) fn geometry(&self, target: Rectangle<f64, Logical>) -> Rectangle<f64, Logical> {
-        if let Some(restore) = &self.restore {
-            if restore.parabolic {
-                return dock_interpolate_rect(restore.geometry, target, 1. - self.fade.rendered);
+        match self.kind {
+            OpeningKind::Genie { dock, .. } => {
+                genie::Spec::new(target, dock, self.fade.rendered).bounds()
             }
-            return interpolate_rect(target, restore.geometry, self.fade.rendered);
+            OpeningKind::FromGeometry { geometry, .. } => {
+                interpolate_rect(target, geometry, self.fade.rendered)
+            }
+            OpeningKind::PopIn => {
+                let inset = target.size.to_point().upscale(0.02 * self.fade.rendered);
+                Rectangle::new(
+                    target.loc + inset,
+                    target.size.upscale(1. - 0.04 * self.fade.rendered),
+                )
+            }
         }
-        let inset = target.size.to_point().upscale(0.02 * self.fade.rendered);
-        Rectangle::new(
-            target.loc + inset,
-            target.size.upscale(1. - 0.04 * self.fade.rendered),
-        )
     }
 
     pub(super) fn accepts_input(&self) -> bool {
-        self.restore.is_none() || self.opacity() > 0.
+        matches!(self.kind, OpeningKind::PopIn) || self.opacity() > 0.
     }
 
-    fn opacity(&self) -> f32 {
-        if let Some(restore) = &self.restore
-            && restore.parabolic
-        {
-            return dock_opacity(1. - self.fade.rendered);
+    pub(super) fn opacity(&self) -> f32 {
+        match self.kind {
+            OpeningKind::Genie { .. } => dock_opacity(1. - self.fade.rendered),
+            OpeningKind::FromGeometry { opacity, .. } => {
+                1. - (1. - opacity) * self.fade.rendered as f32
+            }
+            OpeningKind::PopIn => 1. - self.fade.rendered as f32,
         }
-        let start = self.restore.as_ref().map_or(0., |restore| restore.opacity);
-        1. - (1. - start) * self.fade.rendered as f32
     }
 }
 
 pub(super) fn dock_opacity(u: f64) -> f32 {
-    let t = (u / 0.30).clamp(0., 1.) as f32;
+    let t = (u / 0.28).clamp(0., 1.) as f32;
     t * t * (3. - 2. * t)
-}
-
-pub(super) fn dock_interpolate_rect<K>(
-    dock: Rectangle<f64, K>,
-    window: Rectangle<f64, K>,
-    u: f64,
-) -> Rectangle<f64, K> {
-    let u = u.clamp(0., 1.);
-    if u <= 0. {
-        return dock;
-    }
-    if u >= 1. {
-        return window;
-    }
-    let u_x = u.powf(1.25);
-    let u_y = u.powf(0.85);
-    let u_size = u.powf(1.10);
-    let dock_cx = dock.loc.x + dock.size.w * 0.5;
-    let dock_cy = dock.loc.y + dock.size.h * 0.5;
-    let win_cx = window.loc.x + window.size.w * 0.5;
-    let win_cy = window.loc.y + window.size.h * 0.5;
-    let cx = dock_cx + (win_cx - dock_cx) * u_x;
-    let cy = dock_cy + (win_cy - dock_cy) * u_y;
-    let w = dock.size.w + (window.size.w - dock.size.w) * u_size;
-    let h = dock.size.h + (window.size.h - dock.size.h) * u_size;
-    Rectangle::new((cx - w * 0.5, cy - h * 0.5).into(), (w, h).into())
 }
 
 pub(super) fn interpolate_rect<K>(
@@ -196,18 +216,10 @@ pub(super) fn interpolate_rect<K>(
     )
 }
 
-#[derive(Clone, Copy)]
-struct PictureGeometry {
-    bounds: Rectangle<f64, Logical>,
-    window: Rectangle<f64, Logical>,
-    opacity: f32,
-}
-
 #[derive(Default)]
 pub(super) struct Visual {
     pub opening: Option<Opening>,
     frame: RefCell<Option<Box<dyn Any>>>,
-    picture: Cell<Option<PictureGeometry>>,
     texels: Cell<u64>,
     fullscreen: Cell<bool>,
 }
@@ -229,19 +241,10 @@ impl Visual {
     pub fn remember<R: AppearanceRenderer>(
         &self,
         image: Rc<WindowImage<R>>,
-        window: Rectangle<f64, Logical>,
+        _: Rectangle<f64, Logical>,
         fullscreen: bool,
     ) {
         self.fullscreen.set(fullscreen && !image.bounds.is_empty());
-        self.picture.set((!image.bounds.is_empty()).then(|| {
-            let mut bounds = image.bounds.to_f64().to_logical(image.scale);
-            bounds.loc += image.origin.to_f64();
-            PictureGeometry {
-                bounds,
-                window,
-                opacity: image.opacity,
-            }
-        }));
         if let Some(previous) = self
             .image::<R>()
             .filter(|previous| previous.context == image.context)
@@ -324,6 +327,7 @@ struct CachedBlur {
 
 pub struct WindowImage<R: AppearanceRenderer> {
     elements: Vec<WindowSurface<R>>,
+    programs: Option<R::Programs>,
     pub(super) context: ErasedContextId,
     pub(super) origin: Point<i32, Logical>,
     pub(super) scale: Scale<f64>,
@@ -341,6 +345,7 @@ pub struct WindowImage<R: AppearanceRenderer> {
 impl<R: AppearanceRenderer> WindowImage<R> {
     pub(super) fn new(
         elements: Vec<WindowSurface<R>>,
+        programs: Option<R::Programs>,
         context: ErasedContextId,
         origin: Point<i32, Logical>,
         scale: Scale<f64>,
@@ -361,6 +366,7 @@ impl<R: AppearanceRenderer> WindowImage<R> {
             .unwrap_or_default();
         Rc::new(Self {
             elements,
+            programs,
             context,
             origin,
             scale,
@@ -508,6 +514,28 @@ impl<R: AppearanceRenderer> WindowImage<R> {
             image: self.clone(),
             index,
             closing: None,
+            genie: None,
+        })
+    }
+
+    pub(super) fn live_genie(
+        self: &Rc<Self>,
+        dock: Rectangle<f64, Physical>,
+        progress: f64,
+        alpha: f32,
+        revision: CommitCounter,
+    ) -> impl Iterator<Item = WindowElement<R>> + '_ {
+        self.set_effects_enabled(false);
+        let sample = (!self.bounds.is_empty()).then(|| GenieSample {
+            spec: genie::Spec::new(self.bounds.to_f64(), dock, progress),
+            alpha,
+            revision,
+        });
+        (0..self.elements.len()).map(move |index| WindowElement {
+            image: self.clone(),
+            index,
+            closing: None,
+            genie: sample,
         })
     }
 }
@@ -530,26 +558,6 @@ impl Closing {
         }
     }
 
-    fn restore_start(&self) -> Option<RestoreStart> {
-        let picture = self.visual.picture.get()?;
-        let destination = self.minimizing.as_ref()?.destination;
-        let sampled = dock_interpolate_rect(destination, picture.bounds, self.fade.rendered);
-        // Recover the live window geometry from the clipped output snapshot.
-        let scale = Scale::from((
-            sampled.size.w / picture.bounds.size.w,
-            sampled.size.h / picture.bounds.size.h,
-        ));
-        Some(RestoreStart {
-            geometry: Rectangle::new(
-                sampled.loc + (picture.window.loc - picture.bounds.loc).upscale(scale),
-                picture.window.size.upscale(scale),
-            ),
-            opacity: picture.opacity * dock_opacity(self.fade.rendered),
-            parabolic: false,
-            track_dock: false,
-        })
-    }
-
     pub(super) fn elements<R: AppearanceRenderer>(
         &self,
         renderer: &mut R,
@@ -565,29 +573,29 @@ impl Closing {
             return Vec::new();
         };
         image.set_effects_enabled(effects && self.minimizing.is_none());
-        let geometry = self.minimizing.as_ref().map(|minimizing| {
+        let genie = self.minimizing.as_ref().map(|minimizing| {
             let destination = minimizing.destination;
-            let target = Rectangle::new(
+            let dock = Rectangle::new(
                 (destination.loc - origin.to_f64()).to_physical(scale),
                 destination.size.to_physical(scale),
             );
-            dock_interpolate_rect(target, image.bounds.to_f64(), self.fade.rendered).to_i32_round()
+            GenieSample {
+                spec: genie::Spec::new(image.bounds.to_f64(), dock, 1. - self.fade.rendered),
+                alpha: dock_opacity(self.fade.rendered),
+                revision: self.fade.revision,
+            }
         });
-        let alpha = if self.minimizing.is_some() {
-            dock_opacity(self.fade.rendered)
-        } else {
-            self.fade.rendered as f32
-        };
+        let alpha = genie.map_or(self.fade.rendered as f32, |g| g.alpha);
         let sample = ClosingSample {
             alpha,
             revision: self.fade.revision,
-            geometry,
+            geometry: genie.map(|g| g.spec.bounds_i32()),
         };
         image
             .closing_ids
             .get_or_init(|| (0..image.elements.len()).map(|_| Id::new()).collect());
         // Only the group contributes pixels during the minimize animation.
-        let start = if geometry.is_some() {
+        let start = if genie.is_some() {
             image.elements.len().saturating_sub(1)
         } else {
             0
@@ -597,6 +605,7 @@ impl Closing {
                 image: image.clone(),
                 index,
                 closing: Some(sample),
+                genie,
             })
             .collect()
     }
@@ -636,6 +645,7 @@ impl ClosingLayer {
                 image: image.clone(),
                 index,
                 closing: Some(sample),
+                genie: None,
             })
             .collect()
     }
@@ -645,6 +655,7 @@ pub struct WindowElement<R: AppearanceRenderer> {
     image: Rc<WindowImage<R>>,
     index: usize,
     closing: Option<ClosingSample>,
+    genie: Option<GenieSample>,
 }
 
 #[derive(Clone, Copy)]
@@ -652,6 +663,13 @@ struct ClosingSample {
     alpha: f32,
     revision: CommitCounter,
     geometry: Option<Rectangle<i32, Physical>>,
+}
+
+#[derive(Clone, Copy)]
+struct GenieSample {
+    spec: genie::Spec<Physical>,
+    alpha: f32,
+    revision: CommitCounter,
 }
 
 impl<R: AppearanceRenderer> WindowElement<R> {
@@ -668,13 +686,19 @@ impl<R: AppearanceRenderer> WindowElement<R> {
         &self.image.elements[self.index].surface
     }
     fn grouped(&self) -> bool {
-        (self.closing.is_some() || self.image.opacity < 1.) && !self.image.bounds.is_empty()
+        (self.closing.is_some() || self.genie.is_some() || self.image.opacity < 1.)
+            && !self.image.bounds.is_empty()
     }
     fn group_root(&self) -> bool {
         self.index + 1 == self.image.elements.len() && self.grouped()
     }
     fn opacity(&self) -> f32 {
-        self.image.opacity * self.closing.map_or(1., |closing| closing.alpha)
+        let transition_alpha = self
+            .closing
+            .map(|c| c.alpha)
+            .or_else(|| self.genie.map(|g| g.alpha))
+            .unwrap_or(1.);
+        self.image.opacity * transition_alpha
     }
 }
 
@@ -686,16 +710,17 @@ impl<R: AppearanceRenderer> Element for WindowElement<R> {
         )
     }
     fn current_commit(&self) -> CommitCounter {
-        self.closing.map_or_else(
-            || {
-                if self.group_root() {
-                    self.image.revision.get()
-                } else {
-                    self.surface().current_commit()
-                }
-            },
-            |closing| closing.revision,
-        )
+        if let Some(closing) = self.closing {
+            return closing.revision;
+        }
+        if let Some(genie) = self.genie {
+            return genie.revision;
+        }
+        if self.group_root() {
+            self.image.revision.get()
+        } else {
+            self.surface().current_commit()
+        }
     }
 
     fn src(&self) -> Rectangle<f64, Buffer> {
@@ -715,6 +740,7 @@ impl<R: AppearanceRenderer> Element for WindowElement<R> {
         if self.group_root() {
             self.closing
                 .and_then(|closing| closing.geometry)
+                .or_else(|| self.genie.map(|genie| genie.spec.bounds_i32()))
                 .unwrap_or(self.image.bounds)
         } else {
             self.surface().geometry(scale)
@@ -731,7 +757,12 @@ impl<R: AppearanceRenderer> Element for WindowElement<R> {
         if self.group_root() {
             self.opacity()
         } else {
-            self.surface().alpha() * self.closing.map_or(1., |closing| closing.alpha)
+            let transition_alpha = self
+                .closing
+                .map(|c| c.alpha)
+                .or_else(|| self.genie.map(|g| g.alpha))
+                .unwrap_or(1.);
+            self.surface().alpha() * transition_alpha
         }
     }
     fn kind(&self) -> Kind {
@@ -742,7 +773,7 @@ impl<R: AppearanceRenderer> Element for WindowElement<R> {
         scale: Scale<f64>,
         commit: Option<CommitCounter>,
     ) -> DamageSet<i32, Physical> {
-        if self.closing.is_none() && !self.grouped() {
+        if self.closing.is_none() && self.genie.is_none() && !self.grouped() {
             return self.surface().damage_since(scale, commit);
         }
         if commit == Some(self.current_commit()) {
@@ -752,7 +783,10 @@ impl<R: AppearanceRenderer> Element for WindowElement<R> {
         }
     }
     fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
-        if self.opacity() < 1. || (self.group_root() && self.image.has_blur()) {
+        if self.genie.is_some()
+            || self.opacity() < 1.
+            || (self.group_root() && self.image.has_blur())
+        {
             return OpaqueRegions::default();
         }
         if !self.grouped() {
@@ -811,6 +845,22 @@ where
             // their pixels have already been composited into the root picture.
             if self.group_root() {
                 R::prepare_window(frame, &self.image)?;
+                if let Some(genie) = self.genie {
+                    return R::draw_genie(
+                        frame,
+                        self.image.programs.as_ref(),
+                        self.image.group.borrow().as_ref().unwrap(),
+                        (self.image.bounds.size.w, self.image.bounds.size.h).into(),
+                        genie.spec,
+                        super::appearance::Draw {
+                            src,
+                            dst,
+                            damage,
+                            opaque: &[],
+                            alpha: self.opacity(),
+                        },
+                    );
+                }
                 frame.render_texture_from_to(
                     self.image.group.borrow().as_ref().unwrap(),
                     src,
@@ -867,23 +917,17 @@ impl State {
         {
             return;
         }
-        let restore = previous
-            .as_ref()
-            .and_then(Closing::restore_start)
-            .or_else(|| {
-                self.minimize_destination(surface)
-                    .map(|geometry| RestoreStart {
-                        geometry,
-                        opacity: 0.,
-                        parabolic: true,
-                        track_dock: true,
-                    })
-            });
-        if let Some(restore) = restore {
-            self.windows.get_mut(surface).unwrap().visual.opening = Some(Opening {
-                fade: Fade::default(),
-                restore: Some(restore),
-            });
+        let opening = if let Some(closing) = previous
+            && let Some(minimizing) = closing.minimizing
+        {
+            let progress = (1. - closing.fade.rendered).clamp(0., 1.);
+            Some(Opening::genie_restore(minimizing.destination, progress))
+        } else {
+            self.minimize_destination(surface)
+                .map(|dock| Opening::genie_restore(dock, 1.))
+        };
+        if let Some(opening) = opening {
+            self.windows.get_mut(surface).unwrap().visual.opening = Some(opening);
         }
     }
 

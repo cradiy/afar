@@ -200,4 +200,72 @@ impl AppearanceRenderer for PixmanRenderer {
         }
         Ok(())
     }
+
+    fn draw_genie(
+        frame: &mut Self::Frame<'_, '_>,
+        _: Option<&()>,
+        texture: &Self::TextureId,
+        source_size: smithay::utils::Size<i32, BufferCoord>,
+        spec: super::super::transition::genie::Spec<Physical>,
+        draw: Draw<'_>,
+    ) -> Result<(), Self::Error> {
+        if draw.alpha <= 0.
+            || draw.dst.is_empty()
+            || source_size.is_empty()
+            || draw.damage.is_empty()
+        {
+            return Ok(());
+        }
+        let max_src_y = f64::from((source_size.h - 1).max(0));
+        let mut row_damage = Vec::with_capacity(draw.damage.len());
+        for local_y in 0..draw.dst.size.h {
+            let py0 = f64::from(draw.dst.loc.y + local_y);
+            let py1 = py0 + 1.;
+            if py1 <= spec.y_top || py0 >= spec.y_bot {
+                continue;
+            }
+            if !draw
+                .damage
+                .iter()
+                .any(|d| d.loc.y <= local_y && local_y < d.loc.y + d.size.h)
+            {
+                continue;
+            }
+            let sample_y = (py0 + 0.5).clamp(spec.y_top, spec.y_bot);
+            let Some((x_left, x_right, v_tex)) = spec.sample_row(sample_y) else {
+                continue;
+            };
+            let sx0 = x_left.floor() as i32;
+            let sx1 = x_right.ceil() as i32;
+            if sx1 <= sx0 {
+                continue;
+            }
+            let row_dst = Rectangle::new(
+                (sx0, draw.dst.loc.y + local_y).into(),
+                (sx1 - sx0, 1).into(),
+            );
+            row_damage.clear();
+            for d in draw.damage {
+                let phys_d = Rectangle::new(d.loc + draw.dst.loc, d.size);
+                if let Some(inter) = phys_d.intersection(row_dst) {
+                    row_damage.push(Rectangle::new(inter.loc - row_dst.loc, inter.size));
+                }
+            }
+            if row_damage.is_empty() {
+                continue;
+            }
+            let src_y = (v_tex * max_src_y).clamp(0., max_src_y);
+            let row_src = Rectangle::new((0., src_y).into(), (f64::from(source_size.w), 1.).into());
+            frame.render_texture_from_to(
+                texture,
+                row_src,
+                row_dst,
+                &row_damage,
+                &[],
+                Transform::Normal,
+                draw.alpha,
+            )?;
+        }
+        Ok(())
+    }
 }

@@ -290,6 +290,29 @@ impl Window {
                 .to_f64()
                 .upscale(self.content_scale())
     }
+
+    pub(super) fn unwarped_surface_origin(&self) -> Point<f64, Logical> {
+        let loc = self.location.expect("scene window is placed").to_f64() + self.motion_offset();
+        loc - self
+            .geometry()
+            .expect("scene window is mapped")
+            .loc
+            .to_f64()
+            .upscale(self.layout_content_scale())
+    }
+
+    pub(super) fn unwarped_appearance_rect(&self) -> Option<Rectangle<f64, Logical>> {
+        (self.mode() == super::WindowMode::Normal
+            && !self
+                .x11()
+                .is_some_and(|surface| surface.is_override_redirect()))
+        .then(|| {
+            Rectangle::new(
+                self.location.expect("scene window is placed").to_f64() + self.motion_offset(),
+                self.layout_displayed_size().unwrap(),
+            )
+        })
+    }
 }
 
 impl WaylandServer {
@@ -385,11 +408,14 @@ impl WaylandServer {
         let overlays_visible = !self.session_locked()
             && (self.state.switcher.visible_on(output)
                 || self.state.snap_overlay.visible_on(output));
+        let has_genie = !self.state.closing.is_empty()
+            || self.state.windows.values().any(Window::has_genie_opening);
         let programs = if style.corner_radius > 0
             || focus_ring
             || self.state.bell.active()
             || overlays_visible
             || !self.state.tabs.is_empty()
+            || has_genie
         {
             Some(renderer.appearance_programs()?)
         } else {
@@ -504,14 +530,32 @@ impl WaylandServer {
                     {
                         elements.push(SceneElement::Ring(ring));
                     }
-                    let resize = if decorate {
+                    let genie_opening = decorate
+                        && self.state.animate_placements()
+                        && self.window(window.unwrap()).unwrap().has_genie_opening();
+                    let render_origin = if genie_opening {
+                        self.window(window.unwrap())
+                            .unwrap()
+                            .unwarped_surface_origin()
+                    } else {
+                        origin
+                    };
+                    let resize = if genie_opening {
+                        self.window(window.unwrap()).unwrap().layout_content_scale()
+                    } else if decorate {
                         self.window(window.unwrap()).unwrap().content_scale()
                     } else {
                         1.0.into()
                     };
-                    let rect = decorate
-                        .then(|| self.window(window.unwrap()).unwrap().appearance_rect())
-                        .flatten();
+                    let rect = if genie_opening {
+                        self.window(window.unwrap())
+                            .unwrap()
+                            .unwarped_appearance_rect()
+                    } else if decorate {
+                        self.window(window.unwrap()).unwrap().appearance_rect()
+                    } else {
+                        None
+                    };
                     let shape = rect
                         .filter(|_| style.corner_radius > 0)
                         .map(|rect| Shape::new(rect, style.corner_radius, output_origin, scale));
@@ -539,7 +583,9 @@ impl WaylandServer {
                     let animated_layer = layer.and_then(|id| self.state.layer(id)).filter(|ls| {
                         ls.animates_edge() && self.state.animate_placements() && output.is_some()
                     });
-                    let opacity = if decorate {
+                    let opacity = if genie_opening {
+                        1.
+                    } else if decorate {
                         self.window(window.unwrap()).unwrap().visual.opacity()
                     } else if let Some(ls) = animated_layer {
                         ls.visual_opacity()
@@ -552,7 +598,7 @@ impl WaylandServer {
                             surface,
                             renderer,
                             (
-                                (origin - output_origin.to_f64()).to_physical(scale),
+                                (render_origin - output_origin.to_f64()).to_physical(scale),
                                 physical_scale,
                             ),
                             1.0,
@@ -626,6 +672,7 @@ impl WaylandServer {
                             .collect();
                         let image = super::transition::WindowImage::new(
                             surfaces,
+                            programs.clone(),
                             renderer.context_id().erased(),
                             output_origin,
                             scale,
@@ -638,6 +685,13 @@ impl WaylandServer {
                                 .to_f64();
                             ls.visual
                                 .remember(image.clone(), Rectangle::new(origin, size), false);
+                            for surface in image.live() {
+                                let blur = surface.blur();
+                                elements.push(SceneElement::Window(surface));
+                                if let Some(blur) = blur {
+                                    elements.push(SceneElement::Blur(blur));
+                                }
+                            }
                         } else {
                             let window = self.window(window.unwrap()).unwrap();
                             window.visual.remember(
@@ -650,12 +704,30 @@ impl WaylandServer {
                                 }),
                                 window.mode() == super::WindowMode::Fullscreen,
                             );
-                        }
-                        for surface in image.live() {
-                            let blur = surface.blur();
-                            elements.push(SceneElement::Window(surface));
-                            if let Some(blur) = blur {
-                                elements.push(SceneElement::Blur(blur));
+                            if genie_opening
+                                && let Some(opening) = window.visual.opening.as_ref()
+                                && let Some(dock) = opening.genie_dock()
+                            {
+                                let dock_phys = Rectangle::new(
+                                    (dock.loc - output_origin.to_f64()).to_physical(scale),
+                                    dock.size.to_physical(scale),
+                                );
+                                for surface in image.live_genie(
+                                    dock_phys,
+                                    opening.fade.rendered,
+                                    opening.opacity(),
+                                    opening.fade.revision,
+                                ) {
+                                    elements.push(SceneElement::Window(surface));
+                                }
+                            } else {
+                                for surface in image.live() {
+                                    let blur = surface.blur();
+                                    elements.push(SceneElement::Window(surface));
+                                    if let Some(blur) = blur {
+                                        elements.push(SceneElement::Blur(blur));
+                                    }
+                                }
                             }
                         }
                     } else {

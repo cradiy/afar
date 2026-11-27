@@ -175,6 +175,14 @@ pub trait AppearanceRenderer: Renderer + ImportAll + ImportMem + Sized + 'static
         color: [f32; 4],
         draw: Draw<'_>,
     ) -> Result<(), Self::Error>;
+    fn draw_genie(
+        frame: &mut Self::Frame<'_, '_>,
+        programs: Option<&Self::Programs>,
+        texture: &Self::TextureId,
+        source_size: smithay::utils::Size<i32, BufferCoord>,
+        spec: super::transition::genie::Spec<Physical>,
+        draw: Draw<'_>,
+    ) -> Result<(), Self::Error>;
 }
 
 struct SurfaceAppearance {

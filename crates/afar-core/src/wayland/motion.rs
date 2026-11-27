@@ -200,8 +200,11 @@ impl Window {
     /// Size of the sampled scene, independent of configure acknowledgement.
     pub fn displayed_size(&self) -> Option<Size<f64, Logical>> {
         self.layout_displayed_size().map(|size| {
+            let loc = self
+                .location
+                .map_or((0., 0.).into(), |l| l.to_f64() + self.motion_offset());
             self.visual.opening.as_ref().map_or(size, |opening| {
-                opening.geometry(Rectangle::from_size(size)).size
+                opening.geometry(Rectangle::new(loc, size)).size
             })
         })
     }
@@ -236,6 +239,26 @@ impl Window {
                 .as_ref()
                 .map_or(target, |opening| opening.geometry(target)),
         )
+    }
+
+    pub(super) fn has_genie_opening(&self) -> bool {
+        self.visual
+            .opening
+            .as_ref()
+            .is_some_and(super::transition::Opening::is_genie)
+    }
+
+    pub(super) fn layout_content_scale(&self) -> Scale<f64> {
+        if self
+            .motion
+            .as_ref()
+            .is_none_or(|motion| motion.extent.is_none())
+        {
+            return 1.0.into();
+        }
+        let actual = self.geometry().unwrap().size.to_f64();
+        let shown = self.layout_displayed_size().unwrap();
+        (shown.w / actual.w, shown.h / actual.h).into()
     }
 
     pub(super) fn content_scale(&self) -> Scale<f64> {

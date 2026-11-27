@@ -687,13 +687,27 @@ fn shell_dock_targets_retarget_live_parabolic_minimize_and_launch_from_app_icon(
         Some((170., 220.).into()),
         "new window must start its launch pop-out at the registered Dock app icon"
     );
-    let t0 = Instant::now();
-    assert!(server.advance_motion(t0 + Duration::from_millis(60)));
-    assert!(!server.advance_motion(t0 + Duration::from_secs(2)));
     let mut canvas = scene::Canvas::new((360, 240), (10, 20), 1.0);
+    let row_red_width = |pixels: &[u32], y: i32| -> usize {
+        let row = &pixels[(y as usize * 360)..((y as usize + 1) * 360)];
+        row.iter().filter(|&&c| c & 0x00ff0000 != 0).count()
+    };
+    let t0 = Instant::now();
+    assert!(server.advance_motion(t0));
+    assert!(server.advance_motion(t0 + Duration::from_millis(45)));
+    let launch_pixels = canvas.render_on(&server, Some(&output)).0;
+    let launch_box = red_bounds(&launch_pixels);
+    assert!(!launch_box.is_empty());
+    let launch_crown_w = row_red_width(&launch_pixels, launch_box.loc.y + 1);
+    let launch_snout_w = row_red_width(&launch_pixels, launch_box.loc.y + launch_box.size.h - 2);
+    assert!(
+        launch_crown_w > launch_snout_w + 12,
+        "genie launch must fan out wide at the crown ({launch_crown_w}) while tethered narrow at the Dock ({launch_snout_w})"
+    );
+    assert!(!server.advance_motion(t0 + Duration::from_secs(2)));
     let _ = canvas.render_on(&server, Some(&output));
 
-    // 2. Minimize live-tracks a moving Dock window icon mid-flight.
+    // 2. Minimize warps into a narrow Dock-facing funnel and live-tracks a moving Dock icon.
     let mapping_order = server.window(&id).unwrap().mapping_order().unwrap();
     server
         .set_shell_dock_targets(
@@ -709,9 +723,16 @@ fn shell_dock_targets_retarget_live_parabolic_minimize_and_launch_from_app_icon(
     assert!(server.set_window_minimized(&id, true));
     let t1 = t0 + Duration::from_secs(3);
     assert!(server.advance_motion(t1));
-    assert!(server.advance_motion(t1 + Duration::from_millis(50)));
-    let left_flight = red_bounds(&canvas.render_on(&server, Some(&output)).0);
+    assert!(server.advance_motion(t1 + Duration::from_millis(35)));
+    let suck_pixels = canvas.render_on(&server, Some(&output)).0;
+    let left_flight = red_bounds(&suck_pixels);
     assert!(!left_flight.is_empty());
+    let suck_crown_w = row_red_width(&suck_pixels, left_flight.loc.y + 1);
+    let suck_snout_w = row_red_width(&suck_pixels, left_flight.loc.y + left_flight.size.h - 2);
+    assert!(
+        suck_crown_w > suck_snout_w + 15,
+        "genie minimize must pinch the Dock-facing snout ({suck_snout_w}) narrower than the trailing crown ({suck_crown_w})"
+    );
 
     // Shift Dock icon far to the right while the window is still minimizing!
     server
