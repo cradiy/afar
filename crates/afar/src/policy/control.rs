@@ -296,6 +296,20 @@ impl DesktopPolicy {
         if self.switching.is_active() {
             return Err(OperationError::Busy.into());
         }
+        let selected_layout = self.settings.borrow().layout.selected;
+        if let super::layout::LayoutOperation::Move(direction) = operation
+            && server.window(target).is_some_and(|window| {
+                window.tiled_geometry().is_none()
+                    && (selected_layout == crate::config::LayoutKind::Floating
+                        || window.has_floating_override())
+            })
+        {
+            let result = self
+                .snap
+                .keyboard_snap(server, target, direction, &mut self.recovery);
+            log::info!(target: "afar::layout", "Floating snap operation target={target:?} direction={direction:?} result={result:?}");
+            return result;
+        }
         let settings = self.settings.borrow();
         let result = self.layout.operation(
             server,

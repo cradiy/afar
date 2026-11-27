@@ -411,3 +411,122 @@ fn padding_is_applied_inside_the_shell_work_area_in_logical_units_for_both_tiled
         assert_eq!(tile.size, (width, 560).into());
     }
 }
+
+#[test]
+fn aero_snap_edges_preserve_pre_snap_size_across_resnaps_and_restore_on_drag_or_keys() {
+    let mut server = WaylandServer::new().unwrap();
+    let settings = Settings::parse(
+        std::path::Path::new("aero.kdl"),
+        "layout { default \"floating\"; }",
+    )
+    .unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, settings).unwrap();
+    output(&mut server, (600, 400), 1.);
+    let _panel = top_panel(&mut server);
+    let mut app = Client::new(&mut server);
+    let window = app.window(&mut server, (180, 120));
+    policy.reconcile_windows(&mut server, true);
+    server.place_window(&window.id, (140, 110).into());
+
+    let time = InputTime::now();
+    // 1. Drag into Left Edge -> snaps to Left Half (0, 32, 300, 368)
+    server.pointer_motion((180., 130.).into(), time);
+    server.keyboard_key(Keycode::new(125 + 8), KeyState::Pressed, time);
+    assert!(super::pointer::press(&mut server, &policy, 0x110));
+    server.pointer_motion((2., 200.).into(), time);
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    server.pointer_button(0x110, ButtonState::Released, time);
+    policy.recover_windows(&mut server);
+    app.sync(&mut server);
+    assert_eq!(app.probe.sizes.last(), Some(&(300, 368)));
+    app.commit(&mut server, &window.surface, (300, 368));
+    assert_eq!(
+        server.window(&window.id).unwrap().location(),
+        Some((0, 32).into())
+    );
+
+    // 2. Drag from Left Half directly to Bottom-Right Corner -> unsnaps in-flight to (180, 120)
+    // and coalesces the drop re-snap (300, 184) while retaining (180, 120) as pre-snap restore!
+    server.pointer_motion((150., 50.).into(), time);
+    assert!(super::pointer::press(&mut server, &policy, 0x110));
+    server.pointer_motion((598., 396.).into(), time);
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    server.pointer_button(0x110, ButtonState::Released, time);
+    policy.recover_windows(&mut server);
+    app.sync(&mut server);
+    assert_eq!(app.probe.sizes.last(), Some(&(180, 120)));
+    app.commit(&mut server, &window.surface, (180, 120));
+    app.sync(&mut server);
+    assert_eq!(app.probe.sizes.last(), Some(&(300, 184)));
+    app.commit(&mut server, &window.surface, (300, 184));
+    assert_eq!(
+        server.window(&window.id).unwrap().location(),
+        Some((300, 216).into())
+    );
+    assert_eq!(
+        server
+            .window(&window.id)
+            .unwrap()
+            .floating_snap()
+            .unwrap()
+            .restore
+            .size,
+        (180, 120).into()
+    );
+
+    // 3. Drag away from snapped quadrant into open desktop -> restores original (180, 120)!
+    server.pointer_motion((450., 230.).into(), time);
+    assert!(super::pointer::press(&mut server, &policy, 0x110));
+    server.pointer_motion((300., 200.).into(), time);
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    app.sync(&mut server);
+    assert_eq!(app.probe.sizes.last(), Some(&(180, 120)));
+    app.commit(&mut server, &window.surface, (180, 120));
+    server.pointer_button(0x110, ButtonState::Released, time);
+    server.keyboard_key(Keycode::new(125 + 8), KeyState::Released, time);
+    policy.recover_windows(&mut server);
+    assert!(server.window(&window.id).unwrap().floating_snap().is_none());
+    assert_eq!(
+        server.window(&window.id).unwrap().geometry().unwrap().size,
+        (180, 120).into()
+    );
+
+    // 4. Keyboard directional snap via Super+Shift+Left/Up/Right:
+    // Left -> Left Half; Up -> Top-Left; Right -> Top-Right; Down -> Right Half; Left -> Unsnap!
+    assert_eq!(server.keyboard_focus(), Some(&window.id));
+    chord(&mut server, &mut policy, &[125, 42, 105]);
+    app.sync(&mut server);
+    assert_eq!(app.probe.sizes.last(), Some(&(300, 368)));
+    app.commit(&mut server, &window.surface, (300, 368));
+    assert_eq!(
+        server.window(&window.id).unwrap().location(),
+        Some((0, 32).into())
+    );
+
+    chord(&mut server, &mut policy, &[125, 42, 103]);
+    app.sync(&mut server);
+    assert_eq!(app.probe.sizes.last(), Some(&(300, 184)));
+    app.commit(&mut server, &window.surface, (300, 184));
+    assert_eq!(
+        server.window(&window.id).unwrap().location(),
+        Some((0, 32).into())
+    );
+
+    chord(&mut server, &mut policy, &[125, 42, 106]);
+    app.sync(&mut server);
+    assert_eq!(
+        server.window(&window.id).unwrap().location(),
+        Some((300, 32).into())
+    );
+
+    chord(&mut server, &mut policy, &[125, 42, 108]);
+    app.sync(&mut server);
+    assert_eq!(app.probe.sizes.last(), Some(&(300, 368)));
+    app.commit(&mut server, &window.surface, (300, 368));
+
+    chord(&mut server, &mut policy, &[125, 42, 105]);
+    app.sync(&mut server);
+    assert_eq!(app.probe.sizes.last(), Some(&(180, 120)));
+    app.commit(&mut server, &window.surface, (180, 120));
+    assert!(server.window(&window.id).unwrap().floating_snap().is_none());
+}

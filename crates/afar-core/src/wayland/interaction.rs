@@ -54,6 +54,16 @@ impl WindowMove {
     }
 }
 
+#[derive(Clone, Copy)]
+enum UnsnapMove {
+    Armed(super::layout::FloatingSnap),
+    Restoring {
+        original: super::layout::FloatingSnap,
+        fraction_x: f64,
+        grab_y: f64,
+    },
+}
+
 pub(super) struct Interaction {
     input: Input,
     serial: Serial,
@@ -62,6 +72,7 @@ pub(super) struct Interaction {
     initial: Rectangle<i32, Logical>,
     edges: Option<Edges>,
     restore: Option<super::window_mode::NormalRestore>,
+    unsnap: Option<UnsnapMove>,
     layout_resize: Option<WindowLayoutResize>,
     last_motion: Option<Point<f64, Logical>>,
 }
@@ -254,6 +265,7 @@ impl State {
             initial,
             edges: edge.map(Edges),
             restore: None,
+            unsnap: None,
             layout_resize: None,
             last_motion: None,
         };
@@ -350,6 +362,7 @@ impl State {
                 initial,
                 edges,
                 restore: None,
+                unsnap: None,
                 layout_resize: None,
                 last_motion: None,
             },
@@ -402,6 +415,10 @@ impl State {
         let window = self.windows.get_mut(&id.surface).unwrap();
         if window.accepts_maximized_move() {
             interaction.restore = Some(window.normal_restore());
+        } else if edges.is_none() && window.tiled.is_none() {
+            interaction.unsnap = window.floating.snap.map(UnsnapMove::Armed);
+        } else if edges.is_some() && window.tiled.is_none() {
+            window.floating.snap = None;
         }
         if window.tiled.is_none() {
             window.owner_resize = None;
@@ -532,6 +549,7 @@ impl State {
                 initial: Rectangle::new(position, size),
                 edges: None,
                 restore: None,
+                unsnap: None,
                 layout_resize: None,
                 last_motion: None,
             },
@@ -588,6 +606,15 @@ impl State {
             if self.update_restore_move(&id, location) {
                 return;
             }
+        }
+        if let Some(UnsnapMove::Armed(snap)) = self.interaction.as_ref().and_then(|i| i.unsnap) {
+            let start = self.interaction.as_ref().unwrap().start;
+            let delta = location - start;
+            if delta.x.abs().max(delta.y.abs()) < 6.0 {
+                return;
+            }
+            self.trigger_unsnap_move(snap, location);
+            return;
         }
         let interaction = self.interaction.as_ref().unwrap();
         let delta = location - interaction.start;
@@ -656,8 +683,14 @@ impl State {
         let restore = interaction
             .restore
             .map(|original| (interaction.window.clone(), original));
+        let unsnap_cancel = match interaction.unsnap {
+            Some(UnsnapMove::Restoring { original, .. }) => {
+                Some((interaction.window.clone(), original))
+            }
+            _ => None,
+        };
         // A restored move cancels through its mode transition below.
-        if restore.is_none() && interaction.layout_resize.is_none() {
+        if restore.is_none() && unsnap_cancel.is_none() && interaction.layout_resize.is_none() {
             if interaction.edges.is_some() {
                 let native = self.windows[&interaction.window.surface].native().unwrap();
                 let size =
@@ -677,6 +710,170 @@ impl State {
         if let Some((id, original)) = restore {
             self.cancel_restored_move(&id, original);
         }
+        if let Some((id, original)) = unsnap_cancel {
+            self.cancel_unsnapped_move(&id, original);
+        }
+    }
+
+    pub(super) fn unsnap_moving(&self, id: &WindowId) -> bool {
+        self.interaction
+            .as_ref()
+            .is_some_and(|interaction| &interaction.window == id && interaction.unsnap.is_some())
+    }
+
+    fn trigger_unsnap_move(
+        &mut self,
+        snap: super::layout::FloatingSnap,
+        cursor: Point<f64, Logical>,
+    ) {
+        let (id, start) = {
+            let interaction = self.interaction.as_ref().unwrap();
+            (interaction.window.clone(), interaction.start)
+        };
+        let fraction_x = ((start.x - f64::from(snap.slot.loc.x))
+            / f64::from(snap.slot.size.w.max(1)))
+        .clamp(0.0, 1.0);
+        let desired = self
+            .window(&id)
+            .unwrap()
+            .size_constraints()
+            .constrain(snap.restore.size);
+        let raw_y = (start.y - f64::from(snap.slot.loc.y)).max(0.0);
+        let grab_y = if raw_y <= 48.0 && f64::from(desired.h) >= raw_y {
+            raw_y
+        } else {
+            ((raw_y / f64::from(snap.slot.size.h.max(1))).clamp(0.0, 1.0)) * f64::from(desired.h)
+        };
+
+        {
+            let window = self.windows.get_mut(&id.surface).unwrap();
+            window.floating.snap = None;
+            window.floating.last_unsnap_restore = Some(snap.restore);
+        }
+        let current_size = self.window(&id).unwrap().geometry().unwrap().size;
+        let offset = Point::<f64, Logical>::from((
+            fraction_x * f64::from(current_size.w),
+            grab_y.min(f64::from(current_size.h)),
+        ));
+        let requested = (cursor - offset).to_i32_round();
+        let anchored = self
+            .window(&id)
+            .unwrap()
+            .floating_move_location(&self.outputs, requested);
+        {
+            let window = self.windows.get_mut(&id.surface).unwrap();
+            window.location = Some(anchored);
+            window.set_normal_geometry(Rectangle::new(anchored, desired));
+        }
+        if let Some(interaction) = &mut self.interaction {
+            interaction.unsnap = Some(UnsnapMove::Restoring {
+                original: snap,
+                fraction_x,
+                grab_y,
+            });
+            interaction.initial = Rectangle::new(anchored, current_size);
+            interaction.start = cursor;
+        }
+
+        if let Some(native) = self.window(&id).and_then(super::Window::native).cloned() {
+            native.with_pending_state(|state| {
+                super::layout::set_tiled_states(state, false);
+                state.size = Some(desired);
+            });
+            if native.is_initial_configure_sent() {
+                let serial = native.send_configure();
+                self.windows.get_mut(&id.surface).unwrap().owner_resize = Some(
+                    super::owner_resize::OwnerResize::new_floating(serial, desired),
+                );
+            }
+        } else if let Some(x11) = self.window(&id).and_then(super::Window::x11).cloned() {
+            let mut rect = x11.last_configure();
+            rect.loc = anchored;
+            rect.size = desired;
+            let res = x11.configure(rect);
+            self.xwm_result(res);
+        }
+
+        let surface = self.windows[&id.surface].surface().clone();
+        self.refresh_root_popups(&id.surface);
+        self.refresh_input_popup();
+        self.refresh_output_tree(&surface);
+        self.output_update = true;
+    }
+
+    pub(super) fn reanchor_unsnap_commit(&mut self, surface_id: &super::ObjectId) {
+        let Some((id, cursor, fraction_x, grab_y)) =
+            self.interaction.as_ref().and_then(|interaction| {
+                if &interaction.window.surface != surface_id {
+                    return None;
+                }
+                let UnsnapMove::Restoring {
+                    fraction_x, grab_y, ..
+                } = interaction.unsnap?
+                else {
+                    return None;
+                };
+                Some((
+                    interaction.window.clone(),
+                    interaction.last_motion.unwrap_or(interaction.start),
+                    fraction_x,
+                    grab_y,
+                ))
+            })
+        else {
+            return;
+        };
+        let Some(size) = self.window(&id).and_then(|w| w.geometry()).map(|g| g.size) else {
+            return;
+        };
+        let offset = Point::<f64, Logical>::from((
+            fraction_x * f64::from(size.w),
+            grab_y.min(f64::from(size.h)),
+        ));
+        let requested = (cursor - offset).to_i32_round();
+        let anchored = self
+            .window(&id)
+            .unwrap()
+            .floating_move_location(&self.outputs, requested);
+        if let Some(window) = self.windows.get_mut(&id.surface) {
+            window.place_mode(anchored);
+        }
+        if let Some(interaction) = &mut self.interaction {
+            interaction.initial = Rectangle::new(anchored, size);
+            interaction.start = cursor;
+        }
+        let surface = self.windows[&id.surface].surface().clone();
+        self.refresh_root_popups(&id.surface);
+        self.refresh_input_popup();
+        self.refresh_output_tree(&surface);
+        self.output_update = true;
+    }
+
+    fn cancel_unsnapped_move(&mut self, id: &WindowId, original: super::layout::FloatingSnap) {
+        let Some(window) = self.windows.get_mut(&id.surface) else {
+            return;
+        };
+        window.floating.snap = Some(original);
+        window.floating.location = Some(original.slot.loc);
+        window.place_mode(original.slot.loc);
+        window.set_normal_geometry(original.slot);
+        if let Some(native) = window.native().cloned() {
+            native.with_pending_state(|state| {
+                super::layout::set_tiled_states(state, false);
+                state.size = Some(original.slot.size);
+            });
+            if native.is_initial_configure_sent() {
+                let serial = native.send_configure();
+                self.windows.get_mut(&id.surface).unwrap().owner_resize = Some(
+                    super::owner_resize::OwnerResize::new_floating(serial, original.slot.size),
+                );
+            }
+        }
+        let surface = self.windows[&id.surface].surface().clone();
+        self.refresh_root_popups(&id.surface);
+        self.refresh_input_popup();
+        self.refresh_output_tree(&surface);
+        self.output_update = true;
     }
 
     pub(super) fn commit_restored_move(

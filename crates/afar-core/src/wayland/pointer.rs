@@ -94,6 +94,7 @@ impl WaylandServer {
             if let Some(location) = self.state.constrain_pointer(location) {
                 self.state.sync_pointer(location, time, true);
                 self.refresh_switcher_hover();
+                self.refresh_snap_picker_hover(location);
             }
             self.state.refresh_constraints(true);
         }

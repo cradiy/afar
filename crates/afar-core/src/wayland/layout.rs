@@ -137,6 +137,12 @@ pub(super) struct TiledPlacement {
     floating: Rectangle<i32, Logical>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FloatingSnap {
+    pub slot: Rectangle<i32, Logical>,
+    pub restore: Rectangle<i32, Logical>,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct FloatingState {
     pub(super) user_size: Option<Size<i32, Logical>>,
@@ -144,9 +150,15 @@ pub(super) struct FloatingState {
     pub(super) position_recovered: bool,
     pub(super) committed_size: Option<Size<i32, Logical>>,
     pub(super) location: Option<Point<i32, Logical>>,
+    pub(super) snap: Option<FloatingSnap>,
+    pub(super) last_unsnap_restore: Option<Rectangle<i32, Logical>>,
 }
 
 impl Window {
+    pub fn floating_snap(&self) -> Option<FloatingSnap> {
+        self.floating.snap
+    }
+
     /// Last size explicitly chosen by an owner or interactive floating resize.
     pub fn floating_user_size(&self) -> Option<Size<i32, Logical>> {
         self.floating.user_size
@@ -252,7 +264,8 @@ struct CheckedPlacement {
 }
 
 impl WaylandServer {
-    /// Apply an explicit floating placement and replace its recovery anchor.
+    /// Apply an explicit floating placement and replace its recovery anchor,
+    /// retaining the original free-floating geometry across consecutive snaps.
     pub fn place_floating_snap(
         &mut self,
         output: &WeakOutput,
@@ -260,17 +273,199 @@ impl WaylandServer {
         geometry: Rectangle<i32, Logical>,
     ) -> Result<OperationOutcome, LayoutError> {
         let id = target.id().clone();
-        let outcome = self.arrange_output_windows(output, |_| {
+        let previous_snap = self.window(&id).and_then(Window::floating_snap);
+        let unsnap_restore = self
+            .state
+            .windows
+            .get_mut(&id.surface)
+            .and_then(|w| w.floating.last_unsnap_restore.take());
+        let restore = previous_snap
+            .map(|snap| snap.restore)
+            .or(unsnap_restore)
+            .or_else(|| self.window(&id).and_then(Window::normal_geometry));
+
+        if let Some(outcome) = self.coalesce_in_flight_floating(
+            output,
+            &target,
+            geometry,
+            restore.map(|r| FloatingSnap {
+                slot: geometry,
+                restore: r,
+            }),
+        )? {
+            return Ok(outcome);
+        }
+
+        if let Some(restore) = restore
+            && let Some(window) = self.state.windows.get_mut(&id.surface)
+        {
+            window.floating.snap = Some(FloatingSnap {
+                slot: geometry,
+                restore,
+            });
+        }
+        let outcome = match self.arrange_output_windows(output, |_| {
             vec![WindowPlacement::Floating {
                 target,
                 location: geometry.loc,
                 size: Some(geometry.size),
             }]
-        })?;
+        }) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                if let Some(window) = self.state.windows.get_mut(&id.surface) {
+                    window.floating.snap = previous_snap;
+                }
+                return Err(error);
+            }
+        };
         let window = self.state.windows.get_mut(&id.surface).unwrap();
         window.floating.position_recovered = false;
         window.floating.location = Some(geometry.loc);
         Ok(outcome)
+    }
+
+    /// Restore a snapped floating window to its pre-snap free-floating geometry.
+    pub fn unsnap_floating_window(
+        &mut self,
+        output: &WeakOutput,
+        target: WindowMapping,
+        restore: Rectangle<i32, Logical>,
+    ) -> Result<OperationOutcome, LayoutError> {
+        let id = target.id().clone();
+        if let Some(window) = self.state.windows.get_mut(&id.surface) {
+            window.floating.last_unsnap_restore = None;
+        }
+        if let Some(outcome) = self.coalesce_in_flight_floating(output, &target, restore, None)? {
+            return Ok(outcome);
+        }
+        let previous_snap = self.window(&id).and_then(Window::floating_snap);
+        if let Some(window) = self.state.windows.get_mut(&id.surface) {
+            window.floating.snap = None;
+        }
+        let outcome = match self.arrange_output_windows(output, |_| {
+            vec![WindowPlacement::Floating {
+                target,
+                location: restore.loc,
+                size: Some(restore.size),
+            }]
+        }) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                if let Some(window) = self.state.windows.get_mut(&id.surface) {
+                    window.floating.snap = previous_snap;
+                }
+                return Err(error);
+            }
+        };
+        let window = self.state.windows.get_mut(&id.surface).unwrap();
+        window.floating.position_recovered = false;
+        window.floating.location = Some(restore.loc);
+        Ok(outcome)
+    }
+
+    fn coalesce_in_flight_floating(
+        &mut self,
+        output: &WeakOutput,
+        target: &WindowMapping,
+        geometry: Rectangle<i32, Logical>,
+        next_snap: Option<FloatingSnap>,
+    ) -> Result<Option<OperationOutcome>, LayoutError> {
+        if self.session_locked() {
+            return Err(OperationError::Locked.into());
+        }
+        if self.state.outputs.get(output).is_none() {
+            return Err(OperationError::NoOutput.into());
+        }
+        let id = target.id();
+        let Some(window) = self.window(id).filter(|w| w.matches_mapping(target)) else {
+            return Err(OperationError::StaleTarget.into());
+        };
+        if window.owner_resize.is_none() || window.resize.is_some() {
+            return Ok(None);
+        }
+        if self.state.window_geometry_busy(id) {
+            return Err(OperationError::Busy.into());
+        }
+        if window.output.as_ref().is_none_or(|o| o != output) || window.is_minimized() {
+            return Err(OperationError::BlockedTarget.into());
+        }
+        if window.tiled.is_some() || !window.accepts_normal_operation() {
+            return Err(OperationError::Unsupported.into());
+        }
+        if geometry.size.w <= 0 || geometry.size.h <= 0 {
+            return Err(LayoutError::InvalidSize);
+        }
+        if window.size_constraints().constrain(geometry.size) != geometry.size {
+            return Err(LayoutError::ConstraintConflict);
+        }
+        let base = window.owner_resize.as_ref().unwrap().desired;
+        let previous_loc = window.location;
+        let id_owned = id.clone();
+        self.state
+            .place_arranged_window_geometry(&id_owned, geometry.loc);
+        let animate = self.state.animate_placements();
+        let speed = self.state.animations.speed();
+        {
+            let win = self.state.windows.get_mut(&id_owned.surface).unwrap();
+            win.floating.snap = next_snap;
+            win.floating.position_recovered = false;
+            win.floating.location = Some(geometry.loc);
+            win.set_normal_geometry(geometry);
+            if animate
+                && let Some(prev) = previous_loc
+                && prev != geometry.loc
+            {
+                win.animate_from(prev, std::time::Instant::now(), speed);
+            }
+        }
+        let resized = self.apply_window_size(&id_owned, base, geometry.size, false);
+        self.state
+            .finish_window_placements(std::iter::once(&id_owned), false);
+        Ok(Some(if resized {
+            OperationOutcome::Accepted
+        } else {
+            OperationOutcome::Applied
+        }))
+    }
+
+    /// Stage a floating snap destination while leaving maximized mode so the
+    /// client's restore configure lands directly in the snapped slot.
+    pub fn stage_post_unmaximize_snap(
+        &mut self,
+        target: &WindowMapping,
+        destination: Rectangle<i32, Logical>,
+    ) {
+        let Some(window) = self
+            .state
+            .windows
+            .get_mut(&target.id().surface)
+            .filter(|w| w.matches_mapping(target))
+        else {
+            return;
+        };
+        let restore = window
+            .floating
+            .snap
+            .map(|s| s.restore)
+            .or_else(|| window.normal_geometry())
+            .unwrap_or(destination);
+        window.floating.snap = Some(FloatingSnap {
+            slot: destination,
+            restore,
+        });
+        window.floating.position_recovered = false;
+        window.floating.location = Some(destination.loc);
+        window.set_normal_geometry(destination);
+        if let Some(native) = window.native().cloned() {
+            native.with_pending_state(|state| {
+                set_tiled_states(state, false);
+                state.size = Some(destination.size);
+            });
+            if native.is_initial_configure_sent() {
+                native.send_pending_configure();
+            }
+        }
     }
 
     pub fn layout_view(&self) -> LayoutView<'_> {
@@ -661,6 +856,9 @@ impl WaylandServer {
                 if checked.floating_override && !window.floating_override {
                     window.floating.location = checked.normal.map(|rect| rect.loc);
                     window.floating.position_recovered = false;
+                }
+                if checked.tiled.is_some() || checked.floating_override {
+                    window.floating.snap = None;
                 }
                 window.tiled = checked.tiled;
                 window.constraint_floating = checked.constraint_floating;

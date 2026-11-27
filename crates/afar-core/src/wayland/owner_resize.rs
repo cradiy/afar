@@ -16,6 +16,20 @@ pub(super) struct OwnerResize {
     desired_user_resize: bool,
 }
 
+impl OwnerResize {
+    pub(super) fn new_floating(serial: Serial, size: Size<i32, Logical>) -> Self {
+        Self {
+            serial,
+            sent: size,
+            desired: size,
+            sent_tiled: false,
+            desired_tiled: false,
+            sent_user_resize: false,
+            desired_user_resize: false,
+        }
+    }
+}
+
 fn adjusted(size: Size<i32, Logical>, delta: Point<i32, Logical>) -> Size<i32, Logical> {
     (
         size.w.saturating_add(delta.x).max(1),
@@ -176,13 +190,16 @@ impl State {
         if resize.sent_user_resize && window.floating.user_size == Some(resize.sent) {
             window.floating.user_size = Some(window.geometry().unwrap().size);
         }
+        let surface_id = surface.id();
         if resize.desired == resize.sent && resize.desired_tiled == resize.sent_tiled {
             window.complete_size_motion(self.animations.enabled());
+            self.reanchor_unsnap_commit(&surface_id);
             return;
         }
         let size = window.size_constraints().constrain(resize.desired);
         if size == window.geometry().unwrap().size && resize.desired_tiled == resize.sent_tiled {
             window.complete_size_motion(self.animations.enabled());
+            self.reanchor_unsnap_commit(&surface_id);
             return;
         }
         let native = window.native().unwrap();
@@ -199,5 +216,6 @@ impl State {
             sent_user_resize: resize.desired_user_resize,
             desired_user_resize: resize.desired_user_resize,
         });
+        self.reanchor_unsnap_commit(&surface_id);
     }
 }

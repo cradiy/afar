@@ -568,16 +568,17 @@ impl DesktopPolicy {
     }
 
     fn finish_pointer_move(&mut self, server: &mut WaylandServer) -> bool {
+        let pointer = self.settings.borrow().pointer.clone();
         let completed = if let Some(drop) = server.take_window_move_drop() {
             let window = server.window(&drop.window).unwrap();
             if window.tiled_geometry().is_some() {
                 self.tile_drop = Some(drop);
-            } else if !self.snap.drop(server, &drop) {
+            } else if !self.snap.drop(server, &drop, &pointer) {
                 self.maximize_floating_drop(server, drop);
             }
             true
         } else {
-            self.snap.track_drag(server, &self.shortcuts)
+            self.snap.track_drag(server, &self.shortcuts, &pointer)
         };
         let Some(drop) = self.tile_drop.take() else {
             return completed;

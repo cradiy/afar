@@ -253,11 +253,11 @@ impl SpatialLayout {
         let stage_bottom = (dock_y - (ah * 0.04).clamp(10.0, 26.0)).max(stage_top + 64.0);
         let stage_h = stage_bottom - stage_top;
 
-        let hero_w = (aw * 0.56).clamp(160.0, 1020.0).min(aw - 28.0);
-        let hero_h = (stage_h * 0.92).clamp(96.0, 660.0);
+        let hero_w = (aw * 0.36).clamp(160.0, 740.0).min(aw - 28.0);
+        let hero_h = (stage_h * 0.92).clamp(96.0, 640.0);
         let stage_center_x = ox + aw * 0.5;
         let stage_center_y = stage_top + stage_h * 0.5;
-        let pitch = hero_w * 0.72 + 22.0;
+        let pitch = hero_w * 0.86 + 14.0;
 
         let mut stage = Vec::new();
         for index in 0..count {

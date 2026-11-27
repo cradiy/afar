@@ -240,7 +240,7 @@ impl WaylandServer {
         size: Size<i32, Logical>,
     ) -> Option<Serial> {
         self.state.observe_window(id, super::WindowChange::Geometry);
-        if !self.state.layout_resizing(id) {
+        if !self.state.layout_resizing(id) && !self.state.unsnap_moving(id) {
             self.state.supersede_interaction(id);
         }
         let window = self.window(id).unwrap();

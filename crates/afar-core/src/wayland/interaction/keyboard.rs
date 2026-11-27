@@ -188,6 +188,7 @@ impl State {
                 initial,
                 edges: edge.map(Edges),
                 restore: None,
+                unsnap: None,
                 layout_resize: None,
                 last_motion: None,
             },

@@ -101,6 +101,7 @@ pub(super) enum Direction {
 #[derive(Clone, Copy)]
 pub(super) enum SnapKey {
     Move(Direction),
+    Group(usize),
     Confirm,
     Cancel,
 }
@@ -196,12 +197,26 @@ impl Shortcuts {
         server.set_keyboard_filter(move |mods, symbol, target, inhibited, owned_operation| {
             let settings = settings.borrow();
             if snap_picker.get() {
-                let action = match symbol.modified_sym().raw() {
-                    keysyms::KEY_Left => Some(SnapKey::Move(Direction::Left)),
-                    keysyms::KEY_Right => Some(SnapKey::Move(Direction::Right)),
-                    keysyms::KEY_Up => Some(SnapKey::Move(Direction::Up)),
-                    keysyms::KEY_Down => Some(SnapKey::Move(Direction::Down)),
-                    keysyms::KEY_Return | keysyms::KEY_KP_Enter => Some(SnapKey::Confirm),
+                let sym = binding_sym(&symbol);
+                let action = match sym {
+                    keysyms::KEY_Left | keysyms::KEY_h | keysyms::KEY_H => {
+                        Some(SnapKey::Move(Direction::Left))
+                    }
+                    keysyms::KEY_Right | keysyms::KEY_l | keysyms::KEY_L => {
+                        Some(SnapKey::Move(Direction::Right))
+                    }
+                    keysyms::KEY_Up | keysyms::KEY_k | keysyms::KEY_K => {
+                        Some(SnapKey::Move(Direction::Up))
+                    }
+                    keysyms::KEY_Down | keysyms::KEY_j | keysyms::KEY_J => {
+                        Some(SnapKey::Move(Direction::Down))
+                    }
+                    keysyms::KEY_1..=keysyms::KEY_6 => {
+                        Some(SnapKey::Group((sym - keysyms::KEY_1) as usize))
+                    }
+                    keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space => {
+                        Some(SnapKey::Confirm)
+                    }
                     keysyms::KEY_Escape => Some(SnapKey::Cancel),
                     _ => None,
                 };
