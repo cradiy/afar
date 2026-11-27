@@ -222,6 +222,7 @@ impl SurfaceHit {
 
 pub(super) enum SceneNode<'a> {
     Closing(&'a super::transition::Closing),
+    ClosingLayer(&'a super::transition::ClosingLayer),
     Tabs {
         window: &'a WindowId,
         group: &'a super::tabs::Group,
@@ -231,6 +232,7 @@ pub(super) enum SceneNode<'a> {
         surface: &'a WlSurface,
         origin: Point<f64, Logical>,
         window: Option<&'a WindowId>,
+        layer: Option<&'a super::layer::LayerId>,
         input: bool,
         decorate: bool,
         cursor: bool,
@@ -474,10 +476,19 @@ impl WaylandServer {
                             .map(SceneElement::Window),
                     );
                 }
+                SceneNode::ClosingLayer(closing) => {
+                    elements.extend(
+                        closing
+                            .elements::<R>(renderer, output_origin, scale)
+                            .into_iter()
+                            .map(SceneElement::Window),
+                    );
+                }
                 SceneNode::Tree {
                     surface,
                     origin,
                     window,
+                    layer,
                     decorate,
                     cursor,
                     ..
@@ -504,11 +515,6 @@ impl WaylandServer {
                     let shape = rect
                         .filter(|_| style.corner_radius > 0)
                         .map(|rect| Shape::new(rect, style.corner_radius, output_origin, scale));
-                    let opacity = if decorate {
-                        self.window(window.unwrap()).unwrap().visual.opacity()
-                    } else {
-                        1.
-                    };
                     let physical_scale: Scale<f64> =
                         (scale.x * resize.x, scale.y * resize.y).into();
                     let tree_output = target.or_else(|| {
@@ -530,6 +536,16 @@ impl WaylandServer {
                                 .to_i32_round(),
                         )
                     });
+                    let animated_layer = layer.and_then(|id| self.state.layer(id)).filter(|ls| {
+                        ls.animates_edge() && self.state.animate_placements() && output.is_some()
+                    });
+                    let opacity = if decorate {
+                        self.window(window.unwrap()).unwrap().visual.opacity()
+                    } else if let Some(ls) = animated_layer {
+                        ls.visual_opacity()
+                    } else {
+                        1.
+                    };
                     let mut tree = Vec::new();
                     if let Err(error) =
                         self.append_surface_tree_render_elements(
@@ -566,7 +582,7 @@ impl WaylandServer {
                                         )
                                     },
                                 );
-                                let surface = if decorate {
+                                let surface = if decorate || animated_layer.is_some() {
                                     SceneElement::Rounded(RoundedSurface::new(
                                         element,
                                         programs.clone(),
@@ -590,19 +606,20 @@ impl WaylandServer {
                     {
                         return ControlFlow::Break(Err(error));
                     }
-                    if decorate
+                    if ((decorate
                         && self
                             .window(window.unwrap())
                             .unwrap()
                             .accepts_tab_collection()
-                        && self.state.animate_placements()
+                        && self.state.animate_placements())
+                        || animated_layer.is_some())
                         && !tree.is_empty()
                     {
                         let surfaces = tree
                             .into_iter()
                             .map(|(surface, blur)| {
                                 let SceneElement::Rounded(surface) = surface else {
-                                    unreachable!("a decorated root contains only rounded surfaces")
+                                    unreachable!("a grouped root contains only rounded surfaces")
                                 };
                                 super::transition::WindowSurface { surface, blur }
                             })
@@ -615,17 +632,25 @@ impl WaylandServer {
                             opacity,
                             output.unwrap(),
                         );
-                        let window = self.window(window.unwrap()).unwrap();
-                        window.visual.remember(
-                            image.clone(),
-                            rect.unwrap_or_else(|| {
-                                Rectangle::new(
-                                    window.visual_location(),
-                                    window.displayed_size().unwrap(),
-                                )
-                            }),
-                            window.mode() == super::WindowMode::Fullscreen,
-                        );
+                        if let Some(ls) = animated_layer {
+                            let size = with_renderer_surface_size(surface)
+                                .unwrap_or_else(|| (1, 1).into())
+                                .to_f64();
+                            ls.visual
+                                .remember(image.clone(), Rectangle::new(origin, size), false);
+                        } else {
+                            let window = self.window(window.unwrap()).unwrap();
+                            window.visual.remember(
+                                image.clone(),
+                                rect.unwrap_or_else(|| {
+                                    Rectangle::new(
+                                        window.visual_location(),
+                                        window.displayed_size().unwrap(),
+                                    )
+                                }),
+                                window.mode() == super::WindowMode::Fullscreen,
+                            );
+                        }
                         for surface in image.live() {
                             let blur = surface.blur();
                             elements.push(SceneElement::Window(surface));
@@ -932,6 +957,7 @@ impl State {
                 surface: &self.surfaces[surface],
                 origin: self.pointer.current_location() - *hotspot,
                 window: None,
+                layer: None,
                 input: false,
                 decorate: false,
                 cursor: true,
@@ -943,6 +969,7 @@ impl State {
                     surface: &self.surfaces[surface],
                     origin,
                     window: None,
+                    layer: None,
                     input: false,
                     decorate: false,
                     cursor: true,
@@ -960,6 +987,7 @@ impl State {
                     surface: surface.wl_surface(),
                     origin,
                     window: None,
+                    layer: None,
                     input: true,
                     decorate: false,
                     cursor: false,
@@ -972,16 +1000,19 @@ impl State {
                 surface,
                 origin,
                 window: None,
+                layer: None,
                 input: false,
                 decorate: false,
                 cursor: false,
             })?;
         }
+        self.visit_closing_layers(Layer::Overlay, identity, &mut visit)?;
         for surface in self.scene_layers(Layer::Overlay, identity) {
             self.visit_scene_branch(
                 surface.native.wl_surface(),
-                surface.location.unwrap().to_f64(),
+                surface.displayed_location().unwrap(),
                 None,
+                Some(&surface.id),
                 &mut visit,
             )?;
         }
@@ -1054,14 +1085,37 @@ impl State {
             ControlFlow::Continue(())
         })?;
         for layer in [Layer::Bottom, Layer::Background] {
+            self.visit_closing_layers(layer, identity, &mut visit)?;
             for surface in self.scene_layers(layer, identity) {
                 self.visit_scene_branch(
                     surface.native.wl_surface(),
-                    surface.location.unwrap().to_f64(),
+                    surface.displayed_location().unwrap(),
                     None,
+                    Some(&surface.id),
                     &mut visit,
                 )?;
             }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn visit_closing_layers<B>(
+        &self,
+        layer: Layer,
+        output: Option<&WeakOutput>,
+        visit: &mut impl FnMut(SceneNode<'_>) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
+        for closing in self
+            .layers
+            .closing
+            .iter()
+            .rev()
+            .filter(|closing| closing.layer == layer)
+            .filter(|closing| {
+                output.is_none_or(|identity| closing.output.as_ref() == Some(identity))
+            })
+        {
+            visit(SceneNode::ClosingLayer(closing))?;
         }
         ControlFlow::Continue(())
     }
@@ -1072,14 +1126,18 @@ impl State {
         output: Option<&WeakOutput>,
         visit: &mut impl FnMut(SceneNode<'_>) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
+        if !above_fullscreen {
+            self.visit_closing_layers(Layer::Top, output, visit)?;
+        }
         for surface in self
             .scene_layers(Layer::Top, output)
             .filter(|surface| self.layer_above_fullscreen(surface) == above_fullscreen)
         {
             self.visit_scene_branch(
                 surface.native.wl_surface(),
-                surface.location.unwrap().to_f64(),
+                surface.displayed_location().unwrap(),
                 None,
+                Some(&surface.id),
                 visit,
             )?;
         }
@@ -1119,6 +1177,7 @@ impl State {
                 window.surface(),
                 window.surface_origin(),
                 Some(&window.id),
+                None,
                 &mut visit,
             )?;
             if let Some(buffer) = &window.mode.backdrop
@@ -1155,6 +1214,7 @@ impl State {
         surface: &WlSurface,
         origin: Point<f64, Logical>,
         window: Option<&WindowId>,
+        layer: Option<&super::layer::LayerId>,
         visit: &mut impl FnMut(SceneNode<'_>) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
         if let Some((popup, origin)) = self.input_popup_for_owner(&surface.id()) {
@@ -1162,6 +1222,7 @@ impl State {
                 surface: popup,
                 origin,
                 window,
+                layer: None,
                 input: true,
                 decorate: false,
                 cursor: false,
@@ -1172,6 +1233,7 @@ impl State {
                 surface: popup.native.wl_surface(),
                 origin,
                 window,
+                layer: None,
                 input: true,
                 decorate: false,
                 cursor: false,
@@ -1190,6 +1252,7 @@ impl State {
             surface,
             origin,
             window,
+            layer,
             input: window
                 .and_then(|id| self.windows[&id.surface].visual.opening.as_ref())
                 .is_none_or(super::transition::Opening::accepts_input),
@@ -1260,8 +1323,7 @@ impl State {
             SceneOwner::Layer(id) => self
                 .layer(id)
                 .filter(|layer| layer.mapped)
-                .and_then(|layer| layer.location)
-                .map(|location| location.to_f64()),
+                .and_then(super::layer::Surface::displayed_location),
         }
     }
 

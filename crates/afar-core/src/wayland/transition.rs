@@ -29,6 +29,7 @@ use super::{
 pub(super) mod snapshot;
 
 const MAX_CLOSING: usize = 16;
+const MAX_CLOSING_LAYERS: usize = 8;
 const MAX_TEXELS: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug)]
@@ -294,6 +295,15 @@ pub(super) struct Closing {
     visual: Visual,
     pub fade: Fade,
     minimizing: Option<Minimizing>,
+}
+
+pub(super) struct ClosingLayer {
+    pub layer: smithay::wayland::shell::wlr_layer::Layer,
+    pub surface: ObjectId,
+    pub output: Option<smithay::output::WeakOutput>,
+    visual: Visual,
+    pub fade: Fade,
+    shift: Point<f64, Logical>,
 }
 
 struct Minimizing {
@@ -582,6 +592,45 @@ impl Closing {
         } else {
             0
         };
+        (start..image.elements.len())
+            .map(|index| WindowElement {
+                image: image.clone(),
+                index,
+                closing: Some(sample),
+            })
+            .collect()
+    }
+}
+
+impl ClosingLayer {
+    pub(super) fn elements<R: AppearanceRenderer>(
+        &self,
+        renderer: &mut R,
+        origin: Point<i32, Logical>,
+        scale: Scale<f64>,
+    ) -> Vec<WindowElement<R>> {
+        let Some(image) = self.visual.image::<R>().filter(|image| {
+            image.context == renderer.context_id().erased()
+                && image.origin == origin
+                && image.scale == scale
+        }) else {
+            return Vec::new();
+        };
+        image.set_effects_enabled(false);
+        let offset = self
+            .shift
+            .upscale(1. - self.fade.rendered)
+            .to_physical(scale)
+            .to_i32_round();
+        let sample = ClosingSample {
+            alpha: self.fade.rendered as f32,
+            revision: self.fade.revision,
+            geometry: Some(Rectangle::new(image.bounds.loc + offset, image.bounds.size)),
+        };
+        image
+            .closing_ids
+            .get_or_init(|| (0..image.elements.len()).map(|_| Id::new()).collect());
+        let start = image.elements.len().saturating_sub(1);
         (start..image.elements.len())
             .map(|index| WindowElement {
                 image: image.clone(),
@@ -905,12 +954,52 @@ impl State {
         self.output_update = true;
     }
 
+    pub(super) fn push_closing_layer(
+        &mut self,
+        layer: smithay::wayland::shell::wlr_layer::Layer,
+        surface: ObjectId,
+        output: Option<smithay::output::WeakOutput>,
+        visual: Visual,
+        shift: Point<f64, Logical>,
+    ) {
+        if visual.frame.borrow().is_none() || visual.texels.get() > MAX_TEXELS {
+            return;
+        }
+        self.layers.closing.retain(|entry| entry.surface != surface);
+        while self.layers.closing.len() >= MAX_CLOSING_LAYERS
+            || self
+                .layers
+                .closing
+                .iter()
+                .map(|entry| entry.visual.texels.get())
+                .sum::<u64>()
+                + visual.texels.get()
+                > MAX_TEXELS
+        {
+            self.layers.closing.remove(0);
+        }
+        self.layers.closing.push(ClosingLayer {
+            layer,
+            surface,
+            output,
+            visual,
+            fade: Fade::default(),
+            shift,
+        });
+        self.output_update = true;
+    }
+
     pub(super) fn finish_visuals(&mut self) {
         self.bell.clear();
         self.closing.clear();
+        self.layers.closing.clear();
         self.update_animated_windows(|window| window.visual.opening = None);
         for window in self.windows.values_mut() {
             window.visual = Visual::default();
+        }
+        for layer in &mut self.layers.surfaces {
+            layer.opening = None;
+            layer.visual = Visual::default();
         }
     }
 }

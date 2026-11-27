@@ -59,6 +59,22 @@ struct Extent {
 }
 
 impl Motion {
+    pub(super) fn new(now: Instant, speed: f64) -> Self {
+        Self {
+            offset: (0., 0.).into(),
+            rendered: (0., 0.).into(),
+            velocity: (0., 0.).into(),
+            sampled: now,
+            speed,
+            held: false,
+            extent: None,
+        }
+    }
+
+    pub(super) fn rendered(&self) -> Point<f64, Logical> {
+        self.rendered
+    }
+
     pub(super) fn is_held(&self) -> bool {
         self.held
     }
@@ -76,14 +92,14 @@ impl Motion {
         }
     }
 
-    fn set_speed(&mut self, speed: f64, now: Instant) {
+    pub(super) fn set_speed(&mut self, speed: f64, now: Instant) {
         if !self.held {
             self.integrate(now);
         }
         self.speed = speed;
     }
 
-    fn retarget(&mut self, delta: Point<f64, Logical>, now: Instant) {
+    pub(super) fn retarget(&mut self, delta: Point<f64, Logical>, now: Instant) {
         if !self.held {
             self.integrate(now);
         }
@@ -114,7 +130,7 @@ impl Motion {
         }
     }
 
-    fn sample(&mut self, now: Instant) -> bool {
+    pub(super) fn sample(&mut self, now: Instant) -> bool {
         self.integrate(now);
         self.rendered = self.offset;
         let position = self.offset.x.abs().max(self.offset.y.abs()) >= 0.05
@@ -326,6 +342,21 @@ impl WaylandServer {
         for closing in &mut self.state.closing {
             closing.fade.integrate(now, old_speed);
         }
+        for closing in &mut self.state.layers.closing {
+            closing.fade.integrate(now, old_speed);
+        }
+        for layer in &mut self.state.layers.surfaces {
+            if let Some(opening) = &mut layer.opening {
+                opening.integrate(now, old_speed);
+            }
+            if let Some(motion) = &mut layer.motion {
+                motion.set_speed(settings.speed, now);
+            }
+            if !settings.enabled {
+                layer.motion = None;
+                layer.opening = None;
+            }
+        }
         self.state.update_animated_windows(|window| {
             if let Some(opening) = &mut window.visual.opening {
                 opening.fade.integrate(now, old_speed);
@@ -382,6 +413,16 @@ impl WaylandServer {
             .retain_mut(|closing| closing.fade.sample(now, speed));
         changed |= had_closing;
         active |= !self.state.closing.is_empty();
+        let had_closing_layers = !self.state.layers.closing.is_empty();
+        self.state
+            .layers
+            .closing
+            .retain_mut(|closing| closing.fade.sample(now, speed));
+        changed |= had_closing_layers;
+        active |= !self.state.layers.closing.is_empty();
+        let (layers_changed, layers_active) = self.state.advance_layers(now, speed);
+        changed |= layers_changed;
+        active |= layers_active;
         for index in 0..self.state.stacking.len() {
             let surface = self.state.stacking[index].surface.clone();
             if self.state.windows[&surface]
@@ -475,6 +516,19 @@ impl State {
         self.dock_targets.remove_output(identity);
         self.closing
             .retain(|closing| closing.output.as_ref() != Some(identity));
+        self.layers
+            .closing
+            .retain(|closing| closing.output.as_ref() != Some(identity));
+        for layer in self
+            .layers
+            .surfaces
+            .iter_mut()
+            .filter(|layer| layer.output.as_ref() == Some(identity))
+        {
+            layer.motion = None;
+            layer.opening = None;
+            layer.visual = Default::default();
+        }
         for window in self.windows.values_mut().filter(|window| {
             window
                 .output
@@ -489,6 +543,10 @@ impl State {
     pub(super) fn finish_motion(&mut self) {
         self.switcher = Default::default();
         self.settle_tabs(None);
+        for layer in &mut self.layers.surfaces {
+            layer.motion = None;
+            layer.opening = None;
+        }
         self.update_animated_windows(|window| {
             window.motion = None;
             window.visual.opening = None;

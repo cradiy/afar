@@ -869,3 +869,75 @@ fn session_lock_excludes_shell_layers_popups_and_input_even_when_the_shell_commi
             .all(|pixel| *pixel == 0xffff0000)
     );
 }
+
+#[test]
+fn edge_anchored_layer_animates_entrance_margin_shifts_and_exit_without_redundant_configures() {
+    let mut server = server();
+    server.enable_motion();
+    server.set_rendering_active(true);
+    let (_app, _native, _app_buf, app_id) = app(&mut server);
+    let mut shell = Shell::new(&mut server);
+    let dock = shell.layer(
+        shell::Layer::Top,
+        (0, 2),
+        layer::Anchor::Bottom | layer::Anchor::Left | layer::Anchor::Right,
+        0,
+        layer::KeyboardInteractivity::None,
+    );
+    let _image = dock.map(&mut shell, &mut server, (12, 2), 0xff00ff00);
+    let initial_configures = dock.log.lock().unwrap().configures.len();
+    assert_eq!(initial_configures, 1);
+
+    let t0 = Instant::now();
+    assert!(server.advance_motion(t0));
+    let mut canvas = Canvas::new((12, 8), (10, 20), 1.);
+    // Mid-entrance, the bottom-anchored dock is still sliding in from the bottom edge.
+    assert!(server.advance_motion(t0 + Duration::from_millis(30)));
+    let mid_pixels = canvas.draw(&server).0;
+    assert_ne!(mid_pixels[6 * 12], 0xff00ff00);
+
+    // Once settled, the dock rests at y = 26..28 and intercepts pointer hit-testing there.
+    assert!(!server.advance_motion(t0 + Duration::from_secs(2)));
+    let settled = canvas.draw(&server).0;
+    assert_eq!(settled[6 * 12], 0xff00ff00);
+    assert!(server.window_under((12.5, 26.5).into()).is_none());
+
+    // Margin-only commits animate position without spamming a second configure when size is unchanged.
+    dock.role.set_margin(0, 0, 2, 0);
+    dock.surface.commit();
+    shell.client.sync(&mut server);
+    assert_eq!(
+        dock.log.lock().unwrap().configures.len(),
+        initial_configures
+    );
+    let t1 = Instant::now();
+    assert!(server.advance_motion(t1 + Duration::from_millis(20)));
+    assert!(!server.advance_motion(t1 + Duration::from_secs(2)));
+    let shifted = canvas.draw(&server).0;
+    assert_eq!(shifted[4 * 12], 0xff00ff00);
+    assert!(server.window_under((12.5, 24.5).into()).is_none());
+    assert_eq!(
+        server.window_under((12.5, 27.5).into()).unwrap().window,
+        app_id
+    );
+
+    // Unmapping retains a slide-out visual that fades off the bottom edge without blocking input.
+    dock.surface.attach(None, 0, 0);
+    dock.surface.commit();
+    shell.client.sync(&mut server);
+    assert_eq!(
+        server.window_under((12.5, 24.5).into()).unwrap().window,
+        app_id
+    );
+    let t2 = Instant::now();
+    assert!(server.advance_motion(t2));
+    assert!(server.advance_motion(t2 + Duration::from_millis(25)));
+    let closing_pixels = canvas.draw(&server).0;
+    assert!(
+        closing_pixels.iter().any(|&p| p != 0xff0000ff),
+        "expected closing layer snapshot while sliding off-screen"
+    );
+    assert!(!server.advance_motion(t2 + Duration::from_secs(2)));
+    let final_pixels = canvas.draw(&server).0;
+    assert!(final_pixels.iter().all(|&p| p == 0xff0000ff));
+}

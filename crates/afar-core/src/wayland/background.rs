@@ -247,7 +247,7 @@ impl<R: AppearanceRenderer> BlurElement<R> {
             surface,
             output,
             scale,
-            shape,
+            mut shape,
             opacity,
             kind,
         } = geometry;
@@ -257,34 +257,54 @@ impl<R: AppearanceRenderer> BlurElement<R> {
             .current()
             .blur_region
             .clone()?;
-        let mut regions = Vec::new();
-        for (kind, rect) in region.rects {
-            // Clip before conversion so a client's coordinates cannot overflow
-            // output-physical arithmetic. wl_region operations are ordered.
-            let local = Rectangle::from_size(surface.size.to_logical(scale));
-            let Some(rect) = rect.to_f64().intersection(local) else {
-                continue;
-            };
-            let rect = Rectangle::new(
-                surface.loc + rect.loc.to_physical(scale),
-                rect.size.to_physical(scale),
-            )
-            .to_i32_round();
-            let Some(rect) = rect
-                .intersection(surface.to_i32_round())
-                .and_then(|rect| rect.intersection(output))
-            else {
-                continue;
-            };
-            regions = Rectangle::subtract_rects_many_in_place(regions, [rect]);
-            if matches!(kind, RectangleKind::Add) {
-                regions.push(rect);
-            }
-        }
-        let area = regions.iter().copied().reduce(|a, b| a.merge(b))?;
         if opacity == 0. {
             return None;
         }
+        let local = Rectangle::from_size(surface.size.to_logical(scale));
+        let (regions, area) = if shape.is_none()
+            && let Some((logical_rect, radius)) = infer_rounded_strip_shape(&region.rects, local)
+        {
+            let physical_rect = Rectangle::new(
+                surface.loc + logical_rect.loc.to_physical(scale),
+                logical_rect.size.to_physical(scale),
+            );
+            let area = physical_rect
+                .to_i32_round()
+                .intersection(surface.to_i32_round())
+                .and_then(|rect| rect.intersection(output))?;
+            shape = Some(Shape {
+                rect: physical_rect,
+                scale,
+                radius,
+            });
+            (vec![area], area)
+        } else {
+            let mut regions = Vec::new();
+            for (kind, rect) in region.rects {
+                // Clip before conversion so a client's coordinates cannot overflow
+                // output-physical arithmetic. wl_region operations are ordered.
+                let Some(rect) = rect.to_f64().intersection(local) else {
+                    continue;
+                };
+                let rect = Rectangle::new(
+                    surface.loc + rect.loc.to_physical(scale),
+                    rect.size.to_physical(scale),
+                )
+                .to_i32_round();
+                let Some(rect) = rect
+                    .intersection(surface.to_i32_round())
+                    .and_then(|rect| rect.intersection(output))
+                else {
+                    continue;
+                };
+                regions = Rectangle::subtract_rects_many_in_place(regions, [rect]);
+                if matches!(kind, RectangleKind::Add) {
+                    regions.push(rect);
+                }
+            }
+            let area = regions.iter().copied().reduce(|a, b| a.merge(b))?;
+            (regions, area)
+        };
         let margin = (8. * scale.x.max(scale.y)).ceil() as i32 + 2;
         let bounds = Rectangle::new(
             (area.loc.x - margin, area.loc.y - margin).into(),
@@ -384,5 +404,147 @@ impl<R: AppearanceRenderer> RenderElement<R> for BlurElement<R> {
             damage,
             cache.expect("framebuffer effects own an output cache"),
         )
+    }
+}
+
+fn infer_rounded_strip_shape(
+    rects: &[(RectangleKind, Rectangle<i32, smithay::utils::Logical>)],
+    local: Rectangle<f64, smithay::utils::Logical>,
+) -> Option<(Rectangle<f64, smithay::utils::Logical>, f64)> {
+    let k = rects.len();
+    if k < 3 || k.is_multiple_of(2) {
+        return None;
+    }
+    if rects
+        .iter()
+        .any(|(kind, r)| !matches!(kind, RectangleKind::Add) || r.size.w <= 0 || r.size.h <= 0)
+    {
+        return None;
+    }
+    for pair in rects.windows(2) {
+        if pair[1].1.loc.y != pair[0].1.loc.y.checked_add(pair[0].1.size.h)? {
+            return None;
+        }
+    }
+    let min_x = rects.iter().map(|(_, r)| r.loc.x).min()?;
+    let max_right = rects
+        .iter()
+        .filter_map(|(_, r)| r.loc.x.checked_add(r.size.w))
+        .max()?;
+    let min_y = rects[0].1.loc.y;
+    let max_y = rects[k - 1].1.loc.y.checked_add(rects[k - 1].1.size.h)?;
+    let full_w = max_right.checked_sub(min_x)?;
+    let full_h = max_y.checked_sub(min_y)?;
+    let mid = k / 2;
+    if rects[0].1.loc.x <= min_x || rects[mid].1.loc.x != min_x {
+        return None;
+    }
+    for index in 0..k {
+        let strip = rects[index].1;
+        if (strip.loc.x - min_x) != (max_right - (strip.loc.x + strip.size.w)) {
+            return None;
+        }
+        let mirror = rects[k - 1 - index].1;
+        if strip.loc.x != mirror.loc.x || strip.size != mirror.size {
+            return None;
+        }
+    }
+    for index in 0..mid {
+        if rects[index].1.loc.x <= rects[index + 1].1.loc.x {
+            return None;
+        }
+    }
+    let corner_h: i32 = rects[..mid].iter().map(|(_, r)| r.size.h).sum();
+    let radius = f64::from(corner_h);
+    if radius < 2. || corner_h * 2 > full_h || corner_h * 2 > full_w {
+        return None;
+    }
+    for (_, strip) in &rects[..mid] {
+        let y0 = f64::from(strip.loc.y - min_y);
+        let y1 = y0 + f64::from(strip.size.h);
+        let nearest = (y0 + y1) * 0.5 - 0.5;
+        let dy = (radius - nearest - 0.5).max(0.);
+        let expected = (radius - (radius * radius - dy * dy).max(0.).sqrt()).ceil();
+        let actual = f64::from(strip.loc.x - min_x);
+        if (actual - expected).abs() > 1.5 {
+            return None;
+        }
+    }
+    let logical = Rectangle::new(
+        (f64::from(min_x), f64::from(min_y)).into(),
+        (f64::from(full_w), f64::from(full_h)).into(),
+    );
+    local.contains_rect(logical).then_some((logical, radius))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::utils::Logical;
+
+    fn rounded_strips(
+        origin: (i32, i32),
+        size: (i32, i32),
+        radius: f64,
+    ) -> Vec<(RectangleKind, Rectangle<i32, Logical>)> {
+        let (w, h) = size;
+        let r = radius.clamp(0., f64::from(w.min(h)) / 2.);
+        let mut strips: Vec<(RectangleKind, Rectangle<i32, Logical>)> = Vec::new();
+        for y in 0..h {
+            let nearest = f64::from(y.min(h - y - 1));
+            let inset = if nearest < r {
+                let dy = r - nearest - 0.5;
+                (r - (r * r - dy * dy).max(0.).sqrt()).ceil() as i32
+            } else {
+                0
+            };
+            let sw = w - inset * 2;
+            if sw <= 0 {
+                continue;
+            }
+            let rect = Rectangle::new((origin.0 + inset, origin.1 + y).into(), (sw, 1).into());
+            if let Some((_, prev)) = strips.last_mut()
+                && prev.loc.x == rect.loc.x
+                && prev.size.w == rect.size.w
+            {
+                prev.size.h += 1;
+            } else {
+                strips.push((RectangleKind::Add, rect));
+            }
+        }
+        strips
+    }
+
+    #[test]
+    fn rounded_strip_stack_synthesizes_exact_sdf_shape_while_preserving_arbitrary_regions() {
+        let local = Rectangle::from_size((400., 96.).into());
+        let dock = rounded_strips((80, 20), (240, 58), 20.);
+        let (rect, radius) = infer_rounded_strip_shape(&dock, local).expect("dock rounded pill");
+        assert_eq!(rect, Rectangle::new((80., 20.).into(), (240., 58.).into()));
+        assert_eq!(radius, 20.);
+
+        // Subtracted regions and non-circular stepped polygons must keep exact client strips.
+        let mut with_hole = dock;
+        with_hole.push((
+            RectangleKind::Subtract,
+            Rectangle::new((100, 30).into(), (20, 10).into()),
+        ));
+        assert!(infer_rounded_strip_shape(&with_hole, local).is_none());
+
+        let plus_shape = vec![
+            (
+                RectangleKind::Add,
+                Rectangle::new((20, 0).into(), (20, 12).into()),
+            ),
+            (
+                RectangleKind::Add,
+                Rectangle::new((0, 12).into(), (60, 20).into()),
+            ),
+            (
+                RectangleKind::Add,
+                Rectangle::new((20, 32).into(), (20, 12).into()),
+            ),
+        ];
+        assert!(infer_rounded_strip_shape(&plus_shape, local).is_none());
     }
 }

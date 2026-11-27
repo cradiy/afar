@@ -27,6 +27,7 @@ pub(super) struct LayerId {
 pub(super) struct Layers {
     shell: WlrLayerShellState,
     pub surfaces: Vec<Surface>,
+    pub closing: Vec<super::transition::ClosingLayer>,
     pub restore: Option<WindowId>,
 }
 
@@ -39,9 +40,13 @@ pub(super) struct Surface {
     closed: bool,
     pub location: Option<Point<i32, Logical>>,
     pub output: Option<smithay::output::WeakOutput>,
+    configured_size: Option<Size<i32, Logical>>,
     in_flight: Option<Serial>,
     layout: Option<LayerSurfaceCachedState>,
     content_size: Option<Size<i32, Logical>>,
+    pub motion: Option<super::motion::Motion>,
+    pub opening: Option<super::transition::Fade>,
+    pub visual: super::transition::Visual,
 }
 
 impl Layers {
@@ -52,6 +57,7 @@ impl Layers {
                 ClientState::is_unrestricted,
             ),
             surfaces: Vec::new(),
+            closing: Vec::new(),
             restore: None,
         }
     }
@@ -62,6 +68,38 @@ impl Surface {
         self.native.with_cached_state(|state| *state)
     }
 
+    pub(super) fn animates_edge(&self) -> bool {
+        self.layout.as_ref().and_then(slide_edge).is_some()
+    }
+
+    pub(super) fn motion_offset(&self) -> Point<f64, Logical> {
+        self.motion
+            .as_ref()
+            .map_or((0., 0.).into(), super::motion::Motion::rendered)
+    }
+
+    pub(super) fn displayed_location(&self) -> Option<Point<f64, Logical>> {
+        self.location
+            .map(|location| location.to_f64() + self.motion_offset())
+    }
+
+    pub(super) fn visual_opacity(&self) -> f32 {
+        self.opening
+            .as_ref()
+            .map_or(1., |fade| (1. - fade.rendered).clamp(0., 1.) as f32)
+    }
+
+    fn animate_from(&mut self, previous: Point<i32, Logical>, now: std::time::Instant, speed: f64) {
+        let Some(location) = self.location else {
+            return;
+        };
+        let delta = previous.to_f64() - location.to_f64();
+        let motion = self
+            .motion
+            .get_or_insert_with(|| super::motion::Motion::new(now, speed));
+        motion.retarget(delta, now);
+    }
+
     fn close(&mut self) {
         if !self.closed && self.native.alive() {
             self.native.send_close();
@@ -69,6 +107,10 @@ impl Surface {
         self.closed = true;
         self.mapped = false;
         self.location = None;
+        self.configured_size = None;
+        self.motion = None;
+        self.opening = None;
+        self.visual = Default::default();
     }
 }
 
@@ -96,7 +138,7 @@ impl State {
             .surfaces
             .iter()
             .find(|surface| surface.id.surface == *root && surface.mapped && !surface.closed)
-            .and_then(|surface| surface.location.map(|location| location.to_f64()))
+            .and_then(Surface::displayed_location)
     }
 
     pub(super) fn scene_layers<'a>(
@@ -197,28 +239,33 @@ impl State {
     }
 
     pub(super) fn commit_layer(&mut self, root: &WlSurface) {
-        let Some(surface) = self
+        let Some(index) = self
             .layers
             .surfaces
-            .iter_mut()
-            .find(|surface| surface.native.wl_surface() == root && !surface.closed)
+            .iter()
+            .position(|surface| surface.native.wl_surface() == root && !surface.closed)
         else {
             return;
         };
-        let was_mapped = surface.mapped;
-        let layout = surface.state();
+        let was_mapped = self.layers.surfaces[index].mapped;
+        let layout = self.layers.surfaces[index].state();
         let content_size = with_renderer_surface_state(root, |state| {
             state.buffer().map(|_| state.view().unwrap().dst)
         })
         .flatten();
-        surface.mapped = layout.last_acked.is_some() && content_size.is_some();
-        let changed = was_mapped != surface.mapped
-            || !surface.committed
-            || surface.content_size != content_size
-            || surface
+        let next_mapped = layout.last_acked.is_some() && content_size.is_some();
+        let changed = was_mapped != next_mapped
+            || !self.layers.surfaces[index].committed
+            || self.layers.surfaces[index].content_size != content_size
+            || self.layers.surfaces[index]
                 .layout
                 .as_ref()
                 .is_none_or(|previous| !same_layout(previous, &layout));
+        if was_mapped && !next_mapped {
+            self.start_layer_exit_visual(&root.id());
+        }
+        let surface = &mut self.layers.surfaces[index];
+        surface.mapped = next_mapped;
         surface.layout = Some(layout);
         surface.content_size = content_size;
         surface.committed = !(was_mapped && !surface.mapped);
@@ -230,7 +277,11 @@ impl State {
         }
         if was_mapped && !surface.mapped {
             surface.location = None;
+            surface.configured_size = None;
             surface.in_flight = None;
+            surface.motion = None;
+            surface.opening = None;
+            surface.visual = Default::default();
             self.dismiss_root_popups(&root.id());
             self.clear_output_tree(&root.id());
         }
@@ -247,6 +298,9 @@ impl State {
         {
             return;
         }
+        self.layers
+            .closing
+            .retain(|closing| closing.surface != *root);
         self.dismiss_root_popups(root);
         self.clear_output_tree(root);
         self.layers
@@ -255,7 +309,87 @@ impl State {
         self.arrange_layers();
     }
 
+    fn start_layer_exit_visual(&mut self, root: &ObjectId) {
+        if !self.animate_placements() {
+            return;
+        }
+        let Some(index) =
+            self.layers.surfaces.iter().position(|surface| {
+                surface.id.surface == *root && surface.mapped && !surface.closed
+            })
+        else {
+            return;
+        };
+        let Some(location) = self.layers.surfaces[index].location else {
+            return;
+        };
+        let Some(size) = self.layers.surfaces[index].content_size else {
+            return;
+        };
+        let Some(layout) = self.layers.surfaces[index].layout else {
+            return;
+        };
+        let Some(edge) = slide_edge(&layout) else {
+            return;
+        };
+        let Some(output_id) = self.layers.surfaces[index].output.clone() else {
+            return;
+        };
+        let Some(output) = self.outputs.get(&output_id) else {
+            return;
+        };
+        let full = Rectangle::new(
+            output.configuration.location,
+            output.configuration.bounds().size.to_i32_round(),
+        );
+        let offscreen = edge_offscreen_origin(edge, full, location, size);
+        let current = location.to_f64() + self.layers.surfaces[index].motion_offset();
+        let shift = offscreen.to_f64() - current;
+        let visual = std::mem::take(&mut self.layers.surfaces[index].visual);
+        self.push_closing_layer(layout.layer, root.clone(), Some(output_id), visual, shift);
+    }
+
+    pub(super) fn advance_layers(&mut self, now: std::time::Instant, speed: f64) -> (bool, bool) {
+        let mut changed = false;
+        let mut active = false;
+        let mut moved = Vec::new();
+        for surface in &mut self.layers.surfaces {
+            let visible = surface.mapped && !surface.closed && surface.location.is_some();
+            let before = (surface.motion_offset(), surface.visual_opacity());
+            if let Some(opening) = &mut surface.opening {
+                changed = true;
+                if visible && opening.sample(now, speed) {
+                    active = true;
+                } else {
+                    surface.opening = None;
+                }
+            }
+            if let Some(motion) = &mut surface.motion {
+                changed = true;
+                if visible && motion.sample(now) {
+                    active = true;
+                } else {
+                    surface.motion = None;
+                }
+            }
+            if visible && before != (surface.motion_offset(), surface.visual_opacity()) {
+                moved.push(surface.native.wl_surface().clone());
+            }
+        }
+        if !moved.is_empty() {
+            self.output_update = true;
+            for root in moved {
+                self.refresh_output_tree(&root);
+                self.refresh_root_popups(&root.id());
+            }
+        }
+        (changed, active)
+    }
+
     pub(super) fn close_output_layers(&mut self, identity: &smithay::output::WeakOutput) {
+        self.layers
+            .closing
+            .retain(|closing| closing.output.as_ref() != Some(identity));
         let roots: Vec<_> = self
             .layers
             .surfaces
@@ -279,7 +413,12 @@ impl State {
     }
 
     pub(super) fn arrange_layers(&mut self) {
+        let animate = self.animate_placements();
+        let animations_enabled = self.animations.enabled();
+        let speed = self.animations.speed();
+        let now = std::time::Instant::now();
         let mut changed = false;
+        let mut remapped = Vec::new();
         for output in self.outputs.iter_mut() {
             let full = Rectangle::new(
                 output.configuration.location,
@@ -317,12 +456,43 @@ impl State {
                             surface.close();
                             continue;
                         };
+                        let previous_location = surface.location;
                         surface.location = surface.mapped.then_some(location);
-                        surface
-                            .native
-                            .with_pending_state(|pending| pending.size = Some(configured));
-                        if surface.in_flight.is_none() {
-                            surface.in_flight = surface.native.send_pending_configure();
+                        if surface.mapped {
+                            if animate {
+                                match (previous_location, slide_edge(&state)) {
+                                    (None, Some(slide)) => {
+                                        remapped.push(surface.id.surface.clone());
+                                        let start = edge_offscreen_origin(
+                                            slide,
+                                            full,
+                                            location,
+                                            actual.unwrap(),
+                                        );
+                                        if start != location {
+                                            surface.animate_from(start, now, speed);
+                                            surface.opening =
+                                                Some(super::transition::Fade::default());
+                                        }
+                                    }
+                                    (Some(prev), _) if prev != location => {
+                                        surface.animate_from(prev, now, speed);
+                                    }
+                                    _ => (),
+                                }
+                            } else if !animations_enabled {
+                                surface.motion = None;
+                                surface.opening = None;
+                            }
+                        }
+                        if surface.configured_size != Some(configured) {
+                            surface.configured_size = Some(configured);
+                            surface
+                                .native
+                                .with_pending_state(|pending| pending.size = Some(configured));
+                            if surface.in_flight.is_none() {
+                                surface.in_flight = surface.native.send_pending_configure();
+                            }
                         }
                         if surface.mapped
                             && let ExclusiveZone::Exclusive(amount) = state.exclusive_zone
@@ -345,6 +515,11 @@ impl State {
                 changed = true;
                 output.work_area = available;
             }
+        }
+        if !remapped.is_empty() {
+            self.layers
+                .closing
+                .retain(|closing| !remapped.contains(&closing.surface));
         }
         if changed {
             self.reconfigure_window_modes();
@@ -401,9 +576,13 @@ impl WlrLayerShellHandler for State {
             closed: false,
             location: None,
             output: assigned,
+            configured_size: None,
             in_flight: None,
             layout: None,
             content_size: None,
+            motion: None,
+            opening: None,
+            visual: Default::default(),
         };
         if closed {
             surface.close();
@@ -436,6 +615,39 @@ impl WlrLayerShellHandler for State {
 
     fn new_popup(&mut self, parent: LayerSurface, popup: PopupSurface) {
         self.attach_layer_popup(parent, popup);
+    }
+}
+
+fn slide_edge(state: &LayerSurfaceCachedState) -> Option<Anchor> {
+    if !matches!(state.layer, Layer::Overlay | Layer::Top | Layer::Bottom) {
+        return None;
+    }
+    match (
+        state.anchor.contains(Anchor::TOP),
+        state.anchor.contains(Anchor::BOTTOM),
+        state.anchor.contains(Anchor::LEFT),
+        state.anchor.contains(Anchor::RIGHT),
+    ) {
+        (false, true, _, _) => Some(Anchor::BOTTOM),
+        (true, false, _, _) => Some(Anchor::TOP),
+        (_, _, true, false) => Some(Anchor::LEFT),
+        (_, _, false, true) => Some(Anchor::RIGHT),
+        _ => None,
+    }
+}
+
+fn edge_offscreen_origin(
+    edge: Anchor,
+    full: Rectangle<i32, Logical>,
+    location: Point<i32, Logical>,
+    size: Size<i32, Logical>,
+) -> Point<i32, Logical> {
+    match edge {
+        Anchor::BOTTOM => (location.x, full.loc.y + full.size.h).into(),
+        Anchor::TOP => (location.x, full.loc.y - size.h).into(),
+        Anchor::LEFT => (full.loc.x - size.w, location.y).into(),
+        Anchor::RIGHT => (full.loc.x + full.size.w, location.y).into(),
+        _ => location,
     }
 }
 
