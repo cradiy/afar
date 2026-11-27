@@ -376,6 +376,15 @@ impl State {
                 .as_ref()
                 .and_then(Resource::client)
                 .is_some_and(|client| client.get_data::<super::ClientState>().is_some());
+        let takeover_space = (!self.session_lock.active())
+            .then(|| {
+                self.agent_spaces
+                    .view
+                    .filter(|view| view.mode == super::AgentViewMode::Takeover)
+                    .map(|view| view.space)
+            })
+            .flatten();
+        let mut forward_to_agent = false;
         let filter = |data: &mut Self, modifiers: &ModifiersState, symbol: KeysymHandle<'_>| {
             let modifiers_changed = data.input_method.physical_modifiers != *modifiers;
             let operation = data
@@ -456,6 +465,11 @@ impl State {
                 data.keyboard_trigger = None;
                 return FilterResult::Intercept((false, modifiers_changed));
             }
+            if takeover_space.is_some() {
+                forward_to_agent = true;
+                data.keyboard_trigger = None;
+                return FilterResult::Intercept((false, modifiers_changed));
+            }
             if state == KeyState::Pressed {
                 data.keyboard_trigger =
                     focus
@@ -488,6 +502,9 @@ impl State {
             FilterResult::<(bool, bool)>::Forward
         };
         let filtered = keyboard.input_from_source(source, self, key, state, serial, time, filter);
+        if forward_to_agent && let Some(space) = takeover_space {
+            self.forward_key_to_agent_space(space, key, state, serial, time);
+        }
         if let Some((cancel, modifiers_changed)) = filtered {
             if modifiers_changed {
                 // A consumed key still changes seat modifiers. Keep both the

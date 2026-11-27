@@ -281,3 +281,55 @@ fn startup_waits_for_the_session_and_xwayland_drains_past_capacity_and_runs_once
         );
     }
 }
+
+#[test]
+fn isolated_agent_launch_sets_agent_wayland_display_and_scrubs_host_control_and_x11() {
+    let directory = tempfile::tempdir().unwrap();
+    let host_wayland = directory.path().join("host-wayland.sock");
+    let host_control = directory.path().join("host-control.sock");
+    let agent_wayland = directory.path().join("agent-wayland.sock");
+    let report = directory.path().join("isolated-env.json");
+
+    let mut launcher = Launcher::new(host_wayland, host_control).unwrap();
+    launcher
+        .set_xwayland(Some((":99".into(), directory.path().join("xauth"))))
+        .unwrap();
+    let mut server = WaylandServer::new().unwrap();
+    let observations =
+        crate::control::Observations::new(&mut server, afar_control::Publisher::new().unwrap());
+    let mut loop_ = EventLoop::<usize>::try_new().unwrap();
+    let handle = loop_.handle();
+    let watcher = handle.clone();
+    let dispatcher = Dispatcher::new(launcher, move |event: Completion, _, count: &mut usize| {
+        *count += 1;
+        complete(&watcher, event, &observations)
+    });
+    handle.register_dispatcher(dispatcher.clone()).unwrap();
+
+    let argv: Arc<[String]> = vec![
+        "/usr/bin/python3".into(),
+        "-c".into(),
+        "import os,sys,json;open(sys.argv[1],'w').write(json.dumps({'wayland':os.getenv('WAYLAND_DISPLAY'),'control':os.getenv('AFAR_CONTROL_SOCKET'),'display':os.getenv('DISPLAY'),'authority':os.getenv('XAUTHORITY')}))".into(),
+        report.to_str().unwrap().into(),
+    ]
+    .into();
+    dispatcher
+        .as_source_mut()
+        .request_isolated(agent_wayland.clone(), argv, None)
+        .unwrap();
+
+    let mut completed = 0;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while completed < 1 || !report.exists() {
+        assert!(std::time::Instant::now() < deadline);
+        loop_
+            .dispatch(Duration::from_millis(20), &mut completed)
+            .unwrap();
+    }
+    let env: afar_control::Value =
+        afar_control::serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!(env["wayland"], agent_wayland.to_str().unwrap());
+    assert!(env["control"].is_null());
+    assert!(env["display"].is_null());
+    assert!(env["authority"].is_null());
+}

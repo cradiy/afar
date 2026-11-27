@@ -47,6 +47,49 @@ impl DesktopPolicy {
             return Self::prepare_spawn(server, argv.into(), invocation.target.is_some())
                 .map(ControlEffect::Spawn);
         }
+        match invocation.action {
+            Action::SpaceSwitch { slot } => {
+                if invocation.target.is_some() {
+                    return Err(Failure::new(
+                        "invalid_params",
+                        "space.switch does not accept a window target",
+                    ));
+                }
+                if server.session_locked() {
+                    return Err(failure(OperationError::Locked));
+                }
+                self.control_focus_admission(server)?;
+                let target = server
+                    .ensure_interactive_space(slot)
+                    .ok_or_else(|| Failure::new("invalid_params", "Space slot must be in 1..=9"))?;
+                let changed = self.switch_to_space(server, Some(target));
+                return Ok(ControlEffect::Window(if changed {
+                    OperationOutcome::Applied
+                } else {
+                    OperationOutcome::Unchanged
+                }));
+            }
+            Action::SpaceStep { previous } => {
+                if invocation.target.is_some() {
+                    return Err(Failure::new(
+                        "invalid_params",
+                        "space.step does not accept a window target",
+                    ));
+                }
+                if server.session_locked() {
+                    return Err(failure(OperationError::Locked));
+                }
+                self.control_focus_admission(server)?;
+                let target = server.step_interactive_space(previous);
+                let changed = self.switch_to_space(server, target);
+                return Ok(ControlEffect::Window(if changed {
+                    OperationOutcome::Applied
+                } else {
+                    OperationOutcome::Unchanged
+                }));
+            }
+            _ => {}
+        }
         self.execute_window_control(server, invocation)
             .map(ControlEffect::Window)
     }
@@ -111,8 +154,21 @@ impl DesktopPolicy {
         };
         let operation = match invocation.action {
             Action::SnapPicker => return self.request_snap_picker(server, &target),
-            Action::Spawn { .. } => {
-                unreachable!("application launch does not resolve a window target")
+            Action::Spawn { .. } | Action::SpaceSwitch { .. } | Action::SpaceStep { .. } => {
+                unreachable!("non-window actions do not resolve a window target")
+            }
+            Action::WindowMoveToSpace { slot } => {
+                self.control_focus_admission(server)?;
+                let dest = server.ensure_interactive_space(slot).ok_or_else(|| {
+                    Failure::new("invalid_params", "Space slot must be in 1..=9")
+                })?;
+                if server.window(&target).is_some_and(|w| w.space() == dest) {
+                    return Ok(OperationOutcome::Unchanged);
+                }
+                if server.move_window_to_space(&target, dest) {
+                    return Ok(OperationOutcome::Applied);
+                }
+                return Err(failure(OperationError::BlockedTarget));
             }
             Action::LayoutCenterColumn {} => {
                 return self

@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 
 use crate::Failure;
 
-pub const ACTIONS: [&str; 24] = [
+pub const ACTIONS: [&str; 27] = [
     "app.spawn",
     "window.focus",
     "window.close",
@@ -19,8 +19,11 @@ pub const ACTIONS: [&str; 24] = [
     "window.toggle_floating",
     "window.set_always_on_top",
     "window.toggle_always_on_top",
+    "window.move_to_space",
     "focus.direction",
     "focus.cycle",
+    "space.switch",
+    "space.step",
     "layout.move",
     "layout.join",
     "layout.split",
@@ -173,6 +176,24 @@ pub enum Action {
         #[arg(long)]
         previous: bool,
     },
+    #[serde(rename = "space.switch")]
+    #[command(name = "space.switch")]
+    SpaceSwitch {
+        #[arg(long)]
+        slot: u32,
+    },
+    #[serde(rename = "space.step")]
+    #[command(name = "space.step")]
+    SpaceStep {
+        #[arg(long)]
+        previous: bool,
+    },
+    #[serde(rename = "window.move_to_space")]
+    #[command(name = "window.move_to_space")]
+    WindowMoveToSpace {
+        #[arg(long)]
+        slot: u32,
+    },
 }
 
 #[derive(Debug)]
@@ -206,6 +227,27 @@ impl Invocation {
         }
         if matches!(action, Action::SnapPicker) && (has_args || target.is_some()) {
             return Err(invalid("window.snap_picker does not accept args or target"));
+        }
+        match &action {
+            Action::SpaceSwitch { slot } => {
+                if !(1..=9).contains(slot) {
+                    return Err(invalid("space.switch slot must be in 1..=9"));
+                }
+                if target.is_some() {
+                    return Err(invalid("space.switch does not accept a window target"));
+                }
+            }
+            Action::SpaceStep { .. } => {
+                if target.is_some() {
+                    return Err(invalid("space.step does not accept a window target"));
+                }
+            }
+            Action::WindowMoveToSpace { slot } => {
+                if !(1..=9).contains(slot) {
+                    return Err(invalid("window.move_to_space slot must be in 1..=9"));
+                }
+            }
+            _ => {}
         }
         Ok(Self { action, target })
     }

@@ -15,5 +15,5 @@ pub use command::{
 pub use endpoint::Endpoint;
 pub use protocol::{Backend, Failure, Hello, Reply, Request};
 pub use publisher::{Incoming, Publisher, Responder};
-pub use serde_json::{Value, json};
+pub use serde_json::{self, Value, json};
 pub use source::Source;

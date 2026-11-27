@@ -50,6 +50,13 @@ impl WaylandServer {
         if self.state.input_activity != InputActivity::Enabled || !self.state.pointer_present {
             return;
         }
+        if !self.session_locked()
+            && self
+                .agent_view()
+                .is_some_and(|view| view.mode == super::AgentViewMode::Takeover)
+        {
+            return;
+        }
         if event.delta != (0., 0.).into() || event.delta_unaccel != (0., 0.).into() {
             self.state.notify_activity();
         }
@@ -90,6 +97,26 @@ impl WaylandServer {
                 self.state.notify_activity();
             }
             self.state.pointer_present = true;
+            if !self.session_locked()
+                && let Some(view) = self.agent_view()
+                && view.mode == super::AgentViewMode::Takeover
+            {
+                let pointer = self.state.pointer.clone();
+                pointer.motion(
+                    &mut self.state,
+                    None,
+                    &smithay::input::pointer::MotionEvent {
+                        location,
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time,
+                    },
+                );
+                pointer.frame(&mut self.state);
+                if let Some(mapped) = self.map_takeover_pointer(view.space, location) {
+                    self.agent_space_pointer_motion(view.space, mapped, time);
+                }
+                return;
+            }
             self.state.refresh_constraints(false);
             if let Some(location) = self.state.constrain_pointer(location) {
                 self.state.sync_pointer(location, time, true);
@@ -105,6 +132,14 @@ impl WaylandServer {
 
     pub fn pointer_button(&mut self, button: u32, state: ButtonState, time: InputTime) {
         if self.state.input_activity != InputActivity::Enabled || !self.state.pointer_present {
+            return;
+        }
+        if !self.session_locked()
+            && let Some(view) = self.agent_view()
+            && view.mode == super::AgentViewMode::Takeover
+        {
+            self.state.notify_activity();
+            self.agent_space_pointer_button(view.space, button, state, time);
             return;
         }
         if !self.state.virtual_pointers.button(button, state) {
@@ -190,6 +225,14 @@ impl WaylandServer {
 
     pub fn pointer_axis(&mut self, frame: AxisFrame) {
         if self.state.input_activity != InputActivity::Enabled || !self.state.pointer_present {
+            return;
+        }
+        if !self.session_locked()
+            && let Some(view) = self.agent_view()
+            && view.mode == super::AgentViewMode::Takeover
+        {
+            self.state.notify_activity();
+            self.agent_space_pointer_axis(view.space, frame);
             return;
         }
         self.state.notify_activity();

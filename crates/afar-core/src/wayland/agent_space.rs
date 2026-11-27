@@ -2,12 +2,19 @@ use std::{
     collections::HashMap,
     fs, io,
     os::{fd::AsFd, unix::net::UnixStream},
-    path::PathBuf,
-    time::Duration,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use smithay::{
-    backend::input::{ButtonState, InputTime, KeyState},
+    backend::{
+        allocator::Fourcc,
+        input::{ButtonState, InputTime, KeyState},
+        renderer::{
+            Bind, Color32F, ExportMem, Offscreen, element::Id, pixman::PixmanRenderer,
+            utils::CommitCounter,
+        },
+    },
     input::{
         Seat, SeatState,
         keyboard::{FilterResult, KeyboardHandle, Keycode, XkbConfig},
@@ -21,7 +28,7 @@ use smithay::{
             backend::{ClientId, DisconnectReason},
         },
     },
-    utils::{Logical, Physical, Point, SERIAL_COUNTER, Size, Transform},
+    utils::{Logical, Physical, Point, Rectangle, SERIAL_COUNTER, Size, Transform},
     wayland::{
         compositor::{SurfaceAttributes, TraversalAction, with_surface_tree_downward},
         output::OutputGlobal,
@@ -29,12 +36,59 @@ use smithay::{
     },
 };
 
+use crate::composition::{OutputCompositor, OutputGeometry};
+
 use super::{
-    ClientState, OutputConfiguration, SpaceId, State, WaylandServer, WindowId, WlSurface,
+    ClientState, OperationError, OutputConfiguration, SpaceId, State, WaylandServer, WindowId,
+    WlSurface,
     appearance::AppearanceRenderer,
     input_activity::InputSerials,
+    overlay::{Overlay, OverlayGeometry, PANEL},
     scene::{SceneElement, SceneHit, WindowHit},
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentSpaceLifetime {
+    Manual,
+    OwnerConnection(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentViewMode {
+    Detached,
+    Preview,
+    Observe,
+    Takeover,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentView {
+    pub space: SpaceId,
+    pub mode: AgentViewMode,
+    pub exclusive: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentSpaceMeta {
+    pub id: SpaceId,
+    pub name: String,
+    pub socket: Option<PathBuf>,
+    pub width: i32,
+    pub height: i32,
+    pub scale: f64,
+    pub window_count: usize,
+    pub lifetime: AgentSpaceLifetime,
+    pub idle_timeout_secs: Option<u64>,
+    pub view_mode: AgentViewMode,
+    pub exclusive: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentScreenshot {
+    pub width: i32,
+    pub height: i32,
+    pub bytes: usize,
+}
 
 pub(super) struct AgentRuntime {
     pub(super) space: SpaceId,
@@ -49,6 +103,9 @@ pub(super) struct AgentRuntime {
     clients: Vec<ClientId>,
     socket_token: Option<RegistrationToken>,
     socket_path: Option<PathBuf>,
+    pub(super) lifetime: AgentSpaceLifetime,
+    pub(super) idle_timeout_secs: Option<u64>,
+    pub(super) last_activity: Instant,
 }
 
 pub(super) struct AgentSpaces {
@@ -56,6 +113,12 @@ pub(super) struct AgentSpaces {
     loop_: Option<EventLoop<'static, Vec<(UnixStream, SpaceId)>>>,
     listener_count: usize,
     pub(super) runtimes: HashMap<SpaceId, AgentRuntime>,
+    pub(super) view: Option<AgentView>,
+    pub(super) view_revision: CommitCounter,
+    preview_bg_id: Id,
+    preview_border_id: Id,
+    view_backdrop_id: Id,
+    view_banner_id: Id,
 }
 
 impl AgentSpaces {
@@ -65,7 +128,22 @@ impl AgentSpaces {
             loop_: Some(EventLoop::try_new()?),
             listener_count: 0,
             runtimes: HashMap::new(),
+            view: None,
+            view_revision: CommitCounter::default(),
+            preview_bg_id: Id::new(),
+            preview_border_id: Id::new(),
+            view_backdrop_id: Id::new(),
+            view_banner_id: Id::new(),
         })
+    }
+
+    pub(super) fn touch(&mut self, space: SpaceId) {
+        if let Some(runtime) = self.runtimes.get_mut(&space) {
+            runtime.last_activity = Instant::now();
+        }
+        if self.view.is_some_and(|view| view.space == space) {
+            self.view_revision.increment();
+        }
     }
 
     pub(super) fn stop(&mut self, transport: &super::transport::Transport) -> io::Result<()> {
@@ -187,6 +265,9 @@ impl AgentSpaces {
                 clients: Vec::new(),
                 socket_token: None,
                 socket_path: None,
+                lifetime: AgentSpaceLifetime::Manual,
+                idle_timeout_secs: None,
+                last_activity: Instant::now(),
             },
         );
     }
@@ -250,6 +331,74 @@ impl State {
             SceneHit::Tab(_) | SceneHit::Titlebar { .. } => None,
         }
     }
+
+    pub(super) fn forward_key_to_agent_space(
+        &mut self,
+        space: SpaceId,
+        key: Keycode,
+        state: KeyState,
+        serial: smithay::utils::Serial,
+        time: InputTime,
+    ) -> bool {
+        let Some(runtime) = self.agent_spaces.runtimes.get(&space) else {
+            return false;
+        };
+        let keyboard = runtime.keyboard.clone();
+        if let Some(focus) = keyboard.current_focus()
+            && let Some(runtime) = self.agent_spaces.runtimes.get_mut(&space)
+        {
+            runtime.input_serials.record(
+                usize::from(state == KeyState::Released),
+                serial,
+                focus.id(),
+            );
+        }
+        keyboard.input(self, key, state, serial, time, |_, _, _| {
+            FilterResult::<()>::Forward
+        });
+        self.agent_spaces.touch(space);
+        self.output_update = true;
+        true
+    }
+}
+
+fn fit_rect(
+    container: Rectangle<f64, Logical>,
+    content: Size<f64, Logical>,
+) -> Option<(Rectangle<f64, Logical>, f64)> {
+    if container.size.w <= 0.0 || container.size.h <= 0.0 || content.w <= 0.0 || content.h <= 0.0 {
+        return None;
+    }
+    let fit = (container.size.w / content.w).min(container.size.h / content.h);
+    if !fit.is_finite() || fit <= 0.0 {
+        return None;
+    }
+    let size = content.upscale(fit);
+    let loc = container.loc + ((container.size - size) / 2.0).to_point();
+    Some((Rectangle::new(loc, size), fit))
+}
+
+fn pip_container(
+    output: Rectangle<f64, Logical>,
+    agent_size: Size<f64, Logical>,
+) -> Option<Rectangle<f64, Logical>> {
+    if output.size.w < 48.0 || output.size.h < 48.0 || agent_size.w <= 0.0 || agent_size.h <= 0.0
+    {
+        return None;
+    }
+    let margin = (output.size.w * 0.04).clamp(4.0, 20.0);
+    let max_w = (output.size.w * 0.28).clamp(32.0, 480.0).min(output.size.w - margin * 2.0);
+    let max_h = (output.size.h * 0.35).clamp(24.0, 320.0).min(output.size.h - margin * 2.0);
+    let fit = (max_w / agent_size.w).min(max_h / agent_size.h);
+    if !fit.is_finite() || fit <= 0.0 {
+        return None;
+    }
+    let size = agent_size.upscale(fit);
+    let loc = Point::from((
+        output.loc.x + output.size.w - size.w - margin,
+        output.loc.y + output.size.h - size.h - margin,
+    ));
+    Some(Rectangle::new(loc, size))
 }
 
 impl WaylandServer {
@@ -366,6 +515,186 @@ impl WaylandServer {
         self.state.agent_spaces.configuration(space)
     }
 
+    pub fn is_agent_space(&self, space: SpaceId) -> bool {
+        self.state.spaces.is_agent(space)
+    }
+
+    pub fn set_agent_space_lifetime(
+        &mut self,
+        space: SpaceId,
+        lifetime: AgentSpaceLifetime,
+        idle_timeout_secs: Option<u64>,
+    ) -> bool {
+        let Some(runtime) = self.state.agent_spaces.runtimes.get_mut(&space) else {
+            return false;
+        };
+        runtime.lifetime = lifetime;
+        runtime.idle_timeout_secs = idle_timeout_secs;
+        runtime.last_activity = Instant::now();
+        true
+    }
+
+    pub fn has_idle_timeout_agent_spaces(&self) -> bool {
+        self.state
+            .agent_spaces
+            .runtimes
+            .values()
+            .any(|runtime| runtime.idle_timeout_secs.is_some())
+    }
+
+    pub fn agent_space_socket(&self, space: SpaceId) -> Option<&Path> {
+        self.state
+            .agent_spaces
+            .runtimes
+            .get(&space)
+            .and_then(|runtime| runtime.socket_path.as_deref())
+    }
+
+    pub fn agent_view(&self) -> Option<AgentView> {
+        self.state.agent_spaces.view
+    }
+
+    pub fn set_agent_view(
+        &mut self,
+        space: Option<SpaceId>,
+        mode: AgentViewMode,
+        exclusive: bool,
+    ) -> Result<Option<AgentView>, OperationError> {
+        if self.session_locked() {
+            return Err(OperationError::Locked);
+        }
+        let next = match mode {
+            AgentViewMode::Detached => {
+                if space.is_none()
+                    || self
+                        .state
+                        .agent_spaces
+                        .view
+                        .is_some_and(|view| Some(view.space) == space)
+                {
+                    None
+                } else {
+                    self.state.agent_spaces.view
+                }
+            }
+            AgentViewMode::Preview | AgentViewMode::Observe | AgentViewMode::Takeover => {
+                let Some(space) = space.filter(|id| self.state.agent_spaces.contains(*id)) else {
+                    return Err(OperationError::StaleTarget);
+                };
+                self.state.agent_spaces.touch(space);
+                Some(AgentView {
+                    space,
+                    mode,
+                    exclusive: mode == AgentViewMode::Takeover && exclusive,
+                })
+            }
+        };
+        if self.state.agent_spaces.view != next {
+            let takeover_toggled = self
+                .state
+                .agent_spaces
+                .view
+                .is_some_and(|v| v.mode == AgentViewMode::Takeover)
+                != next.is_some_and(|v| v.mode == AgentViewMode::Takeover);
+            self.state.agent_spaces.view = next;
+            self.state.agent_spaces.view_revision.increment();
+            if takeover_toggled {
+                self.state.refresh_pointer(InputTime::now());
+            }
+            self.state.output_update = true;
+        }
+        Ok(self.state.agent_spaces.view)
+    }
+
+    pub fn agent_space_input_blocked(&self, space: SpaceId) -> bool {
+        self.state.agent_spaces.view
+            == Some(AgentView {
+                space,
+                mode: AgentViewMode::Takeover,
+                exclusive: true,
+            })
+    }
+
+    pub fn agent_space_meta(&self, space: SpaceId) -> Option<AgentSpaceMeta> {
+        let info = self.space(space)?;
+        let runtime = self.state.agent_spaces.runtimes.get(&space)?;
+        let active_view = self
+            .state
+            .agent_spaces
+            .view
+            .filter(|view| view.space == space);
+        Some(AgentSpaceMeta {
+            id: space,
+            name: info.name,
+            socket: runtime.socket_path.clone(),
+            width: runtime.configuration.size.w,
+            height: runtime.configuration.size.h,
+            scale: runtime.configuration.scale,
+            window_count: info.window_count,
+            lifetime: runtime.lifetime,
+            idle_timeout_secs: runtime.idle_timeout_secs,
+            view_mode: active_view.map_or(AgentViewMode::Detached, |view| view.mode),
+            exclusive: active_view.is_some_and(|view| view.exclusive),
+        })
+    }
+
+    pub fn agent_spaces_meta(&self) -> Vec<AgentSpaceMeta> {
+        let mut spaces: Vec<_> = self
+            .state
+            .agent_spaces
+            .runtimes
+            .keys()
+            .filter_map(|space| self.agent_space_meta(*space))
+            .collect();
+        spaces.sort_by_key(|meta| meta.id.raw());
+        spaces
+    }
+
+    pub fn retire_expired_agent_spaces(
+        &mut self,
+        now: Instant,
+        connection_live: impl Fn(u64) -> bool,
+    ) -> Vec<SpaceId> {
+        let viewed = self.state.agent_spaces.view.map(|view| view.space);
+        let expired: Vec<SpaceId> = self
+            .state
+            .agent_spaces
+            .runtimes
+            .iter()
+            .filter_map(|(&space, runtime)| {
+                let owner_dead = match runtime.lifetime {
+                    AgentSpaceLifetime::Manual => false,
+                    AgentSpaceLifetime::OwnerConnection(conn) => !connection_live(conn),
+                };
+                if owner_dead {
+                    return Some(space);
+                }
+                let timeout = runtime.idle_timeout_secs?;
+                if viewed == Some(space) {
+                    return None;
+                }
+                let has_windows = self
+                    .state
+                    .windows
+                    .values()
+                    .any(|window| window.mapped && window.space == space);
+                if has_windows {
+                    return None;
+                }
+                (now.saturating_duration_since(runtime.last_activity)
+                    >= Duration::from_secs(timeout))
+                .then_some(space)
+            })
+            .collect();
+        let mut destroyed = Vec::new();
+        for space in expired {
+            if self.destroy_agent_space(space) {
+                destroyed.push(space);
+            }
+        }
+        destroyed
+    }
+
     pub fn destroy_agent_space(&mut self, space: SpaceId) -> bool {
         if !self.state.spaces.is_agent(space) {
             return false;
@@ -373,6 +702,16 @@ impl WaylandServer {
         let Some(mut runtime) = self.state.agent_spaces.runtimes.remove(&space) else {
             return false;
         };
+        if self
+            .state
+            .agent_spaces
+            .view
+            .is_some_and(|view| view.space == space)
+        {
+            self.state.agent_spaces.view = None;
+            self.state.agent_spaces.view_revision.increment();
+            self.state.output_update = true;
+        }
         if self.active_space() == space
             && let Some(interactive) = self.state.spaces.first_interactive()
         {
@@ -521,6 +860,8 @@ impl WaylandServer {
             runtime.focused_window = target_id;
         }
         keyboard.set_focus(&mut self.state, surface, SERIAL_COUNTER.next_serial());
+        self.state.agent_spaces.touch(space);
+        self.state.output_update = true;
         true
     }
 
@@ -552,6 +893,7 @@ impl WaylandServer {
             },
         );
         pointer.frame(&mut self.state);
+        self.state.agent_spaces.touch(space);
         true
     }
 
@@ -595,6 +937,41 @@ impl WaylandServer {
             },
         );
         pointer.frame(&mut self.state);
+        self.state.agent_spaces.touch(space);
+        if self
+            .state
+            .agent_spaces
+            .view
+            .is_some_and(|view| view.space == space)
+        {
+            self.state.output_update = true;
+        }
+        true
+    }
+
+    pub fn agent_space_pointer_axis(
+        &mut self,
+        space: SpaceId,
+        frame: smithay::input::pointer::AxisFrame,
+    ) -> bool {
+        if !self.input_active() || self.session_locked() {
+            return false;
+        }
+        let Some(runtime) = self.state.agent_spaces.runtimes.get(&space) else {
+            return false;
+        };
+        let pointer = runtime.pointer.clone();
+        pointer.axis(&mut self.state, frame);
+        pointer.frame(&mut self.state);
+        self.state.agent_spaces.touch(space);
+        if self
+            .state
+            .agent_spaces
+            .view
+            .is_some_and(|view| view.space == space)
+        {
+            self.state.output_update = true;
+        }
         true
     }
 
@@ -608,24 +985,276 @@ impl WaylandServer {
         if !self.input_active() || self.session_locked() {
             return false;
         }
-        let Some(runtime) = self.state.agent_spaces.runtimes.get(&space) else {
+        if !self.state.agent_spaces.contains(space) {
             return false;
-        };
-        let keyboard = runtime.keyboard.clone();
-        let serial = SERIAL_COUNTER.next_serial();
-        if let Some(focus) = keyboard.current_focus()
-            && let Some(runtime) = self.state.agent_spaces.runtimes.get_mut(&space)
-        {
-            runtime.input_serials.record(
-                usize::from(state == KeyState::Released),
-                serial,
-                focus.id(),
-            );
         }
-        keyboard.input(&mut self.state, key, state, serial, time, |_, _, _| {
-            FilterResult::<()>::Forward
+        self.state
+            .forward_key_to_agent_space(space, key, state, SERIAL_COUNTER.next_serial(), time)
+    }
+
+    pub(super) fn map_takeover_pointer(
+        &self,
+        space: SpaceId,
+        location: Point<f64, Logical>,
+    ) -> Option<Point<f64, Logical>> {
+        let runtime = self.state.agent_spaces.runtimes.get(&space)?;
+        let container = self
+            .state
+            .outputs
+            .focused()
+            .map(|output| output.configuration.bounds())
+            .unwrap_or_else(|| Rectangle::new((0.0, 0.0).into(), runtime.configuration.bounds().size));
+        let (fitted, fit) = fit_rect(container, runtime.configuration.bounds().size)?;
+        let raw = Point::from((
+            (location.x - fitted.loc.x) / fit,
+            (location.y - fitted.loc.y) / fit,
+        ));
+        Some(runtime.configuration.clamp_input(raw))
+    }
+
+    pub fn capture_agent_space_png(
+        &mut self,
+        space: SpaceId,
+        path: &Path,
+        advance_frame: bool,
+    ) -> Result<AgentScreenshot, io::Error> {
+        if !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Screenshot path must be absolute",
+            ));
+        }
+        let parent = path.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "Screenshot path requires parent")
+        })?;
+        let Some(config) = self.state.agent_spaces.configuration(space) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Target space is not an active agent space",
+            ));
+        };
+        let mut renderer = PixmanRenderer::new().map_err(io::Error::other)?;
+        let buffer_size = (config.size.w, config.size.h).into();
+        let mut image = renderer
+            .create_buffer(Fourcc::Argb8888, buffer_size)
+            .map_err(io::Error::other)?;
+        let mut compositor = OutputCompositor::new(OutputGeometry {
+            size: config.size,
+            scale: config.scale.into(),
+            transform: Transform::Normal,
         });
-        true
+        let elements = self
+            .render_agent_space_elements(&mut renderer, space)
+            .map_err(io::Error::other)?;
+        let rgba = {
+            let mut target = renderer.bind(&mut image).map_err(io::Error::other)?;
+            let rendered = compositor
+                .render(
+                    &mut renderer,
+                    &mut target,
+                    0,
+                    &elements,
+                    Color32F::new(0.0, 0.0, 0.0, 1.0),
+                )
+                .map_err(io::Error::other)?;
+            rendered.sync.wait().map_err(io::Error::other)?;
+            let mapping = renderer
+                .copy_framebuffer(
+                    &target,
+                    Rectangle::from_size(buffer_size),
+                    Fourcc::Argb8888,
+                )
+                .map_err(io::Error::other)?;
+            let raw = renderer.map_texture(&mapping).map_err(io::Error::other)?;
+            let mut rgba = Vec::with_capacity(raw.len());
+            for &pixel in raw.as_chunks::<4>().0 {
+                let value = u32::from_ne_bytes(pixel);
+                rgba.extend_from_slice(&[
+                    (value >> 16) as u8,
+                    (value >> 8) as u8,
+                    value as u8,
+                    (value >> 24) as u8,
+                ]);
+            }
+            rgba
+        };
+        let mut encoded = Vec::new();
+        {
+            let mut encoder =
+                png::Encoder::new(&mut encoded, config.size.w as u32, config.size.h as u32);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().map_err(io::Error::other)?;
+            writer.write_image_data(&rgba).map_err(io::Error::other)?;
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        io::Write::write_all(&mut temp, &encoded)?;
+        temp.persist(path).map_err(|error| error.error)?;
+        if advance_frame {
+            self.send_agent_space_frame_callbacks(
+                space,
+                Duration::from_micros(InputTime::now().micros()),
+            );
+            let _ = self.flush();
+        }
+        self.state.agent_spaces.touch(space);
+        Ok(AgentScreenshot {
+            width: config.size.w,
+            height: config.size.h,
+            bytes: encoded.len(),
+        })
+    }
+
+    pub(super) fn agent_view_elements<R>(
+        &self,
+        renderer: &mut R,
+        target: Option<OutputConfiguration>,
+        output: Option<&WeakOutput>,
+        geometry: OverlayGeometry,
+        programs: Option<&R::Programs>,
+        blur_programs: Option<&R::BlurPrograms>,
+    ) -> Result<Vec<SceneElement<R>>, R::Error>
+    where
+        R: AppearanceRenderer,
+        R::TextureId: Send + Clone + 'static,
+    {
+        let Some(view) = self.state.agent_spaces.view else {
+            return Ok(Vec::new());
+        };
+        if view.mode == AgentViewMode::Detached {
+            return Ok(Vec::new());
+        }
+        let on_target = output.is_none()
+            || self
+                .state
+                .outputs
+                .focused()
+                .is_some_and(|focused| Some(&focused.output.downgrade()) == output);
+        if !on_target {
+            return Ok(Vec::new());
+        }
+        let Some(runtime) = self.state.agent_spaces.runtimes.get(&view.space) else {
+            return Ok(Vec::new());
+        };
+        let Some(programs) = programs else {
+            return Ok(Vec::new());
+        };
+        let container = target
+            .map(|config| config.bounds())
+            .or_else(|| {
+                self.state
+                    .outputs
+                    .focused()
+                    .map(|focused| focused.configuration.bounds())
+            })
+            .unwrap_or_else(|| {
+                Rectangle::new(geometry.origin.to_f64(), runtime.configuration.bounds().size)
+            });
+        let agent_size = runtime.configuration.bounds().size;
+        let overlay = Overlay {
+            programs,
+            blur: blur_programs,
+            output: geometry.output,
+            revision: self.state.agent_spaces.view_revision,
+        };
+        let mut elements = Vec::new();
+        let (box_rect, fit, is_pip) = match view.mode {
+            AgentViewMode::Preview => {
+                let Some(rect) = pip_container(container, agent_size) else {
+                    return Ok(Vec::new());
+                };
+                let Some((fitted, fit)) = fit_rect(rect, agent_size) else {
+                    return Ok(Vec::new());
+                };
+                (fitted, fit, true)
+            }
+            AgentViewMode::Observe | AgentViewMode::Takeover => {
+                let Some((fitted, fit)) = fit_rect(container, agent_size) else {
+                    return Ok(Vec::new());
+                };
+                (fitted, fit, false)
+            }
+            AgentViewMode::Detached => return Ok(Vec::new()),
+        };
+
+        if is_pip {
+            let pip_shape = geometry.shape(box_rect, 8);
+            elements.push(overlay.stroke(
+                &self.state.agent_spaces.preview_border_id,
+                pip_shape,
+                2.0,
+                [0.16, 0.75, 0.70, 0.92],
+            ));
+        } else {
+            let banner_rect = Rectangle::new(container.loc, (container.size.w, 4.0).into());
+            let banner_color = if view.mode == AgentViewMode::Takeover {
+                [0.92, 0.62, 0.14, 0.95]
+            } else {
+                [0.16, 0.75, 0.70, 0.95]
+            };
+            elements.push(overlay.fill(
+                &self.state.agent_spaces.view_banner_id,
+                geometry.shape(banner_rect, 0),
+                banner_color,
+            ));
+        }
+
+        let clip_shape = geometry.shape(box_rect, if is_pip { 8 } else { 0 });
+        for id in self.state.stacking.iter().rev() {
+            let Some(window) = self
+                .state
+                .window(id)
+                .filter(|w| w.mapped && !w.is_minimized() && w.space == view.space)
+            else {
+                continue;
+            };
+            let Some(loc) = window.location() else {
+                continue;
+            };
+            let Some(geom) = window.geometry().filter(|g| !g.size.is_empty()) else {
+                continue;
+            };
+            let dest_logical = Rectangle::new(
+                box_rect.loc + loc.to_f64().upscale(fit),
+                geom.size.to_f64().upscale(fit),
+            );
+            let dest_phys = Rectangle::new(
+                (dest_logical.loc - geometry.origin.to_f64())
+                    .to_physical(geometry.scale)
+                    .to_i32_round(),
+                dest_logical.size.to_physical(geometry.scale).to_i32_round(),
+            );
+            if dest_phys.is_empty() {
+                continue;
+            }
+            self.push_window_preview(
+                renderer,
+                window,
+                clip_shape,
+                dest_phys,
+                geometry.scale,
+                1.0,
+                &overlay,
+                2,
+                &mut elements,
+            )?;
+        }
+
+        if is_pip {
+            elements.push(overlay.fill(
+                &self.state.agent_spaces.preview_bg_id,
+                geometry.shape(box_rect, 8),
+                PANEL,
+            ));
+        } else {
+            elements.push(overlay.fill(
+                &self.state.agent_spaces.view_backdrop_id,
+                geometry.shape(container, 0),
+                [0.06, 0.07, 0.09, 1.0],
+            ));
+        }
+
+        Ok(elements)
     }
 
     pub fn render_agent_space_elements<R>(

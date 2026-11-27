@@ -435,7 +435,8 @@ impl WaylandServer {
         let overlays_visible = !self.session_locked()
             && (self.state.switcher.visible_on(output)
                 || self.state.overview.visible_on(output)
-                || self.state.snap_overlay.visible_on(output));
+                || self.state.snap_overlay.visible_on(output)
+                || self.state.agent_spaces.view.is_some());
         let (programs, blur_programs) = self.scene_programs(renderer, overlays_visible)?;
         let mut elements = Vec::new();
         if let Some(ring) =
@@ -458,13 +459,48 @@ impl WaylandServer {
             scale,
             output: output_bounds,
         };
-        let mut switcher = self.switcher_elements(
+        let agent_view = if !self.session_locked() {
+            self.agent_view_elements(
+                renderer,
+                target,
+                output,
+                geometry,
+                programs.as_ref(),
+                blur_programs.as_ref(),
+            )?
+        } else {
+            Vec::new()
+        };
+        let fullscreen_agent = !agent_view.is_empty()
+            && self.state.agent_spaces.view.is_some_and(|view| {
+                matches!(
+                    view.mode,
+                    super::AgentViewMode::Observe | super::AgentViewMode::Takeover
+                )
+            });
+        if fullscreen_agent {
+            return self.render_windows_elements(
+                renderer,
+                target,
+                output,
+                output_origin,
+                scale,
+                None,
+                programs,
+                blur_programs,
+                elements,
+                agent_view,
+                |visit| self.state.visit_cursor_nodes(cursor, visit),
+            );
+        }
+        let mut switcher = agent_view;
+        switcher.extend(self.switcher_elements(
             renderer,
             output,
             geometry,
             programs.as_ref(),
             blur_programs.as_ref(),
-        )?;
+        )?);
         switcher.extend(self.overview_elements(
             renderer,
             output,
@@ -1120,6 +1156,13 @@ impl State {
         excluded: Option<&WindowId>,
         track_tab_hover: bool,
     ) -> (Option<SceneHit>, Option<(WindowId, Option<usize>)>) {
+        if self
+            .agent_spaces
+            .view
+            .is_some_and(|view| view.mode == super::AgentViewMode::Takeover)
+        {
+            return (None, None);
+        }
         let output = self
             .outputs
             .iter()
@@ -1234,9 +1277,8 @@ impl State {
         self.visit_scene_with_cursor(output, true, visit)
     }
 
-    fn visit_scene_with_cursor<B>(
+    fn visit_cursor_nodes<B>(
         &self,
-        identity: Option<&WeakOutput>,
         cursor: bool,
         mut visit: impl FnMut(SceneNode<'_>) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
@@ -1267,6 +1309,16 @@ impl State {
                 })?;
             }
         }
+        ControlFlow::Continue(())
+    }
+
+    fn visit_scene_with_cursor<B>(
+        &self,
+        identity: Option<&WeakOutput>,
+        cursor: bool,
+        mut visit: impl FnMut(SceneNode<'_>) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
+        self.visit_cursor_nodes(cursor, &mut visit)?;
         if self.session_lock.active() {
             for (surface, origin) in self.lock_surfaces() {
                 if identity

@@ -44,6 +44,121 @@ enum Command {
         #[command(subcommand)]
         action: Action,
     },
+    Agent {
+        #[command(subcommand)]
+        operation: AgentCommand,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum AgentLifetimeArg {
+    Manual,
+    #[value(name = "owner_connection")]
+    OwnerConnection,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum AgentButtonArg {
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum AgentKeyStateArg {
+    Pressed,
+    Released,
+}
+
+#[derive(Subcommand)]
+enum AgentCommand {
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value_t = 1280)]
+        width: i32,
+        #[arg(long, default_value_t = 720)]
+        height: i32,
+        #[arg(long, default_value_t = 1.0)]
+        scale: f64,
+        #[arg(long, value_enum, default_value_t = AgentLifetimeArg::Manual)]
+        lifetime: AgentLifetimeArg,
+        #[arg(long)]
+        idle_timeout: Option<u64>,
+    },
+    List,
+    State {
+        #[arg(long)]
+        space: String,
+    },
+    Destroy {
+        #[arg(long)]
+        space: String,
+    },
+    Spawn {
+        #[arg(long)]
+        space: String,
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        argv: Vec<String>,
+    },
+    Screenshot {
+        #[arg(long)]
+        space: String,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        advance_frame: bool,
+    },
+    Click {
+        #[arg(long)]
+        space: String,
+        #[arg(long, allow_hyphen_values = true)]
+        x: f64,
+        #[arg(long, allow_hyphen_values = true)]
+        y: f64,
+        #[arg(long, value_enum, default_value_t = AgentButtonArg::Left)]
+        button: AgentButtonArg,
+    },
+    Motion {
+        #[arg(long)]
+        space: String,
+        #[arg(long, allow_hyphen_values = true)]
+        x: f64,
+        #[arg(long, allow_hyphen_values = true)]
+        y: f64,
+    },
+    Key {
+        #[arg(long)]
+        space: String,
+        #[arg(long)]
+        keycode: u32,
+        #[arg(long, value_enum, default_value_t = AgentKeyStateArg::Pressed)]
+        state: AgentKeyStateArg,
+    },
+    Focus {
+        #[arg(long)]
+        space: String,
+        #[arg(long)]
+        window: Option<String>,
+    },
+    Preview {
+        #[arg(long)]
+        space: String,
+    },
+    Observe {
+        #[arg(long)]
+        space: String,
+    },
+    Takeover {
+        #[arg(long)]
+        space: String,
+        #[arg(long)]
+        shared: bool,
+    },
+    Detach {
+        #[arg(long)]
+        space: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -189,7 +304,143 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             "{}",
             client.call("command.execute", Invocation { action, target }.params())?
         ),
+        Command::Agent { operation } => run_agent(&mut client, operation)?,
     }
+    Ok(())
+}
+
+fn run_agent(
+    client: &mut Client,
+    operation: AgentCommand,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let reply = match operation {
+        AgentCommand::Create {
+            name,
+            width,
+            height,
+            scale,
+            lifetime,
+            idle_timeout,
+        } => {
+            let mut params = serde_json::Map::new();
+            params.insert("name".into(), afar_control::json!(name));
+            params.insert("width".into(), afar_control::json!(width));
+            params.insert("height".into(), afar_control::json!(height));
+            params.insert("scale".into(), afar_control::json!(scale));
+            params.insert(
+                "lifetime".into(),
+                afar_control::json!(match lifetime {
+                    AgentLifetimeArg::Manual => "manual",
+                    AgentLifetimeArg::OwnerConnection => "owner_connection",
+                }),
+            );
+            if let Some(secs) = idle_timeout {
+                params.insert("idle_timeout_secs".into(), afar_control::json!(secs));
+            }
+            client.call("agent.create", serde_json::Value::Object(params))?
+        }
+        AgentCommand::List => client.call("agent.list", afar_control::json!({}))?,
+        AgentCommand::State { space } => {
+            client.call("agent.state", afar_control::json!({ "space": space }))?
+        }
+        AgentCommand::Destroy { space } => {
+            client.call("agent.destroy", afar_control::json!({ "space": space }))?
+        }
+        AgentCommand::Spawn { space, argv } => client.call(
+            "agent.spawn",
+            afar_control::json!({ "space": space, "argv": argv }),
+        )?,
+        AgentCommand::Screenshot {
+            space,
+            output,
+            advance_frame,
+        } => client.call(
+            "agent.screenshot",
+            afar_control::json!({
+                "space": space,
+                "path": output,
+                "advance_frame": advance_frame,
+            }),
+        )?,
+        AgentCommand::Click {
+            space,
+            x,
+            y,
+            button,
+        } => client.call(
+            "agent.input",
+            afar_control::json!({
+                "space": space,
+                "event": {
+                    "type": "pointer_click",
+                    "x": x,
+                    "y": y,
+                    "button": match button {
+                        AgentButtonArg::Left => "left",
+                        AgentButtonArg::Right => "right",
+                        AgentButtonArg::Middle => "middle",
+                    },
+                },
+            }),
+        )?,
+        AgentCommand::Motion { space, x, y } => client.call(
+            "agent.input",
+            afar_control::json!({
+                "space": space,
+                "event": { "type": "pointer_motion", "x": x, "y": y },
+            }),
+        )?,
+        AgentCommand::Key {
+            space,
+            keycode,
+            state,
+        } => client.call(
+            "agent.input",
+            afar_control::json!({
+                "space": space,
+                "event": {
+                    "type": "key",
+                    "keycode": keycode,
+                    "state": match state {
+                        AgentKeyStateArg::Pressed => "pressed",
+                        AgentKeyStateArg::Released => "released",
+                    },
+                },
+            }),
+        )?,
+        AgentCommand::Focus { space, window } => client.call(
+            "agent.input",
+            afar_control::json!({
+                "space": space,
+                "event": { "type": "focus_window", "window": window },
+            }),
+        )?,
+        AgentCommand::Preview { space } => client.call(
+            "agent.view",
+            afar_control::json!({ "space": space, "mode": "preview" }),
+        )?,
+        AgentCommand::Observe { space } => client.call(
+            "agent.view",
+            afar_control::json!({ "space": space, "mode": "observe" }),
+        )?,
+        AgentCommand::Takeover { space, shared } => client.call(
+            "agent.view",
+            afar_control::json!({
+                "space": space,
+                "mode": "takeover",
+                "exclusive": !shared,
+            }),
+        )?,
+        AgentCommand::Detach { space } => {
+            let mut params = serde_json::Map::new();
+            params.insert("mode".into(), afar_control::json!("detached"));
+            if let Some(space) = space {
+                params.insert("space".into(), afar_control::json!(space));
+            }
+            client.call("agent.view", serde_json::Value::Object(params))?
+        }
+    };
+    println!("{reply}");
     Ok(())
 }
 
@@ -246,5 +497,80 @@ mod tests {
             argv,
             ["test-app", "--title", "two words", "$(touch marker)"]
         );
+    }
+
+    #[test]
+    fn agent_cli_subcommands_parse_space_view_and_spawn_arguments() {
+        let create = Arguments::try_parse_from([
+            "afar-ctl",
+            "agent",
+            "create",
+            "--name",
+            "ci",
+            "--lifetime",
+            "owner_connection",
+            "--idle-timeout",
+            "30",
+        ])
+        .unwrap();
+        assert!(matches!(
+            create.command,
+            Command::Agent {
+                operation: AgentCommand::Create {
+                    width: 1280,
+                    height: 720,
+                    idle_timeout: Some(30),
+                    ..
+                }
+            }
+        ));
+
+        let spawn = Arguments::try_parse_from([
+            "afar-ctl",
+            "agent",
+            "spawn",
+            "--space",
+            "s2",
+            "--",
+            "foot",
+            "-e",
+            "sh",
+        ])
+        .unwrap();
+        let Command::Agent {
+            operation: AgentCommand::Spawn { space, argv },
+        } = spawn.command
+        else {
+            panic!("expected agent spawn");
+        };
+        assert_eq!(space, "s2");
+        assert_eq!(argv, ["foot", "-e", "sh"]);
+
+        let takeover = Arguments::try_parse_from([
+            "afar-ctl",
+            "agent",
+            "takeover",
+            "--space",
+            "s2",
+            "--shared",
+        ])
+        .unwrap();
+        assert!(matches!(
+            takeover.command,
+            Command::Agent {
+                operation: AgentCommand::Takeover { shared: true, .. }
+            }
+        ));
+
+        let switch =
+            Arguments::try_parse_from(["afar-ctl", "command", "space.switch", "--slot", "3"])
+                .unwrap();
+        assert!(matches!(
+            switch.command,
+            Command::Execute {
+                action: Action::SpaceSwitch { slot: 3 },
+                ..
+            }
+        ));
     }
 }

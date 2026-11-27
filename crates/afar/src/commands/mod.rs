@@ -170,6 +170,7 @@ pub(super) enum Invocation {
     StepSpace {
         previous: bool,
     },
+    DetachAgentView,
     ToggleOverview,
     Overview(OverviewKey),
     Snap(SnapKey),
@@ -283,6 +284,10 @@ impl Shortcuts {
             }
             let sym = binding_sym(&symbol);
             let chord = Chord::current(mods, sym);
+            if mods.logo && mods.shift && sym == keysyms::KEY_Escape {
+                captured.borrow_mut().push_back(Invocation::DetachAgentView);
+                return KeyboardAction::Consume;
+            }
             if active_switch.get() {
                 let invocation = match settings.bindings.get(&chord) {
                     Some(Action::Switch { previous }) => Some(Invocation::Switch {

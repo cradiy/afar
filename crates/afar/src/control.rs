@@ -83,12 +83,21 @@ pub(crate) enum Processed {
     OutputScale(Reply),
     Switcher(Reply),
     Shell(Reply),
+    Agent(Reply),
     Spawn(std::sync::Arc<[String]>),
+    AgentSpawn {
+        socket: PathBuf,
+        argv: std::sync::Arc<[String]>,
+    },
 }
 
 pub(crate) enum Response {
     Immediate(Value),
     Spawn(std::sync::Arc<[String]>),
+    AgentSpawn {
+        socket: PathBuf,
+        argv: std::sync::Arc<[String]>,
+    },
 }
 
 struct ConfigurationCandidate {
@@ -115,6 +124,10 @@ pub(crate) struct Observations {
     focused_output: Option<String>,
     active: bool,
     locked: bool,
+    spaces: Vec<Value>,
+    active_space: String,
+    agent_view: Value,
+    agent_socket_dir: PathBuf,
     configuration: Value,
     configuration_key: Option<(u64, Option<(u64, bool)>)>,
     publisher: Publisher,
@@ -136,6 +149,10 @@ impl Observations {
             focused_output: None,
             active: false,
             locked: false,
+            spaces: Vec::new(),
+            active_space: format!("s{}", server.active_space().raw()),
+            agent_view: Value::Null,
+            agent_socket_dir: std::env::temp_dir(),
             configuration: Value::Null,
             configuration_key: None,
             publisher,
@@ -143,6 +160,10 @@ impl Observations {
             replies: Vec::new(),
             finished: Vec::new(),
         }
+    }
+
+    pub fn set_agent_socket_dir(&mut self, dir: PathBuf) {
+        self.agent_socket_dir = dir;
     }
 
     pub fn switcher_request(
@@ -164,6 +185,15 @@ impl Observations {
         Processed::Shell(set_dock_targets(server, connection, request))
     }
 
+    pub fn agent_request(
+        &self,
+        request: Request,
+        connection: u64,
+        server: &mut WaylandServer,
+    ) -> Processed {
+        handle_agent_request(server, &self.agent_socket_dir, connection, request)
+    }
+
     pub fn publish_switcher(
         &self,
         server: &mut WaylandServer,
@@ -181,6 +211,9 @@ impl Observations {
         server.retain_shell_dock_connections(|connection| {
             self.publisher.connection_is_live(connection)
         });
+        server.retire_expired_agent_spaces(std::time::Instant::now(), |connection| {
+            self.publisher.connection_is_live(connection)
+        });
         policy.publish_shortcuts(server, &self.publisher)?;
         server.observe_desktop(|server, changes| -> io::Result<()> {
             let emit = self.publisher.has_subscribers();
@@ -188,7 +221,10 @@ impl Observations {
             let mut changed = false;
             let mut order_changed = changes.order;
             for (id, kind) in &changes.windows {
-                if let Some(window) = server.window(id).filter(|window| window.is_mapped()) {
+                if let Some(window) = server
+                    .window(id)
+                    .filter(|window| window.is_mapped() && !server.is_agent_space(window.space()))
+                {
                     let mapping = window.mapping_order().unwrap();
                     if let Some((old_mapping, record)) = self.windows.get_mut(id) {
                         if *old_mapping != mapping {
@@ -227,7 +263,11 @@ impl Observations {
             }
             if order_changed {
                 let unplaced = server.mapped_windows().filter(|window| window.location().is_none());
-                let order: Vec<_> = unplaced.chain(server.scene_windows().rev()).map(|window| window.mapping_order().unwrap()).collect();
+                let order: Vec<_> = unplaced
+                    .chain(server.scene_windows().rev())
+                    .filter(|window| !server.is_agent_space(window.space()))
+                    .map(|window| window.mapping_order().unwrap())
+                    .collect();
                 if self.order != order {
                     changed = true;
                     self.order = order;
@@ -262,6 +302,23 @@ impl Observations {
                 self.active = server.input_active();
                 self.locked = server.session_locked();
                 if emit { events.push(json!({"type":"session.changed","active":self.active,"locked":self.locked})); }
+            }
+            let spaces = spaces_record(server);
+            let active_space = format!("s{}", server.active_space().raw());
+            let agent_view = agent_view_record(server.agent_view());
+            if self.spaces != spaces || self.active_space != active_space || self.agent_view != agent_view {
+                changed = true;
+                self.spaces = spaces;
+                self.active_space = active_space;
+                self.agent_view = agent_view;
+                if emit {
+                    events.push(json!({
+                        "type": "spaces.changed",
+                        "spaces": self.spaces,
+                        "active_space": self.active_space,
+                        "agent_view": self.agent_view,
+                    }));
+                }
             }
             self.finish_deferred_configuration(policy);
             let pending = if reload.preparing() { Some((reload.generation(), true)) }
@@ -571,7 +628,7 @@ impl Observations {
             .collect();
         json!({"revision":self.revision.to_string(),"windows":self.order.iter().map(|mapping| by_mapping[mapping]).collect::<Vec<_>>(),
             "focused_window":self.focused.map(|mapping|format!("w{mapping}")),"outputs":self.outputs,"focused_output":self.focused_output,
-            "active":self.active,"locked":self.locked,"configuration":self.configuration})
+            "active":self.active,"locked":self.locked,"active_space":self.active_space,"agent_view":self.agent_view,"spaces":self.spaces,"configuration":self.configuration})
     }
 }
 
@@ -607,7 +664,7 @@ fn window_record(server: &WaylandServer, window: &Window) -> Value {
         .and_then(|id| server.window(id))
         .filter(|window| window.is_mapped())
         .map(handle);
-    let mut record = json!({"id":handle(window),"backend":if x11_window_id.is_some(){"xwayland"}else{"wayland"},"x11_window_id":x11_window_id,
+    let mut record = json!({"id":handle(window),"space":format!("s{}", window.space().raw()),"backend":if x11_window_id.is_some(){"xwayland"}else{"wayland"},"x11_window_id":x11_window_id,
         "title":window.title(),"app_id":window.app_id(),"parent":parent,"output":window.output_name(),"minimized":window.is_minimized(),"minimized_requested":window.is_minimized_independently(),"always_on_top":server.window_always_on_top(window.id())});
     record.as_object_mut().unwrap().insert(
         "app_menu".into(),
@@ -814,4 +871,516 @@ fn set_dock_targets(server: &mut WaylandServer, connection: u64, request: Reques
             )
         })?;
     Ok(json!({"applied": true}))
+}
+
+fn space_handle(space: afar_core::wayland::SpaceId) -> String {
+    format!("s{}", space.raw())
+}
+
+fn parse_space_handle(raw: &str) -> Option<u64> {
+    let digits = raw.strip_prefix('s')?;
+    if digits.is_empty() || digits.starts_with('0') {
+        return None;
+    }
+    let parsed: u64 = digits.parse().ok()?;
+    (parsed > 0).then_some(parsed)
+}
+
+fn resolve_agent_space(
+    server: &WaylandServer,
+    raw: &str,
+) -> Result<afar_core::wayland::SpaceId, Failure> {
+    let raw_id = parse_space_handle(raw)
+        .ok_or_else(|| Failure::new("invalid_params", "Invalid space handle"))?;
+    server
+        .spaces()
+        .into_iter()
+        .find(|space| space.id.raw() == raw_id && server.is_agent_space(space.id))
+        .map(|space| space.id)
+        .ok_or_else(|| Failure::new("not_found", "Unknown or non-agent space"))
+}
+
+fn agent_view_mode_str(mode: afar_core::wayland::AgentViewMode) -> &'static str {
+    use afar_core::wayland::AgentViewMode;
+    match mode {
+        AgentViewMode::Detached => "detached",
+        AgentViewMode::Preview => "preview",
+        AgentViewMode::Observe => "observe",
+        AgentViewMode::Takeover => "takeover",
+    }
+}
+
+fn agent_view_record(view: Option<afar_core::wayland::AgentView>) -> Value {
+    match view {
+        Some(view) if view.mode != afar_core::wayland::AgentViewMode::Detached => json!({
+            "space": space_handle(view.space),
+            "mode": agent_view_mode_str(view.mode),
+            "exclusive": view.exclusive,
+        }),
+        _ => Value::Null,
+    }
+}
+
+fn agent_space_record(meta: &afar_core::wayland::AgentSpaceMeta) -> Value {
+    use afar_core::wayland::AgentSpaceLifetime;
+    json!({
+        "id": space_handle(meta.id),
+        "name": meta.name,
+        "socket": meta.socket.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        "width": meta.width,
+        "height": meta.height,
+        "scale": meta.scale,
+        "window_count": meta.window_count,
+        "lifetime": match meta.lifetime {
+            AgentSpaceLifetime::Manual => "manual",
+            AgentSpaceLifetime::OwnerConnection(_) => "owner_connection",
+        },
+        "idle_timeout_secs": meta.idle_timeout_secs,
+        "view_mode": agent_view_mode_str(meta.view_mode),
+        "exclusive": meta.exclusive,
+    })
+}
+
+fn spaces_record(server: &WaylandServer) -> Vec<Value> {
+    use afar_core::wayland::SpaceKind;
+    server
+        .spaces()
+        .into_iter()
+        .map(|space| {
+            json!({
+                "id": space_handle(space.id),
+                "kind": match space.kind {
+                    SpaceKind::Interactive => "interactive",
+                    SpaceKind::Agent => "agent",
+                },
+                "name": space.name,
+                "slot": space.slot,
+                "active": space.active,
+                "window_count": space.window_count,
+            })
+        })
+        .collect()
+}
+
+fn parse_pointer_button(value: &Value) -> Result<u32, Failure> {
+    match value {
+        Value::String(name) => match name.as_str() {
+            "left" => Ok(0x110),
+            "right" => Ok(0x111),
+            "middle" => Ok(0x112),
+            _ => Err(Failure::new(
+                "invalid_params",
+                "Button must be left, right, middle, or a numeric code",
+            )),
+        },
+        Value::Number(num) => num
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| Failure::new("invalid_params", "Button code must fit in u32")),
+        _ => Err(Failure::new("invalid_params", "Invalid pointer button")),
+    }
+}
+
+fn parse_agent_space_param(
+    server: &WaylandServer,
+    request: &Request,
+) -> Result<afar_core::wayland::SpaceId, Failure> {
+    let raw = request
+        .params
+        .get("space")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Failure::new("invalid_params", "space handle string is required"))?;
+    resolve_agent_space(server, raw)
+}
+
+fn handle_agent_request(
+    server: &mut WaylandServer,
+    socket_dir: &Path,
+    connection: u64,
+    request: Request,
+) -> Processed {
+    let reply = match request.method.as_str() {
+        "agent.create" => agent_create(server, socket_dir, connection, &request),
+        "agent.list" => {
+            if !request.params.is_empty() {
+                Err(Failure::new("invalid_params", "Method takes empty params"))
+            } else {
+                let spaces: Vec<_> = server
+                    .agent_spaces_meta()
+                    .iter()
+                    .map(agent_space_record)
+                    .collect();
+                Ok(json!({ "spaces": spaces }))
+            }
+        }
+        "agent.state" => agent_state(server, &request),
+        "agent.destroy" => agent_destroy(server, &request),
+        "agent.spawn" => {
+            return match agent_spawn_params(server, &request) {
+                Ok((socket, argv)) => Processed::AgentSpawn { socket, argv },
+                Err(error) => Processed::Agent(Err(error)),
+            };
+        }
+        "agent.input" => agent_input(server, &request),
+        "agent.screenshot" => agent_screenshot(server, &request),
+        "agent.view" => agent_view(server, &request),
+        _ => Err(Failure::new("unknown_method", "Unknown control method")),
+    };
+    Processed::Agent(reply)
+}
+
+fn agent_create(
+    server: &mut WaylandServer,
+    socket_dir: &Path,
+    connection: u64,
+    request: &Request,
+) -> Reply {
+    use afar_core::wayland::AgentSpaceLifetime;
+    let invalid = |msg: &str| Failure::new("invalid_params", msg);
+    for key in request.params.keys() {
+        if !matches!(
+            key.as_str(),
+            "name" | "width" | "height" | "scale" | "lifetime" | "idle_timeout_secs"
+        ) {
+            return Err(invalid("Unknown parameter for agent.create"));
+        }
+    }
+    let name = request
+        .params
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 128 && !s.contains('\0'))
+        .ok_or_else(|| invalid("name must be 1..=128 bytes without NUL"))?;
+    let width = match request.params.get("width") {
+        None => 1280,
+        Some(v) => v
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .filter(|w| (64..=7680).contains(w))
+            .ok_or_else(|| invalid("width must be in 64..=7680"))?,
+    };
+    let height = match request.params.get("height") {
+        None => 720,
+        Some(v) => v
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .filter(|h| (64..=7680).contains(h))
+            .ok_or_else(|| invalid("height must be in 64..=7680"))?,
+    };
+    let scale = match request.params.get("scale") {
+        None => 1.0,
+        Some(v) => v
+            .as_f64()
+            .filter(|s| s.is_finite() && (0.5..=4.0).contains(s))
+            .ok_or_else(|| invalid("scale must be in 0.5..=4.0"))?,
+    };
+    let lifetime = match request.params.get("lifetime") {
+        None => AgentSpaceLifetime::Manual,
+        Some(v) => match v.as_str() {
+            Some("manual") => AgentSpaceLifetime::Manual,
+            Some("owner_connection") => AgentSpaceLifetime::OwnerConnection(connection),
+            _ => return Err(invalid("lifetime must be manual or owner_connection")),
+        },
+    };
+    let idle_timeout_secs = match request.params.get("idle_timeout_secs") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .filter(|&s| s >= 1)
+                .ok_or_else(|| invalid("idle_timeout_secs must be >= 1"))?,
+        ),
+    };
+    let space = server.create_agent_space_with_output(name, (width, height).into(), scale);
+    server.set_agent_space_lifetime(space, lifetime, idle_timeout_secs);
+    let socket = socket_dir.join(format!("agent-{}.sock", space.raw()));
+    if let Err(error) = server.bind_agent_space_socket(space, socket.clone()) {
+        server.destroy_agent_space(space);
+        return Err(Failure::new(
+            "internal_error",
+            format!("Cannot bind agent space socket: {error}"),
+        ));
+    }
+    let meta = server.agent_space_meta(space).unwrap();
+    Ok(agent_space_record(&meta))
+}
+
+fn agent_state(server: &WaylandServer, request: &Request) -> Reply {
+    if request.params.len() != 1 {
+        return Err(Failure::new("invalid_params", "Expected only space"));
+    }
+    let space = parse_agent_space_param(server, request)?;
+    let meta = server
+        .agent_space_meta(space)
+        .ok_or_else(|| Failure::new("not_found", "Agent space not found"))?;
+    let focused_window = server
+        .agent_space_keyboard_focus(space)
+        .and_then(|id| server.window(id))
+        .filter(|window| window.is_mapped())
+        .map(handle);
+    let windows: Vec<_> = server
+        .mapped_windows()
+        .filter(|window| window.space() == space)
+        .map(|window| window_record(server, window))
+        .collect();
+    Ok(json!({
+        "space": agent_space_record(&meta),
+        "focused_window": focused_window,
+        "windows": windows,
+    }))
+}
+
+fn agent_destroy(server: &mut WaylandServer, request: &Request) -> Reply {
+    if request.params.len() != 1 {
+        return Err(Failure::new("invalid_params", "Expected only space"));
+    }
+    let space = parse_agent_space_param(server, request)?;
+    let destroyed = server.destroy_agent_space(space);
+    Ok(json!({ "destroyed": destroyed }))
+}
+
+fn agent_spawn_params(
+    server: &WaylandServer,
+    request: &Request,
+) -> Result<(PathBuf, std::sync::Arc<[String]>), Failure> {
+    if request.params.len() != 2 {
+        return Err(Failure::new("invalid_params", "Expected space and argv"));
+    }
+    let space = parse_agent_space_param(server, request)?;
+    let socket = server
+        .agent_space_socket(space)
+        .map(Path::to_path_buf)
+        .ok_or_else(|| Failure::new("internal_error", "Agent space has no bound socket"))?;
+    let raw_argv = request
+        .params
+        .get("argv")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Failure::new("invalid_params", "argv must be a string array"))?;
+    let mut argv = Vec::with_capacity(raw_argv.len());
+    for entry in raw_argv {
+        let s = entry
+            .as_str()
+            .ok_or_else(|| Failure::new("invalid_params", "argv entries must be strings"))?;
+        argv.push(s.to_owned());
+    }
+    afar_control::validate_spawn(&argv).map_err(|msg| Failure::new("invalid_params", msg))?;
+    Ok((socket, argv.into()))
+}
+
+fn agent_input(server: &mut WaylandServer, request: &Request) -> Reply {
+    use smithay::{
+        backend::input::{ButtonState, InputTime, KeyState},
+        input::keyboard::Keycode,
+    };
+    let invalid = |msg: &str| Failure::new("invalid_params", msg);
+    if request.params.len() != 2 {
+        return Err(invalid("Expected only space and event"));
+    }
+    let space = parse_agent_space_param(server, request)?;
+    if server.agent_space_input_blocked(space) {
+        return Err(Failure::new(
+            "takeover_active",
+            "Human exclusive takeover is active on this agent space",
+        ));
+    }
+    let event = request
+        .params
+        .get("event")
+        .and_then(Value::as_object)
+        .ok_or_else(|| invalid("event must be an object"))?;
+    let kind = event
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("event.type must be a string"))?;
+    let time = InputTime::now();
+    let applied = match kind {
+        "pointer_motion" => {
+            if event.len() != 3 {
+                return Err(invalid("pointer_motion expects type, x, and y"));
+            }
+            let x = event
+                .get("x")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| invalid("x must be finite"))?;
+            let y = event
+                .get("y")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| invalid("y must be finite"))?;
+            server.agent_space_pointer_motion(space, (x, y).into(), time)
+        }
+        "pointer_button" => {
+            if event.len() != 3 {
+                return Err(invalid("pointer_button expects type, button, and state"));
+            }
+            let button = event
+                .get("button")
+                .ok_or_else(|| invalid("button is required"))
+                .and_then(parse_pointer_button)?;
+            let state = match event.get("state").and_then(Value::as_str) {
+                Some("pressed") => ButtonState::Pressed,
+                Some("released") => ButtonState::Released,
+                _ => return Err(invalid("state must be pressed or released")),
+            };
+            server.agent_space_pointer_button(space, button, state, time)
+        }
+        "pointer_click" => {
+            for key in event.keys() {
+                if !matches!(key.as_str(), "type" | "x" | "y" | "button") {
+                    return Err(invalid("Unknown field in pointer_click"));
+                }
+            }
+            let x = event
+                .get("x")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| invalid("x must be finite"))?;
+            let y = event
+                .get("y")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| invalid("y must be finite"))?;
+            let button = match event.get("button") {
+                None => 0x110,
+                Some(v) => parse_pointer_button(v)?,
+            };
+            let moved = server.agent_space_pointer_motion(space, (x, y).into(), time);
+            let pressed = server.agent_space_pointer_button(space, button, ButtonState::Pressed, time);
+            let released =
+                server.agent_space_pointer_button(space, button, ButtonState::Released, time);
+            moved && pressed && released
+        }
+        "key" => {
+            if event.len() != 3 {
+                return Err(invalid("key expects type, keycode, and state"));
+            }
+            let keycode = event
+                .get("keycode")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .and_then(|v| v.checked_add(8))
+                .ok_or_else(|| invalid("Invalid evdev keycode"))?;
+            let state = match event.get("state").and_then(Value::as_str) {
+                Some("pressed") => KeyState::Pressed,
+                Some("released") => KeyState::Released,
+                _ => return Err(invalid("state must be pressed or released")),
+            };
+            server.agent_space_keyboard_key(space, Keycode::new(keycode), state, time)
+        }
+        "focus_window" => {
+            if event.len() != 2 {
+                return Err(invalid("focus_window expects type and window"));
+            }
+            let target = match event.get("window") {
+                Some(Value::Null) => None,
+                Some(Value::String(id_str)) => {
+                    let mapping = parse_window_handle(id_str)
+                        .ok_or_else(|| invalid("Invalid window handle"))?;
+                    let id = server
+                        .mapped_windows()
+                        .find(|w| w.space() == space && w.mapping_order() == Some(mapping))
+                        .map(|w| w.id().clone())
+                        .ok_or_else(|| Failure::new("not_found", "Window not found in space"))?;
+                    Some(id)
+                }
+                _ => return Err(invalid("window must be a handle or null")),
+            };
+            server.agent_space_focus_window(space, target.as_ref())
+        }
+        _ => return Err(invalid("Unknown agent.input event.type")),
+    };
+    let focused_window = server
+        .agent_space_keyboard_focus(space)
+        .and_then(|id| server.window(id))
+        .filter(|window| window.is_mapped())
+        .map(handle);
+    Ok(json!({
+        "applied": applied,
+        "focused_window": focused_window,
+    }))
+}
+
+fn agent_screenshot(server: &mut WaylandServer, request: &Request) -> Reply {
+    let invalid = |msg: &str| Failure::new("invalid_params", msg);
+    for key in request.params.keys() {
+        if !matches!(key.as_str(), "space" | "path" | "advance_frame") {
+            return Err(invalid("Unknown parameter for agent.screenshot"));
+        }
+    }
+    let space = parse_agent_space_param(server, request)?;
+    let path_str = request
+        .params
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && !s.contains('\0'))
+        .ok_or_else(|| invalid("path must be a nonempty absolute path"))?;
+    let advance_frame = match request.params.get("advance_frame") {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| invalid("advance_frame must be boolean"))?,
+    };
+    let shot = server
+        .capture_agent_space_png(space, Path::new(path_str), advance_frame)
+        .map_err(|error| Failure::new("internal_error", format!("Screenshot failed: {error}")))?;
+    Ok(json!({
+        "space": space_handle(space),
+        "path": path_str,
+        "width": shot.width,
+        "height": shot.height,
+        "bytes": shot.bytes,
+    }))
+}
+
+fn agent_view(server: &mut WaylandServer, request: &Request) -> Reply {
+    use afar_core::wayland::AgentViewMode;
+    let invalid = |msg: &str| Failure::new("invalid_params", msg);
+    for key in request.params.keys() {
+        if !matches!(key.as_str(), "space" | "mode" | "exclusive") {
+            return Err(invalid("Unknown parameter for agent.view"));
+        }
+    }
+    let mode = match request.params.get("mode").and_then(Value::as_str) {
+        Some("detached") => AgentViewMode::Detached,
+        Some("preview") => AgentViewMode::Preview,
+        Some("observe") => AgentViewMode::Observe,
+        Some("takeover") => AgentViewMode::Takeover,
+        _ => return Err(invalid("mode must be detached, preview, observe, or takeover")),
+    };
+    let space = match request.params.get("space") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => Some(resolve_agent_space(server, raw)?),
+        Some(_) => return Err(invalid("space must be a handle or null")),
+    };
+    if mode != AgentViewMode::Detached && space.is_none() {
+        return Err(invalid("space is required for non-detached modes"));
+    }
+    let exclusive = match request.params.get("exclusive") {
+        None => true,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| invalid("exclusive must be a boolean"))?,
+    };
+    let view = server.set_agent_view(space, mode, exclusive).map_err(|error| {
+        Failure::new(
+            match error {
+                afar_core::wayland::OperationError::Locked => "locked",
+                afar_core::wayland::OperationError::StaleTarget => "not_found",
+                _ => "internal_error",
+            },
+            error.to_string(),
+        )
+    })?;
+    Ok(match view {
+        Some(view) => json!({
+            "space": space_handle(view.space),
+            "mode": agent_view_mode_str(view.mode),
+            "exclusive": view.exclusive,
+        }),
+        None => json!({
+            "space": Value::Null,
+            "mode": "detached",
+            "exclusive": false,
+        }),
+    })
 }

@@ -35,7 +35,7 @@ pub(crate) const REQUEST_LIMIT: usize = 8;
 #[derive(Clone)]
 struct Environment {
     wayland: PathBuf,
-    control: PathBuf,
+    control: Option<PathBuf>,
     xwayland: Option<(String, PathBuf)>,
 }
 
@@ -109,7 +109,7 @@ impl Launcher {
         Ok(Self {
             environment: Arc::new(Environment {
                 wayland,
-                control,
+                control: Some(control),
                 xwayland: None,
             }),
             requests,
@@ -154,6 +154,14 @@ impl Launcher {
     }
 
     fn queue(&mut self, argv: Arc<[String]>) -> Result<u64, Failure> {
+        self.queue_with_environment(self.environment.clone(), argv)
+    }
+
+    fn queue_with_environment(
+        &mut self,
+        environment: Arc<Environment>,
+        argv: Arc<[String]>,
+    ) -> Result<u64, Failure> {
         if self.pending.len() >= REQUEST_LIMIT {
             return Err(Failure::new(
                 "resource_limit",
@@ -168,7 +176,7 @@ impl Launcher {
             .send(Work {
                 id,
                 argv,
-                environment: self.environment.clone(),
+                environment,
             })
             .map_err(|_| Failure::new("internal_error", "Application launch worker stopped"))?;
         self.next = id;
@@ -177,7 +185,30 @@ impl Launcher {
     }
 
     pub fn request(&mut self, argv: Arc<[String]>, responder: Option<Responder>) -> io::Result<()> {
-        match self.queue(argv) {
+        self.send_request(self.environment.clone(), argv, responder)
+    }
+
+    pub fn request_isolated(
+        &mut self,
+        wayland: PathBuf,
+        argv: Arc<[String]>,
+        responder: Option<Responder>,
+    ) -> io::Result<()> {
+        let environment = Arc::new(Environment {
+            wayland,
+            control: None,
+            xwayland: None,
+        });
+        self.send_request(environment, argv, responder)
+    }
+
+    fn send_request(
+        &mut self,
+        environment: Arc<Environment>,
+        argv: Arc<[String]>,
+        responder: Option<Responder>,
+    ) -> io::Result<()> {
+        match self.queue_with_environment(environment, argv) {
             Ok(id) => {
                 *self.pending.get_mut(&id).unwrap() = responder;
                 Ok(())
@@ -202,17 +233,24 @@ impl Drop for Launcher {
 
 fn spawn(environment: &Environment, argv: &[String]) -> io::Result<Spawned> {
     let mut variables: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
-    for name in ["WAYLAND_SOCKET", "DISPLAY", "XAUTHORITY"] {
+    for name in [
+        "WAYLAND_SOCKET",
+        "DISPLAY",
+        "XAUTHORITY",
+        "AFAR_CONTROL_SOCKET",
+    ] {
         variables.remove(std::ffi::OsStr::new(name));
     }
     for (name, value) in [
         ("WAYLAND_DISPLAY", environment.wayland.as_os_str()),
-        ("AFAR_CONTROL_SOCKET", environment.control.as_os_str()),
         ("XDG_SESSION_TYPE", std::ffi::OsStr::new("wayland")),
         ("XDG_CURRENT_DESKTOP", std::ffi::OsStr::new("Afar")),
         ("XDG_SESSION_DESKTOP", std::ffi::OsStr::new("afar")),
     ] {
         variables.insert(name.into(), value.into());
+    }
+    if let Some(control) = &environment.control {
+        variables.insert("AFAR_CONTROL_SOCKET".into(), control.as_os_str().into());
     }
     if let Some((display, authority)) = &environment.xwayland {
         variables.insert("DISPLAY".into(), display.into());

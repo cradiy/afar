@@ -557,10 +557,11 @@ impl State {
                 let (space, output) = assignment.expect("mapped assignment prepared");
                 window.space = space;
                 window.output = output.clone();
-                if self.spaces.is_agent(space)
-                    && let Some(out) = &output
-                {
-                    out.enter(surface);
+                if self.spaces.is_agent(space) {
+                    self.agent_spaces.touch(space);
+                    if let Some(out) = &output {
+                        out.enter(surface);
+                    }
                 }
                 if window.x11().is_some() {
                     window.floating.natural_size = window.geometry().map(|geometry| geometry.size);

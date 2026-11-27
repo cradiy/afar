@@ -116,6 +116,11 @@ fn reconstruct(client: &mut ControlClient, projection: &mut Value) {
                         projection["active"] = change["active"].clone();
                         projection["locked"] = change["locked"].clone();
                     }
+                    "spaces.changed" => {
+                        projection["spaces"] = change["spaces"].clone();
+                        projection["active_space"] = change["active_space"].clone();
+                        projection["agent_view"] = change["agent_view"].clone();
+                    }
                     other => panic!("unexpected output lifecycle event: {other}"),
                 }
             }

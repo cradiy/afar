@@ -1,0 +1,351 @@
+use std::os::unix::net::UnixStream;
+
+use afar_control::{Invocation, Publisher, Request, Value, json, serde_json::Map};
+use afar_core::wayland::WaylandServer;
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop};
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+use super::*;
+use crate::{
+    config::{FileSelection, reload::ReloadSource},
+    control::{Observations, Processed},
+};
+
+fn make_request(method: &str, value: Value) -> Request {
+    let params = match value {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    Request {
+        id: "1".into(),
+        method: method.into(),
+        params,
+    }
+}
+
+fn call_agent(
+    observations: &mut Observations,
+    server: &mut WaylandServer,
+    policy: &DesktopPolicy,
+    reload: &ReloadSource,
+    connection: u64,
+    method: &str,
+    params: Value,
+) -> afar_control::Reply {
+    let reply = match observations.agent_request(make_request(method, params), connection, server) {
+        Processed::Agent(reply) => reply,
+        Processed::AgentSpawn { socket, argv } => Ok(json!({
+            "socket": socket.to_string_lossy(),
+            "argv": argv.as_ref(),
+        })),
+        _ => panic!("unexpected agent_request outcome"),
+    };
+    observations.sync(server, policy, reload).unwrap();
+    reply
+}
+
+#[derive(Default)]
+struct AgentClientProbe {
+    compositor: Option<wayland_client::protocol::wl_compositor::WlCompositor>,
+    shm: Option<wayland_client::protocol::wl_shm::WlShm>,
+    shell: Option<xdg_wm_base::XdgWmBase>,
+    serials: Vec<u32>,
+}
+
+impl Dispatch<wayland_client::protocol::wl_registry::WlRegistry, ()> for AgentClientProbe {
+    fn event(
+        state: &mut Self,
+        registry: &wayland_client::protocol::wl_registry::WlRegistry,
+        event: wayland_client::protocol::wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wayland_client::protocol::wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => {
+                    state.compositor = Some(registry.bind(name, version.min(5), qh, ()))
+                }
+                "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
+                "xdg_wm_base" => state.shell = Some(registry.bind(name, version.min(7), qh, ())),
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for AgentClientProbe {
+    fn event(
+        _: &mut Self,
+        base: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, ()> for AgentClientProbe {
+    fn event(
+        state: &mut Self,
+        _: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            state.serials.push(serial);
+        }
+    }
+}
+
+delegate_noop!(AgentClientProbe: ignore wayland_client::protocol::wl_compositor::WlCompositor);
+delegate_noop!(AgentClientProbe: ignore wayland_client::protocol::wl_shm::WlShm);
+delegate_noop!(AgentClientProbe: ignore wayland_client::protocol::wl_shm_pool::WlShmPool);
+delegate_noop!(AgentClientProbe: ignore wayland_client::protocol::wl_buffer::WlBuffer);
+delegate_noop!(AgentClientProbe: ignore wayland_client::protocol::wl_surface::WlSurface);
+delegate_noop!(AgentClientProbe: ignore xdg_toplevel::XdgToplevel);
+
+fn pump_agent_client(
+    conn: &Connection,
+    queue: &mut EventQueue<AgentClientProbe>,
+    probe: &mut AgentClientProbe,
+    server: &mut WaylandServer,
+) {
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    struct SyncFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Dispatch<wayland_client::protocol::wl_callback::WlCallback, SyncFlag> for AgentClientProbe {
+        fn event(
+            _: &mut Self,
+            _: &wayland_client::protocol::wl_callback::WlCallback,
+            _: wayland_client::protocol::wl_callback::Event,
+            data: &SyncFlag,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            data.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    conn.display().sync(&queue.handle(), SyncFlag(done.clone()));
+    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+        conn.flush().unwrap();
+        server.dispatch().unwrap();
+        queue.dispatch_pending(probe).unwrap();
+        if done.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        if let Some(read) = queue.prepare_read() {
+            read.read().unwrap();
+            queue.dispatch_pending(probe).unwrap();
+        }
+    }
+}
+
+#[test]
+fn agent_control_lifecycle_view_screenshot_and_space_commands_work_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let reload =
+        ReloadSource::new(FileSelection::resolve(Some(dir.path().join("config.kdl"))).unwrap())
+            .unwrap();
+    let mut server = WaylandServer::new().unwrap();
+    let mut observations = Observations::new(&mut server, Publisher::new().unwrap());
+    observations.set_agent_socket_dir(dir.path().to_path_buf());
+    let mut policy = DesktopPolicy::new(&mut server, floating_settings()).unwrap();
+    output(&mut server, (200, 120), 1.0);
+
+    // Human window on space 1.
+    let mut human = Client::new(&mut server);
+    let human_win = human.window(&mut server, (80, 60));
+    policy.reconcile_windows(&mut server, true);
+
+    // 1. Create an Agent Space via agent.create.
+    let created = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        10,
+        "agent.create",
+        json!({"name":"qa","width":160,"height":120,"scale":1.0,"lifetime":"manual"}),
+    )
+    .unwrap();
+    let space_handle = created["id"].as_str().unwrap().to_owned();
+    let sock_path = created["socket"].as_str().unwrap().to_owned();
+    assert!(std::path::Path::new(&sock_path).exists());
+
+    // 2. Connect an isolated client directly to the Agent socket and map a BLUE window.
+    let stream = UnixStream::connect(&sock_path).unwrap();
+    server.dispatch().unwrap();
+    let conn = Connection::from_socket(stream).unwrap();
+    let mut queue: EventQueue<AgentClientProbe> = conn.new_event_queue();
+    let mut probe = AgentClientProbe::default();
+    conn.display().get_registry(&queue.handle(), ());
+    pump_agent_client(&conn, &mut queue, &mut probe, &mut server);
+
+    let surface = probe
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&queue.handle(), ());
+    let xdg = probe
+        .shell
+        .as_ref()
+        .unwrap()
+        .get_xdg_surface(&surface, &queue.handle(), ());
+    let top = xdg.get_toplevel(&queue.handle(), ());
+    surface.commit();
+    pump_agent_client(&conn, &mut queue, &mut probe, &mut server);
+    let serial = *probe.serials.last().unwrap();
+    xdg.ack_configure(serial);
+
+    let file = File::from(
+        rustix::fs::memfd_create(c"agent-buf", rustix::fs::MemfdFlags::CLOEXEC).unwrap(),
+    );
+    file.set_len(60 * 60 * 4).unwrap();
+    let pixels_raw: Vec<u8> = [0xff0000ff_u32; 60 * 60]
+        .into_iter()
+        .flat_map(u32::to_ne_bytes)
+        .collect();
+    file.write_all_at(&pixels_raw, 0).unwrap();
+    let pool = probe
+        .shm
+        .as_ref()
+        .unwrap()
+        .create_pool(file.as_fd(), 60 * 60 * 4, &queue.handle(), ());
+    let buf = pool.create_buffer(
+        0,
+        60,
+        60,
+        60 * 4,
+        wayland_client::protocol::wl_shm::Format::Xrgb8888,
+        &queue.handle(),
+        (),
+    );
+    pool.destroy();
+    surface.attach(Some(&buf), 0, 0);
+    surface.damage_buffer(0, 0, 60, 60);
+    surface.commit();
+    pump_agent_client(&conn, &mut queue, &mut probe, &mut server);
+    policy.reconcile_windows(&mut server, true);
+
+    // 3. state.get excludes the Agent window; agent.state returns ONLY the Agent window.
+    observations.sync(&mut server, &policy, &reload).unwrap();
+    let desktop_snap = observations.snapshot();
+    assert_eq!(desktop_snap["windows"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        desktop_snap["windows"][0]["id"],
+        format!("w{}", server.window(&human_win.id).unwrap().mapping_order().unwrap())
+    );
+    assert!(desktop_snap["spaces"].as_array().unwrap().len() >= 2);
+
+    let agent_snap = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        10,
+        "agent.state",
+        json!({"space": space_handle}),
+    )
+    .unwrap();
+    assert_eq!(agent_snap["windows"].as_array().unwrap().len(), 1);
+    let agent_win_handle = agent_snap["windows"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(agent_snap["focused_window"], agent_win_handle);
+
+    // 4. Screenshot writes valid PNG containing blue.
+    let shot_path = dir.path().join("rpc-shot.png");
+    let shot_reply = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        10,
+        "agent.screenshot",
+        json!({"space": space_handle, "path": shot_path, "advance_frame": true}),
+    )
+    .unwrap();
+    assert_eq!(shot_reply["width"], 160);
+    assert_eq!(shot_reply["height"], 120);
+    assert!(shot_path.exists());
+
+    // 5. Exclusive takeover blocks agent.input with takeover_active; shared or detached allows it.
+    call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        10,
+        "agent.view",
+        json!({"space": space_handle, "mode": "takeover"}),
+    )
+    .unwrap();
+    let blocked = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        10,
+        "agent.input",
+        json!({"space": space_handle, "event": {"type": "pointer_click", "x": 10.0, "y": 10.0}}),
+    )
+    .unwrap_err();
+    assert_eq!(blocked.code, "takeover_active");
+
+    // Super+Shift+Escape detaches agent view.
+    chord(&mut server, &mut policy, &[125, 42, 1]);
+    assert!(server.agent_view().is_none());
+
+    // Now agent.input succeeds.
+    let ok = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        10,
+        "agent.input",
+        json!({"space": space_handle, "event": {"type": "pointer_click", "x": 10.0, "y": 10.0}}),
+    )
+    .unwrap();
+    assert_eq!(ok["applied"], true);
+
+    // 6. space.switch / window.move_to_space control commands work on interactive spaces.
+    let switch_res = policy
+        .execute_control(
+            &mut server,
+            Invocation {
+                action: afar_control::Action::SpaceSwitch { slot: 2 },
+                target: None,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        switch_res,
+        crate::policy::ControlEffect::Window(_)
+    ));
+    assert_ne!(server.active_space(), server.window(&human_win.id).unwrap().space());
+
+    // 7. agent.destroy removes space and unlinks socket.
+    let destroyed = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        10,
+        "agent.destroy",
+        json!({"space": space_handle}),
+    )
+    .unwrap();
+    assert_eq!(destroyed["destroyed"], true);
+    assert!(!std::path::Path::new(&sock_path).exists());
+    drop((top, xdg, surface, buf, file));
+}

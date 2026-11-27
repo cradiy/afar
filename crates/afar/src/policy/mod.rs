@@ -433,6 +433,29 @@ impl DesktopPolicy {
         for id in restored {
             server.finish_session_window_placement(&id);
         }
+        let agent_unplaced: Vec<_> = server
+            .mapped_windows()
+            .filter(|window| window.location().is_none() && server.is_agent_space(window.space()))
+            .map(|window| (window.id().clone(), window.space()))
+            .collect();
+        for (id, space) in agent_unplaced {
+            if let Some(config) = server.agent_space_configuration(space) {
+                let count = server
+                    .mapped_windows()
+                    .filter(|window| window.space() == space && window.location().is_some())
+                    .count() as i32;
+                let area = config.bounds().size;
+                let step = (count % 6) * 24;
+                let loc = Point::from((
+                    step.min(((area.w as i32) - 64).max(0)),
+                    step.min(((area.h as i32) - 64).max(0)),
+                ));
+                if server.place_window(&id, loc) && server.agent_space_keyboard_focus(space).is_none()
+                {
+                    server.agent_space_focus_window(space, Some(&id));
+                }
+            }
+        }
         self.initial_rules.placed(&initialized);
         self.layout.initialize_widths(server, &widths);
         if !self.reconcile_layout(server) {
@@ -880,6 +903,12 @@ impl DesktopPolicy {
                 commands::Invocation::StepSpace { previous } => {
                     let target = server.step_interactive_space(previous);
                     changed |= self.switch_to_space(server, target);
+                    continue;
+                }
+                commands::Invocation::DetachAgentView => {
+                    changed |= server
+                        .set_agent_view(None, afar_core::wayland::AgentViewMode::Detached, false)
+                        .is_ok_and(|view| view.is_none());
                     continue;
                 }
             };

@@ -86,6 +86,9 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
     server.enable_output_management();
     server.enable_motion();
     let mut observations = crate::control::Observations::new(&mut server, control.publisher());
+    if let Some(dir) = control_path.parent() {
+        observations.set_agent_socket_dir(dir.to_path_buf());
+    }
     server.enable_toplevel_drag();
     let startup = settings.startup.to_vec();
     let policy = crate::policy::DesktopPolicy::new(&mut server, settings)?;
@@ -248,6 +251,34 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
             .map_err(|error| error.error)?;
     }
     handle
+        .insert_source(
+            calloop::timer::Timer::from_duration(Duration::from_secs(1)),
+            |_, _, session| {
+                if session.closing {
+                    return calloop::timer::TimeoutAction::Drop;
+                }
+                let source = session.wayland.clone();
+                let mut source = source.as_source_mut();
+                let server = source.server_mut();
+                if server.has_idle_timeout_agent_spaces() {
+                    let configuration = session.configuration.clone();
+                    let configuration = configuration.as_source_ref();
+                    if let Err(error) =
+                        session.observations.sync(server, &session.policy, &configuration)
+                    {
+                        session.fail(error.into());
+                        return calloop::timer::TimeoutAction::Drop;
+                    }
+                    if server.take_output_update() {
+                        drop(source);
+                        session.redraw();
+                    }
+                }
+                calloop::timer::TimeoutAction::ToDuration(Duration::from_secs(1))
+            },
+        )
+        .map_err(|error| error.error)?;
+    handle
         .insert_source(events, |event, _, session| session.host_event(event))
         .map_err(|error| error.error)?;
     handle
@@ -403,6 +434,10 @@ impl Session {
             Ok(crate::control::Response::Spawn(argv)) => {
                 self.launcher.as_source_mut().request(argv, Some(responder))
             }
+            Ok(crate::control::Response::AgentSpawn { socket, argv }) => self
+                .launcher
+                .as_source_mut()
+                .request_isolated(socket, argv, Some(responder)),
             Err(error) => responder.respond(Err(error)),
         }
     }
@@ -423,6 +458,8 @@ impl Session {
                 .switcher_request(request, connection, server, &mut self.policy)
         } else if request.method == "shell.set_dock_targets" {
             self.observations.shell_request(request, connection, server)
+        } else if request.method.starts_with("agent.") {
+            self.observations.agent_request(request, connection, server)
         } else {
             let configuration = self.configuration.clone();
             let configuration = configuration.as_source_ref();
@@ -436,10 +473,14 @@ impl Session {
             crate::control::Processed::Spawn(argv) => {
                 return Ok(crate::control::Response::Spawn(argv));
             }
+            crate::control::Processed::AgentSpawn { socket, argv } => {
+                return Ok(crate::control::Response::AgentSpawn { socket, argv });
+            }
             crate::control::Processed::Mutation(_)
             | crate::control::Processed::OutputScale(_)
             | crate::control::Processed::Switcher(_)
-            | crate::control::Processed::Shell(_) => {}
+            | crate::control::Processed::Shell(_)
+            | crate::control::Processed::Agent(_) => {}
         };
         let settle = (|| -> Result<()> {
             if server.take_placement_update() {
@@ -471,7 +512,8 @@ impl Session {
             crate::control::Processed::Mutation(result) => self.observations.finish(result),
             crate::control::Processed::OutputScale(reply)
             | crate::control::Processed::Switcher(reply)
-            | crate::control::Processed::Shell(reply) => reply,
+            | crate::control::Processed::Shell(reply)
+            | crate::control::Processed::Agent(reply) => reply,
             _ => unreachable!("non-mutating requests returned before settling output state"),
         }
         .map(crate::control::Response::Immediate)

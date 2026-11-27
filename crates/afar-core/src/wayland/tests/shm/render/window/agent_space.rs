@@ -631,3 +631,166 @@ fn agent_space_clipboard_and_teardown_are_isolated_from_desktop() {
     assert_eq!(server.keyboard_focus(), Some(&d2_id));
     assert!(server.window(&d2_id).is_some());
 }
+
+#[test]
+fn agent_view_preview_observe_takeover_rendering_input_and_png_capture() {
+    use crate::wayland::AgentViewMode;
+
+    let mut canvas = Canvas::new((120, 80), (0, 0), 1.0);
+    let mut server = setup_server();
+    let desktop_output = server.output_identity().unwrap();
+    let agent = server.create_agent_space_with_output("agent-view", (120, 80).into(), 1.0);
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("agent-view.sock");
+    server.bind_agent_space_socket(agent, sock.clone()).unwrap();
+
+    let mut desktop = TestClient::connect(&mut server);
+    let (_, desktop_ptr_events) = pointer::bind(&mut desktop, &mut server);
+    let (_, desktop_kbd_events) = keyboard::bind(&mut desktop, &mut server);
+    let desktop_win = Native::new(&desktop);
+    let red_buf = solid(&desktop, (40, 40), 0xffff0000);
+    desktop_win.map(&mut desktop, &mut server, &red_buf);
+    let desktop_id = desktop_win.id(&server, &desktop);
+    assert!(server.place_window(&desktop_id, (5, 5).into()));
+    assert!(server.set_keyboard_focus(Some(&desktop_id)));
+    server.pointer_motion((20.0, 20.0).into(), InputTime::from_millis(10));
+    desktop.sync(&mut server);
+    let _ = pointer::take(&desktop_ptr_events);
+    let _ = keyboard::take(&desktop_kbd_events);
+
+    let mut agent_client = connect_agent_socket(&mut server, &sock);
+    let (_, agent_ptr_events) = pointer::bind(&mut agent_client, &mut server);
+    let (_, agent_kbd_events) = keyboard::bind(&mut agent_client, &mut server);
+    let agent_win = Native::new(&agent_client);
+    let blue_buf = solid(&agent_client, (60, 60), 0xff0000ff);
+    agent_win.map(&mut agent_client, &mut server, &blue_buf);
+    let agent_id = agent_win.id(&server, &agent_client);
+    assert!(server.place_window(&agent_id, (20, 10).into()));
+    agent_client.sync(&mut server);
+    let _ = pointer::take(&agent_ptr_events);
+    let _ = keyboard::take(&agent_kbd_events);
+
+    // 1. Offscreen PNG capture produces valid 120x80 RGBA PNG containing blue without red.
+    let png_path = dir.path().join("agent.png");
+    let shot = server
+        .capture_agent_space_png(agent, &png_path, true)
+        .unwrap();
+    assert_eq!((shot.width, shot.height), (120, 80));
+    let decoder = png::Decoder::new(std::io::BufReader::new(File::open(&png_path).unwrap()));
+    let mut reader = decoder.read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut pixels).unwrap();
+    assert_eq!((info.width, info.height), (120, 80));
+    let has_blue = pixels.as_chunks::<4>().0.contains(&[0, 0, 255, 255]);
+    let has_red = pixels.as_chunks::<4>().0.contains(&[255, 0, 0, 255]);
+    assert!(has_blue && !has_red);
+
+    // 2. Preview (PiP): desktop still shows RED while corner shows BLUE; AI input NOT blocked.
+    let view = server
+        .set_agent_view(Some(agent), AgentViewMode::Preview, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.mode, AgentViewMode::Preview);
+    assert!(!server.agent_space_input_blocked(agent));
+    let (pip_pixels, _, _) = canvas.render_on(&server, Some(&desktop_output));
+    assert!(pip_pixels.contains(&0xffff0000));
+    assert!(pip_pixels.contains(&0xff0000ff));
+
+    // 3. Observe (full-screen watch): shows BLUE, hides RED, AI input NOT blocked.
+    server
+        .set_agent_view(Some(agent), AgentViewMode::Observe, false)
+        .unwrap();
+    assert!(!server.agent_space_input_blocked(agent));
+    let (obs_pixels, _, _) = canvas.render_on(&server, Some(&desktop_output));
+    assert!(obs_pixels.contains(&0xff0000ff));
+    assert!(!obs_pixels.contains(&0xffff0000));
+
+    // 4. Takeover (exclusive): blocks AI input, leaves desktop pointer, and routes physical mouse/key to Agent Space only.
+    server
+        .set_agent_view(Some(agent), AgentViewMode::Takeover, true)
+        .unwrap();
+    assert!(server.agent_space_input_blocked(agent));
+    desktop.sync(&mut server);
+    let _ = pointer::take(&desktop_ptr_events);
+    let _ = keyboard::take(&desktop_kbd_events);
+    server.pointer_motion((40.0, 30.0).into(), InputTime::from_millis(50));
+    server.pointer_button(0x110, ButtonState::Pressed, InputTime::from_millis(51));
+    server.pointer_button(0x110, ButtonState::Released, InputTime::from_millis(52));
+    server.keyboard_key(Keycode::new(38), KeyState::Pressed, InputTime::from_millis(53));
+    server.keyboard_key(Keycode::new(38), KeyState::Released, InputTime::from_millis(54));
+    agent_client.sync(&mut server);
+    desktop.sync(&mut server);
+    assert!(
+        pointer::take(&agent_ptr_events)
+            .iter()
+            .any(|e| matches!(e, pointer::Event::Button(0x110, _, _)))
+    );
+    assert!(
+        keyboard::take(&agent_kbd_events)
+            .iter()
+            .any(|e| matches!(e, keyboard::Event::Key(30, _, _, _)))
+    );
+    assert!(pointer::take(&desktop_ptr_events).is_empty());
+    assert!(keyboard::take(&desktop_kbd_events).is_empty());
+
+    // 5. Shared takeover allows co-operation (input NOT blocked), Detach restores RED desktop.
+    server
+        .set_agent_view(Some(agent), AgentViewMode::Takeover, false)
+        .unwrap();
+    assert!(!server.agent_space_input_blocked(agent));
+    server
+        .set_agent_view(None, AgentViewMode::Detached, false)
+        .unwrap();
+    let (restored, _, _) = canvas.render_on(&server, Some(&desktop_output));
+    assert!(restored.contains(&0xffff0000));
+    assert!(!restored.contains(&0xff0000ff));
+}
+
+#[test]
+fn agent_space_lifetime_owner_disconnect_and_idle_timeout_with_view_protection() {
+    use crate::wayland::{AgentSpaceLifetime, AgentViewMode};
+
+    let mut server = setup_server();
+    let owner_space = server.create_agent_space("owned");
+    server.set_agent_space_lifetime(owner_space, AgentSpaceLifetime::OwnerConnection(7), None);
+
+    let idle_space = server.create_agent_space("idle");
+    server.set_agent_space_lifetime(idle_space, AgentSpaceLifetime::Manual, Some(2));
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("idle.sock");
+    server
+        .bind_agent_space_socket(idle_space, sock.clone())
+        .unwrap();
+
+    let mut client = connect_agent_socket(&mut server, &sock);
+    let win = Native::new(&client);
+    let buf = solid(&client, (20, 20), 0xff112233);
+    win.map(&mut client, &mut server, &buf);
+
+    let now = std::time::Instant::now();
+    // Connection 7 alive -> owner_space stays; idle_space has a mapped window -> stays even at +10s.
+    let retired = server.retire_expired_agent_spaces(now + Duration::from_secs(10), |conn| conn == 7);
+    assert!(retired.is_empty());
+
+    // Connection 7 drops -> owner_space retires; idle_space unmapped while viewed stays protected.
+    win.surface.attach(None, 0, 0);
+    win.surface.commit();
+    client.sync(&mut server);
+    server
+        .set_agent_view(Some(idle_space), AgentViewMode::Preview, false)
+        .unwrap();
+    let retired = server.retire_expired_agent_spaces(now + Duration::from_secs(10), |_| false);
+    assert_eq!(retired, vec![owner_space]);
+    assert!(server.space(owner_space).is_none());
+    assert!(server.space(idle_space).is_some());
+
+    // Detach view and elapse timeout -> idle_space retires and removes its socket.
+    server
+        .set_agent_view(None, AgentViewMode::Detached, false)
+        .unwrap();
+    let later = std::time::Instant::now() + Duration::from_secs(3);
+    let retired = server.retire_expired_agent_spaces(later, |_| false);
+    assert_eq!(retired, vec![idle_space]);
+    assert!(server.space(idle_space).is_none());
+    assert!(!sock.exists());
+}

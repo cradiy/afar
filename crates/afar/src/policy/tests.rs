@@ -43,6 +43,7 @@ use wayland_protocols::{
 use super::*;
 
 mod admission;
+mod agent;
 mod app_menu;
 mod configuration;
 mod control;

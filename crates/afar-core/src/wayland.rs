@@ -123,6 +123,9 @@ mod window_mode;
 mod xwayland;
 mod xwm;
 
+pub use agent_space::{
+    AgentScreenshot, AgentSpaceLifetime, AgentSpaceMeta, AgentView, AgentViewMode,
+};
 pub use app_menu::AppMenuAddress;
 pub(crate) use capture::{CaptureContent, CaptureRequest, ShmReadback, WindowCaptureScene};
 pub use capture::{CaptureDmabufCapabilities, WindowCaptureScenes};
