@@ -457,10 +457,11 @@ impl WaylandServer {
         window.floating.position_recovered = false;
         window.floating.location = Some(destination.loc);
         window.set_normal_geometry(destination);
+        let content_size = Window::content_size_for_outer(destination.size, window.titlebar_height);
         if let Some(native) = window.native().cloned() {
             native.with_pending_state(|state| {
                 set_tiled_states(state, false);
-                state.size = Some(destination.size);
+                state.size = Some(content_size);
             });
             if native.is_initial_configure_sent() {
                 native.send_pending_configure();
@@ -518,7 +519,9 @@ impl WaylandServer {
             let (base, prev_loc, restore) = {
                 let win = &self.state.windows[&id.surface];
                 let base = if let Some(x11) = win.x11() {
-                    x11.last_configure().size
+                    let mut size = x11.last_configure().size;
+                    size.h = size.h.saturating_add(win.titlebar_height);
+                    size
                 } else {
                     win.owner_resize
                         .as_ref()
@@ -900,7 +903,9 @@ impl WaylandServer {
             };
             let size_base = size.map(|_| {
                 if let Some(x11) = window.x11() {
-                    x11.last_configure().size
+                    let mut size = x11.last_configure().size;
+                    size.h = size.h.saturating_add(window.titlebar_height);
+                    size
                 } else {
                     window
                         .owner_resize

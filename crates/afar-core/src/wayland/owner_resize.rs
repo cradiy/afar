@@ -80,7 +80,9 @@ impl WaylandServer {
                 && window.resize.is_none()
         })?;
         Some(if let Some(x11) = window.x11() {
-            x11.last_configure().size
+            let mut size = x11.last_configure().size;
+            size.h = size.h.saturating_add(window.titlebar_height);
+            size
         } else {
             window
                 .owner_resize
@@ -202,10 +204,12 @@ impl State {
             self.reanchor_unsnap_commit(&surface_id);
             return;
         }
+        let titlebar_height = window.titlebar_height;
         let native = window.native().unwrap();
+        let content_size = super::Window::content_size_for_outer(size, titlebar_height);
         native.with_pending_state(|state| {
             super::layout::set_tiled_states(state, resize.desired_tiled);
-            state.size = Some(size);
+            state.size = Some(content_size);
         });
         window.owner_resize = Some(OwnerResize {
             serial: native.send_configure(),

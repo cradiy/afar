@@ -74,15 +74,25 @@ impl super::super::WaylandServer {
             .observe_window(target, super::super::WindowChange::Geometry);
         let interaction = self.state.interaction.as_ref().unwrap();
         let window = self.state.window(target).unwrap();
-        let native = window.native().unwrap().clone();
+        let titlebar_height = window.titlebar_height;
+        let native = window.native().cloned();
+        let x11 = window.x11().cloned();
         let position = window.location.unwrap();
         let pending = interaction.edges.map(|edges| {
-            let size = native.with_pending_state(|state| {
-                state
-                    .size
-                    .expect("keyboard resize starts with a size configure")
-            });
-            (size, edges)
+            let outer_size = if let Some(native) = &native {
+                let mut content = native.with_pending_state(|state| {
+                    state
+                        .size
+                        .expect("keyboard resize starts with a size configure")
+                });
+                content.h = content.h.saturating_add(titlebar_height);
+                content
+            } else {
+                let mut content = x11.as_ref().unwrap().last_configure().size;
+                content.h = content.h.saturating_add(titlebar_height);
+                content
+            };
+            (outer_size, edges)
         });
         let location = if let Some((size, edges)) = pending {
             let desired: Size<i32, Logical> = (
@@ -126,7 +136,18 @@ impl super::super::WaylandServer {
         self.state.interaction_motion(location);
         self.state.refresh_pointer(InputTime::now());
         if let Some((size, _)) = pending {
-            native.with_pending_state(|state| state.size.unwrap() != size)
+            if let Some(native) = native {
+                let next_outer_h = native
+                    .with_pending_state(|state| state.size.unwrap())
+                    .h
+                    .saturating_add(titlebar_height);
+                let next_outer_w = native.with_pending_state(|state| state.size.unwrap().w);
+                Size::from((next_outer_w, next_outer_h)) != size
+            } else {
+                let mut next = x11.as_ref().unwrap().last_configure().size;
+                next.h = next.h.saturating_add(titlebar_height);
+                next != size
+            }
         } else {
             self.state.window(target).unwrap().location != Some(position)
         }
@@ -166,7 +187,7 @@ impl State {
             return false;
         }
         let Some(window) = self.window(target).filter(|window| {
-            window.native().is_some()
+            (window.native().is_some() || window.x11().is_some())
                 && window.mapped
                 && !window.is_minimized()
                 && window.location.is_some()

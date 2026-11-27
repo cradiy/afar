@@ -77,7 +77,7 @@ pub(super) struct ModeState {
     applied: WindowMode,
     area: Option<Rectangle<i32, Logical>>,
     normal_location: Option<Point<i32, Logical>>,
-    normal_size: Option<Size<i32, Logical>>,
+    pub(super) normal_size: Option<Size<i32, Logical>>,
     transition: Option<Transition>,
     pub(super) backdrop: Option<SolidColorBuffer>,
 }
@@ -99,6 +99,12 @@ impl Window {
     /// The mode applied by a client buffer commit, independent of pending requests.
     pub fn mode(&self) -> WindowMode {
         self.mode.applied
+    }
+
+    pub(super) fn mode_constrained_area(&self) -> Option<Rectangle<i32, Logical>> {
+        (self.mode.applied != WindowMode::Normal)
+            .then_some(self.mode.area)
+            .flatten()
     }
 
     /// A mode or output-area transition still awaits its acknowledged buffer commit.
@@ -214,7 +220,8 @@ impl WaylandServer {
         let window = self.window(id).filter(|window| window.mapped)?;
         let positive = |size: Size<i32, Logical>| size.w > 0 && size.h > 0;
         if let Some(x11) = window.x11() {
-            let size = x11.last_configure().size;
+            let mut size = x11.last_configure().size;
+            size.h = size.h.saturating_add(window.titlebar_height);
             return (size != window.geometry()?.size).then_some(WindowPending {
                 mode: window.mode(),
                 size: Some(size),
@@ -223,11 +230,14 @@ impl WaylandServer {
         let native = window.native().unwrap();
         if window.mode.transition.is_some() {
             let target = self.state.mode_target(window);
+            let target_h = self.state.resolved_titlebar_height(window, target.mode);
             let size = target.area.map(|area| area.size).or_else(|| {
-                window
-                    .mode
-                    .normal_size
-                    .map(|size| window.size_constraints().constrain(size))
+                window.mode.normal_size.map(|size| {
+                    window
+                        .size_constraints()
+                        .with_titlebar_height(target_h)
+                        .constrain(size)
+                })
             });
             return Some(WindowPending {
                 mode: target.mode,
@@ -277,10 +287,10 @@ impl State {
         if self.outputs.is_empty() || self.window_geometry_busy(id) {
             return false;
         }
-        let Some(window) = self.window(id).filter(|window| window.location.is_some()) else {
-            return false;
-        };
-        let Some(native) = window.native().cloned() else {
+        let Some(window) = self
+            .window(id)
+            .filter(|window| window.location.is_some() && window.accepts_tab_collection())
+        else {
             return false;
         };
         let old = (window.mode.maximized, window.mode.fullscreen);
@@ -294,8 +304,149 @@ impl State {
         if desired == old {
             return false;
         }
-        self.request_mode(native, Some(desired.0), Some(desired.1), false);
-        true
+        if let Some(native) = window.native().cloned() {
+            self.request_mode(native, Some(desired.0), Some(desired.1), false);
+            return true;
+        }
+        if let Some(x11) = window.x11().cloned() {
+            self.request_x11_mode(&x11, Some(desired.0), Some(desired.1));
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn request_x11_mode(
+        &mut self,
+        x11: &smithay::xwayland::X11Surface,
+        maximized: Option<bool>,
+        fullscreen: Option<bool>,
+    ) {
+        let Some(id) = self
+            .windows
+            .values()
+            .find(|window| window.x11() == Some(x11) && window.accepts_tab_collection())
+            .map(|window| window.id.clone())
+        else {
+            return;
+        };
+        let window = &self.windows[&id.surface];
+        let normal = window.normal_geometry();
+        self.supersede_interaction(&id);
+        let window = self.windows.get_mut(&id.surface).unwrap();
+        if let Some(value) = maximized {
+            window.mode.maximized = value && !self.outputs.is_empty();
+        }
+        if let Some(value) = fullscreen {
+            window.mode.fullscreen = value && !self.outputs.is_empty();
+        }
+        if window.mapped && window.location.is_some() {
+            self.apply_x11_mode(&id.surface, normal);
+        }
+    }
+
+    pub(super) fn apply_x11_mode(
+        &mut self,
+        id: &super::ObjectId,
+        normal: Option<Rectangle<i32, Logical>>,
+    ) {
+        self.observe_surface(id, super::WindowChange::Geometry);
+        let animate = self.animate_placements();
+        let window = &self.windows[id];
+        let Some(x11) = window.x11().cloned() else {
+            return;
+        };
+        let from = window.mode.applied;
+        let previous_rect = window
+            .location
+            .zip(window.geometry())
+            .map(|(loc, geom)| Rectangle::new(loc, geom.size));
+        let previous_opacity = window.visual.opacity();
+        let target = self.mode_target(window);
+        let target_h = self.resolved_titlebar_height(window, target.mode);
+        let output_bounds = self
+            .window_output(window)
+            .map(|output| output.configuration.bounds().size.to_i32_ceil());
+
+        let window = self.windows.get_mut(id).unwrap();
+        if window.mode.applied == WindowMode::Normal && window.mapped {
+            if let Some(normal) = normal {
+                window.mode.normal_location = Some(normal.loc);
+                window.mode.normal_size = Some(normal.size);
+            } else if let Some(outer) = window.geometry() {
+                window.remember_normal(outer.size);
+            }
+        }
+        let outer_size = match target.area {
+            Some(area) => window
+                .size_constraints()
+                .with_titlebar_height(target_h)
+                .constrain(area.size),
+            None => window
+                .mode
+                .normal_size
+                .map(|size| {
+                    window
+                        .size_constraints()
+                        .with_titlebar_height(target_h)
+                        .constrain(size)
+                })
+                .or_else(|| window.geometry().map(|geom| geom.size))
+                .unwrap_or_else(|| (1, 1).into()),
+        };
+        window.mode.applied = target.mode;
+        window.mode.area = target.area;
+        window.titlebar_height = target_h;
+        window.refresh_decoration_effective_for_mode(target.mode);
+        if target.mode == WindowMode::Fullscreen {
+            if let Some(bounds) = output_bounds {
+                window
+                    .mode
+                    .backdrop
+                    .get_or_insert_with(|| SolidColorBuffer::new(bounds, [0., 0., 0., 1.]));
+            }
+        } else {
+            window.mode.backdrop = None;
+        }
+        window.position_mode(outer_size);
+        let target_loc = window.location.unwrap_or_default();
+        if animate
+            && matches!(
+                (from, target.mode),
+                (WindowMode::Normal, WindowMode::Maximized)
+                    | (WindowMode::Maximized, WindowMode::Normal)
+                    | (WindowMode::Maximized, WindowMode::Maximized)
+            )
+            && !window.is_minimized()
+            && let Some(prev) = previous_rect
+        {
+            let prev_visual = window.visual_geometry_before_commit(prev.size).unwrap_or(prev.to_f64());
+            let next_visual = Rectangle::new(target_loc, outer_size).to_f64();
+            window.motion = None;
+            window.visual.opening = (prev_visual != next_visual || previous_opacity < 1.)
+                .then(|| Opening::from_geometry(prev_visual, previous_opacity));
+        }
+
+        let content_loc = window.content_geometry().map_or((0, 0).into(), |g| g.loc);
+        let content_size = Window::content_size_for_outer(outer_size, target_h);
+        let configure_rect = Rectangle::new(
+            target_loc + Point::from((0, target_h)) - content_loc,
+            content_size,
+        );
+        self.xwm_result(x11.set_maximized(target.mode == WindowMode::Maximized));
+        self.xwm_result(x11.set_fullscreen(target.mode == WindowMode::Fullscreen));
+        self.xwm_result(x11.configure(configure_rect));
+
+        let id_clone = self.windows[id].id.clone();
+        self.placement_update = true;
+        self.output_update = true;
+        self.refresh_root_popups(id);
+        self.refresh_input_popup();
+        self.refresh_managed_toplevel(id);
+        if !self.pinned_windows.is_empty() {
+            self.refresh_stacking_order();
+        }
+        let surface = self.windows[&id_clone.surface].surface().clone();
+        self.refresh_output_tree(&surface);
     }
 
     pub(super) fn request_mode(
@@ -358,16 +509,31 @@ impl State {
         }
     }
 
+    pub(super) fn force_reconfigure_mode(&mut self, id: &super::ObjectId) {
+        self.configure_mode_inner(id, false, None, true);
+    }
+
     fn configure_mode(
         &mut self,
         id: &super::ObjectId,
         reply: bool,
         normal: Option<Rectangle<i32, Logical>>,
     ) {
+        self.configure_mode_inner(id, reply, normal, false);
+    }
+
+    fn configure_mode_inner(
+        &mut self,
+        id: &super::ObjectId,
+        reply: bool,
+        normal: Option<Rectangle<i32, Logical>>,
+        force_size: bool,
+    ) {
         self.observe_surface(id, super::WindowChange::Geometry);
         let window = &self.windows[id];
         let target = self.mode_target(window);
         let mode = target.mode;
+        let target_h = self.resolved_titlebar_height(window, mode);
         let Some(native) = window.native().cloned() else {
             return;
         };
@@ -394,7 +560,7 @@ impl State {
             mode: window.mode.applied,
             area: window.mode.area,
         };
-        if target != applied || window.mode.transition.is_some() {
+        if target != applied || window.mode.transition.is_some() || force_size {
             if window.mode.applied == WindowMode::Normal
                 && window.mode.transition.is_none()
                 && window.mapped
@@ -406,14 +572,20 @@ impl State {
                     window.remember_normal(window.geometry().unwrap().size);
                 }
             }
-            let size = match target.area {
+            let outer_size = match target.area {
                 Some(area) => area.size,
                 None => window
                     .mode
                     .normal_size
-                    .map(|size| window.size_constraints().constrain(size))
+                    .map(|size| {
+                        window
+                            .size_constraints()
+                            .with_titlebar_height(target_h)
+                            .constrain(size)
+                    })
                     .unwrap_or_else(|| (0, 0).into()),
             };
+            let content_size = Window::content_size_for_outer(outer_size, target_h);
             native.with_pending_state(|state| {
                 super::layout::set_tiled_states(
                     state,
@@ -428,7 +600,7 @@ impl State {
                     WindowMode::Normal => false,
                 };
                 state.fullscreen_output = None;
-                state.size = Some(size);
+                state.size = Some(content_size);
             });
             let first = native
                 .is_initial_configure_sent()
@@ -462,41 +634,70 @@ impl State {
         while let Some(parent) = get_parent(&root) {
             root = parent;
         }
-        let Some(window) = self
-            .windows
-            .get_mut(&root.id())
-            .filter(|window| window.mapped && window.native().is_some())
+        let Some((serial, configured_size, maximized, fullscreen, tiled, next_titlebar_height)) =
+            (|| {
+                let window = self
+                    .windows
+                    .get(&root.id())
+                    .filter(|window| window.mapped && window.native().is_some())?;
+                let (serial, configured_size, maximized, fullscreen, tiled) =
+                    window.native().unwrap().with_cached_state(|state| {
+                        let configure = state
+                            .last_acked
+                            .as_ref()
+                            .expect("mapped windows have a committed configure");
+                        (
+                            configure.serial,
+                            configure.state.size,
+                            configure
+                                .state
+                                .states
+                                .contains(xdg_toplevel::State::Maximized),
+                            configure
+                                .state
+                                .states
+                                .contains(xdg_toplevel::State::Fullscreen),
+                            configure
+                                .state
+                                .states
+                                .contains(xdg_toplevel::State::TiledLeft),
+                        )
+                    });
+                let next_titlebar_height = window
+                    .mode
+                    .transition
+                    .as_ref()
+                    .filter(|transition| transition.first.is_some_and(|first| serial >= first))
+                    .map(|transition| self.resolved_titlebar_height(window, transition.target.mode));
+                Some((
+                    serial,
+                    configured_size,
+                    maximized,
+                    fullscreen,
+                    tiled,
+                    next_titlebar_height,
+                ))
+            })()
         else {
             return;
         };
-        let (serial, configured_size, maximized, fullscreen, tiled) =
-            window.native().unwrap().with_cached_state(|state| {
-                let configure = state
-                    .last_acked
-                    .as_ref()
-                    .expect("mapped windows have a committed configure");
-                (
-                    configure.serial,
-                    configure.state.size,
-                    configure
-                        .state
-                        .states
-                        .contains(xdg_toplevel::State::Maximized),
-                    configure
-                        .state
-                        .states
-                        .contains(xdg_toplevel::State::Fullscreen),
-                    configure
-                        .state
-                        .states
-                        .contains(xdg_toplevel::State::TiledLeft),
-                )
-            });
-        let geometry = window.geometry().unwrap();
-        let previous_size = window.floating.committed_size.replace(geometry.size);
+        let mut restore_move = None;
+        let mut visual_from = None;
+        let window = self.windows.get_mut(&root.id()).unwrap();
+        let content_geometry = window.content_geometry().unwrap();
+        let prospective_outer_h = next_titlebar_height.unwrap_or(window.titlebar_height);
+        let prospective_outer_size: Size<i32, Logical> = (
+            content_geometry.size.w,
+            content_geometry.size.h.saturating_add(prospective_outer_h),
+        )
+            .into();
+        let previous_size = window
+            .floating
+            .committed_size
+            .replace(prospective_outer_size);
         if window.floating_override
             && window.mode.applied == WindowMode::Normal
-            && previous_size != Some(geometry.size)
+            && previous_size != Some(prospective_outer_size)
         {
             self.placement_update = true;
         }
@@ -507,11 +708,12 @@ impl State {
             && window.mode.applied == WindowMode::Normal
             && configured_size.is_none_or(|size| size.w == 0 && size.h == 0)
         {
-            window.floating.natural_size = Some(geometry.size);
+            window.floating.natural_size = Some(prospective_outer_size);
         }
         if let Some(size) = configured_size
-            && ((maximized && geometry.size != size)
-                || (fullscreen && (geometry.size.w > size.w || geometry.size.h > size.h)))
+            && ((maximized && content_geometry.size != size)
+                || (fullscreen
+                    && (content_geometry.size.w > size.w || content_geometry.size.h > size.h)))
         {
             window.native().unwrap().client().xdg_wm_base().post_error(
                 xdg_wm_base::Error::InvalidSurfaceState,
@@ -524,17 +726,11 @@ impl State {
             && !maximized
             && !fullscreen
         {
-            window.remember_normal(geometry.size);
+            window.remember_normal(prospective_outer_size);
         }
-        let applies = window
-            .mode
-            .transition
-            .as_ref()
-            .is_some_and(|transition| transition.first.is_some_and(|first| serial >= first));
-        let mut restore_move = None;
-        let mut visual_from = None;
+        let applies = next_titlebar_height.is_some();
         if applies {
-            log::info!(target: "afar::window", "Mode commit window={:?} serial={serial:?} geometry={geometry:?} maximized={maximized} fullscreen={fullscreen}", window.id);
+            log::info!(target: "afar::window", "Mode commit window={:?} serial={serial:?} geometry={content_geometry:?} maximized={maximized} fullscreen={fullscreen}", window.id);
             self.placement_update = true;
             let transition = window.mode.transition.take().unwrap();
             let from = window.mode.applied;
@@ -556,6 +752,8 @@ impl State {
             restore_move = transition.restore_move;
             window.mode.applied = transition.target.mode;
             window.mode.area = transition.target.area;
+            window.titlebar_height = next_titlebar_height.unwrap();
+            window.refresh_decoration_effective_for_mode(transition.target.mode);
             if window.mode.applied == WindowMode::Fullscreen {
                 let size = self
                     .outputs
@@ -579,6 +777,7 @@ impl State {
                 window.mode.backdrop = None;
             }
         }
+        let geometry = window.geometry().unwrap();
         // Normal client redraws must not snap a dragged tile back to its slot.
         if !(window.tiled.is_some()
             && self
@@ -645,11 +844,40 @@ impl State {
         start: Point<f64, Logical>,
         cursor: Point<f64, Logical>,
     ) {
-        let fraction = (
-            ((start.x - f64::from(initial.loc.x)) / f64::from(initial.size.w)).clamp(0., 1.),
-            ((start.y - f64::from(initial.loc.y)) / f64::from(initial.size.h)).clamp(0., 1.),
+        let fraction: Point<f64, Logical> = (
+            ((start.x - f64::from(initial.loc.x)) / f64::from(initial.size.w.max(1))).clamp(0., 1.),
+            ((start.y - f64::from(initial.loc.y)) / f64::from(initial.size.h.max(1))).clamp(0., 1.),
         )
             .into();
+        if self.window(id).is_some_and(|window| window.x11().is_some()) {
+            {
+                let window = self.windows.get_mut(&id.surface).unwrap();
+                window.mode.maximized = false;
+                window.mode.fullscreen = false;
+            }
+            self.apply_x11_mode(&id.surface, None);
+            let outer_size = self
+                .window(id)
+                .and_then(|window| window.mode.normal_size.or_else(|| window.geometry().map(|g| g.size)))
+                .unwrap_or(initial.size);
+            let offset: Point<f64, Logical> = (
+                fraction.x * f64::from(outer_size.w),
+                fraction.y * f64::from(outer_size.h),
+            )
+                .into();
+            let requested = (cursor - offset).to_i32_round();
+            let location = self
+                .window(id)
+                .unwrap()
+                .floating_move_location(&self.outputs, requested);
+            {
+                let window = self.windows.get_mut(&id.surface).unwrap();
+                window.place_mode(location);
+            }
+            self.placed_x11(id);
+            self.commit_restored_move(id, Rectangle::new(location, outer_size), cursor);
+            return;
+        }
         self.begin_move_restore(id).restore_move = Some(RestoreMove::Pointer { fraction, cursor });
     }
 
@@ -675,6 +903,28 @@ impl State {
         step: Point<i32, Logical>,
     ) -> Option<bool> {
         if self.window(id).unwrap().accepts_maximized_move() {
+            if self.window(id).is_some_and(|window| window.x11().is_some()) {
+                {
+                    let window = self.windows.get_mut(&id.surface).unwrap();
+                    window.mode.maximized = false;
+                    window.mode.fullscreen = false;
+                }
+                self.apply_x11_mode(&id.surface, None);
+                let origin = self.window(id).unwrap().location.unwrap();
+                let next = (
+                    origin.x.saturating_add(step.x),
+                    origin.y.saturating_add(step.y),
+                )
+                    .into();
+                self.windows.get_mut(&id.surface).unwrap().place_mode(next);
+                self.placed_x11(id);
+                let outer_size = self
+                    .window(id)
+                    .and_then(|window| window.geometry().map(|g| g.size))
+                    .unwrap_or((1, 1).into());
+                self.commit_restored_move(id, Rectangle::new(next, outer_size), (0., 0.).into());
+                return Some(true);
+            }
             self.begin_move_restore(id).restore_move = Some(RestoreMove::Keyboard { delta: step });
             return Some(true);
         }
@@ -743,21 +993,26 @@ impl State {
     }
 
     pub(super) fn cancel_restored_move(&mut self, id: &WindowId, original: NormalRestore) {
-        let native = self.window(id).unwrap().native().unwrap().clone();
-        self.request_mode(native, Some(true), Some(false), false);
-        if let Some(transition) = self
-            .windows
-            .get_mut(&id.surface)
-            .unwrap()
-            .mode
-            .transition
-            .as_mut()
-            && transition.target.mode == WindowMode::Normal
-        {
-            // The already-sent restore configure still needs a commit. Preserve
-            // the original normal-mode record after queuing the maximized reply.
-            transition.restore_move = Some(RestoreMove::Cancelled(original));
-        } else {
+        let window = self.window(id).unwrap();
+        if let Some(native) = window.native().cloned() {
+            self.request_mode(native, Some(true), Some(false), false);
+            if let Some(transition) = self
+                .windows
+                .get_mut(&id.surface)
+                .unwrap()
+                .mode
+                .transition
+                .as_mut()
+                && transition.target.mode == WindowMode::Normal
+            {
+                // The already-sent restore configure still needs a commit. Preserve
+                // the original normal-mode record after queuing the maximized reply.
+                transition.restore_move = Some(RestoreMove::Cancelled(original));
+            } else {
+                self.restore_normal_record(&id.surface, original);
+            }
+        } else if let Some(x11) = window.x11().cloned() {
+            self.request_x11_mode(&x11, Some(true), Some(false));
             self.restore_normal_record(&id.surface, original);
         }
     }
@@ -774,7 +1029,13 @@ impl State {
             {
                 backdrop.resize(output.configuration.bounds().size.to_i32_ceil());
             }
-            self.configure_mode(&id, false, None);
+            if window.x11().is_some() {
+                if window.mode() != WindowMode::Normal {
+                    self.apply_x11_mode(&id, None);
+                }
+            } else {
+                self.configure_mode(&id, false, None);
+            }
         }
     }
 
@@ -792,9 +1053,12 @@ impl State {
             .collect();
         for id in ids {
             let window = self.windows.get_mut(&id).unwrap();
+            let is_x11 = window.x11().is_some();
             let mode = &mut window.mode;
             if mode.applied == WindowMode::Normal && mode.transition.is_none() {
-                self.configure_mode(&id, false, None);
+                if !is_x11 {
+                    self.configure_mode(&id, false, None);
+                }
                 continue;
             }
             mode.maximized = false;
@@ -802,6 +1066,13 @@ impl State {
             mode.applied = WindowMode::Normal;
             mode.area = None;
             mode.backdrop = None;
+            if is_x11 {
+                if window.location.is_some() {
+                    window.location = mode.normal_location.or(window.location);
+                }
+                self.apply_x11_mode(&id, None);
+                continue;
+            }
             // A fresh normal configure is a barrier against old output plans.
             mode.transition = Some(Transition {
                 target: Target {

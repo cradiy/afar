@@ -269,9 +269,9 @@ impl Window {
         })
     }
 
-    /// Committed geometry clamped to the mapped surface tree's bounds, or the
-    /// full bounds when the client has not supplied an intersecting hint.
-    pub fn geometry(&self) -> Option<Rectangle<i32, Logical>> {
+    /// Committed client content geometry clamped to mapped surface bounds,
+    /// without any compositor-drawn titlebar chrome.
+    pub(super) fn content_geometry(&self) -> Option<Rectangle<i32, Logical>> {
         self.mapped.then(|| {
             if self.native().is_some() {
                 surface_geometry(self.surface())
@@ -281,24 +281,38 @@ impl Window {
         })
     }
 
+    /// Effective outer window geometry including compositor titlebar chrome.
+    /// Client-committed geometry offsets (`loc`) stay unchanged; outer height
+    /// includes `self.titlebar_height`.
+    pub fn geometry(&self) -> Option<Rectangle<i32, Logical>> {
+        self.content_geometry().map(|mut geometry| {
+            geometry.size.h = geometry.size.h.saturating_add(self.titlebar_height);
+            geometry
+        })
+    }
+
     pub(super) fn surface_origin(&self) -> Point<f64, Logical> {
+        let scale = self.content_scale();
         self.visual_location()
+            + Point::from((0.0, f64::from(self.titlebar_height) * scale.y))
             - self
-                .geometry()
+                .content_geometry()
                 .expect("scene window is mapped")
                 .loc
                 .to_f64()
-                .upscale(self.content_scale())
+                .upscale(scale)
     }
 
     pub(super) fn unwarped_surface_origin(&self) -> Point<f64, Logical> {
+        let scale = self.layout_content_scale();
         let loc = self.location.expect("scene window is placed").to_f64() + self.motion_offset();
-        loc - self
-            .geometry()
-            .expect("scene window is mapped")
-            .loc
-            .to_f64()
-            .upscale(self.layout_content_scale())
+        loc + Point::from((0.0, f64::from(self.titlebar_height) * scale.y))
+            - self
+                .content_geometry()
+                .expect("scene window is mapped")
+                .loc
+                .to_f64()
+                .upscale(scale)
     }
 
     pub(super) fn unwarped_appearance_rect(&self) -> Option<Rectangle<f64, Logical>> {
@@ -1391,7 +1405,10 @@ impl State {
                 .get(&id.surface)
                 .filter(|window| window.id == *id && window.mapped && !window.is_minimized())
                 .filter(|window| window.location.is_some())
-                .map(Window::visual_location),
+                .map(|window| {
+                    window.visual_location()
+                        + Point::from((0.0, f64::from(window.titlebar_height) * window.content_scale().y))
+                }),
             SceneOwner::Layer(id) => self
                 .layer(id)
                 .filter(|layer| layer.mapped)
@@ -1429,7 +1446,7 @@ impl State {
                 .windows
                 .get(&id.surface)
                 .filter(|window| window.id == *id)
-                .and_then(|window| window.geometry())
+                .and_then(Window::content_geometry)
                 .map(|geometry| geometry.size),
             SceneOwner::Layer(id) => {
                 with_renderer_surface_size(self.layer(id)?.native.wl_surface())

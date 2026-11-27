@@ -74,6 +74,7 @@ pub struct Window {
     pub(super) floating: super::layout::FloatingState,
     pub(super) layout_limits: Option<(Size<i32, Logical>, Size<i32, Logical>)>,
     pub(super) decoration: super::decoration::DecorationState,
+    pub(super) titlebar_height: i32,
     pub(super) foreign: Option<smithay::wayland::foreign_toplevel_list::ForeignToplevelHandle>,
     pub(super) management: Option<super::toplevel_management::Managed>,
     pub(super) visibility: super::minimize::Visibility,
@@ -197,6 +198,24 @@ impl Window {
         })
     }
 
+    pub(super) fn content_size_for_outer(
+        outer: Size<i32, Logical>,
+        titlebar_height: i32,
+    ) -> Size<i32, Logical> {
+        Size::from((
+            outer.w,
+            if outer.h == 0 || titlebar_height <= 0 {
+                outer.h
+            } else {
+                (outer.h - titlebar_height).max(1)
+            },
+        ))
+    }
+
+    pub fn titlebar_height(&self) -> i32 {
+        self.titlebar_height
+    }
+
     /// Committed client geometry hint, separate from buffer dimensions and core
     /// scene placement. X11 has no xdg geometry hint. This rectangle has not
     /// been clipped to surface bounds.
@@ -260,20 +279,28 @@ impl WaylandServer {
             self.state.supersede_interaction(id);
         }
         let window = self.window(id).unwrap();
+        let titlebar_height = window.titlebar_height;
         if let Some(x11) = window.x11().cloned() {
             let mut rect = x11.last_configure();
-            rect.size = window.size_constraints().constrain(Size::from((
+            let requested_outer = Size::from((
                 if size.w == 0 { rect.size.w } else { size.w },
-                if size.h == 0 { rect.size.h } else { size.h },
-            )));
+                if size.h == 0 {
+                    rect.size.h.saturating_add(titlebar_height)
+                } else {
+                    size.h
+                },
+            ));
+            let content = Window::content_size_for_outer(requested_outer, titlebar_height);
+            rect.size = window.size_constraints().constrain_content(content);
             let result = x11.configure(rect);
             self.state.xwm_result(result);
             return None;
         }
         let native = window.native().unwrap();
+        let content_size = Window::content_size_for_outer(size, titlebar_height);
         native.with_pending_state(|state| {
             super::layout::set_tiled_states(state, window.tiled.is_some());
-            state.size = Some(size);
+            state.size = Some(content_size);
         });
         native
             .is_initial_configure_sent()
@@ -319,8 +346,11 @@ impl State {
         let bounds = self
             .windows
             .get(&native.wl_surface().id())
-            .and_then(|window| self.window_output(window))
-            .map(|output| output.work_area.size)
+            .and_then(|window| {
+                let mut area = self.window_output(window)?.work_area.size;
+                area.h = area.h.saturating_sub(window.titlebar_height).max(1);
+                Some(area)
+            })
             .filter(|size| size.w > 0 && size.h > 0);
         native.with_pending_state(|state| {
             let changed = state.bounds != bounds;
@@ -513,15 +543,16 @@ impl State {
             && let Some(native) = window.native().cloned()
             && !native.is_initial_configure_sent()
         {
+            self.refresh_window_decoration(&surface_id, false);
+            self.prepare_toplevel_bounds(&native);
+            self.refresh_window_suspension(&self.windows[&surface_id]);
             if let Some(size) =
                 self.configure_restored_session_window(&self.windows[&surface_id].id)
             {
-                native.with_pending_state(|pending| pending.size = Some(size));
+                let h = self.windows[&surface_id].titlebar_height;
+                let content = Window::content_size_for_outer(size, h);
+                native.with_pending_state(|pending| pending.size = Some(content));
             }
-            self.prepare_toplevel_bounds(&native);
-            self.refresh_window_suspension(&self.windows[&surface_id]);
-            self.refresh_window_decoration(&surface_id, false);
-            let native = self.windows[&surface_id].native().unwrap().clone();
             let serial = native.send_configure();
             self.initial_mode_configure(surface, serial);
         }
@@ -546,6 +577,7 @@ impl State {
             window.floating_override = false;
             window.floating = Default::default();
             window.layout_limits = None;
+            window.titlebar_height = 0;
             window.visibility = Default::default();
             let id = window.id.clone();
             let parent = window.parent.take();
@@ -610,6 +642,7 @@ impl XdgShellHandler for State {
                 floating: Default::default(),
                 layout_limits: None,
                 decoration: Default::default(),
+                titlebar_height: 0,
                 foreign: None,
                 management: None,
                 visibility: Default::default(),

@@ -14,6 +14,8 @@ use smithay::{
 
 use super::{ObjectId, Resource, State, WaylandServer, Window, WindowMode};
 
+pub(super) const DEFAULT_TITLEBAR_HEIGHT: i32 = 34;
+
 /// Final decoration provider resolved for one managed window.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum EffectiveDecoration {
@@ -36,6 +38,14 @@ pub(super) struct DecorationState {
 impl Window {
     pub fn effective_decoration(&self) -> EffectiveDecoration {
         self.decoration.effective
+    }
+
+    pub(super) fn refresh_decoration_effective_for_mode(&mut self, mode: WindowMode) {
+        if mode == WindowMode::Fullscreen {
+            self.decoration.effective = EffectiveDecoration::Borderless;
+        } else if self.titlebar_height > 0 {
+            self.decoration.effective = EffectiveDecoration::ServerSideTitlebar;
+        }
     }
 }
 
@@ -159,6 +169,17 @@ impl State {
         (protocol_mode, effective)
     }
 
+    pub(super) fn resolved_titlebar_height(&self, window: &Window, mode: WindowMode) -> i32 {
+        if matches!(
+            self.resolve_decoration(window, mode).1,
+            EffectiveDecoration::ServerSideTitlebar
+        ) {
+            self.titlebar_bar_height.max(1)
+        } else {
+            0
+        }
+    }
+
     pub(super) fn refresh_window_decoration(
         &mut self,
         surface_id: &ObjectId,
@@ -168,29 +189,102 @@ impl State {
             return false;
         };
         let (desired_mode, desired_effective) = self.resolve_decoration(window, window.mode());
+        let desired_height = if desired_effective == EffectiveDecoration::ServerSideTitlebar {
+            self.titlebar_bar_height.max(1)
+        } else {
+            0
+        };
+        let old_height = window.titlebar_height;
+        let old_outer_size = window.geometry().map(|g| g.size);
+        let mapped_and_placed = window.mapped && window.location.is_some();
+        let mode_applied = window.mode();
+        let is_floating_normal =
+            mode_applied == WindowMode::Normal && window.tiled.is_none() && window.owner_resize.is_none();
+
         let window = self.windows.get_mut(surface_id).unwrap();
         let effective_changed = window.decoration.effective != desired_effective;
+        let height_changed = old_height != desired_height;
         window.decoration.effective = desired_effective;
+        window.titlebar_height = desired_height;
 
         let mut protocol_changed = false;
-        if let Some(native) = window.native().cloned()
-            && window.decoration.has_protocol_object
-            && let Some(mode) = desired_mode
-        {
-            protocol_changed = native.with_pending_state(|state| {
-                if state.decoration_mode == Some(mode) {
-                    false
-                } else {
-                    state.decoration_mode = Some(mode);
-                    true
-                }
-            });
-            if protocol_changed && send_configure && native.is_initial_configure_sent() {
-                native.send_pending_configure();
+        let mut native_needs_configure = false;
+        if let Some(native) = window.native().cloned() {
+            if window.decoration.has_protocol_object
+                && let Some(mode) = desired_mode
+            {
+                protocol_changed = native.with_pending_state(|state| {
+                    if state.decoration_mode == Some(mode) {
+                        false
+                    } else {
+                        state.decoration_mode = Some(mode);
+                        true
+                    }
+                });
+                native_needs_configure |= protocol_changed;
+            }
+            if height_changed {
+                native_needs_configure |= self.prepare_toplevel_bounds(&native);
             }
         }
 
-        if effective_changed || protocol_changed {
+        if height_changed && mapped_and_placed {
+            let id = self.windows[surface_id].id.clone();
+            self.refresh_root_popups(surface_id);
+            self.refresh_input_popup();
+            if mode_applied == WindowMode::Maximized {
+                if self.windows[surface_id].x11().is_some() {
+                    self.apply_x11_mode(surface_id, None);
+                } else {
+                    self.force_reconfigure_mode(surface_id);
+                    native_needs_configure = false;
+                }
+            } else if is_floating_normal && let Some(outer_size) = old_outer_size {
+                let constrained_outer = self.windows[surface_id]
+                    .size_constraints()
+                    .constrain(outer_size);
+                let content_size = Window::content_size_for_outer(constrained_outer, desired_height);
+                if let Some(native) = self.windows[surface_id].native().cloned() {
+                    let size_changed = native.with_pending_state(|state| {
+                        if state.size == Some(content_size) {
+                            false
+                        } else {
+                            state.size = Some(content_size);
+                            true
+                        }
+                    });
+                    native_needs_configure |= size_changed;
+                } else if let Some(x11) = self.windows[surface_id].x11().cloned() {
+                    let mut rect = x11.last_configure();
+                    let content_loc = self.windows[surface_id]
+                        .content_geometry()
+                        .map_or((0, 0).into(), |g| g.loc);
+                    rect.loc = self.windows[surface_id].location.unwrap()
+                        + smithay::utils::Point::from((0, desired_height))
+                        - content_loc;
+                    rect.size = content_size;
+                    self.xwm_result(x11.configure(rect));
+                }
+                if self.windows[surface_id].mode.normal_size.is_some() {
+                    self.windows.get_mut(surface_id).unwrap().mode.normal_size =
+                        Some(constrained_outer);
+                }
+                let _ = id;
+            } else if self.windows[surface_id].x11().is_some() {
+                self.placed_x11(&id);
+            }
+            self.placement_update = true;
+        }
+
+        if native_needs_configure
+            && send_configure
+            && let Some(native) = self.windows[surface_id].native()
+            && native.is_initial_configure_sent()
+        {
+            native.send_pending_configure();
+        }
+
+        if effective_changed || height_changed || protocol_changed {
             self.output_update = true;
             true
         } else {

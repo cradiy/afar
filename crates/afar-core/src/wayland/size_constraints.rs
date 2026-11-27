@@ -13,7 +13,10 @@ use super::Window;
 /// A value snapshot of committed native limits or X11 size hints. Capturing it
 /// holds no protocol resources; later client updates do not change its result.
 #[derive(Debug, Clone, Copy)]
-pub struct WindowSizeConstraints(Constraints);
+pub struct WindowSizeConstraints {
+    inner: Constraints,
+    titlebar_height: i32,
+}
 
 #[derive(Debug, Clone, Copy)]
 enum Constraints {
@@ -26,11 +29,13 @@ enum Constraints {
 
 impl Window {
     pub fn size_constraints(&self) -> WindowSizeConstraints {
-        if let Some(native) = self.native() {
+        let mut constraints = if let Some(native) = self.native() {
             WindowSizeConstraints::native(native)
         } else {
             WindowSizeConstraints::x11(self.x11().unwrap())
-        }
+        };
+        constraints.titlebar_height = self.titlebar_height;
+        constraints
     }
 }
 
@@ -39,21 +44,52 @@ impl WindowSizeConstraints {
         with_states(native.wl_surface(), |states| {
             let mut cached = states.cached_state.get::<SurfaceCachedState>();
             let current = cached.current();
-            Self(Constraints::Native {
-                minimum: current.min_size,
-                maximum: current.max_size,
-            })
+            Self {
+                inner: Constraints::Native {
+                    minimum: current.min_size,
+                    maximum: current.max_size,
+                },
+                titlebar_height: 0,
+            }
         })
     }
 
     pub(super) fn x11(window: &X11Surface) -> Self {
-        Self(Constraints::X11(window.size_hints().unwrap_or_default()))
+        Self {
+            inner: Constraints::X11(window.size_hints().unwrap_or_default()),
+            titlebar_height: 0,
+        }
     }
 
-    /// Resolves a requested size to positive content dimensions. Native zero
-    /// limits are unbounded; X11 retains its increment, base-size and aspect rules.
+    pub(super) fn with_titlebar_height(mut self, titlebar_height: i32) -> Self {
+        self.titlebar_height = titlebar_height.max(0);
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_x11_hints_test(hints: WmSizeHints, titlebar_height: i32) -> Self {
+        Self {
+            inner: Constraints::X11(hints),
+            titlebar_height,
+        }
+    }
+
+    /// Resolves a requested outer window size to positive outer dimensions
+    /// respecting client content constraints plus any server-side titlebar.
     pub fn constrain(self, requested: Size<i32, Logical>) -> Size<i32, Logical> {
-        match self.0 {
+        if self.titlebar_height <= 0 {
+            return self.constrain_content(requested);
+        }
+        let content_req = Window::content_size_for_outer(requested, self.titlebar_height);
+        let mut out = self.constrain_content(content_req);
+        out.h = out.h.saturating_add(self.titlebar_height);
+        out
+    }
+
+    /// Resolves a requested content size to positive content dimensions.
+    /// Native zero limits are unbounded; X11 retains increment, base and aspect rules.
+    pub fn constrain_content(self, requested: Size<i32, Logical>) -> Size<i32, Logical> {
+        match self.inner {
             Constraints::Native { minimum, maximum } => {
                 let dimension = |size: i32, min: i32, max: i32| {
                     size.clamp(min.max(1), if max == 0 { i32::MAX } else { max })

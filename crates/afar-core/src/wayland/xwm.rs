@@ -55,6 +55,9 @@ impl Runtime {
                         "_NET_ACTIVE_WINDOW",
                         "_NET_WM_STATE",
                         "_NET_WM_STATE_FOCUSED",
+                        "_NET_WM_STATE_MAXIMIZED_VERT",
+                        "_NET_WM_STATE_MAXIMIZED_HORZ",
+                        "_NET_WM_STATE_FULLSCREEN",
                     ]),
                     true,
                 )
@@ -130,7 +133,10 @@ impl State {
             && let Some(x11) = window.x11().cloned()
         {
             let mut geometry = x11.last_configure();
-            geometry.loc = window.location.unwrap() - window.geometry().unwrap().loc;
+            let content_loc = window.content_geometry().unwrap().loc;
+            geometry.loc = window.location.unwrap()
+                + smithay::utils::Point::from((0, window.titlebar_height))
+                - content_loc;
             self.xwm_result(x11.configure(geometry));
         }
     }
@@ -260,6 +266,7 @@ impl XWaylandShellHandler for State {
                 floating: Default::default(),
                 layout_limits: None,
                 decoration: Default::default(),
+                titlebar_height: 0,
                 foreign: None,
                 management: None,
                 visibility: Default::default(),
@@ -313,7 +320,7 @@ impl XwmHandler for State {
     }
     fn map_window_request(&mut self, _: XwmId, window: X11Surface) {
         let mut geometry = window.last_configure();
-        geometry.size = WindowSizeConstraints::x11(&window).constrain(geometry.size);
+        geometry.size = WindowSizeConstraints::x11(&window).constrain_content(geometry.size);
         if self.xwm_result(window.configure(geometry)).is_some() {
             self.xwm_result(window.set_mapped(true));
         }
@@ -350,9 +357,21 @@ impl XwmHandler for State {
             .windows
             .values()
             .find(|record| record.x11() == Some(&window));
-        let placed = record.is_some_and(|record| record.location.is_some());
-        let tiled = record.and_then(|record| record.tiled_geometry());
-        if !placed {
+        let placed = record.and_then(|record| {
+            let loc = record.location?;
+            let content_loc = record.content_geometry().map_or((0, 0).into(), |g| g.loc);
+            Some(loc + smithay::utils::Point::from((0, record.titlebar_height)) - content_loc)
+        });
+        let titlebar_height = record.map_or(0, |record| record.titlebar_height);
+        let constrained_outer = record.and_then(|record| {
+            record
+                .mode_constrained_area()
+                .map(|area| area.size)
+                .or_else(|| record.tiled_geometry().map(|tiled| tiled.size))
+        });
+        if let Some(loc) = placed {
+            geometry.loc = loc;
+        } else {
             if let Some(x) = x {
                 geometry.loc.x = x;
             }
@@ -360,8 +379,8 @@ impl XwmHandler for State {
                 geometry.loc.y = y;
             }
         }
-        if let Some(tiled) = tiled {
-            geometry.size = tiled.size;
+        if let Some(outer_size) = constrained_outer {
+            geometry.size = Window::content_size_for_outer(outer_size, titlebar_height);
         } else {
             if let Some(width) = width {
                 geometry.size.w = width as i32;
@@ -370,7 +389,7 @@ impl XwmHandler for State {
                 geometry.size.h = height as i32;
             }
         }
-        geometry.size = WindowSizeConstraints::x11(&window).constrain(geometry.size);
+        geometry.size = WindowSizeConstraints::x11(&window).constrain_content(geometry.size);
         self.xwm_result(window.configure(geometry));
         if let Some(id) = self
             .windows
@@ -431,6 +450,18 @@ impl XwmHandler for State {
             self.refresh_x11_parents();
         }
         self.output_update = true;
+    }
+    fn maximize_request(&mut self, _: XwmId, window: X11Surface) {
+        self.request_x11_mode(&window, Some(true), None);
+    }
+    fn unmaximize_request(&mut self, _: XwmId, window: X11Surface) {
+        self.request_x11_mode(&window, Some(false), None);
+    }
+    fn fullscreen_request(&mut self, _: XwmId, window: X11Surface) {
+        self.request_x11_mode(&window, None, Some(true));
+    }
+    fn unfullscreen_request(&mut self, _: XwmId, window: X11Surface) {
+        self.request_x11_mode(&window, None, Some(false));
     }
     fn disconnected(&mut self, _: XwmId) {
         if self.xwm_error.is_none() {

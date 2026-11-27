@@ -248,7 +248,7 @@ impl State {
             return Err("hit surface tree does not belong to target");
         }
         let Some(window) = self.window(target).filter(|window| {
-            window.native().is_some()
+            (window.native().is_some() || window.x11().is_some())
                 && ((window.accepts_normal_operation() && edge.is_some())
                     || window.accepts_floating_operation()
                     || (edge.is_none()
@@ -410,7 +410,8 @@ impl State {
         let id = window.clone();
         log::info!(target: "afar::interaction", "Operation started target={id:?} pointer={} edges={:?} initial={initial:?}", matches!(input, Input::Pointer), edges.map(|edge| edge.0));
         self.observe_window(&id, super::WindowChange::Geometry);
-        let native = self.windows[&id.surface].native().unwrap().clone();
+        let native = self.windows[&id.surface].native().cloned();
+        let titlebar_height = self.windows[&id.surface].titlebar_height;
         // A new operation supersedes anchoring from an earlier unfinished commit.
         let window = self.windows.get_mut(&id.surface).unwrap();
         if window.accepts_maximized_move() {
@@ -424,25 +425,39 @@ impl State {
             window.owner_resize = None;
         }
         interaction.layout_resize = window.tiled.zip(edges).map(|(tiled, edges)| {
-            native.with_pending_state(|state| {
-                state.states.set(xdg_toplevel::State::Resizing);
-            });
-            native.send_configure();
+            if let Some(native) = &native {
+                native.with_pending_state(|state| {
+                    state.states.set(xdg_toplevel::State::Resizing);
+                });
+                native.send_configure();
+            }
             WindowLayoutResize::new(window.mapping().unwrap(), serial, tiled.geometry, edges.0)
         });
+        let constraints = window.size_constraints();
         window.resize = edges.filter(|_| window.tiled.is_none()).map(|edges| {
-            let size = WindowSizeConstraints::native(&native).constrain(initial.size);
-            native.with_pending_state(|state| {
-                state.states.set(xdg_toplevel::State::Resizing);
-                state.size = Some(size);
-            });
-            let first = native.send_configure();
-            Resize {
-                anchor: initial,
-                edges,
-                first,
-                in_flight: Some(first),
-                final_configure: None,
+            if let Some(native) = &native {
+                let outer = constraints.constrain(initial.size);
+                let content = super::Window::content_size_for_outer(outer, titlebar_height);
+                native.with_pending_state(|state| {
+                    state.states.set(xdg_toplevel::State::Resizing);
+                    state.size = Some(content);
+                });
+                let first = native.send_configure();
+                Resize {
+                    anchor: initial,
+                    edges,
+                    first,
+                    in_flight: Some(first),
+                    final_configure: None,
+                }
+            } else {
+                Resize {
+                    anchor: initial,
+                    edges,
+                    first: serial,
+                    in_flight: None,
+                    final_configure: None,
+                }
             }
         });
         self.key_filter.cancel_press();
@@ -619,7 +634,7 @@ impl State {
         let interaction = self.interaction.as_ref().unwrap();
         let delta = location - interaction.start;
         let window = self.windows.get_mut(&interaction.window.surface).unwrap();
-        let native = window.native().unwrap().clone();
+        let titlebar_height = window.titlebar_height;
         if let Some(edges) = interaction.edges {
             let mut size = interaction.initial.size;
             if edges.horizontal() {
@@ -630,17 +645,47 @@ impl State {
                 size.h = (f64::from(size.h) + if edges.top() { -delta.y } else { delta.y }).round()
                     as i32;
             }
-            let size = WindowSizeConstraints::native(&native).constrain(size);
-            native.with_pending_state(|state| state.size = Some(size));
-            let resize = window.resize.as_mut().unwrap();
-            if resize.in_flight.is_none() {
-                resize.in_flight = native.send_pending_configure();
+            let outer = window.size_constraints().constrain(size);
+            let content = super::Window::content_size_for_outer(outer, titlebar_height);
+            if let Some(native) = window.native().cloned() {
+                native.with_pending_state(|state| state.size = Some(content));
+                let resize = window.resize.as_mut().unwrap();
+                if resize.in_flight.is_none() {
+                    resize.in_flight = native.send_pending_configure();
+                }
+            } else if let Some(x11) = window.x11().cloned() {
+                let mut loc = interaction.initial.loc;
+                if edges.left() {
+                    loc.x = interaction.initial.loc.x.saturating_add(interaction.initial.size.w)
+                        .saturating_sub(outer.w);
+                }
+                if edges.top() {
+                    loc.y = interaction.initial.loc.y.saturating_add(interaction.initial.size.h)
+                        .saturating_sub(outer.h);
+                }
+                let content_loc = window.content_geometry().map_or((0, 0).into(), |g| g.loc);
+                window.location = Some(loc);
+                let mut rect = x11.last_configure();
+                rect.loc = loc + Point::from((0, titlebar_height)) - content_loc;
+                rect.size = content;
+                let res = x11.configure(rect);
+                let owner = window.id.clone();
+                let surface = window.surface().clone();
+                self.xwm_result(res);
+                self.refresh_root_popups(&owner.surface);
+                self.refresh_input_popup();
+                self.refresh_output_tree(&surface);
+                self.output_update = true;
             }
         } else {
             let requested = (interaction.initial.loc.to_f64() + delta).to_i32_round();
             window.location = Some(window.floating_move_location(&self.outputs, requested));
+            let is_x11 = window.x11().is_some();
             let surface = window.surface().clone();
             let owner = window.id.clone();
+            if is_x11 {
+                self.placed_x11(&owner);
+            }
             self.refresh_root_popups(&owner.surface);
             self.refresh_input_popup();
             self.refresh_output_tree(&surface);
@@ -692,10 +737,24 @@ impl State {
         // A restored move cancels through its mode transition below.
         if restore.is_none() && unsnap_cancel.is_none() && interaction.layout_resize.is_none() {
             if interaction.edges.is_some() {
-                let native = self.windows[&interaction.window.surface].native().unwrap();
-                let size =
-                    WindowSizeConstraints::native(native).constrain(interaction.initial.size);
-                native.with_pending_state(|state| state.size = Some(size));
+                let window = &self.windows[&interaction.window.surface];
+                let outer = window.size_constraints().constrain(interaction.initial.size);
+                let content =
+                    super::Window::content_size_for_outer(outer, window.titlebar_height);
+                if let Some(native) = window.native() {
+                    native.with_pending_state(|state| state.size = Some(content));
+                } else if let Some(x11) = window.x11().cloned() {
+                    let initial_loc = interaction.initial.loc;
+                    let content_loc = window.content_geometry().map_or((0, 0).into(), |g| g.loc);
+                    let titlebar_height = window.titlebar_height;
+                    let mut rect = x11.last_configure();
+                    rect.loc = initial_loc + Point::from((0, titlebar_height)) - content_loc;
+                    rect.size = content;
+                    self.windows.get_mut(&interaction.window.surface).unwrap().location =
+                        Some(initial_loc);
+                    self.xwm_result(x11.configure(rect));
+                    self.output_update = true;
+                }
             } else {
                 self.interaction_motion(interaction.start);
             }
@@ -775,10 +834,12 @@ impl State {
             interaction.start = cursor;
         }
 
+        let titlebar_height = self.window(&id).unwrap().titlebar_height;
+        let content_desired = super::Window::content_size_for_outer(desired, titlebar_height);
         if let Some(native) = self.window(&id).and_then(super::Window::native).cloned() {
             native.with_pending_state(|state| {
                 super::layout::set_tiled_states(state, false);
-                state.size = Some(desired);
+                state.size = Some(content_desired);
             });
             if native.is_initial_configure_sent() {
                 let serial = native.send_configure();
@@ -787,9 +848,13 @@ impl State {
                 );
             }
         } else if let Some(x11) = self.window(&id).and_then(super::Window::x11).cloned() {
+            let content_loc = self
+                .window(&id)
+                .and_then(|w| w.content_geometry())
+                .map_or((0, 0).into(), |g| g.loc);
             let mut rect = x11.last_configure();
-            rect.loc = anchored;
-            rect.size = desired;
+            rect.loc = anchored + Point::from((0, titlebar_height)) - content_loc;
+            rect.size = content_desired;
             let res = x11.configure(rect);
             self.xwm_result(res);
         }
@@ -857,10 +922,12 @@ impl State {
         window.floating.location = Some(original.slot.loc);
         window.place_mode(original.slot.loc);
         window.set_normal_geometry(original.slot);
+        let titlebar_height = window.titlebar_height;
+        let content_slot = super::Window::content_size_for_outer(original.slot.size, titlebar_height);
         if let Some(native) = window.native().cloned() {
             native.with_pending_state(|state| {
                 super::layout::set_tiled_states(state, false);
-                state.size = Some(original.slot.size);
+                state.size = Some(content_slot);
             });
             if native.is_initial_configure_sent() {
                 let serial = native.send_configure();
@@ -929,20 +996,32 @@ impl State {
         self.placement_update = true;
         if let Some(window) = self.windows.get_mut(&interaction.window.surface)
             && window.id == interaction.window
-            && let Some(native) = window.native().cloned()
-            && let Some(resize) = &mut window.resize
         {
-            if window.mapped && native.wl_surface().is_alive() && native.xdg_toplevel().is_alive() {
-                let size = native
-                    .with_pending_state(|state| state.size)
-                    .map(|size| WindowSizeConstraints::native(&native).constrain(size));
-                native.with_pending_state(|state| {
-                    state.states.unset(xdg_toplevel::State::Resizing);
-                    state.size = size;
-                });
-                resize.final_configure = Some(native.send_configure());
-            } else {
-                window.resize = None;
+            if let Some(native) = window.native().cloned()
+                && let Some(resize) = &mut window.resize
+            {
+                if window.mapped
+                    && native.wl_surface().is_alive()
+                    && native.xdg_toplevel().is_alive()
+                {
+                    let size = native
+                        .with_pending_state(|state| state.size)
+                        .map(|size| WindowSizeConstraints::native(&native).constrain_content(size));
+                    native.with_pending_state(|state| {
+                        state.states.unset(xdg_toplevel::State::Resizing);
+                        state.size = size;
+                    });
+                    resize.final_configure = Some(native.send_configure());
+                } else {
+                    window.resize = None;
+                }
+            } else if window.x11().is_some() && window.resize.take().is_some() {
+                if let Some(size) = window.geometry().map(|g| g.size)
+                    && size != interaction.initial.size
+                {
+                    window.floating.user_size = Some(size);
+                    window.floating.position_recovered = false;
+                }
             }
         }
         if matches!(interaction.input, Input::Pointer) {
@@ -963,6 +1042,9 @@ impl State {
         let Some(window) = self.windows.get(&surface.id()) else {
             return;
         };
+        if window.native().is_none() {
+            return;
+        }
         let Some(resize) = &window.resize else {
             return;
         };
@@ -1054,7 +1136,7 @@ impl State {
             if resize.final_configure.is_none() {
                 let size = native
                     .with_pending_state(|state| state.size)
-                    .map(|size| WindowSizeConstraints::native(&native).constrain(size));
+                    .map(|size| WindowSizeConstraints::native(&native).constrain_content(size));
                 native.with_pending_state(|state| state.size = size);
                 resize.in_flight = native.send_pending_configure();
             }
