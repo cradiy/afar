@@ -1,7 +1,7 @@
 use afar_core::wayland::{
-    KeyboardWindowOperation, LayoutError, LayoutView, OperationError, OperationOutcome,
-    OutputLayoutId, WaylandServer, Window, WindowId, WindowMode, WindowMove, WindowOperation,
-    WindowPlacement,
+    CompositorGestureEvent, KeyboardWindowOperation, LayoutError, LayoutView, OperationError,
+    OperationOutcome, OutputLayoutId, SwipeAxis, WaylandServer, Window, WindowId, WindowMode,
+    WindowMove, WindowOperation, WindowPlacement,
 };
 use smithay::{
     backend::input::InputTime,
@@ -33,6 +33,13 @@ mod switching;
 #[cfg(test)]
 mod tests;
 
+#[derive(Debug, Default)]
+struct SwipeTrack {
+    started_in_overview: bool,
+    horizontal_steps: i32,
+    vertical_active: bool,
+}
+
 pub(super) struct DesktopPolicy {
     last_mapping: u64,
     initial_rules: rules::InitialRules,
@@ -42,6 +49,7 @@ pub(super) struct DesktopPolicy {
     recovery: Vec<WindowId>,
     switching: switching::Switching,
     overview: overview::Overview,
+    gesture_swipe: Option<SwipeTrack>,
     snap: snap::Snap,
     settings: Rc<RefCell<Settings>>,
     pending_settings: Option<Settings>,
@@ -123,6 +131,7 @@ impl DesktopPolicy {
         server.set_appearance(settings.appearance);
         server.set_shadow(settings.shadow);
         server.set_magnetic_snap_distance(settings.pointer.snap_distance);
+        server.set_touchpad_gestures(settings.gestures);
         server.set_titlebar_style(settings.titlebar.clone());
         server.set_titlebar_overrides(titlebar_overrides(&settings));
         server.set_client_window_decorations(
@@ -145,6 +154,7 @@ impl DesktopPolicy {
             recovery: Vec::new(),
             switching: switching::Switching::default(),
             overview: overview::Overview::default(),
+            gesture_swipe: None,
             snap: snap::Snap::default(),
             settings,
             pending_settings: None,
@@ -210,6 +220,8 @@ impl DesktopPolicy {
             || server.pointer_grabbed()
             || server.touch_grabbed()
             || self.switching.is_active()
+            || self.overview.is_active()
+            || self.gesture_swipe.is_some()
         {
             return Ok(false);
         }
@@ -266,6 +278,7 @@ impl DesktopPolicy {
         server.set_appearance(settings.appearance);
         server.set_shadow(settings.shadow);
         server.set_magnetic_snap_distance(settings.pointer.snap_distance);
+        server.set_touchpad_gestures(settings.gestures);
         server.set_titlebar_style(settings.titlebar.clone());
         server.set_titlebar_overrides(titlebar_overrides(&settings));
         server.set_client_window_decorations(
@@ -764,6 +777,7 @@ impl DesktopPolicy {
             .press(server, &self.shortcuts, self.switching.recent_order());
         changed |= self.switching.refresh(server, &self.shortcuts);
         changed |= self.overview.refresh(server, &self.shortcuts);
+        changed |= self.dispatch_gestures(server);
         changed |= self.update_layout_resize(server);
         changed |= self.apply_configuration(server)?;
         while let Some(invocation) = self.shortcuts.next(server)? {
@@ -1031,6 +1045,144 @@ impl DesktopPolicy {
 impl DesktopPolicy {
     pub fn take_spawn(&mut self) -> Option<std::sync::Arc<[String]>> {
         self.spawns.pop_front()
+    }
+
+    fn dispatch_gestures(&mut self, server: &mut WaylandServer) -> bool {
+        let events = server.take_compositor_gestures();
+        if events.is_empty() {
+            return false;
+        }
+        let cfg = self.settings.borrow().gestures;
+        let threshold = f64::from(cfg.swipe_threshold.max(40));
+        let sign = if cfg.natural { -1.0 } else { 1.0 };
+        let mut changed = false;
+
+        for event in events {
+            match event {
+                CompositorGestureEvent::SwipeBegin { .. } => {
+                    self.gesture_swipe = Some(SwipeTrack {
+                        started_in_overview: self.overview.is_active(),
+                        horizontal_steps: 0,
+                        vertical_active: false,
+                    });
+                }
+                CompositorGestureEvent::SwipeUpdate {
+                    total_dx,
+                    total_dy,
+                    axis,
+                    ..
+                } => {
+                    let Some(mut track) = self.gesture_swipe.take() else {
+                        continue;
+                    };
+                    match axis {
+                        Some(SwipeAxis::Vertical) => {
+                            let effective_dy = total_dy * sign;
+                            if !track.started_in_overview {
+                                if effective_dy < 0.0 || track.vertical_active {
+                                    if !track.vertical_active {
+                                        if self.switching.is_active() {
+                                            changed |= self.switching.cancel(server, &self.shortcuts);
+                                        }
+                                        if self.snap.picker_active() || self.snap.assist_active() {
+                                            changed |=
+                                                self.snap.cancel_overlays(server, &self.shortcuts);
+                                        }
+                                    }
+                                    track.vertical_active = true;
+                                    let progress = (-effective_dy / threshold).clamp(0.0, 1.0) as f32;
+                                    changed |= self.overview.set_gesture_preview(
+                                        server,
+                                        &self.shortcuts,
+                                        self.switching.recent_order(),
+                                        progress,
+                                    );
+                                }
+                            } else if effective_dy > 0.0 || track.vertical_active {
+                                track.vertical_active = true;
+                                let progress =
+                                    (1.0 - effective_dy / threshold).clamp(0.0, 1.0) as f32;
+                                changed |= self.overview.set_gesture_preview(
+                                    server,
+                                    &self.shortcuts,
+                                    self.switching.recent_order(),
+                                    progress,
+                                );
+                            }
+                        }
+                        Some(SwipeAxis::Horizontal) => {
+                            let effective_dx = total_dx * sign;
+                            let steps = (effective_dx / threshold).trunc() as i32;
+                            while track.horizontal_steps != steps {
+                                let go_right = steps > track.horizontal_steps;
+                                if go_right {
+                                    track.horizontal_steps += 1;
+                                } else {
+                                    track.horizontal_steps -= 1;
+                                }
+                                changed |= self.step_horizontal_gesture(server, go_right);
+                            }
+                        }
+                        None => {}
+                    }
+                    self.gesture_swipe = Some(track);
+                }
+                CompositorGestureEvent::SwipeEnd {
+                    cancelled,
+                    total_dy,
+                    axis,
+                    ..
+                } => {
+                    let Some(track) = self.gesture_swipe.take() else {
+                        continue;
+                    };
+                    if track.vertical_active || axis == Some(SwipeAxis::Vertical) {
+                        let effective_dy = total_dy * sign;
+                        let commit_open = if !track.started_in_overview {
+                            !cancelled && -effective_dy >= threshold * 0.45
+                        } else {
+                            cancelled || effective_dy < threshold * 0.45
+                        };
+                        changed |= self.overview.finish_gesture_preview(
+                            server,
+                            &self.shortcuts,
+                            commit_open,
+                        );
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    fn step_horizontal_gesture(&mut self, server: &mut WaylandServer, go_right: bool) -> bool {
+        if self.overview.is_active() {
+            let direction = if go_right {
+                commands::Direction::Right
+            } else {
+                commands::Direction::Left
+            };
+            return self
+                .overview
+                .key(server, commands::OverviewKey::Move(direction), &self.shortcuts);
+        }
+        let layout_cfg = self.settings.borrow().layout;
+        if layout_cfg.selected == crate::config::LayoutKind::Scrolling {
+            let direction = if go_right {
+                commands::Direction::Right
+            } else {
+                commands::Direction::Left
+            };
+            let Some(target) = server.keyboard_focus().cloned() else {
+                return false;
+            };
+            if let Some(next) = self.layout.focus_target(server, layout_cfg, &target, direction) {
+                return commands::execute(server, Command::Focus(next));
+            }
+            return false;
+        }
+        self.cycle_focus(server, server.keyboard_focus().cloned().as_ref(), !go_right)
+            .is_ok_and(|outcome| outcome != OperationOutcome::Unchanged)
     }
 }
 

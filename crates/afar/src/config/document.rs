@@ -17,6 +17,7 @@ impl PartialEq for Settings {
             && self.input == other.input
             && self.pointer == other.pointer
             && self.switcher == other.switcher
+            && self.gestures == other.gestures
             && self.layout == other.layout
             && self.width_presets == other.width_presets
             && self.window_rules == other.window_rules

@@ -497,3 +497,37 @@ fn pointer_snap_distance_parses_defaults_custom_values_and_rejects_out_of_range(
         );
     }
 }
+
+#[test]
+fn gestures_configuration_parses_defaults_custom_values_and_rejects_invalid_ranges() {
+    let defaults = Settings::defaults().gestures;
+    assert!(defaults.enabled);
+    assert_eq!(defaults.swipe_fingers, 3);
+    assert_eq!(defaults.swipe_threshold, 120);
+    assert!(!defaults.natural);
+
+    let custom = Settings::parse(
+        Path::new("gestures.kdl"),
+        "gestures { enabled #false; fingers 4; threshold 200; natural #true; }",
+    )
+    .unwrap()
+    .gestures;
+    assert!(!custom.enabled);
+    assert_eq!(custom.swipe_fingers, 4);
+    assert_eq!(custom.swipe_threshold, 200);
+    assert!(custom.natural);
+
+    for invalid in [
+        "gestures { fingers 2; }",
+        "gestures { fingers 5; }",
+        "gestures { threshold 39; }",
+        "gestures { threshold 401; }",
+        "gestures { unknown #true; }",
+        "gestures { enabled \"yes\"; }",
+    ] {
+        assert!(
+            Settings::parse(Path::new("invalid-gestures.kdl"), invalid).is_err(),
+            "expected failure for {invalid}"
+        );
+    }
+}

@@ -138,6 +138,7 @@ pub use observation::{DesktopChanges, WindowChange};
 pub use operation::{OperationError, OperationOutcome, WindowOperation};
 pub use output::{OutputConfiguration, OutputDescription, OutputLayoutId, OutputModeSet};
 pub use output_management::OutputHardwareChange;
+pub use pointer_gestures::{CompositorGestureEvent, SwipeAxis, TouchpadGestureConfig};
 pub use output_scale::{OutputScale, OutputScaleError};
 pub use overview::OverviewAction;
 pub use pointer::CursorImage;

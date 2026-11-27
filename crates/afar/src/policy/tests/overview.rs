@@ -139,3 +139,125 @@ fn overview_pointer_click_activates_card_and_close_button_closes_window() {
     assert_eq!(client.probe.closed, closes_before + 1);
     assert!(policy.overview.is_active());
 }
+
+#[test]
+fn touchpad_vertical_swipe_previews_commits_and_closes_overview() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, overview_settings()).unwrap();
+    output(&mut server, (1280, 720), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window_with(&mut server, (320, 220), |top| {
+        top.set_title("First".into());
+    });
+    let b = client.window_with(&mut server, (320, 220), |top| {
+        top.set_title("Second".into());
+    });
+    policy.reconcile_windows(&mut server, true);
+    server.place_window(&a.id, (40, 40).into());
+    server.place_window(&b.id, (400, 40).into());
+
+    // Partial swipe up below threshold (< 45% of 120 = 54) previews Overview and snaps shut.
+    assert!(server.gesture_swipe_begin(3, InputTime::from_micros(1_000)));
+    server.gesture_swipe_update((0., -30.).into(), InputTime::from_micros(2_000));
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    assert!(policy.overview.is_active());
+    assert!(server.window_overview_visible());
+
+    server.gesture_swipe_end(false, InputTime::from_micros(3_000));
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    assert!(!policy.overview.is_active());
+    assert!(!server.window_overview_visible());
+
+    // Swipe up past threshold commits Overview open.
+    assert!(server.gesture_swipe_begin(3, InputTime::from_micros(4_000)));
+    server.gesture_swipe_update((0., -80.).into(), InputTime::from_micros(5_000));
+    server.gesture_swipe_end(false, InputTime::from_micros(6_000));
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    assert!(policy.overview.is_active());
+    assert!(server.window_overview_visible());
+
+    // Cancelled swipe down preserves Overview.
+    assert!(server.gesture_swipe_begin(3, InputTime::from_micros(7_000)));
+    server.gesture_swipe_update((0., 80.).into(), InputTime::from_micros(8_000));
+    server.gesture_swipe_end(true, InputTime::from_micros(9_000));
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    assert!(policy.overview.is_active());
+
+    // Completed swipe down past threshold closes Overview.
+    assert!(server.gesture_swipe_begin(3, InputTime::from_micros(10_000)));
+    server.gesture_swipe_update((0., 80.).into(), InputTime::from_micros(11_000));
+    server.gesture_swipe_end(false, InputTime::from_micros(12_000));
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    assert!(!policy.overview.is_active());
+    assert!(!server.window_overview_visible());
+}
+
+#[test]
+fn touchpad_horizontal_swipe_navigates_scrolling_overview_and_floating_with_natural_direction() {
+    let scrolling_settings = Settings::parse(
+        std::path::Path::new("<gesture-scrolling>"),
+        "layout { default \"scrolling\"; }",
+    )
+    .unwrap();
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, scrolling_settings).unwrap();
+    output(&mut server, (1280, 720), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window_with(&mut server, (400, 300), |top| {
+        top.set_title("Alpha".into());
+    });
+    let b = client.window_with(&mut server, (400, 300), |top| {
+        top.set_title("Beta".into());
+    });
+    policy.reconcile_windows(&mut server, true);
+    commands::execute(&mut server, Command::Focus(a.id.clone()));
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(server.keyboard_focus(), Some(&a.id));
+
+    // In Scrolling layout, horizontal swipe moves between columns.
+    assert!(server.gesture_swipe_begin(3, InputTime::from_micros(1_000)));
+    server.gesture_swipe_update((130., 0.).into(), InputTime::from_micros(2_000));
+    server.gesture_swipe_end(false, InputTime::from_micros(3_000));
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    assert_eq!(server.keyboard_focus(), Some(&b.id));
+
+    assert!(server.gesture_swipe_begin(3, InputTime::from_micros(4_000)));
+    server.gesture_swipe_update((-130., 0.).into(), InputTime::from_micros(5_000));
+    server.gesture_swipe_end(false, InputTime::from_micros(6_000));
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    assert_eq!(server.keyboard_focus(), Some(&a.id));
+
+    // In Overview, horizontal swipe changes card selection before confirming with Enter.
+    chord(&mut server, &mut policy, &[125, 24]);
+    assert!(policy.overview.is_active());
+    assert!(server.gesture_swipe_begin(3, InputTime::from_micros(7_000)));
+    server.gesture_swipe_update((130., 0.).into(), InputTime::from_micros(8_000));
+    server.gesture_swipe_end(false, InputTime::from_micros(9_000));
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    tap(&mut server, &mut policy, 28); // Enter confirms card 1 (Beta)
+    assert!(!policy.overview.is_active());
+    assert_eq!(server.keyboard_focus(), Some(&b.id));
+
+    // Hot-reload to Floating + natural=#true and threshold=100; swipe left acts right/next,
+    // and swipe down opens Overview under natural scrolling.
+    let natural_floating = Settings::parse(
+        std::path::Path::new("<gesture-natural>"),
+        "layout { default \"floating\"; }\ngestures { natural #true; threshold 100; }",
+    )
+    .unwrap();
+    assert!(policy.offer_configuration(&mut server, natural_floating).unwrap());
+    assert!(server.touchpad_gestures().natural);
+    assert_eq!(server.touchpad_gestures().swipe_threshold, 100);
+
+    assert!(server.gesture_swipe_begin(3, InputTime::from_micros(10_000)));
+    server.gesture_swipe_update((-110., 0.).into(), InputTime::from_micros(11_000));
+    server.gesture_swipe_end(false, InputTime::from_micros(12_000));
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    assert_eq!(server.keyboard_focus(), Some(&a.id));
+
+    assert!(server.gesture_swipe_begin(3, InputTime::from_micros(13_000)));
+    server.gesture_swipe_update((0., 80.).into(), InputTime::from_micros(14_000));
+    server.gesture_swipe_end(false, InputTime::from_micros(15_000));
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    assert!(policy.overview.is_active());
+}

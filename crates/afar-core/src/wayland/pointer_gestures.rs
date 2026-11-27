@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use smithay::{
     backend::input::InputTime,
     input::pointer::{
@@ -12,6 +14,60 @@ use smithay::{
 
 use super::{InputActivity, State, WaylandServer};
 
+const SWIPE_AXIS_LOCK_DISTANCE: f64 = 16.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TouchpadGestureConfig {
+    pub enabled: bool,
+    pub swipe_fingers: u32,
+    pub swipe_threshold: u32,
+    pub natural: bool,
+}
+
+impl Default for TouchpadGestureConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            swipe_fingers: 3,
+            swipe_threshold: 120,
+            natural: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwipeAxis {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CompositorGestureEvent {
+    SwipeBegin {
+        fingers: u32,
+    },
+    SwipeUpdate {
+        dx: f64,
+        dy: f64,
+        total_dx: f64,
+        total_dy: f64,
+        axis: Option<SwipeAxis>,
+    },
+    SwipeEnd {
+        cancelled: bool,
+        total_dx: f64,
+        total_dy: f64,
+        axis: Option<SwipeAxis>,
+    },
+}
+
+#[derive(Default)]
+struct CompositorSwipe {
+    total_dx: f64,
+    total_dy: f64,
+    axis: Option<SwipeAxis>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Swipe,
@@ -24,6 +80,9 @@ pub(super) struct Gestures {
     manager: Option<PointerGesturesState>,
     active: Option<Kind>,
     pub device: Option<Device>,
+    config: TouchpadGestureConfig,
+    compositor_swipe: Option<CompositorSwipe>,
+    events: VecDeque<CompositorGestureEvent>,
 }
 
 impl WaylandServer {
@@ -33,6 +92,36 @@ impl WaylandServer {
         assert!(self.state.pointer_gestures.manager.is_none());
         self.state.pointer_gestures.manager =
             Some(PointerGesturesState::new::<State>(&self.display.handle()));
+    }
+
+    pub fn set_touchpad_gestures(&mut self, config: TouchpadGestureConfig) {
+        let cancel_swipe = self.state.pointer_gestures.compositor_swipe.is_some()
+            && (!config.enabled
+                || config.swipe_fingers != self.state.pointer_gestures.config.swipe_fingers);
+        self.state.pointer_gestures.config = config;
+        if cancel_swipe {
+            self.state.cancel_gesture(InputTime::now());
+        }
+    }
+
+    pub fn touchpad_gestures(&self) -> TouchpadGestureConfig {
+        self.state.pointer_gestures.config
+    }
+
+    pub fn take_compositor_gestures(&mut self) -> Vec<CompositorGestureEvent> {
+        self.state.pointer_gestures.events.drain(..).collect()
+    }
+
+    pub fn gesture_swipe_begin(&mut self, fingers: u32, time: InputTime) -> bool {
+        self.state.gesture_begin(Kind::Swipe, fingers, time)
+    }
+
+    pub fn gesture_swipe_update(&mut self, delta: Point<f64, Logical>, time: InputTime) {
+        self.state.gesture_swipe_update(delta, time);
+    }
+
+    pub fn gesture_swipe_end(&mut self, cancelled: bool, time: InputTime) {
+        self.state.gesture_end(Kind::Swipe, cancelled, time);
     }
 }
 
@@ -44,6 +133,21 @@ impl State {
         self.notify_activity();
         self.refresh_pointer(time);
         self.cancel_gesture(time);
+        let focus = self.keyboard.current_focus();
+        if kind == Kind::Swipe
+            && self.pointer_gestures.config.enabled
+            && fingers == self.pointer_gestures.config.swipe_fingers
+            && !self.session_lock.active()
+            && !self.shortcuts_inhibited(focus.as_ref())
+            && self.interaction.is_none()
+            && !self.pointer.is_grabbed()
+        {
+            self.pointer_gestures.compositor_swipe = Some(CompositorSwipe::default());
+            self.pointer_gestures
+                .events
+                .push_back(CompositorGestureEvent::SwipeBegin { fingers });
+            return true;
+        }
         if self.pointer_gestures.manager.is_none()
             || !self.pointer_present
             || self.pointer.current_focus().is_none()
@@ -83,9 +187,34 @@ impl State {
     }
 
     pub(super) fn gesture_swipe_update(&mut self, delta: Point<f64, Logical>, time: InputTime) {
-        if self.input_activity != InputActivity::Enabled
-            || self.pointer_gestures.active != Some(Kind::Swipe)
-        {
+        if self.input_activity != InputActivity::Enabled {
+            return;
+        }
+        if self.pointer_gestures.compositor_swipe.is_some() {
+            self.notify_activity();
+            let swipe = self.pointer_gestures.compositor_swipe.as_mut().unwrap();
+            swipe.total_dx += delta.x;
+            swipe.total_dy += delta.y;
+            if swipe.axis.is_none()
+                && swipe.total_dx.hypot(swipe.total_dy) >= SWIPE_AXIS_LOCK_DISTANCE
+            {
+                swipe.axis = Some(if swipe.total_dx.abs() >= swipe.total_dy.abs() {
+                    SwipeAxis::Horizontal
+                } else {
+                    SwipeAxis::Vertical
+                });
+            }
+            let event = CompositorGestureEvent::SwipeUpdate {
+                dx: delta.x,
+                dy: delta.y,
+                total_dx: swipe.total_dx,
+                total_dy: swipe.total_dy,
+                axis: swipe.axis,
+            };
+            self.pointer_gestures.events.push_back(event);
+            return;
+        }
+        if self.pointer_gestures.active != Some(Kind::Swipe) {
             return;
         }
         self.notify_activity();
@@ -120,7 +249,8 @@ impl State {
 
     pub(super) fn gesture_end(&mut self, kind: Kind, cancelled: bool, time: InputTime) {
         if self.input_activity != InputActivity::Enabled
-            || self.pointer_gestures.active != Some(kind)
+            || (self.pointer_gestures.active != Some(kind)
+                && !(kind == Kind::Swipe && self.pointer_gestures.compositor_swipe.is_some()))
         {
             return;
         }
@@ -134,6 +264,17 @@ impl State {
 
     fn finish_gesture(&mut self, cancelled: bool, time: InputTime) {
         self.pointer_gestures.device = None;
+        if let Some(swipe) = self.pointer_gestures.compositor_swipe.take() {
+            self.pointer_gestures
+                .events
+                .push_back(CompositorGestureEvent::SwipeEnd {
+                    cancelled,
+                    total_dx: swipe.total_dx,
+                    total_dy: swipe.total_dy,
+                    axis: swipe.axis,
+                });
+            return;
+        }
         let Some(kind) = self.pointer_gestures.active.take() else {
             return;
         };

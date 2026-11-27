@@ -93,6 +93,12 @@ pointer {
 switcher {
     wrap #true
 }
+gestures {
+    enabled #true
+    fingers 3
+    threshold 120
+    natural #false
+}
 layout {
     default "scrolling"
     padding {

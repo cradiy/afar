@@ -9,7 +9,7 @@ use std::{
 use afar_core::wayland::{
     Animations, Appearance, KeyboardWindowOperation, OutputScale, ShadowStyle, TitlebarAlign,
     TitlebarButtonKind, TitlebarButtonSide, TitlebarButtonStyle, TitlebarColors, TitlebarIconSource,
-    TitlebarStyle, TitlebarTheme, WindowModeAction,
+    TitlebarStyle, TitlebarTheme, TouchpadGestureConfig, WindowModeAction,
 };
 use kdl::{KdlDocument, KdlNode, KdlValue};
 use smithay::{
@@ -119,6 +119,7 @@ pub(crate) struct Settings {
     pub input: std::sync::Arc<afar_core::backend::InputConfiguration>,
     pub pointer: Pointer,
     pub switcher: Switcher,
+    pub gestures: TouchpadGestureConfig,
     pub layout: Layout,
     pub width_presets: Vec<f64>,
     pub window_rules: BTreeMap<String, WindowRule>,
@@ -204,6 +205,10 @@ impl Settings {
                 &mut titlebar,
             )
             .unwrap();
+        let mut gestures = TouchpadGestureConfig::default();
+        reader
+            .gestures(document.get("gestures").unwrap(), &mut gestures)
+            .unwrap();
         let mut settings = Self {
             source: DEFAULT.into(),
             startup: Default::default(),
@@ -263,6 +268,7 @@ impl Settings {
             switcher: Switcher {
                 wrap: reader.boolean(switcher.get("wrap").unwrap()).unwrap(),
             },
+            gestures,
             layout: Layout {
                 selected: reader.layout_kind(layout.get("default").unwrap()).unwrap(),
                 master_ratio: reader
@@ -491,6 +497,7 @@ impl Settings {
                         }
                     }
                 }
+                "gestures" => reader.gestures(node, &mut self.gestures)?,
                 "layout" => {
                     reader.unique(children)?;
                     for node in children.nodes() {
@@ -706,6 +713,36 @@ impl Reader<'_> {
                 _ => return self.fail(node, "unknown padding edge"),
             };
             *target = self.nonnegative(node)?;
+        }
+        Ok(())
+    }
+
+    fn gestures(&self, node: &KdlNode, target: &mut TouchpadGestureConfig) -> Result<(), Error> {
+        self.shape(node, 0, &[], true)?;
+        let children = self.children(node)?;
+        self.unique(children)?;
+        for node in children.nodes() {
+            match node.name().value() {
+                "enabled" => target.enabled = self.boolean(node)?,
+                "fingers" => {
+                    target.swipe_fingers = self.int_range(
+                        node,
+                        3,
+                        4,
+                        "gestures fingers must be an integer from 3 to 4",
+                    )? as u32;
+                }
+                "threshold" => {
+                    target.swipe_threshold = self.int_range(
+                        node,
+                        40,
+                        400,
+                        "gestures threshold must be an integer from 40 to 400",
+                    )? as u32;
+                }
+                "natural" => target.natural = self.boolean(node)?,
+                _ => return self.fail(node, "unknown gesture setting"),
+            }
         }
         Ok(())
     }

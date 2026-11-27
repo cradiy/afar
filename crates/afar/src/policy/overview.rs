@@ -157,7 +157,6 @@ impl Overview {
         }
     }
 
-    #[allow(dead_code)]
     pub fn set_gesture_preview(
         &mut self,
         server: &mut WaylandServer,
@@ -176,7 +175,6 @@ impl Overview {
         false
     }
 
-    #[allow(dead_code)]
     pub fn finish_gesture_preview(
         &mut self,
         server: &mut WaylandServer,

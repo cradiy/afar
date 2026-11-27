@@ -405,3 +405,101 @@ fn locking_and_seat_suspension_cancel_once_without_synthetic_idle_activity() {
     locker.client.sync(&mut server);
     assert!(take_gestures(&locked.log).is_empty());
 }
+
+#[test]
+fn enabled_compositor_swipe_intercepts_configured_fingers_without_blocking_other_gestures() {
+    use crate::wayland::{CompositorGestureEvent, SwipeAxis, TouchpadGestureConfig};
+
+    let mut server = server();
+    let (mut client, native, _buffer) = app(&mut server, 0);
+    let bound = bind_gestures(&mut client, &mut server);
+    server.pointer_motion((1., 1.).into(), time(1));
+    client.sync(&mut server);
+    let surface_id = native.surface.id().protocol_id();
+
+    // Default config disables compositor interception so client receives 3-finger swipes.
+    assert!(!server.touchpad_gestures().enabled);
+    assert!(server.gesture_swipe_begin(3, time(10)));
+    server.gesture_swipe_update((20., 0.).into(), time(11));
+    server.gesture_swipe_end(false, time(12));
+    client.sync(&mut server);
+    assert!(server.take_compositor_gestures().is_empty());
+    assert!(matches!(
+        take_gestures(&bound.log).as_slice(),
+        [
+            Gesture::Begin(Kind::Swipe, 10, id, 3),
+            Gesture::Swipe(11, dx, dy),
+            Gesture::End(Kind::Swipe, 12, 0),
+        ] if *id == surface_id && (*dx - 20.).abs() < 1e-6 && dy.abs() < 1e-6
+    ));
+
+    // Enabling 3-finger compositor swipes intercepts them (even over empty desktop).
+    server.set_touchpad_gestures(TouchpadGestureConfig {
+        enabled: true,
+        swipe_fingers: 3,
+        swipe_threshold: 120,
+        natural: false,
+    });
+    server.pointer_motion((7., 3.).into(), time(20)); // Outside any window
+    assert!(server.gesture_swipe_begin(3, time(21)));
+    server.gesture_swipe_update((0., -24.).into(), time(22));
+    server.gesture_swipe_end(false, time(23));
+    client.sync(&mut server);
+    assert!(take_gestures(&bound.log).is_empty());
+    assert_eq!(
+        server.take_compositor_gestures(),
+        vec![
+            CompositorGestureEvent::SwipeBegin { fingers: 3 },
+            CompositorGestureEvent::SwipeUpdate {
+                dx: 0.,
+                dy: -24.,
+                total_dx: 0.,
+                total_dy: -24.,
+                axis: Some(SwipeAxis::Vertical),
+            },
+            CompositorGestureEvent::SwipeEnd {
+                cancelled: false,
+                total_dx: 0.,
+                total_dy: -24.,
+                axis: Some(SwipeAxis::Vertical),
+            },
+        ]
+    );
+
+    // Non-matching finger count and 2-finger pinch still forward to focused client.
+    server.pointer_motion((1., 1.).into(), time(30));
+    assert!(server.gesture_swipe_begin(4, time(31)));
+    server.gesture_swipe_end(false, time(32));
+    assert!(server.state.gesture_begin(Kind::Pinch, 2, time(33)));
+    server.state.gesture_end(Kind::Pinch, false, time(34));
+    client.sync(&mut server);
+    assert!(server.take_compositor_gestures().is_empty());
+    assert!(matches!(
+        take_gestures(&bound.log).as_slice(),
+        [
+            Gesture::Begin(Kind::Swipe, 31, _, 4),
+            Gesture::End(Kind::Swipe, 32, 0),
+            Gesture::Begin(Kind::Pinch, 33, _, 2),
+            Gesture::End(Kind::Pinch, 34, 0),
+        ]
+    ));
+
+    // Session lock suppresses compositor interception and passes swipe to lock surface.
+    server.enable_session_lock();
+    let mut locker = super::super::session_lock::Locker::new(&mut server);
+    locker.map(&mut server);
+    locker.confirm(&mut server);
+    let locked = bind_gestures(&mut locker.client, &mut server);
+    server.pointer_motion((1., 1.).into(), time(40));
+    assert!(server.gesture_swipe_begin(3, time(41)));
+    server.gesture_swipe_end(false, time(42));
+    locker.client.sync(&mut server);
+    assert!(server.take_compositor_gestures().is_empty());
+    assert!(matches!(
+        take_gestures(&locked.log).as_slice(),
+        [
+            Gesture::Begin(Kind::Swipe, 41, _, 3),
+            Gesture::End(Kind::Swipe, 42, 0),
+        ]
+    ));
+}
