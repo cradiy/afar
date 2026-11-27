@@ -70,6 +70,7 @@ pub(crate) struct Pointer {
     pub resize_modifier: Modifiers,
     pub top_edge_maximize: bool,
     pub edge_threshold: i32,
+    pub snap_distance: i32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,6 +249,14 @@ impl Settings {
                     .unwrap(),
                 edge_threshold: reader
                     .positive(pointer.get("edge-threshold").unwrap())
+                    .unwrap(),
+                snap_distance: reader
+                    .int_range(
+                        pointer.get("snap-distance").unwrap(),
+                        0,
+                        48,
+                        "pointer snap-distance must be an integer from 0 to 48",
+                    )
                     .unwrap(),
             },
             switcher: Switcher {
@@ -459,6 +468,14 @@ impl Settings {
                             }
                             "edge-threshold" => {
                                 self.pointer.edge_threshold = reader.positive(node)?
+                            }
+                            "snap-distance" => {
+                                self.pointer.snap_distance = reader.int_range(
+                                    node,
+                                    0,
+                                    48,
+                                    "pointer snap-distance must be an integer from 0 to 48",
+                                )?
                             }
                             _ => return reader.fail(node, "unknown pointer setting"),
                         }

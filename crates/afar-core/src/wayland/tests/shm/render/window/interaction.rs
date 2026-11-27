@@ -573,3 +573,83 @@ fn window_and_host_teardown_cancel_both_operations_without_orphan_releases() {
         }
     }
 }
+
+#[test]
+fn floating_magnetic_snap_aligns_moves_and_resizes_to_work_area_and_neighbors_with_shift_bypass() {
+    use smithay::backend::input::{KeyState, Keycode};
+    use wayland_protocols::xdg::shell::client::xdg_toplevel;
+
+    let mut server = WaylandServer::new().unwrap();
+    server.set_magnetic_snap_distance(10);
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            refresh_millihertz: 0,
+            size: (400, 300).into(),
+            scale: 1.,
+            location: (0, 0).into(),
+        },
+    );
+
+    let mut client = TestClient::connect(&mut server);
+    let neighbor = Native::new(&client);
+    let subject = Native::new(&client);
+    let n_buf = client.buffer(100, 80, wl_shm::Format::Xrgb8888);
+    let s_buf = client.buffer(60, 40, wl_shm::Format::Xrgb8888);
+    neighbor.map(&mut client, &mut server, &n_buf);
+    subject.map(&mut client, &mut server, &s_buf);
+    let n_id = neighbor.id(&server, &client);
+    let s_id = subject.id(&server, &client);
+    server.place_window(&n_id, (100, 50).into());
+    server.place_window(&s_id, (260, 120).into());
+
+    let (_pointer, events) = pointer::bind(&mut client, &mut server);
+    client.sync(&mut server);
+    server.set_keyboard_focus(Some(&s_id));
+
+    // Move within 10px of neighbor's right edge (200) and aligned top edge (50):
+    // requested (206, 55) snaps flush to (200, 50).
+    motion(&mut server, 270.0, 130.0);
+    let serial = press(&mut client, &mut server, &events, 0x110);
+    subject.top._move(client.probe.seat.as_ref().unwrap(), serial);
+    client.sync(&mut server);
+    motion(&mut server, 216.0, 65.0);
+    assert_eq!(server.window(&s_id).unwrap().location(), Some((200, 50).into()));
+
+    // Dragging past threshold breaks free to exact requested position.
+    motion(&mut server, 224.0, 65.0);
+    assert_eq!(server.window(&s_id).unwrap().location(), Some((214, 55).into()));
+
+    // Work-area snapping near left/top (0, 0).
+    motion(&mut server, 16.0, 17.0);
+    assert_eq!(server.window(&s_id).unwrap().location(), Some((0, 0).into()));
+
+    // Holding Shift bypasses magnetic snapping even right next to an edge.
+    server.keyboard_key(Keycode::new(42 + 8), KeyState::Pressed, InputTime::now());
+    motion(&mut server, 216.0, 65.0);
+    assert_eq!(server.window(&s_id).unwrap().location(), Some((206, 55).into()));
+    server.keyboard_key(Keycode::new(42 + 8), KeyState::Released, InputTime::now());
+
+    button(&mut server, 0x110, ButtonState::Released);
+    client.sync(&mut server);
+
+    // Resize left edge toward neighbor's right edge (200) while preserving min_size constraint.
+    server.place_window(&s_id, (230, 60).into());
+    client.sync(&mut server);
+    motion(&mut server, 232.0, 70.0);
+    let serial = press(&mut client, &mut server, &events, 0x110);
+    resize(
+        &subject,
+        &mut client,
+        &mut server,
+        serial,
+        xdg_toplevel::ResizeEdge::Left,
+    );
+    // Requested left edge 230 - 24 = 206 -> snaps to neighbor right edge 200 -> width = 290 - 200 = 90.
+    motion(&mut server, 208.0, 70.0);
+    client.sync(&mut server);
+    assert_eq!(subject.events.lock().unwrap().sizes.last(), Some(&(90, 40)));
+    button(&mut server, 0x110, ButtonState::Released);
+    client.sync(&mut server);
+}

@@ -478,3 +478,22 @@ appearance {
         );
     }
 }
+
+#[test]
+fn pointer_snap_distance_parses_defaults_custom_values_and_rejects_out_of_range() {
+    assert_eq!(Settings::defaults().pointer.snap_distance, 10);
+    let disabled = Settings::parse(Path::new("snap.kdl"), "pointer { snap-distance 0; }").unwrap();
+    assert_eq!(disabled.pointer.snap_distance, 0);
+    let wider = Settings::parse(Path::new("snap.kdl"), "pointer { snap-distance 20; }").unwrap();
+    assert_eq!(wider.pointer.snap_distance, 20);
+    for invalid in [
+        "pointer { snap-distance -1; }",
+        "pointer { snap-distance 49; }",
+        "pointer { snap-distance \"10\"; }",
+    ] {
+        assert!(
+            Settings::parse(Path::new("invalid-snap.kdl"), invalid).is_err(),
+            "expected failure for {invalid}"
+        );
+    }
+}

@@ -70,7 +70,7 @@ fn native_titlebar_drop_maximizes_on_the_logical_output_edge_after_release_and_c
     );
     assert_eq!(
         server.window(&window.id).unwrap().location(),
-        Some((170, 73).into())
+        Some((170, 70).into())
     );
 }
 

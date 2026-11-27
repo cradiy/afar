@@ -87,6 +87,7 @@ pointer {
     resize-modifier "Super"
     top-edge-maximize #true
     edge-threshold 8
+    snap-distance 10
 }
 switcher {
     wrap #true

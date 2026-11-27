@@ -401,6 +401,7 @@ impl WaylandServer {
             pointer_bounds_dirty: None,
             cursor: CursorImage::Named(smithay::input::pointer::CursorIcon::Default),
             interaction: None,
+            magnetic_snap_distance: 0,
             move_drop: None,
             move_preview: None,
             layout_resize_finished: None,
@@ -421,6 +422,10 @@ impl WaylandServer {
             xwayland: xwayland::Integration::new(),
             virtual_pointer_filter: None,
         })
+    }
+
+    pub fn set_magnetic_snap_distance(&mut self, distance: i32) {
+        self.state.magnetic_snap_distance = distance.clamp(0, 64);
     }
 
     /// Takes ownership of an already accepted client connection.
@@ -745,6 +750,7 @@ struct State {
     pointer_bounds_dirty: Option<smithay::output::WeakOutput>,
     cursor: CursorImage,
     interaction: Option<interaction::Interaction>,
+    magnetic_snap_distance: i32,
     move_drop: Option<WindowMove>,
     move_preview: Option<interaction::MovePreview>,
     layout_resize_finished: Option<WindowLayoutResize>,

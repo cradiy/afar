@@ -688,11 +688,23 @@ impl State {
             return;
         }
         let interaction = self.interaction.as_ref().unwrap();
+        let id = interaction.window.clone();
+        let input = interaction.input;
+        let initial = interaction.initial;
+        let edges = interaction.edges;
         let delta = location - interaction.start;
-        let window = self.windows.get_mut(&interaction.window.surface).unwrap();
-        let titlebar_height = window.titlebar_height;
-        if let Some(edges) = interaction.edges {
-            let mut size = interaction.initial.size;
+        let (titlebar_height, is_floating_snap, current_outer_size) = {
+            let window = &self.windows[&id.surface];
+            (
+                window.titlebar_height,
+                matches!(input, Input::Pointer | Input::Touch(_))
+                    && window.tiled.is_none()
+                    && window.mode() == super::WindowMode::Normal,
+                window.geometry().map_or(initial.size, |geom| geom.size),
+            )
+        };
+        if let Some(edges) = edges {
+            let mut size = initial.size;
             if edges.horizontal() {
                 size.w = (f64::from(size.w) + if edges.left() { -delta.x } else { delta.x }).round()
                     as i32;
@@ -701,6 +713,10 @@ impl State {
                 size.h = (f64::from(size.h) + if edges.top() { -delta.y } else { delta.y }).round()
                     as i32;
             }
+            if is_floating_snap {
+                size = self.snap_floating_resize(&id, initial, edges, size);
+            }
+            let window = self.windows.get_mut(&id.surface).unwrap();
             let outer = window.size_constraints().constrain(size);
             let content = super::Window::content_size_for_outer(outer, titlebar_height);
             if let Some(native) = window.native().cloned() {
@@ -710,14 +726,12 @@ impl State {
                     resize.in_flight = native.send_pending_configure();
                 }
             } else if let Some(x11) = window.x11().cloned() {
-                let mut loc = interaction.initial.loc;
+                let mut loc = initial.loc;
                 if edges.left() {
-                    loc.x = interaction.initial.loc.x.saturating_add(interaction.initial.size.w)
-                        .saturating_sub(outer.w);
+                    loc.x = initial.loc.x.saturating_add(initial.size.w).saturating_sub(outer.w);
                 }
                 if edges.top() {
-                    loc.y = interaction.initial.loc.y.saturating_add(interaction.initial.size.h)
-                        .saturating_sub(outer.h);
+                    loc.y = initial.loc.y.saturating_add(initial.size.h).saturating_sub(outer.h);
                 }
                 let content_loc = window.content_geometry().map_or((0, 0).into(), |g| g.loc);
                 window.location = Some(loc);
@@ -734,7 +748,11 @@ impl State {
                 self.output_update = true;
             }
         } else {
-            let requested = (interaction.initial.loc.to_f64() + delta).to_i32_round();
+            let mut requested = (initial.loc.to_f64() + delta).to_i32_round();
+            if is_floating_snap {
+                requested = self.snap_floating_move(&id, requested, current_outer_size);
+            }
+            let window = self.windows.get_mut(&id.surface).unwrap();
             window.location = Some(window.floating_move_location(&self.outputs, requested));
             let is_x11 = window.x11().is_some();
             let surface = window.surface().clone();
@@ -1339,5 +1357,238 @@ impl PointerGrab<State> for WindowGrab {
         _: &mut PointerInnerHandle<'_, State>,
         _: &GestureHoldEndEvent,
     ) {
+    }
+}
+
+fn consider_snap(best: &mut Option<i32>, delta: i32, threshold: i32) {
+    if delta.abs() <= threshold && best.is_none_or(|current| delta.abs() < current.abs()) {
+        *best = Some(delta);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn snap_resize_extent(
+    min_side: bool,
+    prop_min: i32,
+    prop_max: i32,
+    cross_min: i32,
+    cross_max: i32,
+    work_span: Option<(i32, i32)>,
+    neighbors: impl Iterator<Item = (i32, i32, i32, i32)>,
+    threshold: i32,
+) -> i32 {
+    let mut best = None;
+    let target = if min_side { prop_min } else { prop_max };
+    if let Some((wa_min, wa_max)) = work_span {
+        consider_snap(
+            &mut best,
+            if min_side { wa_min } else { wa_max }.saturating_sub(target),
+            threshold,
+        );
+    }
+    for (n_min, n_max, n_cross_min, n_cross_max) in neighbors {
+        if cross_min <= n_cross_max.saturating_add(threshold)
+            && cross_max >= n_cross_min.saturating_sub(threshold)
+        {
+            consider_snap(&mut best, n_min.saturating_sub(target), threshold);
+            consider_snap(&mut best, n_max.saturating_sub(target), threshold);
+        }
+    }
+    let snapped = target.saturating_add(best.unwrap_or(0));
+    if min_side {
+        prop_max.saturating_sub(snapped).max(1)
+    } else {
+        snapped.saturating_sub(prop_min).max(1)
+    }
+}
+
+struct SnapTargets {
+    work_area: Option<Rectangle<i32, Logical>>,
+    neighbors: Vec<Rectangle<i32, Logical>>,
+}
+
+impl State {
+    fn magnetic_snap_active(&self) -> bool {
+        self.magnetic_snap_distance > 0 && !self.keyboard.modifier_state().shift
+    }
+
+    fn magnetic_snap_targets(&self, subject: &WindowId) -> SnapTargets {
+        let output = self
+            .windows
+            .get(&subject.surface)
+            .and_then(|window| window.output.as_ref());
+        let work_area = output
+            .and_then(|output| self.outputs.get(&output.downgrade()))
+            .map(|entry| entry.work_area);
+        let neighbors = self
+            .windows
+            .values()
+            .filter(|window| {
+                window.id != *subject
+                    && window.mapped
+                    && !window.is_minimized()
+                    && window.mode() == super::WindowMode::Normal
+                    && !window
+                        .x11()
+                        .is_some_and(|surface| surface.is_override_redirect())
+                    && window.output.as_ref() == output
+            })
+            .filter_map(|window| {
+                Some(Rectangle::new(
+                    window.location?,
+                    window.geometry()?.size,
+                ))
+            })
+            .collect();
+        SnapTargets {
+            work_area,
+            neighbors,
+        }
+    }
+
+    fn snap_floating_move(
+        &self,
+        moving: &WindowId,
+        requested: Point<i32, Logical>,
+        size: Size<i32, Logical>,
+    ) -> Point<i32, Logical> {
+        if !self.magnetic_snap_active() {
+            return requested;
+        }
+        let threshold = self.magnetic_snap_distance;
+        let SnapTargets {
+            work_area,
+            neighbors,
+        } = self.magnetic_snap_targets(moving);
+        let mut best_dx = None;
+        let mut best_dy = None;
+
+        let req_left = requested.x;
+        let req_right = requested.x.saturating_add(size.w);
+        let req_top = requested.y;
+        let req_bottom = requested.y.saturating_add(size.h);
+
+        if let Some(area) = work_area {
+            let wa_left = area.loc.x;
+            let wa_right = area.loc.x.saturating_add(area.size.w);
+            let wa_top = area.loc.y;
+            let wa_bottom = area.loc.y.saturating_add(area.size.h);
+            consider_snap(&mut best_dx, wa_left.saturating_sub(req_left), threshold);
+            consider_snap(&mut best_dx, wa_right.saturating_sub(req_right), threshold);
+            consider_snap(&mut best_dy, wa_top.saturating_sub(req_top), threshold);
+            consider_snap(&mut best_dy, wa_bottom.saturating_sub(req_bottom), threshold);
+        }
+
+        for neighbor in neighbors {
+            let n_left = neighbor.loc.x;
+            let n_right = neighbor.loc.x.saturating_add(neighbor.size.w);
+            let n_top = neighbor.loc.y;
+            let n_bottom = neighbor.loc.y.saturating_add(neighbor.size.h);
+            if req_top <= n_bottom.saturating_add(threshold)
+                && req_bottom >= n_top.saturating_sub(threshold)
+            {
+                consider_snap(&mut best_dx, n_right.saturating_sub(req_left), threshold);
+                consider_snap(&mut best_dx, n_left.saturating_sub(req_right), threshold);
+                consider_snap(&mut best_dx, n_left.saturating_sub(req_left), threshold);
+                consider_snap(&mut best_dx, n_right.saturating_sub(req_right), threshold);
+            }
+            if req_left <= n_right.saturating_add(threshold)
+                && req_right >= n_left.saturating_sub(threshold)
+            {
+                consider_snap(&mut best_dy, n_bottom.saturating_sub(req_top), threshold);
+                consider_snap(&mut best_dy, n_top.saturating_sub(req_bottom), threshold);
+                consider_snap(&mut best_dy, n_top.saturating_sub(req_top), threshold);
+                consider_snap(&mut best_dy, n_bottom.saturating_sub(req_bottom), threshold);
+            }
+        }
+
+        (
+            requested.x.saturating_add(best_dx.unwrap_or(0)),
+            requested.y.saturating_add(best_dy.unwrap_or(0)),
+        )
+            .into()
+    }
+
+    fn snap_floating_resize(
+        &self,
+        resizing: &WindowId,
+        initial: Rectangle<i32, Logical>,
+        edges: Edges,
+        mut size: Size<i32, Logical>,
+    ) -> Size<i32, Logical> {
+        if !self.magnetic_snap_active() {
+            return size;
+        }
+        let threshold = self.magnetic_snap_distance;
+        let SnapTargets {
+            work_area,
+            neighbors,
+        } = self.magnetic_snap_targets(resizing);
+        let init_left = initial.loc.x;
+        let init_right = initial.loc.x.saturating_add(initial.size.w);
+        let init_top = initial.loc.y;
+        let init_bottom = initial.loc.y.saturating_add(initial.size.h);
+
+        let prop_left = if edges.left() {
+            init_right.saturating_sub(size.w)
+        } else {
+            init_left
+        };
+        let prop_right = if edges.horizontal() && !edges.left() {
+            init_left.saturating_add(size.w)
+        } else {
+            init_right
+        };
+        let prop_top = if edges.top() {
+            init_bottom.saturating_sub(size.h)
+        } else {
+            init_top
+        };
+        let prop_bottom = if edges.vertical() && !edges.top() {
+            init_top.saturating_add(size.h)
+        } else {
+            init_bottom
+        };
+
+        if edges.horizontal() {
+            size.w = snap_resize_extent(
+                edges.left(),
+                prop_left,
+                prop_right,
+                prop_top,
+                prop_bottom,
+                work_area.map(|a| (a.loc.x, a.loc.x.saturating_add(a.size.w))),
+                neighbors.iter().map(|n| {
+                    (
+                        n.loc.x,
+                        n.loc.x.saturating_add(n.size.w),
+                        n.loc.y,
+                        n.loc.y.saturating_add(n.size.h),
+                    )
+                }),
+                threshold,
+            );
+        }
+        if edges.vertical() {
+            size.h = snap_resize_extent(
+                edges.top(),
+                prop_top,
+                prop_bottom,
+                prop_left,
+                prop_right,
+                work_area.map(|a| (a.loc.y, a.loc.y.saturating_add(a.size.h))),
+                neighbors.iter().map(|n| {
+                    (
+                        n.loc.y,
+                        n.loc.y.saturating_add(n.size.h),
+                        n.loc.x,
+                        n.loc.x.saturating_add(n.size.w),
+                    )
+                }),
+                threshold,
+            );
+        }
+
+        size
     }
 }
