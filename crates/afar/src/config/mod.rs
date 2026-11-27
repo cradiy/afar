@@ -43,6 +43,7 @@ pub(crate) enum Action {
     Window(Shortcut),
     Cycle { previous: bool },
     Switch { previous: bool },
+    ToggleOverview,
     ToggleInhibition,
 }
 
@@ -1123,6 +1124,7 @@ impl Reader<'_> {
             | "layout.toggle_full_width"
             | "layout.toggle_tabbed"
             | "pointer.release"
+            | "overview.toggle"
             | "shortcuts.toggle_inhibition" => {
                 self.shape(node, 0, &[], false)?;
                 match node.name().value() {
@@ -1148,6 +1150,7 @@ impl Reader<'_> {
                         window(Shortcut::KeyboardOperation(KeyboardWindowOperation::Resize))
                     }
                     "pointer.release" => window(Shortcut::ReleasePointer),
+                    "overview.toggle" => Ok(Action::ToggleOverview),
                     _ => Ok(Action::ToggleInhibition),
                 }
             }

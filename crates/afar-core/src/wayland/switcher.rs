@@ -166,7 +166,7 @@ fn relative_delta(raw: f64, count: usize, wrap: bool) -> f64 {
     d
 }
 
-fn collect_window_sizes(
+pub(super) fn collect_window_sizes(
     windows: &HashMap<super::ObjectId, Window>,
     mappings: &[WindowMapping],
     fallback: Size<f64, Logical>,
@@ -1222,7 +1222,7 @@ impl WaylandServer {
     }
 }
 
-fn inset(rect: Rectangle<f64, Logical>, margin: f64) -> Rectangle<f64, Logical> {
+pub(super) fn inset(rect: Rectangle<f64, Logical>, margin: f64) -> Rectangle<f64, Logical> {
     Rectangle::new(
         rect.loc + Point::from((margin, margin)),
         (

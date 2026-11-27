@@ -95,6 +95,7 @@ impl WaylandServer {
                 self.state.sync_pointer(location, time, true);
                 self.drain_pending_titlebar_action();
                 self.refresh_switcher_hover();
+                self.refresh_overview_hover();
                 self.refresh_snap_picker_hover(location);
                 self.refresh_snap_divider_hover(location);
             }

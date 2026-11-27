@@ -433,6 +433,7 @@ impl WaylandServer {
             && style.focus_color[3] > 0.;
         let overlays_visible = !self.session_locked()
             && (self.state.switcher.visible_on(output)
+                || self.state.overview.visible_on(output)
                 || self.state.snap_overlay.visible_on(output));
         let has_genie = !self.state.closing.is_empty()
             || self.state.windows.values().any(Window::has_genie_opening);
@@ -491,6 +492,13 @@ impl WaylandServer {
             programs.as_ref(),
             blur_programs.as_ref(),
         )?;
+        switcher.extend(self.overview_elements(
+            renderer,
+            output,
+            geometry,
+            programs.as_ref(),
+            blur_programs.as_ref(),
+        )?);
         switcher.extend(self.snap_picker_elements(
             renderer,
             output,

@@ -131,6 +131,16 @@ pub(super) enum Shortcut {
     FinishKeyboardOperation,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum OverviewKey {
+    Move(Direction),
+    Confirm,
+    Cancel,
+    CloseSelected,
+    PushChar(char),
+    Backspace,
+}
+
 #[derive(Clone)]
 pub(super) enum Invocation {
     Spawn(std::sync::Arc<[String]>),
@@ -155,6 +165,8 @@ pub(super) enum Invocation {
     SwitchSelect(usize),
     ConfirmSwitch,
     CancelSwitch,
+    ToggleOverview,
+    Overview(OverviewKey),
     Snap(SnapKey),
     SnapAssist(SnapKey),
 }
@@ -164,6 +176,7 @@ pub(super) struct Shortcuts {
     pending: Rc<RefCell<VecDeque<Invocation>>>,
     repeat: repeat::Repeat,
     switching: Rc<Cell<bool>>,
+    overview: Rc<Cell<bool>>,
     snap_picker: Rc<Cell<bool>>,
     snap_assist: Rc<Cell<bool>>,
     switch_modifiers: Rc<Cell<Option<Modifiers>>>,
@@ -180,6 +193,7 @@ impl Shortcuts {
             pending: Rc::new(RefCell::new(VecDeque::new())),
             repeat: repeat::Repeat::new()?,
             switching: Rc::new(Cell::new(false)),
+            overview: Rc::new(Cell::new(false)),
             snap_picker: Rc::new(Cell::new(false)),
             snap_assist: Rc::new(Cell::new(false)),
             switch_modifiers: Rc::new(Cell::new(None)),
@@ -192,6 +206,7 @@ impl Shortcuts {
     fn install_filter(&mut self, server: &mut WaylandServer) {
         let captured = self.pending.clone();
         let active_switch = self.switching.clone();
+        let overview_active = self.overview.clone();
         let snap_picker = self.snap_picker.clone();
         let snap_assist = self.snap_assist.clone();
         let switch_modifiers = self.switch_modifiers.clone();
@@ -310,6 +325,48 @@ impl Shortcuts {
                 }
                 return KeyboardAction::Consume;
             }
+            if overview_active.get() {
+                if matches!(settings.bindings.get(&chord), Some(Action::ToggleOverview)) {
+                    captured
+                        .borrow_mut()
+                        .push_back(Invocation::Overview(OverviewKey::Cancel));
+                    return KeyboardAction::Consume;
+                }
+                if is_modifier_keysym(sym) {
+                    return KeyboardAction::Forward;
+                }
+                let overview_key = match sym {
+                    keysyms::KEY_Escape => Some(OverviewKey::Cancel),
+                    keysyms::KEY_Return | keysyms::KEY_KP_Enter => Some(OverviewKey::Confirm),
+                    keysyms::KEY_Left => Some(OverviewKey::Move(Direction::Left)),
+                    keysyms::KEY_Right => Some(OverviewKey::Move(Direction::Right)),
+                    keysyms::KEY_Up => Some(OverviewKey::Move(Direction::Up)),
+                    keysyms::KEY_Down => Some(OverviewKey::Move(Direction::Down)),
+                    keysyms::KEY_Tab => Some(OverviewKey::Move(if mods.shift {
+                        Direction::Left
+                    } else {
+                        Direction::Right
+                    })),
+                    keysyms::KEY_ISO_Left_Tab => Some(OverviewKey::Move(Direction::Left)),
+                    keysyms::KEY_Delete => Some(OverviewKey::CloseSelected),
+                    keysyms::KEY_BackSpace => Some(OverviewKey::Backspace),
+                    keysyms::KEY_w | keysyms::KEY_W | keysyms::KEY_q | keysyms::KEY_Q
+                        if mods.ctrl && !mods.alt && !mods.logo =>
+                    {
+                        Some(OverviewKey::CloseSelected)
+                    }
+                    _ if !mods.ctrl && !mods.alt && !mods.logo => symbol
+                        .modified_sym()
+                        .key_char()
+                        .filter(|ch| !ch.is_control())
+                        .map(OverviewKey::PushChar),
+                    _ => None,
+                };
+                if let Some(key) = overview_key {
+                    captured.borrow_mut().push_back(Invocation::Overview(key));
+                }
+                return KeyboardAction::Consume;
+            }
             if snap_assist.get() {
                 if is_modifier_keysym(sym) {
                     return KeyboardAction::Forward;
@@ -394,6 +451,7 @@ impl Shortcuts {
                         key: Some(symbol.raw_code()),
                     }
                 }
+                Action::ToggleOverview => Invocation::ToggleOverview,
                 Action::ToggleInhibition => unreachable!(),
             };
             captured.borrow_mut().push_back(invocation);
@@ -430,6 +488,10 @@ impl Shortcuts {
         if !active {
             self.switch_modifiers.set(None);
         }
+    }
+
+    pub fn set_overview(&self, active: bool) {
+        self.overview.set(active);
     }
 
     pub fn set_snap_picker(&self, active: bool) {

@@ -398,6 +398,7 @@ impl WaylandServer {
             self.state.output_update = true;
             self.state.finish_visuals();
             self.state.switcher.settle(None);
+            self.state.overview.settle(None);
             self.state.snap_overlay.settle(None);
             self.state.settle_tabs(None);
         }
@@ -421,6 +422,7 @@ impl WaylandServer {
         let mut active = self.state.advance_bell(now);
         let speed = self.state.animations.speed();
         active |= self.state.switcher.advance(now, speed);
+        active |= self.state.overview.advance(now, speed);
         active |= self.state.snap_overlay.advance(now, speed);
         active |= self.state.advance_tabs(now, speed);
         let had_closing = !self.state.closing.is_empty();
@@ -534,6 +536,7 @@ impl State {
     pub(super) fn finish_output_motion(&mut self, identity: &smithay::output::WeakOutput) {
         self.bell.clear_output(identity);
         self.switcher.settle(Some(identity));
+        self.overview.settle(Some(identity));
         self.snap_overlay.settle(Some(identity));
         self.settle_tabs(Some(identity));
         self.dock_targets.remove_output(identity);
@@ -565,6 +568,7 @@ impl State {
 
     pub(super) fn finish_motion(&mut self) {
         self.switcher = Default::default();
+        self.overview = Default::default();
         self.settle_tabs(None);
         for layer in &mut self.layers.surfaces {
             layer.motion = None;

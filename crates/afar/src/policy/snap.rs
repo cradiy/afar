@@ -566,6 +566,18 @@ struct SnapTarget<'a> {
 }
 
 impl Snap {
+    pub fn picker_active(&self) -> bool {
+        self.picker.is_some()
+    }
+
+    pub fn assist_active(&self) -> bool {
+        self.assist.is_some()
+    }
+
+    pub fn cancel_overlays(&mut self, server: &mut WaylandServer, shortcuts: &Shortcuts) -> bool {
+        self.clear(server, shortcuts) | self.clear_assist(server, shortcuts)
+    }
+
     pub fn show(
         &mut self,
         server: &mut WaylandServer,

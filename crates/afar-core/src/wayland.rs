@@ -78,6 +78,7 @@ mod output_management;
 mod output_power;
 mod output_scale;
 mod overlay;
+mod overview;
 mod owner_resize;
 mod physical_input;
 mod pointer;
@@ -138,6 +139,7 @@ pub use operation::{OperationError, OperationOutcome, WindowOperation};
 pub use output::{OutputConfiguration, OutputDescription, OutputLayoutId, OutputModeSet};
 pub use output_management::OutputHardwareChange;
 pub use output_scale::{OutputScale, OutputScaleError};
+pub use overview::OverviewAction;
 pub use pointer::CursorImage;
 pub use popup::{Popup, PopupId};
 pub use presentation::ScenePresentation;
@@ -291,6 +293,7 @@ impl WaylandServer {
             ),
             bell: bell::Bell::new(&display.handle()),
             switcher: switcher::Switcher::default(),
+            overview: overview::Overview::default(),
             snap_overlay: snap_picker::SnapOverlay::default(),
             tabs: HashMap::new(),
             dock_targets: dock_targets::DockTargets::default(),
@@ -667,6 +670,7 @@ struct State {
     _input_timestamps: smithay::wayland::input_timestamps::InputTimestampsState,
     bell: bell::Bell,
     switcher: switcher::Switcher,
+    overview: overview::Overview,
     snap_overlay: snap_picker::SnapOverlay,
     tabs: HashMap<smithay::output::WeakOutput, tabs::OutputTabs>,
     dock_targets: dock_targets::DockTargets,

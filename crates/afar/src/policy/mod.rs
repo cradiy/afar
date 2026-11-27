@@ -25,6 +25,7 @@ mod edge_scroll;
 pub(crate) use control::ControlEffect;
 mod layout;
 mod navigation;
+mod overview;
 mod rules;
 mod snap;
 mod switching;
@@ -40,6 +41,7 @@ pub(super) struct DesktopPolicy {
     bounds: HashMap<OutputLayoutId, Rectangle<i32, Logical>>,
     recovery: Vec<WindowId>,
     switching: switching::Switching,
+    overview: overview::Overview,
     snap: snap::Snap,
     settings: Rc<RefCell<Settings>>,
     pending_settings: Option<Settings>,
@@ -142,6 +144,7 @@ impl DesktopPolicy {
             bounds: HashMap::new(),
             recovery: Vec::new(),
             switching: switching::Switching::default(),
+            overview: overview::Overview::default(),
             snap: snap::Snap::default(),
             settings,
             pending_settings: None,
@@ -300,7 +303,7 @@ impl DesktopPolicy {
             server,
             &self.shortcuts,
             self.switching.recent_order(),
-            self.switching.is_active(),
+            self.switching.is_active() || self.overview.is_active(),
         );
         self.initial_rules.observe(server, &self.settings.borrow());
         if server.outputs().len() == 0 {
@@ -484,11 +487,14 @@ impl DesktopPolicy {
         }
         self.reveal_focus(server);
         self.switching.refresh(server, &self.shortcuts);
+        self.overview
+            .reconcile(server, &self.shortcuts, self.switching.recent_order());
+        self.overview.refresh(server, &self.shortcuts);
         self.snap.refresh(
             server,
             &self.shortcuts,
             self.switching.recent_order(),
-            self.switching.is_active(),
+            self.switching.is_active() || self.overview.is_active(),
         );
     }
 
@@ -751,12 +757,13 @@ impl DesktopPolicy {
             server,
             &self.shortcuts,
             self.switching.recent_order(),
-            self.switching.is_active(),
+            self.switching.is_active() || self.overview.is_active(),
         );
         changed |= self
             .snap
             .press(server, &self.shortcuts, self.switching.recent_order());
         changed |= self.switching.refresh(server, &self.shortcuts);
+        changed |= self.overview.refresh(server, &self.shortcuts);
         changed |= self.update_layout_resize(server);
         changed |= self.apply_configuration(server)?;
         while let Some(invocation) = self.shortcuts.next(server)? {
@@ -784,10 +791,33 @@ impl DesktopPolicy {
                 commands::Invocation::Switch {
                     origin, previous, ..
                 } => {
+                    if self.overview.is_active() {
+                        changed |= self.overview.close(server, &self.shortcuts);
+                    }
                     let wrap = self.settings.borrow().switcher.wrap;
                     changed |= self
                         .switching
                         .step(server, origin, previous, wrap, &self.shortcuts);
+                    continue;
+                }
+                commands::Invocation::ToggleOverview => {
+                    if !self.overview.is_active() {
+                        if self.switching.is_active() {
+                            changed |= self.switching.cancel(server, &self.shortcuts);
+                        }
+                        if self.snap.picker_active() || self.snap.assist_active() {
+                            changed |= self.snap.cancel_overlays(server, &self.shortcuts);
+                        }
+                    }
+                    changed |= self.overview.toggle(
+                        server,
+                        &self.shortcuts,
+                        self.switching.recent_order(),
+                    );
+                    continue;
+                }
+                commands::Invocation::Overview(key) => {
+                    changed |= self.overview.key(server, key, &self.shortcuts);
                     continue;
                 }
                 commands::Invocation::SwitchSelect(index) => {
@@ -975,11 +1005,12 @@ impl DesktopPolicy {
         }
         changed |= self.update_layout_resize(server);
         changed |= self.switching.refresh(server, &self.shortcuts);
+        changed |= self.overview.refresh(server, &self.shortcuts);
         changed |= self.snap.refresh(
             server,
             &self.shortcuts,
             self.switching.recent_order(),
-            self.switching.is_active(),
+            self.switching.is_active() || self.overview.is_active(),
         );
         changed |= self.apply_configuration(server)?;
         changed |= self.reveal_focus(server);
@@ -1075,6 +1106,7 @@ fn pointer_press(
     layout: crate::config::Layout,
 ) -> bool {
     if server.window_switcher_press(button)
+        || server.window_overview_press(button)
         || server.snap_picker_press(button)
         || server.snap_assist_press(button)
         || server.begin_snap_divider_press(button, time)

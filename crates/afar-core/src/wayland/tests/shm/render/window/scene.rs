@@ -960,6 +960,54 @@ fn geometry_clamping_buffer_transform_and_fractional_output_scale_share_coordina
 }
 
 #[test]
+fn window_overview_renders_grid_preview_and_restores_desktop_when_cleared() {
+    let mut canvas = Canvas::new((320, 200), (0, 0), 1.);
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            size: (320, 200).into(),
+            location: (0, 0).into(),
+            scale: 1.,
+            transform: Transform::Normal,
+            refresh_millihertz: 60_000,
+        },
+    );
+    let output = server.output_identity().unwrap();
+    let mut client = TestClient::connect(&mut server);
+
+    let first = Native::new(&client);
+    let red_buf = solid(&client, (40, 20), RED);
+    first.map(&mut client, &mut server, &red_buf);
+    let w1 = first.id(&server, &client);
+    server.place_window(&w1, (400, 0).into());
+
+    let second = Native::new(&client);
+    let blue_buf = solid(&client, (20, 40), BLUE);
+    second.map(&mut client, &mut server, &blue_buf);
+    let w2 = second.id(&server, &client);
+    server.place_window(&w2, (4200, 0).into());
+
+    let mappings = [&w1, &w2].map(|id| server.window(id).unwrap().mapping().unwrap());
+    let (desktop, _) = canvas.draw(&server);
+    assert!(!desktop.contains(&RED) && !desktop.contains(&BLUE));
+
+    server.show_window_overview(&output, &mappings, 0, "red");
+    assert!(server.window_overview_visible());
+    assert_eq!(server.window_overview_grid_columns(), 2);
+
+    let (overview_pixels, changed, _) = canvas.render_on(&server, Some(&output));
+    assert!(changed);
+    assert_ne!(overview_pixels, desktop);
+    assert!(overview_pixels.contains(&RED));
+    assert!(overview_pixels.contains(&BLUE));
+
+    server.clear_window_overview();
+    assert!(!server.window_overview_visible());
+    assert_eq!(canvas.render_on(&server, Some(&output)).0, desktop);
+}
+
+#[test]
 fn owner_placement_changes_wake_the_output_source_without_client_requests() {
     use smithay::reexports::calloop::{Dispatcher, EventLoop, PostAction};
     let mut server = WaylandServer::new().unwrap();

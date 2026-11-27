@@ -59,6 +59,7 @@ mod minimize;
 mod modes;
 mod movement;
 mod navigation;
+mod overview;
 mod operations;
 mod output_layout;
 mod placement;
