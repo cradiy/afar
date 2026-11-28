@@ -563,6 +563,7 @@ impl WaylandServer {
             self.state.change_scene_focus(None);
         }
         if self.state.outputs.is_empty() {
+            self.state.cancel_screenshot();
             self.state.key_filter.cancel_press();
             self.state.activation.clear();
             self.state.input_serials.clear();

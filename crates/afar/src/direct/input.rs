@@ -197,6 +197,7 @@ impl Session {
             ) {
                 self.policy.pointer_motion(server);
             }
+            self.policy.sync_screenshot(server);
         }
         let commands = self.policy.dispatch_shortcuts(server)?;
         self.bindings.refresh(
@@ -204,6 +205,7 @@ impl Session {
             server.physical_keyboard_modifiers(),
         )?;
         self.launch_shortcuts()?;
+        let screenshots = self.process_screenshots(server);
         if self.policy.take_quit_requested() {
             self.close();
             return Ok(());
@@ -220,6 +222,7 @@ impl Session {
             self.policy.recover_windows(server);
         }
         if commands
+            || screenshots
             || matches!(
                 event,
                 InputEvent::TabletToolAxis { .. }

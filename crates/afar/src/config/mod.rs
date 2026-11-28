@@ -47,6 +47,8 @@ pub(crate) enum Action {
     SwitchSpace(u32),
     StepSpace { previous: bool },
     ToggleOverview,
+    ScreenshotRegion,
+    ScreenshotScreen,
     ToggleInhibition,
     Quit,
 }
@@ -1486,6 +1488,8 @@ impl Reader<'_> {
             | "layout.toggle_tabbed"
             | "pointer.release"
             | "overview.toggle"
+            | "screenshot"
+            | "screenshot.screen"
             | "space.next"
             | "space.previous"
             | "shortcuts.toggle_inhibition"
@@ -1515,6 +1519,8 @@ impl Reader<'_> {
                     }
                     "pointer.release" => window(Shortcut::ReleasePointer),
                     "overview.toggle" => Ok(Action::ToggleOverview),
+                    "screenshot" => Ok(Action::ScreenshotRegion),
+                    "screenshot.screen" => Ok(Action::ScreenshotScreen),
                     "space.next" => Ok(Action::StepSpace { previous: false }),
                     "space.previous" => Ok(Action::StepSpace { previous: true }),
                     "session.quit" => Ok(Action::Quit),

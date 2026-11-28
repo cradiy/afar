@@ -181,6 +181,10 @@ pub(super) enum Invocation {
     },
     DetachAgentView,
     ToggleOverview,
+    ScreenshotRegion,
+    ScreenshotScreen,
+    ScreenshotConfirm,
+    ScreenshotCancel,
     Overview(OverviewKey),
     Snap(SnapKey),
     SnapAssist(SnapKey),
@@ -192,6 +196,7 @@ pub(super) struct Shortcuts {
     repeat: repeat::Repeat,
     switching: Rc<Cell<bool>>,
     overview: Rc<Cell<bool>>,
+    screenshot: Rc<Cell<bool>>,
     snap_picker: Rc<Cell<bool>>,
     snap_assist: Rc<Cell<bool>>,
     switch_modifiers: Rc<Cell<Option<Modifiers>>>,
@@ -209,6 +214,7 @@ impl Shortcuts {
             repeat: repeat::Repeat::new()?,
             switching: Rc::new(Cell::new(false)),
             overview: Rc::new(Cell::new(false)),
+            screenshot: Rc::new(Cell::new(false)),
             snap_picker: Rc::new(Cell::new(false)),
             snap_assist: Rc::new(Cell::new(false)),
             switch_modifiers: Rc::new(Cell::new(None)),
@@ -222,6 +228,7 @@ impl Shortcuts {
         let captured = self.pending.clone();
         let active_switch = self.switching.clone();
         let overview_active = self.overview.clone();
+        let screenshot_active = self.screenshot.clone();
         let snap_picker = self.snap_picker.clone();
         let snap_assist = self.snap_assist.clone();
         let switch_modifiers = self.switch_modifiers.clone();
@@ -257,6 +264,26 @@ impl Shortcuts {
                         return KeyboardAction::Consume;
                     }
                     return KeyboardAction::Forward;
+                }
+                if screenshot_active.get() {
+                    let sym = binding_sym(&symbol);
+                    if is_modifier_keysym(sym) {
+                        return KeyboardAction::Forward;
+                    }
+                    match sym {
+                        keysyms::KEY_Escape => {
+                            captured
+                                .borrow_mut()
+                                .push_back(Invocation::ScreenshotCancel);
+                        }
+                        keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space => {
+                            captured
+                                .borrow_mut()
+                                .push_back(Invocation::ScreenshotConfirm);
+                        }
+                        _ => {}
+                    }
+                    return KeyboardAction::Consume;
                 }
                 if snap_picker.get() {
                 let sym = binding_sym(&symbol);
@@ -374,17 +401,39 @@ impl Shortcuts {
                 return KeyboardAction::Consume;
             }
             if overview_active.get() {
-                if matches!(
-                    settings.bindings.get(&chord).map(|binding| &binding.action),
-                    Some(Action::ToggleOverview)
-                ) {
-                    captured
-                        .borrow_mut()
-                        .push_back(Invocation::Overview(OverviewKey::Close));
-                    return KeyboardAction::Consume;
-                }
                 if is_modifier_keysym(sym) {
                     return KeyboardAction::Forward;
+                }
+                match settings.bindings.get(&chord).map(|binding| &binding.action) {
+                    Some(Action::ToggleOverview) => {
+                        captured
+                            .borrow_mut()
+                            .push_back(Invocation::Overview(OverviewKey::Close));
+                        return KeyboardAction::Consume;
+                    }
+                    Some(Action::ScreenshotRegion)
+                        if mods.ctrl
+                            || mods.alt
+                            || mods.logo
+                            || symbol.modified_sym().key_char().is_none() =>
+                    {
+                        captured
+                            .borrow_mut()
+                            .push_back(Invocation::ScreenshotRegion);
+                        return KeyboardAction::Consume;
+                    }
+                    Some(Action::ScreenshotScreen)
+                        if mods.ctrl
+                            || mods.alt
+                            || mods.logo
+                            || symbol.modified_sym().key_char().is_none() =>
+                    {
+                        captured
+                            .borrow_mut()
+                            .push_back(Invocation::ScreenshotScreen);
+                        return KeyboardAction::Consume;
+                    }
+                    _ => {}
                 }
                 let overview_key = match sym {
                     keysyms::KEY_Escape => Some(OverviewKey::Cancel),
@@ -540,6 +589,8 @@ impl Shortcuts {
                     previous: *previous,
                 },
                 Action::ToggleOverview => Invocation::ToggleOverview,
+                Action::ScreenshotRegion => Invocation::ScreenshotRegion,
+                Action::ScreenshotScreen => Invocation::ScreenshotScreen,
                 Action::ToggleInhibition => unreachable!(),
             };
             captured.borrow_mut().push_back(invocation);
@@ -580,6 +631,10 @@ impl Shortcuts {
 
     pub fn set_overview(&self, active: bool) {
         self.overview.set(active);
+    }
+
+    pub fn set_screenshot(&self, active: bool) {
+        self.screenshot.set(active);
     }
 
     pub fn set_snap_picker(&self, active: bool) {

@@ -68,6 +68,7 @@ mod pointer;
 mod repeat;
 mod resizing;
 mod rules;
+mod screenshot;
 mod scrolling;
 mod session_management;
 mod spaces;

@@ -436,6 +436,7 @@ impl WaylandServer {
             && (self.state.switcher.visible_on(output)
                 || self.state.overview.visible_on(output)
                 || self.state.snap_overlay.visible_on(output)
+                || self.state.screenshot.is_active()
                 || self.state.agent_spaces.view.is_some());
         let (programs, blur_programs) = self.scene_programs(renderer, overlays_visible)?;
         let mut elements = Vec::new();
@@ -471,6 +472,17 @@ impl WaylandServer {
         } else {
             Vec::new()
         };
+        let screenshot_overlay = if !self.session_locked() {
+            self.screenshot_overlay_elements(
+                renderer,
+                target,
+                output,
+                geometry,
+                programs.as_ref(),
+            )?
+        } else {
+            Vec::new()
+        };
         let fullscreen_agent = !agent_view.is_empty()
             && self.state.agent_spaces.view.is_some_and(|view| {
                 matches!(
@@ -479,6 +491,8 @@ impl WaylandServer {
                 )
             });
         if fullscreen_agent {
+            let mut overlay_elements = screenshot_overlay;
+            overlay_elements.extend(agent_view);
             return self.render_windows_elements(
                 renderer,
                 target,
@@ -489,11 +503,12 @@ impl WaylandServer {
                 programs,
                 blur_programs,
                 elements,
-                agent_view,
+                overlay_elements,
                 |visit| self.state.visit_cursor_nodes(cursor, visit),
             );
         }
-        let mut switcher = agent_view;
+        let mut switcher = screenshot_overlay;
+        switcher.extend(agent_view);
         switcher.extend(self.switcher_elements(
             renderer,
             output,

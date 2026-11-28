@@ -12,7 +12,7 @@ struct ControlGlobal {
     manager: Option<Manager>,
 }
 type Global = Arc<Mutex<ControlGlobal>>;
-type Mimes = Arc<Mutex<Vec<String>>>;
+pub(super) type Mimes = Arc<Mutex<Vec<String>>>;
 
 #[derive(Default)]
 pub(super) struct ControlEvents {

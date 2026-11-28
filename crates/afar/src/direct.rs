@@ -797,6 +797,7 @@ impl Session {
             server.physical_keyboard_modifiers(),
         )?;
         self.launch_shortcuts()?;
+        let screenshots = self.process_screenshots(server);
         if self.policy.take_quit_requested() {
             self.close();
             return Ok(());
@@ -809,7 +810,7 @@ impl Session {
             self.policy.reconcile_windows(server, self.active);
         }
         server.publish_output_change();
-        if kms_active && (output || imported > 0 || commands) {
+        if kms_active && (output || imported > 0 || commands || screenshots) {
             self.redraw();
         }
         server.flush()?;
@@ -819,6 +820,25 @@ impl Session {
             input.set_led_state(server.keyboard_leds());
         }
         Ok(())
+    }
+
+    pub(super) fn process_screenshots(&mut self, server: &mut WaylandServer) -> bool {
+        let mut handled = false;
+        while let Some(target) = server.take_screenshot_request() {
+            handled = true;
+            let result = if let Some(device) = self
+                .device
+                .as_ref()
+                .filter(|device| device.state == DeviceState::Connected)
+            {
+                let mut graphics = device.graphics.as_source_mut();
+                server.capture_screenshot_png_gles(graphics.device_mut().renderer(), &target)
+            } else {
+                server.capture_screenshot_png(&target)
+            };
+            crate::screenshot::handle_capture_result(server, result);
+        }
+        handled
     }
 }
 

@@ -1137,3 +1137,49 @@ fn pre_start_drag_icon_offset_applies_immediately_and_updates_fractional_scale_a
     app.client.sync(&mut server);
     fractional.destroy();
 }
+
+#[test]
+fn compositor_owned_png_clipboard_serves_wl_data_device_and_data_control_without_blocking() {
+    let mut server = server();
+    let mut receiver = App::new(&mut server, (0, 0));
+    receiver.focus(&mut server);
+    let mut control = control::Control::new(&mut server);
+
+    // Exceed typical 64 KiB pipe capacity so synchronous server writes would deadlock.
+    let mut png_bytes = Vec::with_capacity(160 * 1024);
+    png_bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    for index in 0..(160 * 1024 - 8) {
+        png_bytes.push((index % 251) as u8);
+    }
+    server.set_clipboard_png(Arc::from(png_bytes.as_slice()));
+    receiver.client.sync(&mut server);
+    control.client.sync(&mut server);
+
+    let wl_offer = receiver.offer();
+    assert_eq!(
+        wl_offer.data::<OfferLog>().unwrap().lock().unwrap().mimes,
+        ["image/png"]
+    );
+    let ext_offer = control.log.lock().unwrap().clipboard.clone().unwrap();
+    assert_eq!(
+        *ext_offer
+            .data::<control::Mimes>()
+            .unwrap()
+            .lock()
+            .unwrap(),
+        ["image/png"]
+    );
+
+    let mut wl_reader = receive(&wl_offer, "image/png");
+    let mut ext_reader = control::receive(&ext_offer, "image/png");
+    receiver.client.sync(&mut server);
+    control.client.sync(&mut server);
+
+    let mut wl_actual = Vec::new();
+    wl_reader.read_to_end(&mut wl_actual).unwrap();
+    assert_eq!(wl_actual, png_bytes);
+
+    let mut ext_actual = Vec::new();
+    ext_reader.read_to_end(&mut ext_actual).unwrap();
+    assert_eq!(ext_actual, png_bytes);
+}

@@ -252,6 +252,10 @@ impl DesktopPolicy {
         self.apply_configuration(server)
     }
 
+    pub fn sync_screenshot(&self, server: &WaylandServer) {
+        self.shortcuts.set_screenshot(server.screenshot_active());
+    }
+
     pub fn set_keyboard_owner_busy(&mut self, busy: bool) {
         self.keyboard_owner_busy = busy;
     }
@@ -263,6 +267,7 @@ impl DesktopPolicy {
             || server.keyboard_handoff_pending()
             || server.window_interacting()
             || server.pointer_grabbed()
+            || server.screenshot_active()
             || server.touch_grabbed()
             || self.switching.is_active()
             || self.overview.is_active()
@@ -358,6 +363,7 @@ impl DesktopPolicy {
             || !server.input_active()
             || server.window_interacting()
             || server.pointer_grabbed()
+            || server.screenshot_active()
             || self.switching.is_active()
             || self.overview.is_active()
             || self.snap.picker_active()
@@ -816,6 +822,7 @@ impl DesktopPolicy {
         if window.mode() != WindowMode::Normal
             || server.window_interacting()
             || server.pointer_grabbed()
+            || server.screenshot_active()
             || server.touch_grabbed()
         {
             return completed;
@@ -854,6 +861,7 @@ impl DesktopPolicy {
     fn maximize_floating_drop(&mut self, server: &mut WaylandServer, drop: WindowMove) {
         if !self.settings.borrow().pointer.top_edge_maximize
             || server.pointer_grabbed()
+            || server.screenshot_active()
             || server.touch_grabbed()
             || server.window_interacting()
         {
@@ -943,6 +951,7 @@ impl DesktopPolicy {
 
     pub fn dispatch_shortcuts(&mut self, server: &mut WaylandServer) -> io::Result<bool> {
         let mut changed = self.finish_pointer_move(server);
+        self.sync_screenshot(server);
         changed |= self.snap.refresh(
             server,
             &self.shortcuts,
@@ -1014,6 +1023,50 @@ impl DesktopPolicy {
                         &self.shortcuts,
                         self.switching.recent_order(),
                     );
+                    continue;
+                }
+                commands::Invocation::ScreenshotRegion => {
+                    if !server.session_locked() {
+                        if self.overview.is_active() {
+                            changed |= self.overview.close(server, &self.shortcuts);
+                        }
+                        if self.switching.is_active() {
+                            changed |= self.switching.cancel(server, &self.shortcuts);
+                        }
+                        if self.snap.picker_active() || self.snap.assist_active() {
+                            changed |= self.snap.cancel_overlays(server, &self.shortcuts);
+                        }
+                        if server.begin_screenshot_selection() {
+                            changed = true;
+                            self.sync_screenshot(server);
+                        }
+                    }
+                    continue;
+                }
+                commands::Invocation::ScreenshotScreen => {
+                    if !server.session_locked() {
+                        if self.overview.is_active() {
+                            changed |= self.overview.close(server, &self.shortcuts);
+                        }
+                        if self.switching.is_active() {
+                            changed |= self.switching.cancel(server, &self.shortcuts);
+                        }
+                        if self.snap.picker_active() || self.snap.assist_active() {
+                            changed |= self.snap.cancel_overlays(server, &self.shortcuts);
+                        }
+                        changed |= server.request_screen_screenshot(None);
+                        self.sync_screenshot(server);
+                    }
+                    continue;
+                }
+                commands::Invocation::ScreenshotConfirm => {
+                    changed |= server.confirm_screenshot_selection();
+                    self.sync_screenshot(server);
+                    continue;
+                }
+                commands::Invocation::ScreenshotCancel => {
+                    changed |= server.cancel_screenshot_selection();
+                    self.sync_screenshot(server);
                     continue;
                 }
                 commands::Invocation::Overview(key) => {
@@ -1496,6 +1549,9 @@ fn pointer_press(
     settings: &Pointer,
     layout: crate::config::Layout,
 ) -> bool {
+    if server.screenshot_active() {
+        return false;
+    }
     if server.window_switcher_press(button)
         || server.window_overview_press(button)
         || server.snap_picker_press(button)

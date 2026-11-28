@@ -92,6 +92,7 @@ mod render;
 mod scaling;
 mod scene;
 mod screencopy;
+mod screenshot;
 mod security_context;
 mod session_lock;
 mod session_management;
@@ -151,6 +152,7 @@ pub use pointer::CursorImage;
 pub use popup::{Popup, PopupId};
 pub use presentation::ScenePresentation;
 pub use scene::{SceneElement, WindowHit};
+pub use screenshot::{CapturedScreenshot, ScreenshotTarget};
 pub use smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1::Type as ContentType;
 pub mod appearance;
 pub use appearance::{Appearance, AppearanceRenderer, ShadowStyle};
@@ -308,6 +310,7 @@ impl WaylandServer {
             switcher: switcher::Switcher::default(),
             overview: overview::Overview::default(),
             snap_overlay: snap_picker::SnapOverlay::default(),
+            screenshot: screenshot::ScreenshotState::new(),
             tabs: HashMap::new(),
             dock_targets: dock_targets::DockTargets::default(),
             window_sessions: session_management::Sessions::default(),
@@ -708,6 +711,7 @@ struct State {
     switcher: switcher::Switcher,
     overview: overview::Overview,
     snap_overlay: snap_picker::SnapOverlay,
+    screenshot: screenshot::ScreenshotState,
     tabs: HashMap<smithay::output::WeakOutput, tabs::OutputTabs>,
     dock_targets: dock_targets::DockTargets,
     window_sessions: session_management::Sessions,

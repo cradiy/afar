@@ -12,6 +12,7 @@ mod global_shortcuts;
 mod launch;
 mod policy;
 mod portal;
+mod screenshot;
 mod session;
 mod startup;
 

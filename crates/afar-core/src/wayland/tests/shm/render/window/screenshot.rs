@@ -1,0 +1,213 @@
+use super::*;
+
+fn solid_buffer(client: &TestClient, w: i32, h: i32, argb: u32) -> TestBuffer {
+    let buffer = client.buffer(w, h, wl_shm::Format::Xrgb8888);
+    let count = usize::try_from(w * h).unwrap();
+    write_pixels(&buffer.file, 0, &vec![argb; count]);
+    buffer
+}
+
+fn decode_png_rgba(bytes: &[u8]) -> (u32, u32, Vec<[u8; 4]>) {
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder.read_info().unwrap();
+    let mut raw = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut raw).unwrap();
+    assert_eq!(info.color_type, png::ColorType::Rgba);
+    assert_eq!(info.bit_depth, png::BitDepth::Eight);
+    let pixels = raw[..info.buffer_size()]
+        .as_chunks::<4>()
+        .0
+        .to_vec();
+    (info.width, info.height, pixels)
+}
+
+#[test]
+fn fullscreen_screenshot_captures_upright_scaled_output_without_cursor() {
+    let mut server = WaylandServer::new().unwrap();
+    assert!(server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            refresh_millihertz: 60_000,
+            size: (64, 48).into(),
+            scale: 2.0,
+            location: (100, 50).into(),
+        },
+    ));
+    let out = server.output_identity().unwrap();
+
+    let mut client = TestClient::connect(&mut server);
+    let a = Native::new(&client);
+    let b = Native::new(&client);
+    let red = solid_buffer(&client, 10, 8, 0xffff0000);
+    let green = solid_buffer(&client, 8, 6, 0xff00ff00);
+    a.map(&mut client, &mut server, &red);
+    b.map(&mut client, &mut server, &green);
+    let a_id = a.id(&server, &client);
+    let b_id = b.id(&server, &client);
+    assert!(server.place_window(&a_id, (104, 54).into()));
+    assert!(server.place_window(&b_id, (118, 60).into()));
+
+    // Attach a distinct surface cursor right over window A; screenshots must omit it.
+    let (wl_pointer, pointer_events) = pointer::bind(&mut client, &mut server);
+    let cursor_surface = client.create_surface();
+    let blue_cursor = solid_buffer(&client, 4, 4, 0xff0000ff);
+    blue_cursor.attach(&cursor_surface);
+    cursor_surface.commit();
+    server.pointer_motion((106.0, 56.0).into(), smithay::backend::input::InputTime::now());
+    client.sync(&mut server);
+    if let Some(serial) = pointer::take(&pointer_events)
+        .into_iter()
+        .find_map(|ev| match ev {
+            pointer::Event::Enter(serial, ..) => Some(serial),
+            _ => None,
+        })
+    {
+        wl_pointer.set_cursor(serial, Some(&cursor_surface), 0, 0);
+        client.sync(&mut server);
+    }
+
+    assert!(server.request_screen_screenshot(Some(out.clone())));
+    let target = server.take_screenshot_request().unwrap();
+    assert_eq!(target, ScreenshotTarget::Output(out.clone()));
+    assert!(server.take_screenshot_request().is_none());
+
+    let captured = server.capture_screenshot_png(&target).unwrap();
+    assert_eq!((captured.width, captured.height), (64, 48));
+    let (w, h, pixels) = decode_png_rgba(&captured.png);
+    assert_eq!((w, h), (64, 48));
+
+    // Window A at logical (104, 54) relative to output (100, 50) -> physical (8, 8).
+    assert_eq!(pixels[(10 * 64 + 10) as usize], [255, 0, 0, 255]);
+    // Cursor surface was centered over logical (106, 56) -> physical (12, 12); must still show red.
+    assert_eq!(pixels[(12 * 64 + 12) as usize], [255, 0, 0, 255]);
+    // Window B at logical (118, 60) -> physical (36, 20).
+    assert_eq!(pixels[(24 * 64 + 40) as usize], [0, 255, 0, 255]);
+}
+
+#[test]
+fn interactive_region_selection_isolates_pointer_draws_cutout_overlay_and_captures_clean_crop() {
+    let mut server = WaylandServer::new().unwrap();
+    assert!(server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            refresh_millihertz: 0,
+            size: (240, 180).into(),
+            scale: 1.0,
+            location: (0, 0).into(),
+        },
+    ));
+    let out = server.output_identity().unwrap();
+
+    let mut client = TestClient::connect(&mut server);
+    let (_pointer, pointer_events) = pointer::bind(&mut client, &mut server);
+    let win = Native::new(&client);
+    let yellow = solid_buffer(&client, 120, 80, 0xffffff00);
+    win.map(&mut client, &mut server, &yellow);
+    let win_id = win.id(&server, &client);
+    assert!(server.place_window(&win_id, (40, 50).into()));
+
+    server.pointer_motion((45.0, 55.0).into(), smithay::backend::input::InputTime::now());
+    client.sync(&mut server);
+    pointer::take(&pointer_events);
+
+    let mut canvas = scene::Canvas::new((240, 180), (0, 0), 1.0);
+    let (baseline, _, _) = canvas.render_on(&server, Some(&out));
+    assert_eq!(baseline[85 * 240 + 100], 0xffffff00);
+
+    assert!(server.begin_screenshot_selection());
+    assert!(server.screenshot_active());
+    assert!(server.pointer_grabbed());
+    assert_eq!(
+        *server.cursor_image(),
+        CursorImage::Named(smithay::input::pointer::CursorIcon::Crosshair)
+    );
+    client.sync(&mut server);
+    pointer::take(&pointer_events);
+
+    // Idle screenshot mode dims the output compared to baseline.
+    let (dimmed, changed, _) = canvas.render_on(&server, Some(&out));
+    assert!(changed);
+    assert_ne!(dimmed[85 * 240 + 100], 0xffffff00);
+
+    // Drag an 80x50 box from (60, 60) to (140, 110); client must receive zero pointer events.
+    server.pointer_motion((60.0, 60.0).into(), smithay::backend::input::InputTime::now());
+    server.pointer_button(
+        0x110,
+        smithay::backend::input::ButtonState::Pressed,
+        smithay::backend::input::InputTime::now(),
+    );
+    server.pointer_motion((140.0, 110.0).into(), smithay::backend::input::InputTime::now());
+    client.sync(&mut server);
+    assert!(
+        pointer::take(&pointer_events).is_empty(),
+        "screenshot grab must suppress client motion and press events"
+    );
+
+    // Inside selected cutout stays crisp yellow; outside window region remains dimmed.
+    let (during_drag, _, _) = canvas.render_on(&server, Some(&out));
+    assert_eq!(during_drag[85 * 240 + 100], 0xffffff00);
+    assert_ne!(during_drag[55 * 240 + 45], 0xffffff00);
+
+    server.pointer_button(
+        0x110,
+        smithay::backend::input::ButtonState::Released,
+        smithay::backend::input::InputTime::now(),
+    );
+    client.sync(&mut server);
+    assert!(
+        pointer::take(&pointer_events)
+            .into_iter()
+            .all(|ev| !matches!(ev, pointer::Event::Button(_, _, _))),
+        "screenshot release must not leak button release to clients"
+    );
+    assert!(!server.screenshot_active());
+
+    let expected = Rectangle::new((60, 60).into(), (80, 50).into());
+    let target = server.take_screenshot_request().unwrap();
+    assert_eq!(target, ScreenshotTarget::Region(expected));
+
+    let captured = server.capture_screenshot_png(&target).unwrap();
+    assert_eq!((captured.width, captured.height), (80, 50));
+    let (w, h, pixels) = decode_png_rgba(&captured.png);
+    assert_eq!((w, h), (80, 50));
+    // Every pixel inside [60..140, 60..110] overlaps window [40..160, 50..130] and must be pure yellow.
+    assert!(pixels.iter().all(|px| *px == [255, 255, 0, 255]));
+
+    // Right-click cancels without queueing or leaking to clients.
+    assert!(server.begin_screenshot_selection());
+    server.pointer_button(
+        0x111,
+        smithay::backend::input::ButtonState::Pressed,
+        smithay::backend::input::InputTime::now(),
+    );
+    server.pointer_button(
+        0x111,
+        smithay::backend::input::ButtonState::Released,
+        smithay::backend::input::InputTime::now(),
+    );
+    client.sync(&mut server);
+    assert!(!server.screenshot_active());
+    assert!(server.take_screenshot_request().is_none());
+    assert!(
+        pointer::take(&pointer_events)
+            .into_iter()
+            .all(|ev| !matches!(ev, pointer::Event::Button(_, _, _)))
+    );
+
+    // Confirm without dragging falls back to the active output fullscreen.
+    assert!(server.begin_screenshot_selection());
+    assert!(server.confirm_screenshot_selection());
+    assert!(!server.screenshot_active());
+    assert_eq!(
+        server.take_screenshot_request(),
+        Some(ScreenshotTarget::Output(out.clone()))
+    );
+
+    // Suspending seat input cancels active selection cleanly.
+    assert!(server.begin_screenshot_selection());
+    server.set_input_active(false);
+    assert!(!server.screenshot_active());
+    assert!(server.take_screenshot_request().is_none());
+}

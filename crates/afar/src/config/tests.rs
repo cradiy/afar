@@ -946,3 +946,58 @@ fn cursor_configuration_parses_theme_size_and_hide_when_typing() {
         );
     }
 }
+
+#[test]
+fn screenshot_actions_have_defaults_and_parse_custom_bindings() {
+    let defaults = Settings::defaults();
+    assert_eq!(
+        defaults.bindings.get(&Chord::parse("Print").unwrap()),
+        Some(&Binding {
+            action: Action::ScreenshotRegion,
+            allow_when_locked: false,
+        })
+    );
+    assert_eq!(
+        defaults.bindings.get(&Chord::parse("Ctrl+Print").unwrap()),
+        Some(&Binding {
+            action: Action::ScreenshotScreen,
+            allow_when_locked: false,
+        })
+    );
+
+    let custom = Settings::parse(
+        Path::new("screenshot.kdl"),
+        r#"
+        bindings {
+            bind "Super+Shift+S" { screenshot; }
+            bind "Super+Print" { screenshot.screen; }
+        }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        custom
+            .bindings
+            .get(&Chord::parse("Super+Shift+S").unwrap())
+            .map(|b| &b.action),
+        Some(&Action::ScreenshotRegion)
+    );
+    assert_eq!(
+        custom
+            .bindings
+            .get(&Chord::parse("Super+Print").unwrap())
+            .map(|b| &b.action),
+        Some(&Action::ScreenshotScreen)
+    );
+
+    for invalid in [
+        "bindings { bind \"Print\" { screenshot 1; } }",
+        "bindings { bind \"Print\" { screenshot.screen mode=\"all\"; } }",
+        "bindings { bind \"Print\" allow-when-locked=#true { screenshot; } }",
+    ] {
+        assert!(
+            Settings::parse(Path::new("invalid-screenshot.kdl"), invalid).is_err(),
+            "expected failure for {invalid}"
+        );
+    }
+}

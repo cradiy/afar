@@ -1,10 +1,20 @@
+use std::{
+    io::{self, Write},
+    os::fd::OwnedFd,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
 use smithay::{
     input::Seat,
     reexports::wayland_server::DisplayHandle,
     utils::Serial,
     wayland::selection::{
-        SelectionHandler,
-        data_device::{DataDeviceHandler, DataDeviceState, set_data_device_focus},
+        SelectionHandler, SelectionTarget,
+        data_device::{
+            DataDeviceHandler, DataDeviceState, set_data_device_focus,
+            set_data_device_selection,
+        },
         ext_data_control::{DataControlHandler, DataControlState},
         primary_selection::{PrimarySelectionHandler, PrimarySelectionState, set_primary_focus},
         wlr_data_control::{
@@ -66,8 +76,54 @@ impl State {
     }
 }
 
+const PNG_MIME_TYPE: &str = "image/png";
+const CLIPBOARD_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 impl SelectionHandler for State {
-    type SelectionUserData = ();
+    type SelectionUserData = Option<Arc<[u8]>>;
+
+    fn send_selection(
+        &mut self,
+        ty: SelectionTarget,
+        mime_type: String,
+        fd: OwnedFd,
+        _seat: Seat<Self>,
+        user_data: &Self::SelectionUserData,
+    ) {
+        if ty != SelectionTarget::Clipboard || mime_type != PNG_MIME_TYPE {
+            return;
+        }
+        let Some(bytes) = user_data.as_ref().map(Arc::clone) else {
+            return;
+        };
+        if let Err(error) = std::thread::Builder::new()
+            .name("afar-clipboard".into())
+            .spawn(move || write_selection_bytes(fd, &bytes))
+        {
+            log::warn!("Failed to spawn clipboard writer thread: {error}");
+        }
+    }
+}
+
+fn write_selection_bytes(fd: OwnedFd, bytes: &[u8]) {
+    let mut file = std::fs::File::from(fd);
+    let mut offset = 0usize;
+    let deadline = Instant::now() + CLIPBOARD_WRITE_TIMEOUT;
+    while offset < bytes.len() {
+        match file.write(&bytes[offset..]) {
+            Ok(0) => break,
+            Ok(written) => offset += written,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    log::warn!("Timed out writing PNG clipboard selection");
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(_) => break,
+        }
+    }
 }
 
 impl DataControlHandler for State {
@@ -162,6 +218,21 @@ impl PrimarySelectionHandler for State {
 }
 
 impl super::WaylandServer {
+    /// Offer compositor-owned PNG bytes on the seat clipboard (`image/png`).
+    /// Updates focused `wl_data_device` clients and `wlr_data_control` / `ext_data_control`
+    /// listeners.
+    pub fn set_clipboard_png(&mut self, png: Arc<[u8]>) {
+        if self.state.session_lock.active() || png.is_empty() {
+            return;
+        }
+        set_data_device_selection::<State>(
+            &self.state.data_device.display,
+            &self.state.seat,
+            vec![PNG_MIME_TYPE.to_owned()],
+            Some(png),
+        );
+    }
+
     /// Enable standard xdg-toplevel-drag v1 with pointer and touch window moves.
     pub fn enable_toplevel_drag(&mut self) {
         assert!(self.state.data_device.toplevel_drag.is_none());

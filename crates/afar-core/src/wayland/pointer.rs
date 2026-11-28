@@ -187,10 +187,12 @@ impl WaylandServer {
         }
         let pointer = self.state.pointer.clone();
         let interactive = self.state.pointer_interacting();
+        let screenshot = self.state.screenshot.is_active();
         let grabbed = pointer.is_grabbed();
         log::info!(target: "afar::interaction", "Pointer button={button:#x} state={state:?} focus={:?} grabbed={grabbed} interaction={interactive}", pointer.current_focus().map(|surface| surface.id()));
         let serial = SERIAL_COUNTER.next_serial();
         if !interactive
+            && !screenshot
             && !self.state.pointer_drag_active()
             && let Some(surface) = pointer.current_focus()
             && surface
@@ -233,7 +235,9 @@ impl WaylandServer {
         );
         self.state.pointer_frame();
         self.drain_pending_titlebar_action();
-        if interactive && self.state.interaction.is_none() {
+        if (interactive && self.state.interaction.is_none())
+            || (screenshot && !self.state.screenshot.is_active())
+        {
             self.state.release_pointer_buttons(time);
         }
         if !pointer.is_grabbed() {
@@ -353,13 +357,15 @@ impl State {
     }
 
     pub(super) fn cursor_image(&self) -> &CursorImage {
-        self.interaction_cursor().unwrap_or({
-            if self.cursor_hidden_by_typing && !self.session_lock.active() {
-                &CursorImage::Hidden
-            } else {
-                &self.cursor
-            }
-        })
+        self.interaction_cursor()
+            .or_else(|| self.screenshot_cursor())
+            .unwrap_or({
+                if self.cursor_hidden_by_typing && !self.session_lock.active() {
+                    &CursorImage::Hidden
+                } else {
+                    &self.cursor
+                }
+            })
     }
 
     pub(super) fn pointer_grabbed(&self) -> bool {
@@ -577,7 +583,8 @@ impl State {
             }
             self.cursor = image;
             self.cursor_output_dirty = true;
-            self.output_update |= self.interaction_cursor().is_none();
+            self.output_update |=
+                self.interaction_cursor().is_none() && self.screenshot_cursor().is_none();
         }
     }
 

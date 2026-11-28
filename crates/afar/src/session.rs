@@ -221,6 +221,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
         }
         let commands = session.policy.dispatch_shortcuts(server)?;
         session.launch_shortcuts()?;
+        let screenshots = session.process_screenshots(server);
         if session.policy.take_quit_requested() {
             session.close();
             return Ok(PostAction::Continue);
@@ -228,7 +229,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
         if commands {
             session.policy.recover_windows(server);
         }
-        if event.output_update || imported > 0 || commands {
+        if event.output_update || imported > 0 || commands || screenshots {
             session.apply_cursor(server);
             session.redraw();
         }
@@ -249,11 +250,12 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
                     let server = source.server_mut();
                     let commands = session.policy.dispatch_shortcuts(server)?;
                     session.launch_shortcuts()?;
+                    let screenshots = session.process_screenshots(server);
                     if session.policy.take_quit_requested() {
                         session.close();
                         return Ok(PostAction::Continue);
                     }
-                    if commands {
+                    if commands || screenshots {
                         session.policy.recover_windows(server);
                         session.apply_cursor(server);
                         session.redraw();
@@ -395,6 +397,16 @@ impl Session {
             launcher.request(argv, None)?;
         }
         Ok(())
+    }
+
+    fn process_screenshots(&mut self, server: &mut WaylandServer) -> bool {
+        let mut handled = false;
+        while let Some(target) = server.take_screenshot_request() {
+            handled = true;
+            let result = server.capture_screenshot_png_gles(self.output.renderer(), &target);
+            crate::screenshot::handle_capture_result(server, result);
+        }
+        handled
     }
 
     fn publish_control(&mut self) -> io::Result<()> {
@@ -707,6 +719,8 @@ impl Session {
                 }
             }
             server.handle_output_event(&event, (0, 0).into());
+            self.policy.sync_screenshot(server);
+            let screenshots = self.process_screenshots(server);
             if commands
                 || matches!(
                     &event,
@@ -722,7 +736,7 @@ impl Session {
                 self.policy.reconcile_windows(server, self.host_focused);
             }
             self.apply_cursor(server);
-            if server.take_output_update() {
+            if server.take_output_update() || screenshots {
                 self.redraw();
             }
             if let Err(error) = server.flush() {
