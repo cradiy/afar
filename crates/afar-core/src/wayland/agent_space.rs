@@ -11,7 +11,7 @@ use smithay::{
         allocator::Fourcc,
         input::{Axis, AxisSource, ButtonState, InputTime, KeyState},
         renderer::{
-            Bind, Color32F, ExportMem, Offscreen, TextureMapping, element::Id,
+            Bind, Color32F, ExportMem, Offscreen, element::Id,
             gles::{GlesRenderer, GlesTexture},
             pixman::PixmanRenderer,
             utils::CommitCounter,
@@ -1101,7 +1101,6 @@ impl WaylandServer {
         R: AppearanceRenderer + Offscreen<T> + ExportMem + Bind<T>,
         R::TextureId: Send + Clone + 'static,
         R::Error: std::error::Error + Send + Sync + 'static,
-        <R as ExportMem>::TextureMapping: TextureMapping,
         smithay::backend::renderer::damage::Error<R::Error>: std::error::Error + Send + Sync + 'static,
     {
         if !path.is_absolute() {
@@ -1160,28 +1159,16 @@ impl WaylandServer {
                     Fourcc::Argb8888,
                 )
                 .map_err(io::Error::other)?;
-            let flipped = mapping.flipped();
             let raw = renderer.map_texture(&mapping).map_err(io::Error::other)?;
-            let width = config.size.w as usize;
-            let height = config.size.h as usize;
-            let mut rgba = Vec::with_capacity(width * height * 4);
-            let rows: Box<dyn Iterator<Item = usize>> = if flipped {
-                Box::new((0..height).rev())
-            } else {
-                Box::new(0..height)
-            };
-            let pixels = raw.as_chunks::<4>().0;
-            for row in rows {
-                let start = row * width;
-                for &pixel in &pixels[start..start + width] {
-                    let value = u32::from_ne_bytes(pixel);
-                    rgba.extend_from_slice(&[
-                        (value >> 16) as u8,
-                        (value >> 8) as u8,
-                        value as u8,
-                        (value >> 24) as u8,
-                    ]);
-                }
+            let mut rgba = Vec::with_capacity(raw.len());
+            for &pixel in raw.as_chunks::<4>().0 {
+                let value = u32::from_ne_bytes(pixel);
+                rgba.extend_from_slice(&[
+                    (value >> 16) as u8,
+                    (value >> 8) as u8,
+                    value as u8,
+                    (value >> 24) as u8,
+                ]);
             }
             rgba
         };
