@@ -1,4 +1,5 @@
 // Explicit interaction bindings for the native and policy acceptance suites.
+autostart #false
 appearance {
     corner-radius 0
     focus-ring { width 0; }

@@ -5,7 +5,8 @@ use super::{FileSelection, KdlDocument, KdlNode, Settings};
 // Source formatting is metadata, not a change to applied settings.
 impl PartialEq for Settings {
     fn eq(&self, other: &Self) -> bool {
-        self.startup == other.startup
+        self.autostart == other.autostart
+            && self.startup == other.startup
             && self.outputs == other.outputs
             && self.animations == other.animations
             && self.appearance == other.appearance

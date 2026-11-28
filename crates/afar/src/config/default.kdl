@@ -1,3 +1,4 @@
+autostart #true
 animations {
     enabled #true
     speed 1.0

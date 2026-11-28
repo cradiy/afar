@@ -125,6 +125,7 @@ pub(crate) struct Padding {
 #[derive(Debug, Clone)]
 pub(crate) struct Settings {
     source: std::sync::Arc<str>,
+    pub autostart: bool,
     pub startup: std::sync::Arc<[std::sync::Arc<[String]>]>,
     pub outputs: BTreeMap<String, ConfiguredOutput>,
     pub animations: Animations,
@@ -319,6 +320,7 @@ impl Settings {
             .unwrap();
         let mut settings = Self {
             source: DEFAULT.into(),
+            autostart: reader.boolean(document.get("autostart").unwrap()).unwrap(),
             startup: Default::default(),
             outputs: BTreeMap::new(),
             animations: reader
@@ -443,6 +445,10 @@ impl Settings {
             }
             if !sections.insert(node.name().value()) {
                 return reader.fail(node, "duplicate setting or section");
+            }
+            if node.name().value() == "autostart" {
+                self.autostart = reader.boolean(node)?;
+                continue;
             }
             reader.shape(node, 0, &[], true)?;
             let children = reader.children(node)?;

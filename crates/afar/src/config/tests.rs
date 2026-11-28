@@ -202,7 +202,17 @@ spawn-at-startup "input-method" ""
         ["panel", "argument with spaces", "$HOME"]
     );
     assert_eq!(&*settings.startup[1], ["input-method", ""]);
+    assert!(Settings::defaults().autostart);
+    let disabled = Settings::parse(Path::new("autostart.kdl"), "autostart #false").unwrap();
+    assert!(!disabled.autostart);
+    let enabled = Settings::parse(Path::new("autostart.kdl"), "autostart #true").unwrap();
+    assert!(enabled.autostart);
     for source in [
+        "autostart",
+        "autostart 1",
+        "autostart #true extra=#false",
+        "autostart #true {}",
+        "autostart #true\nautostart #false",
         "spawn-at-startup",
         "spawn-at-startup \"\"",
         "spawn-at-startup 123",

@@ -157,7 +157,12 @@ pub(super) fn run(
     server.enable_pointer_warp();
     server.enable_session_lock();
     server.enable_output_power();
-    let startup = settings.startup.to_vec();
+    let mut startup = settings.startup.to_vec();
+    if settings.autostart {
+        let entries = crate::autostart::discover();
+        log::info!("Discovered {} XDG autostart application(s)", entries.len());
+        startup.extend(entries);
+    }
     let policy = DesktopPolicy::new(&mut server, settings)?;
     let bindings = VtBindings::new(server.physical_keyboard_keymap())?;
     let repeat_fd = policy.repeat_fd().try_clone_to_owned()?;

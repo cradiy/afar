@@ -297,7 +297,7 @@ pub(super) fn run(automatic: bool) {
     } else {
         ("drm-226-0-Virtual-2", "drm-226-0-Virtual-1", "o1")
     };
-    let desktop = "animations { enabled #false; }\nlayout { default \"floating\"; }";
+    let desktop = "autostart #false\nanimations { enabled #false; }\nlayout { default \"floating\"; }";
     std::fs::write(
         &config,
         format!("{desktop}\noutput {first:?} {{ scale 1.5; }}\noutput {second:?} {{ scale 2; }}\n"),

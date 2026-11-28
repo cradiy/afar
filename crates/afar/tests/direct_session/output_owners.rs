@@ -29,7 +29,7 @@ pub(super) fn run() {
     let control_socket = directory.path().join("control.sock");
     let log = directory.path().join("afar.log");
     let config = directory.path().join("config.kdl");
-    std::fs::write(&config, "layout { default \"floating\"; }\n").unwrap();
+    std::fs::write(&config, "autostart #false\nlayout { default \"floating\"; }\n").unwrap();
     let listener = UnixListener::bind(&seat_socket).unwrap();
     let broker = thread::spawn(move || broker(listener, Arc::new(AtomicUsize::new(0))));
     let mut child = ChildGuard(

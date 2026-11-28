@@ -2,6 +2,7 @@ use std::{io, path::PathBuf, process::ExitCode};
 
 use clap::Parser;
 
+mod autostart;
 mod commands;
 mod config;
 mod control;
