@@ -470,6 +470,11 @@ impl DesktopPolicy {
                             || self.settings.borrow().layout.selected
                                 == crate::config::LayoutKind::Floating)
                 });
+                let open_floating = initial.and_then(|rule| rule.open_floating);
+                let fixed_size_float = window.location().is_none()
+                    && window.parent().is_none()
+                    && open_floating != Some(false)
+                    && window.size_constraints().is_fixed_size();
                 if let Some(placement) = saved {
                     let mut geometry = placement.geometry(bounds);
                     geometry.size = window.size_constraints().constrain(geometry.size);
@@ -489,8 +494,12 @@ impl DesktopPolicy {
                             size: Some(geometry.size),
                         }
                     });
-                } else if let Some(rule) = initial.filter(|rule| rule.open_floating == Some(true)) {
-                    let geometry = control::floating_geometry(window, bounds, rule.floating_size);
+                } else if open_floating == Some(true) || fixed_size_float {
+                    let geometry = control::floating_geometry(
+                        window,
+                        bounds,
+                        initial.and_then(|rule| rule.floating_size),
+                    );
                     staged.insert(
                         window.id(),
                         window.location_for_placement(geometry.loc).unwrap(),

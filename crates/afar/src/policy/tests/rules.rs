@@ -534,3 +534,111 @@ window-rules {
         afar_core::wayland::EffectiveDecoration::ClientSide
     );
 }
+
+#[test]
+fn fixed_size_toplevel_opens_floating_drags_freely_and_respects_rules() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(
+        &mut server,
+        settings(
+            r#"
+layout {
+    default "scrolling"
+}
+window-rules {
+    rule app-id="test.fixed.tile" {
+        open-floating #false
+    }
+}
+"#,
+        ),
+    )
+    .unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let _pointer = client
+        .probe
+        .seat
+        .as_ref()
+        .unwrap()
+        .get_pointer(&client.queue.handle(), ());
+
+    let fixed = client.window_with(&mut server, (480, 270), |top| {
+        top.set_app_id("test.fixed.default".into());
+        top.set_min_size(480, 270);
+        top.set_max_size(480, 270);
+    });
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &mut policy, &[&fixed]);
+
+    let window = server.window(&fixed.id).unwrap();
+    assert!(window.has_floating_override());
+    assert!(window.tiled_geometry().is_none());
+    assert_eq!(window.geometry().unwrap().size, (480, 270).into());
+    assert_eq!(window.location(), Some((260, 165).into()));
+    let states = &client.probe.toplevel_states[&fixed.top.id().protocol_id()];
+    for tiled in [
+        xdg_toplevel::State::TiledLeft,
+        xdg_toplevel::State::TiledRight,
+        xdg_toplevel::State::TiledTop,
+        xdg_toplevel::State::TiledBottom,
+    ] {
+        assert!(!states.contains(&(tiled as u32)));
+    }
+
+    // Interactive xdg_toplevel.move must drag freely and keep the dropped position.
+    server.pointer_motion((300., 200.).into(), InputTime::now());
+    server.pointer_button(0x110, ButtonState::Pressed, InputTime::now());
+    client.sync(&mut server);
+    fixed.top._move(
+        client.probe.seat.as_ref().unwrap(),
+        client.probe.button_serial.unwrap(),
+    );
+    client.sync(&mut server);
+    assert!(server.pointer_grabbed());
+    server.pointer_motion((360., 160.).into(), InputTime::now());
+    server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+
+    let window = server.window(&fixed.id).unwrap();
+    assert!(window.has_floating_override());
+    assert!(window.tiled_geometry().is_none());
+    assert_eq!(window.location(), Some((320, 125).into()));
+
+    // Manual tiling remains allowed and must not be re-floated on later reconciles.
+    command(
+        &mut policy,
+        &mut server,
+        &fixed,
+        afar_control::Action::SetFloating { floating: false },
+    );
+    settle(&mut client, &mut server, &mut policy, &[&fixed]);
+    policy.reconcile_windows(&mut server, true);
+    let window = server.window(&fixed.id).unwrap();
+    assert!(!window.has_floating_override());
+    assert!(window.tiled_geometry().is_some());
+
+    // Explicit `open-floating #false` and ordinary resizable windows still open tiled.
+    let fixed_tiled = client.window_with(&mut server, (480, 270), |top| {
+        top.set_app_id("test.fixed.tile".into());
+        top.set_min_size(480, 270);
+        top.set_max_size(480, 270);
+    });
+    let resizable = client.window_with(&mut server, (320, 200), |top| {
+        top.set_app_id("test.resizable".into());
+        top.set_min_size(320, 200);
+    });
+    policy.reconcile_windows(&mut server, true);
+    settle(
+        &mut client,
+        &mut server,
+        &mut policy,
+        &[&fixed, &fixed_tiled, &resizable],
+    );
+
+    assert!(!server.window(&fixed_tiled.id).unwrap().has_floating_override());
+    assert!(server.window(&fixed_tiled.id).unwrap().tiled_geometry().is_some());
+    assert!(!server.window(&resizable.id).unwrap().has_floating_override());
+    assert!(server.window(&resizable.id).unwrap().tiled_geometry().is_some());
+}

@@ -86,6 +86,25 @@ impl WindowSizeConstraints {
         out
     }
 
+    /// Returns true when both content axes are locked to a positive fixed size.
+    pub fn is_fixed_size(self) -> bool {
+        match self.inner {
+            Constraints::Native { minimum, maximum } => {
+                minimum.w > 0
+                    && minimum.w == maximum.w
+                    && minimum.h > 0
+                    && minimum.h == maximum.h
+            }
+            Constraints::X11(hints) => {
+                matches!(
+                    (hints.min_size, hints.max_size),
+                    (Some((min_w, min_h)), Some((max_w, max_h)))
+                        if min_w > 0 && min_w == max_w && min_h > 0 && min_h == max_h
+                )
+            }
+        }
+    }
+
     /// Resolves a requested content size to positive content dimensions.
     /// Native zero limits are unbounded; X11 retains increment, base and aspect rules.
     pub fn constrain_content(self, requested: Size<i32, Logical>) -> Size<i32, Logical> {
@@ -248,4 +267,63 @@ fn constrain_x11(hints: &WmSizeHints, requested: Size<i32, Logical>) -> Size<i32
         }
     }
     (unconstrained.0 as i32, unconstrained.1 as i32).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn native(minimum: (i32, i32), maximum: (i32, i32)) -> WindowSizeConstraints {
+        WindowSizeConstraints {
+            inner: Constraints::Native {
+                minimum: minimum.into(),
+                maximum: maximum.into(),
+            },
+            titlebar_height: 0,
+        }
+    }
+
+    #[test]
+    fn is_fixed_size_detects_positive_equal_native_and_x11_bounds() {
+        assert!(native((480, 270), (480, 270)).is_fixed_size());
+        assert!(!native((0, 0), (0, 0)).is_fixed_size());
+        assert!(!native((480, 270), (0, 0)).is_fixed_size());
+        assert!(!native((480, 270), (480, 0)).is_fixed_size());
+        assert!(!native((480, 270), (640, 270)).is_fixed_size());
+
+        let x11_fixed = WmSizeHints {
+            min_size: Some((320, 180)),
+            max_size: Some((320, 180)),
+            ..Default::default()
+        };
+        assert!(WindowSizeConstraints::for_x11_hints_test(x11_fixed, 0).is_fixed_size());
+
+        let x11_unbounded_max = WmSizeHints {
+            min_size: Some((320, 180)),
+            max_size: None,
+            ..Default::default()
+        };
+        assert!(!WindowSizeConstraints::for_x11_hints_test(x11_unbounded_max, 0).is_fixed_size());
+
+        let x11_zero = WmSizeHints {
+            min_size: Some((0, 180)),
+            max_size: Some((0, 180)),
+            ..Default::default()
+        };
+        assert!(!WindowSizeConstraints::for_x11_hints_test(x11_zero, 0).is_fixed_size());
+
+        let x11_base_only = WmSizeHints {
+            base_size: Some((320, 180)),
+            max_size: Some((320, 180)),
+            ..Default::default()
+        };
+        assert!(!WindowSizeConstraints::for_x11_hints_test(x11_base_only, 0).is_fixed_size());
+
+        let x11_range = WmSizeHints {
+            min_size: Some((320, 180)),
+            max_size: Some((640, 180)),
+            ..Default::default()
+        };
+        assert!(!WindowSizeConstraints::for_x11_hints_test(x11_range, 0).is_fixed_size());
+    }
 }
