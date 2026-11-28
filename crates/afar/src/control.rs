@@ -1,14 +1,21 @@
 use std::{
     io,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use afar_control::{
     ACTIONS, Backend, Endpoint, Failure, Hello, Invocation, Publisher, Reply, Request, Responder,
     Source, Value, json,
 };
-use afar_core::wayland::{OperationOutcome, WaylandServer, Window, WindowMode};
-use calloop::{LoopHandle, RegistrationToken};
+use afar_core::wayland::{
+    AgentScreenshot, OperationOutcome, SpaceId, WaylandServer, Window, WindowMode,
+};
+use calloop::{
+    LoopHandle, RegistrationToken,
+    timer::{TimeoutAction, Timer},
+};
+use smithay::backend::input::InputTime;
 
 use crate::{config::reload::ReloadSource, policy::DesktopPolicy};
 
@@ -89,7 +96,14 @@ pub(crate) enum Processed {
         socket: PathBuf,
         argv: std::sync::Arc<[String]>,
     },
+    AgentScreenshot(AgentScreenshotRequest),
     Quit,
+}
+
+pub(crate) struct AgentScreenshotRequest {
+    pub space: SpaceId,
+    pub path: PathBuf,
+    pub advance_frame: bool,
 }
 
 pub(crate) enum Response {
@@ -99,7 +113,132 @@ pub(crate) enum Response {
         socket: PathBuf,
         argv: std::sync::Arc<[String]>,
     },
+    AgentScreenshot(AgentScreenshotRequest),
     Quit(Value),
+}
+
+struct PendingAgentScreenshot {
+    id: u64,
+    space: SpaceId,
+    path: PathBuf,
+    before_generation: u64,
+    responder: Responder,
+    timer: RegistrationToken,
+}
+
+#[derive(Default)]
+pub(crate) struct AgentScreenshotQueue {
+    next_id: u64,
+    pending: Vec<PendingAgentScreenshot>,
+    frame_timer: Option<RegistrationToken>,
+}
+
+impl AgentScreenshotQueue {
+    pub(crate) fn request<S: 'static>(
+        &mut self,
+        handle: &LoopHandle<'static, S>,
+        server: &mut WaylandServer,
+        shot: AgentScreenshotRequest,
+        responder: Responder,
+        mut capture: impl FnMut(&mut WaylandServer, SpaceId, &Path, bool) -> Reply,
+        on_timeout: impl Fn(&mut S, u64) + 'static,
+    ) -> io::Result<()> {
+        const SETTLE_TIMEOUT: Duration = Duration::from_millis(150);
+        const MAX_PENDING_SCREENSHOTS: usize = 16;
+        let AgentScreenshotRequest {
+            space,
+            path,
+            advance_frame,
+        } = shot;
+        if !server.agent_space_needs_frame_settle(space, Instant::now(), advance_frame)
+            || self.pending.len() >= MAX_PENDING_SCREENSHOTS
+        {
+            return responder.respond(capture(server, space, &path, advance_frame));
+        }
+        server.send_agent_space_frame_callbacks(
+            space,
+            Duration::from_micros(InputTime::now().micros()),
+        );
+        let _ = server.flush();
+        let before_generation = server.agent_space_commit_generation(space).unwrap_or(0);
+        self.next_id = self.next_id.wrapping_add(1);
+        let id = self.next_id;
+        let timer = handle
+            .insert_source(Timer::from_duration(SETTLE_TIMEOUT), move |_, _, state| {
+                on_timeout(state, id);
+                TimeoutAction::Drop
+            })
+            .map_err(|error| error.error)?;
+        self.pending.push(PendingAgentScreenshot {
+            id,
+            space,
+            path,
+            before_generation,
+            responder,
+            timer,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn complete_timeout(
+        &mut self,
+        id: u64,
+        server: &mut WaylandServer,
+        mut capture: impl FnMut(&mut WaylandServer, SpaceId, &Path, bool) -> Reply,
+    ) -> io::Result<()> {
+        let Some(index) = self.pending.iter().position(|entry| entry.id == id) else {
+            return Ok(());
+        };
+        let entry = self.pending.remove(index);
+        let reply = capture(server, entry.space, &entry.path, false);
+        entry.responder.respond(reply)
+    }
+
+    pub(crate) fn pace<S: 'static>(
+        &mut self,
+        handle: &LoopHandle<'static, S>,
+        server: &mut WaylandServer,
+        mut capture: impl FnMut(&mut WaylandServer, SpaceId, &Path, bool) -> Reply,
+        on_pace: impl Fn(&mut S) + 'static,
+    ) -> io::Result<()> {
+        if let Some(token) = self.frame_timer.take() {
+            handle.remove(token);
+        }
+        if let Some(delay) = server.pace_agent_space_frame_callbacks(Instant::now()) {
+            let token = handle
+                .insert_source(Timer::from_duration(delay), move |_, _, state| {
+                    on_pace(state);
+                    TimeoutAction::Drop
+                })
+                .map_err(|error| error.error)?;
+            self.frame_timer = Some(token);
+        }
+        let mut index = 0;
+        while index < self.pending.len() {
+            let ready = match server.agent_space_commit_generation(self.pending[index].space) {
+                None => true,
+                Some(generation) => generation != self.pending[index].before_generation,
+            };
+            if ready {
+                let entry = self.pending.remove(index);
+                handle.remove(entry.timer);
+                let reply = capture(server, entry.space, &entry.path, false);
+                entry.responder.respond(reply)?;
+            } else {
+                index += 1;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn close<S>(&mut self, handle: &LoopHandle<'static, S>) {
+        if let Some(token) = self.frame_timer.take() {
+            handle.remove(token);
+        }
+        for entry in self.pending.drain(..) {
+            handle.remove(entry.timer);
+        }
+    }
 }
 
 struct ConfigurationCandidate {
@@ -1023,7 +1162,12 @@ fn handle_agent_request(
             };
         }
         "agent.input" => agent_input(server, &request),
-        "agent.screenshot" => agent_screenshot(server, &request),
+        "agent.screenshot" => {
+            return match agent_screenshot_params(server, &request) {
+                Ok(shot) => Processed::AgentScreenshot(shot),
+                Err(error) => Processed::Agent(Err(error)),
+            };
+        }
         "agent.view" => agent_view(server, &request),
         _ => Err(Failure::new("unknown_method", "Unknown control method")),
     };
@@ -1494,7 +1638,10 @@ fn parse_named_evdev_key(raw: &str) -> Result<u32, Failure> {
     Ok(code)
 }
 
-fn agent_screenshot(server: &mut WaylandServer, request: &Request) -> Reply {
+fn agent_screenshot_params(
+    server: &WaylandServer,
+    request: &Request,
+) -> Result<AgentScreenshotRequest, Failure> {
     let invalid = |msg: &str| Failure::new("invalid_params", msg);
     for key in request.params.keys() {
         if !matches!(key.as_str(), "space" | "path" | "advance_frame") {
@@ -1514,12 +1661,29 @@ fn agent_screenshot(server: &mut WaylandServer, request: &Request) -> Reply {
             .as_bool()
             .ok_or_else(|| invalid("advance_frame must be boolean"))?,
     };
-    let shot = server
-        .capture_agent_space_png(space, Path::new(path_str), advance_frame)
-        .map_err(|error| Failure::new("internal_error", format!("Screenshot failed: {error}")))?;
+    Ok(AgentScreenshotRequest {
+        space,
+        path: PathBuf::from(path_str),
+        advance_frame,
+    })
+}
+
+pub(crate) fn agent_screenshot_reply(
+    space: SpaceId,
+    path: &Path,
+    result: io::Result<AgentScreenshot>,
+) -> Reply {
+    let shot = result.map_err(|error| {
+        let code = match error.kind() {
+            io::ErrorKind::NotFound => "not_found",
+            io::ErrorKind::InvalidInput => "invalid_params",
+            _ => "internal_error",
+        };
+        Failure::new(code, format!("Screenshot failed: {error}"))
+    })?;
     Ok(json!({
         "space": space_handle(space),
-        "path": path_str,
+        "path": path.to_string_lossy(),
         "width": shot.width,
         "height": shot.height,
         "bytes": shot.bytes,

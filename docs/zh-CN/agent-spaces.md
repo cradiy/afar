@@ -236,6 +236,11 @@ Agent Space 控制接口集成于既有按行分隔 JSON 的 `afar-control` 协�
 | `path` | string | 是 | 输出 PNG 的非空路径（不可含 NUL） |
 | `advance_frame` | boolean | 否 | 渲染前先向该空间推送挂起的 frame 回调（默认 `false`） |
 
+渲染与帧回调行为：
+
+- 当会话挂载有 GPU 渲染器时（嵌套 GLES 或已连接的 DRM/GBM 会话），`agent.screenshot` 会先同步待导入的 DMA-BUF（含多平面缓冲区）并在 GPU 上完成离屏合成后回读编码为 PNG；仅在无可用 GPU 设备时回退到 Pixman 渲染器。
+- 带有未决 frame callback 的 Agent Space 会按 60 Hz 虚拟刷新节拍自动持续投递帧回调；若请求时存在挂起回调、`advance_frame` 为 `#true`，或刚向该空间注入过输入尚未收到新帧提交，`agent.screenshot` 会立即推进回调并异步非阻塞等待客户端提交下一帧（超时上限 150 ms）后再渲染截图。
+
 返回结果：`{ "space": "<handle>", "path": "<path>", "width": <i32>, "height": <i32>, "bytes": <usize> }`。
 
 ### 6.5 视图控制（`agent.view`）

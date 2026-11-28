@@ -168,6 +168,35 @@ fn live_discovery_and_endpoint_lifetimes_do_not_overwrite_user_paths() {
     drop(server);
     assert_eq!(fs::read(&explicit).unwrap(), b"replacement");
     assert_eq!(fs::metadata(root.path()).unwrap().mode() & 0o777, 0o755);
+
+    // Direct session directory (where runtime itself holds control.sock) and empty env values resolve cleanly.
+    let direct_session = Endpoint::bind(Some(root.path()), None).unwrap();
+    let direct_dir = direct_session.path().parent().unwrap().to_path_buf();
+    assert_eq!(
+        select_endpoint(
+            None,
+            Some(PathBuf::new()),
+            Some(direct_dir.clone())
+        )
+        .unwrap(),
+        direct_session.path()
+    );
+    drop(direct_session);
+
+    // Unconnectable socket with 0000 permissions reports PermissionDenied instead of NotFound.
+    if rustix::process::geteuid().as_raw() != 0 {
+        let locked = root.path().join(format!("afar-{}", "a".repeat(32)));
+        fs::create_dir(&locked).unwrap();
+        let locked_sock = locked.join("control.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&locked_sock).unwrap();
+        fs::set_permissions(&locked_sock, fs::Permissions::from_mode(0o000)).unwrap();
+        let err = select_endpoint(None, None, Some(root.path().into())).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        fs::set_permissions(&locked_sock, fs::Permissions::from_mode(0o600)).unwrap();
+        drop(_listener);
+        let _ = fs::remove_file(&locked_sock);
+        let _ = fs::remove_dir(&locked);
+    }
 }
 
 #[test]

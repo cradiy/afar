@@ -1064,3 +1064,71 @@ fn agent_space_text_input_key_combo_and_pointer_scroll_stay_isolated_from_deskto
     assert!(pointer::take(&d_ptr_events).is_empty());
     drop((d_kbd, d_ptr, a_kbd, a_ptr));
 }
+
+#[test]
+fn agent_space_frame_pacing_and_commit_settle_track_callbacks_and_input() {
+    let mut server = setup_server();
+    let agent = server.create_agent_space_with_output("agent-pace", (200, 120).into(), 1.0);
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("agent-pace.sock");
+    server.bind_agent_space_socket(agent, sock.clone()).unwrap();
+
+    let mut client = connect_agent_socket(&mut server, &sock);
+    let win = Native::new(&client);
+    let buf = solid(&client, (100, 60), 0xff112233);
+    win.map(&mut client, &mut server, &buf);
+    let id = win.id(&server, &client);
+    assert!(server.place_window(&id, (10, 10).into()));
+    assert!(server.agent_space_focus_window(agent, Some(&id)));
+    client.sync(&mut server);
+
+    let t0 = std::time::Instant::now();
+    assert_eq!(server.pace_agent_space_frame_callbacks(t0), None);
+    assert!(!server.agent_space_needs_frame_settle(agent, t0, false));
+    assert!(server.agent_space_needs_frame_settle(agent, t0, true));
+
+    // Pending frame callback is delivered on the first pace tick and throttled within 16ms.
+    let done1 = Arc::new(AtomicBool::new(false));
+    win.surface.frame(&client.queue.handle(), done1.clone());
+    win.surface.commit();
+    client.sync(&mut server);
+    assert!(server.agent_space_needs_frame_settle(agent, t0, false));
+    assert_eq!(server.pace_agent_space_frame_callbacks(t0), None);
+    client.sync(&mut server);
+    assert!(done1.load(Ordering::Relaxed));
+
+    let done2 = Arc::new(AtomicBool::new(false));
+    win.surface.frame(&client.queue.handle(), done2.clone());
+    win.surface.commit();
+    client.sync(&mut server);
+    let remaining = server
+        .pace_agent_space_frame_callbacks(t0 + Duration::from_millis(5))
+        .expect("second callback within 16ms schedules a virtual refresh timer");
+    assert!(remaining <= Duration::from_millis(12));
+    client.sync(&mut server);
+    assert!(!done2.load(Ordering::Relaxed));
+
+    assert_eq!(
+        server.pace_agent_space_frame_callbacks(t0 + Duration::from_millis(17)),
+        None
+    );
+    client.sync(&mut server);
+    assert!(done2.load(Ordering::Relaxed));
+
+    // Input sets frame settle until the client commits a new surface buffer.
+    let gen_before = server.agent_space_commit_generation(agent).unwrap();
+    assert!(server.agent_space_keyboard_key(
+        agent,
+        Keycode::new(30 + 8),
+        KeyState::Pressed,
+        InputTime::from_millis(10),
+    ));
+    let after_input = std::time::Instant::now();
+    assert!(server.agent_space_needs_frame_settle(agent, after_input, false));
+    let next_buf = solid(&client, (100, 60), 0xff445566);
+    win.surface.attach(Some(&next_buf.proxy), 0, 0);
+    win.surface.commit();
+    client.sync(&mut server);
+    assert!(server.agent_space_commit_generation(agent).unwrap() > gen_before);
+    assert!(!server.agent_space_needs_frame_settle(agent, std::time::Instant::now(), false));
+}

@@ -11,7 +11,9 @@ use smithay::{
         allocator::Fourcc,
         input::{Axis, AxisSource, ButtonState, InputTime, KeyState},
         renderer::{
-            Bind, Color32F, ExportMem, Offscreen, element::Id, pixman::PixmanRenderer,
+            Bind, Color32F, ExportMem, Offscreen, TextureMapping, element::Id,
+            gles::{GlesRenderer, GlesTexture},
+            pixman::PixmanRenderer,
             utils::CommitCounter,
         },
     },
@@ -107,6 +109,10 @@ pub(super) struct AgentRuntime {
     pub(super) lifetime: AgentSpaceLifetime,
     pub(super) idle_timeout_secs: Option<u64>,
     pub(super) last_activity: Instant,
+    pub(super) last_frame_callback: Option<Instant>,
+    pub(super) commit_generation: u64,
+    pub(super) last_input_at: Option<Instant>,
+    pub(super) last_input_commit_generation: u64,
 }
 
 pub(super) struct AgentSpaces {
@@ -141,6 +147,18 @@ impl AgentSpaces {
     pub(super) fn touch(&mut self, space: SpaceId) {
         if let Some(runtime) = self.runtimes.get_mut(&space) {
             runtime.last_activity = Instant::now();
+        }
+        if self.view.is_some_and(|view| view.space == space) {
+            self.view_revision.increment();
+        }
+    }
+
+    pub(super) fn note_input(&mut self, space: SpaceId) {
+        let now = Instant::now();
+        if let Some(runtime) = self.runtimes.get_mut(&space) {
+            runtime.last_activity = now;
+            runtime.last_input_at = Some(now);
+            runtime.last_input_commit_generation = runtime.commit_generation;
         }
         if self.view.is_some_and(|view| view.space == space) {
             self.view_revision.increment();
@@ -270,6 +288,10 @@ impl AgentSpaces {
                 lifetime: AgentSpaceLifetime::Manual,
                 idle_timeout_secs: None,
                 last_activity: Instant::now(),
+                last_frame_callback: None,
+                commit_generation: 0,
+                last_input_at: None,
+                last_input_commit_generation: 0,
             },
         );
     }
@@ -358,9 +380,27 @@ impl State {
         keyboard.input(self, key, state, serial, time, |_, _, _| {
             FilterResult::<()>::Forward
         });
-        self.agent_spaces.touch(space);
+        self.agent_spaces.note_input(space);
         self.output_update = true;
         true
+    }
+
+    pub(super) fn note_agent_space_commit(&mut self, surface: &super::WlSurface) {
+        if self.agent_spaces.runtimes.is_empty() {
+            return;
+        }
+        let Some(space) = self
+            .surface_owner(surface)
+            .and_then(|owner| owner.window().cloned())
+            .and_then(|id| self.windows.get(&id.surface))
+            .filter(|window| window.mapped)
+            .map(|window| window.space)
+        else {
+            return;
+        };
+        if let Some(runtime) = self.agent_spaces.runtimes.get_mut(&space) {
+            runtime.commit_generation = runtime.commit_generation.wrapping_add(1);
+        }
     }
 }
 
@@ -904,7 +944,7 @@ impl WaylandServer {
             },
         );
         pointer.frame(&mut self.state);
-        self.state.agent_spaces.touch(space);
+        self.state.agent_spaces.note_input(space);
         true
     }
 
@@ -948,7 +988,7 @@ impl WaylandServer {
             },
         );
         pointer.frame(&mut self.state);
-        self.state.agent_spaces.touch(space);
+        self.state.agent_spaces.note_input(space);
         if self
             .state
             .agent_spaces
@@ -974,7 +1014,7 @@ impl WaylandServer {
         let pointer = runtime.pointer.clone();
         pointer.axis(&mut self.state, frame);
         pointer.frame(&mut self.state);
-        self.state.agent_spaces.touch(space);
+        self.state.agent_spaces.note_input(space);
         if self
             .state
             .agent_spaces
@@ -1029,6 +1069,41 @@ impl WaylandServer {
         path: &Path,
         advance_frame: bool,
     ) -> Result<AgentScreenshot, io::Error> {
+        let mut renderer = PixmanRenderer::new().map_err(io::Error::other)?;
+        self.capture_agent_space_png_with_renderer(&mut renderer, space, path, advance_frame)
+    }
+
+    pub fn capture_agent_space_png_gles(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        space: SpaceId,
+        path: &Path,
+        advance_frame: bool,
+    ) -> Result<AgentScreenshot, io::Error> {
+        self.prepare_dmabuf_imports(renderer)
+            .map_err(io::Error::other)?;
+        self.capture_agent_space_png_with_renderer::<GlesRenderer, GlesTexture>(
+            renderer,
+            space,
+            path,
+            advance_frame,
+        )
+    }
+
+    fn capture_agent_space_png_with_renderer<R, T>(
+        &mut self,
+        renderer: &mut R,
+        space: SpaceId,
+        path: &Path,
+        advance_frame: bool,
+    ) -> Result<AgentScreenshot, io::Error>
+    where
+        R: AppearanceRenderer + Offscreen<T> + ExportMem + Bind<T>,
+        R::TextureId: Send + Clone + 'static,
+        R::Error: std::error::Error + Send + Sync + 'static,
+        <R as ExportMem>::TextureMapping: TextureMapping,
+        smithay::backend::renderer::damage::Error<R::Error>: std::error::Error + Send + Sync + 'static,
+    {
         if !path.is_absolute() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1044,7 +1119,16 @@ impl WaylandServer {
                 "Target space is not an active agent space",
             ));
         };
-        let mut renderer = PixmanRenderer::new().map_err(io::Error::other)?;
+        if advance_frame {
+            self.send_agent_space_frame_callbacks(
+                space,
+                Duration::from_micros(InputTime::now().micros()),
+            );
+            if let Some(runtime) = self.state.agent_spaces.runtimes.get_mut(&space) {
+                runtime.last_frame_callback = Some(Instant::now());
+            }
+            let _ = self.flush();
+        }
         let buffer_size = (config.size.w, config.size.h).into();
         let mut image = renderer
             .create_buffer(Fourcc::Argb8888, buffer_size)
@@ -1055,13 +1139,13 @@ impl WaylandServer {
             transform: Transform::Normal,
         });
         let elements = self
-            .render_agent_space_elements(&mut renderer, space)
+            .render_agent_space_elements(renderer, space)
             .map_err(io::Error::other)?;
         let rgba = {
             let mut target = renderer.bind(&mut image).map_err(io::Error::other)?;
             let rendered = compositor
                 .render(
-                    &mut renderer,
+                    renderer,
                     &mut target,
                     0,
                     &elements,
@@ -1076,16 +1160,28 @@ impl WaylandServer {
                     Fourcc::Argb8888,
                 )
                 .map_err(io::Error::other)?;
+            let flipped = mapping.flipped();
             let raw = renderer.map_texture(&mapping).map_err(io::Error::other)?;
-            let mut rgba = Vec::with_capacity(raw.len());
-            for &pixel in raw.as_chunks::<4>().0 {
-                let value = u32::from_ne_bytes(pixel);
-                rgba.extend_from_slice(&[
-                    (value >> 16) as u8,
-                    (value >> 8) as u8,
-                    value as u8,
-                    (value >> 24) as u8,
-                ]);
+            let width = config.size.w as usize;
+            let height = config.size.h as usize;
+            let mut rgba = Vec::with_capacity(width * height * 4);
+            let rows: Box<dyn Iterator<Item = usize>> = if flipped {
+                Box::new((0..height).rev())
+            } else {
+                Box::new(0..height)
+            };
+            let pixels = raw.as_chunks::<4>().0;
+            for row in rows {
+                let start = row * width;
+                for &pixel in &pixels[start..start + width] {
+                    let value = u32::from_ne_bytes(pixel);
+                    rgba.extend_from_slice(&[
+                        (value >> 16) as u8,
+                        (value >> 8) as u8,
+                        value as u8,
+                        (value >> 24) as u8,
+                    ]);
+                }
             }
             rgba
         };
@@ -1101,13 +1197,6 @@ impl WaylandServer {
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
         io::Write::write_all(&mut temp, &encoded)?;
         temp.persist(path).map_err(|error| error.error)?;
-        if advance_frame {
-            self.send_agent_space_frame_callbacks(
-                space,
-                Duration::from_micros(InputTime::now().micros()),
-            );
-            let _ = self.flush();
-        }
         self.state.agent_spaces.touch(space);
         Ok(AgentScreenshot {
             width: config.size.w,
@@ -1299,6 +1388,118 @@ impl WaylandServer {
         )
     }
 
+    pub fn agent_space_commit_generation(&self, space: SpaceId) -> Option<u64> {
+        self.state
+            .agent_spaces
+            .runtimes
+            .get(&space)
+            .map(|runtime| runtime.commit_generation)
+    }
+
+    pub fn agent_space_needs_frame_settle(
+        &self,
+        space: SpaceId,
+        now: Instant,
+        advance_frame: bool,
+    ) -> bool {
+        let Some(runtime) = self.state.agent_spaces.runtimes.get(&space) else {
+            return false;
+        };
+        let has_windows = self
+            .state
+            .windows
+            .values()
+            .any(|window| window.mapped && !window.is_minimized() && window.space == space);
+        if !has_windows {
+            return false;
+        }
+        advance_frame
+            || self.agent_space_has_pending_frame_callbacks(space)
+            || (runtime
+                .last_input_at
+                .is_some_and(|at| now.saturating_duration_since(at) <= Duration::from_millis(250))
+                && runtime.commit_generation == runtime.last_input_commit_generation)
+    }
+
+    pub fn pace_agent_space_frame_callbacks(&mut self, now: Instant) -> Option<Duration> {
+        const AGENT_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
+        let spaces: Vec<_> = self.state.agent_spaces.runtimes.keys().copied().collect();
+        let mut flushed = false;
+        let mut next_delay: Option<Duration> = None;
+        for space in spaces {
+            if !self.agent_space_has_pending_frame_callbacks(space) {
+                continue;
+            }
+            let elapsed = self
+                .state
+                .agent_spaces
+                .runtimes
+                .get(&space)
+                .and_then(|runtime| runtime.last_frame_callback)
+                .map(|last| now.saturating_duration_since(last));
+            if elapsed.is_none_or(|elapsed| elapsed >= AGENT_FRAME_INTERVAL) {
+                if self.send_agent_space_frame_callbacks(
+                    space,
+                    Duration::from_micros(InputTime::now().micros()),
+                ) > 0
+                {
+                    flushed = true;
+                }
+                if let Some(runtime) = self.state.agent_spaces.runtimes.get_mut(&space) {
+                    runtime.last_frame_callback = Some(now);
+                }
+            } else if let Some(elapsed) = elapsed {
+                let remaining = AGENT_FRAME_INTERVAL.saturating_sub(elapsed);
+                next_delay = Some(next_delay.map_or(remaining, |cur| cur.min(remaining)));
+            }
+        }
+        if flushed {
+            let _ = self.flush();
+        }
+        next_delay
+    }
+
+    fn agent_space_has_pending_frame_callbacks(&self, space: SpaceId) -> bool {
+        let pending = std::cell::Cell::new(false);
+        let surfaces: Vec<_> = self
+            .state
+            .windows
+            .values()
+            .filter(|window| window.mapped && !window.is_minimized() && window.space == space)
+            .map(|window| window.surface().clone())
+            .collect();
+        for root in surfaces {
+            with_surface_tree_downward(
+                &root,
+                (),
+                |_, _, _| {
+                    if pending.get() {
+                        TraversalAction::SkipChildren
+                    } else {
+                        TraversalAction::DoChildren(())
+                    }
+                },
+                |_, states, _| {
+                    if !pending.get()
+                        && !states
+                            .cached_state
+                            .get::<SurfaceAttributes>()
+                            .current()
+                            .frame_callbacks
+                            .is_empty()
+                    {
+                        pending.set(true);
+                    }
+                },
+                |_, _, _| !pending.get(),
+            );
+            if pending.get() {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn send_agent_space_frame_callbacks(&mut self, space: SpaceId, time: Duration) -> usize {
         let mut sent = 0;
         let millis = time.as_millis() as u32;
@@ -1354,7 +1555,7 @@ impl WaylandServer {
         });
         if committed {
             text_input.done(false);
-            self.state.agent_spaces.touch(space);
+            self.state.agent_spaces.note_input(space);
             if self
                 .state
                 .agent_spaces

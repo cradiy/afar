@@ -4,7 +4,7 @@ use std::{
     process::ExitCode,
 };
 
-use afar_control::{Action, Client, Invocation, select_endpoint};
+use afar_control::{Action, Client, Invocation, default_runtime_dir, select_endpoint};
 use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
@@ -259,8 +259,10 @@ fn main() -> ExitCode {
 fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     let path = select_endpoint(
         arguments.socket,
-        std::env::var_os("AFAR_CONTROL_SOCKET").map(Into::into),
-        std::env::var_os("XDG_RUNTIME_DIR").map(Into::into),
+        std::env::var_os("AFAR_CONTROL_SOCKET")
+            .filter(|value| !value.is_empty())
+            .map(Into::into),
+        default_runtime_dir(),
     )?;
     let mut client = Client::connect(&path)?;
     match arguments.command {

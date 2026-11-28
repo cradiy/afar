@@ -108,6 +108,7 @@ struct Session {
     closing: bool,
     control_token: Option<RegistrationToken>,
     observations: crate::control::Observations,
+    agent_screenshots: crate::control::AgentScreenshotQueue,
     failure: Option<Box<dyn std::error::Error>>,
 }
 
@@ -209,6 +210,7 @@ pub(super) fn run(
             }
         }
         let result = session.update(server, event.placement_update, event.output_update);
+        session.pace_agent_spaces(server);
         if let Err(error) = result {
             session.fail(error);
         }
@@ -286,6 +288,7 @@ pub(super) fn run(
         closing: false,
         control_token: Some(control_token),
         observations,
+        agent_screenshots: crate::control::AgentScreenshotQueue::default(),
         failure: None,
     };
     let start = (|| -> Result<()> {
@@ -531,7 +534,13 @@ impl Session {
             return Ok(());
         }
         match self.control_request(request, responder.connection()) {
-            Ok(crate::control::Response::Immediate(value)) => responder.respond(Ok(value)),
+            Ok(crate::control::Response::Immediate(value)) => {
+                responder.respond(Ok(value))?;
+                let wayland = self.wayland.clone();
+                let mut wayland = wayland.as_source_mut();
+                self.pace_agent_spaces(wayland.server_mut());
+                Ok(())
+            }
             Ok(crate::control::Response::Spawn(argv)) => {
                 self.launcher.as_source_mut().request(argv, Some(responder))
             }
@@ -539,12 +548,72 @@ impl Session {
                 .launcher
                 .as_source_mut()
                 .request_isolated(socket, argv, Some(responder)),
+            Ok(crate::control::Response::AgentScreenshot(shot)) => {
+                let wayland = self.wayland.clone();
+                let mut wayland = wayland.as_source_mut();
+                let server = wayland.server_mut();
+                let device = self.device.as_ref();
+                self.agent_screenshots.request(
+                    &self.handle,
+                    server,
+                    shot,
+                    responder,
+                    |server, space, path, advance_frame| {
+                        capture_direct_agent_screenshot(device, server, space, path, advance_frame)
+                    },
+                    |session, id| session.finish_agent_screenshot_timeout(id),
+                )?;
+                self.pace_agent_spaces(server);
+                Ok(())
+            }
             Ok(crate::control::Response::Quit(value)) => {
                 let result = responder.respond(Ok(value));
                 self.close();
                 result
             }
             Err(error) => responder.respond(Err(error)),
+        }
+    }
+
+    fn pace_agent_spaces(&mut self, server: &mut WaylandServer) {
+        if self.closing {
+            return;
+        }
+        let device = self.device.as_ref();
+        if let Err(error) = self.agent_screenshots.pace(
+            &self.handle,
+            server,
+            |server, space, path, advance_frame| {
+                capture_direct_agent_screenshot(device, server, space, path, advance_frame)
+            },
+            |session| {
+                if session.closing {
+                    return;
+                }
+                let wayland = session.wayland.clone();
+                let mut wayland = wayland.as_source_mut();
+                session.pace_agent_spaces(wayland.server_mut());
+            },
+        ) {
+            self.fail(error.into());
+        }
+    }
+
+    fn finish_agent_screenshot_timeout(&mut self, id: u64) {
+        if self.closing {
+            return;
+        }
+        let wayland = self.wayland.clone();
+        let mut wayland = wayland.as_source_mut();
+        let device = self.device.as_ref();
+        if let Err(error) = self.agent_screenshots.complete_timeout(
+            id,
+            wayland.server_mut(),
+            |server, space, path, advance_frame| {
+                capture_direct_agent_screenshot(device, server, space, path, advance_frame)
+            },
+        ) {
+            self.fail(error.into());
         }
     }
 
@@ -581,6 +650,9 @@ impl Session {
             }
             crate::control::Processed::AgentSpawn { socket, argv } => {
                 return Ok(crate::control::Response::AgentSpawn { socket, argv });
+            }
+            crate::control::Processed::AgentScreenshot(shot) => {
+                return Ok(crate::control::Response::AgentScreenshot(shot));
             }
             crate::control::Processed::Quit => {
                 return self
@@ -620,6 +692,7 @@ impl Session {
 
     fn close(&mut self) {
         self.closing = true;
+        self.agent_screenshots.close(&self.handle);
         if let Some(token) = self.control_token.take() {
             self.handle.remove(token);
         }
@@ -744,4 +817,26 @@ impl Session {
         }
         Ok(())
     }
+}
+
+fn capture_direct_agent_screenshot(
+    device: Option<&Device>,
+    server: &mut WaylandServer,
+    space: afar_core::wayland::SpaceId,
+    path: &std::path::Path,
+    advance_frame: bool,
+) -> afar_control::Reply {
+    let result = if let Some(device) = device.filter(|device| device.state == DeviceState::Connected)
+    {
+        let mut graphics = device.graphics.as_source_mut();
+        server.capture_agent_space_png_gles(
+            graphics.device_mut().renderer(),
+            space,
+            path,
+            advance_frame,
+        )
+    } else {
+        server.capture_agent_space_png(space, path, advance_frame)
+    };
+    crate::control::agent_screenshot_reply(space, path, result)
 }

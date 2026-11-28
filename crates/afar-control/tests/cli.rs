@@ -46,9 +46,15 @@ fn cli_discovers_a_running_session_and_explicit_selection_overrides_the_environm
         .env_remove("XDG_RUNTIME_DIR")
         .output()
         .unwrap();
+    let empty_ambient = Command::new(env!("CARGO_BIN_EXE_afar-ctl"))
+        .arg("hello")
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("AFAR_CONTROL_SOCKET", "")
+        .output()
+        .unwrap();
     stop.ping();
     worker.join().unwrap();
-    for output in [discovered, explicit] {
+    for output in [discovered, explicit, empty_ambient] {
         assert!(
             output.status.success(),
             "{}",

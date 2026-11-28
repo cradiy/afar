@@ -154,7 +154,7 @@ layout {
 #### 端点发现与权限
 
 - 正常启动时在 `$XDG_RUNTIME_DIR/afar-<session>/control.sock` 创建套接字（默认目录权限 `0700`，套接字 `0600`），仅接纳内核 `SO_PEERCRED` 有效 UID 相同的本地同用户进程；`--control-socket PATH` 可显式指定绝对路径。
-- 环境变量 `AFAR_CONTROL_SOCKET` 会传递给由合成器启动的服务与客户端；`afar-ctl --socket PATH` 优先于 `AFAR_CONTROL_SOCKET`，均未指定时自动扫描 `$XDG_RUNTIME_DIR` 发现唯一存活会话（存在多个实例时列出并要求显式选择）。
+- 环境变量 `AFAR_CONTROL_SOCKET` 会传递给由合成器启动的服务与客户端；`afar-ctl --socket PATH` 优先于非空的 `AFAR_CONTROL_SOCKET`，均未指定时自动扫描 `$XDG_RUNTIME_DIR`（若未设置则回退到 `/run/user/<uid>`，且支持直接扫描单会话目录中的 `control.sock`）以发现唯一存活会话；存在多个实例时列出并要求显式选择，忽略陈旧失效端点并对无权限连接的套接字返回明确的权限错误。
 
 #### 分帧、信封与错误码
 

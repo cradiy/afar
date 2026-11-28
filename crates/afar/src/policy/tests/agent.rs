@@ -38,6 +38,10 @@ fn call_agent(
             "socket": socket.to_string_lossy(),
             "argv": argv.as_ref(),
         })),
+        Processed::AgentScreenshot(shot) => {
+            let result = server.capture_agent_space_png(shot.space, &shot.path, shot.advance_frame);
+            crate::control::agent_screenshot_reply(shot.space, &shot.path, result)
+        }
         _ => panic!("unexpected agent_request outcome"),
     };
     observations.sync(server, policy, reload).unwrap();

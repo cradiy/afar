@@ -888,6 +888,7 @@ impl CompositorHandler for State {
         self.commit_owner_resize(surface);
         self.observe_committed_geometry(surface);
         self.commit_popup(surface);
+        self.note_agent_space_commit(surface);
         self.refresh_input_popup();
         self.cursor_commit(surface);
         self.drag_icon_commit(surface);

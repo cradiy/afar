@@ -42,24 +42,56 @@ impl fmt::Display for ClientError {
 }
 impl std::error::Error for ClientError {}
 
+pub fn default_runtime_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    let fallback = PathBuf::from(format!("/run/user/{}", geteuid().as_raw()));
+    fallback.is_dir().then_some(fallback)
+}
+
 pub fn select_endpoint(
     explicit: Option<PathBuf>,
     ambient: Option<PathBuf>,
     runtime: Option<PathBuf>,
 ) -> io::Result<PathBuf> {
+    let explicit = explicit.filter(|path| !path.as_os_str().is_empty());
+    let ambient = ambient.filter(|path| !path.as_os_str().is_empty());
+    let runtime = runtime.filter(|path| !path.as_os_str().is_empty());
     if let Some(path) = explicit.or(ambient) {
         return Ok(path);
     }
     let runtime =
         runtime.ok_or_else(|| io::Error::other("XDG_RUNTIME_DIR is required to discover Afar"))?;
     let mut live = Vec::new();
+    let mut denied = Vec::new();
+    let probe = |path: &Path, live: &mut Vec<PathBuf>, denied: &mut Vec<PathBuf>| -> io::Result<()> {
+        match connect(path) {
+            Ok(stream) if socket_peercred(&stream)?.uid == geteuid() => live.push(path.to_path_buf()),
+            Ok(_) => (),
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || error.raw_os_error() == Some(rustix::io::Errno::INPROGRESS.raw_os_error()) =>
+            {
+                live.push(path.to_path_buf())
+            }
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                denied.push(path.to_path_buf())
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    };
     for entry in fs::read_dir(&runtime)? {
         let entry = entry?;
-        match entry.file_type() {
-            Ok(kind) if kind.is_dir() => (),
-            Ok(_) => continue,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
+        let entry_path = entry.path();
+        if !entry_path.is_dir() {
+            continue;
         }
         let name = entry.file_name();
         let Some(session) = name.to_str().and_then(|name| name.strip_prefix("afar-")) else {
@@ -72,23 +104,28 @@ pub fn select_endpoint(
         {
             continue;
         }
-        let path = entry.path().join("control.sock");
-        match connect(&path) {
-            Ok(stream) if socket_peercred(&stream)?.uid == geteuid() => live.push(path),
-            Ok(_) => (),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => live.push(path),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound
-                        | io::ErrorKind::ConnectionRefused
-                        | io::ErrorKind::PermissionDenied
-                ) => {}
-            Err(error) => return Err(error),
+        probe(&entry_path.join("control.sock"), &mut live, &mut denied)?;
+    }
+    if live.is_empty() {
+        let direct = runtime.join("control.sock");
+        if direct.exists() {
+            probe(&direct, &mut live, &mut denied)?;
         }
     }
     live.sort();
+    denied.sort();
     match live.len() {
+        0 if !denied.is_empty() => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Permission denied connecting to Afar control socket(s): {}",
+                denied
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )),
         0 => Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("No running Afar instance under {}", runtime.display()),

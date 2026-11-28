@@ -361,12 +361,16 @@ subsequent `desktop.changed` events form a contiguous stream without gaps.
 - Print `AFAR_CONTROL_SOCKET=<absolute path>` to startup stdout after binding.
   Pass that value to compositor-launched services and applications. Do not modify
   the parent process or the user's global environment.
-- `afar-ctl --socket PATH` takes priority over `AFAR_CONTROL_SOCKET`. When neither
-  is supplied, discover live Afar endpoints under `XDG_RUNTIME_DIR`. Use the sole
-  running instance automatically. If several are running, list their endpoints
-  and request an explicit selection rather than choosing an arbitrary instance.
-  Ignore stale entries during discovery; an explicitly selected endpoint failure
-  is reported rather than selecting a different instance.
+- `afar-ctl --socket PATH` takes priority over `AFAR_CONTROL_SOCKET`. Empty
+  values are ignored, and when neither is supplied, `afar-ctl` discovers live
+  Afar endpoints under `XDG_RUNTIME_DIR` (falling back to `/run/user/<uid>`
+  when `XDG_RUNTIME_DIR` is unset, and also checking `control.sock` directly if
+  the runtime path points to a single session directory). Use the sole running
+  instance automatically. If several are running, list their endpoints and
+  request an explicit selection rather than choosing an arbitrary instance.
+  Ignore stale entries during discovery while reporting permission-denied
+  sockets instead of hiding them as missing; an explicitly selected endpoint
+  failure is reported rather than selecting a different instance.
 
 An admitted same-user process can use ordinary control methods on the unlocked
 desktop without another authorization step. This endpoint is not a sandbox

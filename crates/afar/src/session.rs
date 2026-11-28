@@ -1,4 +1,4 @@
-use std::{io, mem::ManuallyDrop, process::Stdio, time::Duration};
+use std::{io, mem::ManuallyDrop, path::Path, process::Stdio, time::Duration};
 
 use afar_core::{
     backend::{
@@ -55,6 +55,7 @@ struct Session {
     closing: bool,
     control_token: Option<RegistrationToken>,
     observations: crate::control::Observations,
+    agent_screenshots: crate::control::AgentScreenshotQueue,
     host_focused: bool,
     host_cursor: Option<CursorImage>,
     capture_cursor: Option<crate::cursor::NativeCursor>,
@@ -231,6 +232,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
             session.apply_cursor(server);
             session.redraw();
         }
+        session.pace_agent_spaces(server);
         Ok(PostAction::Continue)
     });
     let registration = handle.register_dispatcher(wayland.clone())?;
@@ -343,6 +345,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
         closing: false,
         control_token: Some(control_token),
         observations,
+        agent_screenshots: crate::control::AgentScreenshotQueue::default(),
         host_focused: false,
         host_cursor: None,
         capture_cursor,
@@ -442,7 +445,13 @@ impl Session {
             return Ok(());
         }
         match self.control_request(request, responder.connection()) {
-            Ok(crate::control::Response::Immediate(value)) => responder.respond(Ok(value)),
+            Ok(crate::control::Response::Immediate(value)) => {
+                responder.respond(Ok(value))?;
+                let wayland = self.wayland.clone();
+                let mut wayland = wayland.as_source_mut();
+                self.pace_agent_spaces(wayland.server_mut());
+                Ok(())
+            }
             Ok(crate::control::Response::Spawn(argv)) => {
                 self.launcher.as_source_mut().request(argv, Some(responder))
             }
@@ -450,12 +459,72 @@ impl Session {
                 .launcher
                 .as_source_mut()
                 .request_isolated(socket, argv, Some(responder)),
+            Ok(crate::control::Response::AgentScreenshot(shot)) => {
+                let wayland = self.wayland.clone();
+                let mut wayland = wayland.as_source_mut();
+                let server = wayland.server_mut();
+                let output = &mut self.output;
+                self.agent_screenshots.request(
+                    &self.handle,
+                    server,
+                    shot,
+                    responder,
+                    |server, space, path, advance_frame| {
+                        capture_nested_agent_screenshot(output, server, space, path, advance_frame)
+                    },
+                    |session, id| session.finish_agent_screenshot_timeout(id),
+                )?;
+                self.pace_agent_spaces(server);
+                Ok(())
+            }
             Ok(crate::control::Response::Quit(value)) => {
                 let result = responder.respond(Ok(value));
                 self.close();
                 result
             }
             Err(error) => responder.respond(Err(error)),
+        }
+    }
+
+    fn pace_agent_spaces(&mut self, server: &mut WaylandServer) {
+        if self.closing {
+            return;
+        }
+        let output = &mut self.output;
+        if let Err(error) = self.agent_screenshots.pace(
+            &self.handle,
+            server,
+            |server, space, path, advance_frame| {
+                capture_nested_agent_screenshot(output, server, space, path, advance_frame)
+            },
+            |session| {
+                if session.closing {
+                    return;
+                }
+                let wayland = session.wayland.clone();
+                let mut wayland = wayland.as_source_mut();
+                session.pace_agent_spaces(wayland.server_mut());
+            },
+        ) {
+            self.fail(error.into());
+        }
+    }
+
+    fn finish_agent_screenshot_timeout(&mut self, id: u64) {
+        if self.closing {
+            return;
+        }
+        let wayland = self.wayland.clone();
+        let mut wayland = wayland.as_source_mut();
+        let output = &mut self.output;
+        if let Err(error) = self.agent_screenshots.complete_timeout(
+            id,
+            wayland.server_mut(),
+            |server, space, path, advance_frame| {
+                capture_nested_agent_screenshot(output, server, space, path, advance_frame)
+            },
+        ) {
+            self.fail(error.into());
         }
     }
 
@@ -492,6 +561,9 @@ impl Session {
             }
             crate::control::Processed::AgentSpawn { socket, argv } => {
                 return Ok(crate::control::Response::AgentSpawn { socket, argv });
+            }
+            crate::control::Processed::AgentScreenshot(shot) => {
+                return Ok(crate::control::Response::AgentScreenshot(shot));
             }
             crate::control::Processed::Quit => {
                 return self
@@ -554,6 +626,7 @@ impl Session {
 
     fn close(&mut self) {
         self.closing = true;
+        self.agent_screenshots.close(&self.handle);
         if let Some(timer) = self.capture_cursor_timer.take() {
             self.handle.remove(timer);
         }
@@ -918,4 +991,16 @@ impl Drop for Session {
         }
         self.handle.remove(self.registration);
     }
+}
+
+fn capture_nested_agent_screenshot(
+    output: &mut NestedOutput,
+    server: &mut WaylandServer,
+    space: afar_core::wayland::SpaceId,
+    path: &Path,
+    advance_frame: bool,
+) -> afar_control::Reply {
+    let result =
+        server.capture_agent_space_png_gles(output.renderer(), space, path, advance_frame);
+    crate::control::agent_screenshot_reply(space, path, result)
 }

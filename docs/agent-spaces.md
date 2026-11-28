@@ -319,6 +319,19 @@ Request params:
 | `path` | string | Yes | Non-empty path without NUL where a PNG file is written |
 | `advance_frame` | boolean | No | Sends pending frame callbacks on the space before rendering (default `false`) |
 
+Rendering and frame-pacing behavior:
+
+- When a GPU renderer is attached (both nested GLES and connected DRM/GBM
+  sessions), `agent.screenshot` imports pending DMA-BUFs (including multi-plane
+  buffers) and renders offscreen on the GPU before reading pixels back for PNG
+  encoding. Without an attached GPU device, it falls back to Pixman.
+- Active Agent Spaces automatically pace pending client frame callbacks at a
+  60 Hz virtual refresh cadence so animations and post-input redraws keep
+  advancing between screenshots. When pending callbacks exist, `advance_frame`
+  is `#true`, or input arrived just before the capture, `agent.screenshot`
+  pushes frame callbacks immediately and waits briefly (non-blocking, up to
+  150 ms) for the client's next committed frame before rendering.
+
 Result: `{ "space": "<handle>", "path": "<path>", "width": <i32>, "height": <i32>, "bytes": <usize> }`.
 
 ### 6.5 View Control (`agent.view`)
