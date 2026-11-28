@@ -150,8 +150,9 @@ pub(super) struct SceneOutput {
     pub(super) configuration: OutputConfiguration,
     pub(super) frame_generation: u64,
     trees: HashMap<ObjectId, HashMap<ObjectId, bool>>,
-    dynamic_mode: bool,
+    pub(super) dynamic_mode: bool,
     pub(super) scaling: super::output_scale::Scaling,
+    pub(super) config: super::output_scale::OutputConfigState,
     pub(super) power: super::output_power::OutputPower,
     pub(super) work_area: Rectangle<i32, Logical>,
 }
@@ -369,6 +370,7 @@ impl WaylandServer {
             trees: HashMap::new(),
             dynamic_mode,
             scaling,
+            config: Default::default(),
             power,
             work_area: Rectangle::new(
                 configuration.location,
@@ -402,11 +404,20 @@ impl WaylandServer {
             "output names are unique"
         );
         let was_focused = self.output_identity().as_ref() == Some(identity);
-        let mut scaling = if previous_output.output.name() == description.name {
+        let same_name = previous_output.output.name() == description.name;
+        let mut scaling = if same_name {
             previous_output.scaling
         } else {
             super::output_scale::Scaling::new(configuration.scale)
         };
+        let mut previous_config = if same_name {
+            previous_output.config
+        } else {
+            Default::default()
+        };
+        if previous_config.pending_mode == Some(configuration.mode()) {
+            previous_config.pending_mode = None;
+        }
         scaling.natural = configuration.scale;
         configuration.scale = scaling.value();
         let previous_configuration = previous_output.configuration;
@@ -429,7 +440,9 @@ impl WaylandServer {
         self.state.idle.clear_output_visibility(&retired);
         self.state.forget_lock_output(&retired);
         let identity = current.downgrade();
-        self.state.outputs.get_mut(&identity).unwrap().layout_id = previous.layout_id;
+        let inserted = self.state.outputs.get_mut(&identity).unwrap();
+        inserted.layout_id = previous.layout_id;
+        inserted.config = previous_config;
         for surface in &mut self.state.layers.surfaces {
             if surface.output.as_ref() == Some(&retired) {
                 surface.output = Some(identity.clone());

@@ -461,9 +461,7 @@ impl Observations {
         use crate::config::reload::Event;
         match event {
             Event::Validate(settings) => {
-                *validation = server
-                    .validate_configured_output_scales(&settings.output_scales)
-                    .err();
+                *validation = server.validate_configured_outputs(&settings.outputs).err();
             }
             Event::Requested(candidate) => {
                 self.configuration_requested(candidate, policy, None);
@@ -721,7 +719,7 @@ fn set_output_scale(server: &mut WaylandServer, request: Request) -> Reply {
                 NotFound => "not_found",
                 Locked => "locked",
                 Inactive => "inactive",
-                Invalid | TooLarge => "invalid_params",
+                Invalid | TooLarge | UnsupportedMode | DynamicMode => "invalid_params",
             },
             error.to_string(),
         )

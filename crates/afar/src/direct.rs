@@ -675,7 +675,8 @@ impl Session {
         {
             let mut graphics = graphics.as_source_mut();
             let device = graphics.device_mut();
-            let changed = self.apply_output_change(device, server)?;
+            let mut changed = self.apply_output_change(device, server)?;
+            changed |= self.apply_configured_output_modes(device, server)?;
             if self.apply_output_power(device, server) {
                 self.queue_render();
             }

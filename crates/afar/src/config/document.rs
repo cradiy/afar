@@ -6,7 +6,7 @@ use super::{FileSelection, KdlDocument, KdlNode, Settings};
 impl PartialEq for Settings {
     fn eq(&self, other: &Self) -> bool {
         self.startup == other.startup
-            && self.output_scales == other.output_scales
+            && self.outputs == other.outputs
             && self.animations == other.animations
             && self.appearance == other.appearance
             && self.shadow == other.shadow
@@ -31,19 +31,31 @@ impl Settings {
         }
         let mut document = self.source.parse::<KdlDocument>().expect("validated KDL");
         for (name, scale) in outputs {
-            let mut node = KdlNode::new("output");
-            node.push(name.clone());
-            let mut children = KdlDocument::new();
-            let mut value = KdlNode::new("scale");
-            value.push(scale);
-            children.nodes_mut().push(value);
-            node.set_children(children);
+            let mut scale_node = KdlNode::new("scale");
+            scale_node.push(scale);
             if let Some(existing) = document.nodes_mut().iter_mut().find(|node| {
                 node.name().value() == "output"
                     && node.get(0).and_then(super::KdlValue::as_string) == Some(&name)
             }) {
-                *existing = node;
+                if existing.children().is_none() {
+                    existing.set_children(KdlDocument::new());
+                }
+                let children = existing.children_mut().as_mut().unwrap();
+                if let Some(existing_scale) = children
+                    .nodes_mut()
+                    .iter_mut()
+                    .find(|child| child.name().value() == "scale")
+                {
+                    *existing_scale = scale_node;
+                } else {
+                    children.nodes_mut().push(scale_node);
+                }
             } else {
+                let mut node = KdlNode::new("output");
+                node.push(name);
+                let mut children = KdlDocument::new();
+                children.nodes_mut().push(scale_node);
+                node.set_children(children);
                 document.nodes_mut().push(node);
             }
         }

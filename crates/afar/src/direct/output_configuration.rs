@@ -11,10 +11,77 @@ impl Session {
         let source = self.wayland.clone();
         let mut source = source.as_source_mut();
         let server = source.server_mut();
-        if server.pending_output_change().is_some() {
+        if server.pending_output_change().is_some() || server.has_pending_configured_output_modes()
+        {
             self.update(server, false, false)?;
         }
         Ok(())
+    }
+
+    pub(super) fn apply_configured_output_modes(
+        &mut self,
+        device: &mut DirectDevice,
+        server: &mut WaylandServer,
+    ) -> Result<bool> {
+        let mut changed = false;
+        while let Some((identity, mode)) = server.pending_configured_output_mode() {
+            if !self.seat.is_active() || !device.kms().is_active() || server.session_locked() {
+                break;
+            }
+            let Some(selected) = self
+                .device
+                .as_ref()
+                .filter(|device| device.state == DeviceState::Connected)
+            else {
+                break;
+            };
+            let Some(binding) = selected
+                .outputs
+                .values()
+                .filter_map(|output| output.binding.as_ref())
+                .find(|binding| binding.desktop_enabled && binding.identity == identity)
+            else {
+                server.clear_pending_configured_output_mode(&identity);
+                continue;
+            };
+            let Some(id) = binding.kms.as_ref() else {
+                server.clear_pending_configured_output_mode(&identity);
+                continue;
+            };
+            let snapshot = selected.snapshot.as_ref().unwrap();
+            match device.configure_output_mode(id, snapshot, mode, false) {
+                Ok(()) => {
+                    server.clear_pending_configured_output_mode(&identity);
+                    let current = server
+                        .outputs()
+                        .find_map(|(output, current)| (output == &identity).then_some(current));
+                    if let Some(current) = current {
+                        changed |= server.configure_output(
+                            &identity,
+                            afar_core::wayland::OutputConfiguration {
+                                size: mode.size,
+                                refresh_millihertz: mode.refresh,
+                                ..current
+                            },
+                        );
+                    }
+                    self.queue_render();
+                }
+                Err(DirectDeviceError::Kms(KmsError::FramePending)) => break,
+                Err(error @ DirectDeviceError::ModeRollback(_)) => {
+                    server.clear_pending_configured_output_mode(&identity);
+                    return Err(error.into());
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Cannot apply configured mode on {}: {error}",
+                        binding.description.name
+                    );
+                    server.clear_pending_configured_output_mode(&identity);
+                }
+            }
+        }
+        Ok(changed)
     }
 
     pub(super) fn apply_output_change(

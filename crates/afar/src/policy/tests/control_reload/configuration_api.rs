@@ -46,7 +46,7 @@ fn runtime_configuration_is_readable_without_writing_and_reload_replaces_it() {
     let current = settings(&runtime);
     assert_eq!(current.steps.fine, 7);
     assert_eq!(current.animations.speed(), 0.5);
-    assert_eq!(current.output_scales["afar-nested-0"].value(), 1.25);
+    assert_eq!(current.outputs["afar-nested-0"].scale.unwrap().value(), 1.25);
     assert_eq!(
         current.layout.selected,
         crate::config::LayoutKind::Scrolling
@@ -62,7 +62,10 @@ fn runtime_configuration_is_readable_without_writing_and_reload_replaces_it() {
             .unwrap();
     });
     assert_eq!(
-        settings(&get(&mut harness, "runtime")).output_scales["afar-nested-0"].value(),
+        settings(&get(&mut harness, "runtime")).outputs["afar-nested-0"]
+            .scale
+            .unwrap()
+            .value(),
         1.5
     );
     harness.run(|socket| {

@@ -501,11 +501,56 @@ impl Session {
             }
             let output = selected.outputs.entry(connector.handle).or_default();
             if output.binding.is_none() && self.seat.is_active() && device.kms().is_active() {
-                let mode = *connector
+                let output_name = format!(
+                    "drm-{}-{}-{}",
+                    snapshot.node().major(),
+                    snapshot.node().minor(),
+                    connector.name
+                );
+                let preferred_drm = connector
                     .modes
                     .iter()
                     .find(|mode| mode.mode_type().contains(ModeTypeFlags::PREFERRED))
-                    .unwrap_or(&connector.modes[0]);
+                    .copied()
+                    .unwrap_or(connector.modes[0]);
+                let mode = if let Some(preference) = self
+                    .policy
+                    .configured_output(&output_name)
+                    .and_then(|configured| configured.mode)
+                {
+                    let advertised: Vec<_> = connector
+                        .modes
+                        .iter()
+                        .filter(|mode| mode.hsync().2 != 0 && mode.vsync().2 != 0)
+                        .copied()
+                        .map(smithay::output::Mode::from)
+                        .collect();
+                    let preferred = connector
+                        .modes
+                        .iter()
+                        .find(|mode| {
+                            mode.mode_type().contains(ModeTypeFlags::PREFERRED)
+                                && mode.hsync().2 != 0
+                                && mode.vsync().2 != 0
+                        })
+                        .copied()
+                        .map(smithay::output::Mode::from);
+                    if let Some(selected) = preference.select(&advertised, preferred) {
+                        connector
+                            .modes
+                            .iter()
+                            .copied()
+                            .find(|mode| smithay::output::Mode::from(*mode) == selected)
+                            .unwrap_or(preferred_drm)
+                    } else {
+                        log::warn!(
+                            "Configured mode unavailable on {output_name}; using connector default"
+                        );
+                        preferred_drm
+                    }
+                } else {
+                    preferred_drm
+                };
                 let geometry = OutputGeometry {
                     size: (i32::from(mode.size().0), i32::from(mode.size().1)).into(),
                     scale: 1.0.into(),
@@ -607,7 +652,7 @@ impl Session {
             .outputs
             .retain(|_, output| output.binding.is_some() || output.flight.is_some());
         drop(graphics);
-        self.policy.configure_output_scales(server)?;
+        self.policy.configure_outputs_on_attach(server)?;
         self.arrange_outputs(server, &added)?;
         self.activate_input(server);
         if server.output_configuration().is_some() {

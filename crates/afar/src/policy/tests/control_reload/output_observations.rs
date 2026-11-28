@@ -64,8 +64,111 @@ fn configured_scales_validate_all_heads_atomically_and_runtime_export_includes_u
         runtime["kdl"].as_str().unwrap(),
     )
     .unwrap();
-    assert_eq!(exported.output_scales[&first].value(), 2.);
-    assert_eq!(exported.output_scales["DP-1"].value(), 1.5);
+    assert_eq!(exported.outputs[&first].scale.unwrap().value(), 2.);
+    assert_eq!(exported.outputs["DP-1"].scale.unwrap().value(), 1.5);
+}
+
+#[test]
+fn output_mode_position_and_transform_validate_atomically_and_survive_runtime_scale_export() {
+    let mut harness = Harness::new();
+    let mode_4k = smithay::output::Mode {
+        size: (3840, 2160).into(),
+        refresh: 60_000,
+    };
+    let mode_1080 = smithay::output::Mode {
+        size: (1920, 1080).into(),
+        refresh: 60_000,
+    };
+    harness.owner.server.publish_output(
+        OutputDescription {
+            name: "DP-1".into(),
+            modes: afar_core::wayland::OutputModeSet::Fixed {
+                modes: vec![mode_4k, mode_1080],
+                preferred: Some(mode_4k),
+            },
+            ..OutputDescription::nested()
+        },
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            size: mode_4k.size,
+            scale: 1.,
+            location: (0, 0).into(),
+            refresh_millihertz: mode_4k.refresh,
+        },
+    );
+    let invalid_mode = "output \"DP-1\" { mode \"1280x720@60\"; }\n";
+    harness.run(move |socket| {
+        let mut client = ControlClient::connect(&socket).unwrap();
+        assert!(matches!(
+            client.call("config.apply", json!({"kdl": invalid_mode, "persist": false})),
+            Err(ClientError::Server(error)) if error.code == "invalid_config"
+        ));
+    });
+    let valid = r#"
+output "DP-1" {
+    mode "1920x1080@60"
+    position x=1280 y=60
+    transform "90"
+    scale 1.5
+}
+"#;
+    let applied = harness.run(move |socket| {
+        let mut client = ControlClient::connect(&socket).unwrap();
+        client
+            .call("config.apply", json!({"kdl": valid, "persist": false}))
+            .unwrap()
+    });
+    assert_eq!(applied["outcome"], "applied");
+    let dp1 = harness
+        .owner
+        .server
+        .outputs()
+        .find(|(output, _)| output.name() == "DP-1")
+        .unwrap()
+        .1;
+    assert_eq!(dp1.location, (1280, 60).into());
+    assert_eq!(dp1.transform, smithay::utils::Transform::_90);
+    assert_eq!(dp1.scale, 1.5);
+    assert_eq!(
+        harness
+            .owner
+            .server
+            .pending_configured_output_mode()
+            .unwrap()
+            .1,
+        mode_1080
+    );
+
+    harness
+        .owner
+        .server
+        .set_output_scale("DP-1", afar_core::wayland::OutputScale::new(2.0).unwrap())
+        .unwrap();
+    let runtime = harness.run(move |socket| {
+        let mut client = ControlClient::connect(&socket).unwrap();
+        client
+            .call("config.get", json!({"source": "runtime"}))
+            .unwrap()
+    });
+    let exported = Settings::parse(
+        std::path::Path::new("runtime.kdl"),
+        runtime["kdl"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        exported.outputs["DP-1"].mode,
+        Some(afar_core::wayland::OutputModePreference {
+            width: 1920,
+            height: 1080,
+            refresh_millihertz: Some(60_000),
+        })
+    );
+    assert_eq!(exported.outputs["DP-1"].position, Some((1280, 60).into()));
+    assert_eq!(
+        exported.outputs["DP-1"].transform,
+        Some(smithay::utils::Transform::_90)
+    );
+    assert_eq!(exported.outputs["DP-1"].scale.unwrap().value(), 2.0);
 }
 
 fn reconstruct(client: &mut ControlClient, projection: &mut Value) {

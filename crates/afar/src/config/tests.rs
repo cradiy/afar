@@ -198,11 +198,114 @@ fn output_rules_are_exact_repeated_and_reject_ambiguous_or_unrepresentable_scale
         r#"
 output "drm-226-0-eDP-1" { scale 1.499; }
 output "afar-nested-0" { scale 2; }
+output "DP-1" {
+    mode "2560x1440@144"
+    position x=1920 y=0
+    transform "90"
+    scale 1.25
+}
+output "HDMI-A-1" {
+    mode "1920x1080@59.951"
+    position x=-1920 y=-120
+    transform "flipped-270"
+}
+output "DP-2" {
+    mode "3840x2160"
+    transform "normal"
+}
 "#,
     )
     .unwrap();
-    assert_eq!(settings.output_scales["drm-226-0-eDP-1"].value(), 1.5);
-    assert_eq!(settings.output_scales["afar-nested-0"].value(), 2.);
+    assert_eq!(
+        settings.outputs["drm-226-0-eDP-1"].scale.unwrap().value(),
+        1.5
+    );
+    assert_eq!(settings.outputs["afar-nested-0"].scale.unwrap().value(), 2.);
+    assert_eq!(
+        settings.outputs["DP-1"],
+        afar_core::wayland::ConfiguredOutput {
+            scale: Some(afar_core::wayland::OutputScale::new(1.25).unwrap()),
+            mode: Some(afar_core::wayland::OutputModePreference {
+                width: 2560,
+                height: 1440,
+                refresh_millihertz: Some(144_000),
+            }),
+            position: Some((1920, 0).into()),
+            transform: Some(smithay::utils::Transform::_90),
+        }
+    );
+    assert_eq!(
+        settings.outputs["HDMI-A-1"],
+        afar_core::wayland::ConfiguredOutput {
+            scale: None,
+            mode: Some(afar_core::wayland::OutputModePreference {
+                width: 1920,
+                height: 1080,
+                refresh_millihertz: Some(59_951),
+            }),
+            position: Some((-1920, -120).into()),
+            transform: Some(smithay::utils::Transform::Flipped270),
+        }
+    );
+    assert_eq!(
+        settings.outputs["DP-2"],
+        afar_core::wayland::ConfiguredOutput {
+            scale: None,
+            mode: Some(afar_core::wayland::OutputModePreference {
+                width: 3840,
+                height: 2160,
+                refresh_millihertz: None,
+            }),
+            position: None,
+            transform: Some(smithay::utils::Transform::Normal),
+        }
+    );
+    for (name, expected) in [
+        ("180", smithay::utils::Transform::_180),
+        ("270", smithay::utils::Transform::_270),
+        ("flipped", smithay::utils::Transform::Flipped),
+        ("flipped-90", smithay::utils::Transform::Flipped90),
+        ("flipped-180", smithay::utils::Transform::Flipped180),
+    ] {
+        let parsed = Settings::parse(
+            Path::new("transform.kdl"),
+            &format!("output \"DP-1\" {{ transform {name:?}; }}"),
+        )
+        .unwrap();
+        assert_eq!(parsed.outputs["DP-1"].transform, Some(expected));
+    }
+
+    let doc = settings.document(vec![
+        ("DP-1".into(), 1.5),
+        ("HDMI-A-1".into(), 2.0),
+        ("eDP-2".into(), 1.25),
+    ]);
+    let exported = Settings::parse(Path::new("exported.kdl"), &doc).unwrap();
+    assert_eq!(exported.outputs["DP-1"].mode, settings.outputs["DP-1"].mode);
+    assert_eq!(
+        exported.outputs["DP-1"].position,
+        settings.outputs["DP-1"].position
+    );
+    assert_eq!(
+        exported.outputs["DP-1"].transform,
+        settings.outputs["DP-1"].transform
+    );
+    assert_eq!(exported.outputs["DP-1"].scale.unwrap().value(), 1.5);
+    assert_eq!(
+        exported.outputs["HDMI-A-1"].mode,
+        settings.outputs["HDMI-A-1"].mode
+    );
+    assert_eq!(
+        exported.outputs["HDMI-A-1"].position,
+        settings.outputs["HDMI-A-1"].position
+    );
+    assert_eq!(
+        exported.outputs["HDMI-A-1"].transform,
+        settings.outputs["HDMI-A-1"].transform
+    );
+    assert_eq!(exported.outputs["HDMI-A-1"].scale.unwrap().value(), 2.0);
+    assert_eq!(exported.outputs["eDP-2"].scale.unwrap().value(), 1.25);
+
     for source in [
         "output \"a\" { scale 1; }\noutput \"a\" { scale 2; }",
         "output \"\" { scale 1; }",
@@ -210,6 +313,15 @@ output "afar-nested-0" { scale 2; }
         "output \"a\" {}",
         "output \"a\" { scale 1; scale 2; }",
         "output \"a\" { scale 1; position 0 0; }",
+        "output \"a\" { position x=0; }",
+        "output \"a\" { position y=0; }",
+        "output \"a\" { position x=\"0\" y=0; }",
+        "output \"a\" { mode \"1920\"; }",
+        "output \"a\" { mode \"1920x1080@0\"; }",
+        "output \"a\" { mode \"1920x1080@60@120\"; }",
+        "output \"a\" { mode \"0x1080\"; }",
+        "output \"a\" { mode \"1920x1080x2\"; }",
+        "output \"a\" { transform \"45\"; }",
         "output \"a\" { scale #nan; }",
         "output \"a\" { scale #inf; }",
         "output \"a\" { scale 0; }",

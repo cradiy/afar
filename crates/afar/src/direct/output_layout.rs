@@ -36,35 +36,87 @@ impl Session {
             (0, 0)
         };
         let mut positions = Vec::new();
-        for port in &device.order {
-            let Some(binding) = device
-                .outputs
-                .get(port)
-                .and_then(|output| output.binding.as_ref())
-            else {
-                continue;
-            };
-            if !binding.desktop_enabled {
-                continue;
+        if manual {
+            for port in &device.order {
+                let Some(binding) = device
+                    .outputs
+                    .get(port)
+                    .and_then(|output| output.binding.as_ref())
+                else {
+                    continue;
+                };
+                if !binding.desktop_enabled || !added.contains(&binding.identity) {
+                    continue;
+                }
+                if let Some(position) = self
+                    .policy
+                    .configured_output(&binding.description.name)
+                    .and_then(|configured| configured.position)
+                {
+                    positions.push((binding.identity.clone(), position));
+                    continue;
+                }
+                let configuration = server
+                    .outputs()
+                    .find(|(output, _)| *output == &binding.identity)
+                    .expect("bound output is published")
+                    .1;
+                let width = configuration.bounds().size.w.ceil();
+                if width > f64::from(i32::MAX) || x + width as i64 > i64::from(i32::MAX) {
+                    return Err(io::Error::other(
+                        "combined DRM output layout exceeds logical coordinate range",
+                    )
+                    .into());
+                }
+                positions.push((binding.identity.clone(), (x as i32, y).into()));
+                x += width as i64;
             }
-            if manual && !added.contains(&binding.identity) {
-                continue;
+        } else {
+            let mut max_right = None;
+            let mut unpositioned = Vec::new();
+            for port in &device.order {
+                let Some(binding) = device
+                    .outputs
+                    .get(port)
+                    .and_then(|output| output.binding.as_ref())
+                else {
+                    continue;
+                };
+                if !binding.desktop_enabled {
+                    continue;
+                }
+                let configuration = server
+                    .outputs()
+                    .find(|(output, _)| *output == &binding.identity)
+                    .expect("bound output is published")
+                    .1;
+                if let Some(position) = self
+                    .policy
+                    .configured_output(&binding.description.name)
+                    .and_then(|configured| configured.position)
+                {
+                    let right = i64::from(position.x) + configuration.bounds().size.w.round() as i64;
+                    max_right = Some(max_right.map_or(right, |current: i64| current.max(right)));
+                    positions.push((binding.identity.clone(), position));
+                } else {
+                    unpositioned.push((binding.identity.clone(), configuration));
+                }
             }
-            let configuration = server
-                .outputs()
-                .find(|(output, _)| *output == &binding.identity)
-                .expect("bound output is published")
-                .1;
-            let width = configuration.bounds().size.w;
-            let width = if manual { width.ceil() } else { width.round() };
-            if width > f64::from(i32::MAX) || x + width as i64 > i64::from(i32::MAX) {
-                return Err(io::Error::other(
-                    "combined DRM output layout exceeds logical coordinate range",
-                )
-                .into());
+            let mut x = max_right.unwrap_or(0);
+            for (identity, configuration) in unpositioned {
+                let width = configuration.bounds().size.w.round();
+                if width > f64::from(i32::MAX)
+                    || x < i64::from(i32::MIN)
+                    || x + width as i64 > i64::from(i32::MAX)
+                {
+                    return Err(io::Error::other(
+                        "combined DRM output layout exceeds logical coordinate range",
+                    )
+                    .into());
+                }
+                positions.push((identity, (x as i32, 0).into()));
+                x += width as i64;
             }
-            positions.push((binding.identity.clone(), (x as i32, y).into()));
-            x += width as i64;
         }
         Ok(server.place_outputs(&positions))
     }

@@ -145,7 +145,7 @@ pub use output::{OutputConfiguration, OutputDescription, OutputLayoutId, OutputM
 pub use output_management::OutputHardwareChange;
 pub use pointer_gestures::{CompositorGestureEvent, SwipeAxis, TouchpadGestureConfig};
 pub use space::{SpaceId, SpaceInfo, SpaceKind};
-pub use output_scale::{OutputScale, OutputScaleError};
+pub use output_scale::{ConfiguredOutput, OutputModePreference, OutputScale, OutputScaleError};
 pub use overview::OverviewAction;
 pub use pointer::CursorImage;
 pub use popup::{Popup, PopupId};

@@ -170,16 +170,51 @@ impl DesktopPolicy {
             quit_requested: false,
         };
         policy
-            .configure_output_scales(server)
+            .configure_outputs(server)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         Ok(policy)
     }
 
-    pub fn configure_output_scales(
+    pub fn configured_output(&self, name: &str) -> Option<afar_core::wayland::ConfiguredOutput> {
+        self.settings.borrow().outputs.get(name).copied()
+    }
+
+    pub fn configure_outputs(
         &self,
         server: &mut WaylandServer,
     ) -> Result<bool, afar_core::wayland::OutputScaleError> {
-        server.configure_output_scales(&self.settings.borrow().output_scales)
+        server.configure_outputs(&self.settings.borrow().outputs)
+    }
+
+    pub fn configure_outputs_on_attach(
+        &self,
+        server: &mut WaylandServer,
+    ) -> Result<bool, afar_core::wayland::OutputScaleError> {
+        let outputs = &self.settings.borrow().outputs;
+        match server.configure_outputs(outputs) {
+            Err(afar_core::wayland::OutputScaleError::UnsupportedMode) => {
+                let mut fallback = outputs.clone();
+                for (output, _) in server.outputs() {
+                    let name = output.name();
+                    if let Some(entry) = fallback.get_mut(&name)
+                        && entry.mode.is_some()
+                    {
+                        let single = [(name.clone(), *entry)].into();
+                        if matches!(
+                            server.validate_configured_outputs(&single),
+                            Err(afar_core::wayland::OutputScaleError::UnsupportedMode)
+                        ) {
+                            log::warn!(
+                                "Configured mode unavailable on {name}; keeping active connector mode"
+                            );
+                            entry.mode = None;
+                        }
+                    }
+                }
+                server.configure_outputs(&fallback)
+            }
+            other => other,
+        }
     }
 
     pub fn take_configuration_rejection(&self) -> Option<afar_core::wayland::OutputScaleError> {
@@ -237,8 +272,8 @@ impl DesktopPolicy {
             self.settings.borrow_mut().update_source(&settings);
             return Ok(false);
         }
-        if let Err(error) = server.validate_configured_output_scales(&settings.output_scales) {
-            let message = format!("Output scale configuration rejected: {error}");
+        if let Err(error) = server.validate_configured_outputs(&settings.outputs) {
+            let message = format!("Output configuration rejected: {error}");
             log::warn!("{message}");
             *self.configuration_rejection.borrow_mut() = Some(error);
             return Ok(false);
@@ -264,8 +299,8 @@ impl DesktopPolicy {
             }
         }
         server
-            .configure_output_scales(&settings.output_scales)
-            .expect("scale was validated against the unchanged output");
+            .configure_outputs(&settings.outputs)
+            .expect("output configuration was validated against the unchanged outputs");
         self.shortcuts.reconfigure(server)?;
         server.configure_keyboard(
             settings

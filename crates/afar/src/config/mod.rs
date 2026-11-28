@@ -7,14 +7,15 @@ use std::{
 };
 
 use afar_core::wayland::{
-    Animations, Appearance, KeyboardWindowOperation, OutputScale, ShadowStyle, TitlebarAlign,
-    TitlebarButtonKind, TitlebarButtonSide, TitlebarButtonStyle, TitlebarColors, TitlebarIconSource,
-    TitlebarStyle, TitlebarTheme, TouchpadGestureConfig, WindowModeAction,
+    Animations, Appearance, ConfiguredOutput, KeyboardWindowOperation, OutputModePreference,
+    OutputScale, ShadowStyle, TitlebarAlign, TitlebarButtonKind, TitlebarButtonSide,
+    TitlebarButtonStyle, TitlebarColors, TitlebarIconSource, TitlebarStyle, TitlebarTheme,
+    TouchpadGestureConfig, WindowModeAction,
 };
 use kdl::{KdlDocument, KdlNode, KdlValue};
 use smithay::{
     input::keyboard::ModifiersState,
-    utils::{Logical, Size},
+    utils::{Logical, Point, Size, Transform},
 };
 
 use crate::commands::{Direction, Shortcut};
@@ -117,7 +118,7 @@ pub(crate) struct Padding {
 pub(crate) struct Settings {
     source: std::sync::Arc<str>,
     pub startup: std::sync::Arc<[std::sync::Arc<[String]>]>,
-    pub output_scales: BTreeMap<String, OutputScale>,
+    pub outputs: BTreeMap<String, ConfiguredOutput>,
     pub animations: Animations,
     pub appearance: Appearance,
     pub shadow: ShadowStyle,
@@ -221,7 +222,7 @@ impl Settings {
         let mut settings = Self {
             source: DEFAULT.into(),
             startup: Default::default(),
-            output_scales: BTreeMap::new(),
+            outputs: BTreeMap::new(),
             animations: reader
                 .animations(document.get("animations").unwrap(), Animations::default())
                 .unwrap(),
@@ -318,7 +319,7 @@ impl Settings {
         })?;
         let reader = Reader { path, source };
         let mut startup = Vec::new();
-        let mut output_scales = BTreeMap::new();
+        let mut outputs = BTreeMap::new();
         let mut sections = HashSet::new();
         for node in document.nodes() {
             if node.name().value() == "output" {
@@ -330,23 +331,8 @@ impl Settings {
                     .ok_or_else(|| {
                         reader.error(node, "expected a nonempty output name without NUL")
                     })?;
-                let children = reader.children(node)?;
-                if children.nodes().len() != 1 || children.nodes()[0].name().value() != "scale" {
-                    return reader.fail(node, "output requires exactly one scale setting");
-                }
-                let scale_node = &children.nodes()[0];
-                reader.shape(scale_node, 1, &[], false)?;
-                let value = scale_node
-                    .get(0)
-                    .and_then(|value| {
-                        value
-                            .as_float()
-                            .or_else(|| value.as_integer().map(|value| value as f64))
-                    })
-                    .ok_or_else(|| reader.error(scale_node, "scale must be a number"))?;
-                let scale = OutputScale::new(value)
-                    .map_err(|error| reader.error(scale_node, error.to_string()))?;
-                if output_scales.insert(name.to_owned(), scale).is_some() {
+                let configured = reader.output(node)?;
+                if outputs.insert(name.to_owned(), configured).is_some() {
                     return reader.fail(node, "duplicate output name");
                 }
                 continue;
@@ -562,7 +548,7 @@ impl Settings {
             }
         }
         self.startup = startup.into();
-        self.output_scales = output_scales;
+        self.outputs = outputs;
         Ok(())
     }
 
@@ -719,6 +705,109 @@ impl Reader<'_> {
             .and_then(|value| i32::try_from(value).ok())
             .filter(|value| *value >= 0)
             .ok_or_else(|| self.error(node, "expected a nonnegative 32-bit logical distance"))
+    }
+
+    fn output(&self, node: &KdlNode) -> Result<ConfiguredOutput, Error> {
+        let children = self.children(node)?;
+        if children.nodes().is_empty() {
+            return self.fail(node, "output requires at least one setting");
+        }
+        self.unique(children)?;
+        let mut configured = ConfiguredOutput::default();
+        for child in children.nodes() {
+            match child.name().value() {
+                "scale" => {
+                    self.shape(child, 1, &[], false)?;
+                    let value = child
+                        .get(0)
+                        .and_then(|value| {
+                            value
+                                .as_float()
+                                .or_else(|| value.as_integer().map(|value| value as f64))
+                        })
+                        .ok_or_else(|| self.error(child, "scale must be a number"))?;
+                    let scale = OutputScale::new(value)
+                        .map_err(|error| self.error(child, error.to_string()))?;
+                    configured.scale = Some(scale);
+                }
+                "mode" => configured.mode = Some(self.output_mode(child)?),
+                "position" => configured.position = Some(self.output_position(child)?),
+                "transform" => configured.transform = Some(self.output_transform(child)?),
+                _ => return self.fail(child, "unknown output setting"),
+            }
+        }
+        Ok(configured)
+    }
+
+    fn output_mode(&self, node: &KdlNode) -> Result<OutputModePreference, Error> {
+        let spec = self.string(node)?;
+        let (dimensions, refresh) = match spec.split_once('@') {
+            Some((dims, hz)) if !hz.contains('@') => {
+                let hz: f64 = hz
+                    .parse()
+                    .ok()
+                    .filter(|value: &f64| value.is_finite() && *value > 0.)
+                    .ok_or_else(|| {
+                        self.error(node, "mode refresh rate must be a finite positive number")
+                    })?;
+                let mhz = (hz * 1000.).round();
+                if mhz < 1. || mhz > f64::from(i32::MAX) {
+                    return self.fail(node, "mode refresh rate is out of range");
+                }
+                (dims, Some(mhz as i32))
+            }
+            Some(_) => return self.fail(node, "mode must be WxH or WxH@Hz"),
+            None => (spec, None),
+        };
+        let Some((w, h)) = dimensions.split_once('x') else {
+            return self.fail(node, "mode must be WxH or WxH@Hz");
+        };
+        if h.contains('x') {
+            return self.fail(node, "mode must be WxH or WxH@Hz");
+        }
+        let width = w
+            .parse::<i32>()
+            .ok()
+            .filter(|v| *v > 0)
+            .ok_or_else(|| self.error(node, "mode width must be a positive 32-bit integer"))?;
+        let height = h
+            .parse::<i32>()
+            .ok()
+            .filter(|v| *v > 0)
+            .ok_or_else(|| self.error(node, "mode height must be a positive 32-bit integer"))?;
+        Ok(OutputModePreference {
+            width,
+            height,
+            refresh_millihertz: refresh,
+        })
+    }
+
+    fn output_position(&self, node: &KdlNode) -> Result<Point<i32, Logical>, Error> {
+        self.shape(node, 0, &["x", "y"], false)?;
+        let axis = |name| {
+            node.get(name)
+                .and_then(KdlValue::as_integer)
+                .and_then(|value| i32::try_from(value).ok())
+                .ok_or_else(|| self.error(node, format!("expected 32-bit property {name}")))
+        };
+        Ok((axis("x")?, axis("y")?).into())
+    }
+
+    fn output_transform(&self, node: &KdlNode) -> Result<Transform, Error> {
+        match self.string(node)? {
+            "normal" => Ok(Transform::Normal),
+            "90" => Ok(Transform::_90),
+            "180" => Ok(Transform::_180),
+            "270" => Ok(Transform::_270),
+            "flipped" => Ok(Transform::Flipped),
+            "flipped-90" => Ok(Transform::Flipped90),
+            "flipped-180" => Ok(Transform::Flipped180),
+            "flipped-270" => Ok(Transform::Flipped270),
+            _ => self.fail(
+                node,
+                "transform must be normal, 90, 180, 270, flipped, flipped-90, flipped-180, or flipped-270",
+            ),
+        }
     }
 
     fn layout_kind(&self, node: &KdlNode) -> Result<LayoutKind, Error> {
