@@ -250,6 +250,60 @@ impl State {
         None
     }
 
+    pub(super) fn dock_edge(
+        &self,
+        window: &Window,
+        dock: Rectangle<f64, Logical>,
+    ) -> super::transition::dock::DockEdge {
+        let Some(output) = self.window_output(window) else {
+            return super::transition::dock::DockEdge::from_window(
+                window
+                    .geometry()
+                    .map(|g| {
+                        Rectangle::new(
+                            window.location.unwrap_or_default().to_f64(),
+                            g.size.to_f64(),
+                        )
+                    })
+                    .unwrap_or(dock),
+                dock,
+            );
+        };
+        let bounds = output.configuration.bounds();
+        let head = output.output.downgrade();
+        let cluster = (!self.dock_targets.connections.is_empty()).then(|| {
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            let mut count = 0usize;
+            if let Some(latest) = self.latest_output_targets(&head).first() {
+                for rect in latest
+                    .windows
+                    .iter()
+                    .map(|w| w.rect)
+                    .chain(latest.apps.iter().map(|a| a.rect))
+                {
+                    if let Some(resolved) = Self::resolve_output_rect(output.configuration, rect) {
+                        min_x = min_x.min(resolved.loc.x);
+                        min_y = min_y.min(resolved.loc.y);
+                        max_x = max_x.max(resolved.loc.x + resolved.size.w);
+                        max_y = max_y.max(resolved.loc.y + resolved.size.h);
+                        count += 1;
+                    }
+                }
+            }
+            (count >= 2).then(|| {
+                Rectangle::new(
+                    (min_x, min_y).into(),
+                    ((max_x - min_x).max(1.), (max_y - min_y).max(1.)).into(),
+                )
+            })
+        })
+        .flatten();
+        super::transition::dock::DockEdge::from_output_bounds(bounds, dock, cluster)
+    }
+
     pub(super) fn launch_origin_for_surface(
         &self,
         target: &super::ObjectId,

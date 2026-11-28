@@ -221,14 +221,15 @@ impl AppearanceRenderer for PixmanRenderer {
         Ok(())
     }
 
-    fn draw_genie(
+    fn draw_dock_transition(
         frame: &mut Self::Frame<'_, '_>,
         _: Option<&()>,
         texture: &Self::TextureId,
         source_size: smithay::utils::Size<i32, BufferCoord>,
-        spec: super::super::transition::genie::Spec<Physical>,
+        spec: super::super::transition::dock::Spec<Physical>,
         draw: Draw<'_>,
     ) -> Result<(), Self::Error> {
+        use super::super::DockAnimation;
         if draw.alpha <= 0.
             || draw.dst.is_empty()
             || source_size.is_empty()
@@ -236,55 +237,128 @@ impl AppearanceRenderer for PixmanRenderer {
         {
             return Ok(());
         }
-        let max_src_y = f64::from((source_size.h - 1).max(0));
-        let mut row_damage = Vec::with_capacity(draw.damage.len());
-        for local_y in 0..draw.dst.size.h {
-            let py0 = f64::from(draw.dst.loc.y + local_y);
-            let py1 = py0 + 1.;
-            if py1 <= spec.y_top || py0 >= spec.y_bot {
-                continue;
-            }
-            if !draw
-                .damage
-                .iter()
-                .any(|d| d.loc.y <= local_y && local_y < d.loc.y + d.size.h)
-            {
-                continue;
-            }
-            let sample_y = (py0 + 0.5).clamp(spec.y_top, spec.y_bot);
-            let Some((x_left, x_right, v_tex)) = spec.sample_row(sample_y) else {
-                continue;
-            };
-            let sx0 = x_left.floor() as i32;
-            let sx1 = x_right.ceil() as i32;
-            if sx1 <= sx0 {
-                continue;
-            }
-            let row_dst = Rectangle::new(
-                (sx0, draw.dst.loc.y + local_y).into(),
-                (sx1 - sx0, 1).into(),
-            );
-            row_damage.clear();
-            for d in draw.damage {
-                let phys_d = Rectangle::new(d.loc + draw.dst.loc, d.size);
-                if let Some(inter) = phys_d.intersection(row_dst) {
-                    row_damage.push(Rectangle::new(inter.loc - row_dst.loc, inter.size));
-                }
-            }
-            if row_damage.is_empty() {
-                continue;
-            }
-            let src_y = (v_tex * max_src_y).clamp(0., max_src_y);
-            let row_src = Rectangle::new((0., src_y).into(), (f64::from(source_size.w), 1.).into());
-            frame.render_texture_from_to(
+        if spec.style == DockAnimation::Scale {
+            return frame.render_texture_from_to(
                 texture,
-                row_src,
-                row_dst,
-                &row_damage,
+                Rectangle::from_size((f64::from(source_size.w), f64::from(source_size.h)).into()),
+                draw.dst,
+                draw.damage,
                 &[],
                 Transform::Normal,
                 draw.alpha,
-            )?;
+            );
+        }
+
+        let mut slice_damage = Vec::with_capacity(draw.damage.len());
+        if spec.style == DockAnimation::Vortex || !spec.edge.is_horizontal() {
+            let bounds = spec.bounds();
+            let (y_min, y_max) = (bounds.loc.y, bounds.loc.y + bounds.size.h);
+            let max_src_y = f64::from((source_size.h - 1).max(0));
+            for local_y in 0..draw.dst.size.h {
+                let py0 = f64::from(draw.dst.loc.y + local_y);
+                let py1 = py0 + 1.;
+                if py1 <= y_min || py0 >= y_max {
+                    continue;
+                }
+                if !draw
+                    .damage
+                    .iter()
+                    .any(|d| d.loc.y <= local_y && local_y < d.loc.y + d.size.h)
+                {
+                    continue;
+                }
+                let sample_y = (py0 + 0.5).clamp(y_min, y_max);
+                let sampled = if spec.style == DockAnimation::Vortex {
+                    spec.sample_vortex_row(sample_y)
+                } else {
+                    spec.sample_slice(sample_y)
+                };
+                let Some((x_left, x_right, v_tex)) = sampled else {
+                    continue;
+                };
+                let sx0 = x_left.floor() as i32;
+                let sx1 = x_right.ceil() as i32;
+                if sx1 <= sx0 {
+                    continue;
+                }
+                let row_dst = Rectangle::new(
+                    (sx0, draw.dst.loc.y + local_y).into(),
+                    (sx1 - sx0, 1).into(),
+                );
+                slice_damage.clear();
+                for d in draw.damage {
+                    let phys_d = Rectangle::new(d.loc + draw.dst.loc, d.size);
+                    if let Some(inter) = phys_d.intersection(row_dst) {
+                        slice_damage.push(Rectangle::new(inter.loc - row_dst.loc, inter.size));
+                    }
+                }
+                if slice_damage.is_empty() {
+                    continue;
+                }
+                let src_y = (v_tex * max_src_y).clamp(0., max_src_y);
+                let row_src =
+                    Rectangle::new((0., src_y).into(), (f64::from(source_size.w), 1.).into());
+                frame.render_texture_from_to(
+                    texture,
+                    row_src,
+                    row_dst,
+                    &slice_damage,
+                    &[],
+                    Transform::Normal,
+                    draw.alpha,
+                )?;
+            }
+        } else {
+            let max_src_x = f64::from((source_size.w - 1).max(0));
+            for local_x in 0..draw.dst.size.w {
+                let px0 = f64::from(draw.dst.loc.x + local_x);
+                let px1 = px0 + 1.;
+                if px1 <= spec.flow_min || px0 >= spec.flow_max {
+                    continue;
+                }
+                if !draw
+                    .damage
+                    .iter()
+                    .any(|d| d.loc.x <= local_x && local_x < d.loc.x + d.size.w)
+                {
+                    continue;
+                }
+                let sample_x = (px0 + 0.5).clamp(spec.flow_min, spec.flow_max);
+                let Some((y_top, y_bot, u_tex)) = spec.sample_slice(sample_x) else {
+                    continue;
+                };
+                let sy0 = y_top.floor() as i32;
+                let sy1 = y_bot.ceil() as i32;
+                if sy1 <= sy0 {
+                    continue;
+                }
+                let col_dst = Rectangle::new(
+                    (draw.dst.loc.x + local_x, sy0).into(),
+                    (1, sy1 - sy0).into(),
+                );
+                slice_damage.clear();
+                for d in draw.damage {
+                    let phys_d = Rectangle::new(d.loc + draw.dst.loc, d.size);
+                    if let Some(inter) = phys_d.intersection(col_dst) {
+                        slice_damage.push(Rectangle::new(inter.loc - col_dst.loc, inter.size));
+                    }
+                }
+                if slice_damage.is_empty() {
+                    continue;
+                }
+                let src_x = (u_tex * max_src_x).clamp(0., max_src_x);
+                let col_src =
+                    Rectangle::new((src_x, 0.).into(), (1., f64::from(source_size.h)).into());
+                frame.render_texture_from_to(
+                    texture,
+                    col_src,
+                    col_dst,
+                    &slice_damage,
+                    &[],
+                    Transform::Normal,
+                    draw.alpha,
+                )?;
+            }
         }
         Ok(())
     }

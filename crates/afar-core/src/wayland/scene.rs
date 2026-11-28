@@ -542,15 +542,15 @@ impl WaylandServer {
         let focus_ring = !self.state.client_window_decorations
             && style.focus_width > 0
             && style.focus_color[3] > 0.;
-        let has_genie = !self.state.closing.is_empty()
-            || self.state.windows.values().any(Window::has_genie_opening);
+        let has_dock = !self.state.closing.is_empty()
+            || self.state.windows.values().any(Window::has_dock_opening);
         let programs = if style.corner_radius > 0
             || focus_ring
             || self.state.shadow.enabled
             || self.state.bell.active()
             || overlays_visible
             || !self.state.tabs.is_empty()
-            || has_genie
+            || has_dock
         {
             Some(renderer.appearance_programs()?)
         } else {
@@ -635,7 +635,13 @@ impl WaylandServer {
                 SceneNode::Closing(closing) => {
                     elements.extend(
                         closing
-                            .elements::<R>(renderer, output_origin, scale, blur_programs.is_some())
+                            .elements::<R>(
+                                renderer,
+                                output_origin,
+                                scale,
+                                blur_programs.is_some(),
+                                style.corner_radius,
+                            )
                             .into_iter()
                             .map(SceneElement::Window),
                     );
@@ -669,24 +675,24 @@ impl WaylandServer {
                     {
                         elements.push(SceneElement::Ring(ring));
                     }
-                    let genie_opening = decorate
+                    let dock_opening = decorate
                         && self.state.animate_placements()
-                        && self.window(window.unwrap()).unwrap().has_genie_opening();
-                    let render_origin = if genie_opening {
+                        && self.window(window.unwrap()).unwrap().has_dock_opening();
+                    let render_origin = if dock_opening {
                         self.window(window.unwrap())
                             .unwrap()
                             .unwarped_surface_origin()
                     } else {
                         origin
                     };
-                    let resize = if genie_opening {
+                    let resize = if dock_opening {
                         self.window(window.unwrap()).unwrap().layout_content_scale()
                     } else if decorate {
                         self.window(window.unwrap()).unwrap().content_scale()
                     } else {
                         1.0.into()
                     };
-                    let rect = if genie_opening {
+                    let rect = if dock_opening {
                         self.window(window.unwrap())
                             .unwrap()
                             .unwarped_appearance_rect()
@@ -717,7 +723,7 @@ impl WaylandServer {
                     let animated_layer = layer.and_then(|id| self.state.layer(id)).filter(|ls| {
                         ls.animates_edge() && self.state.animate_placements() && output.is_some()
                     });
-                    let opacity = if genie_opening {
+                    let opacity = if dock_opening {
                         1.
                     } else if decorate {
                         self.window(window.unwrap()).unwrap().visual.opacity()
@@ -731,7 +737,7 @@ impl WaylandServer {
                         && let Some(win) = window.and_then(|id| self.window(id))
                         && win.titlebar_height > 0
                     {
-                        let outer_origin = if genie_opening {
+                        let outer_origin = if dock_opening {
                             win.location.expect("scene window is placed").to_f64()
                                 + win.motion_offset()
                         } else {
@@ -871,18 +877,23 @@ impl WaylandServer {
                                 }),
                                 window.mode() == super::WindowMode::Fullscreen,
                             );
-                            if genie_opening
+                            if dock_opening
                                 && let Some(opening) = window.visual.opening.as_ref()
-                                && let Some(dock) = opening.genie_dock()
+                                && let Some((dock, edge, dock_style)) = opening.dock_target()
                             {
                                 let dock_phys = Rectangle::new(
                                     (dock.loc - output_origin.to_f64()).to_physical(scale),
                                     dock.size.to_physical(scale),
                                 );
-                                for surface in image.live_genie(
+                                let radius_phys =
+                                    f64::from(style.corner_radius) * scale.x.min(scale.y);
+                                for surface in image.live_dock(
                                     dock_phys,
+                                    edge,
+                                    dock_style,
                                     opening.fade.rendered,
                                     opening.opacity(),
+                                    radius_phys,
                                     opening.fade.revision,
                                 ) {
                                     elements.push(SceneElement::Window(surface));
@@ -932,7 +943,7 @@ impl WaylandServer {
                         }
                         let shadow_cfg = self.state.shadow;
                         if shadow_cfg.enabled
-                            && !genie_opening
+                            && !dock_opening
                             && let Some(win_id) = window
                             && let Some(win) = self.window(win_id)
                             && win.mode() == super::WindowMode::Normal
@@ -1764,17 +1775,19 @@ impl State {
         let launch_origin =
             if inserted && animate && self.windows[&id.surface].accepts_tab_collection() {
                 self.launch_origin_for_surface(&id.surface)
+                    .map(|dock| (dock, self.dock_edge(&self.windows[&id.surface], dock)))
             } else {
                 None
             };
+        let dock_style = self.animations.dock();
         let window = self.windows.get_mut(&id.surface).unwrap();
         window.place_mode(location);
         if inserted {
             if animate && window.accepts_tab_collection() {
-                window.visual.opening = Some(
-                    launch_origin
-                        .map_or_else(Default::default, super::transition::Opening::from_dock),
-                );
+                window.visual.opening = Some(launch_origin.map_or_else(
+                    Default::default,
+                    |(dock, edge)| super::transition::Opening::from_dock(dock, edge, dock_style),
+                ));
             }
             self.dialog_focus_dirty = true;
             // Insert below descendants that may already have placements.

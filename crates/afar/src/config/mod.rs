@@ -7,10 +7,10 @@ use std::{
 };
 
 use afar_core::wayland::{
-    Animations, Appearance, ConfiguredOutput, KeyboardWindowOperation, OutputModePreference,
-    OutputScale, ShadowStyle, TitlebarAlign, TitlebarButtonKind, TitlebarButtonSide,
-    TitlebarButtonStyle, TitlebarColors, TitlebarIconSource, TitlebarStyle, TitlebarTheme,
-    TouchpadGestureConfig, WindowModeAction,
+    Animations, Appearance, ConfiguredOutput, DockAnimation, KeyboardWindowOperation,
+    OutputModePreference, OutputScale, ShadowStyle, TitlebarAlign, TitlebarButtonKind,
+    TitlebarButtonSide, TitlebarButtonStyle, TitlebarColors, TitlebarIconSource, TitlebarStyle,
+    TitlebarTheme, TouchpadGestureConfig, WindowModeAction,
 };
 use kdl::{KdlDocument, KdlNode, KdlValue};
 use smithay::{
@@ -1054,6 +1054,7 @@ impl Reader<'_> {
         self.unique(children)?;
         let mut enabled = current.enabled();
         let mut speed = current.speed();
+        let mut dock = current.dock();
         for node in children.nodes() {
             match node.name().value() {
                 "enabled" => enabled = self.boolean(node)?,
@@ -1074,10 +1075,26 @@ impl Reader<'_> {
                         );
                     }
                 }
+                "dock" => {
+                    dock = match self.string(node)? {
+                        "genie" => DockAnimation::Genie,
+                        "scale" => DockAnimation::Scale,
+                        "card" => DockAnimation::Card,
+                        "suck" => DockAnimation::Suck,
+                        "fold" => DockAnimation::Fold,
+                        "vortex" => DockAnimation::Vortex,
+                        _ => {
+                            return self.fail(
+                                node,
+                                "dock animation must be genie, scale, card, suck, fold or vortex",
+                            );
+                        }
+                    };
+                }
                 _ => return self.fail(node, "unknown animation setting"),
             }
         }
-        Ok(Animations::new(enabled, speed).unwrap())
+        Ok(Animations::new(enabled, speed).unwrap().with_dock(dock))
     }
 
     fn appearance(

@@ -758,3 +758,125 @@ fn shell_dock_targets_retarget_live_parabolic_minimize_and_launch_from_app_icon(
     server.retain_shell_dock_connections(|conn| conn != 7);
     assert!(server.state.minimize_destination(&id.surface).is_none());
 }
+
+#[test]
+fn dock_styles_and_left_right_orientations_render_distinct_silhouettes() {
+    use crate::wayland::{Animations, DockAnimation, DockWindowTarget};
+    use std::time::Instant;
+
+    let col_red_height = |pixels: &[u32], x: i32| -> usize {
+        (0..240)
+            .filter(|&y| pixels[y * 360 + x as usize] & 0x00ff0000 != 0)
+            .count()
+    };
+
+    // 1. Left & Right dock edges orient horizontal Genie pinch toward the Dock side.
+    for (label, dock_rect, dock_on_left) in [
+        ("left", Rectangle::new((4, 80).into(), (24, 24).into()), true),
+        ("right", Rectangle::new((330, 80).into(), (24, 24).into()), false),
+    ] {
+        let mut server = WaylandServer::new().unwrap();
+        mode::output(&mut server, (360, 240), 1.0, (0, 0));
+        server.enable_motion();
+        let mut app = TestClient::connect(&mut server);
+        let win = Native::new(&app);
+        let red = scene::solid(&app, (120, 90), 0xffff0000);
+        win.map(&mut app, &mut server, &red);
+        let id = win.id(&server, &app);
+        server.place_window(&id, (110, 60).into());
+        let mapping_order = server.window(&id).unwrap().mapping_order().unwrap();
+        server
+            .set_shell_dock_targets(
+                9,
+                None,
+                vec![DockWindowTarget {
+                    mapping_order,
+                    rect: dock_rect,
+                }],
+                Vec::new(),
+            )
+            .unwrap();
+        let mut canvas = scene::Canvas::new((360, 240), (0, 0), 1.0);
+        let t0 = Instant::now();
+        assert!(server.advance_motion(t0));
+        assert!(!server.advance_motion(t0 + Duration::from_secs(2)));
+        let _ = canvas.render_on(&server, None);
+
+        assert!(server.set_window_minimized(&id, true));
+        let t1 = t0 + Duration::from_secs(3);
+        assert!(server.advance_motion(t1));
+        assert!(server.advance_motion(t1 + Duration::from_millis(40)));
+        let pixels = canvas.render_on(&server, None).0;
+        let bounds = red_bounds(&pixels);
+        assert!(!bounds.is_empty(), "{label} dock frame must be visible");
+        let left_h = col_red_height(&pixels, bounds.loc.x + 1);
+        let right_h = col_red_height(&pixels, bounds.loc.x + bounds.size.w - 2);
+        if dock_on_left {
+            assert!(
+                right_h > left_h + 15,
+                "{label} dock must pinch left snout ({left_h}) narrower than right crown ({right_h})"
+            );
+        } else {
+            assert!(
+                left_h > right_h + 15,
+                "{label} dock must pinch right snout ({right_h}) narrower than left crown ({left_h})"
+            );
+        }
+    }
+
+    // 2. Every DockAnimation style minimizes and restores cleanly with live rendered pixels.
+    let mut now = Instant::now();
+    for style in [
+        DockAnimation::Genie,
+        DockAnimation::Scale,
+        DockAnimation::Card,
+        DockAnimation::Suck,
+        DockAnimation::Fold,
+        DockAnimation::Vortex,
+    ] {
+        let mut server = WaylandServer::new().unwrap();
+        mode::output(&mut server, (360, 240), 1.0, (0, 0));
+        server.enable_motion();
+        server.set_animations(Animations::new(true, 1.0).unwrap().with_dock(style));
+        let mut app = TestClient::connect(&mut server);
+        let win = Native::new(&app);
+        let red = scene::solid(&app, (100, 80), 0xffff0000);
+        win.map(&mut app, &mut server, &red);
+        let id = win.id(&server, &app);
+        server.place_window(&id, (120, 40).into());
+        let mapping_order = server.window(&id).unwrap().mapping_order().unwrap();
+        server
+            .set_shell_dock_targets(
+                9,
+                None,
+                vec![DockWindowTarget {
+                    mapping_order,
+                    rect: Rectangle::new((220, 204).into(), (24, 24).into()),
+                }],
+                Vec::new(),
+            )
+            .unwrap();
+        let mut canvas = scene::Canvas::new((360, 240), (0, 0), 1.0);
+        assert!(server.advance_motion(now));
+        assert!(!server.advance_motion(now + Duration::from_secs(2)));
+        let original = canvas.render_on(&server, None).0;
+
+        assert!(server.set_window_minimized(&id, true));
+        now += Duration::from_secs(3);
+        assert!(server.advance_motion(now));
+        assert!(server.advance_motion(now + Duration::from_millis(35)));
+        let min_bounds = red_bounds(&canvas.render_on(&server, None).0);
+        assert!(!min_bounds.is_empty(), "{style:?} minimize produced empty frame");
+
+        // Reversing mid-flight restores smoothly back to the full window.
+        assert!(server.set_window_minimized(&id, false));
+        now += Duration::from_millis(45);
+        assert!(server.advance_motion(now));
+        let restore_bounds = red_bounds(&canvas.render_on(&server, None).0);
+        assert!(!restore_bounds.is_empty(), "{style:?} restore produced empty frame");
+
+        now += Duration::from_secs(2);
+        assert!(!server.advance_motion(now));
+        assert_eq!(canvas.render_on(&server, None).0, original);
+    }
+}

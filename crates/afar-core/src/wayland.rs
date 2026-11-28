@@ -138,7 +138,7 @@ pub use idle::SceneVisibility;
 pub use interaction::{KeyboardWindowOperation, WindowLayoutResize, WindowMove};
 pub use keyboard::{KeyboardAction, KeyboardPress};
 pub use layout::{FloatingSnap, LayoutError, LayoutView, WindowPlacement};
-pub use motion::Animations;
+pub use motion::{Animations, DockAnimation};
 pub use observation::{DesktopChanges, WindowChange};
 pub use operation::{OperationError, OperationOutcome, WindowOperation};
 pub use output::{OutputConfiguration, OutputDescription, OutputLayoutId, OutputModeSet};

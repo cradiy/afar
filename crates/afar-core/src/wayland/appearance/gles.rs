@@ -9,7 +9,7 @@ use super::*;
 #[derive(Debug, Clone)]
 pub struct Programs {
     texture: GlesTexProgram,
-    genie: GlesTexProgram,
+    dock: GlesTexProgram,
     solid: GlesPixelProgram,
     ring: GlesPixelProgram,
     shadow: GlesPixelProgram,
@@ -97,13 +97,14 @@ impl AppearanceRenderer for GlesRenderer {
         let source = |source: &str| source.replace("//_SHAPE_", include_str!("shape.glsl"));
         let texture =
             self.compile_custom_texture_shader(source(include_str!("texture.frag")), &uniforms)?;
-        let genie = self.compile_custom_texture_shader(
-            include_str!("genie.frag"),
+        let dock = self.compile_custom_texture_shader(
+            include_str!("dock.frag"),
             &[
                 UniformName::new("dst_rect", UniformType::_4f),
-                UniformName::new("genie_y", UniformType::_2f),
-                UniformName::new("genie_x", UniformType::_4f),
-                UniformName::new("genie_params", UniformType::_3f),
+                UniformName::new("dock_meta", UniformType::_4f),
+                UniformName::new("dock_flow", UniformType::_4f),
+                UniformName::new("dock_edges", UniformType::_4f),
+                UniformName::new("dock_curve", UniformType::_4f),
                 UniformName::new("uv_span", UniformType::_2f),
                 UniformName::new("uv_min", UniformType::_2f),
                 UniformName::new("uv_max", UniformType::_2f),
@@ -129,7 +130,7 @@ impl AppearanceRenderer for GlesRenderer {
             .compile_custom_pixel_shader(source(include_str!("shadow.frag")), &shadow_uniforms)?;
         let programs = Programs {
             texture,
-            genie,
+            dock,
             solid,
             ring,
             shadow,
@@ -268,14 +269,15 @@ impl AppearanceRenderer for GlesRenderer {
         )
     }
 
-    fn draw_genie(
+    fn draw_dock_transition(
         frame: &mut Self::Frame<'_, '_>,
         programs: Option<&Programs>,
         texture: &Self::TextureId,
         source_size: smithay::utils::Size<i32, BufferCoord>,
-        spec: super::super::transition::genie::Spec<Physical>,
+        spec: super::super::transition::dock::Spec<Physical>,
         draw: Draw<'_>,
     ) -> Result<(), Self::Error> {
+        use super::super::DockAnimation;
         use smithay::backend::renderer::Texture;
         if draw.alpha <= 0. || draw.dst.is_empty() || source_size.is_empty() {
             return Ok(());
@@ -303,6 +305,13 @@ impl AppearanceRenderer for GlesRenderer {
             ((source_size.w as f32 - 0.5).max(0.5)) / cap_w,
             ((source_size.h as f32 - 0.5).max(0.5)) / cap_h,
         ];
+        let mode = match spec.style {
+            DockAnimation::Genie | DockAnimation::Suck => 0.,
+            DockAnimation::Scale => 1.,
+            DockAnimation::Card => 2.,
+            DockAnimation::Fold => 3.,
+            DockAnimation::Vortex => 4.,
+        };
         let uniforms = [
             Uniform::new(
                 "dst_rect",
@@ -313,23 +322,36 @@ impl AppearanceRenderer for GlesRenderer {
                     draw.dst.size.h as f32,
                 ],
             ),
-            Uniform::new("genie_y", [spec.y_top as f32, spec.y_bot as f32]),
             Uniform::new(
-                "genie_x",
+                "dock_meta",
                 [
-                    spec.c_trail as f32,
-                    spec.c_lead as f32,
-                    spec.w_trail as f32,
-                    spec.w_lead as f32,
+                    mode,
+                    if spec.edge.is_horizontal() { 1. } else { 0. },
+                    if spec.edge.flow_positive() { 1. } else { 0. },
+                    spec.corner_radius as f32,
                 ],
             ),
             Uniform::new(
-                "genie_params",
+                "dock_flow",
                 [
-                    spec.pinch as f32,
-                    spec.stretch as f32,
-                    if spec.bottom_dock { 1. } else { 0. },
+                    spec.flow_min as f32,
+                    spec.flow_max as f32,
+                    spec.flow_param as f32,
+                    spec.aux_param as f32,
                 ],
+            ),
+            Uniform::new(
+                "dock_edges",
+                [
+                    spec.edge_x[0] as f32,
+                    spec.edge_x[1] as f32,
+                    spec.edge_x[2] as f32,
+                    spec.edge_x[3] as f32,
+                ],
+            ),
+            Uniform::new(
+                "dock_curve",
+                [spec.curve[0] as f32, spec.curve[1] as f32, 0., 0.],
             ),
             Uniform::new("uv_span", [span_u, span_v]),
             Uniform::new("uv_min", uv_min),
@@ -343,7 +365,7 @@ impl AppearanceRenderer for GlesRenderer {
             &[],
             Transform::Normal,
             draw.alpha,
-            Some(&programs.genie),
+            Some(&programs.dock),
             &uniforms,
         )
     }

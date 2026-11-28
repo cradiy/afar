@@ -7,16 +7,38 @@ use smithay::{
 
 use super::{Resource, State, WaylandServer, Window, WlSurface};
 
+/// Visual transition style used for Dock launch, minimize, and restore animations.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum DockAnimation {
+    #[default]
+    Genie,
+    Scale,
+    Card,
+    Suck,
+    Fold,
+    Vortex,
+}
+
 /// Validated controls for compositor-owned visual transitions.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Animations {
     enabled: bool,
     speed: f64,
+    dock: DockAnimation,
 }
 
 impl Animations {
     pub fn new(enabled: bool, speed: f64) -> Option<Self> {
-        (speed.is_finite() && (0.1..=10.).contains(&speed)).then_some(Self { enabled, speed })
+        (speed.is_finite() && (0.1..=10.).contains(&speed)).then_some(Self {
+            enabled,
+            speed,
+            dock: DockAnimation::default(),
+        })
+    }
+
+    pub fn with_dock(mut self, dock: DockAnimation) -> Self {
+        self.dock = dock;
+        self
     }
 
     pub fn enabled(self) -> bool {
@@ -26,6 +48,10 @@ impl Animations {
     pub fn speed(self) -> f64 {
         self.speed
     }
+
+    pub fn dock(self) -> DockAnimation {
+        self.dock
+    }
 }
 
 impl Default for Animations {
@@ -33,6 +59,7 @@ impl Default for Animations {
         Self {
             enabled: true,
             speed: 1.,
+            dock: DockAnimation::default(),
         }
     }
 }
@@ -241,11 +268,11 @@ impl Window {
         )
     }
 
-    pub(super) fn has_genie_opening(&self) -> bool {
+    pub(super) fn has_dock_opening(&self) -> bool {
         self.visual
             .opening
             .as_ref()
-            .is_some_and(super::transition::Opening::is_genie)
+            .is_some_and(super::transition::Opening::is_dock)
     }
 
     pub(super) fn layout_content_scale(&self) -> Scale<f64> {
@@ -362,8 +389,12 @@ impl WaylandServer {
         }
         let now = Instant::now();
         let old_speed = self.state.animations.speed();
+        let dock_changed = self.state.animations.dock != settings.dock;
         for closing in &mut self.state.closing {
             closing.fade.integrate(now, old_speed);
+            if dock_changed {
+                closing.set_dock_style(settings.dock);
+            }
         }
         for closing in &mut self.state.layers.closing {
             closing.fade.integrate(now, old_speed);
@@ -383,6 +414,9 @@ impl WaylandServer {
         self.state.update_animated_windows(|window| {
             if let Some(opening) = &mut window.visual.opening {
                 opening.fade.integrate(now, old_speed);
+                if dock_changed {
+                    opening.set_dock_style(settings.dock);
+                }
             }
             if let Some(motion) = &mut window.motion {
                 motion.set_speed(settings.speed, now);
@@ -394,6 +428,9 @@ impl WaylandServer {
                 window.visual.opening = None;
             }
         });
+        if dock_changed {
+            self.state.output_update = true;
+        }
         if !settings.enabled {
             self.state.output_update = true;
             self.state.finish_visuals();
@@ -430,7 +467,12 @@ impl WaylandServer {
             if let Some(surface) = self.state.closing[index].minimizing_surface().cloned()
                 && let Some(destination) = self.state.minimize_destination(&surface)
             {
-                self.state.closing[index].update_destination(destination);
+                let edge = self
+                    .state
+                    .windows
+                    .get(&surface)
+                    .map(|window| self.state.dock_edge(window, destination));
+                self.state.closing[index].update_destination(destination, edge);
             }
         }
         self.state
@@ -456,10 +498,13 @@ impl WaylandServer {
                 .as_ref()
                 .is_some_and(super::transition::Opening::tracks_dock)
                 && let Some(destination) = self.state.minimize_destination(&surface)
-                && let Some(opening) =
-                    &mut self.state.windows.get_mut(&surface).unwrap().visual.opening
             {
-                opening.update_dock_origin(destination);
+                let edge = self.state.dock_edge(&self.state.windows[&surface], destination);
+                if let Some(opening) =
+                    &mut self.state.windows.get_mut(&surface).unwrap().visual.opening
+                {
+                    opening.update_dock_origin(destination, edge);
+                }
             }
         }
         self.state.update_animated_windows(|window| {

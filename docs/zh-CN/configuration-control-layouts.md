@@ -42,7 +42,7 @@
   - `output "<NAME>" { mode "<W>x<H>[@<Hz>]"; position x=<i32> y=<i32>; transform "<name>"; scale <f64>; }`：按显示输出名称设置显示器配置（至少包含 `mode`、`position`、`transform`、`scale` 之一；`transform` 支持 `normal`、`90`、`180`、`270`、`flipped`、`flipped-90`、`flipped-180`、`flipped-270`）。`config.get --source runtime` 导出运行时缩放时会保留既有的 `mode`、`position` 与 `transform`。
   - `spawn-at-startup "<EXECUTABLE>" ["<ARG>"...]`：字面参数数组，在输出就绪后仅于启动时执行一次（若启用 `--xwayland` 则等待其就绪）。
 - **全局单例节**：
-  - `animations`：`enabled`（`bool`）、`speed`（`f64`）。
+  - `animations`：`enabled`（`bool`）、`speed`（`f64`）、`dock`（`"genie"` | `"scale"` | `"card"` | `"suck"` | `"fold"` | `"vortex"`，默认 `"genie"`，应用从 Dock 启动、最小化及恢复共用，自动适配底部/顶部/左侧/右侧停靠栏方向）。
   - `appearance`：`corner-radius`、`focus-ring`（`width`、`color`）、`shadow`（`enabled`、`radius`、`unfocused-radius`、`spread`、`offset-x`、`offset-y`、`color`、`unfocused-color`、`floating-only`）、`titlebar`（`enabled`、`height`、`theme`、`buttons-side`、`buttons`、`button-style`、`title-align`、`show-icon`）。
   - `bindings`：`bind "<CHORD>" [allow-when-locked=#true] { <action> ...; }` 与 `unbind "<CHORD>"`。`allow-when-locked=#true` 仅允许配合 `app.spawn` 使用；`bindings` 亦支持未锁屏时触发正常退出的 `session.quit`。
   - `keyboard`：`xkb`、`repeat-delay`、`repeat-rate`、`operation`（`step`、`fine-step`、`fast-step`）。

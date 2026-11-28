@@ -26,7 +26,7 @@ use super::{
 
 // Closing pictures are optional visual state. Retire oldest pictures under
 // churn rather than retaining unbounded client imports after their windows die.
-pub(in crate::wayland) mod genie;
+pub(in crate::wayland) mod dock;
 pub(super) mod snapshot;
 
 const MAX_CLOSING: usize = 16;
@@ -99,8 +99,10 @@ enum OpeningKind {
         geometry: Rectangle<f64, Logical>,
         opacity: f32,
     },
-    Genie {
+    Dock {
         dock: Rectangle<f64, Logical>,
+        edge: dock::DockEdge,
+        style: super::DockAnimation,
         track_dock: bool,
     },
 }
@@ -113,64 +115,97 @@ impl Opening {
         }
     }
 
-    pub(super) fn from_dock(dock: Rectangle<f64, Logical>) -> Self {
+    pub(super) fn from_dock(
+        dock: Rectangle<f64, Logical>,
+        edge: dock::DockEdge,
+        style: super::DockAnimation,
+    ) -> Self {
         Self {
             fade: Fade::default(),
-            kind: OpeningKind::Genie {
+            kind: OpeningKind::Dock {
                 dock,
+                edge,
+                style,
                 track_dock: true,
             },
         }
     }
 
-    pub(super) fn genie_restore(dock: Rectangle<f64, Logical>, progress: f64) -> Self {
+    pub(super) fn dock_restore(
+        dock: Rectangle<f64, Logical>,
+        edge: dock::DockEdge,
+        style: super::DockAnimation,
+        progress: f64,
+    ) -> Self {
         Self {
             fade: Fade::with_state(progress, 0.),
-            kind: OpeningKind::Genie {
+            kind: OpeningKind::Dock {
                 dock,
+                edge,
+                style,
                 track_dock: true,
             },
         }
     }
 
-    pub(super) fn is_genie(&self) -> bool {
-        matches!(self.kind, OpeningKind::Genie { .. })
+    pub(super) fn is_dock(&self) -> bool {
+        matches!(self.kind, OpeningKind::Dock { .. })
     }
 
-    pub(super) fn genie_dock(&self) -> Option<Rectangle<f64, Logical>> {
+    pub(super) fn dock_target(
+        &self,
+    ) -> Option<(Rectangle<f64, Logical>, dock::DockEdge, super::DockAnimation)> {
         match self.kind {
-            OpeningKind::Genie { dock, .. } => Some(dock),
+            OpeningKind::Dock {
+                dock, edge, style, ..
+            } => Some((dock, edge, style)),
             _ => None,
+        }
+    }
+
+    pub(super) fn set_dock_style(&mut self, next: super::DockAnimation) {
+        if let OpeningKind::Dock { style, .. } = &mut self.kind
+            && *style != next
+        {
+            *style = next;
+            self.fade.revision.increment();
         }
     }
 
     pub(super) fn tracks_dock(&self) -> bool {
         matches!(
             self.kind,
-            OpeningKind::Genie {
+            OpeningKind::Dock {
                 track_dock: true,
                 ..
             }
         )
     }
 
-    pub(super) fn update_dock_origin(&mut self, next: Rectangle<f64, Logical>) {
-        if let OpeningKind::Genie {
+    pub(super) fn update_dock_origin(
+        &mut self,
+        next: Rectangle<f64, Logical>,
+        next_edge: dock::DockEdge,
+    ) {
+        if let OpeningKind::Dock {
             dock,
+            edge,
             track_dock: true,
+            ..
         } = &mut self.kind
-            && *dock != next
+            && (*dock != next || *edge != next_edge)
         {
             *dock = next;
+            *edge = next_edge;
             self.fade.revision.increment();
         }
     }
 
     pub(super) fn geometry(&self, target: Rectangle<f64, Logical>) -> Rectangle<f64, Logical> {
         match self.kind {
-            OpeningKind::Genie { dock, .. } => {
-                genie::Spec::new(target, dock, self.fade.rendered).bounds()
-            }
+            OpeningKind::Dock {
+                dock, edge, style, ..
+            } => dock::Spec::new(style, edge, target, dock, self.fade.rendered, 0.).bounds(),
             OpeningKind::FromGeometry { geometry, .. } => {
                 interpolate_rect(target, geometry, self.fade.rendered)
             }
@@ -190,7 +225,7 @@ impl Opening {
 
     pub(super) fn opacity(&self) -> f32 {
         match self.kind {
-            OpeningKind::Genie { .. } => dock_opacity(1. - self.fade.rendered),
+            OpeningKind::Dock { .. } => dock_opacity(1. - self.fade.rendered),
             OpeningKind::FromGeometry { opacity, .. } => {
                 1. - (1. - opacity) * self.fade.rendered as f32
             }
@@ -312,6 +347,8 @@ pub(super) struct ClosingLayer {
 struct Minimizing {
     surface: ObjectId,
     destination: Rectangle<f64, Logical>,
+    edge: dock::DockEdge,
+    style: super::DockAnimation,
 }
 
 pub(super) enum WindowLayer<R: AppearanceRenderer> {
@@ -619,20 +656,31 @@ impl<R: AppearanceRenderer> WindowImage<R> {
             image: self.clone(),
             index,
             closing: None,
-            genie: None,
+            dock: None,
         })
     }
 
-    pub(super) fn live_genie(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn live_dock(
         self: &Rc<Self>,
         dock: Rectangle<f64, Physical>,
+        edge: dock::DockEdge,
+        style: super::DockAnimation,
         progress: f64,
         alpha: f32,
+        corner_radius: f64,
         revision: CommitCounter,
     ) -> impl Iterator<Item = WindowElement<R>> + '_ {
         self.set_effects_enabled(false);
-        let sample = (!self.bounds.is_empty()).then(|| GenieSample {
-            spec: genie::Spec::new(self.bounds.to_f64(), dock, progress),
+        let sample = (!self.bounds.is_empty()).then(|| DockSample {
+            spec: dock::Spec::new(
+                style,
+                edge,
+                self.bounds.to_f64(),
+                dock,
+                progress,
+                corner_radius,
+            ),
             alpha,
             revision,
         });
@@ -640,7 +688,7 @@ impl<R: AppearanceRenderer> WindowImage<R> {
             image: self.clone(),
             index,
             closing: None,
-            genie: sample,
+            dock: sample,
         })
     }
 }
@@ -654,11 +702,28 @@ impl Closing {
         self.minimizing.as_ref().map(|m| &m.surface)
     }
 
-    pub(super) fn update_destination(&mut self, destination: Rectangle<f64, Logical>) {
+    pub(super) fn set_dock_style(&mut self, style: super::DockAnimation) {
         if let Some(minimizing) = &mut self.minimizing
-            && minimizing.destination != destination
+            && minimizing.style != style
+        {
+            minimizing.style = style;
+            self.fade.revision.increment();
+        }
+    }
+
+    pub(super) fn update_destination(
+        &mut self,
+        destination: Rectangle<f64, Logical>,
+        edge: Option<dock::DockEdge>,
+    ) {
+        if let Some(minimizing) = &mut self.minimizing
+            && (minimizing.destination != destination
+                || edge.is_some_and(|next| next != minimizing.edge))
         {
             minimizing.destination = destination;
+            if let Some(next_edge) = edge {
+                minimizing.edge = next_edge;
+            }
             self.fade.revision.increment();
         }
     }
@@ -669,6 +734,7 @@ impl Closing {
         origin: Point<i32, Logical>,
         scale: Scale<f64>,
         effects: bool,
+        corner_radius: u32,
     ) -> Vec<WindowElement<R>> {
         let Some(image) = self.visual.image::<R>().filter(|image| {
             image.context == renderer.context_id().erased()
@@ -678,29 +744,37 @@ impl Closing {
             return Vec::new();
         };
         image.set_effects_enabled(effects && self.minimizing.is_none());
-        let genie = self.minimizing.as_ref().map(|minimizing| {
+        let radius_phys = f64::from(corner_radius) * scale.x.min(scale.y);
+        let dock_sample = self.minimizing.as_ref().map(|minimizing| {
             let destination = minimizing.destination;
             let dock = Rectangle::new(
                 (destination.loc - origin.to_f64()).to_physical(scale),
                 destination.size.to_physical(scale),
             );
-            GenieSample {
-                spec: genie::Spec::new(image.bounds.to_f64(), dock, 1. - self.fade.rendered),
+            DockSample {
+                spec: dock::Spec::new(
+                    minimizing.style,
+                    minimizing.edge,
+                    image.bounds.to_f64(),
+                    dock,
+                    1. - self.fade.rendered,
+                    radius_phys,
+                ),
                 alpha: dock_opacity(self.fade.rendered),
                 revision: self.fade.revision,
             }
         });
-        let alpha = genie.map_or(self.fade.rendered as f32, |g| g.alpha);
+        let alpha = dock_sample.map_or(self.fade.rendered as f32, |d| d.alpha);
         let sample = ClosingSample {
             alpha,
             revision: self.fade.revision,
-            geometry: genie.map(|g| g.spec.bounds_i32()),
+            geometry: dock_sample.map(|d| d.spec.bounds_i32()),
         };
         image
             .closing_ids
             .get_or_init(|| (0..image.elements.len()).map(|_| Id::new()).collect());
         // Only the group contributes pixels during the minimize animation.
-        let start = if genie.is_some() {
+        let start = if dock_sample.is_some() {
             image.elements.len().saturating_sub(1)
         } else {
             0
@@ -710,7 +784,7 @@ impl Closing {
                 image: image.clone(),
                 index,
                 closing: Some(sample),
-                genie,
+                dock: dock_sample,
             })
             .collect()
     }
@@ -750,7 +824,7 @@ impl ClosingLayer {
                 image: image.clone(),
                 index,
                 closing: Some(sample),
-                genie: None,
+                dock: None,
             })
             .collect()
     }
@@ -760,7 +834,7 @@ pub struct WindowElement<R: AppearanceRenderer> {
     image: Rc<WindowImage<R>>,
     index: usize,
     closing: Option<ClosingSample>,
-    genie: Option<GenieSample>,
+    dock: Option<DockSample>,
 }
 
 #[derive(Clone, Copy)]
@@ -771,8 +845,8 @@ struct ClosingSample {
 }
 
 #[derive(Clone, Copy)]
-struct GenieSample {
-    spec: genie::Spec<Physical>,
+struct DockSample {
+    spec: dock::Spec<Physical>,
     alpha: f32,
     revision: CommitCounter,
 }
@@ -791,7 +865,7 @@ impl<R: AppearanceRenderer> WindowElement<R> {
         &self.image.elements[self.index].layer
     }
     fn grouped(&self) -> bool {
-        (self.closing.is_some() || self.genie.is_some() || self.image.opacity < 1.)
+        (self.closing.is_some() || self.dock.is_some() || self.image.opacity < 1.)
             && !self.image.bounds.is_empty()
     }
     fn group_root(&self) -> bool {
@@ -801,7 +875,7 @@ impl<R: AppearanceRenderer> WindowElement<R> {
         let transition_alpha = self
             .closing
             .map(|c| c.alpha)
-            .or_else(|| self.genie.map(|g| g.alpha))
+            .or_else(|| self.dock.map(|d| d.alpha))
             .unwrap_or(1.);
         self.image.opacity * transition_alpha
     }
@@ -818,8 +892,8 @@ impl<R: AppearanceRenderer> Element for WindowElement<R> {
         if let Some(closing) = self.closing {
             return closing.revision;
         }
-        if let Some(genie) = self.genie {
-            return genie.revision;
+        if let Some(dock) = self.dock {
+            return dock.revision;
         }
         if self.group_root() {
             self.image.revision.get()
@@ -845,7 +919,7 @@ impl<R: AppearanceRenderer> Element for WindowElement<R> {
         if self.group_root() {
             self.closing
                 .and_then(|closing| closing.geometry)
-                .or_else(|| self.genie.map(|genie| genie.spec.bounds_i32()))
+                .or_else(|| self.dock.map(|dock| dock.spec.bounds_i32()))
                 .unwrap_or(self.image.bounds)
         } else {
             self.surface().geometry(scale)
@@ -865,7 +939,7 @@ impl<R: AppearanceRenderer> Element for WindowElement<R> {
             let transition_alpha = self
                 .closing
                 .map(|c| c.alpha)
-                .or_else(|| self.genie.map(|g| g.alpha))
+                .or_else(|| self.dock.map(|d| d.alpha))
                 .unwrap_or(1.);
             self.surface().alpha() * transition_alpha
         }
@@ -878,7 +952,7 @@ impl<R: AppearanceRenderer> Element for WindowElement<R> {
         scale: Scale<f64>,
         commit: Option<CommitCounter>,
     ) -> DamageSet<i32, Physical> {
-        if self.closing.is_none() && self.genie.is_none() && !self.grouped() {
+        if self.closing.is_none() && self.dock.is_none() && !self.grouped() {
             return self.surface().damage_since(scale, commit);
         }
         if commit == Some(self.current_commit()) {
@@ -888,7 +962,7 @@ impl<R: AppearanceRenderer> Element for WindowElement<R> {
         }
     }
     fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
-        if self.genie.is_some()
+        if self.dock.is_some()
             || self.opacity() < 1.
             || (self.group_root() && self.image.has_blur())
         {
@@ -950,13 +1024,13 @@ where
             // their pixels have already been composited into the root picture.
             if self.group_root() {
                 R::prepare_window(frame, &self.image)?;
-                if let Some(genie) = self.genie {
-                    return R::draw_genie(
+                if let Some(dock) = self.dock {
+                    return R::draw_dock_transition(
                         frame,
                         self.image.programs.as_ref(),
                         self.image.group.borrow().as_ref().unwrap(),
                         (self.image.bounds.size.w, self.image.bounds.size.h).into(),
-                        genie.spec,
+                        dock.spec,
                         super::appearance::Draw {
                             src,
                             dst,
@@ -1002,11 +1076,18 @@ impl State {
         if self.animate_placements()
             && let Some(destination) = self.minimize_destination(surface)
         {
+            let edge = self
+                .windows
+                .get(surface)
+                .map_or(dock::DockEdge::Bottom, |w| self.dock_edge(w, destination));
+            let style = self.animations.dock();
             self.start_exit_visual(
                 surface,
                 Some(Minimizing {
                     surface: surface.clone(),
                     destination,
+                    edge,
+                    style,
                 }),
             );
         }
@@ -1022,14 +1103,22 @@ impl State {
         {
             return;
         }
+        let style = self.animations.dock();
         let opening = if let Some(closing) = previous
             && let Some(minimizing) = closing.minimizing
         {
             let progress = (1. - closing.fade.rendered).clamp(0., 1.);
-            Some(Opening::genie_restore(minimizing.destination, progress))
+            Some(Opening::dock_restore(
+                minimizing.destination,
+                minimizing.edge,
+                style,
+                progress,
+            ))
         } else {
-            self.minimize_destination(surface)
-                .map(|dock| Opening::genie_restore(dock, 1.))
+            self.minimize_destination(surface).map(|dock| {
+                let edge = self.dock_edge(window, dock);
+                Opening::dock_restore(dock, edge, style, 1.)
+            })
         };
         if let Some(opening) = opening {
             self.windows.get_mut(surface).unwrap().visual.opening = Some(opening);

@@ -220,12 +220,12 @@ pub trait AppearanceRenderer: Renderer + ImportAll + ImportMem + Sized + 'static
         color: [f32; 4],
         draw: Draw<'_>,
     ) -> Result<(), Self::Error>;
-    fn draw_genie(
+    fn draw_dock_transition(
         frame: &mut Self::Frame<'_, '_>,
         programs: Option<&Self::Programs>,
         texture: &Self::TextureId,
         source_size: smithay::utils::Size<i32, BufferCoord>,
-        spec: super::transition::genie::Spec<Physical>,
+        spec: super::transition::dock::Spec<Physical>,
         draw: Draw<'_>,
     ) -> Result<(), Self::Error>;
 }

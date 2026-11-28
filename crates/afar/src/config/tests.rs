@@ -1,6 +1,27 @@
 use super::*;
 
 #[test]
+fn dock_animation_styles_default_and_parse_all_variants() {
+    use afar_core::wayland::DockAnimation;
+
+    let defaults = Settings::parse(Path::new("defaults.kdl"), "").unwrap();
+    assert_eq!(defaults.animations.dock(), DockAnimation::Genie);
+
+    for (name, expected) in [
+        ("genie", DockAnimation::Genie),
+        ("scale", DockAnimation::Scale),
+        ("card", DockAnimation::Card),
+        ("suck", DockAnimation::Suck),
+        ("fold", DockAnimation::Fold),
+        ("vortex", DockAnimation::Vortex),
+    ] {
+        let source = format!("animations {{ dock \"{name}\"; }}");
+        let parsed = Settings::parse(Path::new("dock.kdl"), &source).unwrap();
+        assert_eq!(parsed.animations.dock(), expected);
+    }
+}
+
+#[test]
 fn a_named_pipe_is_rejected_without_waiting_for_a_writer() {
     use rustix::fs::{CWD, Mode, OFlags, mkfifoat, open};
     use std::{sync::mpsc, thread, time::Duration};
@@ -47,6 +68,8 @@ fn invalid_kdl_and_semantic_errors_reject_the_complete_candidate_with_locations(
         "animations { speed \"slow\"; }",
         "animations { enabled true; }",
         "animations { speed 1.0; speed 2.0; }",
+        "animations { dock \"bounce\"; }",
+        "animations { dock 1; }",
         "animations { unknown 1; }",
         "keyboard { operation { fine-step -1; } }",
         "pointer { move-modifier \"Windows\"; }",

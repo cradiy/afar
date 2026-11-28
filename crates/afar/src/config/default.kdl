@@ -1,6 +1,7 @@
 animations {
     enabled #true
     speed 1.0
+    dock "genie"
 }
 appearance {
     corner-radius 12

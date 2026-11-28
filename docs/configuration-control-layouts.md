@@ -85,7 +85,10 @@ validator accepts these top-level sections:
   - `spawn-at-startup "<EXECUTABLE>" ["<ARG>"...]`: Literal startup argument
     vectors launched once after session output readiness.
 - **Singleton sections**:
-  - `animations`: `enabled` (`bool`), `speed` (`f64`).
+  - `animations`: `enabled` (`bool`), `speed` (`f64`), `dock` (`"genie"` |
+    `"scale"` | `"card"` | `"suck"` | `"fold"` | `"vortex"`, default `"genie"`,
+    shared by Dock launch, minimize, and restore animations with automatic
+    `Bottom` / `Top` / `Left` / `Right` dock edge adaptation).
   - `appearance`: `corner-radius`, `focus-ring` (`width`, `color`), `shadow`
     (`enabled`, `radius`, `unfocused-radius`, `spread`, `offset-x`,
     `offset-y`, `color`, `unfocused-color`, `floating-only`), `titlebar`
