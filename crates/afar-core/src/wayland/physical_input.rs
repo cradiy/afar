@@ -14,7 +14,7 @@ use smithay::{
     utils::{Logical, Point},
 };
 
-use super::{InputActivity, WaylandServer, pointer::axis_frame, pointer_gestures::Kind};
+use super::{InputActivity, WaylandServer, pointer::axis_frame_scaled, pointer_gestures::Kind};
 
 impl WaylandServer {
     /// Route authorized physical input through the same keyboard, pointer and
@@ -34,13 +34,29 @@ impl WaylandServer {
         T: FnOnce(&mut Self, Point<f64, Logical>),
     {
         match event {
-            InputEvent::DeviceAdded { device }
-                if device.has_capability(DeviceCapability::Touch) =>
-            {
-                self.state.touch.devices.push(device.clone());
-                self.state.set_touch_available(true);
+            InputEvent::DeviceAdded { device } => {
+                if device.has_capability(DeviceCapability::Touch) {
+                    self.state.touch.devices.push(device.clone());
+                    self.state.set_touch_available(true);
+                }
+                if device.has_capability(DeviceCapability::Pointer) {
+                    let touchpad = crate::backend::is_touchpad_device(device);
+                    if let Some((_, existing)) = self
+                        .state
+                        .pointer_touchpads
+                        .iter_mut()
+                        .find(|(known, _)| known == device)
+                    {
+                        *existing = touchpad;
+                    } else {
+                        self.state.pointer_touchpads.push((device.clone(), touchpad));
+                    }
+                }
             }
             InputEvent::DeviceRemoved { device } => {
+                self.state
+                    .pointer_touchpads
+                    .retain(|(known, _)| known != device);
                 if self
                     .state
                     .touch
@@ -161,7 +177,24 @@ impl WaylandServer {
                         event.time(),
                     );
                 }
-                self.pointer_axis(axis_frame::<LibinputInputBackend>(event))
+                let device = event.device();
+                let touchpad = if let Some((_, cached)) = self
+                    .state
+                    .pointer_touchpads
+                    .iter()
+                    .find(|(known, _)| known == &device)
+                {
+                    *cached
+                } else {
+                    let cached = crate::backend::is_touchpad_device(&device);
+                    self.state.pointer_touchpads.push((device.clone(), cached));
+                    cached
+                };
+                let factor = self
+                    .state
+                    .input_configuration
+                    .scroll_factor_for(device.name().as_ref(), touchpad);
+                self.pointer_axis(axis_frame_scaled::<LibinputInputBackend>(event, factor))
             }
             InputEvent::Special(event) => self.state.pad_event(event),
             InputEvent::TabletToolProximity { event } => match event.state() {

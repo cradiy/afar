@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use super::{Error, KdlNode, KdlValue, Reader};
-use afar_core::backend::{AccelSpeed, AccelerationProfile, DeviceParameters, InputConfiguration};
+use afar_core::backend::{
+    AccelSpeed, AccelerationProfile, ClickMethod, DeviceParameters, InputConfiguration, ScrollFactor,
+};
 
 impl Reader<'_> {
     pub(super) fn input(&self, node: &KdlNode) -> Result<Arc<InputConfiguration>, Error> {
@@ -85,6 +87,31 @@ impl Reader<'_> {
                 "tap-drag" if touchpad => parameters.tap_drag = Some(self.boolean(node)?),
                 "disable-while-typing" if touchpad => {
                     parameters.disable_while_typing = Some(self.boolean(node)?)
+                }
+                "click-method" if touchpad => {
+                    parameters.click_method = Some(match self.string(node)? {
+                        "button-areas" => ClickMethod::ButtonAreas,
+                        "clickfinger" => ClickMethod::Clickfinger,
+                        _ => {
+                            return self
+                                .fail(node, "click-method must be button-areas or clickfinger");
+                        }
+                    })
+                }
+                "middle-emulation" => parameters.middle_emulation = Some(self.boolean(node)?),
+                "scroll-factor" => {
+                    self.shape(node, 1, &[], false)?;
+                    let value = node
+                        .get(0)
+                        .and_then(|value| {
+                            value
+                                .as_float()
+                                .or_else(|| value.as_integer().map(|value| value as f64))
+                        })
+                        .ok_or_else(|| self.error(node, "scroll-factor requires a number"))?;
+                    parameters.scroll_factor = Some(
+                        ScrollFactor::new(value).map_err(|message| self.error(node, message))?,
+                    );
                 }
                 _ => return self.fail(node, "unknown input setting for this device class"),
             }

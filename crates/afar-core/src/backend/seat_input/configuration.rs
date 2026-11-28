@@ -1,6 +1,8 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use smithay::reexports::input::{AccelProfile, Device, DeviceCapability, DeviceConfigError};
+use smithay::reexports::input::{
+    AccelProfile, ClickMethod as NativeClickMethod, Device, DeviceCapability, DeviceConfigError,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AccelSpeed(f64);
@@ -11,6 +13,22 @@ impl AccelSpeed {
         } else {
             Err("accel-speed must be a finite number between -1 and 1")
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollFactor(f64);
+impl ScrollFactor {
+    pub fn new(value: f64) -> Result<Self, &'static str> {
+        if value.is_finite() && (0.05..=20.).contains(&value) {
+            Ok(Self(value))
+        } else {
+            Err("scroll-factor must be a finite number between 0.05 and 20")
+        }
+    }
+
+    pub fn get(self) -> f64 {
+        self.0
     }
 }
 
@@ -28,6 +46,20 @@ impl AccelerationProfile {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClickMethod {
+    ButtonAreas,
+    Clickfinger,
+}
+impl ClickMethod {
+    fn native(self) -> NativeClickMethod {
+        match self {
+            Self::ButtonAreas => NativeClickMethod::ButtonAreas,
+            Self::Clickfinger => NativeClickMethod::Clickfinger,
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct DeviceParameters {
     pub accel_speed: Option<AccelSpeed>,
@@ -37,6 +69,9 @@ pub struct DeviceParameters {
     pub tap: Option<bool>,
     pub tap_drag: Option<bool>,
     pub disable_while_typing: Option<bool>,
+    pub click_method: Option<ClickMethod>,
+    pub middle_emulation: Option<bool>,
+    pub scroll_factor: Option<ScrollFactor>,
 }
 impl DeviceParameters {
     fn overlay(self, other: Self) -> Self {
@@ -48,6 +83,9 @@ impl DeviceParameters {
             tap: other.tap.or(self.tap),
             tap_drag: other.tap_drag.or(self.tap_drag),
             disable_while_typing: other.disable_while_typing.or(self.disable_while_typing),
+            click_method: other.click_method.or(self.click_method),
+            middle_emulation: other.middle_emulation.or(self.middle_emulation),
+            scroll_factor: other.scroll_factor.or(self.scroll_factor),
         }
     }
 }
@@ -57,6 +95,27 @@ pub struct InputConfiguration {
     pub mouse: DeviceParameters,
     pub touchpad: DeviceParameters,
     pub devices: BTreeMap<String, DeviceParameters>,
+}
+impl InputConfiguration {
+    pub fn scroll_factor_for(&self, device_name: &str, touchpad: bool) -> f64 {
+        let base = if touchpad { self.touchpad } else { self.mouse };
+        base.overlay(self.devices.get(device_name).copied().unwrap_or_default())
+            .scroll_factor
+            .map_or(1.0, ScrollFactor::get)
+    }
+}
+
+pub(crate) fn is_touchpad_device(device: &Device) -> bool {
+    smithay::reexports::udev::Device::from_subsystem_sysname(
+        "input".into(),
+        device.sysname().into(),
+    )
+    .ok()
+    .and_then(|udev| {
+        udev.property_value("ID_INPUT_TOUCHPAD")
+            .map(|value| value == "1")
+    })
+    .unwrap_or_else(|| device.config_tap_finger_count() > 0)
 }
 
 pub(super) struct Pointer {
@@ -193,10 +252,34 @@ impl Pointer {
             device.config_dwt_enabled(),
             config_dwt_set_enabled
         );
-        log::info!(target: "afar::interaction", "Input configured device={:?} sysname={} touchpad={} accel_speed={} accel_profile={:?} natural_scroll={} left_handed={} tap={} tap_drag={} disable_while_typing={}",
+        let click_method = requested
+            .click_method
+            .map(ClickMethod::native)
+            .or_else(|| device.config_click_default_method());
+        if let Some(method) = click_method {
+            if device.config_click_methods().contains(&method) {
+                if device.config_click_method() != Some(method)
+                    && let Err(error) = device.config_click_set_method(method)
+                {
+                    report(device, "click-method", error);
+                }
+            } else if requested.click_method.is_some() {
+                report(device, "click-method", DeviceConfigError::Unsupported);
+            }
+        }
+        setting!(
+            "middle-emulation",
+            requested.middle_emulation,
+            device.config_middle_emulation_is_available(),
+            device.config_middle_emulation_default_enabled(),
+            device.config_middle_emulation_enabled(),
+            config_middle_emulation_set_enabled
+        );
+        log::info!(target: "afar::interaction", "Input configured device={:?} sysname={} touchpad={} accel_speed={} accel_profile={:?} natural_scroll={} left_handed={} tap={} tap_drag={} disable_while_typing={} click_method={:?} middle_emulation={} scroll_factor={:?}",
             device.name(), device.sysname(), self.touchpad, device.config_accel_speed(), device.config_accel_profile(),
             device.config_scroll_natural_scroll_enabled(), device.config_left_handed(), device.config_tap_enabled(),
-            device.config_tap_drag_enabled(), device.config_dwt_enabled());
+            device.config_tap_drag_enabled(), device.config_dwt_enabled(), device.config_click_method(),
+            device.config_middle_emulation_enabled(), requested.scroll_factor);
     }
 }
 fn report(device: &Device, setting: &str, error: DeviceConfigError) {

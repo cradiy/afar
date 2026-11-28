@@ -251,3 +251,49 @@ fn modifier_move_restores_maximized_windows_but_modifier_resize_preserves_their_
         ]
     );
 }
+
+#[test]
+fn focus_follows_mouse_focuses_hovered_window_without_raising_or_fighting_keyboard() {
+    let mut server = WaylandServer::new().unwrap();
+    let settings = Settings::parse(
+        std::path::Path::new("ffm.kdl"),
+        "layout { default \"floating\"; }\npointer { focus-follows-mouse #true; }\n",
+    )
+    .unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, settings).unwrap();
+    output(&mut server, (1000, 700), 1.0);
+    let mut client = Client::new(&mut server);
+    let back = client.window(&mut server, (300, 200));
+    let front = client.window(&mut server, (300, 200));
+    policy.reconcile_windows(&mut server, true);
+    server.place_window(&back.id, (40, 40).into());
+    server.place_window(&front.id, (200, 40).into());
+    let _ = server.activate_window(&front.id);
+    assert_eq!(server.keyboard_focus(), Some(&front.id));
+    let front_initial_hit = server.window_under((250., 100.).into()).unwrap().window;
+    assert_eq!(front_initial_hit, front.id);
+
+    // Moving the pointer onto the exposed region of `back` focuses `back` without raising it over `front`.
+    server.pointer_motion((80., 100.).into(), InputTime::now());
+    policy.pointer_motion(&mut server);
+    assert_eq!(server.keyboard_focus(), Some(&back.id));
+    assert_eq!(
+        server.window_under((250., 100.).into()).unwrap().window,
+        front.id,
+        "hover focus must not raise `back` above `front`"
+    );
+
+    // Further motion inside `back` does not fight an explicit keyboard focus change back to `front`.
+    assert!(server.activate_window(&front.id));
+    assert_eq!(server.keyboard_focus(), Some(&front.id));
+    server.pointer_motion((90., 110.).into(), InputTime::now());
+    policy.pointer_motion(&mut server);
+    assert_eq!(server.keyboard_focus(), Some(&front.id));
+
+    // Entering `front` and then returning to `back` focuses `back` again.
+    server.pointer_motion((250., 100.).into(), InputTime::now());
+    policy.pointer_motion(&mut server);
+    server.pointer_motion((80., 100.).into(), InputTime::now());
+    policy.pointer_motion(&mut server);
+    assert_eq!(server.keyboard_focus(), Some(&back.id));
+}

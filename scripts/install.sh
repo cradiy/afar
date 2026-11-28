@@ -465,6 +465,17 @@ if [[ $INIT_CONFIG -eq 1 ]]; then
                         if [[ -n "$LAUNCHER_CMD" ]]; then
                             printf '    bind "Super+D" { app.spawn "%s"; }\n' "$LAUNCHER_CMD" >>"$tmp_config"
                         fi
+                        printf '    bind "Super+Shift+E" { session.quit; }\n' >>"$tmp_config"
+                        if command -v wpctl >/dev/null 2>&1; then
+                            printf '    bind "XF86AudioRaiseVolume" allow-when-locked=#true { app.spawn "wpctl" "set-volume" "@DEFAULT_AUDIO_SINK@" "5%%+"; }\n' >>"$tmp_config"
+                            printf '    bind "XF86AudioLowerVolume" allow-when-locked=#true { app.spawn "wpctl" "set-volume" "@DEFAULT_AUDIO_SINK@" "5%%-"; }\n' >>"$tmp_config"
+                            printf '    bind "XF86AudioMute" allow-when-locked=#true { app.spawn "wpctl" "set-mute" "@DEFAULT_AUDIO_SINK@" "toggle"; }\n' >>"$tmp_config"
+                            printf '    bind "XF86AudioMicMute" allow-when-locked=#true { app.spawn "wpctl" "set-mute" "@DEFAULT_AUDIO_SOURCE@" "toggle"; }\n' >>"$tmp_config"
+                        fi
+                        if command -v brightnessctl >/dev/null 2>&1; then
+                            printf '    bind "XF86MonBrightnessUp" allow-when-locked=#true { app.spawn "brightnessctl" "set" "5%%+"; }\n' >>"$tmp_config"
+                            printf '    bind "XF86MonBrightnessDown" allow-when-locked=#true { app.spawn "brightnessctl" "set" "5%%-"; }\n' >>"$tmp_config"
+                        fi
                     fi
                 done < <("$afar_bin" --print-default-config)
 

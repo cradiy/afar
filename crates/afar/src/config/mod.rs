@@ -89,6 +89,7 @@ pub(crate) struct Pointer {
     pub top_edge_maximize: bool,
     pub edge_threshold: i32,
     pub snap_distance: i32,
+    pub focus_follows_mouse: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -400,6 +401,7 @@ impl Settings {
                         "pointer snap-distance must be an integer from 0 to 48",
                     )
                     .unwrap(),
+                focus_follows_mouse: false,
             },
             switcher: Switcher {
                 wrap: reader.boolean(switcher.get("wrap").unwrap()).unwrap(),
@@ -691,6 +693,9 @@ impl Settings {
                                     48,
                                     "pointer snap-distance must be an integer from 0 to 48",
                                 )?
+                            }
+                            "focus-follows-mouse" => {
+                                self.pointer.focus_follows_mouse = reader.boolean(node)?
                             }
                             _ => return reader.fail(node, "unknown pointer setting"),
                         }

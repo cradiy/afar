@@ -54,9 +54,11 @@ pub use kms::{
 pub use scheduling::OutputSchedule;
 pub use seat::{SeatError, SeatSession, SeatSource};
 pub use seat_input::{
-    AccelSpeed, AccelerationProfile, DeviceParameters, InputConfiguration, SeatInputError,
-    SeatInputEvent, SeatInputOpenError, SeatInputSource, SeatInputState,
+    AccelSpeed, AccelerationProfile, ClickMethod, DeviceParameters, InputConfiguration,
+    ScrollFactor, SeatInputError, SeatInputEvent, SeatInputOpenError, SeatInputSource,
+    SeatInputState,
 };
+pub(crate) use seat_input::is_touchpad_device;
 
 /// One Wayland-hosted output. Host events remain on the compositor's event loop;
 /// this object owns only its graphics target and per-output composition history.

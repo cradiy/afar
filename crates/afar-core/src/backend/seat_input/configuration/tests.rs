@@ -54,6 +54,7 @@ fn run(path: &Path, touchpad: bool) {
         tap,
         tap_drag: tap,
         disable_while_typing: dwt,
+        ..Default::default()
     };
     let mut configuration = InputConfiguration::default();
     if touchpad {
@@ -180,6 +181,35 @@ fn run(path: &Path, touchpad: bool) {
         assert!(!replacement.config_tap_enabled());
     }
     context.path_remove_device(replacement);
+}
+
+#[test]
+fn scroll_factor_validation_and_device_override_inheritance() {
+    assert!(ScrollFactor::new(0.04).is_err());
+    assert!(ScrollFactor::new(20.1).is_err());
+    assert!(ScrollFactor::new(f64::NAN).is_err());
+    assert!(ScrollFactor::new(f64::INFINITY).is_err());
+    assert_eq!(ScrollFactor::new(0.05).unwrap().get(), 0.05);
+    assert_eq!(ScrollFactor::new(20.0).unwrap().get(), 20.0);
+
+    let mut config = InputConfiguration::default();
+    assert_eq!(config.scroll_factor_for("Any Mouse", false), 1.0);
+    assert_eq!(config.scroll_factor_for("Any Touchpad", true), 1.0);
+
+    config.mouse.scroll_factor = Some(ScrollFactor::new(1.5).unwrap());
+    config.touchpad.scroll_factor = Some(ScrollFactor::new(0.6).unwrap());
+    config.devices.insert(
+        "Special Mouse".into(),
+        DeviceParameters {
+            scroll_factor: Some(ScrollFactor::new(2.25).unwrap()),
+            click_method: Some(ClickMethod::Clickfinger),
+            middle_emulation: Some(true),
+            ..Default::default()
+        },
+    );
+    assert_eq!(config.scroll_factor_for("Other Mouse", false), 1.5);
+    assert_eq!(config.scroll_factor_for("Touchpad", true), 0.6);
+    assert_eq!(config.scroll_factor_for("Special Mouse", false), 2.25);
 }
 
 #[test]

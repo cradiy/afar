@@ -133,6 +133,7 @@ impl Session {
             } else {
                 server.refresh_physical_pointer(InputTime::now());
             }
+            self.policy.pointer_motion(server);
             self.policy.reconcile_windows(server, true);
         }
     }
@@ -190,6 +191,12 @@ impl Session {
                 |server, button, time| self.policy.pointer_press(server, button, time),
                 crate::policy::focus_touch,
             );
+            if matches!(
+                event,
+                InputEvent::PointerMotion { .. } | InputEvent::PointerMotionAbsolute { .. }
+            ) {
+                self.policy.pointer_motion(server);
+            }
         }
         let commands = self.policy.dispatch_shortcuts(server)?;
         self.bindings.refresh(

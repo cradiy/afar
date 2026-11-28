@@ -29,7 +29,11 @@ use smithay::{
 use super::{SeatError, SeatSession};
 
 mod configuration;
-pub use configuration::{AccelSpeed, AccelerationProfile, DeviceParameters, InputConfiguration};
+pub use configuration::{
+    AccelSpeed, AccelerationProfile, ClickMethod, DeviceParameters, InputConfiguration,
+    ScrollFactor,
+};
+pub(crate) use configuration::is_touchpad_device;
 
 #[derive(Default)]
 pub struct SeatInputState {

@@ -626,6 +626,12 @@ impl Session {
             }
             if !consumed {
                 server.handle_pointer_event(&event, (0, 0).into(), scale.into());
+                if matches!(
+                    event,
+                    WinitEvent::Input(InputEvent::PointerMotionAbsolute { .. })
+                ) {
+                    self.policy.pointer_motion(server);
+                }
             }
             server.handle_output_event(&event, (0, 0).into());
             if commands

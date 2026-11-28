@@ -46,12 +46,13 @@
   - `appearance`：`corner-radius`、`focus-ring`（`width`、`color`）、`shadow`（`enabled`、`radius`、`unfocused-radius`、`spread`、`offset-x`、`offset-y`、`color`、`unfocused-color`、`floating-only`）、`titlebar`（`enabled`、`height`、`theme`、`buttons-side`、`buttons`、`button-style`、`title-align`、`show-icon`）。
   - `bindings`：`bind "<CHORD>" [allow-when-locked=#true] { <action> ...; }` 与 `unbind "<CHORD>"`。`allow-when-locked=#true` 仅允许配合 `app.spawn` 使用；`bindings` 亦支持未锁屏时触发正常退出的 `session.quit`。
   - `keyboard`：`xkb`、`repeat-delay`、`repeat-rate`、`operation`（`step`、`fine-step`、`fast-step`）。
-  - `input`：libinput 输入设备与触控板配置块。
-  - `pointer`：`move-modifier`、`resize-modifier`、`top-edge-maximize`、`edge-threshold`、`snap-distance`。
+  - `cursor`：`theme`（Xcursor 主题名；次级光标图标缺失时自动回退到默认指针光标）、`size`（`8..=256` 整数）、`hide-when-typing`（`bool`，按下非修饰键后隐藏指针直到指针活动恢复）。
+  - `input`：libinput 输入设备与触控板配置块（`mouse`、`touchpad` 与 `device "<NAME>"` 子节均支持 `accel-speed`、`accel-profile`、`natural-scroll`、`left-handed`、`middle-emulation`、`scroll-factor`（`0.05..=20.0`）；`touchpad` 与具名 `device` 额外支持 `tap`、`tap-drag`、`disable-while-typing` 与 `click-method`（`"button-areas"` 或 `"clickfinger"`））。
+  - `pointer`：`move-modifier`、`resize-modifier`、`top-edge-maximize`、`edge-threshold`、`snap-distance`、`focus-follows-mouse`（悬停切换窗口焦点，不自动置顶，也不与键盘切焦抢夺焦点）。
   - `switcher`：`wrap`。
   - `gestures`：`enabled`、`fingers`、`threshold`、`natural`。
   - `layout`：`default`（`"scrolling"` | `"master-stack"` | `"floating"`）、`padding`（`top`、`right`、`bottom`、`left`）、`scrolling`（`column-width`、`width-presets`、`gap`）、`master-stack`（`master-ratio`、`gap`）。
-  - `window-rules`：`rule app-id="<PATTERN>" { open-floating; tabbed; titlebar; focus-on-open; column-width; floating-size; }`。
+  - `window-rules`：`rule` 支持按 `app-id="<GLOB>"` 与/或 `title="<GLOB>"` 匹配（支持 `*` 通配符；多条命中规则按声明顺序叠加合并），可配置 `open-floating`、`tabbed`、`titlebar`、`focus-on-open`、`always-on-top`、`open-maximized`、`open-fullscreen`、`open-on-space`（`1..=9`，除非同时显式设置 `focus-on-open #true`，否则保持当前空间激活）、`column-width` 与 `floating-size`。单条规则中 `open-maximized #true` 与 `open-fullscreen #true` 不能同时启用；`tabbed` 与 `titlebar` 仅支持不含通配符且无 `title` 条件的精确 `app-id`。
 
 ```kdl
 bindings {
@@ -257,7 +258,7 @@ layout {
 
 | 策略 | 状态与操作 |
 | --- | --- |
-| 横向滚动（`scrolling`，默认） | 分栏顺序、标签页分栏（`layout.set_tabbed`、`layout.toggle_tabbed`）、合并/拆分分栏（`layout.join`/`layout.split`）、预设列宽切换（`layout.cycle_width`、`layout.toggle_full_width`）、分栏居中（`layout.center_column`）、视口滚动以及聚焦窗口自动滚入视口 |
+| 横向滚动（`scrolling`，默认） | 分栏顺序、标签页分栏（`layout.set_tabbed`、`layout.toggle_tabbed`，支持通过 `Super+Ctrl+T` 将跨应用堆叠分栏切换为标签页）、合并/拆分分栏（`layout.join`/`layout.split`）、预设列宽切换（`layout.cycle_width`、`layout.toggle_full_width`）、分栏居中（`layout.center_column`）、视口滚动以及聚焦窗口自动滚入视口 |
 | 主从平铺（`master-stack`） | 主/从顺序、可配 `master-ratio` 与间距、顺序移动（`layout.move`）及分区尺寸调节 |
 | 自由浮动（`floating`） | 自由放置逻辑几何、方向/循环焦点切换、键鼠移动与缩放、边缘拖放最大化及交互式分屏吸附选择器（`window.snap_picker`） |
 

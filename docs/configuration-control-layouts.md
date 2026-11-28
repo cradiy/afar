@@ -97,16 +97,34 @@ validator accepts these top-level sections:
     compositor shutdown when unlocked.
   - `keyboard`: `xkb`, `repeat-delay`, `repeat-rate`, `operation` (`step`,
     `fine-step`, `fast-step`).
-  - `input`: Libinput device/touchpad configuration block.
+  - `cursor`: `theme` (Xcursor theme name; secondary cursor shapes fall back to
+    the default pointer cursor when missing from a theme), `size` (integer
+    `8..=256`), `hide-when-typing` (`bool`, hiding the cursor on non-modifier
+    key presses until pointer activity resumes).
+  - `input`: Libinput device/touchpad configuration block (`mouse`, `touchpad`,
+    and `device "<NAME>"` sections supporting `accel-speed`, `accel-profile`,
+    `natural-scroll`, `left-handed`, `middle-emulation`, `scroll-factor` in
+    `0.05..=20.0`; `touchpad` and named `device` blocks also accept `tap`,
+    `tap-drag`, `disable-while-typing`, and `click-method` as
+    `"button-areas"` or `"clickfinger"`).
   - `pointer`: `move-modifier`, `resize-modifier`, `top-edge-maximize`,
-    `edge-threshold`, `snap-distance`.
+    `edge-threshold`, `snap-distance`, `focus-follows-mouse` (hovering across
+    windows focuses without raising or fighting keyboard focus changes).
   - `switcher`: `wrap`.
   - `gestures`: `enabled`, `fingers`, `threshold`, `natural`.
   - `layout`: `default` (`"scrolling"` | `"master-stack"` | `"floating"`),
     `padding` (`top`, `right`, `bottom`, `left`), `scrolling`
     (`column-width`, `width-presets`, `gap`), `master-stack` (`master-ratio`,
     `gap`).
-  - `window-rules`: `rule app-id="<PATTERN>" { open-floating; tabbed; titlebar; focus-on-open; column-width; floating-size; }`.
+  - `window-rules`: `rule` matching by `app-id="<GLOB>"` and/or `title="<GLOB>"`
+    (supporting `*` wildcards; multiple matching rules merge in declaration
+    order), with settings `open-floating`, `tabbed`, `titlebar`,
+    `focus-on-open`, `always-on-top`, `open-maximized`, `open-fullscreen`,
+    `open-on-space` (`1..=9`, preserving the active space unless
+    `focus-on-open #true` is set), `column-width`, and `floating-size`.
+    `open-maximized #true` and `open-fullscreen #true` cannot be combined on the
+    same rule; `tabbed` and `titlebar` require an exact `app-id` without
+    wildcards or `title`.
 
 ```kdl
 bindings {
@@ -700,7 +718,7 @@ core modal rules rather than entering the ordinary tile sequence independently.
 
 | Strategy | State and operations |
 | --- | --- |
-| Horizontal scrolling (`scrolling`, default) | Column ordering, tabbed column grouping (`layout.set_tabbed`, `layout.toggle_tabbed`), `layout.join`/`layout.split`, width presets (`layout.cycle_width`, `layout.toggle_full_width`), `layout.center_column`, viewport offset, and focus-driven reveal |
+| Horizontal scrolling (`scrolling`, default) | Column ordering, tabbed column grouping (`layout.set_tabbed`, `layout.toggle_tabbed`, including toggling stacked mixed-app columns into tabs via `Super+Ctrl+T`), `layout.join`/`layout.split`, width presets (`layout.cycle_width`, `layout.toggle_full_width`), `layout.center_column`, viewport offset, and focus-driven reveal |
 | Master-stack tiling (`master-stack`) | Master/stack order, configurable `master-ratio` and gaps, reordering (`layout.move`), and partition adjustments |
 | Floating (`floating`) | Freely placed logical geometry, directional/cycle navigation, pointer/keyboard move and resize, edge maximization, and interactive snap-zone picker (`window.snap_picker`) |
 

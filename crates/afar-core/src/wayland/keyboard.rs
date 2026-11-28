@@ -216,6 +216,12 @@ impl WaylandServer {
         self.state.activate_window(target)
     }
 
+    /// Focus an eligible managed window on the active space without raising or
+    /// switching spaces (used for hover / focus-follows-mouse).
+    pub fn focus_window_without_raising(&mut self, target: &WindowId) -> bool {
+        self.state.focus_window_without_raising(target)
+    }
+
     /// Feeds an XKB keycode (evdev + 8) from the owner input backend. XKB state
     /// is updated even without focus. A pending X11 handoff temporarily queues
     /// transitions in order until its target is ready. Clients implement repeat
@@ -282,6 +288,19 @@ impl State {
             });
         }
         self.activate_visible_window(target)
+    }
+
+    pub(super) fn focus_window_without_raising(&mut self, target: &WindowId) -> bool {
+        if self.session_lock.active()
+            || self.exclusive_layer().is_some()
+            || self.input_activity != InputActivity::Enabled
+        {
+            return false;
+        }
+        let Some(target) = self.keyboard_target(target) else {
+            return false;
+        };
+        self.focus_keyboard_target(Some(target))
     }
 
     fn activate_visible_window(&mut self, target: &WindowId) -> bool {

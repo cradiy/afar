@@ -61,6 +61,7 @@ pub(super) struct DesktopPolicy {
     layout: layout::Arrangement,
     tile_drop: Option<WindowMove>,
     spawns: std::collections::VecDeque<std::sync::Arc<[String]>>,
+    last_hover_window: Option<WindowId>,
     quit_requested: bool,
 }
 
@@ -138,6 +139,7 @@ impl DesktopPolicy {
         server.set_magnetic_snap_distance(settings.pointer.snap_distance);
         server.set_touchpad_gestures(settings.gestures);
         server.set_hide_cursor_when_typing(settings.cursor.hide_when_typing);
+        server.set_input_configuration(settings.input.clone());
         server.set_titlebar_style(settings.titlebar.clone());
         server.set_titlebar_overrides(titlebar_overrides(&settings));
         server.set_client_window_decorations(
@@ -172,6 +174,7 @@ impl DesktopPolicy {
             layout,
             tile_drop: None,
             spawns: Default::default(),
+            last_hover_window: None,
             quit_requested: false,
         };
         policy
@@ -322,6 +325,7 @@ impl DesktopPolicy {
         server.set_magnetic_snap_distance(settings.pointer.snap_distance);
         server.set_touchpad_gestures(settings.gestures);
         server.set_hide_cursor_when_typing(settings.cursor.hide_when_typing);
+        server.set_input_configuration(settings.input.clone());
         server.set_titlebar_style(settings.titlebar.clone());
         server.set_titlebar_overrides(titlebar_overrides(&settings));
         server.set_client_window_decorations(
@@ -343,6 +347,45 @@ impl DesktopPolicy {
     pub fn pointer_press(&self, server: &mut WaylandServer, button: u32, time: InputTime) -> bool {
         let settings = self.settings.borrow();
         pointer_press(server, button, time, &settings.pointer, settings.layout)
+    }
+
+    pub fn pointer_motion(&mut self, server: &mut WaylandServer) {
+        if !self.settings.borrow().pointer.focus_follows_mouse {
+            self.last_hover_window = None;
+            return;
+        }
+        if server.session_locked()
+            || !server.input_active()
+            || server.window_interacting()
+            || server.pointer_grabbed()
+            || self.switching.is_active()
+            || self.overview.is_active()
+            || self.snap.picker_active()
+            || self.snap.assist_active()
+        {
+            return;
+        }
+        let hovered = server
+            .cursor_position()
+            .and_then(|pos| server.window_under(pos))
+            .map(|hit| hit.window);
+        if hovered == self.last_hover_window {
+            return;
+        }
+        self.last_hover_window = hovered.clone();
+        let Some(id) = hovered else {
+            return;
+        };
+        if server.keyboard_focus() == Some(&id)
+            || server
+                .window(&id)
+                .is_some_and(afar_core::wayland::Window::is_minimized)
+        {
+            return;
+        }
+        if server.focus_window_without_raising(&id) {
+            self.recover_windows(server);
+        }
     }
 
     pub fn edge_scroll_fd(&self) -> BorrowedFd<'_> {

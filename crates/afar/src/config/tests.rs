@@ -386,21 +386,41 @@ fn keyboard_configuration_rejects_invalid_mappings_and_ambiguous_fields_with_loc
 #[test]
 fn input_configuration_accepts_device_classes_and_rejects_ambiguous_or_invalid_settings() {
     let source = r#"input {
-        mouse { accel-speed -0.5; accel-profile "flat"; left-handed #true; }
-        touchpad { natural-scroll #true; tap #false; tap-drag #false; disable-while-typing #true; }
-        device "Afar isolated touchpad" { natural-scroll #false; }
-        device "Other mouse" { accel-speed 1; }
-    }"#;
+        mouse { accel-speed -0.5; accel-profile "flat"; left-handed #true; middle-emulation #false; scroll-factor 1.5; }
+        touchpad { natural-scroll #true; tap #false; tap-drag #false; disable-while-typing #true; click-method "clickfinger"; middle-emulation #true; scroll-factor 0.6; }
+        device "Afar isolated touchpad" { natural-scroll #false; click-method "button-areas"; }
+        device "Other mouse" { accel-speed 1; scroll-factor 2; }
+    }
+    pointer { focus-follows-mouse #true; }"#;
     let settings = Settings::parse(Path::new("input.kdl"), source).unwrap();
+    assert!(settings.pointer.focus_follows_mouse);
     assert_eq!(settings.input.devices.len(), 2);
     assert_eq!(
         settings.input.mouse.accel_profile,
         Some(afar_core::backend::AccelerationProfile::Flat)
     );
+    assert_eq!(settings.input.mouse.middle_emulation, Some(false));
+    assert_eq!(
+        settings.input.mouse.scroll_factor.map(|f| f.get()),
+        Some(1.5)
+    );
     assert_eq!(settings.input.touchpad.tap, Some(false));
+    assert_eq!(
+        settings.input.touchpad.click_method,
+        Some(afar_core::backend::ClickMethod::Clickfinger)
+    );
+    assert_eq!(settings.input.touchpad.middle_emulation, Some(true));
+    assert_eq!(
+        settings.input.touchpad.scroll_factor.map(|f| f.get()),
+        Some(0.6)
+    );
     assert_eq!(
         settings.input.devices["Afar isolated touchpad"].natural_scroll,
         Some(false)
+    );
+    assert_eq!(
+        settings.input.devices["Afar isolated touchpad"].click_method,
+        Some(afar_core::backend::ClickMethod::ButtonAreas)
     );
     for source in [
         "input { mouse { accel-speed #nan; } }",
@@ -409,6 +429,14 @@ fn input_configuration_accepts_device_classes_and_rejects_ambiguous_or_invalid_s
         "input { mouse { accel-speed -1.01; } }",
         "input { mouse { accel-speed \"fast\"; } }",
         "input { mouse { accel-profile \"custom\"; } }",
+        "input { mouse { click-method \"clickfinger\"; } }",
+        "input { touchpad { click-method \"zones\"; } }",
+        "input { mouse { middle-emulation \"yes\"; } }",
+        "input { mouse { scroll-factor 0.04; } }",
+        "input { mouse { scroll-factor 20.1; } }",
+        "input { mouse { scroll-factor #nan; } }",
+        "input { touchpad { scroll-factor \"fast\"; } }",
+        "pointer { focus-follows-mouse 1; }",
         "input { mouse { natural-scroll true; } }",
         "input { touchpad { tap 1; } }",
         "input { mouse { tap #true; } }",
