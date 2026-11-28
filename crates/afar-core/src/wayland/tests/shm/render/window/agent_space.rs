@@ -1132,3 +1132,60 @@ fn agent_space_frame_pacing_and_commit_settle_track_callbacks_and_input() {
     assert!(server.agent_space_commit_generation(agent).unwrap() > gen_before);
     assert!(!server.agent_space_needs_frame_settle(agent, std::time::Instant::now(), false));
 }
+
+#[test]
+fn headless_agent_space_input_works_while_host_vt_is_paused() {
+    let mut server = setup_server();
+    let agent = server.create_agent_space_with_output("agent-vt-paused", (200, 120).into(), 1.0);
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("agent-vt-paused.sock");
+    server.bind_agent_space_socket(agent, sock.clone()).unwrap();
+
+    let mut client = connect_agent_socket(&mut server, &sock);
+    let (_a_ptr, a_ptr_events) = pointer::bind(&mut client, &mut server);
+    let (_a_kbd, a_kbd_events) = keyboard::bind(&mut client, &mut server);
+    let win = Native::new(&client);
+    let buf = solid(&client, (100, 60), 0xff223344);
+    win.map(&mut client, &mut server, &buf);
+    let id = win.id(&server, &client);
+    assert!(server.place_window(&id, (10, 10).into()));
+    client.sync(&mut server);
+
+    // Pause host desktop seat (e.g., user switched to another VT/session).
+    server.set_input_active(false);
+    assert!(server.agent_space_focus_window(agent, Some(&id)));
+    assert!(server.agent_space_pointer_motion(agent, (20.0, 20.0).into(), InputTime::from_millis(1)));
+    assert!(server.agent_space_pointer_button(
+        agent,
+        0x110,
+        ButtonState::Pressed,
+        InputTime::from_millis(2)
+    ));
+    assert!(server.agent_space_pointer_button(
+        agent,
+        0x110,
+        ButtonState::Released,
+        InputTime::from_millis(3)
+    ));
+    assert!(server.agent_space_keyboard_key(
+        agent,
+        Keycode::new(30 + 8),
+        KeyState::Pressed,
+        InputTime::from_millis(4)
+    ));
+    assert!(server
+        .agent_space_commit_text(agent, "ok", InputTime::from_millis(5))
+        .unwrap());
+    assert!(server.agent_space_key_combo(agent, &[28], InputTime::from_millis(6)));
+    assert!(server.agent_space_pointer_scroll(
+        agent,
+        None,
+        0.0,
+        15.0,
+        AxisSource::Wheel,
+        InputTime::from_millis(7),
+    ));
+    client.sync(&mut server);
+    assert!(!pointer::take(&a_ptr_events).is_empty());
+    assert!(!keyboard::take(&a_kbd_events).is_empty());
+}

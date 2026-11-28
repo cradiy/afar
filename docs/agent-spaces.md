@@ -123,7 +123,9 @@ View transitions follow these rules:
   `preview`, `observe`, and `takeover`) without stealing `agent.input`
   automation after detach.
 - `session_locked` blocks setting a non-detached view (`locked`) and suppresses
-  agent input injection.
+  agent input injection. While unlocked, headless Agent Space focus and
+  `agent.input` continue operating even if the host desktop VT is paused
+  (`active: false`).
 
 ---
 
@@ -361,7 +363,7 @@ Agent Space handlers report structured `afar-control` error codes:
   focused window in the Agent Space.
 - `unsupported_operation`: `agent.input` (`type: "text"`) contains non-ASCII or
   unmappable characters and the focused surface has no active `zwp_text_input_v3`.
-- `locked` / `inactive`: compositor session is locked or input is inactive.
+- `locked`: compositor session is locked (or `inactive` when the host desktop seat is inactive for desktop operations).
 - `launch_failed`: subprocess spawning failed for `agent.spawn`.
 - `resource_limit`: the application launch worker queue is full.
 - `internal_error`: socket bind failure or PNG encode/write failure.

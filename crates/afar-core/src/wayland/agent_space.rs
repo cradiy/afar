@@ -863,7 +863,7 @@ impl WaylandServer {
     }
 
     pub fn agent_space_focus_window(&mut self, space: SpaceId, target: Option<&WindowId>) -> bool {
-        if self.session_locked() || !self.input_active() {
+        if self.session_locked() {
             return false;
         }
         let Some(runtime) = self.state.agent_spaces.runtimes.get(&space) else {
@@ -922,7 +922,7 @@ impl WaylandServer {
         point: Point<f64, Logical>,
         time: InputTime,
     ) -> bool {
-        if !self.input_active() || self.session_locked() {
+        if self.session_locked() {
             return false;
         }
         let Some(runtime) = self.state.agent_spaces.runtimes.get(&space) else {
@@ -955,7 +955,7 @@ impl WaylandServer {
         state: ButtonState,
         time: InputTime,
     ) -> bool {
-        if !self.input_active() || self.session_locked() {
+        if self.session_locked() {
             return false;
         }
         let Some(runtime) = self.state.agent_spaces.runtimes.get(&space) else {
@@ -1005,7 +1005,7 @@ impl WaylandServer {
         space: SpaceId,
         frame: smithay::input::pointer::AxisFrame,
     ) -> bool {
-        if !self.input_active() || self.session_locked() {
+        if self.session_locked() {
             return false;
         }
         let Some(runtime) = self.state.agent_spaces.runtimes.get(&space) else {
@@ -1033,7 +1033,7 @@ impl WaylandServer {
         state: KeyState,
         time: InputTime,
     ) -> bool {
-        if !self.input_active() || self.session_locked() {
+        if self.session_locked() {
             return false;
         }
         if !self.state.agent_spaces.contains(space) {
@@ -1537,7 +1537,7 @@ impl WaylandServer {
         if text.is_empty() || text.len() > 4096 || text.contains('\0') {
             return Err(OperationError::Unsupported);
         }
-        if !self.input_active() || self.session_locked() {
+        if self.session_locked() {
             return Ok(false);
         }
         let Some(runtime) = self.state.agent_spaces.runtimes.get(&space) else {
@@ -1606,7 +1606,7 @@ impl WaylandServer {
         evdev_codes: &[u32],
         time: InputTime,
     ) -> bool {
-        if evdev_codes.is_empty() || !self.input_active() || self.session_locked() {
+        if evdev_codes.is_empty() || self.session_locked() {
             return false;
         }
         if !self.state.agent_spaces.contains(space) {
@@ -1638,8 +1638,7 @@ impl WaylandServer {
         source: AxisSource,
         time: InputTime,
     ) -> bool {
-        if !self.input_active()
-            || self.session_locked()
+        if self.session_locked()
             || !dx.is_finite()
             || !dy.is_finite()
             || (dx == 0.0 && dy == 0.0)

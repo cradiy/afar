@@ -85,7 +85,7 @@ flowchart TB
 
 - 切换交互工作空间（`space.switch` / `space.step`）会自动将 `observe` 与 `takeover` 退出回 `detached`，但会保留 `preview` 画中画悬浮窗跨工作区持续显示。
 - 按下 `Super+Shift+Escape` 会立即脱离任何当前活跃的 `agent_view`（包括 `preview`、`observe` 与 `takeover`）。
-- 会话处于锁屏状态（`session_locked`）时禁止切入任何非 `detached` 查看模式（返回 `locked`），并抑制 AI 输入注入。
+- 会话处于锁屏状态（`session_locked`）时禁止切入任何非 `detached` 查看模式（返回 `locked`），并抑制 AI 输入注入；未锁屏时，即使宿主桌面所在的物理 VT 处于暂停状态（`active: false`），后台无头 Agent Space 的焦点管理与 `agent.input` 虚拟输入仍可正常执行。
 
 ---
 
@@ -262,7 +262,7 @@ Agent Space 控制接口集成于既有按行分隔 JSON 的 `afar-control` 协�
 - `takeover_active`：人类独占接管启用期间拦截 AI `agent.input`。
 - `no_focused_window`：在无聚焦窗口时调用 `text` 文本输入。
 - `unsupported_operation`：文本含非 ASCII/不可映射字符，且聚焦表面未启用 `zwp_text_input_v3`。
-- `locked` / `inactive`：会话已锁定或 Seat 输入未激活。
+- `locked`：会话已锁定（桌面常规操作在宿主 Seat 未激活时可能返回 `inactive`）。
 - `launch_failed`：`agent.spawn` 子进程派生失败。
 - `resource_limit`：应用启动工作队列已满。
 - `internal_error`：Socket 绑定失败或 PNG 编码/写入失败。
