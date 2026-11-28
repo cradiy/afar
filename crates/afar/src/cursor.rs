@@ -44,21 +44,26 @@ pub(super) struct NativeCursor {
 }
 
 impl NativeCursor {
-    pub fn load() -> Result<Self> {
+    pub fn load(theme: Option<&str>, size: Option<u32>) -> Result<Self> {
         use CursorIcon::*;
-        let theme = xcursor::CursorTheme::load(
-            &std::env::var("XCURSOR_THEME").unwrap_or_else(|_| "default".into()),
-        );
-        let size = match std::env::var("XCURSOR_SIZE") {
-            Ok(value) => value.parse::<u32>()?,
-            Err(std::env::VarError::NotPresent) => 24,
-            Err(error) => return Err(error.into()),
+        let resolved_theme = theme
+            .map(ToOwned::to_owned)
+            .or_else(|| std::env::var("XCURSOR_THEME").ok())
+            .unwrap_or_else(|| "default".into());
+        let theme = xcursor::CursorTheme::load(&resolved_theme);
+        let size = match size {
+            Some(value) => value,
+            None => match std::env::var("XCURSOR_SIZE") {
+                Ok(value) => value.parse::<u32>()?,
+                Err(std::env::VarError::NotPresent) => 24,
+                Err(error) => return Err(error.into()),
+            },
         };
         if size == 0 {
             return Err(io::Error::other("XCURSOR_SIZE must be positive").into());
         }
+        let default_frames = Self::load_icon_frames(&theme, size, Default)?;
         let icons = [
-            Default,
             ContextMenu,
             Help,
             Pointer,
@@ -95,60 +100,77 @@ impl NativeCursor {
             DndAsk,
             AllResize,
         ];
-        let mut shapes = HashMap::new();
+        let mut shapes = HashMap::from([(Default, default_frames)]);
         for icon in icons {
-            let path = theme
-                .load_icon(icon.name())
-                .ok_or_else(|| io::Error::other(format!("cursor theme has no {}", icon.name())))?;
-            let images = xcursor::parser::parse_xcursor(&std::fs::read(&path)?)
-                .ok_or_else(|| io::Error::other(format!("invalid cursor {}", path.display())))?;
-            let nominal = images
-                .iter()
-                .min_by_key(|image| image.size.abs_diff(size))
-                .ok_or_else(|| io::Error::other("cursor has no images"))?
-                .size;
-            let selected: Vec<_> = images
-                .into_iter()
-                .filter(|image| image.size == nominal)
-                .collect();
-            let animated = selected.len() > 1;
-            let mut frames = Vec::with_capacity(selected.len());
-            for image in selected {
-                let width = i32::try_from(image.width)?;
-                let height = i32::try_from(image.height)?;
-                if width == 0
-                    || height == 0
-                    || image.xhot >= image.width
-                    || image.yhot >= image.height
-                    || (animated && image.delay == 0)
-                {
-                    return Err(io::Error::other(format!(
-                        "invalid cursor frame {}",
-                        path.display()
-                    ))
-                    .into());
+            match Self::load_icon_frames(&theme, size, icon) {
+                Ok(frames) => {
+                    shapes.insert(icon, frames);
                 }
-                let memory =
-                    MemoryBuffer::from_slice(&image.pixels_rgba, Fourcc::Argb8888, (width, height));
-                frames.push(Frame {
-                    buffer: MemoryRenderBuffer::from_memory(
-                        memory.clone(),
-                        1,
-                        Transform::Normal,
-                        None,
-                    ),
-                    memory,
-                    hotspot: (image.xhot as f64, image.yhot as f64),
-                    delay: Duration::from_millis(image.delay.into()),
-                });
+                Err(error) => {
+                    log::debug!(
+                        "Cursor theme {:?} missing {}: {error}; using default fallback",
+                        resolved_theme,
+                        icon.name()
+                    );
+                }
             }
-            shapes.insert(icon, frames);
         }
         Ok(Self {
             shapes,
             current: None,
             tablets: HashMap::new(),
         })
+    }
+
+    fn load_icon_frames(
+        theme: &xcursor::CursorTheme,
+        size: u32,
+        icon: CursorIcon,
+    ) -> Result<Vec<Frame>> {
+        let path = theme
+            .load_icon(icon.name())
+            .ok_or_else(|| io::Error::other(format!("cursor theme has no {}", icon.name())))?;
+        let images = xcursor::parser::parse_xcursor(&std::fs::read(&path)?)
+            .ok_or_else(|| io::Error::other(format!("invalid cursor {}", path.display())))?;
+        let nominal = images
+            .iter()
+            .min_by_key(|image| image.size.abs_diff(size))
+            .ok_or_else(|| io::Error::other("cursor has no images"))?
+            .size;
+        let selected: Vec<_> = images
+            .into_iter()
+            .filter(|image| image.size == nominal)
+            .collect();
+        let animated = selected.len() > 1;
+        let mut frames = Vec::with_capacity(selected.len());
+        for image in selected {
+            let width = i32::try_from(image.width)?;
+            let height = i32::try_from(image.height)?;
+            if width == 0
+                || height == 0
+                || image.xhot >= image.width
+                || image.yhot >= image.height
+                || (animated && image.delay == 0)
+            {
+                return Err(
+                    io::Error::other(format!("invalid cursor frame {}", path.display())).into(),
+                );
+            }
+            let memory =
+                MemoryBuffer::from_slice(&image.pixels_rgba, Fourcc::Argb8888, (width, height));
+            frames.push(Frame {
+                buffer: MemoryRenderBuffer::from_memory(
+                    memory.clone(),
+                    1,
+                    Transform::Normal,
+                    None,
+                ),
+                memory,
+                hotspot: (image.xhot as f64, image.yhot as f64),
+                delay: Duration::from_millis(image.delay.into()),
+            });
+        }
+        Ok(frames)
     }
 
     pub fn clear_render_cache(&mut self) {
@@ -228,7 +250,9 @@ impl NativeCursor {
         if !current.is_some_and(|(current, _)| current == icon) {
             *current = Some((icon, now));
         }
-        let frames = &shapes[&icon];
+        let frames = shapes
+            .get(&icon)
+            .unwrap_or_else(|| &shapes[&CursorIcon::Default]);
         let (index, next) = if frames.len() == 1 {
             (0, None)
         } else {

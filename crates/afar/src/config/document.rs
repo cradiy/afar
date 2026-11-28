@@ -14,6 +14,7 @@ impl PartialEq for Settings {
             && self.bindings == other.bindings
             && self.steps == other.steps
             && self.keyboard == other.keyboard
+            && self.cursor == other.cursor
             && self.input == other.input
             && self.pointer == other.pointer
             && self.switcher == other.switcher

@@ -833,3 +833,38 @@ fn tab_toggle_collects_an_app_restores_its_columns_and_remembers_singletons() {
     settle(&mut client, &mut server, &[&a, &other, &fresh]);
     assert_eq!(slot(&server, &a), slot(&server, &fresh));
 }
+
+#[test]
+fn tab_toggle_supports_mixed_app_stacked_columns() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, unpadded_settings()).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window_with(&mut server, (140, 100), |top| {
+        top.set_app_id("org.example.Alpha".into())
+    });
+    let b = client.window_with(&mut server, (140, 100), |top| {
+        top.set_app_id("org.example.Beta".into())
+    });
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&a, &b]);
+
+    // Join `b` into `a`'s column via Super+[, then toggle tabbed via Ctrl+Super+T.
+    chord(&mut server, &mut policy, &[125, 26]);
+    settle(&mut client, &mut server, &[&a, &b]);
+    let stacked = [slot(&server, &a), slot(&server, &b)];
+    assert_ne!(stacked[0], stacked[1]);
+
+    chord(&mut server, &mut policy, &[29, 125, 20]);
+    settle(&mut client, &mut server, &[&a, &b]);
+    assert_eq!(slot(&server, &a), slot(&server, &b));
+    assert_eq!(server.keyboard_focus(), Some(&b.id));
+
+    chord(&mut server, &mut policy, &[125, 37]);
+    assert_eq!(server.keyboard_focus(), Some(&a.id));
+
+    // Toggling off restores the stacked column geometry.
+    chord(&mut server, &mut policy, &[29, 125, 20]);
+    settle(&mut client, &mut server, &[&a, &b]);
+    assert_eq!([slot(&server, &a), slot(&server, &b)], stacked);
+}

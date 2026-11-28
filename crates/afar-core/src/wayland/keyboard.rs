@@ -416,6 +416,16 @@ impl State {
             }
             let intercepted = match state {
                 KeyState::Pressed => {
+                    if data.hide_cursor_when_typing
+                        && !data.session_lock.active()
+                        && !data.pointer_grabbed()
+                        && data.interaction.is_none()
+                        && !is_modifier_keysym(symbol.modified_sym().raw())
+                        && !data.cursor_hidden_by_typing
+                    {
+                        data.cursor_hidden_by_typing = true;
+                        data.output_update = true;
+                    }
                     let locked = data.session_lock.active();
                     let inhibited = !locked && data.shortcuts_inhibited(focus.as_ref());
                     let target = (!locked)
@@ -747,5 +757,74 @@ impl SeatHandler for State {
             .map(Resource::id);
         self.hide_input_popup();
         self.refresh_pads_with_focus(focused);
+    }
+}
+
+fn is_modifier_keysym(sym: u32) -> bool {
+    use smithay::input::keyboard::xkb::keysyms;
+    matches!(
+        sym,
+        keysyms::KEY_Control_L
+            | keysyms::KEY_Control_R
+            | keysyms::KEY_Shift_L
+            | keysyms::KEY_Shift_R
+            | keysyms::KEY_Alt_L
+            | keysyms::KEY_Alt_R
+            | keysyms::KEY_Meta_L
+            | keysyms::KEY_Meta_R
+            | keysyms::KEY_Super_L
+            | keysyms::KEY_Super_R
+            | keysyms::KEY_Hyper_L
+            | keysyms::KEY_Hyper_R
+            | keysyms::KEY_ISO_Level3_Shift
+            | keysyms::KEY_Caps_Lock
+            | keysyms::KEY_Num_Lock
+            | keysyms::KEY_Scroll_Lock
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wayland::{CursorImage, OutputConfiguration, OutputDescription};
+
+    #[test]
+    fn hide_cursor_when_typing_ignores_modifiers_hides_on_keys_and_reveals_on_motion() {
+        let mut server = WaylandServer::new().unwrap();
+        assert!(server.publish_output(
+            OutputDescription::nested(),
+            OutputConfiguration {
+                size: (800, 600).into(),
+                refresh_millihertz: 60_000,
+                scale: 1.,
+                location: (0, 0).into(),
+                transform: smithay::utils::Transform::Normal,
+            }
+        ));
+        server.pointer_motion((10., 10.).into(), InputTime::now());
+        server.set_hide_cursor_when_typing(true);
+        assert_eq!(
+            server.cursor_image(),
+            &CursorImage::Named(smithay::input::pointer::CursorIcon::Default)
+        );
+        // Shift alone does not hide the cursor.
+        server.keyboard_key(Keycode::new(50), KeyState::Pressed, InputTime::now());
+        server.keyboard_key(Keycode::new(50), KeyState::Released, InputTime::now());
+        assert_ne!(server.cursor_image(), &CursorImage::Hidden);
+
+        // A regular key hides the cursor.
+        server.keyboard_key(Keycode::new(38), KeyState::Pressed, InputTime::now());
+        server.keyboard_key(Keycode::new(38), KeyState::Released, InputTime::now());
+        assert_eq!(server.cursor_image(), &CursorImage::Hidden);
+
+        // Moving the pointer reveals it again.
+        server.pointer_motion((24., 12.).into(), InputTime::now());
+        assert_ne!(server.cursor_image(), &CursorImage::Hidden);
+
+        // Disabling the setting while hidden reveals immediately.
+        server.keyboard_key(Keycode::new(38), KeyState::Pressed, InputTime::now());
+        assert_eq!(server.cursor_image(), &CursorImage::Hidden);
+        server.set_hide_cursor_when_typing(false);
+        assert_ne!(server.cursor_image(), &CursorImage::Hidden);
     }
 }

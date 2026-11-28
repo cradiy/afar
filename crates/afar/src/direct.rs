@@ -135,7 +135,7 @@ pub(super) fn run(
     let (device_id, path) = device::select_device(&devices, &seat_name, path)?;
     let identity = device::identity(device_id)?;
     log::info!("Selected DRM device {} on seat {seat_name}", path.display());
-    let cursor = NativeCursor::load()?;
+    let cursor = NativeCursor::load(settings.cursor.theme.as_deref(), settings.cursor.size)?;
     let mut server = WaylandServer::new()?;
     crate::startup::enable_window_sessions(&mut server, "direct");
     server.initialize_background_effects();
@@ -220,6 +220,7 @@ pub(super) fn run(
             if session.closing {
                 return Ok(());
             }
+            let previous_cursor = session.policy.cursor_config();
             let source = session.wayland.clone();
             let mut source = source.as_source_mut();
             session.observations.configuration_event(
@@ -228,6 +229,18 @@ pub(super) fn run(
                 source.server_mut(),
                 &mut session.policy,
             )?;
+            let next_cursor = session.policy.cursor_config();
+            let mut cursor_reloaded = false;
+            if next_cursor.theme != previous_cursor.theme || next_cursor.size != previous_cursor.size
+            {
+                match NativeCursor::load(next_cursor.theme.as_deref(), next_cursor.size) {
+                    Ok(cursor) => {
+                        session.cursor = Some(cursor);
+                        cursor_reloaded = true;
+                    }
+                    Err(error) => log::warn!("Cursor reload rejected: {error}"),
+                }
+            }
             let server = source.server_mut();
             session.bindings.refresh(
                 server.physical_keyboard_keymap(),
@@ -238,7 +251,7 @@ pub(super) fn run(
                 input.set_configuration(session.policy.input_configuration());
                 input.set_led_state(server.keyboard_leds());
             }
-            let output = server.take_output_update();
+            let output = server.take_output_update() || cursor_reloaded;
             if let Err(error) = session.update(server, true, output) {
                 session.fail(error);
             }

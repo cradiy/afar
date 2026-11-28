@@ -65,6 +65,10 @@ pub(super) struct DesktopPolicy {
 }
 
 impl DesktopPolicy {
+    pub fn cursor_config(&self) -> crate::config::Cursor {
+        self.settings.borrow().cursor.clone()
+    }
+
     pub fn input_configuration(&self) -> std::sync::Arc<afar_core::backend::InputConfiguration> {
         self.settings.borrow().input.clone()
     }
@@ -133,6 +137,7 @@ impl DesktopPolicy {
         server.set_shadow(settings.shadow);
         server.set_magnetic_snap_distance(settings.pointer.snap_distance);
         server.set_touchpad_gestures(settings.gestures);
+        server.set_hide_cursor_when_typing(settings.cursor.hide_when_typing);
         server.set_titlebar_style(settings.titlebar.clone());
         server.set_titlebar_overrides(titlebar_overrides(&settings));
         server.set_client_window_decorations(
@@ -316,6 +321,7 @@ impl DesktopPolicy {
         server.set_shadow(settings.shadow);
         server.set_magnetic_snap_distance(settings.pointer.snap_distance);
         server.set_touchpad_gestures(settings.gestures);
+        server.set_hide_cursor_when_typing(settings.cursor.hide_when_typing);
         server.set_titlebar_style(settings.titlebar.clone());
         server.set_titlebar_overrides(titlebar_overrides(&settings));
         server.set_client_window_decorations(

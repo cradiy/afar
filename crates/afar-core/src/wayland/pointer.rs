@@ -65,6 +65,15 @@ impl WaylandServer {
         pointer.relative_motion(&mut self.state, focus, &event);
     }
 
+    /// Hide the visible cursor on non-modifier key presses until pointer activity resumes.
+    pub fn set_hide_cursor_when_typing(&mut self, hide: bool) {
+        self.state.hide_cursor_when_typing = hide;
+        if !hide && self.state.cursor_hidden_by_typing {
+            self.state.cursor_hidden_by_typing = false;
+            self.state.output_update = true;
+        }
+    }
+
     /// The visible cursor choice. A keyboard window operation temporarily
     /// overrides client requests without discarding their latest state.
     pub fn cursor_image(&self) -> &CursorImage {
@@ -95,6 +104,7 @@ impl WaylandServer {
         if self.state.input_activity == InputActivity::Enabled {
             if location != self.state.pointer.current_location() {
                 self.state.notify_activity();
+                self.state.reveal_cursor_from_typing();
             }
             self.state.pointer_present = true;
             if !self.session_locked()
@@ -149,6 +159,7 @@ impl WaylandServer {
             return;
         }
         self.state.notify_activity();
+        self.state.reveal_cursor_from_typing();
         self.state.refresh_pointer(time);
         if state == ButtonState::Pressed
             && !self.state.pointer_drag_active()
@@ -236,6 +247,7 @@ impl WaylandServer {
             return;
         }
         self.state.notify_activity();
+        self.state.reveal_cursor_from_typing();
         self.state.refresh_pointer(frame.time);
         if self.switcher_axis(&frame) || self.window_tab_axis(&frame) {
             return;
@@ -309,8 +321,21 @@ impl State {
             .clone()
             .release_buttons(self, SERIAL_COUNTER.next_serial(), time);
     }
+    pub(super) fn reveal_cursor_from_typing(&mut self) {
+        if self.cursor_hidden_by_typing {
+            self.cursor_hidden_by_typing = false;
+            self.output_update = true;
+        }
+    }
+
     pub(super) fn cursor_image(&self) -> &CursorImage {
-        self.interaction_cursor().unwrap_or(&self.cursor)
+        self.interaction_cursor().unwrap_or({
+            if self.cursor_hidden_by_typing && !self.session_lock.active() {
+                &CursorImage::Hidden
+            } else {
+                &self.cursor
+            }
+        })
     }
 
     pub(super) fn pointer_grabbed(&self) -> bool {

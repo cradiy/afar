@@ -123,7 +123,11 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
         },
     );
     policy.configure_outputs(source.server_mut())?;
-    let capture_cursor = match crate::cursor::NativeCursor::load() {
+    let cursor_settings = policy.cursor_config();
+    let capture_cursor = match crate::cursor::NativeCursor::load(
+        cursor_settings.theme.as_deref(),
+        cursor_settings.size,
+    ) {
         Ok(cursor) => match output.enable_screencopy(source.server_mut()) {
             Ok(()) => Some(cursor),
             Err(error) if error.kind() == io::ErrorKind::Unsupported => {

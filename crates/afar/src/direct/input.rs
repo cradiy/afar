@@ -120,10 +120,7 @@ impl Session {
         if self.active {
             if !self.pointer_initialized {
                 let output = server.output_configuration().unwrap();
-                let bounds = smithay::utils::Rectangle::new(
-                    output.location.to_f64(),
-                    output.size.to_f64().to_logical(output.scale),
-                );
+                let bounds = output.bounds();
                 server.pointer_motion(
                     (
                         bounds.loc.x + bounds.size.w / 2.,

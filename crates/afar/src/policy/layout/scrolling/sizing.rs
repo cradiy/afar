@@ -17,10 +17,16 @@ impl Scrolling {
     pub(super) fn is_tabbed(&self, column: &Column, windows: &[&Window]) -> bool {
         match column.tabbed {
             Some(false) => false,
+            Some(true) => {
+                windows.len() >= 2
+                    && windows.iter().all(|window| {
+                        window.accepts_tab_collection() && window.mode() == WindowMode::Normal
+                    })
+            }
             None if self.tabbed_apps.is_empty() => false,
-            enabled => self
+            None => self
                 .tab_group_app(windows)
-                .is_some_and(|app| enabled == Some(true) || self.tabbed_apps.contains(&app)),
+                .is_some_and(|app| self.tabbed_apps.contains(&app)),
         }
     }
 

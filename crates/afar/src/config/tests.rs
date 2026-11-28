@@ -764,3 +764,34 @@ fn bindings_support_allow_when_locked_for_spawn_only_and_session_quit() {
         );
     }
 }
+
+#[test]
+fn cursor_configuration_parses_theme_size_and_hide_when_typing() {
+    let settings = Settings::parse(
+        Path::new("cursor.kdl"),
+        r#"
+        cursor {
+            theme "Adwaita"
+            size 32
+            hide-when-typing #true
+        }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(settings.cursor.theme.as_deref(), Some("Adwaita"));
+    assert_eq!(settings.cursor.size, Some(32));
+    assert!(settings.cursor.hide_when_typing);
+
+    for invalid in [
+        "cursor { theme \"\"; }",
+        "cursor { size 0; }",
+        "cursor { size 257; }",
+        "cursor { hide-when-typing \"yes\"; }",
+        "cursor { unknown #true; }",
+    ] {
+        assert!(
+            Settings::parse(Path::new("invalid-cursor.kdl"), invalid).is_err(),
+            "expected failure for {invalid}"
+        );
+    }
+}

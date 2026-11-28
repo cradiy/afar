@@ -63,16 +63,12 @@ impl Scrolling {
     ) -> Result<Option<bool>, LayoutError> {
         self.normal_column(server, column)?;
         let entry = &self.columns[column];
-        let enabled = enabled.unwrap_or_else(|| {
-            entry.collection.is_none()
-                && !self.is_tabbed(
-                    entry,
-                    &self
-                        .visible(server, column)
-                        .filter_map(|mapping| server.window(mapping.id()))
-                        .collect::<Vec<_>>(),
-                )
-        });
+        let visible_windows: Vec<_> = self
+            .visible(server, column)
+            .filter_map(|mapping| server.window(mapping.id()))
+            .collect();
+        let enabled = enabled
+            .unwrap_or_else(|| entry.collection.is_none() && !self.is_tabbed(entry, &visible_windows));
         if !enabled {
             if entry.collection.is_none() && entry.tabbed == Some(false) {
                 return Ok(None);
@@ -84,12 +80,24 @@ impl Scrolling {
             return Ok(Some(false));
         }
 
-        let window = server.window(source).unwrap();
-        let app_id = tab_app(window).ok_or(OperationError::Unsupported)?;
-        if entry.collection.is_some() {
+        if entry.collection.is_some() || entry.tabbed == Some(true) {
             return Ok(None);
         }
-        let source = window.mapping().unwrap();
+        let window = server.window(source).unwrap();
+        let source_mapping = window.mapping().unwrap();
+        if visible_windows.len() >= 2 && self.tab_group_app(&visible_windows).is_none() {
+            if !visible_windows
+                .iter()
+                .all(|member| member.accepts_tab_collection() && member.mode() == WindowMode::Normal)
+            {
+                return Err(OperationError::Unsupported.into());
+            }
+            self.columns[column].focused = Some(source_mapping);
+            self.columns[column].tabbed = Some(true);
+            return Ok(Some(true));
+        }
+
+        let app_id = tab_app(window).ok_or(OperationError::Unsupported)?;
         let members: Vec<_> = self
             .columns
             .iter()
@@ -153,7 +161,7 @@ impl Scrolling {
             })
             .chain(remaining)
             .collect();
-        destination.focused = Some(source);
+        destination.focused = Some(source_mapping);
         destination.tabbed = Some(true);
         Ok(Some(true))
     }

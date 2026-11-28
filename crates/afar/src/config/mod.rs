@@ -75,6 +75,13 @@ impl Steps {
     }
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Cursor {
+    pub theme: Option<String>,
+    pub size: Option<u32>,
+    pub hide_when_typing: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Pointer {
     pub move_modifier: Modifiers,
@@ -126,6 +133,7 @@ pub(crate) struct Settings {
     pub bindings: BTreeMap<Chord, Binding>,
     pub steps: Steps,
     pub keyboard: Keyboard,
+    pub cursor: Cursor,
     pub input: std::sync::Arc<afar_core::backend::InputConfiguration>,
     pub pointer: Pointer,
     pub switcher: Switcher,
@@ -234,6 +242,7 @@ impl Settings {
             shadow,
             titlebar,
             bindings: BTreeMap::new(),
+            cursor: Cursor::default(),
             input: Default::default(),
             keyboard: Keyboard {
                 keymap: None,
@@ -451,6 +460,35 @@ impl Settings {
                                     return reader.fail(node, "unknown keyboard operation setting");
                                 }
                             }
+                        }
+                    }
+                }
+                "cursor" => {
+                    reader.unique(children)?;
+                    for node in children.nodes() {
+                        match node.name().value() {
+                            "theme" => {
+                                let name = reader.string(node)?;
+                                if name.is_empty() || name.contains('\0') {
+                                    return reader.fail(
+                                        node,
+                                        "cursor theme must be a nonempty string without NUL",
+                                    );
+                                }
+                                self.cursor.theme = Some(name.to_owned());
+                            }
+                            "size" => {
+                                self.cursor.size = Some(reader.int_range(
+                                    node,
+                                    1,
+                                    256,
+                                    "cursor size must be an integer from 1 to 256",
+                                )? as u32);
+                            }
+                            "hide-when-typing" => {
+                                self.cursor.hide_when_typing = reader.boolean(node)?;
+                            }
+                            _ => return reader.fail(node, "unknown cursor setting"),
                         }
                     }
                 }
