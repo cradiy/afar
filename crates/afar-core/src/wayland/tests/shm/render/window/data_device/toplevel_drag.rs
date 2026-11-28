@@ -463,3 +463,125 @@ fn unmapping_before_input_admission_also_retires_the_attachment() {
     drag.destroy();
     a.client.sync(&mut server);
 }
+
+#[test]
+fn tiled_windows_drag_via_toplevel_drag_and_record_unaccepted_drops() {
+    let (mut server, mut a, manager) = setup();
+    let mapping = server.window(&a.id).unwrap().mapping().unwrap();
+    server
+        .arrange_windows(|_| {
+            vec![crate::wayland::WindowPlacement::Tiled {
+                target: mapping,
+                geometry: Rectangle::new((0, 0).into(), (20, 20).into()),
+            }]
+        })
+        .unwrap();
+    a.client.sync(&mut server);
+    let serial = *a.native.events.lock().unwrap().serials.last().unwrap();
+    let tiled_buf = a.client.buffer(20, 20, wl_shm::Format::Xrgb8888);
+    write_pixels(&tiled_buf.file, 0, &[0xff123456; 400]);
+    a.native.xdg.ack_configure(serial);
+    tiled_buf.attach(&a.native.surface);
+    a.native.surface.commit();
+    a.client.sync(&mut server);
+    assert!(server.window(&a.id).unwrap().tiled_geometry().is_some());
+
+    let (source, log) = a.source(&["text/plain"]);
+    source.set_actions(Action::Move);
+    let drag = role(&a, &manager, &source);
+    drag.attach(&a.native.top, 0, 0);
+    start(&mut a, &mut server, Some(&source), None);
+    assert!(
+        server.window_interacting(),
+        "tiled window must accept xdg_toplevel_drag_v1 interaction"
+    );
+
+    motion(&mut server, (25.5, 10.5));
+    assert_eq!(position(&server, &a.id), (25, 10));
+
+    release(&mut server);
+    a.client.sync(&mut server);
+    assert!(!server.window_interacting() && !server.pointer_grabbed());
+    {
+        let log = log.lock().unwrap();
+        assert_eq!((log.dropped, log.finished, log.cancelled), (1, 1, 0));
+    }
+    let drop = server
+        .take_window_move_drop()
+        .expect("unaccepted tiled toplevel drag must record a WindowMove drop");
+    assert_eq!(drop.window, a.id);
+    assert_eq!(drop.location, (25.5, 10.5).into());
+    drag.destroy();
+    a.client.sync(&mut server);
+}
+
+#[test]
+fn newly_detached_windows_honor_pointer_output_and_ssd_titlebar_height() {
+    use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Mode;
+    let (mut server, mut a, manager) = setup();
+    server.set_titlebar_style(crate::wayland::TitlebarStyle {
+        height: 20,
+        ..crate::wayland::TitlebarStyle::default()
+    });
+    server.set_client_window_decorations(true);
+    let second = super::super::output::additional(
+        &mut server,
+        "DP-1",
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            refresh_millihertz: 0,
+            size: (80, 40).into(),
+            scale: 1.0,
+            location: (80, 0).into(),
+        },
+    );
+    a.focus(&mut server);
+
+    let (source, log) = a.source(&["text/plain"]);
+    source.set_actions(Action::Copy);
+    let drag = role(&a, &manager, &source);
+    start(&mut a, &mut server, Some(&source), None);
+    motion(&mut server, (100., 30.));
+
+    let detached = Native::new(&a.client);
+    let modes: Arc<Mutex<Vec<Mode>>> = Arc::default();
+    let decoration = a
+        .client
+        .probe
+        .decorations
+        .as_ref()
+        .unwrap()
+        .get_toplevel_decoration(&detached.top, &a.client.queue.handle(), modes.clone());
+    decoration.set_mode(Mode::ServerSide);
+    drag.attach(&detached.top, 2, 1);
+    let serial = detached.initial(&mut a.client, &mut server);
+    let image = a.client.buffer(10, 5, wl_shm::Format::Xrgb8888);
+    write_pixels(&image.file, 0, &[0xff123456; 50]);
+    detached.xdg.ack_configure(serial);
+    detached.xdg.set_window_geometry(0, 0, 10, 5);
+    image.attach(&detached.surface);
+    detached.surface.commit();
+    a.client.sync(&mut server);
+
+    let id = detached.id(&server, &a.client);
+    assert_eq!(server.window(&id).unwrap().titlebar_height(), 20);
+    assert_eq!(
+        server.window(&id).unwrap().output_identity(),
+        Some(second),
+        "torn-off window must belong to the output under the drag cursor"
+    );
+    assert_eq!(
+        position(&server, &id),
+        (98, 9),
+        "outer placement must subtract SSD titlebar_height so client content aligns with the drag offset"
+    );
+
+    release(&mut server);
+    a.client.sync(&mut server);
+    assert_eq!(log.lock().unwrap().dropped, 1);
+    assert_eq!(log.lock().unwrap().cancelled, 0);
+    assert!(server.take_window_move_drop().is_none());
+    decoration.destroy();
+    drag.destroy();
+    a.client.sync(&mut server);
+}

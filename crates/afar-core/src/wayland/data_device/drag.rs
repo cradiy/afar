@@ -28,10 +28,22 @@ pub(in super::super) struct Drag {
     origin: WlSurface,
     source: Arc<dyn Source>,
     icon: Option<(WlSurface, Point<f64, Logical>)>,
+    icon_output: Option<smithay::output::WeakOutput>,
     target: Option<(WlSurface, Point<f64, Logical>)>,
     generation: u64,
     toplevel: Option<ToplevelDrag>,
     attached: Option<u64>,
+}
+
+fn take_buffer_delta(surface: &WlSurface) -> Option<Point<i32, Logical>> {
+    with_states(surface, |states| {
+        states
+            .cached_state
+            .get::<SurfaceAttributes>()
+            .current()
+            .buffer_delta
+            .take()
+    })
 }
 
 impl State {
@@ -234,6 +246,7 @@ impl State {
             }
         }
         self.refresh_drag_icon_output();
+        self.refresh_drag_icon_preferences(false);
         if moved && self.drag_icon().is_some() {
             self.output_update = true;
         }
@@ -242,7 +255,7 @@ impl State {
         }
     }
 
-    fn refresh_toplevel_drag(&mut self) {
+    pub(super) fn refresh_toplevel_drag(&mut self) {
         let attachment = self
             .data_device
             .drag
@@ -267,6 +280,9 @@ impl State {
         else {
             return;
         };
+        if window.is_changing_mode() {
+            return;
+        }
         let id = window.id.clone();
         let drag = self.data_device.drag.as_mut().unwrap();
         if drag.attached == Some(attachment.sequence) {
@@ -275,6 +291,52 @@ impl State {
         drag.attached = Some(attachment.sequence);
         let location = drag.position;
         self.begin_dnd_interaction(&id, attachment.sequence, location, attachment.offset);
+    }
+
+    pub(in super::super) fn is_drag_icon_tree(&self, surface: &WlSurface) -> bool {
+        let Some((icon, _, _)) = self.drag_icon() else {
+            return false;
+        };
+        super::root_surface(surface) == *icon
+    }
+
+    pub(in super::super) fn drag_icon_output(&self) -> Option<&super::super::output::SceneOutput> {
+        let drag = self.data_device.drag.as_ref()?;
+        self.outputs
+            .iter()
+            .find(|output| output.configuration.bounds().contains(drag.position))
+            .or_else(|| self.outputs.focused())
+    }
+
+    pub(in super::super) fn drag_attached_toplevel_output(
+        &self,
+        surface_id: &ObjectId,
+    ) -> Option<smithay::output::Output> {
+        let drag = self.data_device.drag.as_ref()?;
+        let attachment = drag.toplevel.as_ref().and_then(ToplevelDrag::attachment)?;
+        (attachment.toplevel.wl_surface().id() == *surface_id)
+            .then(|| {
+                self.outputs
+                    .iter()
+                    .find(|output| output.configuration.bounds().contains(drag.position))
+                    .map(|output| output.output.clone())
+            })
+            .flatten()
+    }
+
+    fn refresh_drag_icon_preferences(&mut self, force: bool) {
+        let Some((surface, _, _)) = self.drag_icon() else {
+            return;
+        };
+        let surface = surface.clone();
+        let current = self
+            .drag_icon_output()
+            .map(|output| output.output.downgrade());
+        let previous = &self.data_device.drag.as_ref().unwrap().icon_output;
+        if force || previous != &current {
+            self.data_device.drag.as_mut().unwrap().icon_output = current;
+            self.refresh_surface_tree_preferences(&surface);
+        }
     }
 
     pub(in super::super) fn refresh_drag_icon_output(&mut self) {
@@ -288,15 +350,7 @@ impl State {
         if get_role(surface) != Some(DND_ICON_ROLE) {
             return;
         }
-        let delta = with_states(surface, |states| {
-            states
-                .cached_state
-                .get::<SurfaceAttributes>()
-                .current()
-                .buffer_delta
-                .take()
-        });
-        if let Some(delta) = delta
+        if let Some(delta) = take_buffer_delta(surface)
             && let Some(drag) = &mut self.data_device.drag
             && let Some((icon, offset)) = &mut drag.icon
             && icon == surface
@@ -324,10 +378,12 @@ impl WaylandDndGrabHandler for State {
                     .pointer
                     .grab_start_data()
                     .expect("authorized pointer drag");
-                let origin = start.focus.as_ref().unwrap().0.clone();
-                if toplevel.is_some() {
-                    start.focus = None;
-                }
+                let origin = super::root_surface(&start.focus.as_ref().unwrap().0);
+                start.focus = if toplevel.is_some() {
+                    None
+                } else {
+                    Some((origin.clone(), self.surface_origin(&origin).unwrap()))
+                };
                 let grab = DnDGrab::new_pointer(&self.data_device.display, start, source, seat);
                 (
                     Input::Pointer,
@@ -337,8 +393,9 @@ impl WaylandDndGrabHandler for State {
                 )
             }
             GrabType::Touch => {
-                let (slot, location, origin) =
+                let (slot, location, touch_surface) =
                     self.touch_action(serial).expect("authorized touch drag");
+                let origin = super::root_surface(&touch_surface);
                 let start = TouchStart {
                     focus: toplevel
                         .is_none()
@@ -359,12 +416,18 @@ impl WaylandDndGrabHandler for State {
             position: location,
             origin,
             source: grab.source(),
-            icon: icon.map(|surface| (surface, (0., 0.).into())),
+            icon: icon.map(|surface| {
+                let offset =
+                    take_buffer_delta(&surface).map_or_else(|| (0., 0.).into(), |delta| delta.to_f64());
+                (surface, offset)
+            }),
+            icon_output: None,
             target: None,
             generation: self.data_device.next_drag,
             toplevel,
             attached: None,
         });
+        self.refresh_drag_icon_preferences(true);
         match input {
             Input::Pointer => {
                 self.pointer
@@ -389,10 +452,13 @@ impl DndGrabHandler for State {
     fn dropped(
         &mut self,
         _: Option<DndTarget<'_, Self>>,
-        _: bool,
+        validated: bool,
         _: Seat<Self>,
-        _: Point<f64, Logical>,
+        location: Point<f64, Logical>,
     ) {
+        if !validated && self.pointer_drag_active() {
+            self.record_dnd_tiled_move_drop(location);
+        }
         self.end_drag();
     }
     fn cancelled(&mut self, _: Seat<Self>, _: Point<f64, Logical>) {

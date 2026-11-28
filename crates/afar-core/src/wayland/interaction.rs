@@ -198,6 +198,20 @@ impl State {
         });
     }
 
+    pub(super) fn record_dnd_tiled_move_drop(&mut self, location: Point<f64, Logical>) {
+        let Some(interaction) = self.interaction.as_ref() else {
+            return;
+        };
+        if matches!(interaction.input, Input::Dnd(_))
+            && interaction.edges.is_none()
+            && self
+                .window(&interaction.window)
+                .is_some_and(|window| window.tiled.is_some())
+        {
+            self.record_window_move_drop(interaction.start, location);
+        }
+    }
+
     pub(super) fn interaction_cursor(&self) -> Option<&'static CursorImage> {
         let interaction = self.interaction.as_ref()?;
         matches!(interaction.input, Input::Keyboard).then(|| {
@@ -589,17 +603,38 @@ impl State {
         let Some(window) = self.window(id).filter(|window| {
             window.mapped
                 && !window.is_minimized()
-                && (window.accepts_floating_operation() || window.accepts_maximized_move())
+                && (window.accepts_normal_operation() || window.accepts_maximized_move())
         }) else {
             return false;
         };
-        let size = window.geometry().unwrap().size;
         let inserted = window.location.is_none();
+        if inserted
+            && let Some(output) = self
+                .outputs
+                .iter()
+                .find(|output| output.configuration.bounds().contains(location))
+                .map(|output| output.output.clone())
+        {
+            let window = self.windows.get_mut(&id.surface).unwrap();
+            if window.output.as_ref() != Some(&output) {
+                window.output = Some(output);
+            }
+        }
+        let window = self.window(id).unwrap();
+        let size = window.geometry().unwrap().size;
+        let content_size = window.content_geometry().unwrap().size;
+        let titlebar_height = window.titlebar_height;
         // Only newly mapped windows use the hint. Existing windows retain the
         // current grab point, just like an ordinary xdg_toplevel.move.
         let position = window.location.unwrap_or_else(|| {
-            let offset = Point::from((offset.x.clamp(0, size.w), offset.y.clamp(0, size.h)));
-            (location - offset.to_f64()).to_i32_round()
+            let offset = Point::from((
+                offset.x.clamp(0, content_size.w),
+                offset.y.clamp(0, content_size.h),
+            ));
+            let requested =
+                (location - offset.to_f64() - Point::from((0., f64::from(titlebar_height))))
+                    .to_i32_round();
+            window.floating_move_location(&self.outputs, requested)
         });
         if inserted {
             self.windows
@@ -629,6 +664,9 @@ impl State {
         self.raise_window_branch(&id.surface);
         self.refresh_root_popups(&id.surface);
         let surface = self.windows[&id.surface].surface().clone();
+        if inserted {
+            self.refresh_surface_tree_preferences(&surface);
+        }
         self.refresh_output_tree(&surface);
         self.output_update = true;
         true

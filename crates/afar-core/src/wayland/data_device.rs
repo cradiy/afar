@@ -82,6 +82,18 @@ impl WlrDataControlHandler for State {
     }
 }
 
+pub(super) fn root_surface(surface: &WlSurface) -> WlSurface {
+    let mut root = surface.clone();
+    while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
+        root = parent;
+    }
+    root
+}
+
+fn same_surface_tree(a: &WlSurface, b: &WlSurface) -> bool {
+    root_surface(a) == root_surface(b)
+}
+
 impl DataDeviceHandler for State {
     fn data_device_state(&mut self) -> &mut DataDeviceState {
         &mut self.data_device.state
@@ -104,11 +116,11 @@ impl DataDeviceHandler for State {
                     start
                         .focus
                         .as_ref()
-                        .is_some_and(|(surface, _)| surface == origin)
+                        .is_some_and(|(surface, _)| same_surface_tree(surface, origin))
                 }))
                 || self
                     .touch_action(serial)
-                    .is_some_and(|(_, _, surface)| surface == *origin))
+                    .is_some_and(|(_, _, surface)| same_surface_tree(&surface, origin)))
     }
 
     fn allow_selection(&mut self, seat: &Seat<Self>, serial: Serial) -> bool {
@@ -166,5 +178,9 @@ impl smithay::wayland::xdg_toplevel_drag::XdgToplevelDragHandler for State {
         &mut self,
     ) -> &mut smithay::wayland::xdg_toplevel_drag::XdgToplevelDragManager {
         self.data_device.toplevel_drag.as_mut().unwrap()
+    }
+
+    fn toplevel_drag_attached(&mut self, _: smithay::wayland::xdg_toplevel_drag::ToplevelDrag) {
+        self.refresh_toplevel_drag();
     }
 }

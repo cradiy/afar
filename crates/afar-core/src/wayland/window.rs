@@ -520,11 +520,14 @@ impl State {
             let output = if self.spaces.is_agent(space) {
                 self.agent_spaces.output(space)
             } else {
-                window
-                    .parent
-                    .as_ref()
-                    .and_then(|parent| self.window(parent))
-                    .and_then(|parent| parent.output.clone())
+                self.drag_attached_toplevel_output(&surface_id)
+                    .or_else(|| {
+                        window
+                            .parent
+                            .as_ref()
+                            .and_then(|parent| self.window(parent))
+                            .and_then(|parent| parent.output.clone())
+                    })
                     .or_else(|| self.restored_window_output(&window.id))
                     .or_else(|| self.outputs.focused().map(|output| output.output.clone()))
             };

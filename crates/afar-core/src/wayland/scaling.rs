@@ -22,6 +22,7 @@ impl State {
         let owner = self.surface_owner(surface);
         let output = match owner {
             Some(owner) => self.scene_owner_output(&owner),
+            None if self.is_drag_icon_tree(surface) => self.drag_icon_output(),
             None => self.outputs.focused(),
         };
         output.map(|output| output.configuration)

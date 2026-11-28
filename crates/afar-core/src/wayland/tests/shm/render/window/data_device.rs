@@ -1009,3 +1009,131 @@ fn pointer_drag_keeps_the_active_implicit_grab_when_another_button_remains_held(
     assert!(server.state.data_device.drag.is_none());
     assert_eq!(app.log.lock().unwrap().drops, 1);
 }
+
+#[test]
+fn subsurface_presses_authorize_root_origin_drag_and_survive_child_destruction() {
+    use wl_data_device_manager::DndAction as Action;
+    let mut server = server();
+    let mut a = App::new(&mut server, (0, 0));
+    let mut b = App::new(&mut server, (12, 0));
+    let child = a.client.create_surface();
+    let subsurface = a.client.subsurface(&child, &a.native.surface);
+    subsurface.set_position(0, 0);
+    let child_buf = pixels(&a.client, 4);
+    child_buf.attach(&child);
+    child.commit();
+    a.native.surface.commit();
+    a.client.sync(&mut server);
+
+    let child_id = a.client.server_surface(&server, &child).id();
+    let serial = press(&mut a, &mut server, (1.5, 0.5));
+    assert_eq!(server.pointer_focus(), Some(child_id));
+
+    let (source, log) = a.source(&["text/plain"]);
+    source.set_actions(Action::Copy);
+    let icon = a.client.create_surface();
+    let icon_buf = pixels(&a.client, 2);
+    icon_buf.attach(&icon);
+    icon.commit();
+    // Chrome passes the parent window surface as origin while pressed on a child subsurface.
+    a.device
+        .start_drag(Some(&source), &a.native.surface, Some(&icon), serial);
+    a.client.sync(&mut server);
+    assert!(
+        server.state.data_device.drag.is_some(),
+        "subsurface press must authorize parent-origin drag"
+    );
+
+    // Destroying the child subsurface mid-drag must not cancel a drag whose root window stays mapped.
+    subsurface.destroy();
+    child.destroy();
+    a.native.surface.commit();
+    a.client.sync(&mut server);
+    assert!(server.state.data_device.drag.is_some());
+    assert_eq!(log.lock().unwrap().cancelled, 0);
+
+    motion(&mut server, (12.5, 0.5));
+    b.client.sync(&mut server);
+    assert!(
+        server.state.data_device.drag.is_some(),
+        "drag dropped/cancelled unexpectedly before target enter"
+    );
+    assert_eq!(
+        server.window_under((12.5, 0.5).into()).map(|h| h.window),
+        Some(b.id.clone()),
+        "pointer must hit target b at (12.5, 0.5)"
+    );
+    assert!(
+        b.log.lock().unwrap().entered.is_some(),
+        "b must receive wl_data_device.enter"
+    );
+    let (enter_serial, offer) = dropped_offer(&b);
+    offer.accept(enter_serial, Some("text/plain".into()));
+    offer.set_actions(Action::Copy, Action::Copy);
+    b.client.sync(&mut server);
+    release(&mut server);
+    b.client.sync(&mut server);
+    a.client.sync(&mut server);
+    assert!(server.state.data_device.drag.is_none());
+    assert_eq!(b.log.lock().unwrap().drops, 1);
+    assert_eq!(log.lock().unwrap().dropped, 1);
+}
+
+#[test]
+fn pre_start_drag_icon_offset_applies_immediately_and_updates_fractional_scale_across_outputs() {
+    let mut server = server();
+    let _second = super::output::additional(
+        &mut server,
+        "DP-1",
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            refresh_millihertz: 0,
+            size: (80, 80).into(),
+            scale: 2.0,
+            location: (80, 0).into(),
+        },
+    );
+    let mut app = App::new(&mut server, (0, 0));
+    let icon = app.client.create_surface();
+    let scales: Arc<Mutex<Vec<(u32, u32)>>> = Arc::default();
+    let fractional = app
+        .client
+        .probe
+        .fractional_scale
+        .as_ref()
+        .unwrap()
+        .get_fractional_scale(&icon, &app.client.queue.handle(), scales.clone());
+    let image = app.client.buffer(2, 2, wl_shm::Format::Xrgb8888);
+    write_pixels(&image.file, 0, &[0xff00ff99; 4]);
+    icon.offset(2, 1);
+    image.attach(&icon);
+    icon.commit();
+    app.client.sync(&mut server);
+    assert_eq!(
+        std::mem::take(&mut *scales.lock().unwrap())
+            .last()
+            .map(|&(_, s)| s),
+        Some(120)
+    );
+
+    start(&mut app, &mut server, None, Some(&icon));
+    motion(&mut server, (10.0, 2.0));
+    let mut canvas = scene::Canvas::new((32, 8), (0, 0), 1.0);
+    let actual = canvas.draw_frame(&mut server);
+    assert_eq!(actual[3 * 32 + 12], 0xff00ff99);
+    assert_eq!(actual[4 * 32 + 13], 0xff00ff99);
+
+    motion(&mut server, (90.0, 10.0));
+    app.client.sync(&mut server);
+    assert_eq!(
+        std::mem::take(&mut *scales.lock().unwrap())
+            .last()
+            .map(|&(_, s)| s),
+        Some(240),
+        "drag_icon moving onto a 2x output must receive updated preferred scale"
+    );
+
+    release(&mut server);
+    app.client.sync(&mut server);
+    fractional.destroy();
+}
