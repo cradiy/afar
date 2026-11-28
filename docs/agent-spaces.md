@@ -1,5 +1,7 @@
 # Agent Spaces
 
+English | [简体中文](zh-CN/agent-spaces.md)
+
 **Status**: Implemented (Control Protocol v1)
 
 This document specifies Afar's Agent Space subsystem: headless, isolated virtual
@@ -168,10 +170,11 @@ protocol (`protocol: 1` advertised by `hello`).
 
 ### 6.1 Discovery and State Extensions
 
-- `hello.actions` includes:
+- Top-level `afar-control` v1 methods added for Agent Spaces:
   `agent.create`, `agent.list`, `agent.state`, `agent.destroy`, `agent.spawn`,
-  `agent.input`, `agent.screenshot`, `agent.view`, `space.switch`,
-  `space.step`, `window.move_to_space`.
+  `agent.input`, `agent.screenshot`, `agent.view`.
+- `hello.actions` advertises interactive workspace actions under
+  `command.execute`: `space.switch`, `space.step`, and `window.move_to_space`.
 - `state.get` includes:
   - `active_space`: active interactive space handle string (`"s1"`, ...)
   - `agent_view`: active view object (`{ "space", "mode", "exclusive" }`) or
@@ -202,7 +205,7 @@ Result (`agent_space_record`):
 {
   "id": "s2",
   "name": "ci",
-  "socket": "/run/user/1000/afar-control/agent-2.sock",
+  "socket": "<runtime-dir>/afar-<session>/agent-2.sock",
   "width": 1280,
   "height": 720,
   "scale": 1.0,
@@ -231,11 +234,16 @@ Result (`agent_space_record`):
 
 #### `agent.spawn`
 
-- Request params: `{ "space": "<handle>", "argv": [<string>, ...] }`.
-- Spawns `argv` with `WAYLAND_DISPLAY` set to the space's Wayland socket path
-  (resolved server-side; the caller cannot override `WAYLAND_DISPLAY` through
-  this method).
-- Result: `{ "pid": <u32> }`.
+- Request params: `{ "space": "<handle>", "argv": [<string>, ...] }` (literal
+  argument vector without shell expansion; empty executables or NUL bytes are
+  rejected with `invalid_params`).
+- Runs on Afar's asynchronous launch worker with an isolated environment: sets
+  `WAYLAND_DISPLAY` to the Agent Space's socket path, `XDG_SESSION_TYPE=wayland`,
+  `XDG_CURRENT_DESKTOP=Afar`, `XDG_SESSION_DESKTOP=afar`, and removes
+  `WAYLAND_SOCKET`, `AFAR_CONTROL_SOCKET`, `DISPLAY`, and `XAUTHORITY` so the
+  spawned process cannot reach the desktop Wayland display, desktop control
+  socket, or XWayland server.
+- Result: `{ "outcome": "accepted", "revision": "<counter>" }`.
 
 ### 6.3 Input Injection (`agent.input`)
 
@@ -341,8 +349,9 @@ Agent Space handlers report structured `afar-control` error codes:
 - `unsupported_operation`: `agent.input` (`type: "text"`) contains non-ASCII or
   unmappable characters and the focused surface has no active `zwp_text_input_v3`.
 - `locked` / `inactive`: compositor session is locked or input is inactive.
-- `internal_error`: socket bind failure, spawn failure, or PNG encode/write
-  failure.
+- `launch_failed`: subprocess spawning failed for `agent.spawn`.
+- `resource_limit`: the application launch worker queue is full.
+- `internal_error`: socket bind failure or PNG encode/write failure.
 
 ---
 

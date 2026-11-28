@@ -1,111 +1,141 @@
 # Architecture
 
+English | [简体中文](zh-CN/architecture.md)
+
 ## Status and purpose
 
-This document defines Afar's intended architecture. The Cargo workspace currently
-contains the `afar-core` lifecycle library, not a running compositor. Its verified
-scope is described below; other components and gates remain planned work.
+This document describes Afar's architecture and runtime boundaries as
+implemented across the five crates in the Cargo workspace (`afar-core`, `afar`,
+`afar-control`, `afar-protocols`, and `afar-portal`).
 
-Afar is a Linux Wayland compositor and window manager with XWayland support.
-It provides a keyboard-first interaction model and aims to offer a familiar,
-fully mouse-accessible desktop through its default shell. Layout choice must not
-determine the entire compositor architecture.
+Afar is a Linux Wayland compositor and window manager with optional XWayland
+support. It provides a keyboard-first interaction model while keeping window and
+shell controls accessible with a pointer and touch input. Layout selection does
+not dictate the rest of the compositor architecture.
 
-This document establishes responsibilities and internal design constraints. It
-does not define or approve public commands, IPC messages, protocol versions, or
-configuration schemas. The approval rules in [constraints.md](constraints.md)
-apply before those contracts are implemented.
+This document establishes module responsibilities, ownership invariants, and
+architectural boundaries. Exact wire contracts and schemas are specified in
+[configuration-control-layouts.md](configuration-control-layouts.md),
+[shell-integration.md](shell-integration.md), and
+[agent-spaces.md](agent-spaces.md); governance and protocol-approval rules live
+in [constraints.md](constraints.md).
 
 ## System boundaries
 
 ```mermaid
 flowchart TB
-    Clients[Wayland applications] --> Core
-    XClients[X11 applications] --> XW[XWayland and XWM integration]
+    Clients["Wayland Applications"] --> Core
+    XClients["X11 Applications"] --> XW["XWayland and XWM Integration"]
     XW --> Core
-    Input[Keyboard, pointer, touch] --> Core
-    Policy[Interaction policies and layouts] <-->|Internal typed operations| Core
-    Shell[Replaceable GPUI shell] <-->|Wayland and approved control API| Core
-    CLI[CLI and automation] <-->|Approved control API| Core
-    Core[Compositor core and authoritative desktop state] --> Scene[Scene, effects, and rendering]
-    Scene --> Backend[Output and presentation backend]
+    Input["Keyboard, Pointer, Touch, Tablet"] --> Core
+    Policy["Interaction Policy, Layouts, Bindings, Spaces"] <-->|"Internal Typed Operations"| Core
+    Ctrl["afar-control v1 Server and afar-ctl"] <-->|"JSON Lines over Unix Socket"| Policy
+    Agent["Agent Space Runtimes (Isolated Outputs and Seats)"] <-->|"Virtual Output, Isolated Seat, agent-N.sock"| Core
+    Shell["External Desktop Shell"] <-->|"Wayland and afar-control v1"| Core
+    Portal["Portal Backends (GlobalShortcuts and afar-portal)"] <-->|"D-Bus and Standard Wayland"| Core
+    Core["Compositor Core and Authoritative Desktop State (afar-core)"] --> Scene["Scene, Appearance Effects, and Rendering"]
+    Scene --> Backend["Output and Presentation Backend (Nested / DRM)"]
 ```
 
-The core, built-in policies, scene integration, and backend initially live in one
-compositor process. The shell is a separate Wayland client process. XWayland is
-a separate server process managed by compositor integration. Future external
-extensions are not part of the initial implementation.
-
-Logical modules should follow the boundaries below. They are not a mandate to
-create one crate per row or to scaffold empty packages.
+Core state management, built-in policies and layouts, scene composition, control
+handling, and display backends run in the compositor process (`afar` +
+`afar-core`). External desktop shells run as separate Wayland client processes.
+XWayland runs as an optional child server managed by compositor integration.
+`ScreenCast` D-Bus requests run in the companion `afar-portal` binary using
+standard Wayland capture interfaces and PipeWire.
 
 | Area | Responsibility | Must not own |
 | --- | --- | --- |
-| Backend | Session/device access, output discovery, input events, rendering and presentation resources | Workspace or layout policy |
+| Backend | Session/device access, output discovery, physical input events, rendering and presentation resources | Workspace or layout policy |
 | Protocol integration | Wayland objects, request validation, pending/committed protocol state | A second desktop window model |
 | Desktop state | Window identity and lifecycle, space membership, focus, stacking, output assignment | Shell widget state |
-| Interaction policy | Layout state, navigation choices, binding modes, rule proposals | Raw client resources or security authority |
-| Command handling | Resolve intent and targets, authorize, apply operations, expose outcomes | A separate window-operation implementation for each caller |
-| Scene and effects | Visual composition, damage, clipping, animation samples, hit-test transforms | Independent logical window ownership |
+| Interaction policy | Layout state, navigation choices, binding modes, configuration settings, workspace transitions | Raw client resources or security authority |
+| Command handling | Resolve intent and targets, authorize, apply operations, expose outcomes | A separate window-operation implementation per caller |
+| Scene and effects | Visual composition, damage, clipping, titlebars, background blur, animation samples, hit-test transforms | Independent logical window ownership |
+| Agent Spaces | Per-space virtual outputs, isolated Wayland seats/sockets, offscreen capture, view/takeover overlays, lifetime reclamation | Direct mutation of interactive desktop focus or clipboard |
 | XWayland integration | X server lifecycle and X window-manager responsibilities, translated into core operations | A parallel workspace/focus system |
-| Shell | Panels, launcher, task UI, notifications UI, settings UI | Authoritative desktop state or direct device access |
+| Shell & portals | Panels, docks, launchers, notification UI, D-Bus desktop portals | Authoritative desktop state or direct device access |
 
-## Foundation and backend scope
+## Workspace structure and protocol baseline
 
-Use Smithay as the compositor foundation. It supplies backend, Wayland, and
-XWayland building blocks; Afar supplies desktop state and interaction policy.
-Its documented event-loop model supports a central mutable state driven by
-sequential callbacks. See the [Smithay documentation](https://smithay.github.io/smithay/smithay/).
-The lifecycle library pins Smithay 0.7.0 with default features disabled and only
-`wayland_frontend` enabled. Resolved dependencies are recorded in `Cargo.lock`.
+The Cargo workspace contains five member crates:
 
-### Current lifecycle foundation
+- `crates/afar-core`: Wayland display server (`WaylandServer`), state/window/
+  space lifecycle, input/focus/grab routing, scene composition (Pixman and GLES
+  appearance/blur renderers), DRM/libinput/libseat/Winit backend helpers,
+  XWayland/XWM integration, and Agent Space runtimes.
+- `crates/afar`: Main compositor executable (`afar`), KDL 2 configuration loader
+  and atomic hot-reload owner, built-in layout/navigation policy, `afar-control`
+  v1 server, non-blocking application launch worker, and
+  `org.freedesktop.impl.portal.GlobalShortcuts` backend.
+- `crates/afar-control`: Shared `afar-control` v1 protocol framing, action
+  definitions, client implementation, and `afar-ctl` CLI binary.
+- `crates/afar-protocols`: Wayland protocol bindings generated via
+  `wayland-scanner` (`appmenu`, `afar-appmenu-v1`, `afar-always-on-top-v1`,
+  `xdg-session-management-v1`).
+- `crates/afar-portal`: Standalone `org.freedesktop.impl.portal.ScreenCast`
+  service capturing outputs/windows over standard Wayland protocols into PipeWire.
 
-The workspace has one member, `crates/afar-core`, with dependencies and lints
-managed in the root manifest. It provides `WaylandServer`, which owns an isolated
-Wayland display and dispatch state, accepts connected Unix streams, and exposes
-its poll descriptor for integration with the compositor event loop.
+### Backend modes and rendering
 
-Its protocol baseline is standard `wl_compositor` v5 and `wl_subcompositor` v1,
-plus backend-managed `wl_display` and `wl_registry`. It introduces no Afar wire
-protocol. Surface commits are handled by Smithay's protocol state; this layer does
-not render content or signal presentation.
+Afar uses Smithay building blocks alongside Afar-owned desktop state, scene
+composition, and policy across two execution environments:
 
-Per-client compositor state belongs to backend-managed client data. Afar indexes
-live surfaces by backend `ObjectId`, preserving client identity and object
-generation instead of using a reusable numerical protocol ID. Destruction removes
-the index entry. Smithay owns the surface tree and its parent cleanup; Afar does
-not duplicate those relationships.
+- **Nested Wayland**: Runs inside an existing Wayland session via the Winit
+  Wayland backend for isolated development and testing. Host devices and final
+  composition remain under the host compositor.
+- **Standalone direct display**: Uses DRM/KMS, GBM, udev, libseat, and libinput
+  for direct hardware outputs and physical input devices.
 
-Real Wayland connections over Unix socket pairs verify explicit destruction,
-numerical-ID reuse, disconnect isolation, parent/child/role destruction ordering,
-protocol-error cleanup, disconnects with unprocessed requests, repeated tree
-creation/disconnection, and display shutdown. These are protocol integration
-checks, not graphical or output-backend acceptance. This foundation precedes G0;
-it does not complete G0.
+Both environments share the core desktop model, scene graph, and policy code.
+No X11 compositor host backend is supported.
 
-Two execution environments serve different purposes:
+Rendering supports Pixman software composition and GLES hardware rendering
+(including rounded corners, focus rings, drop shadows, server-side titlebars,
+grouped transitions, and half-resolution separable desktop background blur when
+supported by the GLES backend). Multi-GPU synchronization, color management,
+and direct scanout remain outside current advertised guarantees until explicitly
+verified on target hardware.
 
-- Nested Wayland: run inside an existing Wayland session for isolated early
-  development. The host controls physical devices and final presentation.
-- Direct display: use DRM/KMS, session/device management, and libinput for a
-  standalone desktop. This is necessary for actual desktop acceptance.
+### Implemented Wayland and XWayland baseline
 
-Both environments share the desktop model and policy implementation. Do not add
-an X11 host backend. Select nested backend features explicitly rather than
-allowing a general windowing dependency to choose X11 implicitly.
+`WaylandServer` exposes standard and scoped protocols cleanly partitioned by
+client connection:
 
-Start with a renderer supported by the selected Smithay backend. GPUI renders
-shell client content; it is not the core renderer. Multi-GPU handling, explicit
-synchronization, color management, and direct scanout require separate scoped
-designs and hardware validation before being advertised.
+- **Core surfaces & shells**: `wl_compositor`, `wl_subcompositor`, `wl_shm`,
+  `wl_output`, `wl_seat`, `xdg-shell`, `zwlr_layer_shell_v1`,
+  `xdg-decoration`, `xdg-dialog`, `xdg-foreign`, `xdg-activation`,
+  `xdg-session-management-v1`, `zwlr_foreign_toplevel_management_v1`,
+  `xdg_toplevel_icon_v1`, `xdg_toplevel_tag_v1`, KDE `org_kde_kwin_appmenu`
+  (plus Afar-scoped appmenu / always-on-top integration bindings).
+- **Input & text**: Keyboard/pointer/touch seats, `zwp_text_input_v3`,
+  `zwp_input_method_v2`, `zwp_virtual_keyboard_v1`, `zwlr_virtual_pointer_v1`,
+  `zwp_pointer_constraints_v1`, `zwp_relative_pointer_v1`, `wp_pointer_warp_v1`,
+  `zwp_pointer_gestures_v1`, `zwp_tablet_v2`, `zwp_keyboard_shortcuts_inhibit_v1`,
+  `zwp_input_timestamps_v1`.
+- **Session, idle, effects & presentation**: `ext_session_lock_v1`,
+  `ext_idle_notify_v1`, `kde_idle`, `wp_security_context_v1`,
+  `ext_background_effect_manager_v1`, `wp_viewporter`, `wp_fractional_scale_v1`,
+  `wp_presentation`, `wp_commit_timing_v1`, `wp_fifo_v1`, `zwp_linux_dmabuf_v1`,
+  `wp_linux_drm_syncobj_v1`.
+- **Capture & output management**: `zwlr_screencopy_manager_v1`,
+  `ext_image_copy_capture_manager_v1`, `zwlr_export_dmabuf_manager_v1`,
+  `zwlr_output_management_v1`, `zwlr_output_power_management_v1`,
+  `zwlr_gamma_control_manager_v1`.
+- **Selection & Bell**: `wl_data_device`, `zwp_primary_selection_v1`,
+  `xdg_system_bell_v1`.
+
+Per-client surface identities are tracked by backend `ObjectId` (preserving client
+identity and generation against numerical ID reuse) rather than bare numeric
+IDs.
 
 ## State ownership
 
 The compositor event loop is the sole writer of authoritative desktop state.
-Protocol dispatch, input, backend notifications, and authorized control requests
-enter this loop. Workers return results; they do not mutate live windows or
-publish their own authoritative snapshots.
+Protocol dispatch, input, backend notifications, configuration candidates, and
+control requests apply transitions at well-defined loop boundaries. Workers (file
+reload preparation, process launching) prepare results off-thread without
+mutating live windows or publishing independent desktop state.
 
 | State | Owner | Relevant distinction |
 | --- | --- | --- |
@@ -113,215 +143,132 @@ publish their own authoritative snapshots.
 | Managed window identity and mapping | Desktop state | Unmapping and destruction are separate transitions |
 | Space membership and output relationships | Desktop state | Display hardware identity is not space identity |
 | Keyboard focus, pointer focus, grabs, text-input focus | Core input state | Related focus states must not be collapsed into one variable |
-| Layout ordering, ratios, floating geometry, scroll offset | Selected layout policy | Policy state is separate from client buffer dimensions |
+| Layout ordering, column widths, master ratios, floating geometry, scroll offset | Built-in layout policy | Policy state is separate from client buffer dimensions |
 | Current accepted placement and stacking | Desktop state | Requested geometry may differ from committed client content |
-| Damage, render resources, presentation tracking | Scene/backend | Submission is not completed presentation |
-| Launcher query, open settings view, widget interaction | Shell | Reconstructible after shell reconnect |
-| Compositor settings | Core configuration owner | The settings UI submits changes instead of keeping another source of truth |
+| Damage, render resources, presentation tracking | Scene/backend | CPU/GPU submission is not completed display presentation |
+| Launcher query, task bar, dock targets UI, widget state | External shell | Reconstructible after shell reconnect |
+| Compositor settings and revisions | Configuration owner | Settings clients submit KDL/reload requests instead of mutating live policy directly |
 
-Use internal identities that cannot accidentally refer to a different object
-after destruction and reuse. Keep protocol object references at the integration
-boundary where practical. Do not replace explicit ownership with a shared global
-lock covering the whole desktop.
-
-A logical desktop transition updates related ownership, focus, and placement
-state coherently before publishing observations. Client acknowledgement, buffer
-commit, GPU work, and presentation remain asynchronous. Never block the event loop
-waiting for a client to finish resizing.
+Logical desktop transitions update ownership, focus, and placement coherently
+before publishing `desktop.changed` batches to subscribers. Client configure
+acknowledgement, buffer commits, and presentation remain asynchronous so the
+compositor never stalls waiting on an application resize.
 
 ## Windows and surfaces
 
-The window lifecycle must distinguish creation, initial configuration, mapping,
-updates, unmapping, remapping, and destruction. A client can disconnect during any
-of these phases. Cleanup belongs to the owner of each relationship and must not
-depend on receiving a graceful sequence from the client.
+Window lifecycles distinguish surface creation, initial configure, mapping,
+buffer updates, unmapping, remapping, minimization (independent vs ancestor
+inherited), and destruction. A client can disconnect during any phase; cleanup
+is owned by each relationship and never relies on graceful teardown messages.
 
-For native desktop windows, honor the xdg-shell configure/acknowledge/commit
-sequence and distinguish window geometry from surface buffer dimensions.
-See the [xdg-shell specification](https://raw.githubusercontent.com/wayland-mirror/wayland-protocols/main/stable/xdg-shell/xdg-shell.xml).
-Model requested placement and committed content separately rather than assuming
-that a command synchronously produces a buffer of the requested size.
-
-Toplevels, subsurfaces, dialogs, and popups have different relationships. Only
-appropriate managed toplevels participate directly in layouts. Focus and stacking
-must preserve applicable parent, transient, and grab relationships.
+For native clients, Afar enforces `xdg-shell` configure/acknowledge/commit
+ordering and distinguishes logical window geometry from surface buffer extents.
+Toplevels, dialogs/transients, subsurfaces, popups, and layer-shell surfaces obey
+distinct placement, stacking, focus, and modal-grab rules.
 
 ## Input and commands
 
-Input processing resolves the active session state, target, grabs, bindings, and
-text-input state before routing an event. The implementation must define routing
-for each supported combination instead of relying on a universal rule such as
-"the compositor always consumes keys first."
+Input processing evaluates session-lock state, active seat status, grabs, global
+shortcuts, binding chords, and text-input focus explicitly before routing
+events:
 
-Binding modes are explicit interaction state. Track consumed press/release pairs,
-modifier transitions, cancellation, and focus changes so neither an application
-nor the shell receives stuck keys. Shortcut inhibition and application grabs
-need explicit policy when their protocols are introduced. Input-method behavior
-must be verified with actual text composition, not only shortcut tests.
-
-Discrete user intent uses shared typed command handling. The same operation
-invoked by a binding, button, or automation request reaches the same validation
-and application path. Resolve implicit targets against a defined context; an
-asynchronous request must not silently retarget after focus changes.
-
-Interactive move/resize has begin, update, complete, and cancel phases. Its
-continuous path can use direct typed updates without registry lookup, string
-parsing, or IPC on every pointer event. Command acceptance, state application,
-and visible presentation are different outcomes; exact external reporting is a
-pending protocol decision.
-
-Application launching and desktop service calls must not block input dispatch.
-Assign their asynchronous work to the appropriate shell/service or worker while
-keeping window lifecycle independent of the launcher's lifetime.
+- Consumed shortcut/binding presses track per-key ownership until release so
+  applications never receive orphan releases or stuck modifiers across focus,
+  inhibition, or configuration changes.
+- Discrete desktop actions from keyboard bindings, pointer actions, shell dock
+  interactions, and `afar-control` requests share the same typed command
+  dispatcher (`Action` / policy execution).
+- Continuous interactive move/resize operations run on a direct typed path
+  without IPC serialization or string parsing per pointer motion event.
+- Application launches (`spawn-at-startup`, `app.spawn`, `agent.spawn`) execute
+  on an asynchronous launch worker without blocking input dispatch or frame
+  callbacks.
 
 ## Spaces and layouts
 
-The minimum internal model needs a unit that groups managed windows and carries
-layout state. This document calls that unit a space. It does not settle whether
-the user-facing product uses persistent spaces, dynamic workspaces, or another
-presentation. Numbered desktops remain a possible simple interface.
+Afar separates spaces into two explicit pools:
 
-Keep space identity independent of output identity so output removal does not
-destroy logical window membership. Concrete activation, migration, and multi-screen
-switching behavior must be decided before implementing multi-output space policy.
+1. **Interactive Spaces (`SpaceKind::Interactive`)**: Slotted user workspaces
+   (`1..=9`) switched via `space.switch` / `space.step` (`Super+1..9`,
+   `Super+Page_Up` / `Super+Page_Down`, `window.move_to_space`). Switching
+   spaces preserves per-space layout state and focus while hiding non-active
+   interactive windows cleanly.
+2. **Agent Spaces (`SpaceKind::Agent`)**: Headless virtual workspaces with
+   isolated virtual outputs, isolated `wl_seat` instances (with
+   compositor-backed `zwp_text_input_v3`), isolated clipboard/primary-selection
+   scopes, dedicated Unix Wayland sockets, offscreen PNG capture, and explicit
+   human view/takeover modes. See [agent-spaces.md](agent-spaces.md).
 
-Built-in floating and scrolling layouts are the initial product targets. Keep
-them in-process and trusted initially. A policy consumes a coherent view of
-eligible windows, available area, constraints, and interaction state, then
-proposes placements and navigation results. The core checks the proposal against
-current identities, lifecycle, and permissions before applying it.
+Built-in interactive layout strategies run in-process:
 
-Policy integration must account for window insertion/removal, constraints,
-interactive operations, focus navigation, and output changes. A single stateless
-rectangle arrangement function is insufficient for a scrolling layout.
-Fullscreen, maximization, floating overrides, and layout switching need explicit
-transitions. Decide which state survives a layout switch before implementing it.
+- `scrolling` (default): Horizontal scrolling columns with configurable
+  column-width presets, column joining/splitting, tabbed columns, viewport
+  centering, and offscreen reveal on focus.
+- `master-stack`: Master/stack split arrangement with configurable ratio and
+  gaps.
+- `floating`: Freely placed logical geometry with directional/cycle focus,
+  snap-zone picker, edge-maximize, and keyboard/pointer move/resize.
 
-Do not specify a stable Rust plugin ABI. External layouts, WASM, scripts, nested
-spaces, window groups, and session snapshots are future design topics. Built-in
-policy code shares the compositor's failure domain; separation by module does
-not provide crash isolation.
-
-## Scene, coordinates, and presentation
-
-Keep logical placements separate from visual animation state. Effects sample
-accepted transitions; they do not independently change membership or keyboard
-focus. Rendering and hit-testing must agree on stacking, clipping, and the
-currently interactive transform. Do not animate pixels while leaving pointer
-targets at unrelated positions.
-
-Represent buffer, surface-local, desktop-logical, and output-physical coordinates
-explicitly. Centralize conversions, scale/transform handling, and rounding at
-their boundaries. Output scale and transform changes invalidate the affected
-geometry, damage, and presentation resources together.
-
-Schedule output work from damage, interaction, animations, and backend events.
-An idle desktop should not require continuous full-scene redraw. Track frame
-callbacks and presentation feedback according to their distinct contracts;
-completion of CPU rendering alone establishes neither GPU completion nor display.
-
-Output removal must release backend resources and leave managed windows
-reachable. Adding an output must not require restarting clients. General
-multi-output policy is pending, but these lifecycle requirements apply to any
-eventual choice.
+Windows can also carry per-window floating overrides (`window.toggle_floating`,
+`window.set_floating`) and always-on-top overrides independently of maximizing
+or fullscreen modes. Nested sub-spaces, multi-output independent workspace
+switching, external out-of-process layouts, and session-wide window restoration
+remain unresolved open design topics.
 
 ## XWayland
 
-XWayland is a required application compatibility path. Afar must own the XWM
-integration and translate X window lifecycle, activation, transient relationships,
-geometry, and state requests into the same core model used by native windows.
-Classify override-redirect windows and other auxiliary surfaces appropriately
-instead of placing every X surface in a workspace layout.
+XWayland runs as an optional managed child X server (`--xwayland`). XWM
+integration translates X11 window lifecycles, activation, transient stacking,
+hints, and geometry requests into Afar's core window model, classifying
+override-redirect surfaces separately from managed layout windows. Native
+Wayland clients remain isolated and manageable if XWayland exits unexpectedly.
 
-XWayland startup, shutdown, and unexpected exit need explicit ownership. Native
-Wayland clients must remain managed if the X server exits; affected X windows
-must be removed coherently. Do not promise transparent X application restoration.
+Clipboard/selection sharing and input across the X11 boundary are isolated per
+compatibility path; X11 clients sharing one XWayland server do not gain native
+Wayland client isolation, and X11/XIM composition acceptance remains distinct
+from native `zwp_text_input_v3`. Agent Spaces do not currently expose isolated
+XWayland instances.
 
-Clipboard, drag-and-drop, scaling, and input-method behavior across the X11
-boundary need their own acceptance cases. Native text-input support does not
-establish X11/XIM support. The exact input-method bridge remains a design decision.
-Do not claim isolation between X clients sharing an X server.
+## Shell, portals, and control integration
 
-## Shell and desktop services
+External shells connect as ordinary Wayland clients alongside the `afar-control`
+v1 Unix socket (see [shell-integration.md](shell-integration.md)). The
+compositor remains fully operable if the shell disconnects or restarts, and a
+reconnecting shell restores its projection atomically via `events.subscribe`.
 
-The default shell uses GPUI and presents ordinary floating-window controls,
-launcher, task UI, and settings. Add panels, notifications, and quick settings as
-bounded capabilities. Keep shell components independently replaceable where their
-responsibilities permit it; this does not require one process per widget.
+Desktop portal integration uses standard `xdg-desktop-portal` interfaces:
 
-Use existing Wayland mechanisms for surfaces and approved control APIs for
-desktop operations. Select a concrete protocol set before implementation;
-layer surfaces or privileged operations are not granted merely because an
-application identifies itself as the shell.
+- `org.freedesktop.impl.portal.GlobalShortcuts` runs in `afar` using the same
+  shortcut parser and precedence engine as KDL bindings and `shortcuts.*` RPCs.
+- `org.freedesktop.impl.portal.ScreenCast` runs in `afar-portal` over standard
+  Wayland screencopy/image-copy capture and PipeWire.
 
-The compositor must remain operable when the shell exits. A replacement shell
-can query current state and subscribe to subsequent changes without taking
-ownership of windows. Reconnection consistency, event ordering, and subscription
-limits are requirements for the future control protocol, not approved schemas.
-
-Service responsibilities such as notifications, audio, networking, power,
-authentication, and portals must be assigned explicitly as they enter scope.
-Reuse system interfaces where appropriate instead of putting all service logic
-inside the compositor. A lock screen is a security role, not a normal overlay.
+Notifications, audio/network/power UI, and lock-screen visual authentication
+surfaces are external to the compositor core; `ext_session_lock_v1` enforcement
+remains strictly inside `afar-core`.
 
 ## Configuration, automation, and extensions
 
-Configuration is intended to cover bindings, layout parameters, rules, and theme
-choices. TOML is a candidate format; no schema is approved. Load and validate a
-complete proposed update before replacing active configuration. A rejected update
-keeps the previous valid state and reports its error; do not apply half of it.
+- **Configuration**: Handled by the KDL 2 configuration owner in `crates/afar`,
+  supporting startup validation, directory-aware file watching, atomic candidate
+  swap, and `config.check` / `config.reload` / `config.get` / `config.apply`.
+- **Control (`v: 1`)**: Exposed on `$XDG_RUNTIME_DIR/afar-<session>/control.sock`
+  for same-user automation, `afar-ctl`, external shells, and Agent Space
+  drivers. See [configuration-control-layouts.md](configuration-control-layouts.md).
+- **Proposed extensions**: Language-neutral external layout/rule/command
+  provider plugins and authenticated session-unlock IPC remain unimplemented
+  proposals requiring separate wire-contract confirmation.
 
-The CLI and shell share approved operations and observations. Keep control
-transport outside the core model. Transport, authentication, permissions, event
-ordering, errors, and resource limits must be reviewed together before exposing
-an endpoint. Same-user access alone must not imply capture or input-injection
-authority.
+## Open architectural decisions
 
-Automation rules should react to defined state transitions. Later external
-extensions require permissions and execution limits. Never run unbounded external
-code synchronously inside input or frame processing.
+The following capabilities remain unresolved design work and are not part of
+the current implementation:
 
-Templates describe how to construct an environment; snapshots record selected
-state at a point in time. Neither is an application-memory checkpoint. Restoration
-identity, application launch behavior, and partial failure remain open design work.
-
-## Development gates
-
-These gates define bounded implementation work, not completed milestones or a
-commitment to scaffold every component immediately. Define the specific supported
-protocol subset and test environment for each gate before coding it.
-
-| Gate | Capability | Required evidence |
-| --- | --- | --- |
-| G0: nested lifecycle | One native client displayed inside a nested Wayland session; map, resize, unmap, reconnect, and compositor shutdown | Real client interaction, correct cleanup, no host-session replacement |
-| G1: usable native windows | Multiple floating windows, keyboard and pointer operations, correct focus, popups, and native text composition | Interactive operation and lifecycle regressions with real applications and an input method |
-| G2: standalone backend | Direct-display output, physical input, session activation/deactivation, and output lifecycle | Authorized direct-session run on recorded hardware; nested success is insufficient |
-| G3: X11 applications | XWayland windows share core focus, stacking, and window operations | Native/X11 interaction, auxiliary windows, server exit, and boundary-specific input/data-transfer checks |
-| G4: policy replacement | Agreed space semantics, floating/scrolling switching, typed commands and bindings | Window reachability, preserved agreed state, and keyboard/mouse operation across transitions |
-| G5: replaceable shell | Minimal approved control API and a useful GPUI shell | Shell exit/reconnect, consistent observations, shared command behavior, permission checks |
-| G6: configurable desktop | Configuration updates, scoped rules, and automation | Rejected-update behavior, event-driven operations, and bounded control workloads |
-
-G2 and G3 may be ordered according to available hardware and the next agreed task.
-Security-sensitive features have additional gates in [constraints.md](constraints.md).
-Session locking is required before claiming a usable secure desktop session;
-extensions, snapshots, and advanced effects need separate later milestones.
-
-## Open decisions
-
-Resolve each decision before the implementation that depends on it. Independent
-foundation work can proceed without settling all future product choices.
-
-| Decision | Needed before |
+| Decision | Scope / Dependency |
 | --- | --- |
-| Space lifetime, identity, and persistence | User-facing workspace/space management |
-| Independent-screen versus whole-environment switching; unplug/reattach placement policy | Multi-output space management |
-| Window grouping and any runtime nesting semantics | Grouped/nested operations |
-| Floating defaults, focus policy, navigation, maximize/fullscreen transitions | Corresponding interaction capability |
-| Initial protocol set and dependency revision | Protocol integration baseline |
-| X11 input-method bridge and supported application expectations | Claiming X11 composition support |
-| Shell surface roles and privileged service responsibilities | Shell integration |
-| External control transport, schemas, authority, and event consistency | IPC, external commands, and subscriptions |
-| Configuration schema and settings ownership details | Persistence and settings UI |
-| Default decorations and complete mouse-accessible controls | Traditional desktop acceptance |
-| Secure lock integration and authentication ownership | Secure standalone desktop acceptance |
-| Renderer capabilities and target hardware | Hardware-specific performance or compatibility claims |
+| Multi-output space policy | Independent-output switching vs unified space sets, and hotplug/unplug migration rules |
+| Nested spaces & window groups | Arbitrary space nesting and persistent cross-session workspace restoration |
+| Session unlock authentication protocol | IPC schemas and authentication-service handshakes for `token` / PAM-backed unlock |
+| External process provider protocol | Wire schemas, registration, execution budgets, and commit handshakes for out-of-process layout/rule plugins |
+| X11/XIM input-method bridge | End-to-end X11 text composition acceptance |
+| Hardware & performance baselines | Direct-display multi-head benchmarks, explicit sync/VRR/color management, and direct scanout verification |

@@ -1,12 +1,15 @@
 # Constraints
 
+English | [简体中文](zh-CN/constraints.md)
+
 ## Status and authority
 
-These constraints apply to the intended architecture and all implementation work.
-There is no running compositor or approved Afar wire protocol in the repository.
-The [architecture](architecture.md) describes component responsibilities;
-[AGENTS.md](../AGENTS.md) governs agent work. Neither a roadmap entry nor an
-example constitutes approval of an external contract.
+These constraints govern Afar's compositor implementation, `afar-control` v1
+interface, and all planned extensions across the repository. The
+[architecture](architecture.md) describes component responsibilities;
+[AGENTS.md](../AGENTS.md) governs agent work. Neither a roadmap entry nor a
+design example authorizes adding or modifying an external contract without
+explicit confirmation.
 
 ## Platform and product
 
