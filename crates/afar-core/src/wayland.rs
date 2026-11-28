@@ -417,6 +417,7 @@ impl WaylandServer {
             seat,
             stacking: Vec::new(),
             pinned_windows: HashSet::new(),
+            floating_above_tiled: false,
             seats,
             physical_leds: keyboard.led_state(),
             keyboard,
@@ -775,6 +776,7 @@ struct State {
     // Back to front; only mapped windows with an accepted placement.
     stacking: Vec<WindowId>,
     pinned_windows: HashSet<WindowId>,
+    floating_above_tiled: bool,
     seats: SeatState<Self>,
     keyboard: KeyboardHandle<Self>,
     physical_leds: smithay::input::keyboard::LedState,

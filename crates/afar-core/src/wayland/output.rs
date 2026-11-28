@@ -702,7 +702,7 @@ impl State {
                 }
             }
         }
-        if changed && !self.pinned_windows.is_empty() {
+        if changed && self.has_stacking_priority() {
             self.refresh_stacking_order();
         }
     }

@@ -138,7 +138,7 @@ impl State {
                 self.dismiss_root_popups(&id.surface);
             }
         }
-        if !self.pinned_windows.is_empty() {
+        if self.has_stacking_priority() {
             self.refresh_stacking_order();
         }
         if self

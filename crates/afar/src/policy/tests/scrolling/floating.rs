@@ -507,3 +507,50 @@ fn pending_float_resize_keeps_its_requested_position_through_recovery_and_client
         );
     }
 }
+
+#[test]
+fn floating_windows_stack_above_tiled_windows_only_in_tiling_layouts() {
+    for kind in [
+        crate::config::LayoutKind::Scrolling,
+        crate::config::LayoutKind::MasterStack,
+    ] {
+        let mut server = WaylandServer::new().unwrap();
+        let mut settings = rules(600, 300);
+        settings.layout.selected = kind;
+        let mut policy = DesktopPolicy::new(&mut server, settings).unwrap();
+        output(&mut server, (1000, 600), 1.);
+        let mut client = Client::new(&mut server);
+        let tiled = client.window(&mut server, (100, 80));
+        let floating = client.window_with(&mut server, (320, 200), |top| {
+            top.set_app_id("test.float".into())
+        });
+        policy.reconcile_windows(&mut server, true);
+        settle(&mut client, &mut server, &[&tiled, &floating]);
+        chord(&mut server, &mut policy, &[125, 47]);
+        commit_float(&mut client, &mut server, &floating, (600, 300));
+        policy.reconcile_windows(&mut server, true);
+
+        let tiled_rect = server.window(&tiled.id).unwrap().geometry().unwrap();
+        server.place_window(&floating.id, tiled_rect.loc);
+        let overlap = (
+            f64::from(tiled_rect.loc.x + 20),
+            f64::from(tiled_rect.loc.y + 20),
+        )
+            .into();
+
+        server.activate_window(&tiled.id);
+        policy.reconcile_windows(&mut server, true);
+        assert_eq!(server.keyboard_focus(), Some(&tiled.id));
+        assert!(!server.window_always_on_top(&floating.id));
+        assert_eq!(server.window_under(overlap).unwrap().window, floating.id);
+
+        assert!(
+            policy
+                .offer_configuration(&mut server, floating_settings())
+                .unwrap()
+        );
+        server.place_window(&tiled.id, tiled_rect.loc);
+        server.activate_window(&tiled.id);
+        assert_eq!(server.window_under(overlap).unwrap().window, tiled.id);
+    }
+}

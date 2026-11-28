@@ -432,8 +432,8 @@ impl State {
             self.placement_update = true;
             self.stacking.retain(|id| id != &window.id);
             self.reparent_children(&window.id, window.parent);
-            if !self.pinned_windows.is_empty() {
-                self.pinned_windows.remove(&window.id);
+            let was_pinned = self.pinned_windows.remove(&window.id);
+            if was_pinned || self.has_stacking_priority() {
                 self.refresh_stacking_order();
             }
         }
@@ -636,8 +636,8 @@ impl State {
             self.dismiss_root_popups(&id.surface);
             self.stacking.retain(|entry| entry != &id);
             self.reparent_children(&id, parent);
-            if !self.pinned_windows.is_empty() {
-                self.pinned_windows.remove(&id);
+            let was_pinned = self.pinned_windows.remove(&id);
+            if was_pinned || self.has_stacking_priority() {
                 self.refresh_stacking_order();
             }
             self.sync_always_on_top_window(&id.surface, false);

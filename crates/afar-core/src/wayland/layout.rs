@@ -950,7 +950,7 @@ impl WaylandServer {
         let mut applied = false;
         let mut resized = false;
         let mut inserted = false;
-        let mut pin_order_changed = false;
+        let mut stacking_order_changed = false;
         let motion_enabled = self.state.animate_placements();
         let speed = self.state.animations.speed();
         let animate = motion_enabled && moving.is_none() && resizing.is_none();
@@ -960,7 +960,8 @@ impl WaylandServer {
             if checked.layout_changed {
                 self.state.observe_window(id, super::WindowChange::Geometry);
                 let window = self.state.windows.get_mut(&id.surface).unwrap();
-                pin_order_changed |= self.state.pinned_windows.contains(id)
+                stacking_order_changed |= (self.state.floating_above_tiled
+                    || self.state.pinned_windows.contains(id))
                     && window.tiled.is_some() != checked.tiled.is_some();
                 if window.tiled.is_none()
                     && checked.tiled.is_some()
@@ -1050,7 +1051,7 @@ impl WaylandServer {
                 .map(|checked| checked.target.id()),
             inserted,
         );
-        if pin_order_changed {
+        if stacking_order_changed {
             self.state.refresh_stacking_order();
             self.state
                 .refresh_pointer(smithay::backend::input::InputTime::now());

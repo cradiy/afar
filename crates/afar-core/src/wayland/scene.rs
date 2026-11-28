@@ -1071,20 +1071,31 @@ impl State {
     ) -> impl DoubleEndedIterator<Item = &'a Window> + use<'a> {
         let stack = |ids: &'a [WindowId]| ids.iter().rev().map(|id| &self.windows[&id.surface]);
         let output = output.and_then(|identity| self.outputs.get(identity));
-        let promote = !self.pinned_windows.is_empty()
-            && output.is_none_or(|output| !self.foreground_fullscreen(&output.output));
-        let promoted = move |window: &&Window| {
-            promote
-                && self.pinned_priority(window)
-                && window.output.as_ref().is_some_and(|owner| match output {
-                    Some(output) => owner == &output.output,
-                    None => !self.foreground_fullscreen(owner),
-                })
+        let allow_promotion =
+            output.is_none_or(|output| !self.foreground_fullscreen(&output.output));
+        let promote_pinned = allow_promotion && !self.pinned_windows.is_empty();
+        let promote_floating = allow_promotion && self.floating_above_tiled;
+        let output_allows = move |window: &Window| {
+            window.output.as_ref().is_some_and(|owner| match output {
+                Some(output) => owner == &output.output,
+                None => !self.foreground_fullscreen(owner),
+            })
         };
-        let candidates: &[WindowId] = if promote { &self.stacking } else { &[] };
-        stack(candidates)
-            .filter(promoted)
-            .chain(stack(&self.stacking).filter(move |window| !promoted(window)))
+        let pinned = move |window: &&Window| {
+            promote_pinned && self.pinned_priority(window) && output_allows(window)
+        };
+        let floating = move |window: &&Window| {
+            promote_floating
+                && !pinned(window)
+                && self.floating_priority(window)
+                && output_allows(window)
+        };
+        let pinned_candidates: &[WindowId] = if promote_pinned { &self.stacking } else { &[] };
+        let floating_candidates: &[WindowId] = if promote_floating { &self.stacking } else { &[] };
+        stack(pinned_candidates)
+            .filter(pinned)
+            .chain(stack(floating_candidates).filter(floating))
+            .chain(stack(&self.stacking).filter(move |window| !pinned(window) && !floating(window)))
     }
     pub(super) fn window_under(&self, point: Point<f64, Logical>) -> Option<WindowHit> {
         let hit = self.surface_under(point)?;

@@ -442,7 +442,7 @@ impl State {
         self.refresh_root_popups(id);
         self.refresh_input_popup();
         self.refresh_managed_toplevel(id);
-        if !self.pinned_windows.is_empty() {
+        if self.has_stacking_priority() {
             self.refresh_stacking_order();
         }
         let surface = self.windows[&id_clone.surface].surface().clone();
@@ -831,7 +831,7 @@ impl State {
                 self.restore_normal_record(&root.id(), original);
             }
             self.refresh_managed_toplevel(&root.id());
-            if !self.pinned_windows.is_empty() {
+            if self.has_stacking_priority() {
                 self.refresh_stacking_order();
             }
         }

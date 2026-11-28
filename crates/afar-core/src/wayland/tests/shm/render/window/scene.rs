@@ -812,6 +812,111 @@ fn always_on_top_preserves_focus_and_keeps_dialogs_above_their_parent() {
 }
 
 #[test]
+fn floating_above_tiled_respects_pinned_fullscreen_and_layout_toggle() {
+    use crate::wayland::{OperationOutcome, WindowOperation};
+
+    let mut server = WaylandServer::new().unwrap();
+    mode::output(&mut server, (20, 16), 1., (0, 0));
+    let mut client = TestClient::connect(&mut server);
+    let tiled = Native::new(&client);
+    let float_low = Native::new(&client);
+    let float_high = Native::new(&client);
+    let pinned = Native::new(&client);
+    let blue = solid(&client, (20, 16), BLUE);
+    let red = solid(&client, (10, 8), RED);
+    let green = solid(&client, (6, 4), GREEN);
+    let white = solid(&client, (4, 4), WHITE);
+    tiled.map(&mut client, &mut server, &blue);
+    float_low.map(&mut client, &mut server, &red);
+    float_high.map(&mut client, &mut server, &green);
+    pinned.map(&mut client, &mut server, &white);
+
+    let tiled_id = tiled.id(&server, &client);
+    let float_low_id = float_low.id(&server, &client);
+    let float_high_id = float_high.id(&server, &client);
+    let pinned_id = pinned.id(&server, &client);
+    server.place_window(&tiled_id, (0, 0).into());
+    let tiled_target = server.window(&tiled_id).unwrap().mapping().unwrap();
+    server
+        .arrange_windows(|_| {
+            vec![WindowPlacement::Scrolling {
+                target: tiled_target,
+                geometry: Rectangle::new((0, 0).into(), (20, 16).into()),
+                mode_origin: (0, 0).into(),
+            }]
+        })
+        .unwrap();
+    server.place_window(&float_low_id, (2, 2).into());
+    server.place_window(&float_high_id, (4, 4).into());
+    server.place_window(&pinned_id, (5, 5).into());
+    assert_eq!(
+        server.execute_window_operation(&pinned_id, WindowOperation::SetAlwaysOnTop(Some(true))),
+        Ok(OperationOutcome::Applied),
+    );
+
+    server.set_floating_above_tiled(true);
+    assert!(!server.window_always_on_top(&float_low_id));
+    assert!(!server.window_always_on_top(&float_high_id));
+
+    server.activate_window(&tiled_id);
+    assert_eq!(server.keyboard_focus(), Some(&tiled_id));
+    let hit = |server: &WaylandServer, x: f64, y: f64| {
+        server.window_under((x, y).into()).unwrap().window
+    };
+    assert_eq!(hit(&server, 2.5, 2.5), float_low_id);
+    assert_eq!(hit(&server, 4.5, 4.5), float_high_id);
+    assert_eq!(hit(&server, 5.5, 5.5), pinned_id);
+    let mut canvas = Canvas::new((20, 16), (0, 0), 1.);
+    let pixels = canvas.draw(&server).0;
+    assert_eq!(pixels[2 * 20 + 2], RED);
+    assert_eq!(pixels[4 * 20 + 4], GREEN);
+    assert_eq!(pixels[5 * 20 + 5], WHITE);
+
+    // Raising one regular floating window places it above another, still below pinned.
+    server.activate_window(&float_low_id);
+    assert_eq!(hit(&server, 4.5, 4.5), float_low_id);
+    assert_eq!(hit(&server, 5.5, 5.5), pinned_id);
+    let pixels = canvas.draw(&server).0;
+    assert_eq!(pixels[4 * 20 + 4], RED);
+    assert_eq!(pixels[5 * 20 + 5], WHITE);
+
+    // Foreground fullscreen on the output suppresses both regular and pinned floating promotion.
+    server.activate_window(&float_high_id);
+    tiled.top.set_fullscreen(None);
+    client.sync(&mut server);
+    tiled
+        .xdg
+        .ack_configure(*tiled.events.lock().unwrap().serials.last().unwrap());
+    tiled.surface.commit();
+    client.sync(&mut server);
+    server.activate_window(&tiled_id);
+    assert_eq!(hit(&server, 5.5, 5.5), tiled_id);
+    assert_eq!(canvas.draw(&server).0[5 * 20 + 5], BLUE);
+
+    tiled.top.unset_fullscreen();
+    client.sync(&mut server);
+    tiled
+        .xdg
+        .ack_configure(*tiled.events.lock().unwrap().serials.last().unwrap());
+    tiled.surface.commit();
+    client.sync(&mut server);
+    assert_eq!(hit(&server, 2.5, 2.5), float_low_id);
+    assert_eq!(hit(&server, 4.5, 4.5), float_high_id);
+    assert_eq!(hit(&server, 5.5, 5.5), pinned_id);
+
+    // Disabling floating promotion restores normal stacking for unpinned windows while keeping pinned on top.
+    server.set_floating_above_tiled(false);
+    server.activate_window(&tiled_id);
+    assert_eq!(hit(&server, 2.5, 2.5), tiled_id);
+    assert_eq!(hit(&server, 4.5, 4.5), tiled_id);
+    assert_eq!(hit(&server, 5.5, 5.5), pinned_id);
+    let pixels = canvas.draw(&server).0;
+    assert_eq!(pixels[2 * 20 + 2], BLUE);
+    assert_eq!(pixels[4 * 20 + 4], BLUE);
+    assert_eq!(pixels[5 * 20 + 5], WHITE);
+}
+
+#[test]
 fn placement_stacking_damage_and_lifecycle_agree_for_overlapping_clients() {
     let mut server = WaylandServer::new().unwrap();
     let mut first = TestClient::connect(&mut server);

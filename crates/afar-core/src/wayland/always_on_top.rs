@@ -34,6 +34,17 @@ fn state_for_pinned(pinned: bool) -> pin::State {
 }
 
 impl WaylandServer {
+    /// Controls whether normal floating windows stack above tiled windows
+    /// (below explicitly pinned always-on-top windows).
+    pub fn set_floating_above_tiled(&mut self, enabled: bool) {
+        if self.state.floating_above_tiled == enabled {
+            return;
+        }
+        self.state.floating_above_tiled = enabled;
+        self.state.refresh_stacking_order();
+        self.state.refresh_pointer(InputTime::now());
+    }
+
     /// The root's requested setting, even when the window is temporarily
     /// hidden or its current mode suppresses the stacking priority.
     pub fn window_always_on_top(&self, id: &WindowId) -> bool {
@@ -193,6 +204,8 @@ impl State {
         self.sync_always_on_top_branch(&id.surface);
         if changed || !self.pinned_windows.is_empty() {
             self.observe_pin_branch(&id.surface);
+        }
+        if changed || self.has_stacking_priority() {
             self.refresh_stacking_order();
         }
     }
@@ -231,6 +244,14 @@ impl State {
     pub(super) fn pinned_priority(&self, window: &Window) -> bool {
         let root = self.window_branch_root(window);
         self.pinned_windows.contains(&root.id) && floating_normal(root)
+    }
+
+    pub(super) fn floating_priority(&self, window: &Window) -> bool {
+        floating_normal(self.window_branch_root(window))
+    }
+
+    pub(super) fn has_stacking_priority(&self) -> bool {
+        self.floating_above_tiled || !self.pinned_windows.is_empty()
     }
 }
 
