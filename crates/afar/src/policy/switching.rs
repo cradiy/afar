@@ -106,12 +106,6 @@ impl Switching {
                     return;
                 };
                 session.index = index;
-                if session.targets.len() == 1
-                    && session.origin.as_ref() == Some(&session.targets[0])
-                {
-                    self.cancel(server, shortcuts);
-                    return;
-                }
                 session.revision += 1;
                 self.present(server);
             }
@@ -296,7 +290,8 @@ impl Switching {
             let count = targets.len();
             let start = targets.iter().position(|id| Some(id) == origin.as_ref());
             let index = match (count, start, previous) {
-                (0, _, _) | (1, Some(_), _) => return false,
+                (0, _, _) => return false,
+                (1, _, _) => 0,
                 (_, Some(index), true) => {
                     if wrap {
                         (index + count - 1) % count

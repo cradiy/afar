@@ -127,8 +127,8 @@ fn switcher_includes_and_restores_minimized_windows_while_excluding_unbuffered_s
     assert!(!server.window(&b.id).unwrap().is_minimized());
     assert_eq!(server.keyboard_focus(), Some(&b.id));
 
-    // When all real windows except one focused window are closed and only `ghost` remains alongside `b`,
-    // Alt+Tab does not admit `ghost`.
+    // When only one real window `b` remains alongside bufferless `ghost`,
+    // Alt+Tab opens the switcher for `b` while still excluding `ghost`.
     origin.top.destroy();
     origin._xdg.destroy();
     origin.surface.destroy();
@@ -136,8 +136,13 @@ fn switcher_includes_and_restores_minimized_windows_while_excluding_unbuffered_s
     policy.reconcile_windows(&mut server, true);
     key(&mut server, &mut policy, 56, KeyState::Pressed);
     tap(&mut server, &mut policy, 15);
-    assert!(!policy.switching.is_active());
+    assert!(policy.switching.is_active());
+    assert_eq!(policy.switching.selected().unwrap().id(), &b.id);
+    tap(&mut server, &mut policy, 15);
+    assert_eq!(policy.switching.selected().unwrap().id(), &b.id);
     key(&mut server, &mut policy, 56, KeyState::Released);
+    assert!(!policy.switching.is_active());
+    assert_eq!(server.keyboard_focus(), Some(&b.id));
 
     // Even if the single remaining real window `b` is minimized, Alt+Tab can still surface and restore it.
     server.set_window_minimized(&b.id, true);
@@ -145,6 +150,69 @@ fn switcher_includes_and_restores_minimized_windows_while_excluding_unbuffered_s
     chord(&mut server, &mut policy, &[56, 15]);
     assert!(!server.window(&b.id).unwrap().is_minimized());
     assert_eq!(server.keyboard_focus(), Some(&b.id));
+}
+
+#[test]
+fn single_focused_window_opens_switcher_in_either_direction_and_survives_closing_other_windows() {
+    let (mut server, mut policy) = server();
+    // Empty space still does not open the switcher.
+    key(&mut server, &mut policy, 56, KeyState::Pressed);
+    tap(&mut server, &mut policy, 15);
+    assert!(!policy.switching.is_active());
+    key(&mut server, &mut policy, 56, KeyState::Released);
+
+    let mut client = Client::new(&mut server);
+    let only = client.window(&mut server, (120, 90));
+    policy.reconcile_windows(&mut server, true);
+    focus(&mut server, &mut policy, &only);
+
+    // Works in both forward and reverse directions, with wrap=false and wrap=true, and cancels cleanly on Escape.
+    for wrap in [false, true] {
+        if policy.settings.borrow().switcher.wrap != wrap {
+            let mut updated = policy.settings.borrow().clone();
+            updated.switcher.wrap = wrap;
+            assert!(policy.offer_configuration(&mut server, updated).unwrap());
+        }
+
+        for reverse in [false, true] {
+            key(&mut server, &mut policy, 56, KeyState::Pressed);
+            if reverse {
+                key(&mut server, &mut policy, 42, KeyState::Pressed);
+            }
+            tap(&mut server, &mut policy, 15);
+            assert!(policy.switching.is_active());
+            assert_eq!(policy.switching.selected().unwrap().id(), &only.id);
+            tap(&mut server, &mut policy, 1);
+            assert!(!policy.switching.is_active());
+            assert_eq!(server.keyboard_focus(), Some(&only.id));
+            if reverse {
+                key(&mut server, &mut policy, 42, KeyState::Released);
+            }
+            key(&mut server, &mut policy, 56, KeyState::Released);
+        }
+    }
+
+    // Closing an unselected second window while switching keeps the remaining focused window in the switcher.
+    let background = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    focus(&mut server, &mut policy, &background);
+    focus(&mut server, &mut policy, &only);
+    key(&mut server, &mut policy, 56, KeyState::Pressed);
+    tap(&mut server, &mut policy, 15);
+    assert_eq!(policy.switching.selected().unwrap().id(), &background.id);
+    // Step back onto `only` so closing `background` drops an unselected candidate.
+    tap(&mut server, &mut policy, 15);
+    assert_eq!(policy.switching.selected().unwrap().id(), &only.id);
+    background.top.destroy();
+    background._xdg.destroy();
+    background.surface.destroy();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    assert!(policy.switching.is_active());
+    assert_eq!(policy.switching.selected().unwrap().id(), &only.id);
+    key(&mut server, &mut policy, 56, KeyState::Released);
+    assert!(!policy.switching.is_active());
+    assert_eq!(server.keyboard_focus(), Some(&only.id));
 }
 
 #[test]
