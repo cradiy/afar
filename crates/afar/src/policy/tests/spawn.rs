@@ -199,3 +199,91 @@ fn spawn_stays_blocked_during_a_real_session_lock_and_resumes_only_after_unlock(
     chord(&mut server, &mut policy, &[125, 28]);
     assert_eq!(policy.take_spawn().unwrap().as_ref(), &["test-terminal"]);
 }
+
+#[test]
+fn allow_when_locked_spawn_works_under_session_lock_while_session_quit_requires_unlock() {
+    let mut server = WaylandServer::new().unwrap();
+    server.enable_session_lock();
+    let mut policy = DesktopPolicy::new(
+        &mut server,
+        Settings::parse(
+            std::path::Path::new("locked-controls.kdl"),
+            r#"
+            bindings {
+                bind "Super+Return" { app.spawn "test-terminal"; }
+                bind "Super+Shift+Return" allow-when-locked=#true { app.spawn "media-helper" "up"; }
+                bind "Super+Shift+E" { session.quit; }
+            }
+            "#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut client = Client::new(&mut server);
+    let global = LockGlobal::default();
+    let _registry = client
+        .connection
+        .display()
+        .get_registry(&client.queue.handle(), global.clone());
+    client.sync(&mut server);
+    let lock = global
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .lock(&client.queue.handle(), ());
+    client.sync(&mut server);
+    assert!(server.session_locked());
+
+    // Opted-in spawn binding runs while locked; regular spawn, quit, and IPC quit do not.
+    chord(&mut server, &mut policy, &[125, 42, 28]);
+    assert_eq!(
+        policy.take_spawn().unwrap().as_ref(),
+        &["media-helper", "up"]
+    );
+    chord(&mut server, &mut policy, &[125, 28]);
+    assert!(policy.take_spawn().is_none());
+    chord(&mut server, &mut policy, &[125, 42, 18]);
+    assert!(!policy.take_quit_requested());
+
+    let quit_ipc = || afar_control::Invocation {
+        action: afar_control::Action::SessionQuit {},
+        target: None,
+    };
+    assert_eq!(
+        policy
+            .execute_control(&mut server, quit_ipc())
+            .unwrap_err()
+            .code,
+        "locked"
+    );
+    assert!(server.confirm_headless_session_lock());
+    client.sync(&mut server);
+
+    // Unlock and verify both KDL and IPC session.quit take effect and targeted IPC is rejected.
+    lock.unlock_and_destroy();
+    client.sync(&mut server);
+    assert!(!server.session_locked());
+
+    chord(&mut server, &mut policy, &[125, 42, 18]);
+    assert!(policy.take_quit_requested());
+    assert!(!policy.take_quit_requested());
+
+    assert!(matches!(
+        policy.execute_control(&mut server, quit_ipc()).unwrap(),
+        crate::policy::ControlEffect::Quit
+    ));
+    assert_eq!(
+        policy
+            .execute_control(
+                &mut server,
+                afar_control::Invocation {
+                    action: afar_control::Action::SessionQuit {},
+                    target: Some("focused".into()),
+                }
+            )
+            .unwrap_err()
+            .code,
+        "invalid_params"
+    );
+}

@@ -47,6 +47,13 @@ pub(crate) enum Action {
     StepSpace { previous: bool },
     ToggleOverview,
     ToggleInhibition,
+    Quit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Binding {
+    pub action: Action,
+    pub allow_when_locked: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,7 +122,7 @@ pub(crate) struct Settings {
     pub appearance: Appearance,
     pub shadow: ShadowStyle,
     pub titlebar: TitlebarStyle,
-    pub bindings: BTreeMap<Chord, Action>,
+    pub bindings: BTreeMap<Chord, Binding>,
     pub steps: Steps,
     pub keyboard: Keyboard,
     pub input: std::sync::Arc<afar_core::backend::InputConfiguration>,
@@ -566,7 +573,12 @@ impl Settings {
             if !matches!(binding, "bind" | "unbind") {
                 return reader.fail(node, "expected bind or unbind");
             }
-            reader.shape(node, 1, &[], binding == "bind")?;
+            let allow_properties: &[&str] = if binding == "bind" {
+                &["allow-when-locked"]
+            } else {
+                &[]
+            };
+            reader.shape(node, 1, allow_properties, binding == "bind")?;
             let name = node
                 .get(0)
                 .and_then(KdlValue::as_string)
@@ -579,19 +591,35 @@ impl Settings {
                 self.bindings.remove(&chord);
                 continue;
             }
+            let allow_when_locked = match node.get("allow-when-locked") {
+                None => false,
+                Some(_) => node
+                    .get("allow-when-locked")
+                    .and_then(KdlValue::as_bool)
+                    .ok_or_else(|| reader.error(node, "allow-when-locked must be a boolean"))?,
+            };
             let children = reader.children(node)?;
             if children.nodes().len() != 1 {
                 return reader.fail(node, "bind requires exactly one command");
             }
             let command = &children.nodes()[0];
             let action = reader.action(command)?;
+            if allow_when_locked && !matches!(action, Action::Spawn(_)) {
+                return reader.fail(node, "allow-when-locked is only supported for app.spawn");
+            }
             if matches!(action, Action::Switch { .. }) && !chord.modifiers.can_switch() {
                 return reader.fail(
                     node,
                     "focus.switch requires a held Ctrl, Alt, or Super modifier",
                 );
             }
-            self.bindings.insert(chord, action);
+            self.bindings.insert(
+                chord,
+                Binding {
+                    action,
+                    allow_when_locked,
+                },
+            );
         }
         Ok(())
     }
@@ -1166,7 +1194,8 @@ impl Reader<'_> {
             | "overview.toggle"
             | "space.next"
             | "space.previous"
-            | "shortcuts.toggle_inhibition" => {
+            | "shortcuts.toggle_inhibition"
+            | "session.quit" => {
                 self.shape(node, 0, &[], false)?;
                 match node.name().value() {
                     "window.close" => window(Shortcut::Close),
@@ -1194,6 +1223,7 @@ impl Reader<'_> {
                     "overview.toggle" => Ok(Action::ToggleOverview),
                     "space.next" => Ok(Action::StepSpace { previous: false }),
                     "space.previous" => Ok(Action::StepSpace { previous: true }),
+                    "session.quit" => Ok(Action::Quit),
                     _ => Ok(Action::ToggleInhibition),
                 }
             }

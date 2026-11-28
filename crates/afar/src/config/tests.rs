@@ -140,11 +140,17 @@ fn overrides_unbind_and_kdl_property_precedence_compile_into_one_binding_map() {
     );
     assert_eq!(
         settings.bindings[&Chord::parse("Ctrl+q").unwrap()],
-        Action::Window(Shortcut::Close)
+        Binding {
+            action: Action::Window(Shortcut::Close),
+            allow_when_locked: false,
+        }
     );
     assert_eq!(
         settings.bindings[&Chord::parse("Super+h").unwrap()],
-        Action::Window(Shortcut::Focus(Direction::Right))
+        Binding {
+            action: Action::Window(Shortcut::Focus(Direction::Right)),
+            allow_when_locked: false,
+        }
     );
     assert_eq!(settings.steps.fine, 3);
     assert!(!settings.pointer.top_edge_maximize);
@@ -550,25 +556,37 @@ fn space_actions_parse_slots_steps_and_reject_out_of_range() {
         parsed
             .bindings
             .get(&Chord::parse("Super+3").unwrap()),
-        Some(&Action::SwitchSpace(3))
+        Some(&Binding {
+            action: Action::SwitchSpace(3),
+            allow_when_locked: false,
+        })
     );
     assert_eq!(
         parsed
             .bindings
             .get(&Chord::parse("Super+Shift+4").unwrap()),
-        Some(&Action::Window(Shortcut::MoveToSpace(4)))
+        Some(&Binding {
+            action: Action::Window(Shortcut::MoveToSpace(4)),
+            allow_when_locked: false,
+        })
     );
     assert_eq!(
         parsed
             .bindings
             .get(&Chord::parse("Super+bracketright").unwrap()),
-        Some(&Action::StepSpace { previous: false })
+        Some(&Binding {
+            action: Action::StepSpace { previous: false },
+            allow_when_locked: false,
+        })
     );
     assert_eq!(
         parsed
             .bindings
             .get(&Chord::parse("Super+bracketleft").unwrap()),
-        Some(&Action::StepSpace { previous: true })
+        Some(&Binding {
+            action: Action::StepSpace { previous: true },
+            allow_when_locked: false,
+        })
     );
 
     for invalid in [
@@ -580,6 +598,56 @@ fn space_actions_parse_slots_steps_and_reject_out_of_range() {
     ] {
         assert!(
             Settings::parse(Path::new("invalid-space.kdl"), invalid).is_err(),
+            "expected failure for {invalid}"
+        );
+    }
+}
+
+#[test]
+fn bindings_support_allow_when_locked_for_spawn_only_and_session_quit() {
+    let settings = Settings::parse(
+        Path::new("locked-and-quit.kdl"),
+        r#"
+        bindings {
+            bind "XF86AudioRaiseVolume" allow-when-locked=#true {
+                app.spawn "wpctl" "set-volume" "@DEFAULT_AUDIO_SINK@" "5%+"
+            }
+            bind "Super+Shift+E" { session.quit; }
+        }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        settings.bindings[&Chord::parse("XF86AudioRaiseVolume").unwrap()],
+        Binding {
+            action: Action::Spawn(
+                vec![
+                    "wpctl".into(),
+                    "set-volume".into(),
+                    "@DEFAULT_AUDIO_SINK@".into(),
+                    "5%+".into(),
+                ]
+                .into()
+            ),
+            allow_when_locked: true,
+        }
+    );
+    assert_eq!(
+        settings.bindings[&Chord::parse("Super+Shift+E").unwrap()],
+        Binding {
+            action: Action::Quit,
+            allow_when_locked: false,
+        }
+    );
+    for invalid in [
+        "bindings { bind \"Super+Q\" allow-when-locked=#true { window.close; } }",
+        "bindings { bind \"Super+Shift+E\" allow-when-locked=#true { session.quit; } }",
+        "bindings { bind \"XF86AudioMute\" allow-when-locked=\"yes\" { app.spawn \"true\"; } }",
+        "bindings { unbind \"Super+Q\" allow-when-locked=#true; }",
+        "bindings { bind \"Super+Shift+E\" { session.quit 1; } }",
+    ] {
+        assert!(
+            Settings::parse(Path::new("invalid-binding.kdl"), invalid).is_err(),
             "expected failure for {invalid}"
         );
     }

@@ -11,6 +11,7 @@ use super::{DesktopPolicy, reachable_position, switching, window_work_area};
 pub(crate) enum ControlEffect {
     Window(OperationOutcome),
     Spawn(std::sync::Arc<[String]>),
+    Quit,
 }
 
 fn failure(error: OperationError) -> Failure {
@@ -44,10 +45,22 @@ impl DesktopPolicy {
         invocation: Invocation,
     ) -> Result<ControlEffect, Failure> {
         if let Action::Spawn { argv } = invocation.action {
-            return Self::prepare_spawn(server, argv.into(), invocation.target.is_some())
+            return Self::prepare_spawn(server, argv.into(), invocation.target.is_some(), false)
                 .map(ControlEffect::Spawn);
         }
         match invocation.action {
+            Action::SessionQuit {} => {
+                if invocation.target.is_some() {
+                    return Err(Failure::new(
+                        "invalid_params",
+                        "session.quit does not accept a window target",
+                    ));
+                }
+                if server.session_locked() {
+                    return Err(failure(OperationError::Locked));
+                }
+                return Ok(ControlEffect::Quit);
+            }
             Action::SpaceSwitch { slot } => {
                 if invocation.target.is_some() {
                     return Err(Failure::new(
@@ -98,8 +111,9 @@ impl DesktopPolicy {
         server: &WaylandServer,
         argv: std::sync::Arc<[String]>,
         has_target: bool,
+        allow_when_locked: bool,
     ) -> Result<std::sync::Arc<[String]>, Failure> {
-        if server.session_locked() {
+        if !allow_when_locked && server.session_locked() {
             return Err(failure(OperationError::Locked));
         }
         if has_target {
@@ -154,7 +168,10 @@ impl DesktopPolicy {
         };
         let operation = match invocation.action {
             Action::SnapPicker => return self.request_snap_picker(server, &target),
-            Action::Spawn { .. } | Action::SpaceSwitch { .. } | Action::SpaceStep { .. } => {
+            Action::Spawn { .. }
+            | Action::SpaceSwitch { .. }
+            | Action::SpaceStep { .. }
+            | Action::SessionQuit {} => {
                 unreachable!("non-window actions do not resolve a window target")
             }
             Action::WindowMoveToSpace { slot } => {

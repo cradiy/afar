@@ -146,7 +146,7 @@ fn libinput_seat_pause_resume_hot_remove_and_close_retire_evdev_leases() {
             let second = wire.windows[1].surface.id().protocol_id();
             let pending_close = Rc::new(RefCell::new(None));
             let captured = pending_close.clone();
-            server.set_keyboard_filter(move |mods, symbol, target, _, _| {
+            server.set_keyboard_filter(move |mods, symbol, target, _, _, _| {
                 if mods.alt
                     && symbol.modified_sym().raw() == smithay::input::keyboard::xkb::keysyms::KEY_F4
                 {

@@ -526,6 +526,11 @@ impl Session {
                 .launcher
                 .as_source_mut()
                 .request_isolated(socket, argv, Some(responder)),
+            Ok(crate::control::Response::Quit(value)) => {
+                let result = responder.respond(Ok(value));
+                self.close();
+                result
+            }
             Err(error) => responder.respond(Err(error)),
         }
     }
@@ -563,6 +568,12 @@ impl Session {
             }
             crate::control::Processed::AgentSpawn { socket, argv } => {
                 return Ok(crate::control::Response::AgentSpawn { socket, argv });
+            }
+            crate::control::Processed::Quit => {
+                return self
+                    .observations
+                    .finish(Ok(afar_core::wayland::OperationOutcome::Accepted))
+                    .map(crate::control::Response::Quit);
             }
             crate::control::Processed::Mutation(_)
             | crate::control::Processed::OutputScale(_)
@@ -696,6 +707,10 @@ impl Session {
             server.physical_keyboard_modifiers(),
         )?;
         self.launch_shortcuts()?;
+        if self.policy.take_quit_requested() {
+            self.close();
+            return Ok(());
+        }
         if commands {
             self.policy.recover_windows(server);
         }

@@ -60,3 +60,50 @@ fn cli_discovers_a_running_session_and_explicit_selection_overrides_the_environm
     }
     assert!(!path.exists() && !path.parent().unwrap().exists());
 }
+
+#[test]
+fn cli_executes_session_quit_without_extra_arguments() {
+    let runtime = tempfile::tempdir().unwrap();
+    let endpoint = Endpoint::bind(Some(runtime.path()), None).unwrap();
+    let path = endpoint.path().to_owned();
+    let (ready, receive) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let mut loop_ = EventLoop::<()>::try_new().unwrap();
+        let signal = loop_.get_signal();
+        let (stop, source) = make_ping().unwrap();
+        loop_
+            .handle()
+            .insert_source(source, move |_, _, _| signal.stop())
+            .unwrap();
+        loop_
+            .handle()
+            .insert_source(Source::new(endpoint).unwrap(), move |incoming, _, _| {
+                assert_eq!(incoming.request.method, "command.execute");
+                assert_eq!(
+                    incoming.request.params.get("action").and_then(|v| v.as_str()),
+                    Some("session.quit")
+                );
+                assert!(incoming.request.params.get("target").is_none());
+                incoming
+                    .responder
+                    .respond(Ok(json!({"outcome": "accepted", "revision": "1"})))
+            })
+            .unwrap();
+        ready.send(stop).unwrap();
+        loop_.run(None, &mut (), |_| {}).unwrap();
+    });
+    let stop = receive.recv().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_afar-ctl"))
+        .args(["--socket", path.to_str().unwrap(), "command", "session.quit"])
+        .output()
+        .unwrap();
+    stop.ping();
+    worker.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["outcome"], "accepted");
+}

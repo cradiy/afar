@@ -54,6 +54,7 @@ type Filter = dyn FnMut(
     KeysymHandle<'_>,
     Option<&WindowId>,
     bool,
+    bool,
     Option<super::KeyboardWindowOperation>,
 ) -> KeyboardAction;
 
@@ -90,10 +91,12 @@ impl WaylandServer {
     /// physical press, after XKB updates and drag cancellation, before input
     /// method or application delivery. Consumed releases stay paired across focus
     /// or matcher changes. Virtual keyboard replay never enters this matcher.
-    /// The last arguments report effective shortcut inhibition and the current
-    /// core-owned keyboard window operation. They are sampled for this press.
-    /// Policy should forward ordinary bindings then, reserving only its explicit
-    /// override bindings. No inactive event is sent merely for focus loss.
+    /// The last arguments report effective shortcut inhibition, whether a
+    /// session lock is active, and the current core-owned keyboard window
+    /// operation. They are sampled for this press. When locked, no desktop
+    /// window target or operation is exposed and shortcut inhibition toggle
+    /// is disabled; policy should forward ordinary bindings and reserve only
+    /// explicit lock-allowed bindings.
     ///
     /// During an X11 focus handshake, matching waits with the ordered key queue.
     /// Retiring that queue on cancellation does not invoke the matcher. The
@@ -104,6 +107,7 @@ impl WaylandServer {
                 &ModifiersState,
                 KeysymHandle<'_>,
                 Option<&WindowId>,
+                bool,
                 bool,
                 Option<super::KeyboardWindowOperation>,
             ) -> KeyboardAction
@@ -412,34 +416,37 @@ impl State {
             }
             let intercepted = match state {
                 KeyState::Pressed => {
-                    let inhibited = data.shortcuts_inhibited(focus.as_ref());
-                    let action = if match_shortcut && !data.session_lock.active() {
+                    let locked = data.session_lock.active();
+                    let inhibited = !locked && data.shortcuts_inhibited(focus.as_ref());
+                    let target = (!locked)
+                        .then(|| data.keyboard_focus.as_ref().and_then(SceneOwner::window))
+                        .flatten();
+                    let operation = (!locked).then_some(operation).flatten();
+                    let action = if match_shortcut {
                         data.key_filter
                             .callback
                             .as_mut()
                             .map(|filter| {
-                                filter(
-                                    modifiers,
-                                    symbol,
-                                    data.keyboard_focus.as_ref().and_then(SceneOwner::window),
-                                    inhibited,
-                                    operation,
-                                )
+                                filter(modifiers, symbol, target, inhibited, locked, operation)
                             })
                             .unwrap_or(KeyboardAction::Forward)
                     } else {
                         KeyboardAction::Forward
                     };
-                    let preserve = action == KeyboardAction::ConsumeModifier && operation.is_some();
+                    let preserve =
+                        !locked && action == KeyboardAction::ConsumeModifier && operation.is_some();
                     if !preserve {
                         data.key_filter.cancel_press();
                     }
                     let consumed = match action {
                         KeyboardAction::Forward => false,
                         KeyboardAction::Consume | KeyboardAction::ConsumeModifier => true,
-                        KeyboardAction::ToggleShortcutInhibition => focus
-                            .as_ref()
-                            .is_some_and(|surface| data.toggle_shortcut_inhibition(surface)),
+                        KeyboardAction::ToggleShortcutInhibition => {
+                            !locked
+                                && focus
+                                    .as_ref()
+                                    .is_some_and(|surface| data.toggle_shortcut_inhibition(surface))
+                        }
                     };
                     if consumed {
                         if !preserve {

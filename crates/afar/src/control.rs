@@ -89,6 +89,7 @@ pub(crate) enum Processed {
         socket: PathBuf,
         argv: std::sync::Arc<[String]>,
     },
+    Quit,
 }
 
 pub(crate) enum Response {
@@ -98,6 +99,7 @@ pub(crate) enum Response {
         socket: PathBuf,
         argv: std::sync::Arc<[String]>,
     },
+    Quit(Value),
 }
 
 struct ConfigurationCandidate {
@@ -611,6 +613,7 @@ impl Observations {
                     Processed::Mutation(Ok(outcome))
                 }
                 Ok(crate::policy::ControlEffect::Spawn(argv)) => Processed::Spawn(argv),
+                Ok(crate::policy::ControlEffect::Quit) => Processed::Quit,
                 Err(error) => Processed::Mutation(Err(error)),
             },
         })

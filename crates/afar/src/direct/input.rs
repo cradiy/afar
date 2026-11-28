@@ -200,6 +200,10 @@ impl Session {
             server.physical_keyboard_modifiers(),
         )?;
         self.launch_shortcuts()?;
+        if self.policy.take_quit_requested() {
+            self.close();
+            return Ok(());
+        }
         if commands
             || matches!(
                 event,

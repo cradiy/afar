@@ -614,3 +614,23 @@ fn spawn_contract_preserves_argument_vectors_and_rejects_invalid_programs_and_wi
         );
     }
 }
+
+#[test]
+fn session_quit_contract_rejects_window_targets_and_unknown_args() {
+    assert!(crate::ACTIONS.contains(&"session.quit"));
+    let value = json!({"action": "session.quit", "args": {}});
+    let invocation = crate::Invocation::parse(value.as_object().unwrap().clone()).unwrap();
+    assert_eq!(invocation.params(), value);
+    for params in [
+        json!({"action": "session.quit", "target": "focused", "args": {}}),
+        json!({"action": "session.quit", "target": "w1", "args": {}}),
+        json!({"action": "session.quit", "args": {"force": true}}),
+    ] {
+        assert_eq!(
+            crate::Invocation::parse(params.as_object().unwrap().clone())
+                .unwrap_err()
+                .code,
+            "invalid_params"
+        );
+    }
+}

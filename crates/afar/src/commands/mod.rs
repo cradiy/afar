@@ -17,7 +17,7 @@ use smithay::{
     utils::{Logical, Point},
 };
 
-use crate::config::{Action, Chord, Modifiers, Settings};
+use crate::config::{Action, Binding, Chord, Modifiers, Settings};
 
 mod repeat;
 
@@ -144,7 +144,11 @@ pub(super) enum OverviewKey {
 
 #[derive(Clone)]
 pub(super) enum Invocation {
-    Spawn(std::sync::Arc<[String]>),
+    Spawn {
+        argv: std::sync::Arc<[String]>,
+        allow_when_locked: bool,
+    },
+    Quit,
     Global {
         binding: crate::global_shortcuts::BindingId,
         key: Keycode,
@@ -218,9 +222,38 @@ impl Shortcuts {
         let switch_modifiers = self.switch_modifiers.clone();
         let settings = self.settings.clone();
         let globals = self.globals.clone();
-        server.set_keyboard_filter(move |mods, symbol, target, inhibited, owned_operation| {
-            let settings = settings.borrow();
-            if snap_picker.get() {
+        server.set_keyboard_filter(
+            move |mods, symbol, target, inhibited, locked, owned_operation| {
+                let settings = settings.borrow();
+                if locked {
+                    let sym = binding_sym(&symbol);
+                    let chord = Chord::current(mods, sym);
+                    let raw_chord = (mods.shift && !settings.bindings.contains_key(&chord))
+                        .then(|| {
+                            symbol
+                                .raw_syms()
+                                .first()
+                                .map(|raw| Chord::current(mods, raw.raw()))
+                        })
+                        .flatten();
+                    let binding = settings
+                        .bindings
+                        .get(&chord)
+                        .or_else(|| raw_chord.and_then(|fallback| settings.bindings.get(&fallback)));
+                    if let Some(Binding {
+                        action: Action::Spawn(argv),
+                        allow_when_locked: true,
+                    }) = binding
+                    {
+                        captured.borrow_mut().push_back(Invocation::Spawn {
+                            argv: argv.clone(),
+                            allow_when_locked: true,
+                        });
+                        return KeyboardAction::Consume;
+                    }
+                    return KeyboardAction::Forward;
+                }
+                if snap_picker.get() {
                 let sym = binding_sym(&symbol);
                 let action = match sym {
                     keysyms::KEY_Left | keysyms::KEY_h | keysyms::KEY_H => {
@@ -289,7 +322,7 @@ impl Shortcuts {
                 return KeyboardAction::Consume;
             }
             if active_switch.get() {
-                let invocation = match settings.bindings.get(&chord) {
+                let invocation = match settings.bindings.get(&chord).map(|binding| &binding.action) {
                     Some(Action::Switch { previous }) => Some(Invocation::Switch {
                         origin: target.cloned(),
                         previous: *previous,
@@ -336,7 +369,10 @@ impl Shortcuts {
                 return KeyboardAction::Consume;
             }
             if overview_active.get() {
-                if matches!(settings.bindings.get(&chord), Some(Action::ToggleOverview)) {
+                if matches!(
+                    settings.bindings.get(&chord).map(|binding| &binding.action),
+                    Some(Action::ToggleOverview)
+                ) {
                     captured
                         .borrow_mut()
                         .push_back(Invocation::Overview(OverviewKey::Cancel));
@@ -429,11 +465,11 @@ impl Shortcuts {
                         .map(|raw| Chord::current(mods, raw.raw()))
                 })
                 .flatten();
-            let action = settings
+            let binding = settings
                 .bindings
                 .get(&chord)
                 .or_else(|| raw_chord.and_then(|fallback| settings.bindings.get(&fallback)));
-            let Some(action) = action else {
+            let Some(binding) = binding else {
                 let fallback_chord = raw_chord.unwrap_or(chord);
                 if !inhibited
                     && let Some(binding) = globals
@@ -449,6 +485,7 @@ impl Shortcuts {
                 }
                 return KeyboardAction::Forward;
             };
+            let action = &binding.action;
             if *action == Action::ToggleInhibition {
                 return KeyboardAction::ToggleShortcutInhibition;
             }
@@ -456,7 +493,11 @@ impl Shortcuts {
                 return KeyboardAction::Forward;
             }
             let invocation = match action {
-                Action::Spawn(argv) => Invocation::Spawn(argv.clone()),
+                Action::Spawn(argv) => Invocation::Spawn {
+                    argv: argv.clone(),
+                    allow_when_locked: false,
+                },
+                Action::Quit => Invocation::Quit,
                 Action::Window(operation) => {
                     let Some(target) = target else {
                         return KeyboardAction::Forward;

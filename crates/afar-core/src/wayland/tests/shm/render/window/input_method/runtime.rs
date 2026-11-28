@@ -229,7 +229,7 @@ fn installed_mirix_composes_chinese_over_an_isolated_authorized_connection() {
         super::super::shortcut_inhibit::inhibit(&mut app_client, &mut server, &native.surface);
     let shortcuts = std::rc::Rc::new(std::cell::Cell::new(0));
     let captured = shortcuts.clone();
-    server.set_keyboard_filter(move |_, symbol, _, inhibited, _| {
+    server.set_keyboard_filter(move |_, symbol, _, inhibited, _, _| {
         if !inhibited
             && symbol.modified_sym().raw() == smithay::input::keyboard::xkb::keysyms::KEY_F6
         {

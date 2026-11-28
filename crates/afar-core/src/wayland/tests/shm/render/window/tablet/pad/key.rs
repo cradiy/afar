@@ -134,7 +134,7 @@ fn pad_removal_and_keyboard_cancellation_release_forwarded_keys_without_leaking_
         focus(&mut server, &client, &native);
         let matches = Arc::new(AtomicUsize::new(0));
         let captured = matches.clone();
-        server.set_keyboard_filter(move |_, symbol, _, _, _| {
+        server.set_keyboard_filter(move |_, symbol, _, _, _, _| {
             if symbol.modified_sym().raw() == smithay::input::keyboard::xkb::keysyms::KEY_a {
                 captured.fetch_add(1, Ordering::Relaxed);
                 KeyboardAction::Consume

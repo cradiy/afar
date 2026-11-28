@@ -61,6 +61,7 @@ pub(super) struct DesktopPolicy {
     layout: layout::Arrangement,
     tile_drop: Option<WindowMove>,
     spawns: std::collections::VecDeque<std::sync::Arc<[String]>>,
+    quit_requested: bool,
 }
 
 impl DesktopPolicy {
@@ -166,6 +167,7 @@ impl DesktopPolicy {
             layout,
             tile_drop: None,
             spawns: Default::default(),
+            quit_requested: false,
         };
         policy
             .configure_output_scales(server)
@@ -792,6 +794,10 @@ impl DesktopPolicy {
         changed
     }
 
+    pub fn take_quit_requested(&mut self) -> bool {
+        std::mem::take(&mut self.quit_requested)
+    }
+
     pub fn dispatch_shortcuts(&mut self, server: &mut WaylandServer) -> io::Result<bool> {
         let mut changed = self.finish_pointer_move(server);
         changed |= self.snap.refresh(
@@ -817,13 +823,22 @@ impl DesktopPolicy {
                         .activate(binding, key, server);
                     continue;
                 }
-                commands::Invocation::Spawn(argv) => {
-                    match Self::prepare_spawn(server, argv, false) {
+                commands::Invocation::Spawn {
+                    argv,
+                    allow_when_locked,
+                } => {
+                    match Self::prepare_spawn(server, argv, false, allow_when_locked) {
                         Ok(argv) if self.spawns.len() < crate::launch::REQUEST_LIMIT => {
                             self.spawns.push_back(argv)
                         }
                         Ok(_) => log::warn!("Application launch queue is full"),
                         Err(error) => log::warn!("Application launch rejected: {error:?}"),
+                    }
+                    continue;
+                }
+                commands::Invocation::Quit => {
+                    if !server.session_locked() {
+                        self.quit_requested = true;
                     }
                     continue;
                 }

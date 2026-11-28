@@ -568,7 +568,7 @@ fn shortcut_pairs_and_focus_cancellation_do_not_leak_keys_to_the_input_method() 
     ime.keymap(&mut server);
     let count = Rc::new(Cell::new(0));
     let captured = count.clone();
-    server.set_keyboard_filter(move |_, symbol, _, _, _| {
+    server.set_keyboard_filter(move |_, symbol, _, _, _, _| {
         if symbol.modified_sym().raw() == smithay::input::keyboard::xkb::keysyms::KEY_F6 {
             captured.set(captured.get() + 1);
             KeyboardAction::Consume
@@ -621,7 +621,7 @@ fn shortcut_pairs_and_focus_cancellation_do_not_leak_keys_to_the_input_method() 
     server.set_input_active(true);
     server.set_keyboard_focus(Some(&id));
     client.sync(&mut server);
-    server.set_keyboard_filter(|_, _, _, _, _| KeyboardAction::Forward);
+    server.set_keyboard_filter(|_, _, _, _, _, _| KeyboardAction::Forward);
     keyboard::key(&mut server, 64, KeyState::Pressed, 8);
     keyboard::key(&mut server, 64, KeyState::Released, 9);
     ime.sync(&mut server);
@@ -647,7 +647,7 @@ fn consumed_modifier_changes_reach_the_input_method_without_unmatched_key_events
     ime.sync(&mut server);
     let _grab = ime.grab(&mut server);
     ime.keymap(&mut server);
-    server.set_keyboard_filter(|_, symbol, _, _, _| {
+    server.set_keyboard_filter(|_, symbol, _, _, _, _| {
         if symbol.modified_sym().raw() == smithay::input::keyboard::xkb::keysyms::KEY_Caps_Lock {
             KeyboardAction::Consume
         } else {
@@ -696,7 +696,7 @@ fn keyboard_window_operations_retire_text_sessions_and_block_virtual_replay_unti
     ime.sync(&mut server);
     let _grab = ime.grab(&mut server);
     ime.keymap(&mut server);
-    server.set_keyboard_filter(|_, _, _, _, operation| {
+    server.set_keyboard_filter(|_, _, _, _, _, operation| {
         if operation.is_some() {
             KeyboardAction::Consume
         } else {
@@ -1772,7 +1772,7 @@ fn virtual_keymap_replay_cannot_reset_the_selected_physical_layout_group() {
     );
     let observed = Rc::new(RefCell::new(Vec::new()));
     let captured = observed.clone();
-    server.set_keyboard_filter(move |mods, symbol, _, _, _| {
+    server.set_keyboard_filter(move |mods, symbol, _, _, _, _| {
         captured.borrow_mut().push((
             mods.serialized.layout_effective,
             symbol.modified_sym().key_char(),
