@@ -370,11 +370,14 @@ impl DesktopPolicy {
         self.finish_pointer_move(server);
         self.layout
             .update_drop_preview(server, self.settings.borrow().layout, true);
+        let active_space = server.active_space();
         let mut next_mapping = self.last_mapping;
         let mut focus = Vec::new();
         let mut initialized = Vec::new();
         let mut widths = Vec::new();
         let mut restored = Vec::new();
+        let mut initial_spaces = Vec::new();
+        let mut initial_actions = Vec::new();
         let result = server.arrange_windows(|view| {
             let mut placements = Vec::new();
             let mut staged = HashMap::new();
@@ -388,6 +391,17 @@ impl DesktopPolicy {
                 let initial = self.initial_rules.placement(window);
                 if let Some(rule) = initial {
                     initialized.push(window.mapping().unwrap());
+                    if rule.always_on_top.is_some()
+                        || rule.open_maximized == Some(true)
+                        || rule.open_fullscreen == Some(true)
+                    {
+                        initial_actions.push((
+                            window.id().clone(),
+                            rule.always_on_top,
+                            rule.open_maximized,
+                            rule.open_fullscreen,
+                        ));
+                    }
                     if self.settings.borrow().layout.selected
                         == crate::config::LayoutKind::Scrolling
                         && let Some(width) = rule.column_width
@@ -396,6 +410,11 @@ impl DesktopPolicy {
                     }
                 }
                 let restore = view.session_window_placement(window.id());
+                if restore.is_none()
+                    && let Some(slot) = initial.and_then(|rule| rule.open_on_space)
+                {
+                    initial_spaces.push((window.id().clone(), slot));
+                }
                 let saved = restore.filter(|placement| {
                     window.parent().is_none()
                         && (placement.overrides_layout()
@@ -462,7 +481,10 @@ impl DesktopPolicy {
                     });
                 }
                 if active && !window.is_minimized() && self.initial_rules.allows_focus(window) {
-                    focus.push(window.id().clone());
+                    focus.push((
+                        window.id().clone(),
+                        self.initial_rules.explicit_focus_on_open(window),
+                    ));
                 }
                 if restore.is_some() {
                     restored.push(window.id().clone());
@@ -499,14 +521,51 @@ impl DesktopPolicy {
                 }
             }
         }
+        for (id, slot) in initial_spaces {
+            if let Some(dest) = server.ensure_interactive_space(slot)
+                && server.window(&id).is_some_and(|w| w.space() != dest)
+            {
+                let _ = server.move_window_to_space(&id, dest);
+            }
+        }
         self.initial_rules.placed(&initialized);
         self.layout.initialize_widths(server, &widths);
         if !self.reconcile_layout(server) {
             return;
         }
         self.last_mapping = next_mapping;
-        for id in focus {
-            commands::execute(server, Command::Focus(id));
+        for (id, always_on_top, open_maximized, open_fullscreen) in initial_actions {
+            if let Some(enabled) = always_on_top {
+                let _ = server
+                    .execute_window_operation(&id, WindowOperation::SetAlwaysOnTop(Some(enabled)));
+            }
+            if server
+                .window(&id)
+                .is_some_and(|w| w.mode() == afar_core::wayland::WindowMode::Normal)
+            {
+                if open_fullscreen == Some(true) {
+                    commands::execute(
+                        server,
+                        Command::Mode(id, afar_core::wayland::WindowModeAction::SetFullscreen(true)),
+                    );
+                } else if open_maximized == Some(true) {
+                    commands::execute(
+                        server,
+                        Command::Mode(id, afar_core::wayland::WindowModeAction::SetMaximized(true)),
+                    );
+                }
+            }
+        }
+        for (id, explicit_focus) in focus {
+            let same_space = server
+                .window(&id)
+                .is_some_and(|window| window.space() == active_space);
+            if same_space || explicit_focus == Some(true) {
+                commands::execute(server, Command::Focus(id));
+            }
+        }
+        if server.active_space() != active_space {
+            let _ = self.reconcile_layout(server);
         }
         let view = server.layout_view();
         self.bounds.retain(|id, _| {
@@ -1366,22 +1425,35 @@ fn reachable_position(
 }
 
 fn tabbed_apps(settings: &Settings) -> Rc<HashSet<String>> {
-    Rc::new(
-        settings
-            .window_rules
-            .iter()
-            .filter(|(_, rule)| rule.tabbed == Some(true))
-            .map(|(id, _)| id.clone())
-            .collect(),
-    )
+    let mut apps = HashSet::new();
+    for entry in &settings.window_rules {
+        let Some(id) = entry.matcher.exact_app_id() else {
+            continue;
+        };
+        match entry.rule.tabbed {
+            Some(true) => {
+                apps.insert(id.to_owned());
+            }
+            Some(false) => {
+                apps.remove(id);
+            }
+            None => {}
+        }
+    }
+    Rc::new(apps)
 }
 
 fn titlebar_overrides(settings: &Settings) -> std::collections::HashMap<String, bool> {
-    settings
-        .window_rules
-        .iter()
-        .filter_map(|(id, rule)| rule.titlebar.map(|enabled| (id.clone(), enabled)))
-        .collect()
+    let mut overrides = std::collections::HashMap::new();
+    for entry in &settings.window_rules {
+        let Some(id) = entry.matcher.exact_app_id() else {
+            continue;
+        };
+        if let Some(enabled) = entry.rule.titlebar {
+            overrides.insert(id.to_owned(), enabled);
+        }
+    }
+    overrides
 }
 
 fn pointer_press(

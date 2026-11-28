@@ -423,12 +423,9 @@ impl DesktopPolicy {
             let area =
                 window_work_area(&server.layout_view(), window).ok_or(OperationError::NoOutput)?;
             let settings = self.settings.borrow();
-            let configured = window.app_id().and_then(|id| {
-                settings
-                    .window_rules
-                    .get(&id)
-                    .and_then(|rule| rule.floating_size)
-            });
+            let configured = settings
+                .matching_window_rule(window.app_id().as_deref(), window.title().as_deref())
+                .and_then(|rule| rule.floating_size);
             Some(floating_geometry(window, area, configured))
         } else {
             None

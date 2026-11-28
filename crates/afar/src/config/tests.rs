@@ -95,6 +95,7 @@ fn invalid_kdl_and_semantic_errors_reject_the_complete_candidate_with_locations(
         "appearance { focus-ring { color \"#123456gg\"; } }",
         "window-rules { rule { floating-size width=800 height=600; } }",
         "window-rules { rule app-id=\"\" { floating-size width=800 height=600; } }",
+        "window-rules { rule title=\"\" { floating-size width=800 height=600; } }",
         "window-rules { rule app-id=\"app\" {} }",
         "window-rules { rule app-id=\"app\" { open-floating \"true\"; } }",
         "window-rules { rule app-id=\"app\" { focus-on-open 1; } }",
@@ -102,13 +103,17 @@ fn invalid_kdl_and_semantic_errors_reject_the_complete_candidate_with_locations(
         "window-rules { rule app-id=\"app\" { column-width 1.1; } }",
         "window-rules { rule app-id=\"app\" { column-width #nan; } }",
         "window-rules { rule app-id=\"app\" { open-floating #true; column-width 0.5; } }",
+        "window-rules { rule app-id=\"app\" { open-maximized #true; open-fullscreen #true; } }",
+        "window-rules { rule app-id=\"app\" { open-on-space 0; } }",
+        "window-rules { rule app-id=\"app\" { open-on-space 10; } }",
+        "window-rules { rule app-id=\"org.*\" { titlebar #false; } }",
+        "window-rules { rule app-id=\"org.app\" title=\"Docs\" { tabbed #true; } }",
         "window-rules { rule app-id=\"app\" { focus-on-open #true; focus-on-open #false; } }",
         "window-rules { rule app-id=\"app\" { floating-size width=0 height=600; } }",
         "window-rules { rule app-id=\"app\" { floating-size width=800 height=-1; } }",
         "window-rules { rule app-id=\"app\" { floating-size width=2147483648 height=600; } }",
         "window-rules { rule app-id=\"app\" { floating-size width=800.5 height=600; } }",
         "window-rules { rule app-id=\"app\" { floating-size width=800; } }",
-        "window-rules { rule app-id=\"app\" { floating-size width=800 height=600; }; rule app-id=\"app\" { floating-size width=900 height=700; } }",
         "window-rules { rule app-id=\"app\" { floating-size width=800 height=600; unknown 1; } }",
     ] {
         let source = format!("// Configuration with a deliberate error\n{source}");
@@ -512,8 +517,68 @@ window-rules {
         custom.titlebar.icons.close,
         TitlebarIconSource::Glyph("×".into())
     );
-    assert_eq!(custom.window_rules["org.example.Csd"].titlebar, Some(false));
-    assert_eq!(custom.window_rules["org.example.Bare"].titlebar, Some(true));
+    assert_eq!(
+        custom
+            .matching_window_rule(Some("org.example.Csd"), None)
+            .unwrap()
+            .titlebar,
+        Some(false)
+    );
+    assert_eq!(
+        custom
+            .matching_window_rule(Some("org.example.Bare"), None)
+            .unwrap()
+            .titlebar,
+        Some(true)
+    );
+
+    let merged = Settings::parse(
+        Path::new("merged-rules.kdl"),
+        r#"
+window-rules {
+    rule app-id="org.example.*" {
+        column-width 0.5
+        open-on-space 2
+        focus-on-open #false
+    }
+    rule app-id="org.example.Player" title="*Picture-in-Picture*" {
+        open-floating #true
+        always-on-top #true
+        floating-size width=480 height=270
+    }
+    rule title="*Fullscreen*" {
+        open-fullscreen #true
+    }
+    rule app-id="org.example.Max" {
+        open-maximized #true
+    }
+}
+"#,
+    )
+    .unwrap();
+    let pip = merged
+        .matching_window_rule(
+            Some("org.example.Player"),
+            Some("Video — Picture-in-Picture"),
+        )
+        .unwrap();
+    assert_eq!(pip.column_width, Some(0.5));
+    assert_eq!(pip.open_on_space, Some(2));
+    assert_eq!(pip.focus_on_open, Some(false));
+    assert_eq!(pip.open_floating, Some(true));
+    assert_eq!(pip.always_on_top, Some(true));
+    assert_eq!(pip.floating_size, Some((480, 270).into()));
+    let max_rule = merged
+        .matching_window_rule(Some("org.example.Max"), Some("Document"))
+        .unwrap();
+    assert_eq!(max_rule.open_maximized, Some(true));
+    assert_eq!(
+        merged
+            .matching_window_rule(Some("org.other.App"), Some("Preview — Fullscreen"))
+            .unwrap()
+            .open_fullscreen,
+        Some(true)
+    );
 
     for invalid in [
         "appearance { titlebar { height 19; } }",

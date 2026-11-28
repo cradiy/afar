@@ -140,7 +140,67 @@ pub(crate) struct Settings {
     pub gestures: TouchpadGestureConfig,
     pub layout: Layout,
     pub width_presets: Vec<f64>,
-    pub window_rules: BTreeMap<String, WindowRule>,
+    pub window_rules: Vec<WindowRuleEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WindowMatch {
+    pub app_id: Option<String>,
+    pub title: Option<String>,
+}
+
+impl WindowMatch {
+    pub fn matches(&self, app_id: Option<&str>, title: Option<&str>) -> bool {
+        if let Some(pattern) = self.app_id.as_deref()
+            && !app_id.is_some_and(|value| glob_match(pattern, value))
+        {
+            return false;
+        }
+        if let Some(pattern) = self.title.as_deref()
+            && !title.is_some_and(|value| glob_match(pattern, value))
+        {
+            return false;
+        }
+        true
+    }
+
+    pub fn exact_app_id(&self) -> Option<&str> {
+        self.app_id
+            .as_deref()
+            .filter(|pattern| self.title.is_none() && !pattern.contains('*'))
+    }
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let (p, t) = (pattern.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] && p[pi] != b'*' {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct WindowRuleEntry {
+    pub matcher: WindowMatch,
+    pub rule: WindowRule,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -150,7 +210,64 @@ pub(crate) struct WindowRule {
     pub titlebar: Option<bool>,
     pub column_width: Option<f64>,
     pub focus_on_open: Option<bool>,
+    pub always_on_top: Option<bool>,
+    pub open_maximized: Option<bool>,
+    pub open_fullscreen: Option<bool>,
+    pub open_on_space: Option<u32>,
     pub floating_size: Option<Size<i32, Logical>>,
+}
+
+impl WindowRule {
+    fn merge(&mut self, later: Self) {
+        if later.open_floating.is_some() {
+            self.open_floating = later.open_floating;
+        }
+        if later.tabbed.is_some() {
+            self.tabbed = later.tabbed;
+        }
+        if later.titlebar.is_some() {
+            self.titlebar = later.titlebar;
+        }
+        if later.column_width.is_some() {
+            self.column_width = later.column_width;
+        }
+        if later.focus_on_open.is_some() {
+            self.focus_on_open = later.focus_on_open;
+        }
+        if later.always_on_top.is_some() {
+            self.always_on_top = later.always_on_top;
+        }
+        if later.open_maximized.is_some() {
+            self.open_maximized = later.open_maximized;
+        }
+        if later.open_fullscreen.is_some() {
+            self.open_fullscreen = later.open_fullscreen;
+        }
+        if later.open_on_space.is_some() {
+            self.open_on_space = later.open_on_space;
+        }
+        if later.floating_size.is_some() {
+            self.floating_size = later.floating_size;
+        }
+    }
+}
+
+impl Settings {
+    pub fn matching_window_rule(
+        &self,
+        app_id: Option<&str>,
+        title: Option<&str>,
+    ) -> Option<WindowRule> {
+        let mut merged = WindowRule::default();
+        let mut matched = false;
+        for entry in &self.window_rules {
+            if entry.matcher.matches(app_id, title) {
+                merged.merge(entry.rule);
+                matched = true;
+            }
+        }
+        matched.then_some(merged)
+    }
 }
 
 #[derive(Debug)]
@@ -234,7 +351,7 @@ impl Settings {
             animations: reader
                 .animations(document.get("animations").unwrap(), Animations::default())
                 .unwrap(),
-            window_rules: BTreeMap::new(),
+            window_rules: Vec::new(),
             width_presets: reader
                 .width_presets(scrolling.get("width-presets").unwrap())
                 .unwrap(),
@@ -361,14 +478,31 @@ impl Settings {
                         if rule.name().value() != "rule" {
                             return reader.fail(rule, "expected a window rule");
                         }
-                        reader.shape(rule, 0, &["app-id"], true)?;
-                        let app_id = rule
-                            .get("app-id")
-                            .and_then(KdlValue::as_string)
-                            .filter(|id| !id.is_empty())
-                            .ok_or_else(|| {
-                                reader.error(rule, "expected a nonempty app-id string")
-                            })?;
+                        reader.shape(rule, 0, &["app-id", "title"], true)?;
+                        let property = |name| {
+                            rule.get(name)
+                                .map(|value| {
+                                    value
+                                        .as_string()
+                                        .filter(|text| !text.is_empty())
+                                        .map(str::to_owned)
+                                        .ok_or_else(|| {
+                                            reader.error(
+                                                rule,
+                                                format!("expected a nonempty {name} string"),
+                                            )
+                                        })
+                                })
+                                .transpose()
+                        };
+                        let matcher = WindowMatch {
+                            app_id: property("app-id")?,
+                            title: property("title")?,
+                        };
+                        if matcher.app_id.is_none() && matcher.title.is_none() {
+                            return reader
+                                .fail(rule, "expected at least one of app-id or title");
+                        }
                         let parameters = reader.children(rule)?;
                         reader.unique(parameters)?;
                         if parameters.nodes().is_empty() {
@@ -384,6 +518,30 @@ impl Settings {
                                 "titlebar" => value.titlebar = Some(reader.boolean(parameter)?),
                                 "focus-on-open" => {
                                     value.focus_on_open = Some(reader.boolean(parameter)?)
+                                }
+                                "always-on-top" => {
+                                    value.always_on_top = Some(reader.boolean(parameter)?)
+                                }
+                                "open-maximized" => {
+                                    value.open_maximized = Some(reader.boolean(parameter)?)
+                                }
+                                "open-fullscreen" => {
+                                    value.open_fullscreen = Some(reader.boolean(parameter)?)
+                                }
+                                "open-on-space" => {
+                                    reader.shape(parameter, 1, &[], false)?;
+                                    let slot = parameter
+                                        .get(0)
+                                        .and_then(KdlValue::as_integer)
+                                        .and_then(|value| u32::try_from(value).ok())
+                                        .filter(|slot| (1..=9).contains(slot))
+                                        .ok_or_else(|| {
+                                            reader.error(
+                                                parameter,
+                                                "open-on-space must be an integer between 1 and 9",
+                                            )
+                                        })?;
+                                    value.open_on_space = Some(slot);
                                 }
                                 "column-width" => {
                                     value.column_width = Some(reader.column_ratio(parameter)?)
@@ -415,9 +573,26 @@ impl Settings {
                                 "column-width cannot be combined with open-floating true",
                             );
                         }
-                        if self.window_rules.insert(app_id.into(), value).is_some() {
-                            return reader.fail(rule, "duplicate app-id rule");
+                        if value.open_maximized == Some(true)
+                            && value.open_fullscreen == Some(true)
+                        {
+                            return reader.fail(
+                                rule,
+                                "open-maximized and open-fullscreen cannot both be true",
+                            );
                         }
+                        if (value.tabbed.is_some() || value.titlebar.is_some())
+                            && matcher.exact_app_id().is_none()
+                        {
+                            return reader.fail(
+                                rule,
+                                "tabbed and titlebar rules require an exact app-id without wildcards or title",
+                            );
+                        }
+                        self.window_rules.push(WindowRuleEntry {
+                            matcher,
+                            rule: value,
+                        });
                     }
                 }
                 "animations" => self.animations = reader.animations(node, self.animations)?,

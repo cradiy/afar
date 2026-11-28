@@ -194,6 +194,21 @@ impl Scrollings {
             return;
         }
         self.synchronize(server);
+        for (mapping, _) in widths {
+            if let Some(window) = server
+                .mapped_windows()
+                .find(|window| window.mapping().as_ref() == Some(mapping))
+                && let Some(output) = window.output_identity()
+                && let Some(id) = server.output_layout_id(&output)
+                && server.space(window.space()).is_some()
+            {
+                let space = window.space();
+                self.outputs
+                    .entry((space, id))
+                    .or_insert_with(|| Scrolling::new(space, output))
+                    .tabbed_apps = self.tabbed_apps.clone();
+            }
+        }
         for state in self.outputs.values_mut() {
             state.initialize_widths(server, widths);
         }

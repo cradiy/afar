@@ -34,11 +34,10 @@ impl InitialRules {
             if window.parent().is_some() {
                 continue;
             }
-            if let Some(rule) = window
-                .app_id()
-                .and_then(|id| settings.window_rules.get(&id))
-                .copied()
-            {
+            if let Some(rule) = settings.matching_window_rule(
+                window.app_id().as_deref(),
+                window.title().as_deref(),
+            ) {
                 log::info!(target: "afar::rules", "Initial window rule target={:?} rule={rule:?}", window.id());
                 self.windows.insert(
                     window.mapping().unwrap(),
@@ -80,6 +79,10 @@ impl InitialRules {
                 .windows
                 .get(&window.mapping().unwrap())
                 .is_none_or(|initial| !initial.background)
+    }
+
+    pub(super) fn explicit_focus_on_open(&self, window: &Window) -> Option<bool> {
+        self.placement(window).and_then(|rule| rule.focus_on_open)
     }
 
     pub(super) fn placed(&mut self, mappings: &[WindowMapping]) {

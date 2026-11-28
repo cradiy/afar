@@ -326,3 +326,103 @@ fn initial_floating_preserves_client_modes_and_does_not_override_transient_or_mo
     server.set_keyboard_focus(Some(&parent.id));
     assert_eq!(server.keyboard_focus(), Some(&child.id));
 }
+
+#[test]
+fn glob_title_merging_open_on_space_always_on_top_and_initial_modes() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(
+        &mut server,
+        settings(
+            r#"
+layout {
+    default "scrolling"
+}
+window-rules {
+    rule app-id="org.example.*" {
+        column-width 0.5
+        open-on-space 2
+    }
+    rule app-id="org.example.Player" title="*Picture-in-Picture*" {
+        open-on-space 1
+        open-floating #true
+        always-on-top #true
+        floating-size width=320 height=180
+    }
+    rule app-id="org.example.Max" {
+        open-maximized #true
+    }
+    rule app-id="org.example.Full" {
+        open-fullscreen #true
+    }
+    rule app-id="org.example.FocusSpace" {
+        open-on-space 3
+        focus-on-open #true
+    }
+}
+"#,
+        ),
+    )
+    .unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let space1 = server.active_space();
+
+    // Background open-on-space preserves the active space while laying out the target space width.
+    let bg = client.window_with(&mut server, (300, 200), |top| {
+        top.set_app_id("org.example.Editor".into());
+        top.set_title("Notes".into());
+    });
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(server.active_space(), space1);
+    let bg_space = server.window(&bg.id).unwrap().space();
+    assert_ne!(bg_space, space1);
+    assert!(server.keyboard_focus().is_none());
+
+    // Picture-in-Picture overrides the broad rule with floating + always-on-top on space 1.
+    let pip = client.window_with(&mut server, (400, 300), |top| {
+        top.set_app_id("org.example.Player".into());
+        top.set_title("Clip - Picture-in-Picture".into());
+    });
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &mut policy, &[&pip]);
+    let pip_window = server.window(&pip.id).unwrap();
+    assert_eq!(pip_window.space(), space1);
+    assert!(pip_window.has_floating_override());
+    assert_eq!(pip_window.geometry().unwrap().size, (320, 180).into());
+    assert!(server.window_always_on_top(&pip.id));
+
+    let max = client.window_with(&mut server, (300, 200), |top| {
+        top.set_app_id("org.example.Max".into());
+    });
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &mut policy, &[&max]);
+    assert_eq!(server.window(&max.id).unwrap().mode(), WindowMode::Maximized);
+
+    let full = client.window_with(&mut server, (300, 200), |top| {
+        top.set_app_id("org.example.Full".into());
+    });
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &mut policy, &[&full]);
+    assert_eq!(
+        server.window(&full.id).unwrap().mode(),
+        WindowMode::Fullscreen
+    );
+
+    // Explicit focus-on-open #true switches to the rule's target space.
+    let focused_space = client.window_with(&mut server, (300, 200), |top| {
+        top.set_app_id("org.example.FocusSpace".into());
+    });
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(
+        server.active_space(),
+        server.window(&focused_space.id).unwrap().space()
+    );
+    assert_ne!(server.active_space(), space1);
+    assert_eq!(server.keyboard_focus(), Some(&focused_space.id));
+
+    // Switching to space 2 applies the initialized 0.5 column-width from the broad rule.
+    assert!(server.switch_space(bg_space));
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &mut policy, &[&bg]);
+    assert_eq!(tile_width(&server, &bg), 488);
+}
