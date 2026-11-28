@@ -106,8 +106,6 @@ fn invalid_kdl_and_semantic_errors_reject_the_complete_candidate_with_locations(
         "window-rules { rule app-id=\"app\" { open-maximized #true; open-fullscreen #true; } }",
         "window-rules { rule app-id=\"app\" { open-on-space 0; } }",
         "window-rules { rule app-id=\"app\" { open-on-space 10; } }",
-        "window-rules { rule app-id=\"org.*\" { titlebar #false; } }",
-        "window-rules { rule app-id=\"org.app\" title=\"Docs\" { tabbed #true; } }",
         "window-rules { rule app-id=\"app\" { focus-on-open #true; focus-on-open #false; } }",
         "window-rules { rule app-id=\"app\" { floating-size width=0 height=600; } }",
         "window-rules { rule app-id=\"app\" { floating-size width=800 height=-1; } }",
@@ -607,6 +605,33 @@ window-rules {
             .open_fullscreen,
         Some(true)
     );
+
+    let pattern_rules = Settings::parse(
+        Path::new("pattern-tabbed-titlebar.kdl"),
+        r#"
+window-rules {
+    rule app-id="org.example.*" {
+        titlebar #true
+        tabbed #true
+    }
+    rule app-id="org.example.*" title="*Preferences*" {
+        titlebar #false
+        tabbed #false
+    }
+}
+"#,
+    )
+    .unwrap();
+    let editor = pattern_rules
+        .matching_window_rule(Some("org.example.Editor"), Some("main.rs"))
+        .unwrap();
+    assert_eq!(editor.titlebar, Some(true));
+    assert_eq!(editor.tabbed, Some(true));
+    let prefs = pattern_rules
+        .matching_window_rule(Some("org.example.Editor"), Some("App Preferences"))
+        .unwrap();
+    assert_eq!(prefs.titlebar, Some(false));
+    assert_eq!(prefs.tabbed, Some(false));
 
     for invalid in [
         "appearance { titlebar { height 19; } }",

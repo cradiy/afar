@@ -135,11 +135,16 @@ pub(super) enum Shortcut {
 #[derive(Clone, Copy)]
 pub(super) enum OverviewKey {
     Move(Direction),
+    First,
+    Last,
     Confirm,
     Cancel,
+    Close,
     CloseSelected,
     PushChar(char),
     Backspace,
+    DeleteWord,
+    ClearQuery,
 }
 
 #[derive(Clone)]
@@ -375,7 +380,7 @@ impl Shortcuts {
                 ) {
                     captured
                         .borrow_mut()
-                        .push_back(Invocation::Overview(OverviewKey::Cancel));
+                        .push_back(Invocation::Overview(OverviewKey::Close));
                     return KeyboardAction::Consume;
                 }
                 if is_modifier_keysym(sym) {
@@ -388,6 +393,8 @@ impl Shortcuts {
                     keysyms::KEY_Right => Some(OverviewKey::Move(Direction::Right)),
                     keysyms::KEY_Up => Some(OverviewKey::Move(Direction::Up)),
                     keysyms::KEY_Down => Some(OverviewKey::Move(Direction::Down)),
+                    keysyms::KEY_Home => Some(OverviewKey::First),
+                    keysyms::KEY_End => Some(OverviewKey::Last),
                     keysyms::KEY_Tab => Some(OverviewKey::Move(if mods.shift {
                         Direction::Left
                     } else {
@@ -395,7 +402,15 @@ impl Shortcuts {
                     })),
                     keysyms::KEY_ISO_Left_Tab => Some(OverviewKey::Move(Direction::Left)),
                     keysyms::KEY_Delete => Some(OverviewKey::CloseSelected),
+                    keysyms::KEY_BackSpace if mods.ctrl && !mods.alt && !mods.logo => {
+                        Some(OverviewKey::DeleteWord)
+                    }
                     keysyms::KEY_BackSpace => Some(OverviewKey::Backspace),
+                    keysyms::KEY_u | keysyms::KEY_U
+                        if mods.ctrl && !mods.alt && !mods.logo =>
+                    {
+                        Some(OverviewKey::ClearQuery)
+                    }
                     keysyms::KEY_w | keysyms::KEY_W | keysyms::KEY_q | keysyms::KEY_Q
                         if mods.ctrl && !mods.alt && !mods.logo =>
                     {

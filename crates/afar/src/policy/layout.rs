@@ -66,8 +66,11 @@ pub(super) struct Arrangement {
 }
 
 impl Arrangement {
-    pub(super) fn set_tabbed_apps(&mut self, apps: std::rc::Rc<std::collections::HashSet<String>>) {
-        self.scrolling.tabbed_apps = apps;
+    pub(super) fn set_tabbed_rules(
+        &mut self,
+        rules: std::rc::Rc<[(crate::config::WindowMatch, bool)]>,
+    ) {
+        self.scrolling.tabbed_rules = rules;
     }
 
     pub(super) fn update_edge_scroll(

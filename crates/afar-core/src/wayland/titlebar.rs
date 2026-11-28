@@ -1037,9 +1037,6 @@ impl WaylandServer {
             return false;
         };
 
-        if let Some(surface) = self.state.keyboard_focus_target_for_raise(&window) {
-            let _ = surface;
-        }
         self.activate_window(&window);
         self.raise_window(&window);
 
@@ -1331,10 +1328,6 @@ impl PointerGrab<State> for TitlebarGrab {
 }
 
 impl State {
-    fn keyboard_focus_target_for_raise(&self, id: &WindowId) -> Option<&Window> {
-        self.window(id)
-    }
-
     pub(super) fn set_hovered_titlebar(&mut self, next: Option<(WindowId, TitlebarPart)>) {
         if self.hovered_titlebar != next {
             self.hovered_titlebar = next;

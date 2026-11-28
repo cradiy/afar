@@ -123,8 +123,7 @@ validator accepts these top-level sections:
     `open-on-space` (`1..=9`, preserving the active space unless
     `focus-on-open #true` is set), `column-width`, and `floating-size`.
     `open-maximized #true` and `open-fullscreen #true` cannot be combined on the
-    same rule; `tabbed` and `titlebar` require an exact `app-id` without
-    wildcards or `title`.
+    same rule.
 
 ```kdl
 bindings {

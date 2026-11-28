@@ -129,7 +129,7 @@ pub use agent_space::{
 pub use app_menu::AppMenuAddress;
 pub(crate) use capture::{CaptureContent, CaptureRequest, ShmReadback, WindowCaptureScene};
 pub use capture::{CaptureDmabufCapabilities, WindowCaptureScenes};
-pub use decoration::EffectiveDecoration;
+pub use decoration::{EffectiveDecoration, TitlebarRule, glob_match};
 pub use dmabuf::DmabufCapabilities;
 pub use dock_targets::{DockAppTarget, DockTargetError, DockWindowTarget};
 pub(crate) use fifo::SceneFifo;
@@ -292,7 +292,7 @@ impl WaylandServer {
             client_window_decorations: false,
             titlebar_style: titlebar::TitlebarStyle::default(),
             titlebar_style_revision: 1,
-            titlebar_overrides: HashMap::new(),
+            titlebar_overrides: Vec::new(),
             compositor: CompositorState::new_v6::<State>(&display.handle()),
             _fixes: FixesState::new::<State>(&display.handle()),
             shm: ShmState::new::<State>(&display.handle(), []),
@@ -697,7 +697,7 @@ struct State {
     client_window_decorations: bool,
     titlebar_style: titlebar::TitlebarStyle,
     titlebar_style_revision: u64,
-    titlebar_overrides: HashMap<String, bool>,
+    titlebar_overrides: Vec<decoration::TitlebarRule>,
     compositor: CompositorState,
     shm: ShmState,
     _single_pixel: SinglePixelBufferState,

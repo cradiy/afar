@@ -78,7 +78,42 @@ fn filter_targets(
         .collect()
 }
 
-fn active_output(server: &WaylandServer) -> Option<WeakOutput> {
+impl Session {
+    fn refresh_filtered(&mut self, server: &WaylandServer, preserve_selected: bool) {
+        let previous = preserve_selected
+            .then(|| self.filtered.get(self.selected).cloned())
+            .flatten();
+        self.filtered = filter_targets(server, &self.targets, &self.query);
+        self.selected = previous
+            .as_ref()
+            .and_then(|sel| self.filtered.iter().position(|m| m == sel))
+            .unwrap_or_else(|| {
+                if self.filtered.is_empty() {
+                    0
+                } else {
+                    self.selected.min(self.filtered.len() - 1)
+                }
+            });
+    }
+}
+
+fn delete_last_word(query: &mut String) -> bool {
+    if query.is_empty() {
+        return false;
+    }
+    let trimmed = query.trim_end();
+    if trimmed.is_empty() {
+        query.clear();
+        return true;
+    }
+    let next_len = trimmed.rfind(char::is_whitespace).map_or(0, |idx| {
+        idx + trimmed[idx..].chars().next().map_or(0, char::len_utf8)
+    });
+    query.truncate(next_len);
+    true
+}
+
+pub(super) fn active_output(server: &WaylandServer) -> Option<WeakOutput> {
     if let Some(id) = server.keyboard_focus()
         && let Some(output) = server.window(id).and_then(Window::output_identity)
     {
@@ -297,7 +332,17 @@ impl Overview {
             return self.close(server, shortcuts);
         }
         match key {
-            OverviewKey::Cancel => self.close(server, shortcuts),
+            OverviewKey::Close => self.close(server, shortcuts),
+            OverviewKey::Cancel => {
+                if !session.query.is_empty() {
+                    session.query.clear();
+                    session.refresh_filtered(server, true);
+                    self.present(server);
+                    true
+                } else {
+                    self.close(server, shortcuts)
+                }
+            }
             OverviewKey::Confirm => {
                 let Some(mapping) = session.filtered.get(session.selected).cloned() else {
                     return false;
@@ -335,6 +380,22 @@ impl Overview {
                 self.present(server);
                 true
             }
+            OverviewKey::First => {
+                if session.filtered.is_empty() || session.selected == 0 {
+                    return false;
+                }
+                session.selected = 0;
+                self.present(server);
+                true
+            }
+            OverviewKey::Last => {
+                if session.filtered.is_empty() || session.selected + 1 == session.filtered.len() {
+                    return false;
+                }
+                session.selected = session.filtered.len() - 1;
+                self.present(server);
+                true
+            }
             OverviewKey::PushChar(ch) => {
                 if session.query.chars().count() >= 64 {
                     return false;
@@ -349,12 +410,24 @@ impl Overview {
                 if session.query.pop().is_none() {
                     return false;
                 }
-                session.filtered = filter_targets(server, &session.targets, &session.query);
-                if session.filtered.is_empty() {
-                    session.selected = 0;
-                } else {
-                    session.selected = session.selected.min(session.filtered.len() - 1);
+                session.refresh_filtered(server, true);
+                self.present(server);
+                true
+            }
+            OverviewKey::DeleteWord => {
+                if !delete_last_word(&mut session.query) {
+                    return false;
                 }
+                session.refresh_filtered(server, true);
+                self.present(server);
+                true
+            }
+            OverviewKey::ClearQuery => {
+                if session.query.is_empty() {
+                    return false;
+                }
+                session.query.clear();
+                session.refresh_filtered(server, true);
                 self.present(server);
                 true
             }

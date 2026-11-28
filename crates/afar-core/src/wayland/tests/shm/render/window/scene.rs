@@ -253,6 +253,81 @@ fn window_tabs_reveal_on_hover_and_damage_the_highlight_on_selection() {
 }
 
 #[test]
+fn window_tab_drawer_middle_click_closes_target_row_without_shifting_focus() {
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            size: (320, 180).into(),
+            location: (0, 0).into(),
+            scale: 1.,
+            transform: Transform::Normal,
+            refresh_millihertz: 60_000,
+        },
+    );
+    let output = server.output_identity().unwrap();
+    let mut client = TestClient::connect(&mut server);
+    let first_win = Native::new(&client);
+    let second_win = Native::new(&client);
+    first_win.top.set_app_id("org.example.Editor".into());
+    first_win.top.set_title("main.rs — afar".into());
+    second_win.top.set_app_id("org.example.Editor".into());
+    second_win.top.set_title("lib.rs — molon".into());
+    let red = solid(&client, (230, 150), RED);
+    let blue = solid(&client, (230, 150), BLUE);
+    first_win.map(&mut client, &mut server, &red);
+    second_win.map(&mut client, &mut server, &blue);
+    let first = first_win.id(&server, &client);
+    let second = second_win.id(&server, &client);
+    let geometry = Rectangle::new((80, 15).into(), (230, 150).into());
+    let members: Vec<_> = [&first, &second]
+        .into_iter()
+        .map(|id| {
+            server.place_window(id, geometry.loc);
+            server.window(id).unwrap().mapping().unwrap()
+        })
+        .collect();
+    server
+        .arrange_output_windows(&output, |_| {
+            members
+                .iter()
+                .cloned()
+                .map(|target| crate::wayland::WindowPlacement::Scrolling {
+                    target,
+                    geometry,
+                    mode_origin: geometry.loc,
+                })
+                .collect()
+        })
+        .unwrap();
+    server.set_window_tabs(
+        &output,
+        vec![crate::wayland::WindowTabGroup {
+            members,
+            selected: 0,
+        }],
+    );
+    assert!(server.set_keyboard_focus(Some(&first)));
+
+    // Hover the collapsed rail to open the tab drawer, then move into the drawer header padding.
+    server.pointer_motion((75., 80.).into(), InputTime::now());
+    server.pointer_motion((120., 52.).into(), InputTime::now());
+    assert!(server.window_tab_press(0x112));
+    client.sync(&mut server);
+    assert_eq!(first_win.events.lock().unwrap().closes, 0);
+    assert_eq!(second_win.events.lock().unwrap().closes, 0);
+
+    // Middle-click row 1 (`second`) inside the expanded drawer: requests Close on `second`
+    // without switching focus away from `first`.
+    server.pointer_motion((120., 118.).into(), InputTime::now());
+    assert!(server.window_tab_press(0x112));
+    client.sync(&mut server);
+    assert_eq!(first_win.events.lock().unwrap().closes, 0);
+    assert_eq!(second_win.events.lock().unwrap().closes, 1);
+    assert_eq!(server.keyboard_focus(), Some(&first));
+}
+
+#[test]
 fn switcher_renders_real_pixels_for_minimized_and_offscreen_windows() {
     let mut canvas = Canvas::new((800, 500), (100, -40), 1.25);
     assert_switcher_pixels(false, |server, output| {

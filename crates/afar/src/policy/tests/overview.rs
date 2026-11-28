@@ -261,3 +261,64 @@ fn touchpad_horizontal_swipe_navigates_scrolling_overview_and_floating_with_natu
     policy.dispatch_shortcuts(&mut server).unwrap();
     assert!(policy.overview.is_active());
 }
+
+#[test]
+fn overview_search_editing_shortcuts_and_two_stage_escape() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, overview_settings()).unwrap();
+    output(&mut server, (1280, 720), 1.);
+    let mut client = Client::new(&mut server);
+    let alpha = client.window_with(&mut server, (320, 200), |top| {
+        top.set_title("Alpha One".into());
+    });
+    let beta = client.window_with(&mut server, (320, 200), |top| {
+        top.set_title("Beta Two".into());
+    });
+    let gamma = client.window_with(&mut server, (320, 200), |top| {
+        top.set_title("Gamma Three".into());
+    });
+    policy.reconcile_windows(&mut server, true);
+    server.place_window(&alpha.id, (40, 40).into());
+    server.place_window(&beta.id, (400, 40).into());
+    server.place_window(&gamma.id, (760, 40).into());
+    commands::execute(&mut server, Command::Focus(alpha.id.clone()));
+    policy.reconcile_windows(&mut server, true);
+
+    chord(&mut server, &mut policy, &[125, 24]); // Super+O
+    assert!(policy.overview.is_active());
+
+    // Type "beta two" (evdev: b=48, e=18, t=20, a=30, space=57, w=17, o=24), delete last word with Ctrl+BackSpace.
+    for code in [48, 18, 20, 30, 57, 20, 17, 24] {
+        tap(&mut server, &mut policy, code);
+    }
+    assert!(policy.overview.is_active());
+    chord(&mut server, &mut policy, &[29, 14]); // Ctrl+BackSpace -> "beta " (still matches Beta)
+    assert!(policy.overview.is_active());
+    // First Escape clears the non-empty query without closing Overview.
+    tap(&mut server, &mut policy, 1);
+    assert!(policy.overview.is_active());
+    // Second Escape (now with empty query) closes Overview.
+    tap(&mut server, &mut policy, 1);
+    assert!(!policy.overview.is_active());
+
+    // Re-open, type query, verify Ctrl+U clears filter and Home/End jump between first and last cards.
+    // Recent order is [alpha, gamma, beta].
+    chord(&mut server, &mut policy, &[125, 24]);
+    assert!(policy.overview.is_active());
+    tap(&mut server, &mut policy, 48); // "b"
+    chord(&mut server, &mut policy, &[29, 22]); // Ctrl+U clears query, restoring all 3 cards
+    assert!(policy.overview.is_active());
+    tap(&mut server, &mut policy, 107); // End -> selects last card (`beta` or `gamma`, != `alpha`)
+    tap(&mut server, &mut policy, 102); // Home -> jumps back to first card (`alpha`)
+    tap(&mut server, &mut policy, 28); // Enter confirms first card (`alpha`)
+    assert!(!policy.overview.is_active());
+    assert_eq!(server.keyboard_focus(), Some(&alpha.id));
+
+    // ToggleOverview binding (Super+O) closes Overview directly even when search query is non-empty.
+    chord(&mut server, &mut policy, &[125, 24]);
+    tap(&mut server, &mut policy, 48); // "b"
+    chord(&mut server, &mut policy, &[125, 24]); // Super+O
+    assert!(!policy.overview.is_active());
+    // Note: Ctrl+U preserved all 3 windows (none accidentally closed), so End->Home chose `alpha`.
+    let _ = (&beta, &gamma);
+}

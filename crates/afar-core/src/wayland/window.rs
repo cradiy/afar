@@ -768,7 +768,10 @@ impl XdgShellHandler for State {
     }
 
     fn title_changed(&mut self, native: ToplevelSurface) {
-        self.refresh_foreign_toplevel(&native.wl_surface().id());
+        let surface = native.wl_surface().id();
+        self.refresh_foreign_toplevel(&surface);
+        self.refresh_window_decoration(&surface, true);
+        self.placement_update |= self.windows.get(&surface).is_some_and(Window::is_mapped);
     }
 
     fn app_id_changed(&mut self, native: ToplevelSurface) {

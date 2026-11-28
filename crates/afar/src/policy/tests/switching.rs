@@ -469,3 +469,75 @@ fn held_modifier_hl_navigation_respects_wrap_setting_and_is_read_only() {
     key(&mut server, &mut policy, 56, KeyState::Released);
     assert_eq!(server.keyboard_focus(), Some(&d.id));
 }
+
+#[test]
+fn switcher_opens_on_focused_window_or_cursor_output_in_multi_output_setup() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, interaction_settings()).unwrap();
+    output(&mut server, (800, 600), 1.);
+    let first = server.output_identity().unwrap();
+    server.publish_output(
+        afar_core::wayland::OutputDescription {
+            name: "DP-1".into(),
+            ..afar_core::wayland::OutputDescription::nested()
+        },
+        afar_core::wayland::OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            size: (800, 600).into(),
+            scale: 1.,
+            refresh_millihertz: 60_000,
+            location: (800, 0).into(),
+        },
+    );
+    let dp1 = server
+        .outputs()
+        .find(|(output, _)| output.name() == "DP-1")
+        .unwrap()
+        .0
+        .downgrade();
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (200, 150));
+    assert!(server.select_output(&dp1));
+    let b = client.window(&mut server, (200, 150));
+    assert!(server.select_output(&first));
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(server.window(&b.id).unwrap().output_identity(), Some(dp1.clone()));
+
+    // Focused window on secondary output places the Switcher on DP-1 even while `first` is selected.
+    focus(&mut server, &mut policy, &b);
+    key(&mut server, &mut policy, 56, KeyState::Pressed);
+    tap(&mut server, &mut policy, 15);
+    assert!(policy.switching.is_active());
+    assert_eq!(
+        policy
+            .switching
+            .output()
+            .and_then(|head| head.upgrade())
+            .map(|head| head.name())
+            .as_deref(),
+        Some("DP-1")
+    );
+    tap(&mut server, &mut policy, 1);
+    key(&mut server, &mut policy, 56, KeyState::Released);
+
+    // With no focused window (all minimized), cursor on DP-1 still places Switcher on DP-1.
+    server.set_window_minimized(&a.id, true);
+    server.set_window_minimized(&b.id, true);
+    policy.reconcile_windows(&mut server, true);
+    assert!(server.keyboard_focus().is_none());
+    server.pointer_motion((900., 300.).into(), InputTime::now());
+    key(&mut server, &mut policy, 56, KeyState::Pressed);
+    tap(&mut server, &mut policy, 15);
+    assert!(policy.switching.is_active());
+    assert_eq!(
+        policy
+            .switching
+            .output()
+            .and_then(|head| head.upgrade())
+            .map(|head| head.name())
+            .as_deref(),
+        Some("DP-1")
+    );
+    tap(&mut server, &mut policy, 1);
+    key(&mut server, &mut policy, 56, KeyState::Released);
+}

@@ -52,7 +52,7 @@
   - `switcher`：`wrap`。
   - `gestures`：`enabled`、`fingers`、`threshold`、`natural`。
   - `layout`：`default`（`"scrolling"` | `"master-stack"` | `"floating"`）、`padding`（`top`、`right`、`bottom`、`left`）、`scrolling`（`column-width`、`width-presets`、`gap`）、`master-stack`（`master-ratio`、`gap`）。
-  - `window-rules`：`rule` 支持按 `app-id="<GLOB>"` 与/或 `title="<GLOB>"` 匹配（支持 `*` 通配符；多条命中规则按声明顺序叠加合并），可配置 `open-floating`、`tabbed`、`titlebar`、`focus-on-open`、`always-on-top`、`open-maximized`、`open-fullscreen`、`open-on-space`（`1..=9`，除非同时显式设置 `focus-on-open #true`，否则保持当前空间激活）、`column-width` 与 `floating-size`。单条规则中 `open-maximized #true` 与 `open-fullscreen #true` 不能同时启用；`tabbed` 与 `titlebar` 仅支持不含通配符且无 `title` 条件的精确 `app-id`。
+  - `window-rules`：`rule` 支持按 `app-id="<GLOB>"` 与/或 `title="<GLOB>"` 匹配（支持 `*` 通配符；多条命中规则按声明顺序叠加合并），可配置 `open-floating`、`tabbed`、`titlebar`、`focus-on-open`、`always-on-top`、`open-maximized`、`open-fullscreen`、`open-on-space`（`1..=9`，除非同时显式设置 `focus-on-open #true`，否则保持当前空间激活）、`column-width` 与 `floating-size`。单条规则中 `open-maximized #true` 与 `open-fullscreen #true` 不能同时启用。
 
 ```kdl
 bindings {

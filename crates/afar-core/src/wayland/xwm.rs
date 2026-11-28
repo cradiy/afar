@@ -470,7 +470,10 @@ impl XwmHandler for State {
         }
         if matches!(
             property,
-            WmWindowProperty::MotifHints | WmWindowProperty::WindowType | WmWindowProperty::Class
+            WmWindowProperty::MotifHints
+                | WmWindowProperty::WindowType
+                | WmWindowProperty::Class
+                | WmWindowProperty::Title
         ) && let Some(surface) = self
             .windows
             .values()
@@ -478,6 +481,9 @@ impl XwmHandler for State {
             .map(|record| record.id.surface.clone())
         {
             self.refresh_window_decoration(&surface, false);
+            if matches!(property, WmWindowProperty::Class | WmWindowProperty::Title) {
+                self.placement_update |= self.windows.get(&surface).is_some_and(Window::is_mapped);
+            }
         }
         if property == WmWindowProperty::TransientFor {
             self.update_x11_parent_intent(&window);

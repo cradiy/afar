@@ -73,7 +73,7 @@ pub(super) struct Scrolling {
     next_column: u64,
     heights: HashMap<WindowMapping, i32>,
     resizing: Option<Resize>,
-    tabbed_apps: std::rc::Rc<std::collections::HashSet<String>>,
+    tabbed_rules: std::rc::Rc<[(crate::config::WindowMatch, bool)]>,
     pending_tab_identity: std::collections::HashSet<WindowMapping>,
 }
 
@@ -113,7 +113,7 @@ impl Scrolling {
             next_column: 0,
             heights: HashMap::new(),
             resizing: None,
-            tabbed_apps: Default::default(),
+            tabbed_rules: std::rc::Rc::from([]),
             pending_tab_identity: Default::default(),
         }
     }

@@ -274,17 +274,25 @@ impl WaylandServer {
         else {
             return false;
         };
-        if button == 0x110 {
-            self.state.notify_activity();
-            if let Some(target) = hit
-                && self
-                    .window(target.id())
-                    .is_some_and(|window| window.matches_mapping(&target))
-                && let Err(error) =
-                    self.execute_window_operation(target.id(), WindowOperation::Focus)
-            {
-                log::debug!(target: "afar::layout", "Could not activate a window tab: {error}");
+        match button {
+            0x110 | 0x112 => {
+                self.state.notify_activity();
+                if let Some(target) = hit
+                    && self
+                        .window(target.id())
+                        .is_some_and(|window| window.matches_mapping(&target))
+                {
+                    let operation = if button == 0x112 {
+                        WindowOperation::Close
+                    } else {
+                        WindowOperation::Focus
+                    };
+                    if let Err(error) = self.execute_window_operation(target.id(), operation) {
+                        log::debug!(target: "afar::layout", "Could not handle window tab click: {error}");
+                    }
+                }
             }
+            _ => {}
         }
         true
     }

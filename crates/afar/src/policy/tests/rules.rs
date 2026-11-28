@@ -426,3 +426,111 @@ window-rules {
     settle(&mut client, &mut server, &mut policy, &[&bg]);
     assert_eq!(tile_width(&server, &bg), 488);
 }
+
+#[test]
+fn glob_and_title_rules_govern_tabbed_columns_and_live_titlebar_overrides() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(
+        &mut server,
+        settings(
+            r#"
+layout {
+    default "scrolling"
+}
+window-rules {
+    rule app-id="org.example.*" {
+        tabbed #true
+    }
+    rule app-id="org.example.*" title="*Split*" {
+        tabbed #false
+    }
+    rule app-id="org.example.*" {
+        titlebar #true
+    }
+    rule title="*Frameless*" {
+        titlebar #false
+    }
+}
+"#,
+        ),
+    )
+    .unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window_with(&mut server, (300, 200), |top| {
+        top.set_app_id("org.example.Alpha".into());
+        top.set_title("Tab A".into());
+    });
+    let b = client.window_with(&mut server, (300, 200), |top| {
+        top.set_app_id("org.example.Beta".into());
+        top.set_title("Tab B".into());
+    });
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &mut policy, &[&a, &b]);
+
+    // Join `b` into `a`'s column; both match wildcard `tabbed #true` so the column tabs automatically.
+    commands::execute(&mut server, Command::Focus(b.id.clone()));
+    policy.reconcile_windows(&mut server, true);
+    command(
+        &mut policy,
+        &mut server,
+        &b,
+        afar_control::Action::LayoutJoin {
+            direction: afar_control::HorizontalDirection::Left,
+        },
+    );
+    settle(&mut client, &mut server, &mut policy, &[&a, &b]);
+    assert_eq!(
+        server.window(&a.id).unwrap().location(),
+        server.window(&b.id).unwrap().location(),
+        "stacked column matching glob tabbed rule must collapse into a tab group"
+    );
+
+    // Updating `b`'s title to match `tabbed #false` untabs the stacked column cleanly.
+    b.top.set_title("Tab B - Split".into());
+    b.surface.commit();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &mut policy, &[&a, &b]);
+    assert_ne!(
+        server.window(&a.id).unwrap().location().unwrap().y,
+        server.window(&b.id).unwrap().location().unwrap().y,
+        "later title-matching tabbed #false override must expand back to stacked rows"
+    );
+
+    // Hot-reload to Floating layout: wildcard `titlebar #true` and dynamic title `titlebar #false` apply.
+    assert!(
+        policy
+            .offer_configuration(
+                &mut server,
+                settings(
+                    r#"
+layout {
+    default "floating"
+}
+window-rules {
+    rule app-id="org.example.*" {
+        titlebar #true
+    }
+    rule title="*Frameless*" {
+        titlebar #false
+    }
+}
+"#,
+                ),
+            )
+            .unwrap()
+    );
+    client.sync(&mut server);
+    assert_eq!(
+        server.window(&a.id).unwrap().effective_decoration(),
+        afar_core::wayland::EffectiveDecoration::ServerSideTitlebar
+    );
+    a.top.set_title("Doc - Frameless".into());
+    a.surface.commit();
+    client.sync(&mut server);
+    assert_eq!(
+        server.window(&a.id).unwrap().effective_decoration(),
+        afar_core::wayland::EffectiveDecoration::ClientSide
+    );
+}

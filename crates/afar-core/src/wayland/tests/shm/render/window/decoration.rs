@@ -119,18 +119,44 @@ fn floating_csd_first_and_ssd_fallback_negotiation_retains_state_across_layouts_
         EffectiveDecoration::ClientSide
     );
 
-    // Per-app titlebar overrides force SSD or CSD in Floating even without protocol object.
+    // Per-app and title-glob titlebar overrides force SSD or CSD in Floating,
+    // reacting immediately to dynamic app_id and title changes.
     native.top.set_app_id("demo.force_ssd".into());
+    native.top.set_title("main.rs".into());
     client.sync(&mut server);
-    let mut overrides = std::collections::HashMap::new();
-    overrides.insert("demo.force_ssd".to_string(), true);
-    server.set_titlebar_overrides(overrides);
+    server.set_titlebar_overrides(vec![
+        crate::wayland::TitlebarRule {
+            app_id: Some("demo.*".to_string()),
+            title: None,
+            enabled: true,
+        },
+        crate::wayland::TitlebarRule {
+            app_id: Some("demo.*".to_string()),
+            title: Some("*.csd".to_string()),
+            enabled: false,
+        },
+    ]);
     client.sync(&mut server);
     assert_eq!(
         server.window(&id).unwrap().effective_decoration(),
         EffectiveDecoration::ServerSideTitlebar
     );
     assert_eq!(modes.lock().unwrap().last(), Some(&Mode::ServerSide));
+
+    native.top.set_title("panel.csd".into());
+    client.sync(&mut server);
+    assert_eq!(
+        server.window(&id).unwrap().effective_decoration(),
+        EffectiveDecoration::ClientSide
+    );
+    assert_eq!(modes.lock().unwrap().last(), Some(&Mode::ClientSide));
+
+    native.top.set_title("main.rs".into());
+    client.sync(&mut server);
+    assert_eq!(
+        server.window(&id).unwrap().effective_decoration(),
+        EffectiveDecoration::ServerSideTitlebar
+    );
 
     decoration.destroy();
     client.sync(&mut server);

@@ -152,7 +152,7 @@ impl DesktopPolicy {
             pointer_press(server, button, time, &settings.pointer, settings.layout)
         });
         let mut layout = layout::Arrangement::default();
-        layout.set_tabbed_apps(tabbed_apps(&settings.borrow()));
+        layout.set_tabbed_rules(tabbed_rules(&settings.borrow()));
         let policy = Self {
             last_mapping: 0,
             initial_rules: rules::InitialRules::default(),
@@ -289,8 +289,8 @@ impl DesktopPolicy {
         // A completed pointer grab still has one drop decision belonging to
         // its original settings before the replacement can affect new gestures.
         self.finish_pointer_move(server);
-        let tabbed = tabbed_apps(&settings);
-        let previous_tabbed = tabbed_apps(&self.settings.borrow());
+        let tabbed = tabbed_rules(&settings);
+        let previous_tabbed = tabbed_rules(&self.settings.borrow());
         if settings.layout != self.settings.borrow().layout {
             let progress = self.layout.configure(server, settings.layout);
             if progress != layout::Progress::Applied {
@@ -333,7 +333,7 @@ impl DesktopPolicy {
         );
         *self.settings.borrow_mut() = settings;
         if tabbed != previous_tabbed {
-            self.layout.set_tabbed_apps(tabbed);
+            self.layout.set_tabbed_rules(tabbed);
             self.reconcile_layout(server);
         }
         self.configuration_revision = self
@@ -1467,36 +1467,26 @@ fn reachable_position(
         .into()
 }
 
-fn tabbed_apps(settings: &Settings) -> Rc<HashSet<String>> {
-    let mut apps = HashSet::new();
-    for entry in &settings.window_rules {
-        let Some(id) = entry.matcher.exact_app_id() else {
-            continue;
-        };
-        match entry.rule.tabbed {
-            Some(true) => {
-                apps.insert(id.to_owned());
-            }
-            Some(false) => {
-                apps.remove(id);
-            }
-            None => {}
-        }
-    }
-    Rc::new(apps)
+fn tabbed_rules(settings: &Settings) -> Rc<[(crate::config::WindowMatch, bool)]> {
+    settings
+        .window_rules
+        .iter()
+        .filter_map(|entry| entry.rule.tabbed.map(|enabled| (entry.matcher.clone(), enabled)))
+        .collect()
 }
 
-fn titlebar_overrides(settings: &Settings) -> std::collections::HashMap<String, bool> {
-    let mut overrides = std::collections::HashMap::new();
-    for entry in &settings.window_rules {
-        let Some(id) = entry.matcher.exact_app_id() else {
-            continue;
-        };
-        if let Some(enabled) = entry.rule.titlebar {
-            overrides.insert(id.to_owned(), enabled);
-        }
-    }
-    overrides
+fn titlebar_overrides(settings: &Settings) -> Vec<afar_core::wayland::TitlebarRule> {
+    settings
+        .window_rules
+        .iter()
+        .filter_map(|entry| {
+            entry.rule.titlebar.map(|enabled| afar_core::wayland::TitlebarRule {
+                app_id: entry.matcher.app_id.clone(),
+                title: entry.matcher.title.clone(),
+                enabled,
+            })
+        })
+        .collect()
 }
 
 fn pointer_press(

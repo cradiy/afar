@@ -78,6 +78,11 @@ impl Switching {
             .map(|session| &session.targets[session.index])
     }
 
+    #[cfg(test)]
+    pub(super) fn output(&self) -> Option<&WeakOutput> {
+        self.active.as_ref().map(|session| &session.output)
+    }
+
     fn prune(&mut self, server: &WaylandServer) {
         self.recent.retain(|mapping| {
             server
@@ -273,7 +278,7 @@ impl Switching {
             session.index = next;
             session.revision += 1;
         } else {
-            let Some(output) = server.output_identity() else {
+            let Some(output) = super::overview::active_output(server) else {
                 return false;
             };
             self.prune(server);

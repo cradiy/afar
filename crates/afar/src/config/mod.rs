@@ -164,38 +164,10 @@ impl WindowMatch {
         }
         true
     }
-
-    pub fn exact_app_id(&self) -> Option<&str> {
-        self.app_id
-            .as_deref()
-            .filter(|pattern| self.title.is_none() && !pattern.contains('*'))
-    }
 }
 
 fn glob_match(pattern: &str, text: &str) -> bool {
-    let (p, t) = (pattern.as_bytes(), text.as_bytes());
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star_pi, mut star_ti) = (None, 0usize);
-    while ti < t.len() {
-        if pi < p.len() && p[pi] == t[ti] && p[pi] != b'*' {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
-            star_pi = Some(pi);
-            pi += 1;
-            star_ti = ti;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-    pi == p.len()
+    afar_core::wayland::glob_match(pattern, text)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -581,14 +553,6 @@ impl Settings {
                             return reader.fail(
                                 rule,
                                 "open-maximized and open-fullscreen cannot both be true",
-                            );
-                        }
-                        if (value.tabbed.is_some() || value.titlebar.is_some())
-                            && matcher.exact_app_id().is_none()
-                        {
-                            return reader.fail(
-                                rule,
-                                "tabbed and titlebar rules require an exact app-id without wildcards or title",
                             );
                         }
                         self.window_rules.push(WindowRuleEntry {

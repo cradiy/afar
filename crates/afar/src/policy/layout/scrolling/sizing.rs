@@ -14,6 +14,16 @@ impl Scrolling {
         .then_some(app)
     }
 
+    fn window_rule_tabbed(&self, window: &Window) -> bool {
+        let app_id = window.app_id();
+        let title = window.title();
+        self.tabbed_rules
+            .iter()
+            .rev()
+            .find(|(matcher, _)| matcher.matches(app_id.as_deref(), title.as_deref()))
+            .is_some_and(|(_, enabled)| *enabled)
+    }
+
     pub(super) fn is_tabbed(&self, column: &Column, windows: &[&Window]) -> bool {
         match column.tabbed {
             Some(false) => false,
@@ -23,10 +33,15 @@ impl Scrolling {
                         window.accepts_tab_collection() && window.mode() == WindowMode::Normal
                     })
             }
-            None if self.tabbed_apps.is_empty() => false,
-            None => self
-                .tab_group_app(windows)
-                .is_some_and(|app| self.tabbed_apps.contains(&app)),
+            None if self.tabbed_rules.is_empty() => false,
+            None => {
+                windows.len() >= 2
+                    && windows.iter().all(|window| {
+                        window.accepts_tab_collection()
+                            && window.mode() == WindowMode::Normal
+                            && self.window_rule_tabbed(window)
+                    })
+            }
         }
     }
 

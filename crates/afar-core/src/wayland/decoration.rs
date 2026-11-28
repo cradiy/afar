@@ -4,8 +4,6 @@
 //! - Floating layout respects client-side decorations first and falls back to
 //!   Afar server-side titlebars when a window does not opt into CSD.
 
-use std::collections::HashMap;
-
 use smithay::{
     reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode,
     wayland::shell::xdg::{ToplevelSurface, decoration::XdgDecorationHandler},
@@ -13,6 +11,57 @@ use smithay::{
 };
 
 use super::{ObjectId, Resource, State, WaylandServer, Window, WindowMode};
+
+/// Match a pattern containing `*` wildcards against `text`.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let (p, t) = (pattern.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] && p[pi] != b'*' {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Ordered rule controlling whether Floating layout forces or suppresses SSD titlebars.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TitlebarRule {
+    pub app_id: Option<String>,
+    pub title: Option<String>,
+    pub enabled: bool,
+}
+
+impl TitlebarRule {
+    pub fn matches(&self, app_id: Option<&str>, title: Option<&str>) -> bool {
+        if let Some(pattern) = self.app_id.as_deref()
+            && !app_id.is_some_and(|value| glob_match(pattern, value))
+        {
+            return false;
+        }
+        if let Some(pattern) = self.title.as_deref()
+            && !title.is_some_and(|value| glob_match(pattern, value))
+        {
+            return false;
+        }
+        true
+    }
+}
 
 /// Final decoration provider resolved for one managed window.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -58,9 +107,9 @@ impl WaylandServer {
         self.state.refresh_all_decorations();
     }
 
-    /// Override decoration behavior for specific `app_id` / WM_CLASS values in
-    /// the Floating layout (`true` = force SSD titlebar, `false` = force CSD).
-    pub fn set_titlebar_overrides(&mut self, overrides: HashMap<String, bool>) {
+    /// Override decoration behavior for matching windows in the Floating layout
+    /// (`true` = force SSD titlebar, `false` = force CSD); later rules take precedence.
+    pub fn set_titlebar_overrides(&mut self, overrides: Vec<TitlebarRule>) {
         if self.state.titlebar_overrides == overrides {
             return;
         }
@@ -101,9 +150,14 @@ impl State {
             return (protocol_mode, EffectiveDecoration::Borderless);
         }
 
-        let app_override = window
-            .app_id()
-            .and_then(|id| self.titlebar_overrides.get(&id).copied());
+        let app_id = window.app_id();
+        let title = window.title();
+        let app_override = self
+            .titlebar_overrides
+            .iter()
+            .rev()
+            .find(|rule| rule.matches(app_id.as_deref(), title.as_deref()))
+            .map(|rule| rule.enabled);
 
         let (protocol_mode, base_effective) = match app_override {
             Some(true) => {
