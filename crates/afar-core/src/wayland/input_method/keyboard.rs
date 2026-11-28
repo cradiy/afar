@@ -74,12 +74,11 @@ impl State {
 
     pub(in super::super) fn prepare_input_focus_change(&mut self) {
         self.key_filter.cancel_press();
-        let keys: Vec<_> = self
-            .input_method
-            .devices
-            .values_mut()
-            .flat_map(|device| device.forwarded.drain(..))
-            .collect();
+        let mut keys = Vec::new();
+        for device in self.input_method.devices.values_mut() {
+            device.modifiers = None;
+            keys.append(&mut device.forwarded);
+        }
         let keyboard = self.keyboard.clone();
         for key in keys {
             keyboard.input_forward_bypassing_grab(
@@ -161,7 +160,12 @@ impl VirtualKeyboardHandler for State {
                     .unwrap()
                     .modifiers = Some([mods_depressed, mods_latched, mods_locked, group]);
                 if self.virtual_keyboard_allowed(&device) {
+                    let before = self.keyboard.modifier_state().serialized;
                     self.activate_virtual_keymap(&device);
+                    if self.keyboard.modifier_state().serialized == before {
+                        let keyboard = self.keyboard.clone();
+                        keyboard.advertise_modifier_state(self);
+                    }
                 }
             }
             InputEvent::Special(VirtualKeyboardSpecialEvent::KeymapChanged { device }) => {

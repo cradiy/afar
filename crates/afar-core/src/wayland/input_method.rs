@@ -362,4 +362,12 @@ impl InputMethodHandler for State {
             },
         )
     }
+
+    fn prepare_keyboard_grab(&mut self) {
+        self.prepare_input_focus_change();
+    }
+
+    fn keyboard_grab_released(&mut self) {
+        self.prepare_input_focus_change();
+    }
 }

@@ -1949,3 +1949,122 @@ fn keyboard_configuration_updates_clients_and_existing_input_method_grabs_withou
         [(25, 600), (35, 250), (0, 0), (0, 0)]
     );
 }
+
+#[test]
+fn regrabbing_after_virtual_modifier_reset_preserves_held_physical_modifiers() {
+    let mut server = server();
+    let mut ime = Ime::new(&mut server);
+    let mut client = TestClient::connect(&mut server);
+    let (_native, _image, id, text, _log) = app(&mut client, &mut server, (1, 2));
+    let (_keyboard, keys) = keyboard::bind(&mut client, &mut server);
+    server.set_keyboard_focus(Some(&id));
+    enable(&text);
+    client.sync(&mut server);
+    ime.sync(&mut server);
+    let grab1 = ime.grab(&mut server);
+    ime.keymap(&mut server);
+
+    // Hold physical Shift (42) and Ctrl (29).
+    keyboard::key(&mut server, 42, KeyState::Pressed, 1);
+    keyboard::key(&mut server, 29, KeyState::Pressed, 2);
+    ime.sync(&mut server);
+    let ctrl_shift = server.physical_keyboard_modifiers().serialized.depressed;
+    assert_ne!(ctrl_shift, 0);
+
+    // Replay the first shortcut while physical modifiers stay down, then toggle
+    // text-input disable/enable (as a terminal does when switching tabs).
+    ime.keyboard.modifiers(ctrl_shift, 0, 0, 0);
+    ime.keyboard.key(3, 20, 1);
+    ime.keyboard.key(4, 20, 0);
+    ime.sync(&mut server);
+    client.sync(&mut server);
+    text.disable();
+    text.commit();
+    enable(&text);
+    client.sync(&mut server);
+    ime.sync(&mut server);
+
+    // Flush vk.modifiers(0) + grab.release() + grab_keyboard() in a single batch.
+    take(&ime.log);
+    keyboard::take(&keys);
+    ime.keyboard.modifiers(0, 0, 0, 0);
+    grab1.release();
+    let _grab2 = ime
+        .method
+        .grab_keyboard(&ime.client.queue.handle(), ime.log.clone());
+    ime.sync(&mut server);
+    client.sync(&mut server);
+
+    let grab_events = take(&ime.log);
+    assert!(
+        grab_events.contains(&Event::Mods(ctrl_shift, 0, 0, 0)),
+        "re-acquired IME grab must receive held physical modifiers, got {grab_events:?}"
+    );
+    assert!(
+        !grab_events.contains(&Event::Mods(0, 0, 0, 0)),
+        "stale virtual modifier reset must not reach the new IME grab: {grab_events:?}"
+    );
+    assert_eq!(
+        server.state.keyboard.modifier_state().serialized.depressed,
+        ctrl_shift
+    );
+
+    // Subsequent presses of a third key (Right arrow, evdev 106) while Ctrl+Shift
+    // remain held must keep Ctrl+Shift active on both first and second replay.
+    for time in [5u32, 7] {
+        keyboard::key(&mut server, 106, KeyState::Pressed, time);
+        keyboard::key(&mut server, 106, KeyState::Released, time + 1);
+        ime.sync(&mut server);
+        let events = take(&ime.log);
+        assert!(events.iter().any(|event| matches!(event, Event::Key(106, 1, _))));
+        assert!(events.iter().any(|event| matches!(event, Event::Key(106, 0, _))));
+
+        keyboard::take(&keys);
+        if time > 5 {
+            // Matching physical modifiers must still be advertised before the key.
+            ime.keyboard.modifiers(ctrl_shift, 0, 0, 0);
+        }
+        ime.keyboard.key(time, 106, 1);
+        ime.keyboard.key(time + 1, 106, 0);
+        ime.sync(&mut server);
+        client.sync(&mut server);
+        let delivered = keyboard::take(&keys);
+        assert!(
+            !delivered
+                .iter()
+                .any(|event| matches!(event, keyboard::Event::Modifiers(0, ..))),
+            "stale virtual zero modifiers leaked to client: {delivered:?}"
+        );
+        if time > 5 {
+            let mod_idx = delivered
+                .iter()
+                .position(|event| matches!(event, keyboard::Event::Modifiers(m, 0, 0, 0) if *m == ctrl_shift))
+                .expect("matching virtual modifiers must reach client");
+            let key_idx = delivered
+                .iter()
+                .position(|event| {
+                    matches!(
+                        event,
+                        keyboard::Event::Key(106, wayland_client::protocol::wl_keyboard::KeyState::Pressed, _, _)
+                    )
+                })
+                .unwrap();
+            assert!(mod_idx < key_idx, "modifiers must precede key: {delivered:?}");
+        } else {
+            assert!(delivered.iter().any(|event| matches!(
+                event,
+                keyboard::Event::Key(106, wayland_client::protocol::wl_keyboard::KeyState::Pressed, _, _)
+            )));
+        }
+    }
+
+    // Direct grab replacement without an explicit release also restores physical modifiers.
+    ime.keyboard.modifiers(0, 0, 0, 0);
+    ime.sync(&mut server);
+    take(&ime.log);
+    let _grab3 = ime.grab(&mut server);
+    assert!(take(&ime.log).contains(&Event::Mods(ctrl_shift, 0, 0, 0)));
+
+    keyboard::key(&mut server, 29, KeyState::Released, 9);
+    keyboard::key(&mut server, 42, KeyState::Released, 10);
+}
