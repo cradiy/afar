@@ -10,9 +10,10 @@ proposals.
 
 - **Implemented**: KDL 2 configuration with atomic hot reload, the
   `afar-control` v1 Unix-socket contract and `afar-ctl` CLI (including runtime
-  configuration, output scaling, global shortcuts, switcher/shell integration,
-  27 `command.execute` actions, and Agent Space control), and three built-in
-  in-process layout strategies (`scrolling`, `master-stack`, and `floating`).
+  configuration, output configuration and scaling, global shortcuts,
+  switcher/shell integration, 28 `command.execute` actions, and Agent Space
+  control), and three built-in in-process layout strategies (`scrolling`,
+  `master-stack`, and `floating`).
 - **Proposed (Not Yet Implemented)**: Session unlocking/authentication RPCs and
   language-neutral out-of-process plugin providers. Those sections describe
   intended requirements and do not authorize an external protocol or runtime
@@ -75,7 +76,12 @@ pointer/touchpad behavior, window appearance, and switcher settings. The KDL
 validator accepts these top-level sections:
 
 - **Repeatable entries**:
-  - `output "<NAME>" { scale <f64>; }`: Per-output fractional/integer scale.
+  - `output "<NAME>" { mode "<W>x<H>[@<Hz>]"; position x=<i32> y=<i32>; transform "<name>"; scale <f64>; }`:
+    Per-output display configuration (any unique subset of `mode`, `position`,
+    `transform`, and `scale`, with at least one setting; transforms: `normal`,
+    `90`, `180`, `270`, `flipped`, `flipped-90`, `flipped-180`, `flipped-270`).
+    `config.get --source runtime` preserves `mode`, `position`, and `transform`
+    when exporting runtime output scales.
   - `spawn-at-startup "<EXECUTABLE>" ["<ARG>"...]`: Literal startup argument
     vectors launched once after session output readiness.
 - **Singleton sections**:
@@ -85,7 +91,10 @@ validator accepts these top-level sections:
     `offset-y`, `color`, `unfocused-color`, `floating-only`), `titlebar`
     (`enabled`, `height`, `theme`, `buttons-side`, `buttons`, `button-style`,
     `title-align`, `show-icon`).
-  - `bindings`: `bind "<CHORD>" { <action> ...; }` and `unbind "<CHORD>"`.
+  - `bindings`: `bind "<CHORD>" [allow-when-locked=#true] { <action> ...; }`
+    and `unbind "<CHORD>"`. `allow-when-locked=#true` is restricted to
+    `app.spawn` commands; KDL bindings also accept `session.quit` for graceful
+    compositor shutdown when unlocked.
   - `keyboard`: `xkb`, `repeat-delay`, `repeat-rate`, `operation` (`step`,
     `fine-step`, `fast-step`).
   - `input`: Libinput device/touchpad configuration block.
@@ -268,7 +277,7 @@ behavior are product requirements.
 | `hello` | Report protocol revision (`1`), session ID, backend (`"nested"` \| `"direct"`), and `command.execute` actions |
 | `state.get` | Return a coherent desktop snapshot and monotonic revision |
 | `events.subscribe` | Return the initial snapshot followed by ordered `desktop.changed` batches |
-| `command.execute` | Invoke one typed desktop command from the 27 supported actions |
+| `command.execute` | Invoke one typed desktop command from the 28 supported actions |
 | `config.check` | Validate the running session's selected KDL file without applying it |
 | `config.reload` | Reload the selected file and return `applied`, `unchanged`, or `deferred` |
 | `config.get` | Read KDL source from `file` or `runtime` (`{"source": "file"\|"runtime"}`) |
@@ -482,7 +491,7 @@ session-local and identify watcher requests as well as manual reloads.
 `agent.list` take empty `params`. `hello` returns:
 
 ```json
-{"protocol":1,"session":"0123456789abcdef0123456789abcdef","backend":"nested","actions":["app.spawn","window.focus","window.close","window.snap_picker","window.move","window.resize","window.set_minimized","window.set_mode","window.toggle_fullscreen","window.toggle_maximized","window.set_floating","window.toggle_floating","window.set_always_on_top","window.toggle_always_on_top","window.move_to_space","focus.direction","focus.cycle","space.switch","space.step","layout.move","layout.join","layout.split","layout.set_tabbed","layout.toggle_tabbed","layout.toggle_full_width","layout.cycle_width","layout.center_column"]}
+{"protocol":1,"session":"0123456789abcdef0123456789abcdef","backend":"nested","actions":["app.spawn","window.focus","window.close","window.snap_picker","window.move","window.resize","window.set_minimized","window.set_mode","window.toggle_fullscreen","window.toggle_maximized","window.set_floating","window.toggle_floating","window.set_always_on_top","window.toggle_always_on_top","window.move_to_space","focus.direction","focus.cycle","space.switch","space.step","layout.move","layout.join","layout.split","layout.set_tabbed","layout.toggle_tabbed","layout.toggle_full_width","layout.cycle_width","layout.center_column","session.quit"]}
 ```
 
 `backend` is `"nested"` or `"direct"`. `state.get` returns the coherent state
@@ -490,7 +499,7 @@ snapshot.
 
 `command.execute` takes `{action, target?, args}`. `target` is a window handle or
 `"focused"`; omission captures managed keyboard focus at admission for
-window-targeted actions. All 27 implemented actions:
+window-targeted actions. All 28 implemented actions:
 
 | Action | `args` | Meaning |
 | --- | --- | --- |
@@ -521,6 +530,7 @@ window-targeted actions. All 27 implemented actions:
 | `layout.toggle_full_width` | `{}` | Toggle full column width in scrolling layout |
 | `layout.cycle_width` | `{}` | Cycle configured column-width presets |
 | `layout.center_column` | `{}` | Center active scrolling column in viewport |
+| `session.quit` | `{}` | Request graceful compositor exit when unlocked (no `target`; returns `locked` when locked) |
 
 Desktop mutations use the existing core checks for locking, live targets, modal
 relationships, and action-specific requirements. Seat inactivity is reported in
@@ -636,7 +646,7 @@ Ctrl+C ends `watch` with exit status 130. No automatic mutation retry occurs.
 #### Implementation status and verification notes
 
 Transport framing, authoritative observations, configuration reload/apply, output
-scale control, runtime shortcuts, switcher/shell integration, all 27 actions, and
+scale control, runtime shortcuts, switcher/shell integration, all 28 actions, and
 Agent Space handlers are implemented and tested using Unix-socket clients and
 in-process compositor servers. Separate hardware/GUI and workload measurements
 remain necessary before claiming standalone hardware or performance acceptance;

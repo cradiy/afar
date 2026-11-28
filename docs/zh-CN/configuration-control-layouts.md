@@ -6,7 +6,7 @@
 
 本文档规范 Afar 的配置 Schema、本地 `afar-control` v1 协议、`afar-ctl` 命令行工具、内置布局策略，以及尚未实现的扩展提案。
 
-- **已实现**：KDL 2 配置与原子化热重载、`afar-control` v1 Unix Socket 契约与 `afar-ctl` CLI（包含运行时配置、输出缩放、全局快捷键、Switcher/Shell 集成、27 个 `command.execute` 动作以及 Agent Space 控制），以及三套进程内内置布局策略（`scrolling`、`master-stack` 与 `floating`）。
+- **已实现**：KDL 2 配置与原子化热重载、`afar-control` v1 Unix Socket 契约与 `afar-ctl` CLI（包含运行时配置、输出配置与缩放、全局快捷键、Switcher/Shell 集成、28 个 `command.execute` 动作以及 Agent Space 控制），以及三套进程内内置布局策略（`scrolling`、`master-stack` 与 `floating`）。
 - **提案（尚未实现）**：基于 IPC 认证的会话解锁协议与与语言无关的进程外插件提供方。对应章节用于明确约束与需求，未经独立确认不构成对外部协议或运行时接口的授权。
 
 本规范遵循 [架构设计](architecture.md)、[工程约束](constraints.md) 与 [AGENTS.md](../../AGENTS.md) 中的所有权与审批准则。空间隔离与 Agent Space RPC 细节另见 [Agent 隔离工作空间](agent-spaces.md)。
@@ -39,12 +39,12 @@
 内置默认配置（可通过 `afar --print-default-config` 查看）默认采用 `"scrolling"` 布局，并预设了按键绑定、键盘重复率与步进、指针行为、视觉外观及窗口切换器设置。KDL 校验器接受以下顶层节点：
 
 - **可重复节点**：
-  - `output "<NAME>" { scale <f64>; }`：按显示输出名称设置整数或小数缩放。
+  - `output "<NAME>" { mode "<W>x<H>[@<Hz>]"; position x=<i32> y=<i32>; transform "<name>"; scale <f64>; }`：按显示输出名称设置显示器配置（至少包含 `mode`、`position`、`transform`、`scale` 之一；`transform` 支持 `normal`、`90`、`180`、`270`、`flipped`、`flipped-90`、`flipped-180`、`flipped-270`）。`config.get --source runtime` 导出运行时缩放时会保留既有的 `mode`、`position` 与 `transform`。
   - `spawn-at-startup "<EXECUTABLE>" ["<ARG>"...]`：字面参数数组，在输出就绪后仅于启动时执行一次（若启用 `--xwayland` 则等待其就绪）。
 - **全局单例节**：
   - `animations`：`enabled`（`bool`）、`speed`（`f64`）。
   - `appearance`：`corner-radius`、`focus-ring`（`width`、`color`）、`shadow`（`enabled`、`radius`、`unfocused-radius`、`spread`、`offset-x`、`offset-y`、`color`、`unfocused-color`、`floating-only`）、`titlebar`（`enabled`、`height`、`theme`、`buttons-side`、`buttons`、`button-style`、`title-align`、`show-icon`）。
-  - `bindings`：`bind "<CHORD>" { <action> ...; }` 与 `unbind "<CHORD>"`。
+  - `bindings`：`bind "<CHORD>" [allow-when-locked=#true] { <action> ...; }` 与 `unbind "<CHORD>"`。`allow-when-locked=#true` 仅允许配合 `app.spawn` 使用；`bindings` 亦支持未锁屏时触发正常退出的 `session.quit`。
   - `keyboard`：`xkb`、`repeat-delay`、`repeat-rate`、`operation`（`step`、`fine-step`、`fast-step`）。
   - `input`：libinput 输入设备与触控板配置块。
   - `pointer`：`move-modifier`、`resize-modifier`、`top-edge-maximize`、`edge-threshold`、`snap-distance`。
@@ -110,7 +110,7 @@ layout {
 | `hello` | 返回协议版本号（`1`）、会话 ID、后端类型（`"nested"` \| `"direct"`）以及 `command.execute` 动作列表 |
 | `state.get` | 返回一致性桌面状态快照与单调修订号 |
 | `events.subscribe` | 返回初始快照，并持续推送有序 `desktop.changed` 事件批次 |
-| `command.execute` | 调用 27 个类型化桌面动作之一 |
+| `command.execute` | 调用 28 个类型化桌面动作之一 |
 | `config.check` | 校验当前会话选中 KDL 文件，不应用变更 |
 | `config.reload` | 重载当前选中 KDL 文件并返回 `applied`、`unchanged` 或 `deferred` |
 | `config.get` | 读取 `file` 或 `runtime` 来源的 KDL 文本（`{"source": "file"\|"runtime"}`） |
@@ -206,7 +206,7 @@ layout {
 
 每条窗口记录包含：`id`、`space`、`backend`（`"wayland"` | `"xwayland"`）、`x11_window_id`、`title`、`app_id`、`parent`、`output`、`minimized`、`minimized_requested`、`always_on_top`、`app_menu`、`geometry`、`mode`（`"normal"` | `"maximized"` | `"fullscreen"`）与 `pending`。
 
-`hello` 返回 `{protocol: 1, session, backend, actions}`，其中 `actions` 包含全部 27 个受支持的 `command.execute` 动作：
+`hello` 返回 `{protocol: 1, session, backend, actions}`，其中 `actions` 包含全部 28 个受支持的 `command.execute` 动作：
 
 | 动作 | `args` 参数 | 含义 |
 | --- | --- | --- |
@@ -237,6 +237,7 @@ layout {
 | `layout.toggle_full_width` | `{}` | 切换滚动分栏全宽模式 |
 | `layout.cycle_width` | `{}` | 在配置的预设列宽之间循环 |
 | `layout.center_column` | `{}` | 将当前分栏居中到视口 |
+| `session.quit` | `{}` | 未锁屏时请求合成器正常退出（不接受 `target`；锁屏时返回 `locked`） |
 
 #### 订阅事件与资源上限
 

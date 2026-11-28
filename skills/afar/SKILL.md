@@ -150,4 +150,4 @@ Read [references/reference.md](references/reference.md) when you need:
 - Complete `afar-ctl` subcommands and flags
 - Persistent JSON-lines `afar-control` v1 client usage (`owner_connection`)
 - Full `key_combo` named-key table and `evdev:<u32>` syntax
-- Complete list of all 27 `command.execute` actions and error codes
+- Complete list of all 28 `command.execute` actions and error codes

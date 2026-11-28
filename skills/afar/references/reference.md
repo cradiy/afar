@@ -99,9 +99,9 @@ ID matches `[A-Za-z0-9._:-]{1,64}` without duplicate object keys.
   `` ` ``/`grave`, `\`/`backslash`, `,`/`comma`, `.`/`dot`/`period`, `/`/`slash`
 - **Raw Fallback**: `evdev:<u32>` (for example `"evdev:142"`)
 
-## 4. Interactive `command.execute` Actions (27)
+## 4. Interactive `command.execute` Actions (28)
 
-- App: `app.spawn`
+- App & Session: `app.spawn`, `session.quit`
 - Window: `window.focus`, `window.close`, `window.snap_picker`, `window.move`,
   `window.resize`, `window.set_minimized`, `window.set_mode`,
   `window.toggle_fullscreen`, `window.toggle_maximized`,
@@ -111,6 +111,10 @@ ID matches `[A-Za-z0-9._:-]{1,64}` without duplicate object keys.
 - Layout: `layout.move`, `layout.join`, `layout.split`, `layout.set_tabbed`,
   `layout.toggle_tabbed`, `layout.toggle_full_width`, `layout.cycle_width`,
   `layout.center_column`
+
+KDL config notes:
+- `bind "<CHORD>" allow-when-locked=#true { app.spawn ...; }` allows `app.spawn` bindings while locked.
+- `output "<NAME>"` accepts any unique non-empty combination of `mode "<W>x<H>[@<Hz>]"`, `position x=<i32> y=<i32>`, `transform "<normal|90|180|270|flipped|flipped-90|flipped-180|flipped-270>"`, and `scale <f64>`.
 
 ## 5. Error Codes
 
