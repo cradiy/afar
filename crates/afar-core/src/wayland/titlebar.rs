@@ -1,7 +1,8 @@
 //! Server-side window titlebar layout, Molon Prism rasterization, and pointer hits.
 
 use resvg::tiny_skia::{
-    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform as SkiaTransform,
+    Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Rect, Stroke,
+    Transform as SkiaTransform,
 };
 use smithay::{
     backend::{
@@ -386,12 +387,12 @@ fn to_u8_rgba(c: [f32; 4]) -> [u8; 4] {
     ]
 }
 
-fn fill_rounded_rect(pixmap: &mut Pixmap, rect: Rect, radius: f32, color: [f32; 4]) {
-    if color[3] <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
-        return;
-    }
+fn build_rounded_rect_path(rect: Rect, radius: f32) -> Option<Path> {
     let mut pb = PathBuilder::new();
-    let r = radius.min(rect.width() * 0.5).min(rect.height() * 0.5).max(0.0);
+    let r = radius
+        .min(rect.width() * 0.5)
+        .min(rect.height() * 0.5)
+        .max(0.0);
     if r <= 0.1 {
         pb.push_rect(rect);
     } else {
@@ -411,11 +412,42 @@ fn fill_rounded_rect(pixmap: &mut Pixmap, rect: Rect, radius: f32, color: [f32; 
         pb.cubic_to(x0, y0 + r - k, x0 + r - k, y0, x0 + r, y0);
         pb.close();
     }
-    if let Some(path) = pb.finish() {
+    pb.finish()
+}
+
+fn fill_rounded_rect(pixmap: &mut Pixmap, rect: Rect, radius: f32, color: [f32; 4]) {
+    if color[3] <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    if let Some(path) = build_rounded_rect_path(rect, radius) {
         let mut paint = Paint::default();
         paint.set_color(to_skia_color(color));
         paint.anti_alias = true;
         pixmap.fill_path(&path, &paint, FillRule::Winding, SkiaTransform::identity(), None);
+    }
+}
+
+fn stroke_rounded_rect(
+    pixmap: &mut Pixmap,
+    rect: Rect,
+    radius: f32,
+    width: f32,
+    color: [f32; 4],
+) {
+    if color[3] <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    if let Some(path) = build_rounded_rect_path(rect, radius) {
+        let mut paint = Paint::default();
+        paint.set_color(to_skia_color(color));
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        };
+        pixmap.stroke_path(&path, &paint, &stroke, SkiaTransform::identity(), None);
     }
 }
 
@@ -431,30 +463,34 @@ fn fill_circle(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, color: [f32; 4]) {
     }
 }
 
-fn stroke_line(pixmap: &mut Pixmap, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: [f32; 4]) {
-    let mut pb = PathBuilder::new();
-    pb.move_to(x0, y0);
-    pb.line_to(x1, y1);
-    if let Some(path) = pb.finish() {
+fn stroke_circle(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, width: f32, color: [f32; 4]) {
+    if color[3] <= 0.0 || r <= 0.0 || width <= 0.0 {
+        return;
+    }
+    if let Some(path) = PathBuilder::from_circle(cx, cy, r) {
         let mut paint = Paint::default();
         paint.set_color(to_skia_color(color));
         paint.anti_alias = true;
         let stroke = Stroke {
             width,
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
             ..Default::default()
         };
         pixmap.stroke_path(&path, &paint, &stroke, SkiaTransform::identity(), None);
     }
 }
 
-fn stroke_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, width: f32, color: [f32; 4]) {
-    let Some(rect) = Rect::from_xywh(x, y, w, h) else {
-        return;
-    };
+fn snap_stroke_coord(coord: f32, stroke_w: f32) -> f32 {
+    if (stroke_w.round() as i32) % 2 == 1 {
+        coord.floor() + 0.5
+    } else {
+        coord.round()
+    }
+}
+
+fn stroke_line(pixmap: &mut Pixmap, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: [f32; 4]) {
     let mut pb = PathBuilder::new();
-    pb.push_rect(rect);
+    pb.move_to(x0, y0);
+    pb.line_to(x1, y1);
     if let Some(path) = pb.finish() {
         let mut paint = Paint::default();
         paint.set_color(to_skia_color(color));
@@ -516,56 +552,161 @@ fn blit_argb_over_rgba_pixmap(
     }
 }
 
+#[derive(Clone, Copy)]
+struct SymbolGeometry {
+    cx: f32,
+    cy: f32,
+    scale: f32,
+}
+
 fn draw_default_button_symbol(
     pixmap: &mut Pixmap,
     kind: TitlebarButtonKind,
     maximized: bool,
-    cx: f32,
-    cy: f32,
-    unit: f32,
-    stroke_w: f32,
+    geom: SymbolGeometry,
     color: [f32; 4],
 ) {
+    let stroke_w = (1.3 * geom.scale).max(1.1);
+    let size = (9.5 * geom.scale).round().max(8.0);
+    let half = size * 0.5;
     match kind {
         TitlebarButtonKind::Minimize => {
-            stroke_line(pixmap, cx - unit, cy, cx + unit, cy, stroke_w, color);
+            let y = snap_stroke_coord(geom.cy, stroke_w);
+            let x0 = (geom.cx - half).round();
+            let x1 = (geom.cx + half).round();
+            stroke_line(pixmap, x0, y, x1, y, stroke_w, color);
         }
         TitlebarButtonKind::Maximize if !maximized => {
-            stroke_rect(
+            let x0 = snap_stroke_coord(geom.cx - half, stroke_w);
+            let y0 = snap_stroke_coord(geom.cy - half, stroke_w);
+            let x1 = snap_stroke_coord(geom.cx + half, stroke_w);
+            let y1 = snap_stroke_coord(geom.cy + half, stroke_w);
+            let w = (x1 - x0).max(2.0);
+            let h = (y1 - y0).max(2.0);
+            if let Some(rect) = Rect::from_xywh(x0, y0, w, h) {
+                let r = (2.0 * geom.scale).clamp(1.5, w.min(h) * 0.32);
+                stroke_rounded_rect(pixmap, rect, r, stroke_w, color);
+            }
+        }
+        TitlebarButtonKind::Maximize => {
+            let offset = (2.2 * geom.scale).round().max(2.0);
+            let fx0 = snap_stroke_coord(geom.cx - half, stroke_w);
+            let fy1 = snap_stroke_coord(geom.cy + half, stroke_w);
+            let bx1 = snap_stroke_coord(geom.cx + half, stroke_w);
+            let by0 = snap_stroke_coord(geom.cy - half, stroke_w);
+            let fx1 = (bx1 - offset).max(fx0 + 4.0);
+            let fy0 = (by0 + offset).min(fy1 - 4.0);
+            let fw = (fx1 - fx0).max(4.0);
+            let fh = (fy1 - fy0).max(4.0);
+            if let Some(front) = Rect::from_xywh(fx0, fy0, fw, fh) {
+                let r_front = (1.6 * geom.scale).clamp(1.2, fw.min(fh) * 0.3);
+                stroke_rounded_rect(pixmap, front, r_front, stroke_w, color);
+            }
+
+            // Draw only the exposed top-right rounded corner of the rear window.
+            let stem = (2.0 * geom.scale).clamp(1.5, offset + 1.0);
+            let r_back = (1.8 * geom.scale).clamp(1.2, (bx1 - fx0).min(fy1 - by0) * 0.3);
+            let start_x = (fx0 + stem).min(bx1 - r_back);
+            let end_y = (fy1 - stem).max(by0 + r_back);
+            let k = r_back * 0.552_284_8;
+            let mut pb = PathBuilder::new();
+            pb.move_to(start_x, by0);
+            pb.line_to(bx1 - r_back, by0);
+            pb.cubic_to(bx1 - r_back + k, by0, bx1, by0 + r_back - k, bx1, by0 + r_back);
+            pb.line_to(bx1, end_y);
+            if let Some(path) = pb.finish() {
+                let mut paint = Paint::default();
+                paint.set_color(to_skia_color(color));
+                paint.anti_alias = true;
+                let stroke = Stroke {
+                    width: stroke_w,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    ..Default::default()
+                };
+                pixmap.stroke_path(&path, &paint, &stroke, SkiaTransform::identity(), None);
+            }
+        }
+        TitlebarButtonKind::Close => {
+            let arm = (half * 0.90).max(3.5);
+            let cx = geom.cx.round();
+            let cy = geom.cy.round();
+            stroke_line(pixmap, cx - arm, cy - arm, cx + arm, cy + arm, stroke_w, color);
+            stroke_line(pixmap, cx + arm, cy - arm, cx - arm, cy + arm, stroke_w, color);
+        }
+    }
+}
+
+fn draw_traffic_light_symbol(
+    pixmap: &mut Pixmap,
+    kind: TitlebarButtonKind,
+    maximized: bool,
+    geom: SymbolGeometry,
+    color: [f32; 4],
+) {
+    let stroke_w = (1.25 * geom.scale).max(1.0);
+    match kind {
+        TitlebarButtonKind::Minimize => {
+            let u = 2.9 * geom.scale;
+            let y = snap_stroke_coord(geom.cy, stroke_w);
+            stroke_line(pixmap, geom.cx - u, y, geom.cx + u, y, stroke_w, color);
+        }
+        TitlebarButtonKind::Close => {
+            let u = 2.4 * geom.scale;
+            stroke_line(
                 pixmap,
-                cx - unit * 0.9,
-                cy - unit * 0.9,
-                unit * 1.8,
-                unit * 1.8,
+                geom.cx - u,
+                geom.cy - u,
+                geom.cx + u,
+                geom.cy + u,
+                stroke_w,
+                color,
+            );
+            stroke_line(
+                pixmap,
+                geom.cx + u,
+                geom.cy - u,
+                geom.cx - u,
+                geom.cy + u,
                 stroke_w,
                 color,
             );
         }
         TitlebarButtonKind::Maximize => {
-            let s = unit * 1.45;
-            stroke_rect(
-                pixmap,
-                cx - unit * 0.45,
-                cy - unit * 0.95,
-                s,
-                s,
-                stroke_w,
-                color,
-            );
-            stroke_rect(
-                pixmap,
-                cx - unit * 0.95,
-                cy - unit * 0.45,
-                s,
-                s,
-                stroke_w,
-                color,
-            );
-        }
-        TitlebarButtonKind::Close => {
-            let u = unit * 0.85;
-            stroke_line(pixmap, cx - u, cy - u, cx + u, cy + u, stroke_w, color);
-            stroke_line(pixmap, cx + u, cy - u, cx - u, cy + u, stroke_w, color);
+            let edge = 2.5 * geom.scale;
+            let arm = 2.2 * geom.scale;
+            let mut pb = PathBuilder::new();
+            if !maximized {
+                // Top-right corner chevron pointing outward.
+                pb.move_to(geom.cx + edge - arm, geom.cy - edge);
+                pb.line_to(geom.cx + edge, geom.cy - edge);
+                pb.line_to(geom.cx + edge, geom.cy - edge + arm);
+                // Bottom-left corner chevron pointing outward.
+                pb.move_to(geom.cx - edge + arm, geom.cy + edge);
+                pb.line_to(geom.cx - edge, geom.cy + edge);
+                pb.line_to(geom.cx - edge, geom.cy + edge - arm);
+            } else {
+                // Opposing chevrons pointing inward toward center for restore.
+                let tip = 0.6 * geom.scale;
+                pb.move_to(geom.cx + tip + arm, geom.cy - tip);
+                pb.line_to(geom.cx + tip, geom.cy - tip);
+                pb.line_to(geom.cx + tip, geom.cy - tip - arm);
+                pb.move_to(geom.cx - tip - arm, geom.cy + tip);
+                pb.line_to(geom.cx - tip, geom.cy + tip);
+                pb.line_to(geom.cx - tip, geom.cy + tip + arm);
+            }
+            if let Some(path) = pb.finish() {
+                let mut paint = Paint::default();
+                paint.set_color(to_skia_color(color));
+                paint.anti_alias = true;
+                let stroke = Stroke {
+                    width: stroke_w,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    ..Default::default()
+                };
+                pixmap.stroke_path(&path, &paint, &stroke, SkiaTransform::identity(), None);
+            }
         }
     }
 }
@@ -729,31 +870,34 @@ pub(super) fn rasterize_titlebar(
                 };
                 let dot_r = 6.0 * (sx.min(sy) as f32);
                 fill_circle(&mut pixmap, cx, cy, dot_r, dot);
+                stroke_circle(
+                    &mut pixmap,
+                    cx,
+                    cy,
+                    dot_r,
+                    (0.75 * sx.min(sy) as f32).max(0.6),
+                    rgba_hex(0x000000, 0.16),
+                );
                 fg = [0.12, 0.12, 0.14, if traffic_hovered { 0.92 } else { 0.0 }];
             }
         }
 
         if fg[3] > 0.0 {
+            let button_scale = sx.min(sy) as f32;
             let icon_px = ((12.0 * sx.min(sy)).round() as u32).clamp(10, 48);
             let fg_u8 = to_u8_rgba(fg);
+            let geom = SymbolGeometry {
+                cx,
+                cy,
+                scale: button_scale,
+            };
             match icon_source {
                 TitlebarIconSource::Default => {
-                    let unit = if style.button_style == TitlebarButtonStyle::TrafficLights {
-                        3.0 * sx.min(sy) as f32
+                    if style.button_style == TitlebarButtonStyle::TrafficLights {
+                        draw_traffic_light_symbol(&mut pixmap, kind, maximized, geom, fg);
                     } else {
-                        4.8 * sx.min(sy) as f32
-                    };
-                    let stroke_w = (1.35 * sx.min(sy) as f32).max(1.0);
-                    draw_default_button_symbol(
-                        &mut pixmap,
-                        kind,
-                        maximized,
-                        cx,
-                        cy,
-                        unit,
-                        stroke_w,
-                        fg,
-                    );
+                        draw_default_button_symbol(&mut pixmap, kind, maximized, geom, fg);
+                    }
                 }
                 TitlebarIconSource::IconNameOrPath(spec) => {
                     if let Some((iw, ih, argb)) = resolve_custom_icon_argb(spec, icon_px, Some(fg_u8)) {
@@ -766,8 +910,7 @@ pub(super) fn rasterize_titlebar(
                             cy.round() as i32 - ih as i32 / 2,
                         );
                     } else {
-                        let unit = 4.6 * sx.min(sy) as f32;
-                        draw_default_button_symbol(&mut pixmap, kind, maximized, cx, cy, unit, 1.35, fg);
+                        draw_default_button_symbol(&mut pixmap, kind, maximized, geom, fg);
                     }
                 }
                 TitlebarIconSource::Glyph(glyph) => {
@@ -1454,6 +1597,66 @@ mod tests {
             let center_idx = ((17 * 320 + 160) * 4) as usize;
             let center = u32::from_ne_bytes(argb[center_idx..center_idx + 4].try_into().unwrap());
             assert!((center >> 24) > 200);
+        }
+    }
+
+    #[test]
+    fn default_button_glyphs_render_crisp_at_1x_and_2x_without_restore_overlap() {
+        let style = TitlebarStyle::default();
+        for scale in [1.0, 2.0] {
+            let logical = Size::from((320, 34));
+            let phys = Size::from(((320.0 * scale) as i32, (34.0 * scale) as i32));
+            let layout = compute_layout(Rectangle::from_size(logical.to_f64()), &style, true);
+            let argb = rasterize_titlebar(
+                &style,
+                logical,
+                phys,
+                scale.into(),
+                0,
+                None,
+                None,
+                true,
+                true,
+                None,
+                None,
+            );
+            let pw = phys.w;
+            let bg_pixel = {
+                let idx = ((17.0 * scale) as usize * pw as usize + 160 * scale as usize) * 4;
+                u32::from_ne_bytes(argb[idx..idx + 4].try_into().unwrap())
+            };
+            // Each default button renders visible foreground pixels in its bounds.
+            for (kind, rect) in &layout.buttons {
+                let x0 = (rect.loc.x * scale).floor() as i32;
+                let y0 = (rect.loc.y * scale).floor() as i32;
+                let x1 = ((rect.loc.x + rect.size.w) * scale).ceil() as i32;
+                let y1 = ((rect.loc.y + rect.size.h) * scale).ceil() as i32;
+                let mut painted = 0usize;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let idx = (y as usize * pw as usize + x as usize) * 4;
+                        let px = u32::from_ne_bytes(argb[idx..idx + 4].try_into().unwrap());
+                        if px != bg_pixel {
+                            painted += 1;
+                        }
+                    }
+                }
+                assert!(painted > 0, "button {kind:?} rendered no glyph at scale {scale}");
+            }
+            // In maximized (Restore) mode, the center of the front square must remain untouched background.
+            let max_rect = layout
+                .buttons
+                .iter()
+                .find_map(|(k, r)| (*k == TitlebarButtonKind::Maximize).then_some(*r))
+                .unwrap();
+            let front_cx = ((max_rect.loc.x + max_rect.size.w * 0.5 - 1.1) * scale).round() as i32;
+            let front_cy = ((max_rect.loc.y + max_rect.size.h * 0.5 + 1.1) * scale).round() as i32;
+            let idx = (front_cy as usize * pw as usize + front_cx as usize) * 4;
+            let px = u32::from_ne_bytes(argb[idx..idx + 4].try_into().unwrap());
+            assert_eq!(
+                px, bg_pixel,
+                "restore rear outline overlapped interior of front square at scale {scale}"
+            );
         }
     }
 }
