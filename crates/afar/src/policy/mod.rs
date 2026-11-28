@@ -259,6 +259,40 @@ impl DesktopPolicy {
         self.shortcuts.set_screenshot(server.screenshot_active());
     }
 
+    pub(super) fn trigger_screenshot_region(&mut self, server: &mut WaylandServer) -> bool {
+        let mut changed = false;
+        if self.overview.is_active() {
+            changed |= self.overview.close(server, &self.shortcuts);
+        }
+        if self.switching.is_active() {
+            changed |= self.switching.cancel(server, &self.shortcuts);
+        }
+        if self.snap.picker_active() || self.snap.assist_active() {
+            changed |= self.snap.cancel_overlays(server, &self.shortcuts);
+        }
+        if server.begin_screenshot_selection() {
+            changed = true;
+            self.sync_screenshot(server);
+        }
+        changed
+    }
+
+    pub(super) fn trigger_screenshot_screen(&mut self, server: &mut WaylandServer) -> bool {
+        let mut changed = false;
+        if self.overview.is_active() {
+            changed |= self.overview.close(server, &self.shortcuts);
+        }
+        if self.switching.is_active() {
+            changed |= self.switching.cancel(server, &self.shortcuts);
+        }
+        if self.snap.picker_active() || self.snap.assist_active() {
+            changed |= self.snap.cancel_overlays(server, &self.shortcuts);
+        }
+        changed |= server.request_screen_screenshot(None);
+        self.sync_screenshot(server);
+        changed
+    }
+
     pub fn set_keyboard_owner_busy(&mut self, busy: bool) {
         self.keyboard_owner_busy = busy;
     }
@@ -1042,35 +1076,13 @@ impl DesktopPolicy {
                 }
                 commands::Invocation::ScreenshotRegion => {
                     if !server.session_locked() {
-                        if self.overview.is_active() {
-                            changed |= self.overview.close(server, &self.shortcuts);
-                        }
-                        if self.switching.is_active() {
-                            changed |= self.switching.cancel(server, &self.shortcuts);
-                        }
-                        if self.snap.picker_active() || self.snap.assist_active() {
-                            changed |= self.snap.cancel_overlays(server, &self.shortcuts);
-                        }
-                        if server.begin_screenshot_selection() {
-                            changed = true;
-                            self.sync_screenshot(server);
-                        }
+                        changed |= self.trigger_screenshot_region(server);
                     }
                     continue;
                 }
                 commands::Invocation::ScreenshotScreen => {
                     if !server.session_locked() {
-                        if self.overview.is_active() {
-                            changed |= self.overview.close(server, &self.shortcuts);
-                        }
-                        if self.switching.is_active() {
-                            changed |= self.switching.cancel(server, &self.shortcuts);
-                        }
-                        if self.snap.picker_active() || self.snap.assist_active() {
-                            changed |= self.snap.cancel_overlays(server, &self.shortcuts);
-                        }
-                        changed |= server.request_screen_screenshot(None);
-                        self.sync_screenshot(server);
+                        changed |= self.trigger_screenshot_screen(server);
                     }
                     continue;
                 }

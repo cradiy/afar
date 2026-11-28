@@ -113,3 +113,59 @@ fn cli_executes_session_quit_without_extra_arguments() {
     let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(reply["outcome"], "accepted");
 }
+
+#[test]
+fn cli_executes_screenshot_commands_without_targets_or_extra_arguments() {
+    let runtime = tempfile::tempdir().unwrap();
+    let endpoint = Endpoint::bind(Some(runtime.path()), None).unwrap();
+    let path = endpoint.path().to_owned();
+    let (ready, receive) = mpsc::channel();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = seen.clone();
+    let worker = thread::spawn(move || {
+        let mut loop_ = EventLoop::<()>::try_new().unwrap();
+        let signal = loop_.get_signal();
+        let (stop, source) = make_ping().unwrap();
+        loop_
+            .handle()
+            .insert_source(source, move |_, _, _| signal.stop())
+            .unwrap();
+        loop_
+            .handle()
+            .insert_source(Source::new(endpoint).unwrap(), move |incoming, _, _| {
+                assert_eq!(incoming.request.method, "command.execute");
+                assert!(incoming.request.params.get("target").is_none());
+                let action = incoming
+                    .request
+                    .params
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap()
+                    .to_owned();
+                recorded.lock().unwrap().push(action);
+                incoming
+                    .responder
+                    .respond(Ok(json!({"outcome": "applied", "revision": "1"})))
+            })
+            .unwrap();
+        ready.send(stop).unwrap();
+        loop_.run(None, &mut (), |_| {}).unwrap();
+    });
+    let stop = receive.recv().unwrap();
+    for action in ["screenshot", "screenshot.screen"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_afar-ctl"))
+            .args(["--socket", path.to_str().unwrap(), "command", action])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["outcome"], "applied");
+    }
+    stop.ping();
+    worker.join().unwrap();
+    assert_eq!(*seen.lock().unwrap(), ["screenshot", "screenshot.screen"]);
+}

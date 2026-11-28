@@ -11,7 +11,7 @@ proposals.
 - **Implemented**: KDL 2 configuration with atomic hot reload, the
   `afar-control` v1 Unix-socket contract and `afar-ctl` CLI (including runtime
   configuration, output configuration and scaling, global shortcuts,
-  switcher/shell integration, 28 `command.execute` actions, and Agent Space
+  switcher/shell integration, 30 `command.execute` actions, and Agent Space
   control), and three built-in in-process layout strategies (`scrolling`,
   `master-stack`, and `floating`).
 - **Proposed (Not Yet Implemented)**: Session unlocking/authentication RPCs and
@@ -297,7 +297,7 @@ behavior are product requirements.
 | `hello` | Report protocol revision (`1`), session ID, backend (`"nested"` \| `"direct"`), and `command.execute` actions |
 | `state.get` | Return a coherent desktop snapshot and monotonic revision |
 | `events.subscribe` | Return the initial snapshot followed by ordered `desktop.changed` batches |
-| `command.execute` | Invoke one typed desktop command from the 28 supported actions |
+| `command.execute` | Invoke one typed desktop command from the 30 supported actions |
 | `config.check` | Validate the running session's selected KDL file without applying it |
 | `config.reload` | Reload the selected file and return `applied`, `unchanged`, or `deferred` |
 | `config.get` | Read KDL source from `file` or `runtime` (`{"source": "file"\|"runtime"}`) |
@@ -523,7 +523,7 @@ snapshot.
 
 `command.execute` takes `{action, target?, args}`. `target` is a window handle or
 `"focused"`; omission captures managed keyboard focus at admission for
-window-targeted actions. All 28 implemented actions:
+window-targeted actions. All 30 implemented actions:
 
 | Action | `args` | Meaning |
 | --- | --- | --- |
@@ -554,6 +554,8 @@ window-targeted actions. All 28 implemented actions:
 | `layout.toggle_full_width` | `{}` | Toggle full column width in scrolling layout |
 | `layout.cycle_width` | `{}` | Cycle configured column-width presets |
 | `layout.center_column` | `{}` | Center active scrolling column in viewport |
+| `screenshot` | `{}` | Enter interactive region screenshot selection when unlocked (no `target`) |
+| `screenshot.screen` | `{}` | Capture the active output fullscreen, save PNG, and copy to clipboard (no `target`) |
 | `session.quit` | `{}` | Request graceful compositor exit when unlocked (no `target`; returns `locked` when locked) |
 
 Desktop mutations use the existing core checks for locking, live targets, modal
@@ -670,7 +672,7 @@ Ctrl+C ends `watch` with exit status 130. No automatic mutation retry occurs.
 #### Implementation status and verification notes
 
 Transport framing, authoritative observations, configuration reload/apply, output
-scale control, runtime shortcuts, switcher/shell integration, all 28 actions, and
+scale control, runtime shortcuts, switcher/shell integration, all 30 actions, and
 Agent Space handlers are implemented and tested using Unix-socket clients and
 in-process compositor servers. Separate hardware/GUI and workload measurements
 remain necessary before claiming standalone hardware or performance acceptance;

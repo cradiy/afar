@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 
 use crate::Failure;
 
-pub const ACTIONS: [&str; 28] = [
+pub const ACTIONS: [&str; 30] = [
     "app.spawn",
     "window.focus",
     "window.close",
@@ -32,6 +32,8 @@ pub const ACTIONS: [&str; 28] = [
     "layout.toggle_full_width",
     "layout.cycle_width",
     "layout.center_column",
+    "screenshot",
+    "screenshot.screen",
     "session.quit",
 ];
 
@@ -195,6 +197,12 @@ pub enum Action {
         #[arg(long)]
         slot: u32,
     },
+    #[serde(rename = "screenshot")]
+    #[command(name = "screenshot")]
+    Screenshot {},
+    #[serde(rename = "screenshot.screen")]
+    #[command(name = "screenshot.screen")]
+    ScreenshotScreen {},
     #[serde(rename = "session.quit")]
     #[command(name = "session.quit")]
     SessionQuit {},
@@ -250,6 +258,14 @@ impl Invocation {
                 if !(1..=9).contains(slot) {
                     return Err(invalid("window.move_to_space slot must be in 1..=9"));
                 }
+            }
+            Action::Screenshot {} if target.is_some() => {
+                return Err(invalid("screenshot does not accept a window target"));
+            }
+            Action::ScreenshotScreen {} if target.is_some() => {
+                return Err(invalid(
+                    "screenshot.screen does not accept a window target",
+                ));
             }
             Action::SessionQuit {} if target.is_some() => {
                 return Err(invalid("session.quit does not accept a window target"));

@@ -595,12 +595,13 @@ impl Session {
             }
             self.policy.dispatch_shortcuts(server)?;
             self.launch_shortcuts()?;
+            let screenshots = self.process_screenshots(server);
             if self.policy.take_quit_requested() {
                 self.close();
                 return Ok(());
             }
             self.policy.recover_windows(server);
-            if server.take_output_update() {
+            if server.take_output_update() || screenshots {
                 self.apply_cursor(server);
                 self.redraw();
             }

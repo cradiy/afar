@@ -57,3 +57,73 @@ fn print_and_ctrl_print_drive_region_and_active_output_screenshots() {
         Some(ScreenshotTarget::Output(second))
     );
 }
+
+#[test]
+fn control_commands_drive_region_and_fullscreen_screenshots() {
+    use afar_control::{Action, Invocation};
+    use afar_core::wayland::OperationOutcome;
+
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, floating_settings()).unwrap();
+
+    for action in [Action::Screenshot {}, Action::ScreenshotScreen {}] {
+        let error = policy
+            .execute_control(
+                &mut server,
+                Invocation {
+                    action,
+                    target: None,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "no_output");
+    }
+
+    output(&mut server, (1000, 600), 1.);
+    let out = server.output_identity().unwrap();
+
+    assert!(matches!(
+        policy.execute_control(
+            &mut server,
+            Invocation {
+                action: Action::Screenshot {},
+                target: None,
+            },
+        ),
+        Ok(crate::policy::ControlEffect::Window(
+            OperationOutcome::Applied
+        ))
+    ));
+    assert!(server.screenshot_active());
+
+    assert!(matches!(
+        policy.execute_control(
+            &mut server,
+            Invocation {
+                action: Action::Screenshot {},
+                target: None,
+            },
+        ),
+        Ok(crate::policy::ControlEffect::Window(
+            OperationOutcome::Unchanged
+        ))
+    ));
+
+    assert!(matches!(
+        policy.execute_control(
+            &mut server,
+            Invocation {
+                action: Action::ScreenshotScreen {},
+                target: None,
+            },
+        ),
+        Ok(crate::policy::ControlEffect::Window(
+            OperationOutcome::Applied
+        ))
+    ));
+    assert!(!server.screenshot_active());
+    assert_eq!(
+        server.take_screenshot_request(),
+        Some(ScreenshotTarget::Output(out))
+    );
+}

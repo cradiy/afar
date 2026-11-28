@@ -49,6 +49,46 @@ impl DesktopPolicy {
                 .map(ControlEffect::Spawn);
         }
         match invocation.action {
+            Action::Screenshot {} => {
+                if invocation.target.is_some() {
+                    return Err(Failure::new(
+                        "invalid_params",
+                        "screenshot does not accept a window target",
+                    ));
+                }
+                if server.session_locked() {
+                    return Err(failure(OperationError::Locked));
+                }
+                self.control_focus_admission(server)?;
+                if server.outputs().len() == 0 {
+                    return Err(failure(OperationError::NoOutput));
+                }
+                if server.screenshot_active() {
+                    return Ok(ControlEffect::Window(OperationOutcome::Unchanged));
+                }
+                if !self.trigger_screenshot_region(server) || !server.screenshot_active() {
+                    return Err(failure(OperationError::Busy));
+                }
+                return Ok(ControlEffect::Window(OperationOutcome::Applied));
+            }
+            Action::ScreenshotScreen {} => {
+                if invocation.target.is_some() {
+                    return Err(Failure::new(
+                        "invalid_params",
+                        "screenshot.screen does not accept a window target",
+                    ));
+                }
+                if server.session_locked() {
+                    return Err(failure(OperationError::Locked));
+                }
+                if server.outputs().len() == 0 {
+                    return Err(failure(OperationError::NoOutput));
+                }
+                if !self.trigger_screenshot_screen(server) {
+                    return Err(failure(OperationError::NoOutput));
+                }
+                return Ok(ControlEffect::Window(OperationOutcome::Applied));
+            }
             Action::SessionQuit {} => {
                 if invocation.target.is_some() {
                     return Err(Failure::new(
@@ -171,6 +211,8 @@ impl DesktopPolicy {
             Action::Spawn { .. }
             | Action::SpaceSwitch { .. }
             | Action::SpaceStep { .. }
+            | Action::Screenshot {}
+            | Action::ScreenshotScreen {}
             | Action::SessionQuit {} => {
                 unreachable!("non-window actions do not resolve a window target")
             }

@@ -663,3 +663,25 @@ fn session_quit_contract_rejects_window_targets_and_unknown_args() {
         );
     }
 }
+
+#[test]
+fn screenshot_contracts_reject_window_targets_and_unknown_args() {
+    for action in ["screenshot", "screenshot.screen"] {
+        assert!(crate::ACTIONS.contains(&action));
+        let value = json!({"action": action, "args": {}});
+        let invocation = crate::Invocation::parse(value.as_object().unwrap().clone()).unwrap();
+        assert_eq!(invocation.params(), value);
+        for params in [
+            json!({"action": action, "target": "focused", "args": {}}),
+            json!({"action": action, "target": "w1", "args": {}}),
+            json!({"action": action, "args": {"output": "DP-1"}}),
+        ] {
+            assert_eq!(
+                crate::Invocation::parse(params.as_object().unwrap().clone())
+                    .unwrap_err()
+                    .code,
+                "invalid_params"
+            );
+        }
+    }
+}
