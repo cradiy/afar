@@ -1225,6 +1225,12 @@ fn agent_view_custom_viewport_layer_passthrough_and_host_window_lifecycle() {
     let output_id = server.output_identity().unwrap();
     let mut canvas = Canvas::new((640, 480), (0, 0), 1.0);
 
+    server.set_appearance(crate::wayland::Appearance {
+        corner_radius: 0,
+        focus_width: 3,
+        focus_color: [1.0, 0.0, 1.0, 1.0],
+    });
+
     let agent = server.create_agent_space_with_output("hosted", (320, 240).into(), 1.0);
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("hosted.sock");
@@ -1262,7 +1268,7 @@ fn agent_view_custom_viewport_layer_passthrough_and_host_window_lifecycle() {
     let (_, agent_ptr_events) = pointer::bind(&mut agent_client, &mut server);
     let (_, agent_kbd_events) = keyboard::bind(&mut agent_client, &mut server);
     let agent_win = Native::new(&agent_client);
-    let blue_buf = solid(&agent_client, (320, 240), 0xff0000ff);
+    let blue_buf = solid(&agent_client, (300, 220), 0xff0000ff);
     agent_win.map(&mut agent_client, &mut server, &blue_buf);
     let agent_id = agent_win.id(&server, &agent_client);
     assert!(server.place_window(&agent_id, (0, 0).into()));
@@ -1345,6 +1351,11 @@ fn agent_view_custom_viewport_layer_passthrough_and_host_window_lifecycle() {
     server.pointer_button(0x110, ButtonState::Released, InputTime::from_millis(29));
     assert!(server.agent_view().is_none());
 
+    server.set_keyboard_focus(Some(&host_id));
+    desktop.sync(&mut server);
+    let (focused, _, _) = canvas.render_on(&server, Some(&output_id));
+    assert_eq!(focused[200 * 640 + 39], 0xffff00ff);
+
     // 2. Host-window mode embeds inside regular xdg-shell window (at 40,60), routes keys only when focused.
     server
         .set_agent_view_options(AgentViewOptions {
@@ -1368,6 +1379,9 @@ fn agent_view_custom_viewport_layer_passthrough_and_host_window_lifecycle() {
     assert_eq!((content_rect.x, content_rect.y), (60.0, 100.0));
     let (host_pixels, _, _) = canvas.render_on(&server, Some(&output_id));
     assert_eq!(host_pixels[120 * 640 + 100], 0xff0000ff);
+    assert_ne!(host_pixels[200 * 640 + 39], 0xffff00ff);
+    assert_eq!(host_pixels[327 * 640 + 365], 0xffff0000);
+
     // Border area of host_window outside content_rect stays host window RED (at 50, 70).
     assert_eq!(host_pixels[70 * 640 + 50], 0xffff0000);
 
@@ -1616,5 +1630,57 @@ fn agent_view_takeover_releases_held_buttons_on_switch_or_detach() {
         !pointer::take(&ptr2)
             .iter()
             .any(|e| matches!(e, pointer::Event::Button(..)))
+    );
+}
+
+#[test]
+fn detached_agent_space_releases_old_shm_buffer_on_new_commit_after_screenshot() {
+    let mut server = setup_server();
+    server.enable_motion();
+    let agent = server.create_agent_space_with_output("agent-shm-release", (120, 80).into(), 1.0);
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("agent-shm-release.sock");
+    server.bind_agent_space_socket(agent, sock.clone()).unwrap();
+
+    let mut agent_client = connect_agent_socket(&mut server, &sock);
+    let win = Native::new(&agent_client);
+    let buf1 = solid(&agent_client, (40, 40), 0xff112233);
+    let buf2 = solid(&agent_client, (40, 40), 0xff445566);
+    win.map(&mut agent_client, &mut server, &buf1);
+    let id = win.id(&server, &agent_client);
+    assert!(server.place_window(&id, (10, 10).into()));
+    agent_client.sync(&mut server);
+
+    let shot = dir.path().join("shot1.png");
+    server.capture_agent_space_png(agent, &shot, false).unwrap();
+    assert_eq!(buf1.releases(), 0);
+
+    // Committing a replacement wl_shm buffer in a detached Agent Space must release
+    // the previous buffer immediately without waiting for another screenshot.
+    let frame_done = Arc::new(AtomicBool::new(false));
+    buf2.attach(&win.surface);
+    win.surface
+        .frame(&agent_client.queue.handle(), frame_done.clone());
+    win.surface.commit();
+    agent_client.sync(&mut server);
+    assert_eq!(
+        buf1.releases(),
+        1,
+        "previous shm buffer stayed retained after replacement commit in detached agent space"
+    );
+    assert!(!frame_done.load(Ordering::Relaxed));
+
+    server.pace_agent_space_frame_callbacks(Instant::now());
+    agent_client.sync(&mut server);
+    assert!(frame_done.load(Ordering::Relaxed));
+
+    // Reuse the now-released first buffer immediately without any screenshot.
+    buf1.attach(&win.surface);
+    win.surface.commit();
+    agent_client.sync(&mut server);
+    assert_eq!(
+        buf2.releases(),
+        1,
+        "second shm buffer stayed retained after reusing first buffer"
     );
 }

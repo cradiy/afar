@@ -6,10 +6,13 @@ use smithay::{
         input::{ButtonState, InputTime},
         renderer::{
             Bind, Color32F, ExportMem, Offscreen,
-            element::Id,
+            element::{
+                Element, Id, Kind, RenderElement,
+                memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
+            },
             gles::{GlesRenderer, GlesTexture},
             pixman::PixmanRenderer,
-            utils::CommitCounter,
+            utils::{CommitCounter, DamageSet, OpaqueRegions},
         },
     },
     input::pointer::{
@@ -22,7 +25,7 @@ use smithay::{
     reexports::wayland_server::Resource,
     utils::{
         Buffer as BufferCoord, Logical, Physical, Point, Rectangle, SERIAL_COUNTER, Scale, Size,
-        Transform,
+        Transform, user_data::UserDataMap,
     },
 };
 
@@ -75,6 +78,165 @@ pub struct CapturedScreenshot {
     pub height: u32,
 }
 
+/// Static snapshot of one output rendered while interactive screenshot selection
+/// is active so live client updates do not alter the scene under the overlay.
+pub struct FrozenFrameElement<R: AppearanceRenderer> {
+    id: Id,
+    commit: CommitCounter,
+    src: Rectangle<f64, BufferCoord>,
+    geometry: Rectangle<i32, Physical>,
+    inner: MemoryRenderBufferRenderElement<R>,
+}
+
+impl<R: AppearanceRenderer> Element for FrozenFrameElement<R> {
+    fn id(&self) -> &Id {
+        &self.id
+    }
+
+    fn current_commit(&self) -> CommitCounter {
+        self.commit
+    }
+
+    fn src(&self) -> Rectangle<f64, BufferCoord> {
+        self.src
+    }
+
+    fn geometry(&self, _scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        self.geometry
+    }
+
+    fn damage_since(
+        &self,
+        _scale: Scale<f64>,
+        commit: Option<CommitCounter>,
+    ) -> DamageSet<i32, Physical> {
+        if commit == Some(self.commit) {
+            DamageSet::default()
+        } else {
+            DamageSet::from_slice(&[Rectangle::from_size(self.geometry.size)])
+        }
+    }
+
+    fn opaque_regions(&self, _scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+        OpaqueRegions::from_slice(&[Rectangle::from_size(self.geometry.size)])
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::Unspecified
+    }
+}
+
+impl<R> RenderElement<R> for FrozenFrameElement<R>
+where
+    R: AppearanceRenderer,
+    R::TextureId: 'static,
+{
+    fn draw(
+        &self,
+        frame: &mut R::Frame<'_, '_>,
+        src: Rectangle<f64, BufferCoord>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        opaque_regions: &[Rectangle<i32, Physical>],
+        cache: Option<&UserDataMap>,
+    ) -> Result<(), R::Error> {
+        self.inner
+            .draw(frame, src, dst, damage, opaque_regions, cache)
+    }
+}
+
+struct FrozenOutput {
+    output: WeakOutput,
+    origin: Point<i32, Logical>,
+    scale: f64,
+    size: Size<i32, Physical>,
+    argb: Vec<u8>,
+    buffer: MemoryRenderBuffer,
+    id: Id,
+    commit: CommitCounter,
+}
+
+impl FrozenOutput {
+    fn geometry_in(&self, origin: Point<i32, Logical>, scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        let loc = (self.origin - origin)
+            .to_f64()
+            .to_physical(scale)
+            .to_i32_round();
+        let size = if (scale.x - self.scale).abs() < 1e-6 && (scale.y - self.scale).abs() < 1e-6 {
+            self.size
+        } else {
+            self.size
+                .to_f64()
+                .to_logical(self.scale)
+                .to_physical(scale)
+                .to_i32_round()
+        };
+        Rectangle::new(loc, size)
+    }
+
+    fn element<R: AppearanceRenderer>(
+        &self,
+        renderer: &mut R,
+        geometry: Rectangle<i32, Physical>,
+    ) -> Result<FrozenFrameElement<R>, R::Error>
+    where
+        R::TextureId: Send + Clone + 'static,
+    {
+        let size_f = (f64::from(self.size.w), f64::from(self.size.h));
+        let inner = MemoryRenderBufferRenderElement::from_buffer(
+            renderer,
+            geometry.loc.to_f64(),
+            &self.buffer,
+            Some(1.0),
+            Some(Rectangle::<f64, Logical>::from_size(size_f.into())),
+            None,
+            Kind::Unspecified,
+        )?;
+        Ok(FrozenFrameElement {
+            id: self.id.clone(),
+            commit: self.commit,
+            src: Rectangle::<f64, BufferCoord>::from_size(size_f.into()),
+            geometry,
+            inner,
+        })
+    }
+}
+
+struct FrozenScreenshot {
+    outputs: Vec<FrozenOutput>,
+}
+
+impl FrozenScreenshot {
+    fn elements<R: AppearanceRenderer>(
+        &self,
+        renderer: &mut R,
+        output: Option<&WeakOutput>,
+        origin: Point<i32, Logical>,
+        scale: Scale<f64>,
+    ) -> Result<Option<Vec<SceneElement<R>>>, R::Error>
+    where
+        R::TextureId: Send + Clone + 'static,
+    {
+        match output {
+            Some(target) => {
+                let Some(entry) = self.outputs.iter().find(|entry| entry.output == *target) else {
+                    return Ok(None);
+                };
+                let element = entry.element(renderer, entry.geometry_in(origin, scale))?;
+                Ok(Some(vec![SceneElement::Frozen(element)]))
+            }
+            None => {
+                let mut elements = Vec::with_capacity(self.outputs.len());
+                for entry in &self.outputs {
+                    let element = entry.element(renderer, entry.geometry_in(origin, scale))?;
+                    elements.push(SceneElement::Frozen(element));
+                }
+                Ok(Some(elements))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ActiveSelection {
     cursor: Point<f64, Logical>,
@@ -96,7 +258,10 @@ impl ActiveSelection {
 
 pub(super) struct ScreenshotState {
     active: Option<ActiveSelection>,
+    freeze_pending: bool,
+    frozen: Option<FrozenScreenshot>,
     pending: Option<ScreenshotTarget>,
+    pending_frozen: Option<FrozenScreenshot>,
     scrim_ids: [Id; 4],
     crosshair_ids: [Id; 4],
     border_inner_id: Id,
@@ -126,7 +291,10 @@ impl ScreenshotState {
     pub(super) fn new() -> Self {
         Self {
             active: None,
+            freeze_pending: false,
+            frozen: None,
             pending: None,
+            pending_frozen: None,
             scrim_ids: std::array::from_fn(|_| Id::new()),
             crosshair_ids: std::array::from_fn(|_| Id::new()),
             border_inner_id: Id::new(),
@@ -152,11 +320,22 @@ impl ScreenshotState {
     }
 
     fn clear_active(&mut self) -> bool {
+        self.freeze_pending = false;
+        self.frozen = None;
         let was_active = self.active.take().is_some();
         if was_active {
             self.revision.increment();
         }
         was_active
+    }
+
+    pub(super) fn clear_pending_frozen(&mut self) {
+        self.pending_frozen = None;
+    }
+
+    pub(super) fn clear_pending(&mut self) {
+        self.pending = None;
+        self.pending_frozen = None;
     }
 }
 
@@ -220,6 +399,7 @@ impl PointerGrab<State> for ScreenshotGrab {
                     .as_ref()
                     .and_then(ActiveSelection::region);
                 if let Some(rect) = selected {
+                    data.screenshot.pending_frozen = data.screenshot.frozen.take();
                     data.screenshot.pending = Some(ScreenshotTarget::Region(rect));
                     data.screenshot.clear_active();
                     data.output_update = true;
@@ -389,6 +569,8 @@ impl WaylandServer {
                 bounds.loc.y + bounds.size.h * 0.5,
             ))
         };
+        self.state.screenshot.frozen = None;
+        self.state.screenshot.freeze_pending = true;
         self.state.screenshot.active = Some(ActiveSelection { cursor, drag: None });
         self.state.screenshot.revision.increment();
         self.state.output_update = true;
@@ -422,6 +604,7 @@ impl WaylandServer {
             self.cancel_screenshot_selection();
             return false;
         };
+        self.state.screenshot.pending_frozen = self.state.screenshot.frozen.take();
         self.state.screenshot.pending = Some(target);
         self.cancel_screenshot_selection();
         true
@@ -452,6 +635,7 @@ impl WaylandServer {
         if self.state.screenshot.is_active() {
             self.cancel_screenshot_selection();
         }
+        self.state.screenshot.pending_frozen = None;
         self.state.screenshot.pending = Some(ScreenshotTarget::Output(target));
         true
     }
@@ -479,8 +663,130 @@ impl WaylandServer {
         if self.state.screenshot.is_active() {
             self.cancel_screenshot_selection();
         }
+        self.state.screenshot.pending_frozen = None;
         self.state.screenshot.pending = Some(ScreenshotTarget::Window(target));
         true
+    }
+
+    /// Whether an active interactive screenshot selection needs its initial frozen snapshot.
+    pub fn screenshot_needs_freeze(&self) -> bool {
+        self.state.screenshot.is_active()
+            && self.state.screenshot.freeze_pending
+            && !self.session_locked()
+    }
+
+    /// Captures a frozen snapshot of all active outputs using Pixman so interactive
+    /// selection renders over a static desktop until confirmed or cancelled.
+    pub fn freeze_screenshot(&mut self) -> io::Result<()> {
+        if !self.screenshot_needs_freeze() {
+            return Ok(());
+        }
+        let mut renderer = PixmanRenderer::new().map_err(io::Error::other)?;
+        self.freeze_screenshot_with_renderer(&mut renderer)
+    }
+
+    /// Captures a frozen snapshot of all active outputs using GLES so interactive
+    /// selection renders over a static desktop until confirmed or cancelled.
+    pub fn freeze_screenshot_gles(&mut self, renderer: &mut GlesRenderer) -> io::Result<()> {
+        if !self.screenshot_needs_freeze() {
+            return Ok(());
+        }
+        self.prepare_dmabuf_imports(renderer)
+            .map_err(io::Error::other)?;
+        self.freeze_screenshot_with_renderer::<GlesRenderer, GlesTexture>(renderer)
+    }
+
+    fn freeze_screenshot_with_renderer<R, T>(&mut self, renderer: &mut R) -> io::Result<()>
+    where
+        R: AppearanceRenderer + Offscreen<T> + ExportMem + Bind<T>,
+        R::TextureId: Send + Clone + 'static,
+        R::Error: std::error::Error + Send + Sync + 'static,
+        smithay::backend::renderer::damage::Error<R::Error>: std::error::Error + Send + Sync + 'static,
+    {
+        self.state.screenshot.freeze_pending = false;
+        if !self.state.screenshot.is_active() || self.session_locked() {
+            return Ok(());
+        }
+        let outputs: Vec<_> = self
+            .state
+            .outputs
+            .iter()
+            .filter_map(|entry| {
+                let config = entry.configuration;
+                let size = config.oriented_size();
+                (size.w > 0 && size.h > 0).then(|| (entry.output.downgrade(), config, size))
+            })
+            .collect();
+        if outputs.is_empty() {
+            return Ok(());
+        }
+        let paused_selection = self.state.screenshot.active.take();
+        let _ = self.state.screenshot.frozen.take();
+        let mut frozen_outputs = Vec::with_capacity(outputs.len());
+        let result = (|| -> io::Result<()> {
+            for (identity, config, size) in outputs {
+                let elements = self
+                    .scene_render_elements_with_cursor(
+                        renderer,
+                        Some(&identity),
+                        config.location,
+                        config.scale.into(),
+                        false,
+                    )
+                    .map_err(io::Error::other)?;
+                let argb = render_scene_argb::<R, T>(
+                    renderer,
+                    size,
+                    config.scale,
+                    DESKTOP_CLEAR,
+                    &elements,
+                )?;
+                let buffer = MemoryRenderBuffer::from_slice(
+                    &argb,
+                    Fourcc::Argb8888,
+                    (size.w, size.h),
+                    1,
+                    Transform::Normal,
+                    None,
+                );
+                frozen_outputs.push(FrozenOutput {
+                    output: identity,
+                    origin: config.location,
+                    scale: config.scale,
+                    size,
+                    argb,
+                    buffer,
+                    id: Id::new(),
+                    commit: CommitCounter::default(),
+                });
+            }
+            Ok(())
+        })();
+        self.state.screenshot.active = paused_selection;
+        result?;
+        self.state.screenshot.frozen =
+            (!frozen_outputs.is_empty()).then_some(FrozenScreenshot {
+                outputs: frozen_outputs,
+            });
+        self.state.screenshot.revision.increment();
+        self.state.output_update = true;
+        Ok(())
+    }
+
+    pub(super) fn frozen_screenshot_elements<R: AppearanceRenderer>(
+        &self,
+        renderer: &mut R,
+        output: Option<&WeakOutput>,
+        origin: Point<i32, Logical>,
+        scale: Scale<f64>,
+    ) -> Result<Option<Vec<SceneElement<R>>>, R::Error>
+    where
+        R::TextureId: Send + Clone + 'static,
+    {
+        let Some(frozen) = self.state.screenshot.frozen.as_ref() else {
+            return Ok(None);
+        };
+        frozen.elements(renderer, output, origin, scale)
     }
 
     /// Consumes the next queued screenshot request.
@@ -527,6 +833,13 @@ impl WaylandServer {
                 "Cannot capture screenshot while session is locked",
             ));
         }
+
+        let frozen = match target {
+            ScreenshotTarget::Window(_) => None,
+            ScreenshotTarget::Output(_) | ScreenshotTarget::Region(_) => {
+                self.state.screenshot.pending_frozen.take()
+            }
+        };
 
         let (capture_size, capture_scale, clear_color, elements) = match target {
             ScreenshotTarget::Window(id) => {
@@ -575,6 +888,16 @@ impl WaylandServer {
             ScreenshotTarget::Output(_) | ScreenshotTarget::Region(_) => {
                 let capture = match target {
                     ScreenshotTarget::Output(identity) => {
+                        if let Some(entry) = frozen
+                            .as_ref()
+                            .and_then(|snapshot| snapshot.outputs.iter().find(|o| o.output == *identity))
+                        {
+                            return encode_argb_png(
+                                &entry.argb,
+                                entry.size.w as u32,
+                                entry.size.h as u32,
+                            );
+                        }
                         let entry = self.state.outputs.get(identity).ok_or_else(|| {
                             io::Error::new(
                                 io::ErrorKind::NotFound,
@@ -609,73 +932,32 @@ impl WaylandServer {
                         io::Error::new(io::ErrorKind::InvalidInput, "Screenshot dimensions overflow")
                     })?;
 
-                let paused_selection = self.state.screenshot.active.take();
-                let elements_result = self.scene_render_elements_with_cursor(
-                    renderer,
-                    capture.output.as_ref(),
-                    capture.origin,
-                    capture.scale.into(),
-                    false,
-                );
-                self.state.screenshot.active = paused_selection;
-                let elements = elements_result.map_err(io::Error::other)?;
+                let elements = if let Some(snapshot) = frozen.as_ref() {
+                    snapshot
+                        .elements(renderer, None, capture.origin, capture.scale.into())
+                        .map_err(io::Error::other)?
+                        .unwrap_or_default()
+                } else {
+                    let paused_selection = self.state.screenshot.active.take();
+                    let paused_frozen = self.state.screenshot.frozen.take();
+                    let elements_result = self.scene_render_elements_with_cursor(
+                        renderer,
+                        capture.output.as_ref(),
+                        capture.origin,
+                        capture.scale.into(),
+                        false,
+                    );
+                    self.state.screenshot.frozen = paused_frozen;
+                    self.state.screenshot.active = paused_selection;
+                    elements_result.map_err(io::Error::other)?
+                };
                 (capture.size, capture.scale, DESKTOP_CLEAR, elements)
             }
         };
 
-        let buffer_coord_size: Size<i32, BufferCoord> =
-            (capture_size.w, capture_size.h).into();
-        let mut image = renderer
-            .create_buffer(Fourcc::Argb8888, buffer_coord_size)
-            .map_err(io::Error::other)?;
-        let mut compositor = OutputCompositor::new(OutputGeometry {
-            size: capture_size,
-            scale: capture_scale.into(),
-            transform: Transform::Normal,
-        });
-        let rgba = {
-            let mut target = renderer.bind(&mut image).map_err(io::Error::other)?;
-            let rendered = compositor
-                .render(renderer, &mut target, 0, &elements, clear_color)
-                .map_err(io::Error::other)?;
-            rendered.sync.wait().map_err(io::Error::other)?;
-            let mapping = renderer
-                .copy_framebuffer(
-                    &target,
-                    Rectangle::from_size(buffer_coord_size),
-                    Fourcc::Argb8888,
-                )
-                .map_err(io::Error::other)?;
-            let raw = renderer.map_texture(&mapping).map_err(io::Error::other)?;
-            let mut rgba = Vec::with_capacity(raw.len());
-            for &pixel in raw.as_chunks::<4>().0 {
-                let value = u32::from_ne_bytes(pixel);
-                rgba.extend_from_slice(&[
-                    (value >> 16) as u8,
-                    (value >> 8) as u8,
-                    value as u8,
-                    (value >> 24) as u8,
-                ]);
-            }
-            rgba
-        };
-
-        let width = capture_size.w as u32;
-        let height = capture_size.h as u32;
-        let mut encoded = Vec::new();
-        {
-            let mut encoder = png::Encoder::new(&mut encoded, width, height);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            let mut writer = encoder.write_header().map_err(io::Error::other)?;
-            writer.write_image_data(&rgba).map_err(io::Error::other)?;
-        }
-
-        Ok(CapturedScreenshot {
-            png: encoded,
-            width,
-            height,
-        })
+        let argb =
+            render_scene_argb::<R, T>(renderer, capture_size, capture_scale, clear_color, &elements)?;
+        encode_argb_png(&argb, capture_size.w as u32, capture_size.h as u32)
     }
 
     fn resolve_window_capture(&self, id: &WindowId) -> io::Result<WindowCapturePlan> {
@@ -1271,4 +1553,68 @@ fn scrim_cutout_bands(
         band(ox0, hy0, hx0, hy1),
         band(hx1, hy0, ox1, hy1),
     ]
+}
+
+fn render_scene_argb<R, T>(
+    renderer: &mut R,
+    size: Size<i32, Physical>,
+    scale: f64,
+    clear_color: Color32F,
+    elements: &[SceneElement<R>],
+) -> io::Result<Vec<u8>>
+where
+    R: AppearanceRenderer + Offscreen<T> + ExportMem + Bind<T>,
+    R::TextureId: Send + Clone + 'static,
+    R::Error: std::error::Error + Send + Sync + 'static,
+    smithay::backend::renderer::damage::Error<R::Error>: std::error::Error + Send + Sync + 'static,
+{
+    let buffer_coord_size: Size<i32, BufferCoord> = (size.w, size.h).into();
+    let mut image = renderer
+        .create_buffer(Fourcc::Argb8888, buffer_coord_size)
+        .map_err(io::Error::other)?;
+    let mut compositor = OutputCompositor::new(OutputGeometry {
+        size,
+        scale: scale.into(),
+        transform: Transform::Normal,
+    });
+    let mut target = renderer.bind(&mut image).map_err(io::Error::other)?;
+    let rendered = compositor
+        .render(renderer, &mut target, 0, elements, clear_color)
+        .map_err(io::Error::other)?;
+    rendered.sync.wait().map_err(io::Error::other)?;
+    let mapping = renderer
+        .copy_framebuffer(
+            &target,
+            Rectangle::from_size(buffer_coord_size),
+            Fourcc::Argb8888,
+        )
+        .map_err(io::Error::other)?;
+    let raw = renderer.map_texture(&mapping).map_err(io::Error::other)?;
+    Ok(raw.to_vec())
+}
+
+fn encode_argb_png(raw: &[u8], width: u32, height: u32) -> io::Result<CapturedScreenshot> {
+    let mut rgba = Vec::with_capacity(raw.len());
+    for &pixel in raw.as_chunks::<4>().0 {
+        let value = u32::from_ne_bytes(pixel);
+        rgba.extend_from_slice(&[
+            (value >> 16) as u8,
+            (value >> 8) as u8,
+            value as u8,
+            (value >> 24) as u8,
+        ]);
+    }
+    let mut encoded = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut encoded, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(io::Error::other)?;
+        writer.write_image_data(&rgba).map_err(io::Error::other)?;
+    }
+    Ok(CapturedScreenshot {
+        png: encoded,
+        width,
+        height,
+    })
 }

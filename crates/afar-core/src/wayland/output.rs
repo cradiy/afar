@@ -514,6 +514,7 @@ impl WaylandServer {
         if self.state.outputs.get(identity).is_none() {
             return false;
         }
+        self.state.cancel_screenshot();
         self.state.retire_output_gamma(identity);
         self.state.finish_output_motion(identity);
         self.state.cancel_output_interaction(identity);
@@ -975,6 +976,7 @@ impl State {
     }
 
     pub(super) fn refresh_output_configuration(&mut self) {
+        self.cancel_screenshot();
         self.observe_output();
         self.arrange_layers();
         self.configure_lock_surface();

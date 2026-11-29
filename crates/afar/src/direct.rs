@@ -847,6 +847,22 @@ impl Session {
 
     pub(super) fn process_screenshots(&mut self, server: &mut WaylandServer) -> bool {
         let mut handled = false;
+        if server.screenshot_needs_freeze() {
+            handled = true;
+            let result = if let Some(device) = self
+                .device
+                .as_ref()
+                .filter(|device| device.state == DeviceState::Connected)
+            {
+                let mut graphics = device.graphics.as_source_mut();
+                server.freeze_screenshot_gles(graphics.device_mut().renderer())
+            } else {
+                server.freeze_screenshot()
+            };
+            if let Err(error) = result {
+                log::warn!("Cannot freeze screenshot frame: {error}");
+            }
+        }
         while let Some(target) = server.take_screenshot_request() {
             handled = true;
             let result = if let Some(device) = self

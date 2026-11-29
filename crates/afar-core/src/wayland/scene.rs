@@ -36,6 +36,7 @@ pub enum SceneElement<R: AppearanceRenderer> {
     Blur(super::background::BlurElement<R>),
     Preview(super::switcher::PreviewElement<R>),
     Overlay(super::overlay::OverlayQuad<R>),
+    Frozen(super::screenshot::FrozenFrameElement<R>),
 }
 
 macro_rules! scene_dispatch {
@@ -53,6 +54,7 @@ macro_rules! scene_dispatch {
             Self::Blur($element) => $body,
             Self::Preview($element) => $body,
             Self::Overlay($element) => $body,
+            Self::Frozen($element) => $body,
         }
     };
 }
@@ -488,6 +490,15 @@ impl WaylandServer {
         } else {
             Vec::new()
         };
+        if !self.session_locked()
+            && self.state.screenshot.is_active()
+            && let Some(frozen) =
+                self.frozen_screenshot_elements(renderer, output, output_origin, scale)?
+        {
+            let mut result = screenshot_overlay;
+            result.extend(frozen);
+            return Ok(result);
+        }
         let mut switcher = screenshot_overlay;
         switcher.extend(self.switcher_elements(
             renderer,
@@ -601,6 +612,13 @@ impl WaylandServer {
                 config.bounds().size.to_physical(scale).to_i32_round(),
             )
         });
+        let shell_host = self
+            .state
+            .agent_spaces
+            .view
+            .as_ref()
+            .filter(|view| !view.chrome)
+            .and_then(|view| view.host_window.as_ref());
         let geometry = super::overlay::OverlayGeometry {
             origin: output_origin,
             scale,
@@ -832,10 +850,10 @@ impl WaylandServer {
                         elements.append(&mut agent_view);
                     }
                     if ((decorate
-                        && self
-                            .window(window.unwrap())
-                            .unwrap()
-                            .accepts_tab_collection()
+                        && {
+                            let win = self.window(window.unwrap()).unwrap();
+                            !self.state.spaces.is_agent(win.space) && win.accepts_tab_collection()
+                        }
                         && self.state.animate_placements())
                         || animated_layer.is_some())
                         && !tree.is_empty()
@@ -937,7 +955,11 @@ impl WaylandServer {
                             )
                         });
                         let window_shape = Shape::new(rect, style.corner_radius, output_origin, scale);
-                        if window.is_some() && window == focused_window.as_ref() && focus_ring {
+                        if window.is_some()
+                            && window == focused_window.as_ref()
+                            && window != shell_host
+                            && focus_ring
+                        {
                             let mut ring_style = style;
                             for channel in &mut ring_style.focus_color {
                                 *channel *= opacity;
@@ -1804,8 +1826,9 @@ impl State {
         self.observe_window(id, super::WindowChange::Geometry);
         let animate = self.animate_placements();
         let inserted = self.windows[&id.surface].location.is_none();
+        let is_agent = self.spaces.is_agent(self.windows[&id.surface].space);
         let launch_origin =
-            if inserted && animate && self.windows[&id.surface].accepts_tab_collection() {
+            if inserted && !is_agent && animate && self.windows[&id.surface].accepts_tab_collection() {
                 self.launch_origin_for_surface(&id.surface)
                     .map(|dock| (dock, self.dock_edge(&self.windows[&id.surface], dock)))
             } else {
@@ -1815,7 +1838,7 @@ impl State {
         let window = self.windows.get_mut(&id.surface).unwrap();
         window.place_mode(location);
         if inserted {
-            if animate && window.accepts_tab_collection() {
+            if !is_agent && animate && window.accepts_tab_collection() {
                 window.visual.opening = Some(launch_origin.map_or_else(
                     Default::default,
                     |(dock, edge)| super::transition::Opening::from_dock(dock, edge, dock_style),

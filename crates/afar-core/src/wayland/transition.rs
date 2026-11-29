@@ -255,6 +255,7 @@ pub(super) fn interpolate_rect<K>(
 pub(super) struct Visual {
     pub opening: Option<Opening>,
     frame: RefCell<Option<Box<dyn Any>>>,
+    revision: Cell<CommitCounter>,
     texels: Cell<u64>,
     fullscreen: Cell<bool>,
 }
@@ -273,6 +274,15 @@ impl Visual {
         self.opening.as_ref().map_or(1., Opening::opacity)
     }
 
+    pub fn invalidate_frame(&self) {
+        if self.frame.borrow_mut().take().is_some() {
+            let mut revision = self.revision.get();
+            revision.increment();
+            self.revision.set(revision);
+            self.texels.set(0);
+        }
+    }
+
     pub fn remember<R: AppearanceRenderer>(
         &self,
         image: Rc<WindowImage<R>>,
@@ -280,17 +290,16 @@ impl Visual {
         fullscreen: bool,
     ) {
         self.fullscreen.set(fullscreen && !image.bounds.is_empty());
+        let mut revision = self.revision.get();
         if let Some(previous) = self
             .image::<R>()
             .filter(|previous| previous.context == image.context)
         {
-            let mut revision = previous.revision.get();
             // A child's blur-only commit can change the picture without a new
             // buffer or damage on the window's root surface.
             if !image.same_content(&previous) {
                 revision.increment();
             }
-            image.revision.set(revision);
             if image.opacity < 1. {
                 *image.target.borrow_mut() = previous.target.borrow_mut().take();
                 if image.has_blur() {
@@ -299,7 +308,11 @@ impl Visual {
                         std::mem::take(&mut *previous.effects.borrow_mut());
                 }
             }
+        } else {
+            revision.increment();
         }
+        self.revision.set(revision);
+        image.revision.set(revision);
         let capacity = texture_limit((image.bounds.size.w, image.bounds.size.h).into());
         self.texels.set(
             image
@@ -1160,8 +1173,10 @@ impl State {
         let Some(window) = self.windows.get_mut(surface) else {
             return;
         };
+        let is_agent = self.spaces.is_agent(window.space);
         let visual = std::mem::take(&mut window.visual);
         if !animate
+            || is_agent
             || window.is_minimized()
             || visual.frame.borrow().is_none()
             || visual.texels.get() > MAX_TEXELS

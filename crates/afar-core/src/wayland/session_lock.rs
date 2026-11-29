@@ -426,6 +426,7 @@ impl SessionLockHandler for State {
             return;
         }
         self.cancel_input();
+        self.screenshot.clear_pending();
         self.dismiss_all_popups();
         self.bell.clear();
         self.session_lock.session = Some(Session {

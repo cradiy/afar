@@ -2066,16 +2066,14 @@ impl WaylandServer {
             )?;
         }
 
-        let bg_shape = if view.chrome {
-            frame_shape
-        } else {
-            clip_shape
-        };
-        elements.push(overlay.fill(
-            &self.state.agent_spaces.preview_bg_id,
-            bg_shape,
-            overlay_color(PANEL, 1.0),
-        ));
+        if view.chrome || layout.host_window.is_none() {
+            let bg_shape = if view.chrome { frame_shape } else { clip_shape };
+            elements.push(overlay.fill(
+                &self.state.agent_spaces.preview_bg_id,
+                bg_shape,
+                overlay_color(PANEL, 1.0),
+            ));
+        }
 
         if let Some(dim) = layout.dim_area {
             elements.push(overlay.fill(

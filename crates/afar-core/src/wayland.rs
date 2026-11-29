@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     fmt, io,
     os::{
@@ -10,7 +11,8 @@ use std::{
 
 use smithay::{
     backend::renderer::utils::{
-        Buffer, DamageSnapshot, SurfaceView, on_commit_buffer_handler, with_renderer_surface_state,
+        Buffer, DamageSnapshot, RendererSurfaceStateUserData, SurfaceView,
+        on_commit_buffer_handler, with_renderer_surface_state,
     },
     delegate_dispatch2,
     input::{
@@ -33,8 +35,13 @@ use smithay::{
     wayland::{
         alpha_modifier::AlphaModifierState,
         buffer::BufferHandler,
-        compositor::{CompositorClientState, CompositorHandler, CompositorState},
+        compositor::{
+            BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
+            SurfaceAttributes, TraversalAction, is_sync_subsurface, with_states,
+            with_surface_tree_downward,
+        },
         cursor_shape::CursorShapeManagerState,
+        drm_syncobj::DrmSyncobjCachedState,
         fixes::FixesState,
         keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState,
         shell::xdg::XdgShellState,
@@ -884,7 +891,11 @@ impl CompositorHandler for State {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        let replaced_buffer = surface_tree_replaces_buffer(surface);
         on_commit_buffer_handler::<Self>(surface);
+        if replaced_buffer {
+            self.invalidate_surface_visual_frame(surface);
+        }
         self.commit_fifo(surface);
         self.commit_layer(surface);
         self.pointer_constraints.surface_committed(&surface.id());
@@ -951,6 +962,84 @@ impl XdgForeignHandler for State {
     fn xdg_foreign_state(&mut self) -> &mut XdgForeignState {
         &mut self.xdg_foreign
     }
+}
+
+impl State {
+    fn invalidate_surface_visual_frame(&self, surface: &WlSurface) {
+        match self.surface_owner(surface) {
+            Some(scene::SceneOwner::Window(id)) => {
+                if let Some(window) = self.windows.get(&id.surface) {
+                    window.visual.invalidate_frame();
+                }
+            }
+            Some(scene::SceneOwner::Layer(id)) => {
+                if let Some(layer) = self.layer(&id) {
+                    layer.visual.invalidate_frame();
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+fn surface_tree_replaces_buffer(surface: &WlSurface) -> bool {
+    let root_unmapping = with_states(surface, |states| {
+        matches!(
+            states.cached_state.get::<SurfaceAttributes>().current().buffer,
+            Some(BufferAssignment::Removed)
+        )
+    });
+    if root_unmapping {
+        return false;
+    }
+    let sync = is_sync_subsurface(surface);
+    let replaced = Cell::new(false);
+    with_surface_tree_downward(
+        surface,
+        (),
+        |_, _, _| {
+            if replaced.get() || sync {
+                TraversalAction::SkipChildren
+            } else {
+                TraversalAction::DoChildren(())
+            }
+        },
+        |_, states, _| {
+            if replaced.get() {
+                return;
+            }
+            let Some(new_buffer_id) = ({
+                let mut guard = states.cached_state.get::<SurfaceAttributes>();
+                match &guard.current().buffer {
+                    Some(BufferAssignment::NewBuffer(buffer)) => Some(buffer.id()),
+                    _ => None,
+                }
+            }) else {
+                return;
+            };
+            let explicit = states.cached_state.has::<DrmSyncobjCachedState>()
+                && {
+                    let mut guard = states.cached_state.get::<DrmSyncobjCachedState>();
+                    let syncobj = guard.current();
+                    syncobj.acquire_point.is_some() || syncobj.release_point.is_some()
+                };
+            let had_different_buffer = states
+                .data_map
+                .get::<RendererSurfaceStateUserData>()
+                .and_then(|data| {
+                    data.lock()
+                        .unwrap()
+                        .buffer()
+                        .map(|old| explicit || old.id() != new_buffer_id)
+                })
+                .unwrap_or(false);
+            if had_different_buffer {
+                replaced.set(true);
+            }
+        },
+        |_, _, _| !replaced.get(),
+    );
+    replaced.get()
 }
 
 fn post_no_memory(

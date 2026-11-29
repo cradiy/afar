@@ -330,3 +330,120 @@ fn window_screenshot_captures_isolated_occluded_and_background_space_windows() {
             .is_err()
     );
 }
+
+#[test]
+fn region_screenshot_freezes_display_and_captures_original_frame_despite_live_changes() {
+    let mut server = WaylandServer::new().unwrap();
+    assert!(server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            refresh_millihertz: 0,
+            size: (240, 180).into(),
+            scale: 1.0,
+            location: (0, 0).into(),
+        },
+    ));
+    let out = server.output_identity().unwrap();
+
+    let mut client = TestClient::connect(&mut server);
+    let win = Native::new(&client);
+    let yellow = solid_buffer(&client, 120, 80, 0xffffff00);
+    let red = solid_buffer(&client, 120, 80, 0xffff0000);
+    let green = solid_buffer(&client, 120, 80, 0xff00ff00);
+    let blue = solid_buffer(&client, 120, 80, 0xff0000ff);
+    win.map(&mut client, &mut server, &yellow);
+    let win_id = win.id(&server, &client);
+    assert!(server.place_window(&win_id, (40, 50).into()));
+
+    let mut canvas = scene::Canvas::new((240, 180), (0, 0), 1.0);
+    let (baseline, _, _) = canvas.render_on(&server, Some(&out));
+    assert_eq!(baseline[85 * 240 + 100], 0xffffff00);
+
+    // Trigger selection and eagerly freeze the desktop snapshot.
+    assert!(server.begin_screenshot_selection());
+    assert!(server.screenshot_needs_freeze());
+    server.freeze_screenshot().unwrap();
+    assert!(!server.screenshot_needs_freeze());
+
+    // Live client buffer updates must release the old wl_buffer immediately and must
+    // not leak into the frozen selection overlay.
+    red.attach(&win.surface);
+    win.surface.commit();
+    client.sync(&mut server);
+    assert_eq!(
+        yellow.releases(),
+        1,
+        "frozen screenshot snapshot must not retain client wl_buffers"
+    );
+
+    server.pointer_motion((60.0, 60.0).into(), smithay::backend::input::InputTime::now());
+    server.pointer_button(
+        0x110,
+        smithay::backend::input::ButtonState::Pressed,
+        smithay::backend::input::InputTime::now(),
+    );
+    server.pointer_motion((140.0, 110.0).into(), smithay::backend::input::InputTime::now());
+
+    let (during_drag, _, _) = canvas.render_on(&server, Some(&out));
+    for y in 60..110 {
+        for x in 60..140 {
+            assert_eq!(
+                during_drag[y * 240 + x],
+                0xffffff00,
+                "frozen selection cutout must keep original yellow pixel at ({x}, {y})"
+            );
+        }
+    }
+
+    // Even if the window closes before drag release, the exported crop stays yellow.
+    win.surface.attach(None, 0, 0);
+    win.surface.commit();
+    client.sync(&mut server);
+    assert!(server.window(&win_id).is_some_and(|w| !w.is_mapped()));
+
+    server.pointer_button(
+        0x110,
+        smithay::backend::input::ButtonState::Released,
+        smithay::backend::input::InputTime::now(),
+    );
+    let target = server.take_screenshot_request().unwrap();
+    assert_eq!(
+        target,
+        ScreenshotTarget::Region(Rectangle::new((60, 60).into(), (80, 50).into()))
+    );
+    let captured = server.capture_screenshot_png(&target).unwrap();
+    let (w, h, pixels) = decode_png_rgba(&captured.png);
+    assert_eq!((w, h), (80, 50));
+    assert!(pixels.iter().all(|px| *px == [255, 255, 0, 255]));
+
+    // Once selection ends, live rendering resumes (the unmapped window is gone).
+    let (after_confirm, _, _) = canvas.render_on(&server, Some(&out));
+    assert_ne!(after_confirm[85 * 240 + 100], 0xffffff00);
+
+    // Enter confirmation also exports from the frozen snapshot.
+    win.map(&mut client, &mut server, &green);
+    let win_id = win.id(&server, &client);
+    assert!(server.place_window(&win_id, (40, 50).into()));
+    assert!(server.begin_screenshot_selection());
+    server.freeze_screenshot().unwrap();
+    blue.attach(&win.surface);
+    win.surface.commit();
+    client.sync(&mut server);
+    assert!(server.confirm_screenshot_selection());
+    let target = server.take_screenshot_request().unwrap();
+    assert_eq!(target, ScreenshotTarget::Output(out.clone()));
+    let captured = server.capture_screenshot_png(&target).unwrap();
+    let (_, _, full_pixels) = decode_png_rgba(&captured.png);
+    assert_eq!(full_pixels[85 * 240 + 100], [0, 255, 0, 255]);
+
+    // Cancelling discards the frozen snapshot so later captures see live blue pixels.
+    assert!(server.begin_screenshot_selection());
+    server.freeze_screenshot().unwrap();
+    assert!(server.cancel_screenshot_selection());
+    assert!(server.request_screen_screenshot(Some(out)));
+    let target = server.take_screenshot_request().unwrap();
+    let captured = server.capture_screenshot_png(&target).unwrap();
+    let (_, _, live_pixels) = decode_png_rgba(&captured.png);
+    assert_eq!(live_pixels[85 * 240 + 100], [0, 0, 255, 255]);
+}

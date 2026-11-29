@@ -224,3 +224,47 @@ fn grabbing_a_window_during_reveal_finishes_the_effect_without_a_second_origin_o
         InputTime::now(),
     );
 }
+
+#[test]
+fn replacing_a_rendered_windows_buffer_releases_the_old_buffer_before_next_draw() {
+    let mut server = server();
+    server.enable_motion();
+    let mut client = TestClient::connect(&mut server);
+    let native = Native::new(&client);
+    let red = solid(&client, (40, 40), 0xffff0000);
+    let blue = solid(&client, (40, 40), 0xff0000ff);
+    native.map(&mut client, &mut server, &red);
+    let id = native.id(&server, &client);
+    server.place_window(&id, (10, 10).into());
+    let start = Instant::now();
+    server.advance_motion(start);
+    server.advance_motion(start + Duration::from_secs(2));
+
+    let mut canvas = Canvas::new((300, 180), (0, 0), 1.5);
+    let (pixels, changed) = canvas.draw(&server);
+    assert!(changed);
+    assert_eq!(pixels[30 * 300 + 30], 0xffff0000);
+    assert_eq!(red.releases(), 0);
+
+    // Committing a new buffer must drop Visual's cached snapshot immediately so
+    // the previous buffer releases before the compositor draws again.
+    blue.attach(&native.surface);
+    native.surface.commit();
+    client.sync(&mut server);
+    assert_eq!(
+        red.releases(),
+        1,
+        "Visual.frame retained the old buffer across a replacement commit"
+    );
+
+    let (pixels, changed) = canvas.draw(&server);
+    assert!(changed);
+    assert_eq!(pixels[30 * 300 + 30], 0xff0000ff);
+    assert!(!canvas.draw(&server).1);
+
+    // Unmapping after a redraw still snapshots the window for close animation.
+    native.surface.attach(None, 0, 0);
+    native.surface.commit();
+    client.sync(&mut server);
+    assert_eq!(server.state.closing.len(), 1);
+}

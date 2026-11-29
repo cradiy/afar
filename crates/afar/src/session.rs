@@ -401,6 +401,12 @@ impl Session {
 
     fn process_screenshots(&mut self, server: &mut WaylandServer) -> bool {
         let mut handled = false;
+        if server.screenshot_needs_freeze() {
+            handled = true;
+            if let Err(error) = server.freeze_screenshot_gles(self.output.renderer()) {
+                log::warn!("Cannot freeze screenshot frame: {error}");
+            }
+        }
         while let Some(target) = server.take_screenshot_request() {
             handled = true;
             let result = server.capture_screenshot_png_gles(self.output.renderer(), &target);
