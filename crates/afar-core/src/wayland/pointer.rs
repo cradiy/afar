@@ -198,7 +198,9 @@ impl WaylandServer {
         self.state.notify_activity();
         self.state.reveal_cursor_from_typing();
         self.state.refresh_pointer(time);
+        let screenshot = self.state.screenshot.is_active();
         if state == ButtonState::Pressed
+            && !screenshot
             && !self.state.pointer_drag_active()
             && self.state.popup_grab.is_some()
             && self.state.pointer.current_focus().is_none()
@@ -216,7 +218,6 @@ impl WaylandServer {
         }
         let pointer = self.state.pointer.clone();
         let interactive = self.state.pointer_interacting();
-        let screenshot = self.state.screenshot.is_active();
         let grabbed = pointer.is_grabbed();
         log::info!(target: "afar::interaction", "Pointer button={button:#x} state={state:?} focus={:?} grabbed={grabbed} interaction={interactive}", pointer.current_focus().map(|surface| surface.id()));
         let serial = SERIAL_COUNTER.next_serial();

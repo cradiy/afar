@@ -373,7 +373,6 @@ impl WaylandServer {
         {
             return false;
         }
-        self.state.dismiss_popup_grab();
         self.state.release_pointer_buttons(InputTime::now());
         let cursor = if self.state.pointer_present {
             self.state.pointer.current_location()

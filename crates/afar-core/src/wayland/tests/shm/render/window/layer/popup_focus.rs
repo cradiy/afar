@@ -378,3 +378,52 @@ fn interactive_layer_and_nested_popups_select_their_head_and_restore_the_app_hea
     assert_eq!(server.keyboard_focus(), Some(&app_id));
     assert_eq!(server.output_identity(), Some(first));
 }
+
+#[test]
+fn region_screenshot_captures_a_grabbing_layer_popup_without_dismissing_it() {
+    use crate::wayland::ScreenshotTarget;
+
+    let mut server = server();
+    let mut shell = Shell::new(&mut server);
+    let panel = shell.layer(
+        shell::Layer::Top,
+        (0, 2),
+        layer::Anchor::Top | layer::Anchor::Left | layer::Anchor::Right,
+        -1,
+        layer::KeyboardInteractivity::OnDemand,
+    );
+    let _image = panel.map(&mut shell, &mut server, (12, 2), 0xff00ff00);
+    let (_pointer, events) = pointer::bind(&mut shell.client, &mut server);
+    server.pointer_motion((10.5, 20.5).into(), InputTime::now());
+    server.pointer_button(272, ButtonState::Pressed, InputTime::now());
+    shell.client.sync(&mut server);
+    let serial = pointer::take(&events)
+        .into_iter()
+        .find_map(|event| match event {
+            pointer::Event::Button(272, wl_pointer::ButtonState::Pressed, serial) => Some(serial),
+            _ => None,
+        })
+        .unwrap();
+    let popup = map_popup(&mut shell, &mut server, &panel, None, serial);
+    server.pointer_button(272, ButtonState::Released, InputTime::now());
+    let surface = shell.client.server_surface(&server, &popup.surface).id();
+    let popup_id = server.state.popups[&surface].id().clone();
+    let origin = server.popup_location(&popup_id).unwrap().to_i32_round();
+    let region = Rectangle::new(origin, (4, 4).into());
+    let expected = ScreenshotTarget::Region(region);
+    let baseline = server.capture_screenshot_png(&expected).unwrap();
+
+    assert!(server.begin_screenshot_selection());
+    server.pointer_motion(origin.to_f64(), InputTime::now());
+    server.pointer_button(272, ButtonState::Pressed, InputTime::now());
+    let end = (origin + region.size.to_point()).to_f64();
+    server.pointer_motion(end, InputTime::now());
+    server.pointer_button(272, ButtonState::Released, InputTime::now());
+    shell.client.sync(&mut server);
+
+    assert!(!server.screenshot_active());
+    assert_eq!(server.take_screenshot_request(), Some(expected.clone()));
+    assert_eq!(focus(&server), Some(surface));
+    let captured = server.capture_screenshot_png(&expected).unwrap();
+    assert_eq!(captured.png, baseline.png);
+}
