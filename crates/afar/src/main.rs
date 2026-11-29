@@ -10,6 +10,7 @@ mod cursor;
 mod direct;
 mod global_shortcuts;
 mod launch;
+mod logging;
 mod policy;
 mod portal;
 mod screenshot;
@@ -60,22 +61,23 @@ struct Arguments {
 
 fn main() -> ExitCode {
     let arguments = Arguments::parse();
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("warn,afar=info,afar_core=info"),
-    )
-    .format_timestamp_millis()
-    .init();
-    let result = run(arguments);
-    match result {
+    let log_dir = (!arguments.check_config && !arguments.print_default_config)
+        .then(logging::default_log_dir)
+        .flatten();
+    let log_file = logging::init(log_dir);
+    let result = run(arguments, log_file.as_deref());
+    let code = match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             log::error!("{error}");
             ExitCode::FAILURE
         }
-    }
+    };
+    log::logger().flush();
+    code
 }
 
-fn run(arguments: Arguments) -> Result<()> {
+fn run(arguments: Arguments, log_file: Option<&std::path::Path>) -> Result<()> {
     if arguments.print_default_config {
         print!("{}", config::DEFAULT);
         return Ok(());
@@ -87,10 +89,11 @@ fn run(arguments: Arguments) -> Result<()> {
         return Ok(());
     }
     log::info!(
-        "Starting Afar pid={} executable={} config={} layout={:?} move_modifier={:?} resize_modifier={:?}",
+        "Starting Afar pid={} executable={} config={} log_file={} layout={:?} move_modifier={:?} resize_modifier={:?}",
         std::process::id(),
         std::env::current_exe()?.display(),
         selection.path.display(),
+        log_file.map_or_else(|| "disabled".to_owned(), |path| path.display().to_string()),
         settings.layout.selected,
         settings.pointer.move_modifier,
         settings.pointer.resize_modifier
