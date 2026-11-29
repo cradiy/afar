@@ -364,6 +364,7 @@ impl State {
                 super::AgentViewMode::Observe | super::AgentViewMode::Takeover
             )
         }) {
+            self.release_agent_takeover_buttons(InputTime::now());
             self.agent_spaces.clear_view();
         }
 
@@ -454,6 +455,7 @@ impl State {
 
         self.refresh_window_suspensions();
         self.refresh_pointer(InputTime::now());
+        self.release_agent_takeover_for_hidden_host();
         self.output_update = true;
         self.placement_update = true;
         true

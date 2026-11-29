@@ -1403,3 +1403,218 @@ fn agent_view_custom_viewport_layer_passthrough_and_host_window_lifecycle() {
     desktop.sync(&mut server);
     assert!(server.agent_view().is_none());
 }
+
+#[test]
+fn agent_view_native_chrome_render_and_click_share_work_area_at_fractional_scale() {
+    use super::layer::Shell;
+    use wayland_protocols_wlr::layer_shell::v1::client::{
+        zwlr_layer_shell_v1 as shell, zwlr_layer_surface_v1 as layer,
+    };
+    use crate::wayland::AgentViewMode;
+
+    let mut server = WaylandServer::new().unwrap();
+    let config = OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
+        size: (800, 600).into(),
+        scale: 1.5,
+        refresh_millihertz: 0,
+        location: (0, 0).into(),
+    };
+    server.publish_output(OutputDescription::nested(), config);
+    let output_id = server.output_identity().unwrap();
+
+    // Reserve unequal top (40px) and bottom (60px) zones so output bounds and work_area centers differ.
+    let mut shell = Shell::new(&mut server);
+    let top_bar = shell.layer(
+        shell::Layer::Top,
+        (800, 40),
+        layer::Anchor::Top | layer::Anchor::Left | layer::Anchor::Right,
+        40,
+        layer::KeyboardInteractivity::None,
+    );
+    let _top_buf = top_bar.map(&mut shell, &mut server, (800, 40), 0xff111111);
+    let dock = shell.layer(
+        shell::Layer::Top,
+        (400, 60),
+        layer::Anchor::Bottom,
+        60,
+        layer::KeyboardInteractivity::None,
+    );
+    let _dock_buf = dock.map(&mut shell, &mut server, (400, 60), 0xff111111);
+
+    let agent = server.create_agent_space_with_output("scaled", (640, 360).into(), 1.0);
+    server
+        .set_agent_view(Some(agent), AgentViewMode::Takeover, true)
+        .unwrap();
+
+    let render_layout = server
+        .state
+        .resolve_agent_view_layout(Some(config), true)
+        .unwrap();
+    let input_layout = server.state.resolve_agent_view_layout(None, true).unwrap();
+    assert_eq!(render_layout.frame_rect, input_layout.frame_rect);
+    assert_eq!(render_layout.content_rect, input_layout.content_rect);
+    assert_eq!(render_layout.close_button, input_layout.close_button);
+    assert_eq!(render_layout.mode_button, input_layout.mode_button);
+
+    let mut canvas = Canvas::new((800, 600), (0, 0), 1.5);
+    let (pixels, _, _) = canvas.render_on(&server, Some(&output_id));
+    let close_btn = input_layout.close_button.unwrap();
+    let cx = ((close_btn.loc.x + close_btn.size.w * 0.5) * 1.5).round() as usize;
+    let cy = ((close_btn.loc.y + close_btn.size.h * 0.5) * 1.5).round() as usize;
+    // Rendered frame has non-background pixels inside close_button at the exact 1.5x scaled coordinate.
+    assert_ne!(pixels[cy * 1200 + cx], 0xff000000);
+
+    // Clicking the exact rendered close button center detaches immediately.
+    let click = smithay::utils::Point::from((
+        close_btn.loc.x + close_btn.size.w * 0.5,
+        close_btn.loc.y + close_btn.size.h * 0.5,
+    ));
+    server.pointer_motion(click, InputTime::from_millis(10));
+    server.pointer_button(0x110, ButtonState::Pressed, InputTime::from_millis(11));
+    server.pointer_button(0x110, ButtonState::Released, InputTime::from_millis(12));
+    assert!(server.agent_view().is_none());
+}
+
+#[test]
+fn agent_view_minimized_host_window_releases_exclusive_takeover_and_allows_agent_input() {
+    use crate::wayland::{AgentViewMode, AgentViewOptions};
+
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            size: (800, 600).into(),
+            scale: 1.0,
+            refresh_millihertz: 0,
+            location: (0, 0).into(),
+        },
+    );
+    let agent = server.create_agent_space_with_output("min-host", (400, 300).into(), 1.0);
+
+    let mut desktop = TestClient::connect(&mut server);
+    let host = Native::new(&desktop);
+    let host_buf = solid(&desktop, (420, 340), 0xff222222);
+    host.map(&mut desktop, &mut server, &host_buf);
+    let host_id = host.id(&server, &desktop);
+    assert!(server.place_window(&host_id, (50, 50).into()));
+    assert!(server.set_keyboard_focus(Some(&host_id)));
+    desktop.sync(&mut server);
+
+    server
+        .set_agent_view_options(AgentViewOptions {
+            space: Some(agent),
+            mode: AgentViewMode::Takeover,
+            exclusive: true,
+            chrome: Some(false),
+            viewport: None,
+            host_window: Some(host_id.clone()),
+            host_connection: None,
+        })
+        .unwrap();
+    assert!(server.agent_space_input_blocked(agent));
+    assert!(server.agent_view_content_rect().is_some());
+
+    // Minimizing the host window clears content_rect, releases exclusive lock, and demotes to Observe.
+    assert!(server.set_window_minimized(&host_id, true));
+    assert!(server.agent_view_content_rect().is_none());
+    assert!(!server.agent_space_input_blocked(agent));
+    let view = server.agent_view().unwrap();
+    assert_eq!(view.mode, AgentViewMode::Observe);
+    assert!(!view.exclusive);
+    assert!(!server.agent_space_meta(agent).unwrap().exclusive);
+
+    // Restoring the host window makes Observe visible again without re-locking exclusive takeover.
+    assert!(server.set_window_minimized(&host_id, false));
+    assert!(server.agent_view_content_rect().is_some());
+    assert!(!server.agent_space_input_blocked(agent));
+    assert_eq!(server.agent_view().unwrap().mode, AgentViewMode::Observe);
+}
+
+#[test]
+fn agent_view_takeover_releases_held_buttons_on_switch_or_detach() {
+    use crate::wayland::AgentViewMode;
+
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            size: (640, 480).into(),
+            scale: 1.0,
+            refresh_millihertz: 0,
+            location: (0, 0).into(),
+        },
+    );
+    let space1 = server.create_agent_space_with_output("one", (320, 240).into(), 1.0);
+    let space2 = server.create_agent_space_with_output("two", (320, 240).into(), 1.0);
+    let dir = tempfile::tempdir().unwrap();
+    let sock1 = dir.path().join("one.sock");
+    let sock2 = dir.path().join("two.sock");
+    server.bind_agent_space_socket(space1, sock1.clone()).unwrap();
+    server.bind_agent_space_socket(space2, sock2.clone()).unwrap();
+
+    let mut client1 = connect_agent_socket(&mut server, &sock1);
+    let (_, ptr1) = pointer::bind(&mut client1, &mut server);
+    let win1 = Native::new(&client1);
+    let buf1 = solid(&client1, (320, 240), 0xff0000ff);
+    win1.map(&mut client1, &mut server, &buf1);
+    let id1 = win1.id(&server, &client1);
+    assert!(server.place_window(&id1, (0, 0).into()));
+    client1.sync(&mut server);
+    let _ = pointer::take(&ptr1);
+
+    let mut client2 = connect_agent_socket(&mut server, &sock2);
+    let (_, ptr2) = pointer::bind(&mut client2, &mut server);
+    let win2 = Native::new(&client2);
+    let buf2 = solid(&client2, (320, 240), 0xff00ff00);
+    win2.map(&mut client2, &mut server, &buf2);
+    let id2 = win2.id(&server, &client2);
+    assert!(server.place_window(&id2, (0, 0).into()));
+    client2.sync(&mut server);
+    let _ = pointer::take(&ptr2);
+
+    server
+        .set_agent_view(Some(space1), AgentViewMode::Takeover, true)
+        .unwrap();
+    let content = server.agent_view_content_rect().unwrap();
+    let inside = smithay::utils::Point::from((
+        content.x + content.width * 0.5,
+        content.y + content.height * 0.5,
+    ));
+    server.pointer_motion(inside, InputTime::from_millis(10));
+    server.pointer_button(0x110, ButtonState::Pressed, InputTime::from_millis(11));
+    client1.sync(&mut server);
+    assert!(
+        pointer::take(&ptr1)
+            .iter()
+            .any(|e| matches!(e, pointer::Event::Button(0x110, wayland_client::protocol::wl_pointer::ButtonState::Pressed, _)))
+    );
+
+    // Switching view to space2 while BTN_LEFT is held must synthesize Released for space1.
+    server
+        .set_agent_view(Some(space2), AgentViewMode::Takeover, true)
+        .unwrap();
+    client1.sync(&mut server);
+    client2.sync(&mut server);
+    assert!(
+        pointer::take(&ptr1)
+            .iter()
+            .any(|e| matches!(e, pointer::Event::Button(0x110, wayland_client::protocol::wl_pointer::ButtonState::Released, _)))
+    );
+    assert!(
+        !pointer::take(&ptr2)
+            .iter()
+            .any(|e| matches!(e, pointer::Event::Button(..)))
+    );
+
+    // Physical release now does not leak into space2.
+    server.pointer_button(0x110, ButtonState::Released, InputTime::from_millis(12));
+    client2.sync(&mut server);
+    assert!(
+        !pointer::take(&ptr2)
+            .iter()
+            .any(|e| matches!(e, pointer::Event::Button(..)))
+    );
+}

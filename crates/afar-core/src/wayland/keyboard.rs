@@ -403,6 +403,7 @@ impl State {
         let current_view = (!self.session_lock.active())
             .then_some(self.agent_spaces.view.as_ref())
             .flatten()
+            .filter(|_| self.resolve_agent_view_layout(None, false).is_some())
             .filter(|view| {
                 view.host_window.as_ref().is_none_or(|host| {
                     matches!(

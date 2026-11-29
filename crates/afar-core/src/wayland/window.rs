@@ -415,7 +415,14 @@ impl State {
             self.activation.forget_target(&owner);
             self.dismiss_root_popups(&owner.surface);
             self.agent_spaces.retire_window(space, &owner, &surf);
-            if self.agent_spaces.detach_if_host(&owner) {
+            if self
+                .agent_spaces
+                .view
+                .as_ref()
+                .is_some_and(|view| view.host_window.as_ref() == Some(&owner))
+            {
+                self.release_agent_takeover_buttons(smithay::backend::input::InputTime::now());
+                self.agent_spaces.clear_view();
                 self.output_update = true;
             }
         }

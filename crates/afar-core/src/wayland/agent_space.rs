@@ -1,6 +1,6 @@
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs, io,
     os::{fd::AsFd, unix::net::UnixStream},
     path::{Path, PathBuf},
@@ -182,7 +182,7 @@ pub(super) struct AgentSpaces {
     pub(super) view: Option<AgentView>,
     pub(super) view_revision: CommitCounter,
     pub(super) hovered_button: Option<AgentChromeButton>,
-    pub(super) takeover_pressed_buttons: HashSet<u32>,
+    pub(super) takeover_pressed_buttons: HashMap<u32, SpaceId>,
     preview_bg_id: Id,
     preview_border_id: Id,
     view_backdrop_id: Id,
@@ -204,7 +204,7 @@ impl AgentSpaces {
             view: None,
             view_revision: CommitCounter::default(),
             hovered_button: None,
-            takeover_pressed_buttons: HashSet::new(),
+            takeover_pressed_buttons: HashMap::new(),
             preview_bg_id: Id::new(),
             preview_border_id: Id::new(),
             view_backdrop_id: Id::new(),
@@ -222,18 +222,6 @@ impl AgentSpaces {
         self.hovered_button = None;
         self.takeover_pressed_buttons.clear();
         self.view_revision.increment();
-    }
-
-    pub(super) fn detach_if_host(&mut self, window: &WindowId) -> bool {
-        if self
-            .view
-            .as_ref()
-            .is_some_and(|view| view.host_window.as_ref() == Some(window))
-        {
-            self.clear_view();
-            return true;
-        }
-        false
     }
 
     pub(super) fn touch(&mut self, space: SpaceId) {
@@ -575,7 +563,11 @@ impl State {
 
         if let Some(host_id) = view.host_window.clone() {
             let win = self.window(&host_id)?;
-            if !win.mapped || win.is_minimized() || win.space != self.spaces.active() {
+            if !win.mapped
+                || win.is_minimized()
+                || self.tab_hidden(win)
+                || win.space != self.spaces.active()
+            {
                 return None;
             }
             if win.output.is_none() && !self.outputs.is_empty() {
@@ -677,17 +669,13 @@ impl State {
         }
         let output_identity = output_ref.map(|output| output.output.downgrade());
         let output_name = output_ref.map(|output| output.output.name());
-        let output_bounds = target
-            .or_else(|| output_ref.map(|output| output.configuration))
-            .map(|config| config.bounds())
+        let output_bounds = output_ref
+            .map(|output| output.configuration.bounds())
+            .or_else(|| target.map(|config| config.bounds()))
             .unwrap_or_else(|| Rectangle::new((0.0, 0.0).into(), agent_size));
-        let work_area = if target.is_none() {
-            output_ref
-                .map(|output| output.work_area.to_f64())
-                .unwrap_or(output_bounds)
-        } else {
-            output_bounds
-        };
+        let work_area = output_ref
+            .map(|output| output.work_area.to_f64())
+            .unwrap_or(output_bounds);
 
         if let Some(vp) = &view.viewport {
             let radius = vp.radius;
@@ -928,6 +916,55 @@ impl State {
             (location.y - layout.content_rect.loc.y) / layout.fit,
         ));
         Some((layout.view.space, runtime.configuration.clamp_input(raw)))
+    }
+
+    pub(super) fn release_agent_takeover_buttons(&mut self, time: InputTime) {
+        if self.agent_spaces.takeover_pressed_buttons.is_empty() {
+            return;
+        }
+        let held: Vec<_> = self.agent_spaces.takeover_pressed_buttons.drain().collect();
+        for (button, space) in held {
+            let Some(pointer) = self
+                .agent_spaces
+                .runtimes
+                .get(&space)
+                .map(|runtime| runtime.pointer.clone())
+            else {
+                continue;
+            };
+            pointer.button(
+                self,
+                &ButtonEvent {
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                    button,
+                    state: ButtonState::Released,
+                },
+            );
+            pointer.frame(self);
+            self.agent_spaces.note_input(space);
+        }
+    }
+
+    pub(super) fn release_agent_takeover_for_hidden_host(&mut self) {
+        let should_demote = self
+            .agent_spaces
+            .view
+            .as_ref()
+            .is_some_and(|view| view.mode == AgentViewMode::Takeover && view.host_window.is_some())
+            && self.resolve_agent_view_layout(None, false).is_none();
+        if !should_demote {
+            return;
+        }
+        self.release_agent_takeover_buttons(InputTime::now());
+        if let Some(view) = &mut self.agent_spaces.view {
+            view.mode = AgentViewMode::Observe;
+            view.exclusive = false;
+        }
+        self.agent_spaces.hovered_button = None;
+        self.agent_spaces.view_revision.increment();
+        self.refresh_pointer(InputTime::now());
+        self.output_update = true;
     }
 }
 
@@ -1229,20 +1266,19 @@ impl WaylandServer {
             }
         };
         if self.state.agent_spaces.view != next {
-            let takeover_toggled = self
-                .state
-                .agent_spaces
-                .view
-                .as_ref()
-                .is_some_and(|v| v.mode == AgentViewMode::Takeover)
+            let prev = self.state.agent_spaces.view.as_ref();
+            let takeover_toggled = prev.is_some_and(|v| v.mode == AgentViewMode::Takeover)
                 != next
                     .as_ref()
                     .is_some_and(|v| v.mode == AgentViewMode::Takeover);
-            if next
-                .as_ref()
-                .is_none_or(|v| v.mode != AgentViewMode::Takeover)
-            {
-                self.state.agent_spaces.takeover_pressed_buttons.clear();
+            let left_takeover_target = prev.is_some_and(|prev| {
+                prev.mode == AgentViewMode::Takeover
+                    && next
+                        .as_ref()
+                        .is_none_or(|n| n.mode != AgentViewMode::Takeover || n.space != prev.space)
+            });
+            if left_takeover_target {
+                self.state.release_agent_takeover_buttons(InputTime::now());
             }
             self.state.agent_spaces.hovered_button = None;
             self.state.agent_spaces.view = next;
@@ -1267,11 +1303,14 @@ impl WaylandServer {
     }
 
     pub fn agent_space_input_blocked(&self, space: SpaceId) -> bool {
-        self.state.agent_spaces.view.as_ref().is_some_and(|view| {
-            view.space == space
-                && view.mode == AgentViewMode::Takeover
-                && view.exclusive
-        })
+        self.state
+            .agent_spaces
+            .view
+            .as_ref()
+            .is_some_and(|view| {
+                view.space == space && view.mode == AgentViewMode::Takeover && view.exclusive
+            })
+            && self.state.resolve_agent_view_layout(None, false).is_some()
     }
 
     pub fn agent_space_meta(&self, space: SpaceId) -> Option<AgentSpaceMeta> {
@@ -1283,6 +1322,7 @@ impl WaylandServer {
             .view
             .as_ref()
             .filter(|view| view.space == space);
+        let takeover_visible = self.state.resolve_agent_view_layout(None, false).is_some();
         Some(AgentSpaceMeta {
             id: space,
             name: info.name,
@@ -1294,7 +1334,7 @@ impl WaylandServer {
             lifetime: runtime.lifetime,
             idle_timeout_secs: runtime.idle_timeout_secs,
             view_mode: active_view.map_or(AgentViewMode::Detached, |view| view.mode),
-            exclusive: active_view.is_some_and(|view| view.exclusive),
+            exclusive: active_view.is_some_and(|view| view.exclusive && takeover_visible),
         })
     }
 
@@ -1379,9 +1419,6 @@ impl WaylandServer {
         if !self.state.spaces.is_agent(space) {
             return false;
         }
-        let Some(mut runtime) = self.state.agent_spaces.runtimes.remove(&space) else {
-            return false;
-        };
         if self
             .state
             .agent_spaces
@@ -1389,9 +1426,13 @@ impl WaylandServer {
             .as_ref()
             .is_some_and(|view| view.space == space)
         {
+            self.state.release_agent_takeover_buttons(InputTime::now());
             self.state.agent_spaces.clear_view();
             self.state.output_update = true;
         }
+        let Some(mut runtime) = self.state.agent_spaces.runtimes.remove(&space) else {
+            return false;
+        };
         if self.active_space() == space
             && let Some(interactive) = self.state.spaces.first_interactive()
         {

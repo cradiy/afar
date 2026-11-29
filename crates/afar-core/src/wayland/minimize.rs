@@ -158,5 +158,6 @@ impl State {
         }
         self.output_update = true;
         self.placement_update = true;
+        self.release_agent_takeover_for_hidden_host();
     }
 }

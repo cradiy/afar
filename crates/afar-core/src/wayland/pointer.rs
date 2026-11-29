@@ -157,35 +157,36 @@ impl WaylandServer {
         if self.state.input_activity != InputActivity::Enabled || !self.state.pointer_present {
             return;
         }
-        if !self.session_locked()
-            && !self.state.screenshot.is_active()
-            && !self.state.pointer.is_grabbed()
-        {
+        if !self.session_locked() {
             if state == ButtonState::Released
-                && self.state.agent_spaces.takeover_pressed_buttons.remove(&button)
-                && let Some(view) = self.agent_view()
-                && view.mode == super::AgentViewMode::Takeover
+                && let Some(space) = self.state.agent_spaces.takeover_pressed_buttons.remove(&button)
             {
                 self.state.notify_activity();
-                self.agent_space_pointer_button(view.space, button, state, time);
-                return;
-            }
-            let location = self.state.pointer.current_location();
-            if state == ButtonState::Pressed
-                && button == 0x110
-                && self.handle_agent_view_click(location)
-            {
-                self.state.notify_activity();
-                return;
-            }
-            if state == ButtonState::Pressed
-                && let Some((space, mapped)) = self.state.agent_takeover_pointer_target(location, false)
-            {
-                self.state.agent_spaces.takeover_pressed_buttons.insert(button);
-                self.state.notify_activity();
-                self.agent_space_pointer_motion(space, mapped, time);
                 self.agent_space_pointer_button(space, button, state, time);
                 return;
+            }
+            if !self.state.screenshot.is_active() && !self.state.pointer.is_grabbed() {
+                let location = self.state.pointer.current_location();
+                if state == ButtonState::Pressed
+                    && button == 0x110
+                    && self.handle_agent_view_click(location)
+                {
+                    self.state.notify_activity();
+                    return;
+                }
+                if state == ButtonState::Pressed
+                    && let Some((space, mapped)) =
+                        self.state.agent_takeover_pointer_target(location, false)
+                {
+                    self.state
+                        .agent_spaces
+                        .takeover_pressed_buttons
+                        .insert(button, space);
+                    self.state.notify_activity();
+                    self.agent_space_pointer_motion(space, mapped, time);
+                    self.agent_space_pointer_button(space, button, state, time);
+                    return;
+                }
             }
         }
         if !self.state.virtual_pointers.button(button, state) {
