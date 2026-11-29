@@ -479,6 +479,7 @@ impl WaylandServer {
                 output,
                 geometry,
                 programs.as_ref(),
+                blur_programs.as_ref(),
             )?
         } else {
             Vec::new()

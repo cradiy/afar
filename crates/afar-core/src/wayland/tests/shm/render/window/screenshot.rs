@@ -126,10 +126,16 @@ fn interactive_region_selection_isolates_pointer_draws_cutout_overlay_and_captur
     client.sync(&mut server);
     pointer::take(&pointer_events);
 
-    // Idle screenshot mode dims the output compared to baseline.
+    // Idle screenshot mode dims the output compared to baseline and renders crosshair guides
+    // that follow cursor movement outside the central cursor gap.
     let (dimmed, changed, _) = canvas.render_on(&server, Some(&out));
     assert!(changed);
     assert_ne!(dimmed[85 * 240 + 100], 0xffffff00);
+    server.pointer_motion((90.0, 75.0).into(), smithay::backend::input::InputTime::now());
+    let (moved, moved_changed, _) = canvas.render_on(&server, Some(&out));
+    assert!(moved_changed);
+    assert_ne!(moved[75 * 240 + 120], moved[74 * 240 + 120]);
+    assert_ne!(moved[105 * 240 + 90], moved[105 * 240 + 89]);
 
     // Drag an 80x50 box from (60, 60) to (140, 110); client must receive zero pointer events.
     server.pointer_motion((60.0, 60.0).into(), smithay::backend::input::InputTime::now());
@@ -145,9 +151,15 @@ fn interactive_region_selection_isolates_pointer_draws_cutout_overlay_and_captur
         "screenshot grab must suppress client motion and press events"
     );
 
-    // Inside selected cutout stays crisp yellow; outside window region remains dimmed.
+    // Every pixel inside the cutout [60..140, 60..110] stays crisp yellow while outside draws
+    // the dual-contrast outline and corner brackets without overlapping the selection interior.
     let (during_drag, _, _) = canvas.render_on(&server, Some(&out));
-    assert_eq!(during_drag[85 * 240 + 100], 0xffffff00);
+    for y in 60..110 {
+        for x in 60..140 {
+            assert_eq!(during_drag[y * 240 + x], 0xffffff00);
+        }
+    }
+    assert_ne!(during_drag[59 * 240 + 100], during_drag[56 * 240 + 100]);
     assert_ne!(during_drag[55 * 240 + 45], 0xffffff00);
 
     server.pointer_button(
@@ -210,4 +222,41 @@ fn interactive_region_selection_isolates_pointer_draws_cutout_overlay_and_captur
     server.set_input_active(false);
     assert!(!server.screenshot_active());
     assert!(server.take_screenshot_request().is_none());
+}
+
+#[test]
+fn idle_screenshot_hud_renders_bottom_pill_and_hides_during_drag() {
+    let mut server = WaylandServer::new().unwrap();
+    assert!(server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            refresh_millihertz: 0,
+            size: (640, 360).into(),
+            scale: 1.0,
+            location: (0, 0).into(),
+        },
+    ));
+    let out = server.output_identity().unwrap();
+    let mut canvas = scene::Canvas::new((640, 360), (0, 0), 1.0);
+    let _ = canvas.render_on(&server, Some(&out));
+
+    server.pointer_motion((120.0, 120.0).into(), smithay::backend::input::InputTime::now());
+    assert!(server.begin_screenshot_selection());
+    let (idle, _, _) = canvas.render_on(&server, Some(&out));
+    // Bottom-center HUD pill sits around y = 360 - 34 - 38 = 288..326; compare against
+    // plain scrim pixel at (40, 305) away from cursor (120, 120) and HUD pill.
+    assert_ne!(idle[305 * 640 + 320], idle[305 * 640 + 40]);
+
+    server.pointer_motion((180.0, 140.0).into(), smithay::backend::input::InputTime::now());
+    server.pointer_button(
+        0x110,
+        smithay::backend::input::ButtonState::Pressed,
+        smithay::backend::input::InputTime::now(),
+    );
+    server.pointer_motion((280.0, 220.0).into(), smithay::backend::input::InputTime::now());
+    let (dragging, _, _) = canvas.render_on(&server, Some(&out));
+    // Once a selection region exists, the bottom HUD pill clears so the whole desktop
+    // near the bottom remains unobstructed for capturing.
+    assert_eq!(dragging[305 * 640 + 320], dragging[305 * 640 + 40]);
 }

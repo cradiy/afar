@@ -27,13 +27,18 @@ use crate::composition::{OutputCompositor, OutputGeometry};
 use super::{
     CursorImage, InputActivity, SceneElement, State, WaylandServer, WlSurface,
     appearance::AppearanceRenderer,
+    background::OverlayBlur,
     overlay::{self, Overlay, OverlayGeometry},
     text::LabelCache,
 };
 
 const DESKTOP_CLEAR: Color32F = Color32F::new(0.055, 0.06, 0.07, 1.0);
 const MAX_CAPTURE_DIMENSION: f64 = 16384.0;
-const HINT_TEXT: &str = "Drag to select  \u{2022}  Enter: Full screen  \u{2022}  Esc: Cancel";
+const HUD_SEGMENTS: [(&str, &str); 3] = [
+    ("Drag", "Select area"),
+    ("Enter", "Full screen"),
+    ("Esc", "Cancel"),
+];
 
 /// Target to capture as a PNG screenshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,11 +85,22 @@ pub(super) struct ScreenshotState {
     active: Option<ActiveSelection>,
     pending: Option<ScreenshotTarget>,
     scrim_ids: [Id; 4],
-    border_id: Id,
+    crosshair_ids: [Id; 4],
+    border_inner_id: Id,
+    border_outer_id: Id,
+    bracket_ids: [Id; 8],
     badge_bg_id: Id,
     badge_border_id: Id,
+    badge_shadow_id: Id,
+    badge_dot_id: Id,
+    badge_blur: OverlayBlur,
+    hud_key_bg_ids: [Id; 3],
+    hud_key_border_ids: [Id; 3],
+    hud_sep_ids: [Id; 2],
     revision: CommitCounter,
     badge_label: RefCell<LabelCache>,
+    hud_key_labels: RefCell<[LabelCache; 3]>,
+    hud_desc_labels: RefCell<[LabelCache; 3]>,
 }
 
 impl Default for ScreenshotState {
@@ -99,11 +115,22 @@ impl ScreenshotState {
             active: None,
             pending: None,
             scrim_ids: std::array::from_fn(|_| Id::new()),
-            border_id: Id::new(),
+            crosshair_ids: std::array::from_fn(|_| Id::new()),
+            border_inner_id: Id::new(),
+            border_outer_id: Id::new(),
+            bracket_ids: std::array::from_fn(|_| Id::new()),
             badge_bg_id: Id::new(),
             badge_border_id: Id::new(),
+            badge_shadow_id: Id::new(),
+            badge_dot_id: Id::new(),
+            badge_blur: OverlayBlur::default(),
+            hud_key_bg_ids: std::array::from_fn(|_| Id::new()),
+            hud_key_border_ids: std::array::from_fn(|_| Id::new()),
+            hud_sep_ids: std::array::from_fn(|_| Id::new()),
             revision: CommitCounter::default(),
             badge_label: RefCell::new(LabelCache::default()),
+            hud_key_labels: RefCell::new(std::array::from_fn(|_| LabelCache::default())),
+            hud_desc_labels: RefCell::new(std::array::from_fn(|_| LabelCache::default())),
         }
     }
 
@@ -134,13 +161,15 @@ impl PointerGrab<State> for ScreenshotGrab {
         _: Option<(WlSurface, Point<f64, Logical>)>,
         event: &MotionEvent,
     ) {
-        if let Some(active) = &mut data.screenshot.active {
+        if let Some(active) = &mut data.screenshot.active
+            && active.cursor != event.location
+        {
             active.cursor = event.location;
             if let Some((_, current)) = &mut active.drag {
                 *current = event.location;
-                data.screenshot.revision.increment();
-                data.output_update = true;
             }
+            data.screenshot.revision.increment();
+            data.output_update = true;
         }
         handle.motion(data, None, event);
     }
@@ -646,6 +675,7 @@ impl WaylandServer {
         output: Option<&WeakOutput>,
         geometry: OverlayGeometry,
         programs: Option<&R::Programs>,
+        blur: Option<&R::BlurPrograms>,
     ) -> Result<Vec<SceneElement<R>>, R::Error>
     where
         R: AppearanceRenderer,
@@ -667,11 +697,18 @@ impl WaylandServer {
         let ss = &self.state.screenshot;
         let overlay = Overlay {
             programs,
-            blur: None,
+            blur,
             output: geometry.output,
             revision: ss.revision,
         };
-        let scrim_color = overlay::color([0.0, 0.0, 0.0, 1.0], 0.42);
+        let scrim_color = overlay::color([0.025, 0.032, 0.055, 1.0], 0.48);
+        let panel_fill = if overlay.has_blur() {
+            overlay::PANEL_GLASS
+        } else {
+            overlay::PANEL
+        };
+        let panel_shadow = overlay::color([0.01, 0.012, 0.025, 1.0], 0.34);
+        let accent = overlay::accent_from(self.state.appearance);
         let mut elements = Vec::new();
 
         if let Some(sel) = active.region() {
@@ -688,14 +725,16 @@ impl WaylandServer {
                         24,
                         13.0,
                         geometry.scale,
-                        [242, 244, 250, 255],
+                        [244, 246, 252, 255],
                     ) {
                         let label_size = label.logical_size();
-                        let pad_x = 10.0;
-                        let pill_w = f64::from(label_size.w) + pad_x * 2.0;
-                        let pill_h = 26.0;
-                        let margin = 8.0;
-                        let pill_x = sel_f.loc.x.clamp(
+                        let pad_x = 12.0;
+                        let dot_size = 6.0;
+                        let dot_gap = 7.0;
+                        let pill_w = pad_x * 2.0 + dot_size + dot_gap + f64::from(label_size.w);
+                        let pill_h = 28.0;
+                        let margin = 10.0;
+                        let pill_x = (sel_f.loc.x + (sel_f.size.w - pill_w) * 0.5).clamp(
                             output_rect.loc.x + margin,
                             (output_rect.loc.x + output_rect.size.w - pill_w - margin)
                                 .max(output_rect.loc.x + margin),
@@ -716,9 +755,13 @@ impl WaylandServer {
                         };
                         let pill_rect =
                             Rectangle::new((pill_x, pill_y).into(), (pill_w, pill_h).into());
+                        let dot_rect = Rectangle::new(
+                            (pill_x + pad_x, pill_y + (pill_h - dot_size) * 0.5).into(),
+                            (dot_size, dot_size).into(),
+                        );
                         let label_rect = Rectangle::new(
                             (
-                                pill_x + pad_x,
+                                pill_x + pad_x + dot_size + dot_gap,
                                 pill_y + (pill_h - f64::from(label_size.h)) * 0.5,
                             )
                                 .into(),
@@ -726,27 +769,70 @@ impl WaylandServer {
                         );
                         let label_phys = geometry.shape(label_rect, 0).rect.loc;
                         elements.push(label.element(renderer, label_phys, 1.0)?);
-                        let pill_shape = geometry.shape(pill_rect, 8);
+                        elements.push(overlay.fill(
+                            &ss.badge_dot_id,
+                            geometry.shape(dot_rect, 3),
+                            overlay::color(accent, 0.98),
+                        ));
+                        let pill_shape = geometry.shape(pill_rect, 14);
                         elements.push(overlay.stroke(
                             &ss.badge_border_id,
                             pill_shape,
                             1.0,
                             overlay::color(overlay::OUTLINE, 1.0),
                         ));
+                        elements.push(overlay.fill(&ss.badge_bg_id, pill_shape, panel_fill));
+                        if let Some(blurred) = overlay.blur(&ss.badge_blur, pill_shape, 1.0) {
+                            elements.push(blurred);
+                        }
+                        let mut shadow_rect = pill_rect;
+                        shadow_rect.loc.y += 4.0;
                         elements.push(overlay.fill(
-                            &ss.badge_bg_id,
-                            pill_shape,
-                            overlay::color(overlay::PANEL, 0.94),
+                            &ss.badge_shadow_id,
+                            geometry.shape(shadow_rect, 14),
+                            panel_shadow,
                         ));
                     }
                 }
 
-                let border_color = overlay::color(overlay::accent_from(self.state.appearance), 0.96);
+                // Anchor accent corner brackets outside the selection interior so captured pixels
+                // and visible content remain unobstructed right up to the border.
+                let t = 2.5;
+                let arm = (sel_f.size.w.min(sel_f.size.h) * 0.4).clamp(6.0, 14.0);
+                let x0 = sel_f.loc.x;
+                let y0 = sel_f.loc.y;
+                let x1 = sel_f.loc.x + sel_f.size.w;
+                let y1 = sel_f.loc.y + sel_f.size.h;
+                let brackets = [
+                    Rectangle::new((x0 - t, y0 - t).into(), (arm + t, t).into()),
+                    Rectangle::new((x0 - t, y0 - t).into(), (t, arm + t).into()),
+                    Rectangle::new((x1 - arm, y0 - t).into(), (arm + t, t).into()),
+                    Rectangle::new((x1, y0 - t).into(), (t, arm + t).into()),
+                    Rectangle::new((x0 - t, y1).into(), (arm + t, t).into()),
+                    Rectangle::new((x0 - t, y1 - arm).into(), (t, arm + t).into()),
+                    Rectangle::new((x1 - arm, y1).into(), (arm + t, t).into()),
+                    Rectangle::new((x1, y1 - arm).into(), (t, arm + t).into()),
+                ];
+                let bracket_color = overlay::color(accent, 0.98);
+                for (id, rect) in ss.bracket_ids.iter().zip(brackets) {
+                    if let Some(visible) = intersect_rect_f64(rect, output_rect) {
+                        elements.push(overlay.fill(id, geometry.shape(visible, 1), bracket_color));
+                    }
+                }
+
+                // Ring::overlay strokes outward from its shape rect, so both hairlines stay strictly
+                // outside the selected cutout.
                 elements.push(overlay.stroke(
-                    &ss.border_id,
+                    &ss.border_inner_id,
                     geometry.shape(sel_f, 0),
-                    2.0,
-                    border_color,
+                    1.0,
+                    overlay::color([1.0, 1.0, 1.0, 1.0], 0.96),
+                ));
+                elements.push(overlay.stroke(
+                    &ss.border_outer_id,
+                    geometry.shape(expand_rect_f64(sel_f, 1.0), 0),
+                    1.0,
+                    overlay::color([0.02, 0.03, 0.06, 1.0], 0.72),
                 ));
 
                 for (slot, band) in scrim_cutout_bands(output_rect, vis).into_iter().enumerate() {
@@ -766,49 +852,183 @@ impl WaylandServer {
                 ));
             }
         } else {
-            let show_hint = self.state.active_output_identity().as_ref() == output;
-            if show_hint
+            let show_hud = self.state.active_output_identity().as_ref() == output
                 && output_rect.size.w >= 260.0
-                && output_rect.size.h >= 80.0
-                && let Some(label) = ss.badge_label.borrow_mut().render(
-                    HINT_TEXT,
-                    (output_rect.size.w - 48.0).min(460.0).floor() as i32,
-                    26,
-                    13.0,
-                    geometry.scale,
-                    [240, 242, 250, 255],
-                )
-            {
-                let label_size = label.logical_size();
-                let pad_x = 14.0;
-                let pill_w = f64::from(label_size.w) + pad_x * 2.0;
-                let pill_h = 30.0;
-                let pill_x = output_rect.loc.x + (output_rect.size.w - pill_w) * 0.5;
-                let pill_y = output_rect.loc.y + 24.0;
-                let pill_rect =
-                    Rectangle::new((pill_x, pill_y).into(), (pill_w, pill_h).into());
-                let label_rect = Rectangle::new(
-                    (
-                        pill_x + pad_x,
-                        pill_y + (pill_h - f64::from(label_size.h)) * 0.5,
-                    )
-                        .into(),
-                    label_size.to_f64(),
+                && output_rect.size.h >= 80.0;
+            if show_hud {
+                let mut key_caches = ss.hud_key_labels.borrow_mut();
+                let mut desc_caches = ss.hud_desc_labels.borrow_mut();
+                let [k0, k1, k2] = &mut *key_caches;
+                let [d0, d1, d2] = &mut *desc_caches;
+                let rendered = [
+                    (k0, d0, HUD_SEGMENTS[0]),
+                    (k1, d1, HUD_SEGMENTS[1]),
+                    (k2, d2, HUD_SEGMENTS[2]),
+                ]
+                .into_iter()
+                .map(|(kc, dc, (key, desc))| {
+                    let key_label =
+                        kc.render(key, 80, 20, 12.0, geometry.scale, [244, 246, 252, 255])?;
+                    let desc_label =
+                        dc.render(desc, 140, 22, 12.5, geometry.scale, [200, 207, 222, 255])?;
+                    Some((key_label, desc_label))
+                })
+                .collect::<Option<Vec<_>>>();
+
+                if let Some(rendered) = rendered {
+                    let pad_x = 14.0;
+                    let key_pad_x = 7.0;
+                    let key_h = 22.0;
+                    let key_desc_gap = 7.0;
+                    let group_gap = 12.0;
+                    let sep_w = 1.0;
+                    let sep_h = 14.0;
+                    let pill_h = 38.0;
+
+                    let content_w: f64 = rendered
+                        .iter()
+                        .map(|(key_label, desc_label)| {
+                            let kw = f64::from(key_label.logical_size().w) + key_pad_x * 2.0;
+                            let dw = f64::from(desc_label.logical_size().w);
+                            kw + key_desc_gap + dw
+                        })
+                        .sum::<f64>()
+                        + (group_gap * 2.0 + sep_w) * 2.0;
+                    let pill_w = pad_x * 2.0 + content_w;
+
+                    if pill_w <= output_rect.size.w - 24.0 {
+                        let pill_x = output_rect.loc.x + (output_rect.size.w - pill_w) * 0.5;
+                        let pill_y = output_rect.loc.y + output_rect.size.h - pill_h - 34.0;
+                        let pill_rect =
+                            Rectangle::new((pill_x, pill_y).into(), (pill_w, pill_h).into());
+
+                        let mut cursor_x = pill_x + pad_x;
+                        let mut keycap_rects = Vec::with_capacity(3);
+                        let mut sep_rects = Vec::with_capacity(2);
+                        let mut backdrop_deferred = Vec::with_capacity(8);
+
+                        for (index, (key_label, desc_label)) in rendered.into_iter().enumerate() {
+                            let ks = key_label.logical_size();
+                            let ds = desc_label.logical_size();
+                            let keycap_w = f64::from(ks.w) + key_pad_x * 2.0;
+                            let keycap_rect = Rectangle::new(
+                                (cursor_x, pill_y + (pill_h - key_h) * 0.5).into(),
+                                (keycap_w, key_h).into(),
+                            );
+                            let key_label_rect = Rectangle::new(
+                                (
+                                    cursor_x + key_pad_x,
+                                    pill_y + (pill_h - f64::from(ks.h)) * 0.5,
+                                )
+                                    .into(),
+                                ks.to_f64(),
+                            );
+                            let desc_x = cursor_x + keycap_w + key_desc_gap;
+                            let desc_label_rect = Rectangle::new(
+                                (desc_x, pill_y + (pill_h - f64::from(ds.h)) * 0.5).into(),
+                                ds.to_f64(),
+                            );
+
+                            elements.push(key_label.element(
+                                renderer,
+                                geometry.shape(key_label_rect, 0).rect.loc,
+                                1.0,
+                            )?);
+                            elements.push(desc_label.element(
+                                renderer,
+                                geometry.shape(desc_label_rect, 0).rect.loc,
+                                1.0,
+                            )?);
+                            keycap_rects.push(keycap_rect);
+
+                            cursor_x = desc_x + f64::from(ds.w);
+                            if index + 1 < HUD_SEGMENTS.len() {
+                                cursor_x += group_gap;
+                                sep_rects.push(Rectangle::new(
+                                    (cursor_x, pill_y + (pill_h - sep_h) * 0.5).into(),
+                                    (sep_w, sep_h).into(),
+                                ));
+                                cursor_x += sep_w + group_gap;
+                            }
+                        }
+
+                        let key_border = overlay::color([1.0, 1.0, 1.0, 1.0], 0.14);
+                        let key_fill = overlay::color(overlay::CARD, 0.92);
+                        for (index, rect) in keycap_rects.into_iter().enumerate() {
+                            let shape = geometry.shape(rect, 6);
+                            backdrop_deferred.push(overlay.stroke(
+                                &ss.hud_key_border_ids[index],
+                                shape,
+                                1.0,
+                                key_border,
+                            ));
+                            backdrop_deferred.push(overlay.fill(
+                                &ss.hud_key_bg_ids[index],
+                                shape,
+                                key_fill,
+                            ));
+                        }
+                        for (index, rect) in sep_rects.into_iter().enumerate() {
+                            backdrop_deferred.push(overlay.fill(
+                                &ss.hud_sep_ids[index],
+                                geometry.shape(rect, 0),
+                                key_border,
+                            ));
+                        }
+                        elements.extend(backdrop_deferred);
+
+                        let pill_shape = geometry.shape(pill_rect, 19);
+                        elements.push(overlay.stroke(
+                            &ss.badge_border_id,
+                            pill_shape,
+                            1.0,
+                            overlay::color(overlay::OUTLINE, 1.0),
+                        ));
+                        elements.push(overlay.fill(&ss.badge_bg_id, pill_shape, panel_fill));
+                        if let Some(blurred) = overlay.blur(&ss.badge_blur, pill_shape, 1.0) {
+                            elements.push(blurred);
+                        }
+                        let mut shadow_rect = pill_rect;
+                        shadow_rect.loc.y += 6.0;
+                        elements.push(overlay.fill(
+                            &ss.badge_shadow_id,
+                            geometry.shape(shadow_rect, 19),
+                            panel_shadow,
+                        ));
+                    }
+                }
+            }
+
+            if output_rect.contains(active.cursor) {
+                let cx = active.cursor.x.floor().clamp(
+                    output_rect.loc.x,
+                    (output_rect.loc.x + output_rect.size.w - 1.0).max(output_rect.loc.x),
                 );
-                let label_phys = geometry.shape(label_rect, 0).rect.loc;
-                elements.push(label.element(renderer, label_phys, 1.0)?);
-                let pill_shape = geometry.shape(pill_rect, 10);
-                elements.push(overlay.stroke(
-                    &ss.badge_border_id,
-                    pill_shape,
-                    1.0,
-                    overlay::color(overlay::OUTLINE, 1.0),
-                ));
-                elements.push(overlay.fill(
-                    &ss.badge_bg_id,
-                    pill_shape,
-                    overlay::color(overlay::PANEL, 0.94),
-                ));
+                let cy = active.cursor.y.floor().clamp(
+                    output_rect.loc.y,
+                    (output_rect.loc.y + output_rect.size.h - 1.0).max(output_rect.loc.y),
+                );
+                let gap = 10.0;
+                let guide_color = overlay::color([0.94, 0.96, 1.0, 1.0], 0.36);
+                let ox0 = output_rect.loc.x;
+                let oy0 = output_rect.loc.y;
+                let ox1 = output_rect.loc.x + output_rect.size.w;
+                let oy1 = output_rect.loc.y + output_rect.size.h;
+                let band = |x0: f64, y0: f64, x1: f64, y1: f64| {
+                    (x1 - x0 > 0.0 && y1 - y0 > 0.0)
+                        .then(|| Rectangle::new((x0, y0).into(), (x1 - x0, y1 - y0).into()))
+                };
+                let guides = [
+                    band(ox0, cy, (cx - gap).min(ox1), cy + 1.0),
+                    band((cx + gap + 1.0).max(ox0), cy, ox1, cy + 1.0),
+                    band(cx, oy0, cx + 1.0, (cy - gap).min(oy1)),
+                    band(cx, (cy + gap + 1.0).max(oy0), cx + 1.0, oy1),
+                ];
+                for (id, guide) in ss.crosshair_ids.iter().zip(guides) {
+                    if let Some(rect) = guide {
+                        elements.push(overlay.fill(id, geometry.shape(rect, 0), guide_color));
+                    }
+                }
             }
 
             elements.push(overlay.fill(
@@ -850,6 +1070,13 @@ fn rect_contained_in(inner: Rectangle<f64, Logical>, outer: Rectangle<f64, Logic
         && inner.loc.y >= outer.loc.y - EPS
         && inner.loc.x + inner.size.w <= outer.loc.x + outer.size.w + EPS
         && inner.loc.y + inner.size.h <= outer.loc.y + outer.size.h + EPS
+}
+
+fn expand_rect_f64(rect: Rectangle<f64, Logical>, margin: f64) -> Rectangle<f64, Logical> {
+    Rectangle::new(
+        (rect.loc.x - margin, rect.loc.y - margin).into(),
+        (rect.size.w + margin * 2.0, rect.size.h + margin * 2.0).into(),
+    )
 }
 
 fn intersect_rect_f64(
