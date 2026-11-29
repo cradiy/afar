@@ -260,3 +260,73 @@ fn idle_screenshot_hud_renders_bottom_pill_and_hides_during_drag() {
     // near the bottom remains unobstructed for capturing.
     assert_eq!(dragging[305 * 640 + 320], dragging[305 * 640 + 40]);
 }
+
+#[test]
+fn window_screenshot_captures_isolated_occluded_and_background_space_windows() {
+    let mut server = WaylandServer::new().unwrap();
+    assert!(server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            refresh_millihertz: 0,
+            size: (240, 180).into(),
+            scale: 1.0,
+            location: (0, 0).into(),
+        },
+    ));
+
+    let mut client = TestClient::connect(&mut server);
+    let bottom = Native::new(&client);
+    let top = Native::new(&client);
+    let hidden = Native::new(&client);
+    let red = solid_buffer(&client, 40, 30, 0xffff0000);
+    let green = solid_buffer(&client, 60, 50, 0xff00ff00);
+    let blue = solid_buffer(&client, 24, 16, 0xff0000ff);
+    bottom.map(&mut client, &mut server, &red);
+    top.map(&mut client, &mut server, &green);
+    hidden.map(&mut client, &mut server, &blue);
+
+    let bottom_id = bottom.id(&server, &client);
+    let top_id = top.id(&server, &client);
+    let hidden_id = hidden.id(&server, &client);
+    assert!(server.place_window(&bottom_id, (20, 20).into()));
+    assert!(server.place_window(&top_id, (10, 10).into()));
+    assert!(server.place_window(&hidden_id, (50, 50).into()));
+    server.activate_window(&top_id);
+
+    let space2 = server.ensure_interactive_space(2).unwrap();
+    assert!(server.move_window_to_space(&hidden_id, space2));
+
+    // Requesting a focused window capture queues ScreenshotTarget::Window(top_id).
+    assert!(server.request_window_screenshot(None));
+    assert_eq!(
+        server.take_screenshot_request(),
+        Some(ScreenshotTarget::Window(top_id))
+    );
+
+    // Capturing the occluded bottom window produces only red pixels (no green cover).
+    let captured_bottom = server
+        .capture_screenshot_png(&ScreenshotTarget::Window(bottom_id.clone()))
+        .unwrap();
+    assert_eq!((captured_bottom.width, captured_bottom.height), (40, 30));
+    let (w, h, bottom_pixels) = decode_png_rgba(&captured_bottom.png);
+    assert_eq!((w, h), (40, 30));
+    assert!(bottom_pixels.iter().all(|px| *px == [255, 0, 0, 255]));
+
+    // Capturing a window on an inactive workspace still renders its clean pixels.
+    let captured_hidden = server
+        .capture_screenshot_png(&ScreenshotTarget::Window(hidden_id))
+        .unwrap();
+    assert_eq!((captured_hidden.width, captured_hidden.height), (24, 16));
+    let (_, _, hidden_pixels) = decode_png_rgba(&captured_hidden.png);
+    assert!(hidden_pixels.iter().all(|px| *px == [0, 0, 255, 255]));
+
+    // Minimized windows are rejected cleanly.
+    assert!(server.set_window_minimized(&bottom_id, true));
+    assert!(!server.request_window_screenshot(Some(&bottom_id)));
+    assert!(
+        server
+            .capture_screenshot_png(&ScreenshotTarget::Window(bottom_id))
+            .is_err()
+    );
+}

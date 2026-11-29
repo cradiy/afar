@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 
 use crate::Failure;
 
-pub const ACTIONS: [&str; 30] = [
+pub const ACTIONS: [&str; 31] = [
     "app.spawn",
     "window.focus",
     "window.close",
@@ -34,6 +34,7 @@ pub const ACTIONS: [&str; 30] = [
     "layout.center_column",
     "screenshot",
     "screenshot.screen",
+    "screenshot.window",
     "session.quit",
 ];
 
@@ -203,6 +204,9 @@ pub enum Action {
     #[serde(rename = "screenshot.screen")]
     #[command(name = "screenshot.screen")]
     ScreenshotScreen {},
+    #[serde(rename = "screenshot.window")]
+    #[command(name = "screenshot.window")]
+    ScreenshotWindow {},
     #[serde(rename = "session.quit")]
     #[command(name = "session.quit")]
     SessionQuit {},

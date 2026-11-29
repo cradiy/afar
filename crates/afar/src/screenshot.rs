@@ -530,6 +530,52 @@ pub(crate) fn save_png(dir: &Path, png: &[u8]) -> io::Result<PathBuf> {
     save_png_with_stamp(dir, png, &timestamp_string())
 }
 
+pub(crate) fn save_captured_to_path(
+    captured: CapturedScreenshot,
+    explicit_path: Option<&Path>,
+) -> io::Result<SavedScreenshot> {
+    let bytes = captured.png.len();
+    let path = match explicit_path {
+        Some(path) => {
+            if !path.is_absolute() || path.as_os_str().is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Screenshot path must be a nonempty absolute path",
+                ));
+            }
+            let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).ok_or_else(
+                || io::Error::new(io::ErrorKind::InvalidInput, "Invalid screenshot target path"),
+            )?;
+            fs::create_dir_all(parent)?;
+            let seq = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let temp_path =
+                parent.join(format!(".screenshot-{}-{seq}.tmp", std::process::id()));
+            let mut temp_guard = TemporaryFile(None);
+            let mut temp = File::options()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)?;
+            temp_guard.0 = Some(temp_path.clone());
+            temp.write_all(&captured.png)?;
+            temp.flush()?;
+            drop(temp);
+            fs::rename(&temp_path, path)?;
+            temp_guard.0 = None;
+            path.to_path_buf()
+        }
+        None => {
+            let dir = screenshot_directory()?;
+            save_png(&dir, &captured.png)?
+        }
+    };
+    Ok(SavedScreenshot {
+        path,
+        width: captured.width,
+        height: captured.height,
+        bytes,
+    })
+}
+
 fn save_png_with_stamp(dir: &Path, png: &[u8], stamp: &str) -> io::Result<PathBuf> {
     fs::create_dir_all(dir)?;
     let seq = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);

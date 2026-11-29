@@ -49,6 +49,7 @@ pub(crate) enum Action {
     ToggleOverview,
     ScreenshotRegion,
     ScreenshotScreen,
+    ScreenshotWindow,
     ToggleInhibition,
     Quit,
 }
@@ -1490,6 +1491,7 @@ impl Reader<'_> {
             | "overview.toggle"
             | "screenshot"
             | "screenshot.screen"
+            | "screenshot.window"
             | "space.next"
             | "space.previous"
             | "shortcuts.toggle_inhibition"
@@ -1521,6 +1523,7 @@ impl Reader<'_> {
                     "overview.toggle" => Ok(Action::ToggleOverview),
                     "screenshot" => Ok(Action::ScreenshotRegion),
                     "screenshot.screen" => Ok(Action::ScreenshotScreen),
+                    "screenshot.window" => Ok(Action::ScreenshotWindow),
                     "space.next" => Ok(Action::StepSpace { previous: false }),
                     "space.previous" => Ok(Action::StepSpace { previous: true }),
                     "session.quit" => Ok(Action::Quit),

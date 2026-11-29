@@ -169,3 +169,69 @@ fn cli_executes_screenshot_commands_without_targets_or_extra_arguments() {
     worker.join().unwrap();
     assert_eq!(*seen.lock().unwrap(), ["screenshot", "screenshot.screen"]);
 }
+
+#[test]
+fn cli_executes_window_screenshot_with_optional_target_and_output_path() {
+    let runtime = tempfile::tempdir().unwrap();
+    let endpoint = Endpoint::bind(Some(runtime.path()), None).unwrap();
+    let path = endpoint.path().to_owned();
+    let (ready, receive) = mpsc::channel();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = seen.clone();
+    let worker = thread::spawn(move || {
+        let mut loop_ = EventLoop::<()>::try_new().unwrap();
+        let signal = loop_.get_signal();
+        let (stop, source) = make_ping().unwrap();
+        loop_
+            .handle()
+            .insert_source(source, move |_, _, _| signal.stop())
+            .unwrap();
+        loop_
+            .handle()
+            .insert_source(Source::new(endpoint).unwrap(), move |incoming, _, _| {
+                assert_eq!(incoming.request.method, "window.screenshot");
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::Value::Object(incoming.request.params));
+                incoming.responder.respond(Ok(json!({
+                    "window": "w3",
+                    "path": "/tmp/w3.png",
+                    "width": 320,
+                    "height": 200,
+                    "bytes": 128
+                })))
+            })
+            .unwrap();
+        ready.send(stop).unwrap();
+        loop_.run(None, &mut (), |_| {}).unwrap();
+    });
+    let stop = receive.recv().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_afar-ctl"))
+        .args([
+            "--socket",
+            path.to_str().unwrap(),
+            "window",
+            "screenshot",
+            "--target",
+            "w3",
+            "--output",
+            "/tmp/w3.png",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["window"], "w3");
+    assert_eq!(reply["path"], "/tmp/w3.png");
+    stop.ping();
+    worker.join().unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [json!({"target": "w3", "path": "/tmp/w3.png"})]
+    );
+}

@@ -571,6 +571,26 @@ impl Session {
                 self.pace_agent_spaces(server);
                 Ok(())
             }
+            Ok(crate::control::Response::WindowScreenshot(shot)) => {
+                let wayland = self.wayland.clone();
+                let mut wayland = wayland.as_source_mut();
+                let server = wayland.server_mut();
+                let target = afar_core::wayland::ScreenshotTarget::Window(shot.window);
+                let captured = if let Some(device) = self
+                    .device
+                    .as_ref()
+                    .filter(|device| device.state == DeviceState::Connected)
+                {
+                    let mut graphics = device.graphics.as_source_mut();
+                    server.capture_screenshot_png_gles(graphics.device_mut().renderer(), &target)
+                } else {
+                    server.capture_screenshot_png(&target)
+                };
+                let saved = captured.and_then(|png| {
+                    crate::screenshot::save_captured_to_path(png, shot.path.as_deref())
+                });
+                responder.respond(crate::control::window_screenshot_reply(&shot.handle, saved))
+            }
             Ok(crate::control::Response::Quit(value)) => {
                 let result = responder.respond(Ok(value));
                 self.close();
@@ -658,6 +678,9 @@ impl Session {
             }
             crate::control::Processed::AgentScreenshot(shot) => {
                 return Ok(crate::control::Response::AgentScreenshot(shot));
+            }
+            crate::control::Processed::WindowScreenshot(shot) => {
+                return Ok(crate::control::Response::WindowScreenshot(shot));
             }
             crate::control::Processed::Quit => {
                 return self

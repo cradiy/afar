@@ -9,7 +9,7 @@ use afar_control::{
     Source, Value, json,
 };
 use afar_core::wayland::{
-    AgentScreenshot, OperationOutcome, SpaceId, WaylandServer, Window, WindowMode,
+    AgentScreenshot, OperationOutcome, SpaceId, WaylandServer, Window, WindowId, WindowMode,
 };
 use calloop::{
     LoopHandle, RegistrationToken,
@@ -97,6 +97,7 @@ pub(crate) enum Processed {
         argv: std::sync::Arc<[String]>,
     },
     AgentScreenshot(AgentScreenshotRequest),
+    WindowScreenshot(WindowScreenshotRequest),
     Quit,
 }
 
@@ -104,6 +105,12 @@ pub(crate) struct AgentScreenshotRequest {
     pub space: SpaceId,
     pub path: PathBuf,
     pub advance_frame: bool,
+}
+
+pub(crate) struct WindowScreenshotRequest {
+    pub window: WindowId,
+    pub handle: String,
+    pub path: Option<PathBuf>,
 }
 
 pub(crate) enum Response {
@@ -114,6 +121,7 @@ pub(crate) enum Response {
         argv: std::sync::Arc<[String]>,
     },
     AgentScreenshot(AgentScreenshotRequest),
+    WindowScreenshot(WindowScreenshotRequest),
     Quit(Value),
 }
 
@@ -730,6 +738,11 @@ impl Observations {
             self.sync(server, policy, reload)
                 .map_err(|error| Failure::new("internal_error", error.to_string()))?;
             return Ok(Processed::OutputScale(set_output_scale(server, request)));
+        }
+        if request.method == "window.screenshot" {
+            self.sync(server, policy, reload)
+                .map_err(|error| Failure::new("internal_error", error.to_string()))?;
+            return window_screenshot_params(server, &request).map(Processed::WindowScreenshot);
         }
         let invocation = match request.method.as_str() {
             "state.get" | "events.subscribe" => {
@@ -1687,6 +1700,94 @@ pub(crate) fn agent_screenshot_reply(
         "width": shot.width,
         "height": shot.height,
         "bytes": shot.bytes,
+    }))
+}
+
+pub(crate) fn window_screenshot_params(
+    server: &WaylandServer,
+    request: &Request,
+) -> Result<WindowScreenshotRequest, Failure> {
+    let invalid = |msg: &str| Failure::new("invalid_params", msg);
+    for key in request.params.keys() {
+        if !matches!(key.as_str(), "target" | "path") {
+            return Err(invalid("Unknown parameter for window.screenshot"));
+        }
+    }
+    let target = match request.params.get("target") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) if raw == "focused" => None,
+        Some(Value::String(raw)) => Some(
+            parse_window_handle(raw)
+                .ok_or_else(|| invalid("Target must be focused or a canonical window handle"))?,
+        ),
+        Some(_) => {
+            return Err(invalid(
+                "Target must be focused or a canonical window handle",
+            ));
+        }
+    };
+    let path = match request.params.get("path") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw))
+            if !raw.is_empty() && !raw.contains('\0') && Path::new(raw).is_absolute() =>
+        {
+            Some(PathBuf::from(raw))
+        }
+        Some(_) => return Err(invalid("path must be a nonempty absolute path")),
+    };
+    if server.session_locked() {
+        return Err(Failure::new("locked", "Session is locked"));
+    }
+    let window = if let Some(mapping) = target {
+        server
+            .mapped_windows()
+            .find(|window| window.mapping_order() == Some(mapping))
+            .ok_or_else(|| Failure::new("stale_target", "Window handle is no longer mapped"))?
+    } else {
+        let id = server.keyboard_focus().ok_or_else(|| {
+            Failure::new("no_focused_window", "No managed window has keyboard focus")
+        })?;
+        server
+            .window(id)
+            .filter(|window| window.is_mapped())
+            .ok_or_else(|| Failure::new("stale_target", "Focused window is no longer mapped"))?
+    };
+    if window.is_minimized()
+        || window
+            .geometry()
+            .is_none_or(|geo| geo.size.w <= 0 || geo.size.h <= 0)
+    {
+        return Err(Failure::new(
+            "blocked_target",
+            "Window cannot be captured in its current state",
+        ));
+    }
+    Ok(WindowScreenshotRequest {
+        window: window.id().clone(),
+        handle: handle(window),
+        path,
+    })
+}
+
+pub(crate) fn window_screenshot_reply(
+    handle: &str,
+    result: io::Result<crate::screenshot::SavedScreenshot>,
+) -> Reply {
+    let saved = result.map_err(|error| {
+        let code = match error.kind() {
+            io::ErrorKind::NotFound => "stale_target",
+            io::ErrorKind::PermissionDenied => "locked",
+            io::ErrorKind::InvalidInput => "invalid_params",
+            _ => "internal_error",
+        };
+        Failure::new(code, format!("Window screenshot failed: {error}"))
+    })?;
+    Ok(json!({
+        "window": handle,
+        "path": saved.path.to_string_lossy(),
+        "width": saved.width,
+        "height": saved.height,
+        "bytes": saved.bytes,
     }))
 }
 

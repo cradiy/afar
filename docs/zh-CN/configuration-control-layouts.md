@@ -6,7 +6,7 @@
 
 本文档规范 Afar 的配置 Schema、本地 `afar-control` v1 协议、`afar-ctl` 命令行工具、内置布局策略，以及尚未实现的扩展提案。
 
-- **已实现**：KDL 2 配置与原子化热重载、`afar-control` v1 Unix Socket 契约与 `afar-ctl` CLI（包含运行时配置、输出配置与缩放、全局快捷键、Switcher/Shell 集成、30 个 `command.execute` 动作以及 Agent Space 控制），以及三套进程内内置布局策略（`scrolling`、`master-stack` 与 `floating`）。
+- **已实现**：KDL 2 配置与原子化热重载、`afar-control` v1 Unix Socket 契约与 `afar-ctl` CLI（包含运行时配置、输出配置与缩放、全局快捷键、Switcher/Shell 集成、31 个 `command.execute` 动作以及 Agent Space 控制），以及三套进程内内置布局策略（`scrolling`、`master-stack` 与 `floating`）。
 - **提案（尚未实现）**：基于 IPC 认证的会话解锁协议与与语言无关的进程外插件提供方。对应章节用于明确约束与需求，未经独立确认不构成对外部协议或运行时接口的授权。
 
 本规范遵循 [架构设计](architecture.md)、[工程约束](constraints.md) 与 [AGENTS.md](../../AGENTS.md) 中的所有权与审批准则。空间隔离与 Agent Space RPC 细节另见 [Agent 隔离工作空间](agent-spaces.md)。
@@ -111,7 +111,8 @@ layout {
 | `hello` | 返回协议版本号（`1`）、会话 ID、后端类型（`"nested"` \| `"direct"`）以及 `command.execute` 动作列表 |
 | `state.get` | 返回一致性桌面状态快照与单调修订号 |
 | `events.subscribe` | 返回初始快照，并持续推送有序 `desktop.changed` 事件批次 |
-| `command.execute` | 调用 30 个类型化桌面动作之一 |
+| `command.execute` | 调用 31 个类型化桌面动作之一 |
+| `window.screenshot` | 离屏捕获单个已映射窗口为 PNG（`{target?, path?}` → `{window, path, width, height, bytes}`） |
 | `config.check` | 校验当前会话选中 KDL 文件，不应用变更 |
 | `config.reload` | 重载当前选中 KDL 文件并返回 `applied`、`unchanged` 或 `deferred` |
 | `config.get` | 读取 `file` 或 `runtime` 来源的 KDL 文本（`{"source": "file"\|"runtime"}`） |
@@ -207,7 +208,7 @@ layout {
 
 每条窗口记录包含：`id`、`space`、`backend`（`"wayland"` | `"xwayland"`）、`x11_window_id`、`title`、`app_id`、`parent`、`output`、`minimized`、`minimized_requested`、`always_on_top`、`app_menu`、`geometry`、`mode`（`"normal"` | `"maximized"` | `"fullscreen"`）与 `pending`。
 
-`hello` 返回 `{protocol: 1, session, backend, actions}`，其中 `actions` 包含全部 30 个受支持的 `command.execute` 动作：
+`hello` 返回 `{protocol: 1, session, backend, actions}`，其中 `actions` 包含全部 31 个受支持的 `command.execute` 动作：
 
 | 动作 | `args` 参数 | 含义 |
 | --- | --- | --- |
@@ -240,6 +241,7 @@ layout {
 | `layout.center_column` | `{}` | 将当前分栏居中到视口 |
 | `screenshot` | `{}` | 未锁屏时进入交互式选区截屏模式（不接受 `target`） |
 | `screenshot.screen` | `{}` | 截取当前活动输出全屏，自动保存 PNG 并复制到剪贴板（不接受 `target`） |
+| `screenshot.window` | `{}` | 离屏截取目标窗口，自动保存 PNG 并复制到剪贴板 |
 | `session.quit` | `{}` | 未锁屏时请求合成器正常退出（不接受 `target`；锁屏时返回 `locked`） |
 
 #### 订阅事件与资源上限
@@ -248,7 +250,7 @@ layout {
 
 既定资源边界：最多 64 个并发连接、每连接最多 64 个未决请求；单条请求帧上限 64 KiB、响应/事件帧上限 1 MiB、慢订阅者输出缓冲上限 4 MiB；全局最多 8 个排队控制文件准备操作；单次轮询最多读/写 64 KiB 或接纳 8 个请求帧。
 
-`afar-ctl` 提供 `hello`、`state`、`watch`、`config check|reload|get|apply`、`output scale`、`shortcuts check|listen`、`command <ACTION>` 与 `agent <SUBCOMMAND>`，并与服务器错误、连接断开与参数错误使用一致的退出码策略（0 / 1 / 2 / Ctrl+C 130）。
+`afar-ctl` 提供 `hello`、`state`、`watch`、`config check|reload|get|apply`、`output scale`、`shortcuts check|listen`、`command <ACTION>`、`window screenshot` 与 `agent <SUBCOMMAND>`，并与服务器错误、连接断开与参数错误使用一致的退出码策略（0 / 1 / 2 / Ctrl+C 130）。
 
 ## 布局模型
 

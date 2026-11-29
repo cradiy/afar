@@ -44,9 +44,23 @@ enum Command {
         #[command(subcommand)]
         action: Action,
     },
+    Window {
+        #[command(subcommand)]
+        operation: WindowCommand,
+    },
     Agent {
         #[command(subcommand)]
         operation: AgentCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum WindowCommand {
+    Screenshot {
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        output: Option<PathBuf>,
     },
 }
 
@@ -339,6 +353,24 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             "{}",
             client.call("command.execute", Invocation { action, target }.params())?
         ),
+        Command::Window { operation } => match operation {
+            WindowCommand::Screenshot { target, output } => {
+                let mut params = serde_json::Map::new();
+                if let Some(target) = target {
+                    params.insert("target".into(), target.into());
+                }
+                if let Some(output) = output {
+                    params.insert(
+                        "path".into(),
+                        output.to_string_lossy().into_owned().into(),
+                    );
+                }
+                println!(
+                    "{}",
+                    client.call("window.screenshot", serde_json::Value::Object(params))?
+                );
+            }
+        },
         Command::Agent { operation } => run_agent(&mut client, operation)?,
     }
     Ok(())

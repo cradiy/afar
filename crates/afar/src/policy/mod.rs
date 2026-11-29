@@ -293,6 +293,26 @@ impl DesktopPolicy {
         changed
     }
 
+    pub(super) fn trigger_screenshot_window(
+        &mut self,
+        server: &mut WaylandServer,
+        target: Option<&WindowId>,
+    ) -> bool {
+        let mut changed = false;
+        if self.overview.is_active() {
+            changed |= self.overview.close(server, &self.shortcuts);
+        }
+        if self.switching.is_active() {
+            changed |= self.switching.cancel(server, &self.shortcuts);
+        }
+        if self.snap.picker_active() || self.snap.assist_active() {
+            changed |= self.snap.cancel_overlays(server, &self.shortcuts);
+        }
+        changed |= server.request_window_screenshot(target);
+        self.sync_screenshot(server);
+        changed
+    }
+
     pub fn set_keyboard_owner_busy(&mut self, busy: bool) {
         self.keyboard_owner_busy = busy;
     }
@@ -1083,6 +1103,12 @@ impl DesktopPolicy {
                 commands::Invocation::ScreenshotScreen => {
                     if !server.session_locked() {
                         changed |= self.trigger_screenshot_screen(server);
+                    }
+                    continue;
+                }
+                commands::Invocation::ScreenshotWindow => {
+                    if !server.session_locked() {
+                        changed |= self.trigger_screenshot_window(server, None);
                     }
                     continue;
                 }

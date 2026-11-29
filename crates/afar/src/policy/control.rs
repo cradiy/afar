@@ -208,6 +208,12 @@ impl DesktopPolicy {
         };
         let operation = match invocation.action {
             Action::SnapPicker => return self.request_snap_picker(server, &target),
+            Action::ScreenshotWindow {} => {
+                if !self.trigger_screenshot_window(server, Some(&target)) {
+                    return Err(failure(OperationError::BlockedTarget));
+                }
+                return Ok(OperationOutcome::Applied);
+            }
             Action::Spawn { .. }
             | Action::SpaceSwitch { .. }
             | Action::SpaceStep { .. }

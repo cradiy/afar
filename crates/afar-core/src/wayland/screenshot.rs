@@ -19,13 +19,17 @@ use smithay::{
         MotionEvent, PointerGrab, PointerInnerHandle, RelativeMotionEvent,
     },
     output::WeakOutput,
-    utils::{Buffer as BufferCoord, Logical, Physical, Point, Rectangle, SERIAL_COUNTER, Size, Transform},
+    reexports::wayland_server::Resource,
+    utils::{
+        Buffer as BufferCoord, Logical, Physical, Point, Rectangle, SERIAL_COUNTER, Scale, Size,
+        Transform,
+    },
 };
 
 use crate::composition::{OutputCompositor, OutputGeometry};
 
 use super::{
-    CursorImage, InputActivity, SceneElement, State, WaylandServer, WlSurface,
+    CursorImage, InputActivity, SceneElement, State, WaylandServer, WindowId, WlSurface,
     appearance::AppearanceRenderer,
     background::OverlayBlur,
     overlay::{self, Overlay, OverlayGeometry},
@@ -45,6 +49,7 @@ const HUD_SEGMENTS: [(&str, &str); 3] = [
 pub enum ScreenshotTarget {
     Output(WeakOutput),
     Region(Rectangle<i32, Logical>),
+    Window(WindowId),
 }
 
 struct CaptureGeometry {
@@ -52,6 +57,14 @@ struct CaptureGeometry {
     origin: Point<i32, Logical>,
     scale: f64,
     size: Size<i32, Physical>,
+}
+
+struct WindowCapturePlan {
+    surface: super::ObjectId,
+    scale: f64,
+    size: Size<i32, Physical>,
+    surface_location: Point<f64, Physical>,
+    titlebar_height: i32,
 }
 
 /// Encoded PNG screenshot and its physical pixel dimensions.
@@ -444,6 +457,33 @@ impl WaylandServer {
         true
     }
 
+    /// Queues an offscreen capture of `id` (or the focused window when `None`).
+    pub fn request_window_screenshot(&mut self, id: Option<&WindowId>) -> bool {
+        if self.session_locked() {
+            return false;
+        }
+        let Some(target) = id.cloned().or_else(|| self.keyboard_focus().cloned()) else {
+            return false;
+        };
+        let Some(window) = self.window(&target) else {
+            return false;
+        };
+        if !window.mapped
+            || window.is_minimized()
+            || !window.surface().is_alive()
+            || window
+                .geometry()
+                .is_none_or(|geo| geo.size.w <= 0 || geo.size.h <= 0)
+        {
+            return false;
+        }
+        if self.state.screenshot.is_active() {
+            self.cancel_screenshot_selection();
+        }
+        self.state.screenshot.pending = Some(ScreenshotTarget::Window(target));
+        true
+    }
+
     /// Consumes the next queued screenshot request.
     pub fn take_screenshot_request(&mut self) -> Option<ScreenshotTarget> {
         self.state.screenshot.pending.take()
@@ -489,63 +529,115 @@ impl WaylandServer {
             ));
         }
 
-        let capture = match target {
-            ScreenshotTarget::Output(identity) => {
-                let entry = self.state.outputs.get(identity).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::NotFound, "Target output is no longer active")
-                })?;
-                let config = entry.configuration;
-                let size = config.oriented_size();
-                if size.w <= 0 || size.h <= 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "Output has zero size",
-                    ));
+        let (capture_size, capture_scale, clear_color, elements) = match target {
+            ScreenshotTarget::Window(id) => {
+                let plan = self.resolve_window_capture(id)?;
+                plan.size
+                    .w
+                    .checked_mul(plan.size.h)
+                    .and_then(|pixels| pixels.checked_mul(4))
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "Screenshot dimensions overflow")
+                    })?;
+                let mut elements = Vec::new();
+                if plan.titlebar_height > 0 {
+                    let window = self.window(id).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::NotFound, "Target window is no longer mapped")
+                    })?;
+                    if let Some(titlebar) = self
+                        .state
+                        .window_titlebar_element(
+                            renderer,
+                            window,
+                            (0.0, 0.0).into(),
+                            Scale::from(1.0),
+                            Scale::from(plan.scale),
+                            1.0,
+                            self.state.appearance.corner_radius,
+                        )
+                        .map_err(io::Error::other)?
+                    {
+                        elements.push(SceneElement::Decoration(titlebar));
+                    }
                 }
-                CaptureGeometry {
-                    output: Some(identity.clone()),
-                    origin: config.location,
-                    scale: config.scale,
-                    size,
-                }
+                elements.extend(
+                    self.surface_tree_render_elements(
+                        &plan.surface,
+                        renderer,
+                        plan.surface_location,
+                        plan.scale.into(),
+                    )
+                    .map_err(io::Error::other)?
+                    .into_iter()
+                    .map(SceneElement::Surface),
+                );
+                (plan.size, plan.scale, Color32F::TRANSPARENT, elements)
             }
-            ScreenshotTarget::Region(rect) => self.resolve_region_capture(*rect)?,
+            ScreenshotTarget::Output(_) | ScreenshotTarget::Region(_) => {
+                let capture = match target {
+                    ScreenshotTarget::Output(identity) => {
+                        let entry = self.state.outputs.get(identity).ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::NotFound,
+                                "Target output is no longer active",
+                            )
+                        })?;
+                        let config = entry.configuration;
+                        let size = config.oriented_size();
+                        if size.w <= 0 || size.h <= 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "Output has zero size",
+                            ));
+                        }
+                        CaptureGeometry {
+                            output: Some(identity.clone()),
+                            origin: config.location,
+                            scale: config.scale,
+                            size,
+                        }
+                    }
+                    ScreenshotTarget::Region(rect) => self.resolve_region_capture(*rect)?,
+                    ScreenshotTarget::Window(_) => unreachable!(),
+                };
+
+                capture
+                    .size
+                    .w
+                    .checked_mul(capture.size.h)
+                    .and_then(|pixels| pixels.checked_mul(4))
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "Screenshot dimensions overflow")
+                    })?;
+
+                let paused_selection = self.state.screenshot.active.take();
+                let elements_result = self.scene_render_elements_with_cursor(
+                    renderer,
+                    capture.output.as_ref(),
+                    capture.origin,
+                    capture.scale.into(),
+                    false,
+                );
+                self.state.screenshot.active = paused_selection;
+                let elements = elements_result.map_err(io::Error::other)?;
+                (capture.size, capture.scale, DESKTOP_CLEAR, elements)
+            }
         };
 
-        capture
-            .size
-            .w
-            .checked_mul(capture.size.h)
-            .and_then(|pixels| pixels.checked_mul(4))
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "Screenshot dimensions overflow")
-            })?;
-
-        let paused_selection = self.state.screenshot.active.take();
-        let elements_result = self.scene_render_elements_with_cursor(
-            renderer,
-            capture.output.as_ref(),
-            capture.origin,
-            capture.scale.into(),
-            false,
-        );
-        self.state.screenshot.active = paused_selection;
-        let elements = elements_result.map_err(io::Error::other)?;
-
         let buffer_coord_size: Size<i32, BufferCoord> =
-            (capture.size.w, capture.size.h).into();
+            (capture_size.w, capture_size.h).into();
         let mut image = renderer
             .create_buffer(Fourcc::Argb8888, buffer_coord_size)
             .map_err(io::Error::other)?;
         let mut compositor = OutputCompositor::new(OutputGeometry {
-            size: capture.size,
-            scale: capture.scale.into(),
+            size: capture_size,
+            scale: capture_scale.into(),
             transform: Transform::Normal,
         });
         let rgba = {
             let mut target = renderer.bind(&mut image).map_err(io::Error::other)?;
             let rendered = compositor
-                .render(renderer, &mut target, 0, &elements, DESKTOP_CLEAR)
+                .render(renderer, &mut target, 0, &elements, clear_color)
                 .map_err(io::Error::other)?;
             rendered.sync.wait().map_err(io::Error::other)?;
             let mapping = renderer
@@ -569,8 +661,8 @@ impl WaylandServer {
             rgba
         };
 
-        let width = capture.size.w as u32;
-        let height = capture.size.h as u32;
+        let width = capture_size.w as u32;
+        let height = capture_size.h as u32;
         let mut encoded = Vec::new();
         {
             let mut encoder = png::Encoder::new(&mut encoded, width, height);
@@ -584,6 +676,71 @@ impl WaylandServer {
             png: encoded,
             width,
             height,
+        })
+    }
+
+    fn resolve_window_capture(&self, id: &WindowId) -> io::Result<WindowCapturePlan> {
+        let window = self.window(id).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "Target window is no longer mapped")
+        })?;
+        if !window.mapped || !window.surface().is_alive() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Target window is no longer mapped",
+            ));
+        }
+        if window.is_minimized() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Cannot capture a minimized window",
+            ));
+        }
+        let geometry = window.geometry().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "Target window has no committed buffer")
+        })?;
+        if geometry.size.w <= 0 || geometry.size.h <= 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Target window has zero size",
+            ));
+        }
+        let scale = self
+            .state
+            .window_output(window)
+            .map(|output| output.configuration.scale)
+            .or_else(|| {
+                self.state
+                    .agent_spaces
+                    .configuration(window.space)
+                    .map(|config| config.scale)
+            })
+            .unwrap_or(1.0);
+        let size = geometry
+            .size
+            .to_f64()
+            .to_physical(scale)
+            .to_i32_ceil::<i32>();
+        if size.w <= 0
+            || size.h <= 0
+            || f64::from(size.w) > MAX_CAPTURE_DIMENSION
+            || f64::from(size.h) > MAX_CAPTURE_DIMENSION
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Target window screenshot exceeds maximum supported dimensions",
+            ));
+        }
+        let surface_location = Point::<f64, Logical>::from((
+            -f64::from(geometry.loc.x),
+            f64::from(window.titlebar_height) - f64::from(geometry.loc.y),
+        ))
+        .to_physical(scale);
+        Ok(WindowCapturePlan {
+            surface: window.id.surface.clone(),
+            scale,
+            size,
+            surface_location,
+            titlebar_height: window.titlebar_height,
         })
     }
 

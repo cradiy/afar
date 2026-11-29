@@ -183,6 +183,7 @@ pub(super) enum Invocation {
     ToggleOverview,
     ScreenshotRegion,
     ScreenshotScreen,
+    ScreenshotWindow,
     ScreenshotConfirm,
     ScreenshotCancel,
     Overview(OverviewKey),
@@ -433,6 +434,17 @@ impl Shortcuts {
                             .push_back(Invocation::ScreenshotScreen);
                         return KeyboardAction::Consume;
                     }
+                    Some(Action::ScreenshotWindow)
+                        if mods.ctrl
+                            || mods.alt
+                            || mods.logo
+                            || symbol.modified_sym().key_char().is_none() =>
+                    {
+                        captured
+                            .borrow_mut()
+                            .push_back(Invocation::ScreenshotWindow);
+                        return KeyboardAction::Consume;
+                    }
                     _ => {}
                 }
                 let overview_key = match sym {
@@ -591,6 +603,7 @@ impl Shortcuts {
                 Action::ToggleOverview => Invocation::ToggleOverview,
                 Action::ScreenshotRegion => Invocation::ScreenshotRegion,
                 Action::ScreenshotScreen => Invocation::ScreenshotScreen,
+                Action::ScreenshotWindow => Invocation::ScreenshotWindow,
                 Action::ToggleInhibition => unreachable!(),
             };
             captured.borrow_mut().push_back(invocation);

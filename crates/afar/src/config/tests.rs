@@ -964,6 +964,13 @@ fn screenshot_actions_have_defaults_and_parse_custom_bindings() {
             allow_when_locked: false,
         })
     );
+    assert_eq!(
+        defaults.bindings.get(&Chord::parse("Alt+Print").unwrap()),
+        Some(&Binding {
+            action: Action::ScreenshotWindow,
+            allow_when_locked: false,
+        })
+    );
 
     let custom = Settings::parse(
         Path::new("screenshot.kdl"),
@@ -971,6 +978,7 @@ fn screenshot_actions_have_defaults_and_parse_custom_bindings() {
         bindings {
             bind "Super+Shift+S" { screenshot; }
             bind "Super+Print" { screenshot.screen; }
+            bind "Super+Alt+S" { screenshot.window; }
         }
         "#,
     )
@@ -988,6 +996,13 @@ fn screenshot_actions_have_defaults_and_parse_custom_bindings() {
             .get(&Chord::parse("Super+Print").unwrap())
             .map(|b| &b.action),
         Some(&Action::ScreenshotScreen)
+    );
+    assert_eq!(
+        custom
+            .bindings
+            .get(&Chord::parse("Super+Alt+S").unwrap())
+            .map(|b| &b.action),
+        Some(&Action::ScreenshotWindow)
     );
 
     for invalid in [

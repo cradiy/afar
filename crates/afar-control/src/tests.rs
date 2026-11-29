@@ -684,4 +684,25 @@ fn screenshot_contracts_reject_window_targets_and_unknown_args() {
             );
         }
     }
+
+    assert!(crate::ACTIONS.contains(&"screenshot.window"));
+    for value in [
+        json!({"action": "screenshot.window", "args": {}}),
+        json!({"action": "screenshot.window", "target": "focused", "args": {}}),
+        json!({"action": "screenshot.window", "target": "w3", "args": {}}),
+    ] {
+        let invocation = crate::Invocation::parse(value.as_object().unwrap().clone()).unwrap();
+        assert_eq!(invocation.params(), value);
+    }
+    assert_eq!(
+        crate::Invocation::parse(
+            json!({"action": "screenshot.window", "args": {"target": "w1"}})
+                .as_object()
+                .unwrap()
+                .clone()
+        )
+        .unwrap_err()
+        .code,
+        "invalid_params"
+    );
 }

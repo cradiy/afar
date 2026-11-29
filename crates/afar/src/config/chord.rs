@@ -56,6 +56,7 @@ fn normalize(symbol: u32) -> u32 {
     match symbol {
         65..=90 => symbol + 32,
         xkb::keysyms::KEY_ISO_Left_Tab => xkb::keysyms::KEY_Tab,
+        xkb::keysyms::KEY_Sys_Req => xkb::keysyms::KEY_Print,
         _ => symbol,
     }
 }

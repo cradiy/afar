@@ -70,6 +70,7 @@ bindings {
     bind "Super+O" { overview.toggle; }
     bind "Print" { screenshot; }
     bind "Ctrl+Print" { screenshot.screen; }
+    bind "Alt+Print" { screenshot.window; }
     bind "Super+Page_Down" { space.next; }
     bind "Super+Page_Up" { space.previous; }
     bind "Super+1" { space.switch 1; }
