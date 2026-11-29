@@ -179,6 +179,11 @@ impl MasterStack {
             return Err(OperationError::Unsupported.into());
         }
         if self.swap(server, layout, source, &target) {
+            server.animate_window_swap(
+                std::slice::from_ref(source),
+                std::slice::from_ref(&target),
+                swap_direction(direction),
+            );
             Ok(OperationOutcome::Applied)
         } else {
             Err(LayoutError::ConstraintConflict)

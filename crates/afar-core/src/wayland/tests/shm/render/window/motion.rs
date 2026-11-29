@@ -381,3 +381,107 @@ fn disabling_motion_finishes_pending_resize_without_losing_input_transform_or_re
     server.place_window(&id, (20, 10).into());
     assert!(server.advance_motion(Instant::now() + Duration::from_millis(20)));
 }
+
+#[test]
+fn animate_window_swap_raises_scales_and_arcs_on_screen_then_settles_and_respects_disabled_animations()
+{
+    let mut server = server();
+    let mut client = TestClient::connect(&mut server);
+    let left = Native::new(&client);
+    let right = Native::new(&client);
+    let left_buf = solid(&client, (40, 40), 0xffff0000);
+    let right_buf = solid(&client, (40, 40), 0xff0000ff);
+    left.map(&mut client, &mut server, &left_buf);
+    right.map(&mut client, &mut server, &right_buf);
+    let left_id = left.id(&server, &client);
+    let right_id = right.id(&server, &client);
+    assert!(server.place_window(&left_id, (40, 40).into()));
+    assert!(server.place_window(&right_id, (140, 40).into()));
+    server.enable_motion();
+
+    // Horizontal on-screen swap: moved window raises above displaced, swells, and arcs upward.
+    assert!(server.place_window(&left_id, (140, 40).into()));
+    assert!(server.place_window(&right_id, (40, 40).into()));
+    server.animate_window_swap(
+        std::slice::from_ref(&left_id),
+        std::slice::from_ref(&right_id),
+        (1, 0).into(),
+    );
+
+    let start = Instant::now();
+    assert!(server.advance_motion(start + Duration::from_millis(55)));
+    let moved_size = server.window(&left_id).unwrap().displayed_size().unwrap();
+    let displaced_size = server.window(&right_id).unwrap().displayed_size().unwrap();
+    let moved_loc = server.window(&left_id).unwrap().displayed_location().unwrap();
+    let displaced_loc = server
+        .window(&right_id)
+        .unwrap()
+        .displayed_location()
+        .unwrap();
+    assert!(
+        moved_size.w > 40.5,
+        "moved window should swell slightly above target size, got {}",
+        moved_size.w
+    );
+    assert!(
+        displaced_size.w < 39.0,
+        "displaced window should step back in scale, got {}",
+        displaced_size.w
+    );
+    let moved_center_y = moved_loc.y + moved_size.h * 0.5;
+    let displaced_center_y = displaced_loc.y + displaced_size.h * 0.5;
+    assert!(
+        moved_center_y < 60.0 - 5.0,
+        "moved window should arc upward from row center 60.0, got {moved_center_y}"
+    );
+    assert!(
+        displaced_center_y > 60.0 + 5.0,
+        "displaced window should arc downward from row center 60.0, got {displaced_center_y}"
+    );
+    // Moved window sits above displaced when rectangles cross near the midpoint (~93ms).
+    assert!(server.advance_motion(start + Duration::from_millis(93)));
+    let cross_loc = server.window(&left_id).unwrap().displayed_location().unwrap();
+    let cross_size = server.window(&left_id).unwrap().displayed_size().unwrap();
+    let overlap_point = smithay::utils::Point::from((
+        cross_loc.x + cross_size.w * 0.5,
+        60.0,
+    ));
+    assert_eq!(server.window_under(overlap_point).unwrap().window, left_id);
+
+    assert!(!server.advance_motion(start + Duration::from_secs(2)));
+    assert_eq!(
+        server.window(&left_id).unwrap().displayed_size().unwrap(),
+        (40., 40.).into()
+    );
+    assert_eq!(
+        server.window(&left_id).unwrap().displayed_location().unwrap(),
+        (140., 40.).into()
+    );
+    assert_eq!(
+        server
+            .window(&right_id)
+            .unwrap()
+            .displayed_location()
+            .unwrap(),
+        (40., 40.).into()
+    );
+
+    // Disabled animations leave swaps as immediate snaps with no motion left pending.
+    server.set_animations(Animations::new(false, 1.).unwrap());
+    assert!(server.place_window(&left_id, (40, 40).into()));
+    assert!(server.place_window(&right_id, (140, 40).into()));
+    server.animate_window_swap(
+        std::slice::from_ref(&left_id),
+        std::slice::from_ref(&right_id),
+        (-1, 0).into(),
+    );
+    assert_eq!(
+        server.window(&left_id).unwrap().displayed_size().unwrap(),
+        (40., 40.).into()
+    );
+    assert_eq!(
+        server.window(&left_id).unwrap().displayed_location().unwrap(),
+        (40., 40.).into()
+    );
+    assert!(!server.advance_motion(Instant::now() + Duration::from_millis(55)));
+}

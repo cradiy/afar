@@ -261,3 +261,94 @@ fn preset_ratios_survive_output_changes_and_reload_only_changes_future_cycles() 
         policy.reconcile_windows(&mut server, true);
     }
 }
+
+#[test]
+fn super_shift_h_l_animates_both_visible_and_viewport_following_scrolling_swaps() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, unpadded_settings()).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (496, 600));
+    let b = client.window(&mut server, (496, 600));
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&a, &b]);
+    server.enable_motion();
+
+    // Visible half-width column swap: moved window elevates and arcs above displaced neighbor.
+    assert_eq!(slot(&server, &a).loc.x, 0);
+    assert_eq!(slot(&server, &b).loc.x, 504);
+    policy
+        .request_layout(
+            &mut server,
+            &a.id,
+            crate::policy::layout::LayoutOperation::Move(commands::Direction::Right),
+        )
+        .unwrap();
+    let start = Instant::now();
+    assert!(server.advance_motion(start + Duration::from_millis(55)));
+    let a_size = server.window(&a.id).unwrap().displayed_size().unwrap();
+    let b_size = server.window(&b.id).unwrap().displayed_size().unwrap();
+    let a_loc = server.window(&a.id).unwrap().displayed_location().unwrap();
+    let b_loc = server.window(&b.id).unwrap().displayed_location().unwrap();
+    assert!(a_size.w > 496.0);
+    assert!(b_size.w < 496.0);
+    assert!(a_loc.y + a_size.h * 0.5 < 300.0 - 5.0);
+    assert!(b_loc.y + b_size.h * 0.5 > 300.0 + 5.0);
+    assert!(!server.advance_motion(start + Duration::from_secs(2)));
+
+    // Make both columns full-width so Scrolling keeps the active column at x = 0 across swaps.
+    policy
+        .request_layout(
+            &mut server,
+            &a.id,
+            crate::policy::layout::LayoutOperation::ToggleFullWidth,
+        )
+        .unwrap();
+    policy
+        .request_layout(
+            &mut server,
+            &b.id,
+            crate::policy::layout::LayoutOperation::ToggleFullWidth,
+        )
+        .unwrap();
+    settle(&mut client, &mut server, &[&a, &b]);
+    assert!(server.set_keyboard_focus(Some(&a.id)));
+    policy.reconcile_windows(&mut server, true);
+    assert!(!server.advance_motion(Instant::now() + Duration::from_secs(2)));
+    assert_eq!(slot(&server, &a).loc, (0, 0).into());
+    assert_eq!(slot(&server, &a).size, (1000, 600).into());
+
+    // Viewport-following full-width swap left: moved `a` stays logically at (0, 0) but pulls back
+    // rightward (+x) and shrinks briefly to expose `b` crossing behind.
+    policy
+        .request_layout(
+            &mut server,
+            &a.id,
+            crate::policy::layout::LayoutOperation::Move(commands::Direction::Left),
+        )
+        .unwrap();
+    assert_eq!(slot(&server, &a).loc, (0, 0).into());
+    let follow_start = Instant::now();
+    assert!(server.advance_motion(follow_start + Duration::from_millis(55)));
+    let follow_size = server.window(&a.id).unwrap().displayed_size().unwrap();
+    let follow_loc = server.window(&a.id).unwrap().displayed_location().unwrap();
+    assert!(
+        follow_size.w < 970.0,
+        "full-width viewport-following swap should pull back in scale, got {}",
+        follow_size.w
+    );
+    assert!(
+        follow_loc.x > 40.0,
+        "left swap with following viewport should kick rightward to expose left edge, got {}",
+        follow_loc.x
+    );
+    assert!(!server.advance_motion(follow_start + Duration::from_secs(2)));
+    assert_eq!(
+        server.window(&a.id).unwrap().displayed_location().unwrap(),
+        (0., 0.).into()
+    );
+    assert_eq!(
+        server.window(&a.id).unwrap().displayed_size().unwrap(),
+        (1000., 600.).into()
+    );
+}

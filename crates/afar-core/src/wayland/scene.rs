@@ -270,14 +270,17 @@ impl Window {
     pub fn displayed_location(&self) -> Option<Point<f64, Logical>> {
         self.location.map(|location| {
             let target = location.to_f64() + self.motion_offset();
-            self.visual.opening.as_ref().map_or(target, |opening| {
-                opening
-                    .geometry(Rectangle::new(
-                        target,
-                        self.layout_displayed_size().unwrap(),
-                    ))
-                    .loc
-            })
+            let base_size = self.layout_displayed_size().unwrap();
+            let rect = self.visual.opening.as_ref().map_or_else(
+                || Rectangle::new(target, base_size),
+                |opening| opening.geometry(Rectangle::new(target, base_size)),
+            );
+            let scale_delta = (1.0 + self.swap_scale_offset()).max(0.1) - 1.0;
+            let arc = self.swap_arc_offset();
+            Point::from((
+                rect.loc.x - rect.size.w * scale_delta * 0.5 + arc.x,
+                rect.loc.y - rect.size.h * scale_delta * 0.5 + arc.y,
+            ))
         })
     }
 

@@ -2,7 +2,7 @@ use afar_core::wayland::{
     LayoutError, LayoutView, OperationError, OperationOutcome, WaylandServer, Window, WindowId,
     WindowMapping, WindowMode, WindowPlacement,
 };
-use smithay::utils::{Logical, Rectangle};
+use smithay::utils::{Logical, Point, Rectangle};
 
 use crate::{
     commands::Direction,
@@ -11,6 +11,16 @@ use crate::{
 
 mod master_stack;
 mod scrolling;
+
+fn swap_direction(direction: Direction) -> Point<i32, Logical> {
+    match direction {
+        Direction::Left => (-1, 0),
+        Direction::Right => (1, 0),
+        Direction::Up => (0, -1),
+        Direction::Down => (0, 1),
+    }
+    .into()
+}
 
 impl Layout {
     pub(super) fn area(

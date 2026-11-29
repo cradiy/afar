@@ -5,7 +5,7 @@ use smithay::{
     utils::{Logical, Point, Rectangle, Scale, Size},
 };
 
-use super::{Resource, State, WaylandServer, Window, WlSurface};
+use super::{Resource, State, WaylandServer, Window, WindowId, WlSurface};
 
 /// Visual transition style used for Dock launch, minimize, and restore animations.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +64,45 @@ impl Default for Animations {
     }
 }
 
+/// Visual elevation, scale, and separation arc applied during a tiled swap.
+#[derive(Debug, Clone, Copy)]
+struct SwapEffect {
+    arc_offset: Point<f64, Logical>,
+    arc_velocity: Point<f64, Logical>,
+    scale_offset: f64,
+    scale_velocity: f64,
+    omega: f64,
+}
+
+impl SwapEffect {
+    fn retarget(
+        current: Option<Self>,
+        arc_peak: Point<f64, Logical>,
+        scale_peak: f64,
+        omega: f64,
+        speed: f64,
+    ) -> Self {
+        let gain = omega * speed * std::f64::consts::E;
+        let arc_velocity = Point::from((arc_peak.x * gain, arc_peak.y * gain));
+        let scale_velocity = scale_peak * gain;
+        match current {
+            Some(mut existing) => {
+                existing.arc_velocity = arc_velocity;
+                existing.scale_velocity = scale_velocity;
+                existing.omega = omega;
+                existing
+            }
+            None => Self {
+                arc_offset: (0., 0.).into(),
+                arc_velocity,
+                scale_offset: 0.,
+                scale_velocity,
+                omega,
+            },
+        }
+    }
+}
+
 /// Displacement from accepted placement, sampled once for the composed frame.
 #[derive(Debug)]
 pub(super) struct Motion {
@@ -74,6 +113,7 @@ pub(super) struct Motion {
     speed: f64,
     held: bool,
     extent: Option<Extent>,
+    swap: Option<SwapEffect>,
 }
 
 #[derive(Debug)]
@@ -95,6 +135,7 @@ impl Motion {
             speed,
             held: false,
             extent: None,
+            swap: None,
         }
     }
 
@@ -140,7 +181,7 @@ impl Motion {
         self.sampled = now;
         // Analytic critically damped spring: independent of frame rate and
         // stable after stalls, without integration substeps or catch-up work.
-        let omega = 32. * self.speed;
+        let omega = self.swap.as_ref().map_or(32. * self.speed, |swap| swap.omega * self.speed);
         let decay = (-omega * dt).exp();
         let step = |offset: f64, velocity: f64| {
             let c = velocity + omega * offset;
@@ -154,6 +195,13 @@ impl Motion {
         if let Some(extent) = &mut self.extent {
             (extent.offset.x, extent.velocity.x) = step(extent.offset.x, extent.velocity.x);
             (extent.offset.y, extent.velocity.y) = step(extent.offset.y, extent.velocity.y);
+        }
+        if let Some(swap) = &mut self.swap {
+            (swap.arc_offset.x, swap.arc_velocity.x) =
+                step(swap.arc_offset.x, swap.arc_velocity.x);
+            (swap.arc_offset.y, swap.arc_velocity.y) =
+                step(swap.arc_offset.y, swap.arc_velocity.y);
+            (swap.scale_offset, swap.scale_velocity) = step(swap.scale_offset, swap.scale_velocity);
         }
     }
 
@@ -173,25 +221,60 @@ impl Motion {
             }
             active
         });
-        position || size
+        let swap = self.swap.as_ref().is_some_and(|swap| {
+            swap.arc_offset.x.abs().max(swap.arc_offset.y.abs()) >= 0.05
+                || swap.arc_velocity.x.abs().max(swap.arc_velocity.y.abs()) >= 0.5
+                || swap.scale_offset.abs() >= 0.0005
+                || swap.scale_velocity.abs() >= 0.005
+        });
+        if !swap {
+            self.swap = None;
+        }
+        position || size || swap
     }
 }
 
+#[derive(PartialEq)]
+struct MotionGeometry {
+    offset: Point<f64, Logical>,
+    extent: Option<Size<f64, Logical>>,
+    opening: f64,
+    swap_arc: Point<f64, Logical>,
+    swap_scale: f64,
+}
+
 impl Window {
-    fn motion_geometry(&self) -> (Point<f64, Logical>, Option<Size<f64, Logical>>, f64) {
+    pub(super) fn swap_arc_offset(&self) -> Point<f64, Logical> {
+        self.motion
+            .as_ref()
+            .and_then(|motion| motion.swap.as_ref())
+            .map_or((0., 0.).into(), |swap| swap.arc_offset)
+    }
+
+    pub(super) fn swap_scale_offset(&self) -> f64 {
+        self.motion
+            .as_ref()
+            .and_then(|motion| motion.swap.as_ref())
+            .map_or(0., |swap| swap.scale_offset)
+    }
+
+    fn motion_geometry(&self) -> MotionGeometry {
         let extent = self
             .motion
             .as_ref()
             .and_then(|motion| motion.extent.as_ref())
             .map(|_| self.layout_displayed_size().unwrap());
-        (
-            self.motion_offset(),
+        MotionGeometry {
+            offset: self.motion_offset(),
             extent,
-            self.visual
+            opening: self
+                .visual
                 .opening
                 .as_ref()
                 .map_or(0., |opening| opening.fade.rendered),
-        )
+            swap_arc: self.swap_arc_offset(),
+            swap_scale: self.swap_scale_offset(),
+        }
     }
 
     pub(super) fn motion_offset(&self) -> Point<f64, Logical> {
@@ -220,8 +303,32 @@ impl Window {
             speed,
             held: false,
             extent: None,
+            swap: None,
         });
         motion.retarget(delta, now);
+    }
+
+    pub(super) fn apply_swap(
+        &mut self,
+        arc_peak: Point<f64, Logical>,
+        scale_peak: f64,
+        kick_peak: Point<f64, Logical>,
+        omega: f64,
+        now: Instant,
+        speed: f64,
+    ) {
+        let motion = self.motion.get_or_insert_with(|| Motion::new(now, speed));
+        motion.integrate(now);
+        let gain = omega * motion.speed * std::f64::consts::E;
+        motion.velocity.x += kick_peak.x * gain;
+        motion.velocity.y += kick_peak.y * gain;
+        motion.swap = Some(SwapEffect::retarget(
+            motion.swap,
+            arc_peak,
+            scale_peak,
+            omega,
+            motion.speed,
+        ));
     }
 
     /// Size of the sampled scene, independent of configure acknowledgement.
@@ -230,9 +337,11 @@ impl Window {
             let loc = self
                 .location
                 .map_or((0., 0.).into(), |l| l.to_f64() + self.motion_offset());
-            self.visual.opening.as_ref().map_or(size, |opening| {
+            let size = self.visual.opening.as_ref().map_or(size, |opening| {
                 opening.geometry(Rectangle::new(loc, size)).size
-            })
+            });
+            let scale = (1.0 + self.swap_scale_offset()).max(0.1);
+            (size.w * scale, size.h * scale).into()
         })
     }
 
@@ -292,7 +401,7 @@ impl Window {
         if self
             .motion
             .as_ref()
-            .is_none_or(|motion| motion.extent.is_none())
+            .is_none_or(|motion| motion.extent.is_none() && motion.swap.is_none())
             && self.visual.opening.is_none()
         {
             return 1.0.into();
@@ -370,6 +479,7 @@ impl Window {
         motion.offset = (0., 0.).into();
         motion.rendered = (0., 0.).into();
         motion.velocity = (0., 0.).into();
+        motion.swap = None;
         if let Some(extent) = &mut motion.extent {
             extent.offset = (0., 0.).into();
             extent.rendered = (0., 0.).into();
@@ -627,6 +737,98 @@ impl State {
     }
 }
 
+impl WaylandServer {
+    /// Animate a tiled window swap with elevation, scale separation, and directional feedback.
+    pub fn animate_window_swap(
+        &mut self,
+        moved: &[WindowId],
+        displaced: &[WindowId],
+        direction: Point<i32, Logical>,
+    ) {
+        if !self.state.animate_placements() || direction == (0, 0).into() {
+            return;
+        }
+        let now = Instant::now();
+        let speed = self.state.animations.speed();
+        let horizontal = direction.x.abs() >= direction.y.abs();
+        let eligible = |window: &Window| {
+            window.location.is_some()
+                && !window.is_minimized()
+                && window.mode() == super::WindowMode::Normal
+                && !window
+                    .x11()
+                    .is_some_and(|surface| surface.is_override_redirect())
+        };
+
+        let mut moved_on_screen = false;
+        let mut eligible_moved = Vec::with_capacity(moved.len());
+        for id in moved {
+            if let Some(window) = self.state.windows.get(&id.surface)
+                && eligible(window)
+            {
+                if window.motion.as_ref().is_some_and(|motion| {
+                    motion.rendered.x.abs().max(motion.rendered.y.abs()) >= 8.0
+                }) {
+                    moved_on_screen = true;
+                }
+                eligible_moved.push(id.clone());
+            }
+        }
+        if eligible_moved.is_empty() {
+            return;
+        }
+
+        let mut raised = false;
+        for id in &eligible_moved {
+            raised |= self.state.raise_window_branch(&id.surface);
+        }
+
+        let (moved_arc, displaced_arc, moved_scale, displaced_scale, kick, omega) =
+            if moved_on_screen {
+                let arc = if horizontal { (0., -18.) } else { (16., 0.) };
+                let opp = if horizontal { (0., 14.) } else { (-14., 0.) };
+                (arc.into(), opp.into(), 0.024, -0.048, (0., 0.).into(), 18.)
+            } else {
+                let dx = f64::from(direction.x.signum());
+                let dy = f64::from(direction.y.signum());
+                let arc = if horizontal { (0., -10.) } else { (10., 0.) };
+                let opp = if horizontal { (0., 12.) } else { (-12., 0.) };
+                let kick = Point::from((-dx * 110., -dy * 80.));
+                (arc.into(), opp.into(), -0.055, -0.060, kick, 18.)
+            };
+
+        let mut applied = false;
+        for id in &eligible_moved {
+            if let Some(window) = self.state.windows.get_mut(&id.surface) {
+                window.apply_swap(moved_arc, moved_scale, kick, omega, now, speed);
+                applied = true;
+            }
+        }
+        for id in displaced {
+            if eligible_moved.contains(id) {
+                continue;
+            }
+            if let Some(window) = self.state.windows.get_mut(&id.surface)
+                && eligible(window)
+            {
+                window.apply_swap(
+                    displaced_arc,
+                    displaced_scale,
+                    (0., 0.).into(),
+                    omega,
+                    now,
+                    speed,
+                );
+                applied = true;
+            }
+        }
+        if raised || applied {
+            self.state.output_update = true;
+            self.state.refresh_window_suspensions();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -642,6 +844,7 @@ mod tests {
             speed: 1.,
             held: false,
             extent: None,
+            swap: None,
         }
     }
 

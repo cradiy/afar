@@ -351,6 +351,7 @@ impl Scrolling {
         let heights = self.heights.clone();
         let centered = self.centered;
         let mut strict = true;
+        let mut swap_animation = None;
         match operation {
             LayoutOperation::Tabbed(enabled) => {
                 let Some(enabled) = self.configure_tabs(server, column, source, enabled)? else {
@@ -448,21 +449,36 @@ impl Scrolling {
                 }
             }
             LayoutOperation::Move(Direction::Left | Direction::Right) => {
-                let direction = match operation {
-                    LayoutOperation::Move(Direction::Left) => HorizontalDirection::Left,
-                    _ => HorizontalDirection::Right,
+                let (direction, delta) = match operation {
+                    LayoutOperation::Move(Direction::Left) => {
+                        (HorizontalDirection::Left, swap_direction(Direction::Left))
+                    }
+                    _ => (
+                        HorizontalDirection::Right,
+                        swap_direction(Direction::Right),
+                    ),
                 };
                 let Some(other) = self.adjacent(server, column, direction) else {
                     return Ok(OperationOutcome::Unchanged);
                 };
+                let moved: Vec<_> = self
+                    .visible(server, column)
+                    .map(|mapping| mapping.id().clone())
+                    .collect();
+                let displaced: Vec<_> = self
+                    .visible(server, other)
+                    .map(|mapping| mapping.id().clone())
+                    .collect();
                 self.columns.swap(column, other);
+                swap_animation = Some((moved, displaced, delta));
             }
             LayoutOperation::Move(direction) => {
                 let Some(other) = self.focus_target(server, source, direction) else {
                     return Ok(OperationOutcome::Unchanged);
                 };
-                let (_, other) = self.position(&other).unwrap();
-                self.columns[column].members.swap(row, other);
+                let (_, other_row) = self.position(&other).unwrap();
+                self.columns[column].members.swap(row, other_row);
+                swap_animation = Some((vec![source.clone()], vec![other], swap_direction(direction)));
             }
             LayoutOperation::Join(direction) => {
                 self.normal_column(server, column)?;
@@ -498,11 +514,16 @@ impl Scrolling {
         }
         self.prune_columns();
         match self.apply(server, layout, None, None, strict) {
-            Ok(applied) => Ok(if applied.outcome == OperationOutcome::Unchanged {
-                OperationOutcome::Applied
-            } else {
-                applied.outcome
-            }),
+            Ok(applied) => {
+                if let Some((moved, displaced, delta)) = swap_animation {
+                    server.animate_window_swap(&moved, &displaced, delta);
+                }
+                Ok(if applied.outcome == OperationOutcome::Unchanged {
+                    OperationOutcome::Applied
+                } else {
+                    applied.outcome
+                })
+            }
             Err(error) => {
                 self.columns = previous;
                 self.heights = heights;

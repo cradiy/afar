@@ -336,3 +336,47 @@ fn output_replacement_keeps_local_adjustments_and_a_removed_lifetime_cannot_seed
     );
     assert_eq!(desktop.slots(&desktop.left), left);
 }
+
+#[test]
+fn master_stack_move_triggers_elevated_swap_animation_before_settling() {
+    use std::time::{Duration, Instant};
+
+    let mut desktop = desktop();
+    settle_right(&mut desktop);
+    desktop.server.enable_motion();
+    let source = desktop.right[1].id.clone();
+    let target = desktop.right[2].id.clone();
+    let stack_slot = slot(&desktop.server, &desktop.right[1]);
+    let stack_center_x = f64::from(stack_slot.loc.x) + f64::from(stack_slot.size.w) * 0.5;
+    desktop.operation(&source, LayoutOperation::Move(commands::Direction::Down));
+
+    let start = Instant::now();
+    assert!(
+        desktop
+            .server
+            .advance_motion(start + Duration::from_millis(55))
+    );
+    let moved_size = desktop.server.window(&source).unwrap().displayed_size().unwrap();
+    let displaced_size = desktop.server.window(&target).unwrap().displayed_size().unwrap();
+    let moved_loc = desktop
+        .server
+        .window(&source)
+        .unwrap()
+        .displayed_location()
+        .unwrap();
+    let displaced_loc = desktop
+        .server
+        .window(&target)
+        .unwrap()
+        .displayed_location()
+        .unwrap();
+    assert!(moved_size.w > f64::from(stack_slot.size.w));
+    assert!(displaced_size.w < f64::from(stack_slot.size.w));
+    assert!(moved_loc.x + moved_size.w * 0.5 > stack_center_x + 5.0);
+    assert!(displaced_loc.x + displaced_size.w * 0.5 < stack_center_x - 5.0);
+    assert!(
+        !desktop
+            .server
+            .advance_motion(start + Duration::from_secs(2))
+    );
+}
