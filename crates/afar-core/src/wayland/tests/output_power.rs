@@ -206,6 +206,8 @@ fn controllers_follow_backend_completion_and_outlive_manager_bindings() {
     second.set_mode(control::Mode::Off);
     b.client.sync(&mut server);
     server.set_output_powered(&server.output_identity().unwrap(), true);
+    second.destroy();
+    b.client.sync(&mut server);
     b.client.disconnect(&mut server);
     assert_eq!(
         server
@@ -218,8 +220,71 @@ fn controllers_follow_backend_completion_and_outlive_manager_bindings() {
         !server
             .output_identity()
             .is_some_and(|output| server.output_powered(&output)),
-        "accepted requests outlive their controlling resource"
+        "accepted requests outlive cleanly destroyed controlling resources"
     );
+}
+
+#[test]
+fn abrupt_disconnect_of_off_controller_restores_output_power() {
+    let mut server = server();
+    let output = server.output_identity().unwrap();
+    server.set_output_powered(&output, true);
+
+    let mut observer = Controller::new(&mut server);
+    let (_observer_control, observer_log) = observer.control(&mut server, 0);
+    assert_eq!(take(&observer_log), [Event::Mode(true)]);
+
+    // 1. Already-dark output recovers when the controller holding Off crashes.
+    let mut a = Controller::new(&mut server);
+    let (a_control, _) = a.control(&mut server, 0);
+    a_control.set_mode(control::Mode::Off);
+    a.client.sync(&mut server);
+    server.set_output_powered(&output, false);
+    observer.client.sync(&mut server);
+    assert_eq!(take(&observer_log), [Event::Mode(false)]);
+    server.take_output_update();
+
+    a.client.disconnect(&mut server);
+    assert!(server.output_power_enabled(&output));
+    assert_eq!(server.output_power_request(&output), Some(true));
+    assert!(server.take_output_update());
+
+    server.set_output_powered(&output, true);
+    observer.client.sync(&mut server);
+    assert_eq!(take(&observer_log), [Event::Mode(true)]);
+    assert_eq!(server.output_power_request(&output), None);
+
+    // 2. Pending-off output also cancels Off and restores On on abrupt disconnect.
+    let mut b = Controller::new(&mut server);
+    let (b_control, _) = b.control(&mut server, 0);
+    b_control.set_mode(control::Mode::Off);
+    b.client.sync(&mut server);
+    assert_eq!(server.output_power_request(&output), Some(false));
+    b.client.disconnect(&mut server);
+    assert!(server.output_power_enabled(&output));
+    assert_eq!(server.output_power_request(&output), Some(true));
+
+    server.set_output_powered(&output, true);
+    observer.client.sync(&mut server);
+    take(&observer_log);
+
+    // 3. A passive bystander crash must not override another controller's Off.
+    let mut owner = Controller::new(&mut server);
+    let (owner_control, _) = owner.control(&mut server, 0);
+    let mut bystander = Controller::new(&mut server);
+    let (_bystander_control, _) = bystander.control(&mut server, 0);
+    owner_control.set_mode(control::Mode::Off);
+    owner.client.sync(&mut server);
+    server.set_output_powered(&output, false);
+    assert_eq!(server.output_power_request(&output), None);
+
+    bystander.client.disconnect(&mut server);
+    assert!(!server.output_power_enabled(&output));
+    assert_eq!(server.output_power_request(&output), None);
+
+    owner.client.disconnect(&mut server);
+    assert!(server.output_power_enabled(&output));
+    assert_eq!(server.output_power_request(&output), Some(true));
 }
 
 #[test]

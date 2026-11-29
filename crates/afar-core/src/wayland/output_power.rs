@@ -29,6 +29,7 @@ impl Power {
 
 pub(super) struct OutputPower {
     controls: HashMap<ObjectId, control::ZwlrOutputPowerV1>,
+    off_owner: Option<ObjectId>,
     powered: bool,
     enabled: bool,
     pending: bool,
@@ -38,6 +39,7 @@ impl OutputPower {
     pub(super) fn new(controlled: bool) -> Self {
         Self {
             controls: HashMap::new(),
+            off_owner: None,
             powered: !controlled,
             enabled: true,
             pending: controlled,
@@ -55,6 +57,7 @@ impl OutputPower {
     }
 
     fn retire_controls(&mut self) {
+        self.off_owner = None;
         for (_, control) in self.controls.drain() {
             control.failed();
         }
@@ -77,6 +80,26 @@ impl State {
         self.outputs
             .focused()
             .is_some_and(|output| output.power.enabled())
+    }
+
+    fn apply_output_power_enabled(&mut self, identity: &WeakOutput, enabled: bool) {
+        let Some(output) = self.outputs.get_mut(identity) else {
+            return;
+        };
+        if output.power.enabled != enabled {
+            output.invalidate_frames();
+        }
+        output.power.enabled = enabled;
+        output.power.pending = true;
+        if !enabled {
+            self.suspend_gamma();
+            self.finish_motion();
+        } else {
+            self.resume_gamma();
+        }
+        self.refresh_window_suspensions();
+        self.refresh_output_captures();
+        self.output_update = true;
     }
 }
 
@@ -236,11 +259,10 @@ impl Dispatch2<control::ZwlrOutputPowerV1, State> for Control {
     ) {
         match request {
             control::Request::SetMode { mode } => {
-                let Some(output) = self
-                    .output
-                    .as_ref()
-                    .and_then(|identity| state.outputs.get_mut(identity))
-                else {
+                let Some(identity) = self.output.as_ref() else {
+                    return;
+                };
+                let Some(output) = state.outputs.get_mut(identity) else {
                     return;
                 };
                 if !output.power.controls.contains_key(&resource.id()) {
@@ -255,33 +277,44 @@ impl Dispatch2<control::ZwlrOutputPowerV1, State> for Control {
                         return;
                     }
                 };
-                if output.power.enabled != enabled {
-                    output.invalidate_frames();
-                }
-                output.power.enabled = enabled;
-                output.power.pending = true;
-                if !enabled {
-                    state.suspend_gamma();
-                    state.finish_motion();
-                } else {
-                    state.resume_gamma();
-                }
-                state.refresh_window_suspensions();
-                state.refresh_output_captures();
-                state.output_update = true;
+                output.power.off_owner = (!enabled).then(|| resource.id());
+                state.apply_output_power_enabled(identity, enabled);
             }
-            control::Request::Destroy => (),
+            control::Request::Destroy => {
+                if let Some(output) = self
+                    .output
+                    .as_ref()
+                    .and_then(|identity| state.outputs.get_mut(identity))
+                {
+                    output.power.controls.remove(&resource.id());
+                    if output.power.off_owner.as_ref() == Some(&resource.id()) {
+                        output.power.off_owner = None;
+                    }
+                }
+            }
             _ => unreachable!(),
         }
     }
 
     fn destroyed(&self, state: &mut State, _: ClientId, resource: &control::ZwlrOutputPowerV1) {
-        if let Some(output) = self
-            .output
-            .as_ref()
-            .and_then(|identity| state.outputs.get_mut(identity))
-        {
-            output.power.controls.remove(&resource.id());
+        let Some(identity) = self.output.as_ref() else {
+            return;
+        };
+        // Explicit `destroy` removes the control first; an active entry still
+        // owning `Off` here means the client disconnected unexpectedly.
+        let restore = {
+            let Some(output) = state.outputs.get_mut(identity) else {
+                return;
+            };
+            let active = output.power.controls.remove(&resource.id()).is_some();
+            let owned_off = output.power.off_owner.as_ref() == Some(&resource.id());
+            if owned_off {
+                output.power.off_owner = None;
+            }
+            active && owned_off && !output.power.enabled
+        };
+        if restore {
+            state.apply_output_power_enabled(identity, true);
         }
     }
 }

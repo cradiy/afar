@@ -156,14 +156,12 @@ fn connect(path: &Path) -> io::Result<UnixStream> {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DesktopEvent {
     pub revision: String,
     pub changes: Vec<Value>,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct EventFrame {
     v: u32,
     event: String,
@@ -171,7 +169,7 @@ struct EventFrame {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "event", content = "data", deny_unknown_fields)]
+#[serde(tag = "event", content = "data")]
 pub enum ShortcutEvent {
     #[serde(rename = "shortcut.activated")]
     Activated { id: String, timestamp: String },
@@ -182,7 +180,6 @@ pub enum ShortcutEvent {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SwitcherSession {
     pub id: String,
     pub output: String,
@@ -191,7 +188,6 @@ pub struct SwitcherSession {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SwitcherEvent {
     pub session: Option<SwitcherSession>,
 }
@@ -304,9 +300,11 @@ impl Client {
             let correlated = object.get("id").and_then(Value::as_str) == Some(&id);
             let uncorrelated_error =
                 object.get("id") == Some(&Value::Null) && object.contains_key("error");
-            if object.len() != 3
-                || object.get("v").and_then(Value::as_u64) != Some(1)
+            let has_result = object.contains_key("result");
+            let has_error = object.contains_key("error");
+            if object.get("v").and_then(Value::as_u64) != Some(1)
                 || (!correlated && !uncorrelated_error)
+                || has_result == has_error
             {
                 return Err(invalid().into());
             }
@@ -335,10 +333,9 @@ impl Client {
             }
             let error = object.remove("error").ok_or_else(invalid)?;
             if !error.as_object().is_some_and(|error| {
-                error.len() == 3
-                    && ["code", "message", "data"]
-                        .iter()
-                        .all(|key| error.contains_key(*key))
+                ["code", "message", "data"]
+                    .iter()
+                    .all(|key| error.contains_key(*key))
             }) {
                 return Err(invalid().into());
             }
@@ -379,6 +376,9 @@ impl Client {
     }
 
     fn event(&mut self, object: Map<String, Value>) -> Result<DesktopEvent, ClientError> {
+        if has_response_keys(&object) {
+            return Err(invalid_response().into());
+        }
         let frame: EventFrame =
             serde_json::from_value(Value::Object(object)).map_err(|_| invalid_response())?;
         let revision = counter(&frame.data.revision)?;
@@ -421,7 +421,7 @@ impl Client {
 
     fn switcher_event(mut object: Map<String, Value>) -> Result<SwitcherEvent, ClientError> {
         let invalid = invalid_response;
-        if object.len() != 3 || object.remove("v").and_then(|v| v.as_u64()) != Some(1) {
+        if has_response_keys(&object) || object.remove("v").and_then(|v| v.as_u64()) != Some(1) {
             return Err(invalid().into());
         }
         let data = object.remove("data").ok_or_else(invalid)?;
@@ -439,7 +439,9 @@ impl Client {
     }
 
     fn shortcut_event(mut object: Map<String, Value>) -> Result<ShortcutEvent, ClientError> {
-        if object.remove("v").and_then(|v| v.as_u64()) != Some(1) {
+        if has_response_keys(&object)
+            || object.remove("v").and_then(|v| v.as_u64()) != Some(1)
+        {
             return Err(invalid_response().into());
         }
         let event: ShortcutEvent =
@@ -479,6 +481,12 @@ impl Client {
         }
         Ok(hello)
     }
+}
+
+fn has_response_keys(object: &Map<String, Value>) -> bool {
+    object.contains_key("id")
+        || object.contains_key("result")
+        || object.contains_key("error")
 }
 
 fn invalid_response() -> io::Error {

@@ -20,7 +20,6 @@ pub enum Backend {
 }
 
 #[derive(Serialize, Deserialize, Debug)]
-#[serde(deny_unknown_fields)]
 pub struct Hello {
     pub protocol: u32,
     pub session: String,
@@ -29,7 +28,6 @@ pub struct Hello {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Failure {
     pub code: String,
     pub message: String,

@@ -307,6 +307,8 @@ fn client_rejects_mismatched_and_ambiguous_responses_and_reports_uncorrelated_er
         "{\"v\":1,\"id\":\"wrong\",\"result\":null}\n",
         "{\"v\":1,\"id\":\"1\",\"id\":\"1\",\"result\":null}\n",
         "{\"v\":1,\"id\":\"1\",\"error\":{\"code\":\"internal_error\",\"message\":\"failed\"}}\n",
+        "{\"v\":1,\"id\":\"1\",\"result\":null,\"error\":{\"code\":\"internal_error\",\"message\":\"failed\",\"data\":null}}\n",
+        "{\"v\":1,\"id\":\"1\",\"extra\":true}\n",
         "{\"v\":1,\"id\":null,\"error\":{\"code\":\"resource_limit\",\"message\":\"full\",\"data\":null}}\n",
     ].into_iter().enumerate() {
         let path = root.path().join(format!("reply-{index}.sock"));
@@ -321,7 +323,7 @@ fn client_rejects_mismatched_and_ambiguous_responses_and_reports_uncorrelated_er
         });
         let error = Client::connect(&path).unwrap().call("hello", json!({})).unwrap_err();
         worker.join().unwrap();
-        if index == 3 {
+        if index == 5 {
             let crate::ClientError::Server(error) = error else { panic!("uncorrelated server error was discarded"); };
             assert_eq!(error.code, "resource_limit");
         } else {
@@ -511,7 +513,8 @@ fn subscribed_clients_reject_revision_gaps_repeats_and_ambiguous_event_envelopes
         json!({"v":1,"event":"desktop.changed","data":{"revision":"3","changes":[{}]}}),
         json!({"v":1,"event":"desktop.changed","data":{"revision":"02","changes":[{}]}}),
         json!({"v":1,"event":"desktop.changed","data":{"revision":"2","changes":[]}}),
-        json!({"v":1,"event":"desktop.changed","data":{"revision":"2","changes":[{}],"extra":true}}),
+        json!({"v":1,"id":"1","event":"desktop.changed","data":{"revision":"2","changes":[{}]}}),
+        json!({"v":1,"event":"desktop.changed","result":{},"data":{"revision":"2","changes":[{}]}}),
     ] {
         let runtime = tempfile::tempdir().unwrap();
         let path = runtime.path().join("peer.sock");
@@ -533,6 +536,144 @@ fn subscribed_clients_reject_revision_gaps_repeats_and_ambiguous_event_envelopes
         assert!(client.next_event().is_err());
         worker.join().unwrap();
     }
+}
+
+#[test]
+fn client_accepts_additive_fields_in_responses_handshakes_errors_and_events() {
+    let runtime = tempfile::tempdir().unwrap();
+    let path = runtime.path().join("additive.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let worker = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut peer = BufReader::new(stream);
+
+        let hello_req = read(&mut peer);
+        writeln!(
+            peer.get_mut(),
+            "{}",
+            json!({
+                "v": 1,
+                "id": hello_req["id"],
+                "extra_envelope": true,
+                "result": {
+                    "protocol": 1,
+                    "session": "0123456789abcdef0123456789abcdef",
+                    "backend": "nested",
+                    "actions": ["window.focus"],
+                    "extra_hello": 1
+                }
+            })
+        )
+        .unwrap();
+
+        let err_req = read(&mut peer);
+        writeln!(
+            peer.get_mut(),
+            "{}",
+            json!({
+                "v": 1,
+                "id": err_req["id"],
+                "extra_envelope": 1,
+                "error": {
+                    "code": "invalid_params",
+                    "message": "bad",
+                    "data": null,
+                    "extra_error": true
+                }
+            })
+        )
+        .unwrap();
+
+        let sub_req = read(&mut peer);
+        writeln!(
+            peer.get_mut(),
+            "{}",
+            json!({"v":1,"id":sub_req["id"],"result":{"revision":"1","extra_sub":true}})
+        )
+        .unwrap();
+
+        for frame in [
+            json!({
+                "v": 1,
+                "event": "desktop.changed",
+                "extra_frame": true,
+                "data": {"revision": "2", "changes": [{"kind": "window"}], "extra_data": "ok"}
+            }),
+            json!({
+                "v": 1,
+                "event": "shortcut.activated",
+                "extra_frame": true,
+                "data": {"id": "sc1", "timestamp": "42", "extra_shortcut": 1}
+            }),
+            json!({
+                "v": 1,
+                "event": "shortcut.revoked",
+                "extra_frame": true,
+                "data": {"id": "sc1", "reason": "configuration_conflict", "extra_revoke": 1}
+            }),
+            json!({
+                "v": 1,
+                "event": "switcher.changed",
+                "extra_frame": true,
+                "data": {
+                    "extra_data": true,
+                    "session": {
+                        "id": "7",
+                        "output": "eDP-1",
+                        "windows": ["w1", "w2"],
+                        "selected": "w2",
+                        "extra_session": "ignored"
+                    }
+                }
+            }),
+        ] {
+            writeln!(peer.get_mut(), "{frame}").unwrap();
+        }
+    });
+
+    let mut client = Client::connect(&path).unwrap();
+    let hello = client.hello().unwrap();
+    assert_eq!(hello.protocol, 1);
+    assert_eq!(hello.backend, Backend::Nested);
+    assert_eq!(hello.actions, vec!["window.focus"]);
+
+    let crate::ClientError::Server(failure) = client.call("bad.method", json!({})).unwrap_err() else {
+        panic!("expected server failure with additive fields");
+    };
+    assert_eq!(failure.code, "invalid_params");
+    assert_eq!(failure.message, "bad");
+
+    client.subscribe().unwrap();
+    let desktop = client.next_event().unwrap();
+    assert_eq!(desktop.revision, "2");
+    assert_eq!(desktop.changes, vec![json!({"kind": "window"})]);
+
+    assert_eq!(
+        client.next_shortcut_event().unwrap(),
+        crate::ShortcutEvent::Activated {
+            id: "sc1".into(),
+            timestamp: "42".into(),
+        }
+    );
+    assert_eq!(
+        client.next_shortcut_event().unwrap(),
+        crate::ShortcutEvent::Revoked {
+            id: "sc1".into(),
+            reason: "configuration_conflict".into(),
+        }
+    );
+
+    let crate::Notification::Switcher(switcher) = client.next_notification().unwrap() else {
+        panic!("expected switcher notification");
+    };
+    let session = switcher.session.unwrap();
+    assert_eq!(session.id, "7");
+    assert_eq!(session.output, "eDP-1");
+    assert_eq!(session.windows, vec!["w1", "w2"]);
+    assert_eq!(session.selected, "w2");
+
+    worker.join().unwrap();
 }
 
 #[test]
