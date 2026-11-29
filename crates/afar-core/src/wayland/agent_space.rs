@@ -1,5 +1,6 @@
 use std::{
-    collections::HashMap,
+    cell::RefCell,
+    collections::{HashMap, HashSet},
     fs, io,
     os::{fd::AsFd, unix::net::UnixStream},
     path::{Path, PathBuf},
@@ -46,8 +47,9 @@ use super::{
     WlSurface,
     appearance::AppearanceRenderer,
     input_activity::InputSerials,
-    overlay::{Overlay, OverlayGeometry, PANEL},
+    overlay::{CARD, CARD_HOVER, OUTLINE, Overlay, OverlayGeometry, PANEL, color as overlay_color},
     scene::{SceneElement, SceneHit, WindowHit},
+    text::LabelCache,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,11 +66,68 @@ pub enum AgentViewMode {
     Takeover,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentViewViewport {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub output: Option<String>,
+    pub radius: i32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentViewRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub output: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentViewOptions {
+    pub space: Option<SpaceId>,
+    pub mode: AgentViewMode,
+    pub exclusive: bool,
+    pub chrome: Option<bool>,
+    pub viewport: Option<AgentViewViewport>,
+    pub host_window: Option<WindowId>,
+    pub host_connection: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct AgentView {
     pub space: SpaceId,
     pub mode: AgentViewMode,
     pub exclusive: bool,
+    pub chrome: bool,
+    pub viewport: Option<AgentViewViewport>,
+    pub host_window: Option<WindowId>,
+    pub host_connection: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AgentChromeButton {
+    ModeToggle,
+    Close,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ResolvedAgentViewLayout {
+    pub view: AgentView,
+    pub output_identity: Option<WeakOutput>,
+    pub output_name: Option<String>,
+    pub output_bounds: Rectangle<f64, Logical>,
+    pub frame_rect: Rectangle<f64, Logical>,
+    pub content_rect: Rectangle<f64, Logical>,
+    pub fit: f64,
+    pub radius: i32,
+    pub header_rect: Option<Rectangle<f64, Logical>>,
+    pub mode_button: Option<Rectangle<f64, Logical>>,
+    pub close_button: Option<Rectangle<f64, Logical>>,
+    pub dim_area: Option<Rectangle<f64, Logical>>,
+    pub host_window: Option<WindowId>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -122,10 +181,17 @@ pub(super) struct AgentSpaces {
     pub(super) runtimes: HashMap<SpaceId, AgentRuntime>,
     pub(super) view: Option<AgentView>,
     pub(super) view_revision: CommitCounter,
+    pub(super) hovered_button: Option<AgentChromeButton>,
+    pub(super) takeover_pressed_buttons: HashSet<u32>,
     preview_bg_id: Id,
     preview_border_id: Id,
     view_backdrop_id: Id,
-    view_banner_id: Id,
+    view_header_id: Id,
+    view_mode_btn_id: Id,
+    view_close_btn_id: Id,
+    header_label: RefCell<LabelCache>,
+    mode_label: RefCell<LabelCache>,
+    close_label: RefCell<LabelCache>,
 }
 
 impl AgentSpaces {
@@ -137,18 +203,44 @@ impl AgentSpaces {
             runtimes: HashMap::new(),
             view: None,
             view_revision: CommitCounter::default(),
+            hovered_button: None,
+            takeover_pressed_buttons: HashSet::new(),
             preview_bg_id: Id::new(),
             preview_border_id: Id::new(),
             view_backdrop_id: Id::new(),
-            view_banner_id: Id::new(),
+            view_header_id: Id::new(),
+            view_mode_btn_id: Id::new(),
+            view_close_btn_id: Id::new(),
+            header_label: RefCell::new(LabelCache::default()),
+            mode_label: RefCell::new(LabelCache::default()),
+            close_label: RefCell::new(LabelCache::default()),
         })
+    }
+
+    pub(super) fn clear_view(&mut self) {
+        self.view = None;
+        self.hovered_button = None;
+        self.takeover_pressed_buttons.clear();
+        self.view_revision.increment();
+    }
+
+    pub(super) fn detach_if_host(&mut self, window: &WindowId) -> bool {
+        if self
+            .view
+            .as_ref()
+            .is_some_and(|view| view.host_window.as_ref() == Some(window))
+        {
+            self.clear_view();
+            return true;
+        }
+        false
     }
 
     pub(super) fn touch(&mut self, space: SpaceId) {
         if let Some(runtime) = self.runtimes.get_mut(&space) {
             runtime.last_activity = Instant::now();
         }
-        if self.view.is_some_and(|view| view.space == space) {
+        if self.view.as_ref().is_some_and(|view| view.space == space) {
             self.view_revision.increment();
         }
     }
@@ -160,7 +252,7 @@ impl AgentSpaces {
             runtime.last_input_at = Some(now);
             runtime.last_input_commit_generation = runtime.commit_generation;
         }
-        if self.view.is_some_and(|view| view.space == space) {
+        if self.view.as_ref().is_some_and(|view| view.space == space) {
             self.view_revision.increment();
         }
     }
@@ -420,27 +512,476 @@ fn fit_rect(
     Some((Rectangle::new(loc, size), fit))
 }
 
-fn pip_container(
-    output: Rectangle<f64, Logical>,
-    agent_size: Size<f64, Logical>,
-) -> Option<Rectangle<f64, Logical>> {
-    if output.size.w < 48.0 || output.size.h < 48.0 || agent_size.w <= 0.0 || agent_size.h <= 0.0
-    {
-        return None;
+struct ChromeHeaderRects {
+    header: Rectangle<f64, Logical>,
+    mode_button: Option<Rectangle<f64, Logical>>,
+    close_button: Rectangle<f64, Logical>,
+    content_slot: Rectangle<f64, Logical>,
+}
+
+fn chrome_header_rects(frame: Rectangle<f64, Logical>, mode: AgentViewMode) -> ChromeHeaderRects {
+    let preferred: f64 = if mode == AgentViewMode::Preview {
+        if frame.size.h >= 200.0 { 28.0 } else { 18.0 }
+    } else if frame.size.h >= 180.0 {
+        34.0
+    } else {
+        16.0
+    };
+    let header_h = preferred.min((frame.size.h - 12.0).max(0.0));
+    let header = Rectangle::new(frame.loc, (frame.size.w, header_h).into());
+    let content_slot = Rectangle::new(
+        (frame.loc.x, frame.loc.y + header_h).into(),
+        (frame.size.w, (frame.size.h - header_h).max(1.0)).into(),
+    );
+    let pad = (header_h * 0.16).clamp(2.0, 6.0);
+    let btn_h = (header_h - pad * 2.0).max(10.0);
+    let close_w = btn_h.max(18.0).min(frame.size.w * 0.25);
+    let close_button = Rectangle::new(
+        (frame.loc.x + frame.size.w - pad - close_w, frame.loc.y + pad).into(),
+        (close_w, btn_h).into(),
+    );
+    let mode_button = (frame.size.w >= 160.0 && header_h >= 20.0).then(|| {
+        let mode_w: f64 = if mode == AgentViewMode::Preview {
+            68.0
+        } else {
+            76.0
+        };
+        let mode_w = mode_w.min(((frame.size.w - close_w - pad * 3.0) * 0.42).max(24.0));
+        Rectangle::new(
+            (close_button.loc.x - pad - mode_w, frame.loc.y + pad).into(),
+            (mode_w, btn_h).into(),
+        )
+    });
+    ChromeHeaderRects {
+        header,
+        mode_button,
+        close_button,
+        content_slot,
     }
-    let margin = (output.size.w * 0.04).clamp(4.0, 20.0);
-    let max_w = (output.size.w * 0.28).clamp(32.0, 480.0).min(output.size.w - margin * 2.0);
-    let max_h = (output.size.h * 0.35).clamp(24.0, 320.0).min(output.size.h - margin * 2.0);
-    let fit = (max_w / agent_size.w).min(max_h / agent_size.h);
-    if !fit.is_finite() || fit <= 0.0 {
-        return None;
+}
+
+impl State {
+    pub(super) fn resolve_agent_view_layout(
+        &self,
+        target: Option<OutputConfiguration>,
+        use_visual: bool,
+    ) -> Option<ResolvedAgentViewLayout> {
+        let view = self.agent_spaces.view.as_ref()?.clone();
+        if view.mode == AgentViewMode::Detached {
+            return None;
+        }
+        let runtime = self.agent_spaces.runtimes.get(&view.space)?;
+        let agent_size = runtime.configuration.bounds().size;
+
+        if let Some(host_id) = view.host_window.clone() {
+            let win = self.window(&host_id)?;
+            if !win.mapped || win.is_minimized() || win.space != self.spaces.active() {
+                return None;
+            }
+            if win.output.is_none() && !self.outputs.is_empty() {
+                return None;
+            }
+            let output_ref = self.window_output(win);
+            let output_identity = output_ref.map(|output| output.output.downgrade());
+            let output_name = output_ref.map(|output| output.output.name());
+            let output_bounds = target
+                .or_else(|| output_ref.map(|output| output.configuration))
+                .map(|config| config.bounds())
+                .unwrap_or_else(|| Rectangle::new((0.0, 0.0).into(), agent_size));
+            let (host_loc, host_size, win_scale) = if use_visual {
+                if win.has_dock_opening() {
+                    return None;
+                }
+                (
+                    win.visual_location(),
+                    win.displayed_size()?,
+                    win.content_scale(),
+                )
+            } else {
+                (
+                    win.location()?.to_f64(),
+                    win.geometry()?.size.to_f64(),
+                    (1.0, 1.0).into(),
+                )
+            };
+            let titlebar_h = f64::from(win.titlebar_height) * win_scale.y;
+            let client_top = host_loc.y + titlebar_h;
+            let (mut frame_rect, radius) = if let Some(vp) = &view.viewport {
+                (
+                    Rectangle::new(
+                        (
+                            host_loc.x + vp.x * win_scale.x,
+                            host_loc.y + vp.y * win_scale.y,
+                        )
+                            .into(),
+                        (vp.width * win_scale.x, vp.height * win_scale.y).into(),
+                    ),
+                    vp.radius,
+                )
+            } else {
+                (
+                    Rectangle::new(
+                        (host_loc.x, client_top).into(),
+                        (host_size.w, (host_size.h - titlebar_h).max(1.0)).into(),
+                    ),
+                    i32::try_from(self.appearance.corner_radius).unwrap_or(0),
+                )
+            };
+            if frame_rect.loc.y < client_top {
+                let trim = client_top - frame_rect.loc.y;
+                frame_rect.loc.y = client_top;
+                frame_rect.size.h = (frame_rect.size.h - trim).max(1.0);
+            }
+            let (header_rect, mode_button, close_button, content_slot) = if view.chrome {
+                let rects = chrome_header_rects(frame_rect, view.mode);
+                (
+                    Some(rects.header),
+                    rects.mode_button,
+                    Some(rects.close_button),
+                    rects.content_slot,
+                )
+            } else {
+                (None, None, None, frame_rect)
+            };
+            let (content_rect, fit) = fit_rect(content_slot, agent_size)?;
+            return Some(ResolvedAgentViewLayout {
+                view,
+                output_identity,
+                output_name,
+                output_bounds,
+                frame_rect,
+                content_rect,
+                fit,
+                radius,
+                header_rect,
+                mode_button,
+                close_button,
+                dim_area: None,
+                host_window: Some(host_id),
+            });
+        }
+
+        let output_ref = if let Some(name) = view
+            .viewport
+            .as_ref()
+            .and_then(|vp| vp.output.as_deref())
+        {
+            self.outputs
+                .iter()
+                .find(|output| output.output.name() == name)
+        } else {
+            self.outputs.focused()
+        };
+        if view.viewport.as_ref().is_some_and(|vp| vp.output.is_some()) && output_ref.is_none() {
+            return None;
+        }
+        let output_identity = output_ref.map(|output| output.output.downgrade());
+        let output_name = output_ref.map(|output| output.output.name());
+        let output_bounds = target
+            .or_else(|| output_ref.map(|output| output.configuration))
+            .map(|config| config.bounds())
+            .unwrap_or_else(|| Rectangle::new((0.0, 0.0).into(), agent_size));
+        let work_area = if target.is_none() {
+            output_ref
+                .map(|output| output.work_area.to_f64())
+                .unwrap_or(output_bounds)
+        } else {
+            output_bounds
+        };
+
+        if let Some(vp) = &view.viewport {
+            let radius = vp.radius;
+            let frame_rect = Rectangle::new(
+                (output_bounds.loc.x + vp.x, output_bounds.loc.y + vp.y).into(),
+                (vp.width, vp.height).into(),
+            );
+            let (header_rect, mode_button, close_button, content_slot) = if view.chrome {
+                let rects = chrome_header_rects(frame_rect, view.mode);
+                (
+                    Some(rects.header),
+                    rects.mode_button,
+                    Some(rects.close_button),
+                    rects.content_slot,
+                )
+            } else {
+                (None, None, None, frame_rect)
+            };
+            let (content_rect, fit) = fit_rect(content_slot, agent_size)?;
+            return Some(ResolvedAgentViewLayout {
+                view,
+                output_identity,
+                output_name,
+                output_bounds,
+                frame_rect,
+                content_rect,
+                fit,
+                radius,
+                header_rect,
+                mode_button,
+                close_button,
+                dim_area: None,
+                host_window: None,
+            });
+        }
+
+        match view.mode {
+            AgentViewMode::Preview => {
+                if work_area.size.w < 48.0 || work_area.size.h < 48.0 {
+                    return None;
+                }
+                let margin = (work_area.size.w * 0.03).clamp(4.0, 20.0);
+                let header_h = if !view.chrome {
+                    0.0
+                } else if work_area.size.h >= 240.0 {
+                    28.0
+                } else {
+                    16.0
+                };
+                let max_w = (work_area.size.w * 0.30)
+                    .clamp(32.0, 520.0)
+                    .min((work_area.size.w - margin * 2.0).max(24.0));
+                let max_h = ((work_area.size.h * 0.36)
+                    .clamp(24.0, 340.0)
+                    .min((work_area.size.h - margin * 2.0).max(24.0))
+                    - header_h)
+                    .max(12.0);
+                let (fitted, fit) = fit_rect(
+                    Rectangle::new((0.0, 0.0).into(), (max_w, max_h).into()),
+                    agent_size,
+                )?;
+                let frame_w = fitted.size.w.max(if view.chrome && work_area.size.w >= 480.0 {
+                    240.0
+                } else {
+                    fitted.size.w
+                });
+                let frame_size = Size::from((frame_w, fitted.size.h + header_h));
+                let frame_loc = Point::from((
+                    work_area.loc.x + work_area.size.w - frame_size.w - margin,
+                    work_area.loc.y + work_area.size.h - frame_size.h - margin,
+                ));
+                let frame_rect = Rectangle::new(frame_loc, frame_size);
+                let radius = if work_area.size.h >= 240.0 { 10 } else { 4 };
+                let (header_rect, mode_button, close_button, content_slot) = if view.chrome {
+                    let rects = chrome_header_rects(frame_rect, view.mode);
+                    (
+                        Some(rects.header),
+                        rects.mode_button,
+                        Some(rects.close_button),
+                        rects.content_slot,
+                    )
+                } else {
+                    (None, None, None, frame_rect)
+                };
+                let (content_rect, fit) = fit_rect(content_slot, agent_size).unwrap_or((
+                    Rectangle::new(content_slot.loc, fitted.size),
+                    fit,
+                ));
+                Some(ResolvedAgentViewLayout {
+                    view,
+                    output_identity,
+                    output_name,
+                    output_bounds,
+                    frame_rect,
+                    content_rect,
+                    fit,
+                    radius,
+                    header_rect,
+                    mode_button,
+                    close_button,
+                    dim_area: None,
+                    host_window: None,
+                })
+            }
+            AgentViewMode::Observe | AgentViewMode::Takeover => {
+                let margin_x = (work_area.size.w * 0.08)
+                    .clamp(8.0, 64.0)
+                    .min(work_area.size.w * 0.15);
+                let margin_y = (work_area.size.h * 0.08)
+                    .clamp(6.0, 56.0)
+                    .min(work_area.size.h * 0.15);
+                let max_w = (work_area.size.w - margin_x * 2.0).max(24.0);
+                let max_h = (work_area.size.h - margin_y * 2.0).max(24.0);
+                let header_h = if !view.chrome {
+                    0.0
+                } else if max_h >= 180.0 {
+                    34.0
+                } else {
+                    16.0
+                };
+                let max_content_h = (max_h - header_h).max(16.0);
+                let (fitted, fit) = fit_rect(
+                    Rectangle::new((0.0, 0.0).into(), (max_w, max_content_h).into()),
+                    agent_size,
+                )?;
+                let min_chrome_w = if view.chrome && max_w >= 260.0 {
+                    260.0
+                } else {
+                    0.0
+                };
+                let frame_size =
+                    Size::from((fitted.size.w.max(min_chrome_w), fitted.size.h + header_h));
+                let frame_loc = work_area.loc + ((work_area.size - frame_size) / 2.0).to_point();
+                let frame_rect = Rectangle::new(frame_loc, frame_size);
+                let radius = if max_h >= 180.0 { 12 } else { 4 };
+                let (header_rect, mode_button, close_button, content_slot) = if view.chrome {
+                    let rects = chrome_header_rects(frame_rect, view.mode);
+                    (
+                        Some(rects.header),
+                        rects.mode_button,
+                        Some(rects.close_button),
+                        rects.content_slot,
+                    )
+                } else {
+                    (None, None, None, frame_rect)
+                };
+                let (content_rect, fit) = fit_rect(content_slot, agent_size).unwrap_or((
+                    Rectangle::new(content_slot.loc, fitted.size),
+                    fit,
+                ));
+                Some(ResolvedAgentViewLayout {
+                    view,
+                    output_identity,
+                    output_name,
+                    output_bounds,
+                    frame_rect,
+                    content_rect,
+                    fit,
+                    radius,
+                    header_rect,
+                    mode_button,
+                    close_button,
+                    dim_area: Some(work_area),
+                    host_window: None,
+                })
+            }
+            AgentViewMode::Detached => None,
+        }
     }
-    let size = agent_size.upscale(fit);
-    let loc = Point::from((
-        output.loc.x + output.size.w - size.w - margin,
-        output.loc.y + output.size.h - size.h - margin,
-    ));
-    Some(Rectangle::new(loc, size))
+
+    pub(super) fn refresh_agent_view_hover(&mut self, location: Point<f64, Logical>) {
+        if self.session_lock.active() || self.screenshot.is_active() {
+            if self.agent_spaces.hovered_button.take().is_some() {
+                self.output_update = true;
+            }
+            return;
+        }
+        let occluded_by_layer = matches!(
+            self.scene_hit(location, None, false).0,
+            Some(SceneHit::Surface(hit)) if hit.window.is_none()
+        );
+        let next = if occluded_by_layer {
+            None
+        } else if let Some(layout) = self.resolve_agent_view_layout(None, true) {
+            if layout.close_button.is_some_and(|r| r.contains(location)) {
+                Some(AgentChromeButton::Close)
+            } else if layout.mode_button.is_some_and(|r| r.contains(location)) {
+                Some(AgentChromeButton::ModeToggle)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if self.agent_spaces.hovered_button != next {
+            self.agent_spaces.hovered_button = next;
+            self.agent_spaces.view_revision.increment();
+            self.output_update = true;
+        }
+    }
+
+    pub(super) fn agent_takeover_pointer_target(
+        &self,
+        location: Point<f64, Logical>,
+        allow_outside_content: bool,
+    ) -> Option<(SpaceId, Point<f64, Logical>)> {
+        let layout = self.resolve_agent_view_layout(None, true)?;
+        if layout.view.mode != AgentViewMode::Takeover {
+            return None;
+        }
+        if !allow_outside_content && !layout.content_rect.contains(location) {
+            return None;
+        }
+        let runtime = self.agent_spaces.runtimes.get(&layout.view.space)?;
+        if !allow_outside_content {
+            let hit = self.scene_hit(location, None, false).0;
+            if let Some(ref host_id) = layout.host_window {
+                match hit {
+                    Some(SceneHit::Surface(h)) if h.window.as_ref() == Some(host_id) => {}
+                    Some(_) => return None,
+                    None => {
+                        if !self
+                            .windows
+                            .get(&host_id.surface)
+                            .and_then(|win| win.appearance_rect())
+                            .is_some_and(|rect| rect.contains(location))
+                        {
+                            return None;
+                        }
+                    }
+                }
+            } else if matches!(hit, Some(SceneHit::Surface(_))) {
+                return None;
+            }
+        }
+        let raw = Point::from((
+            (location.x - layout.content_rect.loc.x) / layout.fit,
+            (location.y - layout.content_rect.loc.y) / layout.fit,
+        ));
+        Some((layout.view.space, runtime.configuration.clamp_input(raw)))
+    }
+}
+
+impl WaylandServer {
+    pub(super) fn handle_agent_view_click(&mut self, location: Point<f64, Logical>) -> bool {
+        if self.session_locked() || self.state.screenshot.is_active() {
+            return false;
+        }
+        let occluded_by_layer = matches!(
+            self.state.scene_hit(location, None, false).0,
+            Some(SceneHit::Surface(hit)) if hit.window.is_none()
+        );
+        if occluded_by_layer {
+            return false;
+        }
+        let Some(layout) = self.state.resolve_agent_view_layout(None, true) else {
+            return false;
+        };
+        if layout.close_button.is_some_and(|r| r.contains(location)) {
+            let _ = self.set_agent_view(None, AgentViewMode::Detached, false);
+            return true;
+        }
+        if layout.mode_button.is_some_and(|r| r.contains(location)) {
+            let view = layout.view;
+            let (next_mode, next_exclusive) = match view.mode {
+                AgentViewMode::Preview | AgentViewMode::Observe => (AgentViewMode::Takeover, true),
+                AgentViewMode::Takeover => (AgentViewMode::Observe, false),
+                AgentViewMode::Detached => (AgentViewMode::Detached, false),
+            };
+            let _ = self.set_agent_view_options(AgentViewOptions {
+                space: Some(view.space),
+                mode: next_mode,
+                exclusive: next_exclusive,
+                chrome: Some(view.chrome),
+                viewport: view.viewport,
+                host_window: view.host_window,
+                host_connection: view.host_connection,
+            });
+            return true;
+        }
+        if layout.header_rect.is_some_and(|r| r.contains(location)) {
+            return true;
+        }
+        if layout.view.mode == AgentViewMode::Observe
+            && layout.host_window.is_none()
+            && layout.view.viewport.is_none()
+            && layout.dim_area.is_some_and(|d| d.contains(location))
+            && !layout.frame_rect.contains(location)
+        {
+            let _ = self.set_agent_view(None, AgentViewMode::Detached, false);
+            return true;
+        }
+        false
+    }
 }
 
 impl WaylandServer {
@@ -593,7 +1134,7 @@ impl WaylandServer {
     }
 
     pub fn agent_view(&self) -> Option<AgentView> {
-        self.state.agent_spaces.view
+        self.state.agent_spaces.view.clone()
     }
 
     pub fn set_agent_view(
@@ -602,32 +1143,88 @@ impl WaylandServer {
         mode: AgentViewMode,
         exclusive: bool,
     ) -> Result<Option<AgentView>, OperationError> {
+        self.set_agent_view_options(AgentViewOptions {
+            space,
+            mode,
+            exclusive,
+            chrome: None,
+            viewport: None,
+            host_window: None,
+            host_connection: None,
+        })
+    }
+
+    pub fn set_agent_view_options(
+        &mut self,
+        options: AgentViewOptions,
+    ) -> Result<Option<AgentView>, OperationError> {
         if self.session_locked() {
             return Err(OperationError::Locked);
         }
-        let next = match mode {
+        let next = match options.mode {
             AgentViewMode::Detached => {
-                if space.is_none()
+                if options.space.is_none()
                     || self
                         .state
                         .agent_spaces
                         .view
-                        .is_some_and(|view| Some(view.space) == space)
+                        .as_ref()
+                        .is_some_and(|view| Some(view.space) == options.space)
                 {
                     None
                 } else {
-                    self.state.agent_spaces.view
+                    self.state.agent_spaces.view.clone()
                 }
             }
             AgentViewMode::Preview | AgentViewMode::Observe | AgentViewMode::Takeover => {
-                let Some(space) = space.filter(|id| self.state.agent_spaces.contains(*id)) else {
+                let Some(space) = options
+                    .space
+                    .filter(|id| self.state.agent_spaces.contains(*id))
+                else {
                     return Err(OperationError::StaleTarget);
                 };
+                if let Some(vp) = &options.viewport {
+                    if !vp.x.is_finite()
+                        || !vp.y.is_finite()
+                        || !vp.width.is_finite()
+                        || !vp.height.is_finite()
+                        || vp.width < 64.0
+                        || vp.height < 64.0
+                        || !(0..=32).contains(&vp.radius)
+                    {
+                        return Err(OperationError::Unsupported);
+                    }
+                    if options.host_window.is_none()
+                        && let Some(name) = &vp.output
+                        && !self
+                            .state
+                            .outputs
+                            .iter()
+                            .any(|output| output.output.name() == *name)
+                    {
+                        return Err(OperationError::StaleTarget);
+                    }
+                }
+                if let Some(host_id) = &options.host_window {
+                    let Some(window) = self.state.window(host_id) else {
+                        return Err(OperationError::StaleTarget);
+                    };
+                    if !window.mapped || self.state.spaces.is_agent(window.space) {
+                        return Err(OperationError::StaleTarget);
+                    }
+                }
+                let chrome = options
+                    .chrome
+                    .unwrap_or(options.viewport.is_none() && options.host_window.is_none());
                 self.state.agent_spaces.touch(space);
                 Some(AgentView {
                     space,
-                    mode,
-                    exclusive: mode == AgentViewMode::Takeover && exclusive,
+                    mode: options.mode,
+                    exclusive: options.mode == AgentViewMode::Takeover && options.exclusive,
+                    chrome,
+                    viewport: options.viewport,
+                    host_window: options.host_window,
+                    host_connection: options.host_connection,
                 })
             }
         };
@@ -636,8 +1233,18 @@ impl WaylandServer {
                 .state
                 .agent_spaces
                 .view
+                .as_ref()
                 .is_some_and(|v| v.mode == AgentViewMode::Takeover)
-                != next.is_some_and(|v| v.mode == AgentViewMode::Takeover);
+                != next
+                    .as_ref()
+                    .is_some_and(|v| v.mode == AgentViewMode::Takeover);
+            if next
+                .as_ref()
+                .is_none_or(|v| v.mode != AgentViewMode::Takeover)
+            {
+                self.state.agent_spaces.takeover_pressed_buttons.clear();
+            }
+            self.state.agent_spaces.hovered_button = None;
             self.state.agent_spaces.view = next;
             self.state.agent_spaces.view_revision.increment();
             if takeover_toggled {
@@ -645,16 +1252,26 @@ impl WaylandServer {
             }
             self.state.output_update = true;
         }
-        Ok(self.state.agent_spaces.view)
+        Ok(self.state.agent_spaces.view.clone())
+    }
+
+    pub fn agent_view_content_rect(&self) -> Option<AgentViewRect> {
+        let layout = self.state.resolve_agent_view_layout(None, false)?;
+        Some(AgentViewRect {
+            x: layout.content_rect.loc.x - layout.output_bounds.loc.x,
+            y: layout.content_rect.loc.y - layout.output_bounds.loc.y,
+            width: layout.content_rect.size.w,
+            height: layout.content_rect.size.h,
+            output: layout.output_name,
+        })
     }
 
     pub fn agent_space_input_blocked(&self, space: SpaceId) -> bool {
-        self.state.agent_spaces.view
-            == Some(AgentView {
-                space,
-                mode: AgentViewMode::Takeover,
-                exclusive: true,
-            })
+        self.state.agent_spaces.view.as_ref().is_some_and(|view| {
+            view.space == space
+                && view.mode == AgentViewMode::Takeover
+                && view.exclusive
+        })
     }
 
     pub fn agent_space_meta(&self, space: SpaceId) -> Option<AgentSpaceMeta> {
@@ -664,6 +1281,7 @@ impl WaylandServer {
             .state
             .agent_spaces
             .view
+            .as_ref()
             .filter(|view| view.space == space);
         Some(AgentSpaceMeta {
             id: space,
@@ -697,7 +1315,27 @@ impl WaylandServer {
         now: Instant,
         connection_live: impl Fn(u64) -> bool,
     ) -> Vec<SpaceId> {
-        let viewed = self.state.agent_spaces.view.map(|view| view.space);
+        if let Some(view) = &mut self.state.agent_spaces.view
+            && let Some(conn) = view.host_connection
+            && !connection_live(conn)
+        {
+            // Fall back to the compositor's built-in non-fullscreen chrome when the
+            // external shell control connection disappears so users are never stranded.
+            view.viewport = None;
+            view.host_window = None;
+            view.host_connection = None;
+            view.chrome = true;
+            self.state.agent_spaces.hovered_button = None;
+            self.state.agent_spaces.view_revision.increment();
+            self.state.refresh_pointer(InputTime::now());
+            self.state.output_update = true;
+        }
+        let viewed = self
+            .state
+            .agent_spaces
+            .view
+            .as_ref()
+            .map(|view| view.space);
         let expired: Vec<SpaceId> = self
             .state
             .agent_spaces
@@ -748,10 +1386,10 @@ impl WaylandServer {
             .state
             .agent_spaces
             .view
+            .as_ref()
             .is_some_and(|view| view.space == space)
         {
-            self.state.agent_spaces.view = None;
-            self.state.agent_spaces.view_revision.increment();
+            self.state.agent_spaces.clear_view();
             self.state.output_update = true;
         }
         if self.active_space() == space
@@ -993,6 +1631,7 @@ impl WaylandServer {
             .state
             .agent_spaces
             .view
+            .as_ref()
             .is_some_and(|view| view.space == space)
         {
             self.state.output_update = true;
@@ -1019,6 +1658,7 @@ impl WaylandServer {
             .state
             .agent_spaces
             .view
+            .as_ref()
             .is_some_and(|view| view.space == space)
         {
             self.state.output_update = true;
@@ -1041,26 +1681,6 @@ impl WaylandServer {
         }
         self.state
             .forward_key_to_agent_space(space, key, state, SERIAL_COUNTER.next_serial(), time)
-    }
-
-    pub(super) fn map_takeover_pointer(
-        &self,
-        space: SpaceId,
-        location: Point<f64, Logical>,
-    ) -> Option<Point<f64, Logical>> {
-        let runtime = self.state.agent_spaces.runtimes.get(&space)?;
-        let container = self
-            .state
-            .outputs
-            .focused()
-            .map(|output| output.configuration.bounds())
-            .unwrap_or_else(|| Rectangle::new((0.0, 0.0).into(), runtime.configuration.bounds().size));
-        let (fitted, fit) = fit_rect(container, runtime.configuration.bounds().size)?;
-        let raw = Point::from((
-            (location.x - fitted.loc.x) / fit,
-            (location.y - fitted.loc.y) / fit,
-        ));
-        Some(runtime.configuration.clamp_input(raw))
     }
 
     pub fn capture_agent_space_png(
@@ -1205,39 +1825,18 @@ impl WaylandServer {
         R: AppearanceRenderer,
         R::TextureId: Send + Clone + 'static,
     {
-        let Some(view) = self.state.agent_spaces.view else {
-            return Ok(Vec::new());
-        };
-        if view.mode == AgentViewMode::Detached {
-            return Ok(Vec::new());
-        }
-        let on_target = output.is_none()
-            || self
-                .state
-                .outputs
-                .focused()
-                .is_some_and(|focused| Some(&focused.output.downgrade()) == output);
-        if !on_target {
-            return Ok(Vec::new());
-        }
-        let Some(runtime) = self.state.agent_spaces.runtimes.get(&view.space) else {
-            return Ok(Vec::new());
-        };
         let Some(programs) = programs else {
             return Ok(Vec::new());
         };
-        let container = target
-            .map(|config| config.bounds())
-            .or_else(|| {
-                self.state
-                    .outputs
-                    .focused()
-                    .map(|focused| focused.configuration.bounds())
-            })
-            .unwrap_or_else(|| {
-                Rectangle::new(geometry.origin.to_f64(), runtime.configuration.bounds().size)
-            });
-        let agent_size = runtime.configuration.bounds().size;
+        let Some(layout) = self.state.resolve_agent_view_layout(target, true) else {
+            return Ok(Vec::new());
+        };
+        if let Some(target_out) = output
+            && layout.output_identity.as_ref() != Some(target_out)
+        {
+            return Ok(Vec::new());
+        }
+        let view = &layout.view;
         let overlay = Overlay {
             programs,
             blur: blur_programs,
@@ -1245,48 +1844,147 @@ impl WaylandServer {
             revision: self.state.agent_spaces.view_revision,
         };
         let mut elements = Vec::new();
-        let (box_rect, fit, is_pip) = match view.mode {
-            AgentViewMode::Preview => {
-                let Some(rect) = pip_container(container, agent_size) else {
-                    return Ok(Vec::new());
-                };
-                let Some((fitted, fit)) = fit_rect(rect, agent_size) else {
-                    return Ok(Vec::new());
-                };
-                (fitted, fit, true)
-            }
-            AgentViewMode::Observe | AgentViewMode::Takeover => {
-                let Some((fitted, fit)) = fit_rect(container, agent_size) else {
-                    return Ok(Vec::new());
-                };
-                (fitted, fit, false)
-            }
-            AgentViewMode::Detached => return Ok(Vec::new()),
-        };
+        let frame_radius = u32::try_from(layout.radius.max(0)).unwrap_or(0);
+        let frame_shape = geometry.shape(layout.frame_rect, frame_radius);
 
-        if is_pip {
-            let pip_shape = geometry.shape(box_rect, 8);
-            elements.push(overlay.stroke(
-                &self.state.agent_spaces.preview_border_id,
-                pip_shape,
-                2.0,
-                [0.16, 0.75, 0.70, 0.92],
-            ));
-        } else {
-            let banner_rect = Rectangle::new(container.loc, (container.size.w, 4.0).into());
-            let banner_color = if view.mode == AgentViewMode::Takeover {
+        if view.chrome {
+            let accent = if view.mode == AgentViewMode::Takeover {
                 [0.92, 0.62, 0.14, 0.95]
             } else {
-                [0.16, 0.75, 0.70, 0.95]
+                [0.16, 0.75, 0.70, 0.92]
             };
-            elements.push(overlay.fill(
-                &self.state.agent_spaces.view_banner_id,
-                geometry.shape(banner_rect, 0),
-                banner_color,
+            elements.push(overlay.stroke(
+                &self.state.agent_spaces.preview_border_id,
+                frame_shape,
+                2.0,
+                overlay_color(accent, 1.0),
             ));
         }
 
-        let clip_shape = geometry.shape(box_rect, if is_pip { 8 } else { 0 });
+        if let Some(hdr) = layout.header_rect {
+            let phys_loc = |loc: Point<f64, Logical>| {
+                (loc - geometry.origin.to_f64()).to_physical(geometry.scale)
+            };
+            let space_name = self
+                .space(view.space)
+                .map_or_else(|| "Agent".to_owned(), |info| info.name);
+            let mut text_right = hdr.loc.x + hdr.size.w - 8.0;
+
+            if let Some(close_btn) = layout.close_button {
+                text_right = close_btn.loc.x - 6.0;
+                let hovered =
+                    self.state.agent_spaces.hovered_button == Some(AgentChromeButton::Close);
+                let fill = if hovered {
+                    [0.78, 0.24, 0.28, 0.96]
+                } else {
+                    CARD
+                };
+                if close_btn.size.w >= 12.0 && close_btn.size.h >= 10.0 {
+                    let font_px = ((close_btn.size.h * 0.68) as f32).clamp(9.0, 15.0);
+                    let mut cache = self.state.agent_spaces.close_label.borrow_mut();
+                    if let Some(label) = cache.render(
+                        "×",
+                        close_btn.size.w.round() as i32,
+                        close_btn.size.h.round() as i32,
+                        font_px,
+                        geometry.scale,
+                        [244, 246, 252, 255],
+                    ) {
+                        let lsz = label.logical_size();
+                        let pos = Point::from((
+                            close_btn.loc.x + (close_btn.size.w - f64::from(lsz.w)) * 0.5,
+                            close_btn.loc.y + (close_btn.size.h - f64::from(lsz.h)) * 0.5,
+                        ));
+                        elements.push(label.element(renderer, phys_loc(pos), 1.0)?);
+                    }
+                }
+                elements.push(overlay.fill(
+                    &self.state.agent_spaces.view_close_btn_id,
+                    geometry.shape(close_btn, 5),
+                    overlay_color(fill, 1.0),
+                ));
+            }
+
+            if let Some(mode_btn) = layout.mode_button {
+                text_right = mode_btn.loc.x - 6.0;
+                let hovered =
+                    self.state.agent_spaces.hovered_button == Some(AgentChromeButton::ModeToggle);
+                let fill = if hovered { CARD_HOVER } else { CARD };
+                let label_text = match view.mode {
+                    AgentViewMode::Preview | AgentViewMode::Observe => "Takeover",
+                    AgentViewMode::Takeover => "Observe",
+                    AgentViewMode::Detached => "",
+                };
+                if !label_text.is_empty() && mode_btn.size.w >= 24.0 && mode_btn.size.h >= 10.0 {
+                    let font_px = ((mode_btn.size.h * 0.52) as f32).clamp(8.5, 12.5);
+                    let mut cache = self.state.agent_spaces.mode_label.borrow_mut();
+                    if let Some(label) = cache.render(
+                        label_text,
+                        (mode_btn.size.w - 6.0).round() as i32,
+                        mode_btn.size.h.round() as i32,
+                        font_px,
+                        geometry.scale,
+                        [236, 240, 250, 255],
+                    ) {
+                        let lsz = label.logical_size();
+                        let pos = Point::from((
+                            mode_btn.loc.x + (mode_btn.size.w - f64::from(lsz.w)) * 0.5,
+                            mode_btn.loc.y + (mode_btn.size.h - f64::from(lsz.h)) * 0.5,
+                        ));
+                        elements.push(label.element(renderer, phys_loc(pos), 1.0)?);
+                    }
+                }
+                elements.push(overlay.fill(
+                    &self.state.agent_spaces.view_mode_btn_id,
+                    geometry.shape(mode_btn, 5),
+                    overlay_color(fill, 1.0),
+                ));
+            }
+
+            let title_text = match view.mode {
+                AgentViewMode::Takeover => format!("TAKEOVER · {space_name} · Super+Shift+Esc"),
+                AgentViewMode::Observe => format!("OBSERVE · {space_name} · Esc"),
+                AgentViewMode::Preview => format!("PREVIEW · {space_name}"),
+                AgentViewMode::Detached => String::new(),
+            };
+            let title_max_w = (text_right - (hdr.loc.x + 10.0)).round() as i32;
+            if !title_text.is_empty() && title_max_w >= 16 && hdr.size.h >= 12.0 {
+                let font_px = ((hdr.size.h * 0.42) as f32).clamp(8.5, 13.0);
+                let mut cache = self.state.agent_spaces.header_label.borrow_mut();
+                if let Some(label) = cache.render(
+                    &title_text,
+                    title_max_w,
+                    hdr.size.h.round() as i32,
+                    font_px,
+                    geometry.scale,
+                    [236, 240, 250, 255],
+                ) {
+                    let lsz = label.logical_size();
+                    let pos = Point::from((
+                        hdr.loc.x + 10.0,
+                        hdr.loc.y + (hdr.size.h - f64::from(lsz.h)) * 0.5,
+                    ));
+                    elements.push(label.element(renderer, phys_loc(pos), 1.0)?);
+                }
+            }
+
+            let divider = Rectangle::new(
+                (hdr.loc.x, hdr.loc.y + hdr.size.h - 1.0).into(),
+                (hdr.size.w, 1.0).into(),
+            );
+            elements.push(overlay.fill(
+                &self.state.agent_spaces.view_header_id,
+                geometry.shape(divider, 0),
+                overlay_color(OUTLINE, 1.0),
+            ));
+        }
+
+        let content_radius = if layout.header_rect.is_some() {
+            0
+        } else {
+            frame_radius
+        };
+        let clip_shape = geometry.shape(layout.content_rect, content_radius);
         for id in self.state.stacking.iter().rev() {
             let Some(window) = self
                 .state
@@ -1302,8 +2000,8 @@ impl WaylandServer {
                 continue;
             };
             let dest_logical = Rectangle::new(
-                box_rect.loc + loc.to_f64().upscale(fit),
-                geom.size.to_f64().upscale(fit),
+                layout.content_rect.loc + loc.to_f64().upscale(layout.fit),
+                geom.size.to_f64().upscale(layout.fit),
             );
             let dest_phys = Rectangle::new(
                 (dest_logical.loc - geometry.origin.to_f64())
@@ -1327,17 +2025,22 @@ impl WaylandServer {
             )?;
         }
 
-        if is_pip {
-            elements.push(overlay.fill(
-                &self.state.agent_spaces.preview_bg_id,
-                geometry.shape(box_rect, 8),
-                PANEL,
-            ));
+        let bg_shape = if view.chrome {
+            frame_shape
         } else {
+            clip_shape
+        };
+        elements.push(overlay.fill(
+            &self.state.agent_spaces.preview_bg_id,
+            bg_shape,
+            overlay_color(PANEL, 1.0),
+        ));
+
+        if let Some(dim) = layout.dim_area {
             elements.push(overlay.fill(
                 &self.state.agent_spaces.view_backdrop_id,
-                geometry.shape(container, 0),
-                [0.06, 0.07, 0.09, 1.0],
+                geometry.shape(dim, 0),
+                overlay_color([0.04, 0.05, 0.08, 0.42], 1.0),
             ));
         }
 
@@ -1369,6 +2072,7 @@ impl WaylandServer {
             focused,
             programs,
             blur_programs,
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             |visit| self.state.visit_windows_in_space(space, Some(&output_id), visit),
@@ -1547,6 +2251,7 @@ impl WaylandServer {
                 .state
                 .agent_spaces
                 .view
+                .as_ref()
                 .is_some_and(|view| view.space == space)
             {
                 self.state.output_update = true;

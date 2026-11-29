@@ -358,14 +358,13 @@ impl State {
             space.last_focus = outgoing_focus;
         }
         self.spaces.active = target;
-        if let Some(view) = self.agent_spaces.view
-            && matches!(
+        if self.agent_spaces.view.as_ref().is_some_and(|view| {
+            matches!(
                 view.mode,
                 super::AgentViewMode::Observe | super::AgentViewMode::Takeover
             )
-        {
-            self.agent_spaces.view = None;
-            self.agent_spaces.view_revision.increment();
+        }) {
+            self.agent_spaces.clear_view();
         }
 
         let saved = self

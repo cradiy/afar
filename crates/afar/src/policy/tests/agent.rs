@@ -563,3 +563,119 @@ fn control_agent_input_text_key_combo_and_scroll_validate_and_apply() {
     assert_eq!(bad_scroll_zero.code, "invalid_params");
     drop((top, xdg, surface, buf, file));
 }
+
+#[test]
+fn agent_view_control_supports_viewport_host_window_and_disconnect_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let reload =
+        ReloadSource::new(FileSelection::resolve(Some(dir.path().join("config.kdl"))).unwrap())
+            .unwrap();
+    let mut server = WaylandServer::new().unwrap();
+    let mut observations = Observations::new(&mut server, Publisher::new().unwrap());
+    observations.set_agent_socket_dir(dir.path().to_path_buf());
+    let mut policy = DesktopPolicy::new(&mut server, floating_settings()).unwrap();
+    output(&mut server, (1280, 720), 1.0);
+
+    let mut client = Client::new(&mut server);
+    let host_win = client.window(&mut server, (400, 300));
+    policy.reconcile_windows(&mut server, true);
+    let host_handle = format!(
+        "w{}",
+        server
+            .window(&host_win.id)
+            .unwrap()
+            .mapping_order()
+            .unwrap()
+    );
+
+    let created = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        42,
+        "agent.create",
+        json!({"name": "molon-view", "width": 640, "height": 360}),
+    )
+    .unwrap();
+    let space_handle = created["id"].as_str().unwrap().to_owned();
+
+    let call_raw = |obs: &Observations, srv: &mut WaylandServer, method: &str, params: Value| {
+        match obs.agent_request(make_request(method, params), 42, srv) {
+            Processed::Agent(reply) => reply,
+            _ => unreachable!(),
+        }
+    };
+
+    // 1. Custom viewport + chrome=false reports fitted content_rect and binds connection 42.
+    let vp_reply = call_raw(
+        &observations,
+        &mut server,
+        "agent.view",
+        json!({
+            "space": space_handle,
+            "mode": "takeover",
+            "chrome": false,
+            "viewport": { "x": 100.0, "y": 50.0, "width": 640.0, "height": 360.0, "radius": 10 }
+        }),
+    )
+    .unwrap();
+    assert_eq!(vp_reply["chrome"], false);
+    assert_eq!(vp_reply["content_rect"]["x"], 100.0);
+    assert_eq!(vp_reply["content_rect"]["y"], 50.0);
+    assert_eq!(vp_reply["content_rect"]["width"], 640.0);
+    assert_eq!(vp_reply["content_rect"]["height"], 360.0);
+
+    // Reject invalid combinations & parameters cleanly.
+    let bad_combo = call_raw(
+        &observations,
+        &mut server,
+        "agent.view",
+        json!({
+            "space": space_handle,
+            "mode": "observe",
+            "host_window": host_handle,
+            "viewport": { "x": 0.0, "y": 0.0, "width": 200.0, "height": 150.0, "output": "Winit-1" }
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(bad_combo.code, "invalid_params");
+
+    let missing_host = call_raw(
+        &observations,
+        &mut server,
+        "agent.view",
+        json!({
+            "space": space_handle,
+            "mode": "observe",
+            "host_window": "w999999"
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(missing_host.code, "not_found");
+
+    // 2. Host-window attachment exposes host_window handle and tracks host placement.
+    let host_reply = call_raw(
+        &observations,
+        &mut server,
+        "agent.view",
+        json!({
+            "space": space_handle,
+            "mode": "takeover",
+            "host_window": host_handle,
+            "chrome": false
+        }),
+    )
+    .unwrap();
+    assert_eq!(host_reply["host_window"], host_handle);
+    assert_eq!(host_reply["chrome"], false);
+    assert!(host_reply["content_rect"].is_object());
+
+    // 3. Because connection 42 is not live in `publisher`, sync automatically falls back to built-in chrome=true.
+    observations.sync(&mut server, &policy, &reload).unwrap();
+    let snap = observations.snapshot();
+    assert_eq!(snap["agent_view"]["chrome"], true);
+    assert_eq!(snap["agent_view"]["viewport"], Value::Null);
+    assert_eq!(snap["agent_view"]["host_window"], Value::Null);
+    assert_eq!(snap["agent_view"]["mode"], "takeover");
+}

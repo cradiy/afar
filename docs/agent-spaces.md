@@ -109,10 +109,10 @@ Humans can view or control an Agent Space from the desktop session through
 | Mode | Display Behavior | Physical Human Input | `agent.input` Allowed |
 | --- | --- | --- | --- |
 | `detached` | Normal interactive desktop | Desktop session | Yes |
-| `preview` | Non-interactive corner picture-in-picture overlay | Desktop session | Yes |
-| `observe` | Full-screen live view over the active output | Blocked from Agent Space; desktop shortcuts still work | Yes |
-| `takeover` (`exclusive: true`, default) | Full-screen live view over the active output | Routed to the Agent Space seat | No (`takeover_active`) |
-| `takeover` (`exclusive: false`, CLI `--shared`) | Full-screen live view over the active output | Routed to the Agent Space seat | Yes |
+| `preview` | Picture-in-picture overlay in `work_area` (or custom `viewport` / `host_window`) | Desktop session (header buttons handle clicks) | Yes |
+| `observe` | Non-fullscreen floating stage in `work_area` with dimmed backdrop (or custom `viewport` / `host_window`) | Blocked from Agent Space; desktop, shell layers, `Escape`, outside-click, and header buttons remain usable | Yes |
+| `takeover` (`exclusive: true`, default) | Non-fullscreen floating stage in `work_area` (or custom `viewport` / `host_window`) | Pointer inside unoccluded `content_rect` and keyboard (when not blocked by exclusive overlay or another focused window) route to the Agent Space seat | No (`takeover_active`) |
+| `takeover` (`exclusive: false`, CLI `--shared`) | Non-fullscreen floating stage in `work_area` (or custom `viewport` / `host_window`) | Pointer inside unoccluded `content_rect` and keyboard route to the Agent Space seat | Yes |
 
 View transitions follow these rules:
 
@@ -121,7 +121,21 @@ View transitions follow these rules:
   `preview` PiP overlays across workspace switches.
 - Pressing `Super+Shift+Escape` detaches any active `agent_view` (including
   `preview`, `observe`, and `takeover`) without stealing `agent.input`
-  automation after detach.
+  automation after detach. In `observe`, pressing `Escape` (when focused on the
+  stage/host without an exclusive layer surface above) or clicking outside the
+  built-in stage also detaches back to `detached`.
+- Built-in chrome (`chrome: true`, default when neither `viewport` nor
+  `host_window` is provided) renders a header bar with mode indicator, exit
+  shortcut hint, a clickable `Observe`/`Takeover` toggle button, and a `×` close
+  button.
+- External shell integration (`chrome: false` with `viewport` and/or
+  `host_window`) renders unhosted views above desktop windows and below `top` /
+  `overlay` layer surfaces so shell panels remain visible and clickable; when
+  `host_window` is set, content renders inside the host `xdg-shell` window's
+  client area and follows its stacking, geometry, and motion. Closing a
+  `host_window` detaches `agent_view`; if the control connection owning a
+  hosted `viewport` / `host_window` / `chrome: false` view disconnects, Afar
+  automatically clears hosting and falls back to built-in `chrome: true`.
 - `session_locked` blocks setting a non-detached view (`locked`) and suppresses
   agent input injection. While unlocked, headless Agent Space focus and
   `agent.input` continue operating even if the host desktop VT is paused
@@ -179,7 +193,7 @@ protocol (`protocol: 1` advertised by `hello`).
   `command.execute`: `space.switch`, `space.step`, and `window.move_to_space`.
 - `state.get` includes:
   - `active_space`: active interactive space handle string (`"s1"`, ...)
-  - `agent_view`: active view object (`{ "space", "mode", "exclusive" }`) or
+  - `agent_view`: active view object (`{ "space", "mode", "exclusive", "chrome", "viewport", "host_window", "content_rect" }`) or
     `null`
   - `spaces`: array of `{ "id", "kind" ("interactive"|"agent"), "name", "slot", "active", "window_count" }`
   - `windows`: interactive windows only, each carrying `"space"`.
@@ -345,8 +359,23 @@ Request params:
 | `mode` | string | Yes | `"detached"`, `"preview"`, `"observe"`, or `"takeover"` |
 | `space` | string \| null | For non-detached | Agent Space handle |
 | `exclusive` | boolean | No | Used by `"takeover"`, default `true` |
+| `viewport` | object \| null | No | Custom viewport `{ "x": f64, "y": f64, "width": f64 (>= 64), "height": f64 (>= 64), "output"?: string \| null, "radius"?: 0..=32 }`; output-relative when unhosted or window-local when `host_window` is set |
+| `chrome` | boolean \| null | No | Show Afar's built-in header/border chrome; defaults to `true` when neither `viewport` nor `host_window` is provided, and `false` otherwise |
+| `host_window` | string \| null | No | Interactive desktop window handle (`"w<N>"`) hosting the Agent Space view |
 
-Result: `{ "space": <handle|null>, "mode": "<mode>", "exclusive": <bool> }`.
+Result:
+
+```json
+{
+  "space": "<handle|null>",
+  "mode": "<mode>",
+  "exclusive": false,
+  "chrome": true,
+  "viewport": { "x": 0.0, "y": 0.0, "width": 1280.0, "height": 720.0, "output": "DP-1", "radius": 12 },
+  "host_window": "w1",
+  "content_rect": { "x": 0.0, "y": 0.0, "width": 1280.0, "height": 720.0, "output": "DP-1" }
+}
+```
 
 ### 6.6 Error Codes
 

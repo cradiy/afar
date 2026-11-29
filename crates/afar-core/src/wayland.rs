@@ -126,6 +126,7 @@ mod xwm;
 
 pub use agent_space::{
     AgentScreenshot, AgentSpaceLifetime, AgentSpaceMeta, AgentView, AgentViewMode,
+    AgentViewOptions, AgentViewRect, AgentViewViewport,
 };
 pub use app_menu::AppMenuAddress;
 pub(crate) use capture::{CaptureContent, CaptureRequest, ShmReadback, WindowCaptureScene};

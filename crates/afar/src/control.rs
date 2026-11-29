@@ -454,7 +454,7 @@ impl Observations {
             }
             let spaces = spaces_record(server);
             let active_space = format!("s{}", server.active_space().raw());
-            let agent_view = agent_view_record(server.agent_view());
+            let agent_view = agent_view_record(server);
             if self.spaces != spaces || self.active_space != active_space || self.agent_view != agent_view {
                 changed = true;
                 self.spaces = spaces;
@@ -1063,12 +1063,45 @@ fn agent_view_mode_str(mode: afar_core::wayland::AgentViewMode) -> &'static str 
     }
 }
 
-fn agent_view_record(view: Option<afar_core::wayland::AgentView>) -> Value {
-    match view {
+fn agent_viewport_record(vp: &afar_core::wayland::AgentViewViewport) -> Value {
+    json!({
+        "x": vp.x,
+        "y": vp.y,
+        "width": vp.width,
+        "height": vp.height,
+        "output": vp.output,
+        "radius": vp.radius,
+    })
+}
+
+fn agent_view_rect_record(rect: &afar_core::wayland::AgentViewRect) -> Value {
+    json!({
+        "x": rect.x,
+        "y": rect.y,
+        "width": rect.width,
+        "height": rect.height,
+        "output": rect.output,
+    })
+}
+
+fn agent_view_record(server: &WaylandServer) -> Value {
+    match server.agent_view() {
         Some(view) if view.mode != afar_core::wayland::AgentViewMode::Detached => json!({
             "space": space_handle(view.space),
             "mode": agent_view_mode_str(view.mode),
             "exclusive": view.exclusive,
+            "chrome": view.chrome,
+            "viewport": view.viewport.as_ref().map(agent_viewport_record),
+            "host_window": view.host_window.as_ref().and_then(|id| {
+                server
+                    .window(id)
+                    .and_then(|w| w.mapping_order())
+                    .map(|mapping| format!("w{mapping}"))
+            }),
+            "content_rect": server
+                .agent_view_content_rect()
+                .as_ref()
+                .map(agent_view_rect_record),
         }),
         _ => Value::Null,
     }
@@ -1181,7 +1214,7 @@ fn handle_agent_request(
                 Err(error) => Processed::Agent(Err(error)),
             };
         }
-        "agent.view" => agent_view(server, &request),
+        "agent.view" => agent_view(server, connection, &request),
         _ => Err(Failure::new("unknown_method", "Unknown control method")),
     };
     Processed::Agent(reply)
@@ -1791,11 +1824,72 @@ pub(crate) fn window_screenshot_reply(
     }))
 }
 
-fn agent_view(server: &mut WaylandServer, request: &Request) -> Reply {
-    use afar_core::wayland::AgentViewMode;
+fn parse_agent_view_viewport(
+    raw: &afar_control::serde_json::Map<String, Value>,
+) -> Result<afar_core::wayland::AgentViewViewport, Failure> {
+    let invalid = |msg: &str| Failure::new("invalid_params", msg);
+    for key in raw.keys() {
+        if !matches!(
+            key.as_str(),
+            "x" | "y" | "width" | "height" | "output" | "radius"
+        ) {
+            return Err(invalid("Unknown field in agent.view viewport"));
+        }
+    }
+    let num = |key: &str| -> Result<f64, Failure> {
+        let v = raw
+            .get(key)
+            .and_then(Value::as_f64)
+            .ok_or_else(|| invalid(&format!("viewport.{key} must be a finite number")))?;
+        if !v.is_finite() {
+            return Err(invalid(&format!("viewport.{key} must be finite")));
+        }
+        Ok(v)
+    };
+    let x = num("x")?;
+    let y = num("y")?;
+    let width = num("width")?;
+    let height = num("height")?;
+    if width < 64.0 || height < 64.0 {
+        return Err(invalid("viewport width and height must be >= 64"));
+    }
+    let output = match raw.get("output") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) if !name.is_empty() && !name.contains('\0') => {
+            Some(name.clone())
+        }
+        Some(_) => return Err(invalid("viewport.output must be a non-empty string or null")),
+    };
+    let radius = match raw.get("radius") {
+        None => 0,
+        Some(v) => {
+            let r = v
+                .as_i64()
+                .ok_or_else(|| invalid("viewport.radius must be an integer"))?;
+            if !(0..=32).contains(&r) {
+                return Err(invalid("viewport.radius must be in 0..=32"));
+            }
+            r as i32
+        }
+    };
+    Ok(afar_core::wayland::AgentViewViewport {
+        x,
+        y,
+        width,
+        height,
+        output,
+        radius,
+    })
+}
+
+fn agent_view(server: &mut WaylandServer, connection: u64, request: &Request) -> Reply {
+    use afar_core::wayland::{AgentViewMode, AgentViewOptions};
     let invalid = |msg: &str| Failure::new("invalid_params", msg);
     for key in request.params.keys() {
-        if !matches!(key.as_str(), "space" | "mode" | "exclusive") {
+        if !matches!(
+            key.as_str(),
+            "space" | "mode" | "exclusive" | "viewport" | "chrome" | "host_window"
+        ) {
             return Err(invalid("Unknown parameter for agent.view"));
         }
     }
@@ -1820,26 +1914,92 @@ fn agent_view(server: &mut WaylandServer, request: &Request) -> Reply {
             .as_bool()
             .ok_or_else(|| invalid("exclusive must be a boolean"))?,
     };
-    let view = server.set_agent_view(space, mode, exclusive).map_err(|error| {
-        Failure::new(
-            match error {
-                afar_core::wayland::OperationError::Locked => "locked",
-                afar_core::wayland::OperationError::StaleTarget => "not_found",
-                _ => "internal_error",
-            },
-            error.to_string(),
-        )
-    })?;
+    let chrome = match request.params.get("chrome") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_bool()
+                .ok_or_else(|| invalid("chrome must be a boolean"))?,
+        ),
+    };
+    let viewport = match request.params.get("viewport") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) => Some(parse_agent_view_viewport(map)?),
+        Some(_) => return Err(invalid("viewport must be an object or null")),
+    };
+    let host_window = match request.params.get("host_window") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let mapping =
+                parse_window_handle(raw).ok_or_else(|| invalid("Invalid host_window handle"))?;
+            let id = server
+                .mapped_windows()
+                .find(|w| !server.is_agent_space(w.space()) && w.mapping_order() == Some(mapping))
+                .map(|w| w.id().clone())
+                .ok_or_else(|| Failure::new("not_found", "Host window not found"))?;
+            Some(id)
+        }
+        Some(_) => return Err(invalid("host_window must be a window handle string or null")),
+    };
+    if host_window.is_some() && viewport.as_ref().is_some_and(|vp| vp.output.is_some()) {
+        return Err(invalid(
+            "viewport.output cannot be combined with host_window",
+        ));
+    }
+    if mode == AgentViewMode::Detached
+        && (viewport.is_some() || host_window.is_some() || chrome.is_some())
+    {
+        return Err(invalid(
+            "viewport, host_window, and chrome cannot be set when detaching",
+        ));
+    }
+    let hosted_by_client = viewport.is_some() || host_window.is_some() || chrome == Some(false);
+    let view = server
+        .set_agent_view_options(AgentViewOptions {
+            space,
+            mode,
+            exclusive,
+            chrome,
+            viewport,
+            host_window,
+            host_connection: hosted_by_client.then_some(connection),
+        })
+        .map_err(|error| {
+            Failure::new(
+                match error {
+                    afar_core::wayland::OperationError::Locked => "locked",
+                    afar_core::wayland::OperationError::StaleTarget => "not_found",
+                    afar_core::wayland::OperationError::Unsupported => "invalid_params",
+                    _ => "internal_error",
+                },
+                error.to_string(),
+            )
+        })?;
     Ok(match view {
         Some(view) => json!({
             "space": space_handle(view.space),
             "mode": agent_view_mode_str(view.mode),
             "exclusive": view.exclusive,
+            "chrome": view.chrome,
+            "viewport": view.viewport.as_ref().map(agent_viewport_record),
+            "host_window": view.host_window.as_ref().and_then(|id| {
+                server
+                    .window(id)
+                    .and_then(|w| w.mapping_order())
+                    .map(|mapping| format!("w{mapping}"))
+            }),
+            "content_rect": server
+                .agent_view_content_rect()
+                .as_ref()
+                .map(agent_view_rect_record),
         }),
         None => json!({
             "space": Value::Null,
             "mode": "detached",
             "exclusive": false,
+            "chrome": true,
+            "viewport": Value::Null,
+            "host_window": Value::Null,
+            "content_rect": Value::Null,
         }),
     })
 }

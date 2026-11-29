@@ -399,15 +399,27 @@ impl State {
                 .as_ref()
                 .and_then(Resource::client)
                 .is_some_and(|client| client.get_data::<super::ClientState>().is_some());
-        let takeover_space = (!self.session_lock.active())
-            .then(|| {
-                self.agent_spaces
-                    .view
-                    .filter(|view| view.mode == super::AgentViewMode::Takeover)
-                    .map(|view| view.space)
-            })
-            .flatten();
+        let exclusive_layer = !self.session_lock.active() && self.exclusive_layer().is_some();
+        let current_view = (!self.session_lock.active())
+            .then_some(self.agent_spaces.view.as_ref())
+            .flatten()
+            .filter(|view| {
+                view.host_window.as_ref().is_none_or(|host| {
+                    matches!(
+                        self.keyboard_focus.as_ref(),
+                        Some(super::scene::SceneOwner::Window(id)) if id == host
+                    )
+                })
+            });
+        let takeover_space = (!exclusive_layer)
+            .then_some(current_view)
+            .flatten()
+            .filter(|view| view.mode == super::AgentViewMode::Takeover)
+            .map(|view| view.space);
+        let observe_detach_on_esc = !exclusive_layer
+            && current_view.is_some_and(|view| view.mode == super::AgentViewMode::Observe);
         let mut forward_to_agent = false;
+        let mut detach_observe = false;
         let filter = |data: &mut Self, modifiers: &ModifiersState, symbol: KeysymHandle<'_>| {
             let modifiers_changed = data.input_method.physical_modifiers != *modifiers;
             let operation = data
@@ -423,10 +435,12 @@ impl State {
             // Resolve Escape through the physical keymap, including remaps.
             // Smithay filters only genuine key transitions; an Escape already
             // delivered before the operation cannot cancel it as a repeat.
+            let is_escape =
+                symbol.modified_sym().raw() == smithay::input::keyboard::xkb::keysyms::KEY_Escape;
             if match_shortcut
                 && state == KeyState::Pressed
                 && (data.data_device.drag.is_some() || data.interaction.is_some())
-                && symbol.modified_sym().raw() == smithay::input::keyboard::xkb::keysyms::KEY_Escape
+                && is_escape
             {
                 data.key_filter.cancel_press();
                 data.key_filter.intercepted.insert(key);
@@ -501,6 +515,17 @@ impl State {
                 data.keyboard_trigger = None;
                 return FilterResult::Intercept((false, modifiers_changed));
             }
+            if observe_detach_on_esc
+                && match_shortcut
+                && state == KeyState::Pressed
+                && is_escape
+            {
+                data.key_filter.cancel_press();
+                data.key_filter.intercepted.insert(key);
+                data.keyboard_trigger = None;
+                detach_observe = true;
+                return FilterResult::Intercept((false, modifiers_changed));
+            }
             if takeover_space.is_some() {
                 forward_to_agent = true;
                 data.keyboard_trigger = None;
@@ -538,6 +563,11 @@ impl State {
             FilterResult::<(bool, bool)>::Forward
         };
         let filtered = keyboard.input_from_source(source, self, key, state, serial, time, filter);
+        if detach_observe {
+            self.agent_spaces.clear_view();
+            self.output_update = true;
+            self.refresh_pointer(time);
+        }
         if forward_to_agent && let Some(space) = takeover_space {
             self.forward_key_to_agent_space(space, key, state, serial, time);
         }

@@ -51,9 +51,11 @@ impl WaylandServer {
             return;
         }
         if !self.session_locked()
-            && self
-                .agent_view()
-                .is_some_and(|view| view.mode == super::AgentViewMode::Takeover)
+            && (!self.state.agent_spaces.takeover_pressed_buttons.is_empty()
+                || self
+                    .state
+                    .agent_takeover_pointer_target(self.state.pointer.current_location(), false)
+                    .is_some())
         {
             return;
         }
@@ -115,9 +117,14 @@ impl WaylandServer {
                 self.state.reveal_cursor_from_typing();
             }
             self.state.pointer_present = true;
+            self.state.refresh_agent_view_hover(location);
+            let takeover_held = !self.state.agent_spaces.takeover_pressed_buttons.is_empty();
             if !self.session_locked()
-                && let Some(view) = self.agent_view()
-                && view.mode == super::AgentViewMode::Takeover
+                && !self.state.screenshot.is_active()
+                && !self.state.pointer.is_grabbed()
+                && let Some((space, mapped)) = self
+                    .state
+                    .agent_takeover_pointer_target(location, takeover_held)
             {
                 let pointer = self.state.pointer.clone();
                 pointer.motion(
@@ -130,9 +137,7 @@ impl WaylandServer {
                     },
                 );
                 pointer.frame(&mut self.state);
-                if let Some(mapped) = self.map_takeover_pointer(view.space, location) {
-                    self.agent_space_pointer_motion(view.space, mapped, time);
-                }
+                self.agent_space_pointer_motion(space, mapped, time);
                 return;
             }
             self.state.refresh_constraints(false);
@@ -153,12 +158,35 @@ impl WaylandServer {
             return;
         }
         if !self.session_locked()
-            && let Some(view) = self.agent_view()
-            && view.mode == super::AgentViewMode::Takeover
+            && !self.state.screenshot.is_active()
+            && !self.state.pointer.is_grabbed()
         {
-            self.state.notify_activity();
-            self.agent_space_pointer_button(view.space, button, state, time);
-            return;
+            if state == ButtonState::Released
+                && self.state.agent_spaces.takeover_pressed_buttons.remove(&button)
+                && let Some(view) = self.agent_view()
+                && view.mode == super::AgentViewMode::Takeover
+            {
+                self.state.notify_activity();
+                self.agent_space_pointer_button(view.space, button, state, time);
+                return;
+            }
+            let location = self.state.pointer.current_location();
+            if state == ButtonState::Pressed
+                && button == 0x110
+                && self.handle_agent_view_click(location)
+            {
+                self.state.notify_activity();
+                return;
+            }
+            if state == ButtonState::Pressed
+                && let Some((space, mapped)) = self.state.agent_takeover_pointer_target(location, false)
+            {
+                self.state.agent_spaces.takeover_pressed_buttons.insert(button);
+                self.state.notify_activity();
+                self.agent_space_pointer_motion(space, mapped, time);
+                self.agent_space_pointer_button(space, button, state, time);
+                return;
+            }
         }
         if !self.state.virtual_pointers.button(button, state) {
             return;
@@ -251,11 +279,14 @@ impl WaylandServer {
             return;
         }
         if !self.session_locked()
-            && let Some(view) = self.agent_view()
-            && view.mode == super::AgentViewMode::Takeover
+            && !self.state.screenshot.is_active()
+            && !self.state.pointer.is_grabbed()
+            && let Some((space, _)) = self
+                .state
+                .agent_takeover_pointer_target(self.state.pointer.current_location(), false)
         {
             self.state.notify_activity();
-            self.agent_space_pointer_axis(view.space, frame);
+            self.agent_space_pointer_axis(space, frame);
             return;
         }
         self.state.notify_activity();

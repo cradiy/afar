@@ -96,7 +96,8 @@ impl WaylandServer {
                 | super::scene::SceneNode::Closing(_)
                 | super::scene::SceneNode::ClosingLayer(_)
                 | super::scene::SceneNode::Titlebar { .. }
-                | super::scene::SceneNode::Tabs { .. } => {}
+                | super::scene::SceneNode::Tabs { .. }
+                | super::scene::SceneNode::AgentView => {}
             }
             std::ops::ControlFlow::Continue(())
         });

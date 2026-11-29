@@ -76,15 +76,17 @@ flowchart TB
 | 模式 | 画面呈现 | 物理键鼠归属 | 是否允许 `agent.input` |
 | --- | --- | --- | --- |
 | `detached` | 正常交互式桌面 | 桌面会话 | 允许 |
-| `preview` | 桌面角落非交互式画中画悬浮预览 | 桌面会话 | 允许 |
-| `observe` | 独占当前输出的全屏实时只读画面 | 禁止进入 Agent Space；桌面快捷键仍可用 | 允许 |
-| `takeover`（`exclusive: true`，默认） | 全屏实时视图 | 物理键鼠全部路由至 Agent Space Seat | 拒绝（返回 `takeover_active`） |
-| `takeover`（`exclusive: false`，CLI `--shared`） | 全屏实时视图 | 物理键鼠路由至 Agent Space Seat | 允许（人机协同操作） |
+| `preview` | 桌面 `work_area` 角落画中画悬浮窗（或自定义 `viewport` / `host_window`） | 桌面会话（内置顶栏按钮可点击切换/关闭） | 允许 |
+| `observe` | `work_area` 内非全屏居中浮窗 + 背景微暗遮罩（或自定义 `viewport` / `host_window`） | 禁止进入 Agent Space；桌面快捷键、Shell 浮层、`Esc`、点外部及顶栏按钮可用 | 允许 |
+| `takeover`（`exclusive: true`，默认） | `work_area` 内非全屏居中浮窗（或自定义 `viewport` / `host_window`） | 仅未被遮挡的 `content_rect` 内指针与当前键盘焦点路由至 Agent Space Seat | 拒绝（返回 `takeover_active`） |
+| `takeover`（`exclusive: false`，CLI `--shared`） | `work_area` 内非全屏居中浮窗（或自定义 `viewport` / `host_window`） | 仅未被遮挡的 `content_rect` 内指针与当前键盘焦点路由至 Agent Space Seat | 允许（人机协同操作） |
 
 视图状态转换规则：
 
 - 切换交互工作空间（`space.switch` / `space.step`）会自动将 `observe` 与 `takeover` 退出回 `detached`，但会保留 `preview` 画中画悬浮窗跨工作区持续显示。
-- 按下 `Super+Shift+Escape` 会立即脱离任何当前活跃的 `agent_view`（包括 `preview`、`observe` 与 `takeover`）。
+- 按下 `Super+Shift+Escape` 会立即脱离任何当前活跃的 `agent_view`（包括 `preview`、`observe` 与 `takeover`）。在 `observe` 模式下（未打开独占键盘浮层且宿主聚焦时），直接按 `Escape` 或点击默认浮窗外部暗色区域也可一键退出。
+- 内置控制条（未指定 `viewport`/`host_window` 时默认 `chrome: true`）会绘制模式标识、退出快捷键提示、可点击的 `Observe`/`Takeover` 切换按钮与 `×` 关闭按钮。
+- 外部 Shell 托管（传 `viewport` / `host_window` / `chrome: false`）：非窗口宿主模式将画面合成在桌面窗口之上、`top`/`overlay` 层之下，保证 Shell 面板可见且可点击；指定 `host_window` 时将画面贴入该交互窗口的客户区并跟随其层级、几何和动画。关闭 `host_window` 会立即脱离视图；若发起托管的 `afar-control` 连接断开，Afar 会自动清除 `viewport`/`host_window` 并恢复默认 `chrome: true` 兜底界面。
 - 会话处于锁屏状态（`session_locked`）时禁止切入任何非 `detached` 查看模式（返回 `locked`），并抑制 AI 输入注入；未锁屏时，即使宿主桌面所在的物理 VT 处于暂停状态（`active: false`），后台无头 Agent Space 的焦点管理与 `agent.input` 虚拟输入仍可正常执行。
 
 ---
@@ -125,7 +127,7 @@ Agent Space 控制接口集成于既有按行分隔 JSON 的 `afar-control` 协�
   `space.switch`、`space.step` 与 `window.move_to_space`。
 - `state.get` 返回对象新增字段：
   - `active_space`：当前激活的交互工作空间句柄（如 `"s1"`）
-  - `agent_view`：当前人工查看视图 `{ "space", "mode", "exclusive" }` 或 `null`
+  - `agent_view`：当前人工查看视图 `{ "space", "mode", "exclusive", "chrome", "viewport", "host_window", "content_rect" }` 或 `null`
   - `spaces`：全部空间摘要数组 `{ "id", "kind" ("interactive"|"agent"), "name", "slot", "active", "window_count" }`
   - `windows`：仅包含交互工作空间中的窗口，每条窗口记录均包含 `"space"` 字段。
 - `desktop.changed` 在空间增删、切换或 `agent_view` 变更时发出 `spaces.changed` 变更项。
@@ -252,8 +254,23 @@ Agent Space 控制接口集成于既有按行分隔 JSON 的 `afar-control` 协�
 | `mode` | string | 是 | `"detached"`、`"preview"`、`"observe"` 或 `"takeover"` |
 | `space` | string \| null | 非 `detached` 时必填 | 目标 Agent Space 句柄 |
 | `exclusive` | boolean | 否 | 仅 `"takeover"` 模式使用，默认 `true` |
+| `viewport` | object \| null | 否 | 自定义视口 `{ "x": f64, "y": f64, "width": f64 (>= 64), "height": f64 (>= 64), "output"?: string \| null, "radius"?: 0..=32 }`；无宿主时相对输出左上角，指定 `host_window` 时相对该窗口左上角 |
+| `chrome` | boolean \| null | 否 | 是否绘制 Afar 内置顶栏与边框；未传 `viewport`/`host_window` 时默认 `true`，否则默认 `false` |
+| `host_window` | string \| null | 否 | 承载视图的桌面交互窗口句柄（如 `"w1"`） |
 
-返回结果：`{ "space": <handle|null>, "mode": "<mode>", "exclusive": <bool> }`。
+返回结果：
+
+```json
+{
+  "space": "<handle|null>",
+  "mode": "<mode>",
+  "exclusive": false,
+  "chrome": true,
+  "viewport": { "x": 0.0, "y": 0.0, "width": 1280.0, "height": 720.0, "output": "DP-1", "radius": 12 },
+  "host_window": "w1",
+  "content_rect": { "x": 0.0, "y": 0.0, "width": 1280.0, "height": 720.0, "output": "DP-1" }
+}
+```
 
 ### 6.6 错误码
 

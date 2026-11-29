@@ -697,7 +697,7 @@ fn agent_view_preview_observe_takeover_rendering_input_and_png_capture() {
     assert!(pip_pixels.contains(&0xffff0000));
     assert!(pip_pixels.contains(&0xff0000ff));
 
-    // 3. Observe (full-screen watch): shows BLUE, hides RED, AI input NOT blocked.
+    // 3. Observe (non-fullscreen centered stage): shows BLUE and dims RED behind stage; AI input NOT blocked.
     server
         .set_agent_view(Some(agent), AgentViewMode::Observe, false)
         .unwrap();
@@ -705,6 +705,19 @@ fn agent_view_preview_observe_takeover_rendering_input_and_png_capture() {
     let (obs_pixels, _, _) = canvas.render_on(&server, Some(&desktop_output));
     assert!(obs_pixels.contains(&0xff0000ff));
     assert!(!obs_pixels.contains(&0xffff0000));
+    // Built-in Observe lets Escape and outside-stage clicks detach back to Detached.
+    server.pointer_motion((2.0, 2.0).into(), InputTime::from_millis(40));
+    server.pointer_button(0x110, ButtonState::Pressed, InputTime::from_millis(41));
+    server.pointer_button(0x110, ButtonState::Released, InputTime::from_millis(42));
+    assert!(server.agent_view().is_none());
+
+    // Pressing Escape also detaches Observe cleanly.
+    server
+        .set_agent_view(Some(agent), AgentViewMode::Observe, false)
+        .unwrap();
+    server.keyboard_key(Keycode::new(9), KeyState::Pressed, InputTime::from_millis(45));
+    server.keyboard_key(Keycode::new(9), KeyState::Released, InputTime::from_millis(46));
+    assert!(server.agent_view().is_none());
 
     // 4. Takeover (exclusive): blocks AI input, leaves desktop pointer, and routes physical mouse/key to Agent Space only.
     server
@@ -1188,4 +1201,205 @@ fn headless_agent_space_input_works_while_host_vt_is_paused() {
     client.sync(&mut server);
     assert!(!pointer::take(&a_ptr_events).is_empty());
     assert!(!keyboard::take(&a_kbd_events).is_empty());
+}
+
+#[test]
+fn agent_view_custom_viewport_layer_passthrough_and_host_window_lifecycle() {
+    use super::layer::Shell;
+    use wayland_protocols_wlr::layer_shell::v1::client::{
+        zwlr_layer_shell_v1 as shell, zwlr_layer_surface_v1 as layer,
+    };
+    use crate::wayland::{AgentViewMode, AgentViewOptions, AgentViewViewport};
+
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            size: (640, 480).into(),
+            scale: 1.0,
+            refresh_millihertz: 0,
+            location: (0, 0).into(),
+        },
+    );
+    let output_id = server.output_identity().unwrap();
+    let mut canvas = Canvas::new((640, 480), (0, 0), 1.0);
+
+    let agent = server.create_agent_space_with_output("hosted", (320, 240).into(), 1.0);
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("hosted.sock");
+    server.bind_agent_space_socket(agent, sock.clone()).unwrap();
+
+    let mut shell = Shell::new(&mut server);
+    let (_, shell_ptr_events) = pointer::bind(&mut shell.client, &mut server);
+    let overlay = shell.layer(
+        shell::Layer::Overlay,
+        (640, 40),
+        layer::Anchor::Top | layer::Anchor::Left | layer::Anchor::Right,
+        0,
+        layer::KeyboardInteractivity::None,
+    );
+    let _overlay_buf = overlay.map(&mut shell, &mut server, (640, 40), 0xff22aa44);
+
+    let mut desktop = TestClient::connect(&mut server);
+    let (_, desktop_ptr_events) = pointer::bind(&mut desktop, &mut server);
+    let (_, desktop_kbd_events) = keyboard::bind(&mut desktop, &mut server);
+    let host = Native::new(&desktop);
+    let host_buf = solid(&desktop, (360, 280), 0xffff0000);
+    host.map(&mut desktop, &mut server, &host_buf);
+    let host_id = host.id(&server, &desktop);
+    assert!(server.place_window(&host_id, (40, 60).into()));
+
+    let other = Native::new(&desktop);
+    let other_buf = solid(&desktop, (100, 100), 0xffffff00);
+    other.map(&mut desktop, &mut server, &other_buf);
+    let other_id = other.id(&server, &desktop);
+    assert!(server.place_window(&other_id, (440, 80).into()));
+    assert!(server.set_keyboard_focus(Some(&host_id)));
+    desktop.sync(&mut server);
+
+    let mut agent_client = connect_agent_socket(&mut server, &sock);
+    let (_, agent_ptr_events) = pointer::bind(&mut agent_client, &mut server);
+    let (_, agent_kbd_events) = keyboard::bind(&mut agent_client, &mut server);
+    let agent_win = Native::new(&agent_client);
+    let blue_buf = solid(&agent_client, (320, 240), 0xff0000ff);
+    agent_win.map(&mut agent_client, &mut server, &blue_buf);
+    let agent_id = agent_win.id(&server, &agent_client);
+    assert!(server.place_window(&agent_id, (0, 0).into()));
+    agent_client.sync(&mut server);
+    let _ = pointer::take(&agent_ptr_events);
+    let _ = keyboard::take(&agent_kbd_events);
+
+    // 1. Layer-shell custom viewport overlaps Overlay: Overlay stays visible and receives clicks.
+    server
+        .set_agent_view_options(AgentViewOptions {
+            space: Some(agent),
+            mode: AgentViewMode::Takeover,
+            exclusive: true,
+            chrome: Some(false),
+            viewport: Some(AgentViewViewport {
+                x: 80.0,
+                y: 20.0,
+                width: 320.0,
+                height: 240.0,
+                output: None,
+                radius: 8,
+            }),
+            host_window: None,
+            host_connection: Some(77),
+        })
+        .unwrap();
+    let (pixels, _, _) = canvas.render_on(&server, Some(&output_id));
+    // Pixel (100, 30) is inside both Overlay (y < 40) and viewport (y >= 20): Overlay wins.
+    assert_eq!(pixels[30 * 640 + 100], 0xff22aa44);
+    // Pixel (100, 120) is inside viewport below Overlay: Agent Space BLUE renders.
+    assert_eq!(pixels[120 * 640 + 100], 0xff0000ff);
+
+    server.pointer_motion((100.0, 30.0).into(), InputTime::from_millis(10));
+    server.pointer_button(0x110, ButtonState::Pressed, InputTime::from_millis(11));
+    server.pointer_button(0x110, ButtonState::Released, InputTime::from_millis(12));
+    shell.client.sync(&mut server);
+    agent_client.sync(&mut server);
+    assert!(
+        pointer::take(&shell_ptr_events)
+            .iter()
+            .any(|e| matches!(e, pointer::Event::Button(0x110, _, _)))
+    );
+    assert!(pointer::take(&agent_ptr_events).is_empty());
+
+    // Clicking unoccluded region inside content_rect delivers to Agent Space.
+    server.pointer_motion((150.0, 120.0).into(), InputTime::from_millis(20));
+    server.pointer_button(0x110, ButtonState::Pressed, InputTime::from_millis(21));
+    server.pointer_button(0x110, ButtonState::Released, InputTime::from_millis(22));
+    agent_client.sync(&mut server);
+    assert!(
+        pointer::take(&agent_ptr_events)
+            .iter()
+            .any(|e| matches!(e, pointer::Event::Button(0x110, _, _)))
+    );
+
+    // Control connection disconnect falls back to built-in chrome: true, where header
+    // buttons let users toggle Observe/Takeover or close without memorizing shortcuts.
+    server.retire_expired_agent_spaces(std::time::Instant::now(), |conn| conn != 77);
+    let fallback = server.agent_view().unwrap();
+    assert!(fallback.chrome);
+    assert!(fallback.viewport.is_none());
+    assert!(fallback.host_connection.is_none());
+
+    let layout = server.state.resolve_agent_view_layout(None, true).unwrap();
+    let mode_center = {
+        let btn = layout.mode_button.unwrap();
+        smithay::utils::Point::from((btn.loc.x + btn.size.w * 0.5, btn.loc.y + btn.size.h * 0.5))
+    };
+    server.pointer_motion(mode_center, InputTime::from_millis(24));
+    server.pointer_button(0x110, ButtonState::Pressed, InputTime::from_millis(25));
+    server.pointer_button(0x110, ButtonState::Released, InputTime::from_millis(26));
+    assert_eq!(server.agent_view().unwrap().mode, AgentViewMode::Observe);
+
+    let close_center = {
+        let btn = layout.close_button.unwrap();
+        smithay::utils::Point::from((btn.loc.x + btn.size.w * 0.5, btn.loc.y + btn.size.h * 0.5))
+    };
+    server.pointer_motion(close_center, InputTime::from_millis(27));
+    server.pointer_button(0x110, ButtonState::Pressed, InputTime::from_millis(28));
+    server.pointer_button(0x110, ButtonState::Released, InputTime::from_millis(29));
+    assert!(server.agent_view().is_none());
+
+    // 2. Host-window mode embeds inside regular xdg-shell window (at 40,60), routes keys only when focused.
+    server
+        .set_agent_view_options(AgentViewOptions {
+            space: Some(agent),
+            mode: AgentViewMode::Takeover,
+            exclusive: true,
+            chrome: Some(false),
+            viewport: Some(AgentViewViewport {
+                x: 20.0,
+                y: 40.0,
+                width: 320.0,
+                height: 240.0,
+                output: None,
+                radius: 0,
+            }),
+            host_window: Some(host_id.clone()),
+            host_connection: Some(88),
+        })
+        .unwrap();
+    let content_rect = server.agent_view_content_rect().unwrap();
+    assert_eq!((content_rect.x, content_rect.y), (60.0, 100.0));
+    let (host_pixels, _, _) = canvas.render_on(&server, Some(&output_id));
+    assert_eq!(host_pixels[120 * 640 + 100], 0xff0000ff);
+    // Border area of host_window outside content_rect stays host window RED (at 50, 70).
+    assert_eq!(host_pixels[70 * 640 + 50], 0xffff0000);
+
+    // Focusing another desktop window routes keyboard keys to desktop instead of Agent Space.
+    let _ = keyboard::take(&agent_kbd_events);
+    let _ = keyboard::take(&desktop_kbd_events);
+    assert!(server.set_keyboard_focus(Some(&other_id)));
+    server.keyboard_key(Keycode::new(38), KeyState::Pressed, InputTime::from_millis(30));
+    server.keyboard_key(Keycode::new(38), KeyState::Released, InputTime::from_millis(31));
+    desktop.sync(&mut server);
+    agent_client.sync(&mut server);
+    assert!(keyboard::take(&agent_kbd_events).is_empty());
+    assert!(!keyboard::take(&desktop_kbd_events).is_empty());
+
+    // Clicking host_window's border area outside content_rect stays on desktop instead of Agent Space.
+    let _ = pointer::take(&desktop_ptr_events);
+    server.pointer_motion((50.0, 70.0).into(), InputTime::from_millis(35));
+    server.pointer_button(0x110, ButtonState::Pressed, InputTime::from_millis(36));
+    server.pointer_button(0x110, ButtonState::Released, InputTime::from_millis(37));
+    desktop.sync(&mut server);
+    agent_client.sync(&mut server);
+    assert!(
+        pointer::take(&desktop_ptr_events)
+            .iter()
+            .any(|e| matches!(e, pointer::Event::Button(0x110, _, _)))
+    );
+    assert!(pointer::take(&agent_ptr_events).is_empty());
+
+    // Destroying host_window automatically detaches agent_view.
+    host.top.destroy();
+    host.xdg.destroy();
+    host.surface.destroy();
+    desktop.sync(&mut server);
+    assert!(server.agent_view().is_none());
 }

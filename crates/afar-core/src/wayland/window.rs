@@ -415,6 +415,9 @@ impl State {
             self.activation.forget_target(&owner);
             self.dismiss_root_popups(&owner.surface);
             self.agent_spaces.retire_window(space, &owner, &surf);
+            if self.agent_spaces.detach_if_host(&owner) {
+                self.output_update = true;
+            }
         }
         self.clear_output_tree(surface);
         if self

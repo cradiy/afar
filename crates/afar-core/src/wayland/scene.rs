@@ -240,6 +240,7 @@ pub(super) enum SceneNode<'a> {
         rect: Rectangle<f64, Logical>,
         maximized: bool,
     },
+    AgentView,
     Tree {
         surface: &'a WlSurface,
         origin: Point<f64, Logical>,
@@ -487,32 +488,7 @@ impl WaylandServer {
         } else {
             Vec::new()
         };
-        let fullscreen_agent = !agent_view.is_empty()
-            && self.state.agent_spaces.view.is_some_and(|view| {
-                matches!(
-                    view.mode,
-                    super::AgentViewMode::Observe | super::AgentViewMode::Takeover
-                )
-            });
-        if fullscreen_agent {
-            let mut overlay_elements = screenshot_overlay;
-            overlay_elements.extend(agent_view);
-            return self.render_windows_elements(
-                renderer,
-                target,
-                output,
-                output_origin,
-                scale,
-                None,
-                programs,
-                blur_programs,
-                elements,
-                overlay_elements,
-                |visit| self.state.visit_cursor_nodes(cursor, visit),
-            );
-        }
         let mut switcher = screenshot_overlay;
-        switcher.extend(agent_view);
         switcher.extend(self.switcher_elements(
             renderer,
             output,
@@ -545,6 +521,7 @@ impl WaylandServer {
             blur_programs,
             elements,
             switcher,
+            agent_view,
             |visit| self.state.visit_scene_with_cursor(output, cursor, visit),
         )
     }
@@ -602,6 +579,7 @@ impl WaylandServer {
         blur_programs: Option<R::BlurPrograms>,
         mut elements: Vec<SceneElement<R>>,
         mut switcher: Vec<SceneElement<R>>,
+        mut agent_view: Vec<SceneElement<R>>,
         visit_scene: impl FnOnce(
             &mut dyn FnMut(SceneNode<'_>) -> ControlFlow<Result<(), R::Error>>,
         ) -> ControlFlow<Result<(), R::Error>>,
@@ -633,6 +611,9 @@ impl WaylandServer {
                 elements.append(&mut switcher);
             }
             match node {
+                SceneNode::AgentView => {
+                    elements.append(&mut agent_view);
+                }
                 SceneNode::Tabs {
                     window,
                     group,
@@ -837,6 +818,18 @@ impl WaylandServer {
                         )
                     {
                         return ControlFlow::Break(Err(error));
+                    }
+                    if decorate
+                        && !dock_opening
+                        && let Some(win_id) = window
+                        && self
+                            .state
+                            .agent_spaces
+                            .view
+                            .as_ref()
+                            .is_some_and(|v| v.host_window.as_ref() == Some(win_id))
+                    {
+                        elements.append(&mut agent_view);
                     }
                     if ((decorate
                         && self
@@ -1197,13 +1190,6 @@ impl State {
         excluded: Option<&WindowId>,
         track_tab_hover: bool,
     ) -> (Option<SceneHit>, Option<(WindowId, Option<usize>)>) {
-        if self
-            .agent_spaces
-            .view
-            .is_some_and(|view| view.mode == super::AgentViewMode::Takeover)
-        {
-            return (None, None);
-        }
         let output = self
             .outputs
             .iter()
@@ -1298,6 +1284,15 @@ impl State {
                         }
                         let target = row.map(|idx| group.member(idx).clone());
                         return ControlFlow::Break(Some(SceneHit::Tab(target)));
+                    }
+                }
+                SceneNode::AgentView => {
+                    if let Some(layout) = self.resolve_agent_view_layout(None, true) {
+                        let hits_dim = layout.view.mode != super::AgentViewMode::Preview
+                            && layout.dim_area.is_some_and(|dim| dim.contains(point));
+                        if layout.frame_rect.contains(point) || hits_dim {
+                            return ControlFlow::Break(None);
+                        }
                     }
                 }
                 SceneNode::Backdrop {
@@ -1438,6 +1433,13 @@ impl State {
         };
         if fullscreen == 0 {
             self.visit_top_layers(false, identity, &mut visit)?;
+        }
+        if !self.session_lock.active()
+            && self.agent_spaces.view.as_ref().is_some_and(|view| {
+                view.mode != super::AgentViewMode::Detached && view.host_window.is_none()
+            })
+        {
+            visit(SceneNode::AgentView)?;
         }
         if let Some(preview) = &self.move_preview {
             visit(SceneNode::Backdrop {
