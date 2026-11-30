@@ -515,9 +515,13 @@ fn saved_animation_settings_retime_live_windows_and_invalid_speed_preserves_the_
 fn scale_ipc_and_reload_share_output_state_and_preserve_only_unchanged_overrides() {
     let mut harness = Harness::new();
     output(&mut harness.owner.server, (1200, 900), 1.25);
-    let mut writer = harness.writer("output \"afar-nested-0\" { scale 1.5; }");
+    let mut writer = harness.writer("output-defaults { scale 1.5; }");
     harness.run(|socket| {
         let mut client = ControlClient::connect(&socket).unwrap();
+        assert_eq!(
+            client.call("config.check", json!({})).unwrap()["valid"],
+            true
+        );
         assert_eq!(reload(&mut client).0.unwrap()["outcome"], "applied");
         let reply = client.call("output.set_scale", json!({"name":"afar-nested-0","scale":1.999})).unwrap();
         assert_eq!(reply, json!({"name":"afar-nested-0","scale":2.}));
@@ -538,10 +542,10 @@ fn scale_ipc_and_reload_share_output_state_and_preserve_only_unchanged_overrides
     output(&mut harness.owner.server, (1200, 900), 1.75);
     for (contents, expected) in [
         (
-            "output \"afar-nested-0\" { scale 1.5; }\nkeyboard { operation { fine-step 7; } }",
+            "output-defaults { scale 1.75; }\noutput \"afar-nested-0\" { scale 1.5; }",
             2.,
         ),
-        ("output \"afar-nested-0\" { scale 1.25; }", 1.25),
+        ("output-defaults { scale 1.25; }", 1.25),
         ("", 1.75),
     ] {
         writer.set_len(0).unwrap();
@@ -587,9 +591,8 @@ fn invalid_scale_reload_is_atomic_and_deferred_validation_reports_the_selected_p
     let mut harness = Harness::new();
     output(&mut harness.owner.server, (1200, 900), 1.);
     let revision = harness.owner.policy.configuration_revision();
-    let mut writer = harness.writer(
-        "output \"afar-nested-0\" { scale 1000; }\nkeyboard { operation { fine-step 7; } }",
-    );
+    let mut writer =
+        harness.writer("output-defaults { scale 1000; }\nkeyboard { operation { fine-step 7; } }");
     let path = harness.path.clone();
     harness.run(move |socket| {
         let mut client = ControlClient::connect(&socket).unwrap();

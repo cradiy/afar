@@ -1,7 +1,7 @@
 use afar_core::wayland::{
-    CompositorGestureEvent, KeyboardWindowOperation, LayoutError, LayoutView, OperationError,
-    OperationOutcome, OutputLayoutId, SpaceId, SwipeAxis, WaylandServer, Window, WindowId,
-    WindowMode, WindowMove, WindowOperation, WindowPlacement,
+    CompositorGestureEvent, ConfiguredOutput, KeyboardWindowOperation, LayoutError, LayoutView,
+    OperationError, OperationOutcome, OutputLayoutId, SpaceId, SwipeAxis, WaylandServer, Window,
+    WindowId, WindowMode, WindowMove, WindowOperation, WindowPlacement,
 };
 use smithay::{
     backend::input::InputTime,
@@ -186,30 +186,26 @@ impl DesktopPolicy {
         Ok(policy)
     }
 
-    pub fn configured_output(&self, name: &str) -> Option<afar_core::wayland::ConfiguredOutput> {
-        self.settings.borrow().outputs.get(name).copied()
+    pub fn configured_output(&self, name: &str) -> ConfiguredOutput {
+        self.settings.borrow().configured_output(name)
     }
 
     pub fn configure_outputs(
         &self,
         server: &mut WaylandServer,
     ) -> Result<bool, afar_core::wayland::OutputScaleError> {
-        server.configure_outputs(&self.settings.borrow().outputs)
+        server.configure_outputs(&self.settings.borrow().configured_outputs(server))
     }
 
     pub fn configure_outputs_on_attach(
         &self,
         server: &mut WaylandServer,
     ) -> Result<bool, afar_core::wayland::OutputScaleError> {
-        let outputs = &self.settings.borrow().outputs;
-        match server.configure_outputs(outputs) {
+        let mut outputs = self.settings.borrow().configured_outputs(server);
+        match server.configure_outputs(&outputs) {
             Err(afar_core::wayland::OutputScaleError::UnsupportedMode) => {
-                let mut fallback = outputs.clone();
-                for (output, _) in server.outputs() {
-                    let name = output.name();
-                    if let Some(entry) = fallback.get_mut(&name)
-                        && entry.mode.is_some()
-                    {
+                for (name, entry) in &mut outputs {
+                    if entry.mode.is_some() {
                         let single = [(name.clone(), *entry)].into();
                         if matches!(
                             server.validate_configured_outputs(&single),
@@ -222,7 +218,7 @@ impl DesktopPolicy {
                         }
                     }
                 }
-                server.configure_outputs(&fallback)
+                server.configure_outputs(&outputs)
             }
             other => other,
         }
@@ -342,7 +338,8 @@ impl DesktopPolicy {
             self.settings.borrow_mut().update_source(&settings);
             return Ok(false);
         }
-        if let Err(error) = server.validate_configured_outputs(&settings.outputs) {
+        let outputs = settings.configured_outputs(server);
+        if let Err(error) = server.validate_configured_outputs(&outputs) {
             let message = format!("Output configuration rejected: {error}");
             log::warn!("{message}");
             *self.configuration_rejection.borrow_mut() = Some(error);
@@ -369,7 +366,7 @@ impl DesktopPolicy {
             }
         }
         server
-            .configure_outputs(&settings.outputs)
+            .configure_outputs(&outputs)
             .expect("output configuration was validated against the unchanged outputs");
         self.shortcuts.reconfigure(server)?;
         server.configure_keyboard(

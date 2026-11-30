@@ -1,8 +1,9 @@
 use super::*;
 use afar_core::wayland::{OutputConfiguration, OutputDescription};
+use smithay::utils::Transform;
 
 #[test]
-fn configured_scales_validate_all_heads_atomically_and_runtime_export_includes_unfocused_heads() {
+fn output_defaults_validate_all_heads_atomically_and_merge_with_named_settings() {
     let mut harness = Harness::new();
     output(&mut harness.owner.server, (1000, 600), 1.);
     let first = harness.owner.server.output_name().unwrap();
@@ -21,7 +22,7 @@ fn configured_scales_validate_all_heads_atomically_and_runtime_export_includes_u
     );
     let before = harness.owner.policy.configuration_revision();
     let file_before = std::fs::read(&harness.path).unwrap();
-    let rejected = format!("output {first:?} {{ scale 2; }}\noutput \"DP-1\" {{ scale 10; }}\n");
+    let rejected = format!("output {first:?} {{ scale 2; }}\noutput-defaults {{ scale 10; }}\n");
     harness.run(move |socket| {
         let mut client = ControlClient::connect(&socket).unwrap();
         assert!(matches!(client.call("config.apply", json!({"kdl":rejected,"persist":true})), Err(ClientError::Server(error)) if error.code == "invalid_config"));
@@ -39,7 +40,10 @@ fn configured_scales_validate_all_heads_atomically_and_runtime_export_includes_u
             .outputs()
             .all(|(_, configuration)| configuration.scale == 1.)
     );
-    let valid = format!("output {first:?} {{ scale 2; }}\noutput \"DP-1\" {{ scale 2; }}\n");
+    let valid = r#"
+output "DP-1" { transform "180"; }
+output-defaults { scale 2; transform "90"; }
+"#;
     let applied = harness.run(move |socket| {
         let mut client = ControlClient::connect(&socket).unwrap();
         client
@@ -48,6 +52,17 @@ fn configured_scales_validate_all_heads_atomically_and_runtime_export_includes_u
     });
     assert_eq!(applied["outcome"], "applied");
     assert_eq!(harness.owner.server.output_name(), Some(first.clone()));
+    for (output, configuration) in harness.owner.server.outputs() {
+        assert_eq!(configuration.scale, 2.);
+        assert_eq!(
+            configuration.transform,
+            if output.name() == first {
+                Transform::_90
+            } else {
+                Transform::_180
+            }
+        );
+    }
     harness
         .owner
         .server
@@ -64,8 +79,44 @@ fn configured_scales_validate_all_heads_atomically_and_runtime_export_includes_u
         runtime["kdl"].as_str().unwrap(),
     )
     .unwrap();
-    assert_eq!(exported.outputs[&first].scale.unwrap().value(), 2.);
-    assert_eq!(exported.outputs["DP-1"].scale.unwrap().value(), 1.5);
+    assert_eq!(
+        exported.configured_output(&first).scale.unwrap().value(),
+        2.
+    );
+    let dp1 = exported.configured_output("DP-1");
+    assert_eq!(dp1.scale.unwrap().value(), 1.5);
+    assert_eq!(dp1.transform, Some(Transform::_180));
+
+    harness.owner.server.publish_output(
+        OutputDescription {
+            name: "HDMI-A-1".into(),
+            ..OutputDescription::nested()
+        },
+        OutputConfiguration {
+            transform: Transform::Normal,
+            size: (500, 600).into(),
+            scale: 1.,
+            location: (1200, 0).into(),
+            refresh_millihertz: 60_000,
+        },
+    );
+    harness
+        .owner
+        .policy
+        .configure_outputs_on_attach(&mut harness.owner.server)
+        .unwrap();
+    let attached = harness
+        .owner
+        .server
+        .outputs()
+        .find(|(output, _)| output.name() == "HDMI-A-1")
+        .unwrap()
+        .1;
+    assert_eq!(attached.scale, 2.);
+    assert_eq!(attached.transform, Transform::_90);
+    let exported_default = exported.configured_output("HDMI-A-1");
+    assert_eq!(exported_default.scale.unwrap().value(), 2.);
+    assert_eq!(exported_default.transform, Some(Transform::_90));
 }
 
 #[test]
@@ -155,20 +206,18 @@ output "DP-1" {
         runtime["kdl"].as_str().unwrap(),
     )
     .unwrap();
+    let dp1 = exported.configured_output("DP-1");
     assert_eq!(
-        exported.outputs["DP-1"].mode,
+        dp1.mode,
         Some(afar_core::wayland::OutputModePreference {
             width: 1920,
             height: 1080,
             refresh_millihertz: Some(60_000),
         })
     );
-    assert_eq!(exported.outputs["DP-1"].position, Some((1280, 60).into()));
-    assert_eq!(
-        exported.outputs["DP-1"].transform,
-        Some(smithay::utils::Transform::_90)
-    );
-    assert_eq!(exported.outputs["DP-1"].scale.unwrap().value(), 2.0);
+    assert_eq!(dp1.position, Some((1280, 60).into()));
+    assert_eq!(dp1.transform, Some(Transform::_90));
+    assert_eq!(dp1.scale.unwrap().value(), 2.0);
 }
 
 fn reconstruct(client: &mut ControlClient, projection: &mut Value) {

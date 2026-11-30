@@ -51,7 +51,7 @@ impl Session {
                 if let Some(position) = self
                     .policy
                     .configured_output(&binding.description.name)
-                    .and_then(|configured| configured.position)
+                    .position
                 {
                     positions.push((binding.identity.clone(), position));
                     continue;
@@ -93,7 +93,7 @@ impl Session {
                 if let Some(position) = self
                     .policy
                     .configured_output(&binding.description.name)
-                    .and_then(|configured| configured.position)
+                    .position
                 {
                     let right = i64::from(position.x) + configuration.bounds().size.w.round() as i64;
                     max_right = Some(max_right.map_or(right, |current: i64| current.max(right)));

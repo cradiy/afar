@@ -10,7 +10,7 @@ use afar_core::wayland::{
     Animations, Appearance, ConfiguredOutput, DockAnimation, KeyboardWindowOperation,
     OutputModePreference, OutputScale, ShadowStyle, TitlebarAlign, TitlebarButtonKind,
     TitlebarButtonSide, TitlebarButtonStyle, TitlebarColors, TitlebarIconSource, TitlebarStyle,
-    TitlebarTheme, TouchpadGestureConfig, WindowModeAction,
+    TitlebarTheme, TouchpadGestureConfig, WaylandServer, WindowModeAction,
 };
 use kdl::{KdlDocument, KdlNode, KdlValue};
 use smithay::{
@@ -125,12 +125,19 @@ pub(crate) struct Padding {
     pub left: i32,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct OutputDefaults {
+    scale: Option<OutputScale>,
+    transform: Option<Transform>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Settings {
     source: std::sync::Arc<str>,
     pub autostart: bool,
     pub startup: std::sync::Arc<[std::sync::Arc<[String]>]>,
-    pub outputs: BTreeMap<String, ConfiguredOutput>,
+    output_defaults: OutputDefaults,
+    outputs: BTreeMap<String, ConfiguredOutput>,
     pub animations: Animations,
     pub appearance: Appearance,
     pub shadow: ShadowStyle,
@@ -325,6 +332,7 @@ impl Settings {
             source: DEFAULT.into(),
             autostart: reader.boolean(document.get("autostart").unwrap()).unwrap(),
             startup: Default::default(),
+            output_defaults: OutputDefaults::default(),
             outputs: BTreeMap::new(),
             animations: reader
                 .animations(document.get("animations").unwrap(), Animations::default())
@@ -412,6 +420,26 @@ impl Settings {
         Ok(settings)
     }
 
+    pub fn configured_output(&self, name: &str) -> ConfiguredOutput {
+        let named = self.outputs.get(name).copied().unwrap_or_default();
+        ConfiguredOutput {
+            scale: named.scale.or(self.output_defaults.scale),
+            transform: named.transform.or(self.output_defaults.transform),
+            ..named
+        }
+    }
+
+    pub fn configured_outputs(&self, server: &WaylandServer) -> BTreeMap<String, ConfiguredOutput> {
+        server
+            .outputs()
+            .map(|(output, _)| {
+                let name = output.name();
+                let configured = self.configured_output(&name);
+                (name, configured)
+            })
+            .collect()
+    }
+
     fn apply(&mut self, path: &Path, source: &str) -> Result<(), Error> {
         let document = source.parse::<KdlDocument>().map_err(|err| {
             let diagnostic = &err.diagnostics[0];
@@ -456,6 +484,7 @@ impl Settings {
             reader.shape(node, 0, &[], true)?;
             let children = reader.children(node)?;
             match node.name().value() {
+                "output-defaults" => self.output_defaults = reader.output_defaults(node)?,
                 "window-rules" => {
                     for rule in children.nodes() {
                         if rule.name().value() != "rule" {
@@ -907,20 +936,7 @@ impl Reader<'_> {
         let mut configured = ConfiguredOutput::default();
         for child in children.nodes() {
             match child.name().value() {
-                "scale" => {
-                    self.shape(child, 1, &[], false)?;
-                    let value = child
-                        .get(0)
-                        .and_then(|value| {
-                            value
-                                .as_float()
-                                .or_else(|| value.as_integer().map(|value| value as f64))
-                        })
-                        .ok_or_else(|| self.error(child, "scale must be a number"))?;
-                    let scale = OutputScale::new(value)
-                        .map_err(|error| self.error(child, error.to_string()))?;
-                    configured.scale = Some(scale);
-                }
+                "scale" => configured.scale = Some(self.output_scale(child)?),
                 "mode" => configured.mode = Some(self.output_mode(child)?),
                 "position" => configured.position = Some(self.output_position(child)?),
                 "transform" => configured.transform = Some(self.output_transform(child)?),
@@ -928,6 +944,36 @@ impl Reader<'_> {
             }
         }
         Ok(configured)
+    }
+
+    fn output_defaults(&self, node: &KdlNode) -> Result<OutputDefaults, Error> {
+        let children = self.children(node)?;
+        if children.nodes().is_empty() {
+            return self.fail(node, "output-defaults requires at least one setting");
+        }
+        self.unique(children)?;
+        let mut defaults = OutputDefaults::default();
+        for child in children.nodes() {
+            match child.name().value() {
+                "scale" => defaults.scale = Some(self.output_scale(child)?),
+                "transform" => defaults.transform = Some(self.output_transform(child)?),
+                _ => return self.fail(child, "expected scale or transform in output-defaults"),
+            }
+        }
+        Ok(defaults)
+    }
+
+    fn output_scale(&self, node: &KdlNode) -> Result<OutputScale, Error> {
+        self.shape(node, 1, &[], false)?;
+        let value = node
+            .get(0)
+            .and_then(|value| {
+                value
+                    .as_float()
+                    .or_else(|| value.as_integer().map(|value| value as f64))
+            })
+            .ok_or_else(|| self.error(node, "scale must be a number"))?;
+        OutputScale::new(value).map_err(|error| self.error(node, error.to_string()))
     }
 
     fn output_mode(&self, node: &KdlNode) -> Result<OutputModePreference, Error> {

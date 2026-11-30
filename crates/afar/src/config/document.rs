@@ -7,6 +7,7 @@ impl PartialEq for Settings {
     fn eq(&self, other: &Self) -> bool {
         self.autostart == other.autostart
             && self.startup == other.startup
+            && self.output_defaults == other.output_defaults
             && self.outputs == other.outputs
             && self.animations == other.animations
             && self.appearance == other.appearance

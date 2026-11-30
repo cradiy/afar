@@ -300,7 +300,7 @@ pub(super) fn run(automatic: bool) {
     let desktop = "autostart #false\nanimations { enabled #false; }\nlayout { default \"floating\"; }";
     std::fs::write(
         &config,
-        format!("{desktop}\noutput {first:?} {{ scale 1.5; }}\noutput {second:?} {{ scale 2; }}\n"),
+        format!("{desktop}\noutput-defaults {{ scale 2; }}\noutput {first:?} {{ scale 1.5; }}\n"),
     )
     .unwrap();
     let listener = UnixListener::bind(&seat_socket).unwrap();

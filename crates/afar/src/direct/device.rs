@@ -513,10 +513,8 @@ impl Session {
                     .find(|mode| mode.mode_type().contains(ModeTypeFlags::PREFERRED))
                     .copied()
                     .unwrap_or(connector.modes[0]);
-                let mode = if let Some(preference) = self
-                    .policy
-                    .configured_output(&output_name)
-                    .and_then(|configured| configured.mode)
+                let mode = if let Some(preference) =
+                    self.policy.configured_output(&output_name).mode
                 {
                     let advertised: Vec<_> = connector
                         .modes

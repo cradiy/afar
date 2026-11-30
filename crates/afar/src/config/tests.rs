@@ -366,6 +366,14 @@ output "DP-2" {
         "output \"a\" { scale 1e20; }",
         "output \"a\" { scale \"1.5\"; }",
         "output \"a\" { scale 1 extra=2; }",
+        "output-defaults {}",
+        "output-defaults \"a\" { scale 1.5; }",
+        "output-defaults { scale 1; }\noutput-defaults { transform \"90\"; }",
+        "output-defaults { scale 1; scale 2; }",
+        "output-defaults { mode \"1920x1080@60\"; }",
+        "output-defaults { position x=0 y=0; }",
+        "output-defaults { scale 0; }",
+        "output-defaults { transform \"45\"; }",
     ] {
         assert!(
             Settings::parse(Path::new("outputs.kdl"), source).is_err(),

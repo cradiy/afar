@@ -608,7 +608,9 @@ impl Observations {
         use crate::config::reload::Event;
         match event {
             Event::Validate(settings) => {
-                *validation = server.validate_configured_outputs(&settings.outputs).err();
+                *validation = server
+                    .validate_configured_outputs(&settings.configured_outputs(server))
+                    .err();
             }
             Event::Requested(candidate) => {
                 self.configuration_requested(candidate, policy, None);
