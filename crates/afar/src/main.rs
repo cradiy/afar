@@ -30,6 +30,10 @@ struct Arguments {
     #[arg(long)]
     config: Option<PathBuf>,
 
+    /// Disable automatic configuration reloads from filesystem changes
+    #[arg(long)]
+    no_config_watch: bool,
+
     /// Validate configuration and exit without starting a display session
     #[arg(long, conflicts_with = "print_default_config")]
     check_config: bool,
@@ -82,7 +86,8 @@ fn run(arguments: Arguments, log_file: Option<&std::path::Path>) -> Result<()> {
         print!("{}", config::DEFAULT);
         return Ok(());
     }
-    let selection = config::FileSelection::resolve(arguments.config)?;
+    let mut selection = config::FileSelection::resolve(arguments.config)?;
+    selection.watch = !arguments.no_config_watch;
     let settings = selection.load()?.unwrap_or_else(config::Settings::defaults);
     if arguments.check_config {
         println!("Configuration is valid: {}", selection.path.display());

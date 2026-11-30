@@ -194,7 +194,9 @@ Directory monitoring and inode-based file watches have distinct semantics in the
 During runtime, deletion, unreadability, or invalid replacement of the selected
 file preserves the active configuration and reports the problem. Deletion does
 not implicitly reset settings. Manual reload and file monitoring share the same
-preparation and activation path.
+preparation and activation path. Use `afar --no-config-watch` for sessions that
+only need the startup configuration and explicit reloads. If directory monitoring
+is denied, Afar uses the readable configuration and keeps explicit reload available.
 
 ### Input continuity
 

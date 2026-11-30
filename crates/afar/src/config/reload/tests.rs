@@ -3,6 +3,7 @@ use calloop::{Dispatcher, EventLoop};
 use std::{
     fs,
     io::Write,
+    os::unix::fs::PermissionsExt,
     time::{Duration, Instant},
 };
 
@@ -23,7 +24,12 @@ fn install(
 ) {
     let loop_ = EventLoop::try_new().unwrap();
     let source = Dispatcher::new(
-        ReloadSource::new(FileSelection { path, explicit }).unwrap(),
+        ReloadSource::new(FileSelection {
+            path,
+            watch: true,
+            explicit,
+        })
+        .unwrap(),
         |event, _, state: &mut State| {
             match event {
                 Event::Prepared { result, .. } => match *result {
@@ -135,6 +141,33 @@ fn renamed_saves_invalid_replacements_and_deletion_preserve_the_last_valid_confi
         state.accepted.len() > accepted
     });
     assert_eq!(state.active.steps.fine, 4);
+}
+
+#[test]
+fn a_readable_configuration_starts_and_reloads_when_the_directory_watch_is_denied() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let parent = directory.path().join("config");
+    fs::create_dir(&parent).unwrap();
+    let path = parent.join("afar.kdl");
+    fs::write(&path, configuration(3)).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o300)).unwrap();
+
+    let fd = inotify::init(CreateFlags::CLOEXEC).unwrap();
+    assert_eq!(
+        add_watch(&fd, &parent).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    let (mut loop_, source, mut state) = install(path.clone(), true);
+    until(&mut loop_, &mut state, |state| state.active.steps.fine == 3);
+
+    fs::write(&path, configuration(4)).unwrap();
+    source.as_source_mut().control_reload().unwrap();
+    until(&mut loop_, &mut state, |state| state.active.steps.fine == 4);
+    assert_eq!(state.errors, 0);
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[test]

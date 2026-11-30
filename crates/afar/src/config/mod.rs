@@ -1636,6 +1636,7 @@ impl Reader<'_> {
 #[derive(Clone)]
 pub(crate) struct FileSelection {
     pub path: PathBuf,
+    pub watch: bool,
     explicit: bool,
 }
 impl FileSelection {
@@ -1661,6 +1662,7 @@ impl FileSelection {
         };
         Ok(Self {
             path,
+            watch: true,
             explicit: is_explicit,
         })
     }

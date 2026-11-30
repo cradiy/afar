@@ -64,10 +64,40 @@ struct Request {
     stopping: bool,
 }
 
-/// One directory watch and one bounded preparation worker. Only this source
-/// admits generations; a slow preparation cannot overwrite a later request.
+struct DirectoryWatch {
+    source: Generic<OwnedFd>,
+    descriptor: i32,
+    directory: PathBuf,
+    name: OsString,
+}
+
+impl DirectoryWatch {
+    fn open(selection: &FileSelection) -> io::Result<Option<Self>> {
+        let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
+        let (directory, name) = watch_target(selection)?;
+        match add_watch(&fd, &directory) {
+            Ok(descriptor) => Ok(Some(Self {
+                source: Generic::new(fd, Interest::READ, Mode::Level),
+                descriptor,
+                directory,
+                name,
+            })),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                log::warn!(
+                    "Cannot watch configuration directory {}: {error}; explicit reload remains available",
+                    directory.display()
+                );
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// One bounded preparation worker and an optional directory watch. Only this
+/// source admits generations.
 pub(crate) struct ReloadSource {
-    watcher: Generic<OwnedFd>,
+    watcher: Option<DirectoryWatch>,
     results: Option<Channel<Prepared>>,
     checks: HashMap<u64, Responder>,
     next_check: u64,
@@ -77,9 +107,6 @@ pub(crate) struct ReloadSource {
     request: Arc<(Mutex<Request>, Condvar)>,
     worker: Option<JoinHandle<()>>,
     selection: FileSelection,
-    watch: i32,
-    directory: PathBuf,
-    name: OsString,
     watching: bool,
     generation: u64,
     preparing: bool,
@@ -87,9 +114,12 @@ pub(crate) struct ReloadSource {
 
 impl ReloadSource {
     pub fn new(selection: FileSelection) -> io::Result<Self> {
-        let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
-        let (directory, name) = watch_target(&selection)?;
-        let watch = add_watch(&fd, &directory)?;
+        let watcher = if selection.watch {
+            DirectoryWatch::open(&selection)?
+        } else {
+            None
+        };
+        let watching = watcher.is_some();
         let (sender, receiver) = channel::sync_channel(1);
         let request = Arc::new((Mutex::new(Request::default()), Condvar::new()));
         let work = request.clone();
@@ -174,7 +204,7 @@ impl ReloadSource {
                 }
             })?;
         let mut source = Self {
-            watcher: Generic::new(fd, Interest::READ, Mode::Level),
+            watcher,
             results: Some(receiver),
             checks: HashMap::new(),
             next_check: 0,
@@ -184,15 +214,14 @@ impl ReloadSource {
             request,
             worker: Some(worker),
             selection,
-            watch,
-            directory,
-            name,
-            watching: true,
+            watching,
             generation: 0,
             preparing: false,
         };
-        // Close the load/watch startup race without holding input dispatch on disk I/O.
-        source.reload();
+        if source.selection.watch {
+            // Close the load/watch startup race without blocking input dispatch.
+            source.reload();
+        }
         Ok(source)
     }
 
@@ -343,14 +372,15 @@ impl ReloadSource {
 
     fn rearm(&mut self, changed_watch: bool, invalidated: bool) -> io::Result<()> {
         let (directory, name) = watch_target(&self.selection)?;
-        if directory != self.directory || changed_watch {
+        let watcher = self.watcher.as_mut().expect("active configuration watch");
+        if directory != watcher.directory || changed_watch {
             if !invalidated {
-                inotify::remove_watch(self.watcher.get_ref(), self.watch)?;
+                inotify::remove_watch(watcher.source.get_ref(), watcher.descriptor)?;
             }
-            self.watch = add_watch(self.watcher.get_ref(), &directory)?;
-            self.directory = directory;
+            watcher.descriptor = add_watch(watcher.source.get_ref(), &directory)?;
+            watcher.directory = directory;
         }
-        self.name = name;
+        watcher.name = name;
         Ok(())
     }
 }
@@ -409,14 +439,16 @@ impl EventSource for ReloadSource {
         let mut invalidated = false;
         let mut changed_watch = false;
         let mut watch_error = None;
-        if self.watching {
-            let name = &self.name;
-            let watch = self.watch;
+        if self.watching
+            && let Some(watcher) = &self.watcher
+        {
+            let name = &watcher.name;
+            let watch = watcher.descriptor;
             // Observe queued file changes before admitting a ready worker result,
             // regardless of which of the source's descriptors woke this turn.
             {
                 let mut storage = [MaybeUninit::uninit(); 65536];
-                let mut reader = inotify::Reader::new(self.watcher.get_ref(), &mut storage);
+                let mut reader = inotify::Reader::new(watcher.source.get_ref(), &mut storage);
                 loop {
                     let event = match reader.next() {
                         Ok(event) => event,
@@ -517,10 +549,12 @@ impl EventSource for ReloadSource {
                                     &mut callback,
                                 )?;
                             } else {
-                                let detach = if self.watching {
-                                    inotify::remove_watch(self.watcher.get_ref(), self.watch)
-                                } else {
-                                    Ok(())
+                                let detach = match self.watcher.as_ref().filter(|_| self.watching) {
+                                    Some(watcher) => inotify::remove_watch(
+                                        watcher.source.get_ref(),
+                                        watcher.descriptor,
+                                    ),
+                                    None => Ok(()),
                                 };
                                 match detach {
                                     Ok(()) => {
@@ -607,22 +641,24 @@ impl EventSource for ReloadSource {
     }
 
     fn register(&mut self, poll: &mut Poll, tokens: &mut TokenFactory) -> calloop::Result<()> {
-        if self.watching {
-            self.watcher.register(poll, tokens)?;
+        if let Some(watcher) = &mut self.watcher {
+            watcher.source.register(poll, tokens)?;
         }
         self.results.as_mut().unwrap().register(poll, tokens)
     }
     fn reregister(&mut self, poll: &mut Poll, tokens: &mut TokenFactory) -> calloop::Result<()> {
         if self.watching {
-            self.watcher.reregister(poll, tokens)?;
-        } else {
-            self.watcher.unregister(poll)?;
+            if let Some(watcher) = &mut self.watcher {
+                watcher.source.reregister(poll, tokens)?;
+            }
+        } else if let Some(mut watcher) = self.watcher.take() {
+            watcher.source.unregister(poll)?;
         }
         self.results.as_mut().unwrap().reregister(poll, tokens)
     }
     fn unregister(&mut self, poll: &mut Poll) -> calloop::Result<()> {
-        if self.watching {
-            self.watcher.unregister(poll)?;
+        if let Some(watcher) = &mut self.watcher {
+            watcher.source.unregister(poll)?;
         }
         self.results.as_mut().unwrap().unregister(poll)
     }
