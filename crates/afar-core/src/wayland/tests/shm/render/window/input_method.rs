@@ -2068,3 +2068,149 @@ fn regrabbing_after_virtual_modifier_reset_preserves_held_physical_modifiers() {
     keyboard::key(&mut server, 29, KeyState::Released, 9);
     keyboard::key(&mut server, 42, KeyState::Released, 10);
 }
+
+#[test]
+fn acquiring_ime_grab_while_keys_are_held_releases_them_on_client_without_losing_physical_modifiers()
+{
+    let mut server = server();
+    let mut ime = Ime::new(&mut server);
+    let mut client = TestClient::connect(&mut server);
+    let (_native, _image, id, text, _log) = app(&mut client, &mut server, (1, 2));
+    let (_keyboard, keys) = keyboard::bind(&mut client, &mut server);
+    let mut other = TestClient::connect(&mut server);
+    let (_other_native, _other_image, other_id, _other_text, _other_log) =
+        app(&mut other, &mut server, (1, 2));
+    let (_other_keyboard, other_keys) = keyboard::bind(&mut other, &mut server);
+
+    server.set_keyboard_focus(Some(&id));
+    client.sync(&mut server);
+    ime.sync(&mut server);
+    keyboard::take(&keys);
+
+    // Press physical Ctrl (29) and T (20) before text-input is enabled (no IME grab).
+    keyboard::key(&mut server, 29, KeyState::Pressed, 1);
+    keyboard::key(&mut server, 20, KeyState::Pressed, 2);
+    client.sync(&mut server);
+    let initial = keyboard::take(&keys);
+    assert!(
+        initial.iter().any(|event| matches!(
+            event,
+            keyboard::Event::Key(29, wayland_client::protocol::wl_keyboard::KeyState::Pressed, _, _)
+        )),
+        "expected physical Ctrl press on client: {initial:?}"
+    );
+    assert!(
+        initial.iter().any(|event| matches!(
+            event,
+            keyboard::Event::Key(20, wayland_client::protocol::wl_keyboard::KeyState::Pressed, _, _)
+        )),
+        "expected physical T press on client: {initial:?}"
+    );
+    let ctrl = server.physical_keyboard_modifiers().serialized.depressed;
+    assert_ne!(ctrl, 0);
+
+    // Client enables text-input (e.g. Chrome focuses the new-tab omnibox) and IME grabs keyboard
+    // while Ctrl+T are still physically held.
+    take(&ime.log);
+    enable(&text);
+    client.sync(&mut server);
+    ime.sync(&mut server);
+    let grab = ime.grab(&mut server);
+    ime.keymap(&mut server);
+    client.sync(&mut server);
+
+    let on_grab = keyboard::take(&keys);
+    assert!(
+        on_grab.iter().any(|event| matches!(
+            event,
+            keyboard::Event::Key(20, wayland_client::protocol::wl_keyboard::KeyState::Released, _, _)
+        )),
+        "acquiring IME grab must pair-release held T on client to prevent stuck key repeat: {on_grab:?}"
+    );
+    assert!(
+        on_grab.iter().any(|event| matches!(
+            event,
+            keyboard::Event::Key(29, wayland_client::protocol::wl_keyboard::KeyState::Released, _, _)
+        )),
+        "acquiring IME grab must pair-release held Ctrl on client: {on_grab:?}"
+    );
+    let grab_events = take(&ime.log);
+    assert!(
+        grab_events.contains(&Event::Mods(ctrl, 0, 0, 0)),
+        "new IME grab must receive held physical Ctrl modifier: {grab_events:?}"
+    );
+    assert_eq!(
+        server.physical_keyboard_modifiers().serialized.depressed,
+        ctrl
+    );
+
+    // Releasing physical T while keeping Ctrl held goes to IME and must not emit a duplicate
+    // release on the client (even if the IME replays T release via virtual keyboard).
+    keyboard::key(&mut server, 20, KeyState::Released, 3);
+    keyboard::key(&mut server, 38, KeyState::Pressed, 4);
+    keyboard::key(&mut server, 38, KeyState::Released, 5);
+    ime.sync(&mut server);
+    let ime_events = take(&ime.log);
+    assert!(ime_events.iter().any(|event| matches!(event, Event::Key(20, 0, _))));
+    assert!(ime_events.iter().any(|event| matches!(event, Event::Key(38, 1, _))));
+    assert!(ime_events.iter().any(|event| matches!(event, Event::Key(38, 0, _))));
+    assert_eq!(
+        server.physical_keyboard_modifiers().serialized.depressed,
+        ctrl
+    );
+
+    ime.keyboard.key(6, 20, 0);
+    ime.sync(&mut server);
+    client.sync(&mut server);
+    let after_release = keyboard::take(&keys);
+    assert!(
+        !after_release.iter().any(|event| matches!(
+            event,
+            keyboard::Event::Key(20, wayland_client::protocol::wl_keyboard::KeyState::Released, _, _)
+        )),
+        "virtual replay of untracked T release must not duplicate client release: {after_release:?}"
+    );
+
+    // Releasing physical Ctrl and then releasing the IME grab without a virtual modifier reset
+    // must resynchronize the client's modifiers back to zero.
+    keyboard::key(&mut server, 29, KeyState::Released, 7);
+    ime.sync(&mut server);
+    take(&ime.log);
+    keyboard::take(&keys);
+    grab.release();
+    ime.sync(&mut server);
+    client.sync(&mut server);
+    let on_ungrab = keyboard::take(&keys);
+    assert!(
+        on_ungrab.contains(&keyboard::Event::Modifiers(0, 0, 0, 0)),
+        "releasing IME grab must resync client modifiers to zero: {on_ungrab:?}"
+    );
+
+    // Switching focus to another client while a pre-grab key is still physically held must not
+    // announce that already-released key in wl_keyboard.enter.
+    text.disable();
+    text.commit();
+    client.sync(&mut server);
+    ime.sync(&mut server);
+    keyboard::key(&mut server, 20, KeyState::Pressed, 8);
+    client.sync(&mut server);
+    enable(&text);
+    client.sync(&mut server);
+    ime.sync(&mut server);
+    let _grab2 = ime.grab(&mut server);
+    ime.sync(&mut server);
+    client.sync(&mut server);
+
+    keyboard::take(&other_keys);
+    server.set_keyboard_focus(Some(&other_id));
+    other.sync(&mut server);
+    let other_events = keyboard::take(&other_keys);
+    assert!(
+        other_events
+            .iter()
+            .any(|event| matches!(event, keyboard::Event::Enter(_, held, _) if held.is_empty())),
+        "focus switch must not advertise previously released key as held: {other_events:?}"
+    );
+
+    keyboard::key(&mut server, 20, KeyState::Released, 9);
+}

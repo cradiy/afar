@@ -40,7 +40,14 @@ impl State {
             && let Some(grab) = self.input_method.suspended_grab.take()
             && !keyboard.is_grabbed()
         {
-            keyboard.set_grab(self, grab, SERIAL_COUNTER.next_serial());
+            self.release_forwarded_physical_keys();
+            let serial = SERIAL_COUNTER.next_serial();
+            keyboard.set_grab(self, grab.clone(), serial);
+            grab.send_modifiers(
+                &keyboard.keymap_file(),
+                keyboard.modifier_state().serialized,
+                serial,
+            );
         }
     }
 
@@ -70,6 +77,22 @@ impl State {
                 mods.layout_effective,
             )
         });
+    }
+
+    pub(in super::super) fn release_forwarded_physical_keys(&mut self) {
+        let keyboard = self.keyboard.clone();
+        let mut pressed: Vec<_> = keyboard.pressed_keys().into_iter().collect();
+        pressed.sort_unstable_by_key(|key| key.raw());
+        for key in pressed {
+            keyboard.input_forward_bypassing_grab(
+                self,
+                key,
+                KeyState::Released,
+                SERIAL_COUNTER.next_serial(),
+                InputTime::now(),
+                false,
+            );
+        }
     }
 
     pub(in super::super) fn prepare_input_focus_change(&mut self) {

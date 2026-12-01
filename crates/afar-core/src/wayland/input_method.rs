@@ -365,9 +365,15 @@ impl InputMethodHandler for State {
 
     fn prepare_keyboard_grab(&mut self) {
         self.prepare_input_focus_change();
+        self.release_forwarded_physical_keys();
     }
 
     fn keyboard_grab_released(&mut self) {
+        let before = self.keyboard.modifier_state().serialized;
         self.prepare_input_focus_change();
+        if self.keyboard.modifier_state().serialized == before {
+            let keyboard = self.keyboard.clone();
+            keyboard.advertise_modifier_state(self);
+        }
     }
 }
