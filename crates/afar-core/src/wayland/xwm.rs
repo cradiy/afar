@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     io,
     os::{fd::OwnedFd, unix::net::UnixStream},
     sync::{Arc, Weak},
@@ -15,7 +15,7 @@ use smithay::{
         calloop::{EventLoop, channel},
         wayland_server::{Client, DisplayHandle, Resource},
     },
-    utils::{Logical, Rectangle},
+    utils::{Logical, Point, Rectangle, Size},
     wayland::{selection::SelectionTarget, xwayland_shell::{XWaylandShellHandler, XWaylandShellState}},
     xwayland::{
         X11Surface, X11Wm, XwmHandler,
@@ -97,9 +97,10 @@ impl Drop for Runtime {
 
 // Protocol-resource identity and parent intent precede a mapped desktop
 // window. Weak generation tokens cannot bind a transient to a recycled XID.
-struct X11Identity {
+pub(super) struct X11Identity {
     generation: Arc<()>,
     parent: RefCell<Option<Weak<()>>>,
+    pub(super) client_positioned: Cell<bool>,
 }
 
 pub(super) fn xwayland_xsettings_dpi(scale: f64) -> (i32, i32, i32) {
@@ -216,6 +217,7 @@ impl State {
         window.user_data().insert_if_missing(|| X11Identity {
             generation,
             parent: RefCell::new(None),
+            client_positioned: Cell::new(window.last_configure().loc != (0, 0).into()),
         });
         self.update_x11_parent_intent(window);
     }
@@ -311,6 +313,67 @@ impl State {
             let result = x11.set_above(above);
             self.xwm_result(result);
         }
+    }
+    fn clamp_x11_floating_position(
+        &self,
+        current_output: Option<&smithay::output::Output>,
+        requested: Point<i32, Logical>,
+        size: Size<i32, Logical>,
+    ) -> (Point<i32, Logical>, Option<smithay::output::Output>) {
+        if self.outputs.is_empty() {
+            return (requested, None);
+        }
+        let center_x = i128::from(requested.x) + i128::from(size.w) / 2;
+        let center_y = i128::from(requested.y) + i128::from(size.h) / 2;
+        let mut best: Option<(bool, i128, bool, &super::output::SceneOutput)> = None;
+        for output in self.outputs.iter() {
+            let area = output.work_area;
+            let min_x = i128::from(area.loc.x);
+            let max_x = min_x + i128::from(area.size.w);
+            let min_y = i128::from(area.loc.y);
+            let max_y = min_y + i128::from(area.size.h);
+            let contains =
+                center_x >= min_x && center_x < max_x && center_y >= min_y && center_y < max_y;
+            let dx = if center_x < min_x {
+                min_x - center_x
+            } else if center_x >= max_x && max_x > min_x {
+                center_x - (max_x - 1)
+            } else {
+                0
+            };
+            let dy = if center_y < min_y {
+                min_y - center_y
+            } else if center_y >= max_y && max_y > min_y {
+                center_y - (max_y - 1)
+            } else {
+                0
+            };
+            let dist = dx * dx + dy * dy;
+            let is_current = current_output.is_some_and(|current| *current == output.output);
+            let replace = match best {
+                None => true,
+                Some((best_contains, best_dist, best_current, _)) => {
+                    (contains, std::cmp::Reverse(dist), is_current)
+                        > (best_contains, std::cmp::Reverse(best_dist), best_current)
+                }
+            };
+            if replace {
+                best = Some((contains, dist, is_current, output));
+            }
+        }
+        let target = best.unwrap().3;
+        let area = target.work_area;
+        let clamp_axis = |minimum: i32, extent: i32, window: i32, wanted: i32| {
+            let min = i64::from(minimum);
+            let max =
+                (min + (i64::from(extent) - i64::from(window)).max(0)).min(i64::from(i32::MAX));
+            i64::from(wanted).clamp(min, max) as i32
+        };
+        let clamped = Point::from((
+            clamp_axis(area.loc.x, area.size.w, size.w, requested.x),
+            clamp_axis(area.loc.y, area.size.h, size.h, requested.y),
+        ));
+        (clamped, Some(target.output.clone()))
     }
     fn retire_x11_window(&mut self, window: &X11Surface) {
         let surface = self
@@ -455,32 +518,37 @@ impl XwmHandler for State {
         _: Option<Reorder>,
     ) {
         let mut geometry = window.last_configure();
-        let record = self
+        let record_info = self
             .windows
             .values()
-            .find(|record| record.x11() == Some(&window));
-        let placed = record.and_then(|record| {
-            let loc = record.location?;
-            let content_loc = record.content_geometry().map_or((0, 0).into(), |g| g.loc);
-            Some(loc + smithay::utils::Point::from((0, record.titlebar_height)) - content_loc)
-        });
-        let titlebar_height = record.map_or(0, |record| record.titlebar_height);
-        let constrained_outer = record.and_then(|record| {
-            record
-                .mode_constrained_area()
-                .map(|area| area.size)
-                .or_else(|| record.tiled_geometry().map(|tiled| tiled.size))
-        });
-        if let Some(loc) = placed {
-            geometry.loc = loc;
-        } else {
-            if let Some(x) = x {
-                geometry.loc.x = x;
-            }
-            if let Some(y) = y {
-                geometry.loc.y = y;
-            }
-        }
+            .find(|record| record.x11() == Some(&window))
+            .map(|record| {
+                let content_loc = record.content_geometry().map_or((0, 0).into(), |g| g.loc);
+                let placed = record.location.map(|loc| {
+                    loc + Point::from((0, record.titlebar_height)) - content_loc
+                });
+                let constrained_outer = record
+                    .mode_constrained_area()
+                    .map(|area| area.size)
+                    .or_else(|| record.tiled_geometry().map(|tiled| tiled.size));
+                let floating_eligible = record.mapped
+                    && !record.is_minimized()
+                    && record.location.is_some()
+                    && record.accepts_floating_operation();
+                (
+                    record.id.clone(),
+                    record.location,
+                    record.output.clone(),
+                    placed,
+                    content_loc,
+                    record.titlebar_height,
+                    constrained_outer,
+                    floating_eligible,
+                )
+            });
+        let id = record_info.as_ref().map(|info| info.0.clone());
+        let titlebar_height = record_info.as_ref().map_or(0, |info| info.5);
+        let constrained_outer = record_info.as_ref().and_then(|info| info.6);
         if let Some(outer_size) = constrained_outer {
             geometry.size = Window::content_size_for_outer(outer_size, titlebar_height);
         } else {
@@ -492,13 +560,84 @@ impl XwmHandler for State {
             }
         }
         geometry.size = WindowSizeConstraints::x11(&window).constrain_content(geometry.size);
+
+        let can_move = !self.session_lock.active()
+            && record_info
+                .as_ref()
+                .is_some_and(|info| info.7 && !self.window_geometry_busy(&info.0));
+        match record_info {
+            Some((
+                ref record_id,
+                previous_location,
+                previous_output,
+                Some(placed),
+                content_loc,
+                titlebar_height,
+                _,
+                _,
+            )) if can_move && (x.is_some() || y.is_some()) => {
+                let mut requested_content = placed;
+                if let Some(x) = x {
+                    requested_content.x = x;
+                }
+                if let Some(y) = y {
+                    requested_content.y = y;
+                }
+                let requested_outer =
+                    requested_content + content_loc - Point::from((0, titlebar_height));
+                let outer_size = Size::from((
+                    geometry.size.w.max(1),
+                    (geometry.size.h + titlebar_height).max(1),
+                ));
+                let (clamped_outer, target_output) = self.clamp_x11_floating_position(
+                    previous_output.as_ref(),
+                    requested_outer,
+                    outer_size,
+                );
+                let location_changed = previous_location != Some(clamped_outer);
+                let output_changed =
+                    target_output.is_some() && previous_output.as_ref() != target_output.as_ref();
+                if location_changed || output_changed {
+                    let surface = {
+                        let win = self.windows.get_mut(&record_id.surface).unwrap();
+                        win.place_mode(clamped_outer);
+                        win.floating.location = Some(clamped_outer);
+                        win.floating.position_recovered = false;
+                        win.floating.snap = None;
+                        win.settle_motion();
+                        if let Some(output) = target_output {
+                            win.output = Some(output);
+                        }
+                        win.surface().clone()
+                    };
+                    self.refresh_root_popups(&record_id.surface);
+                    self.refresh_window_suspension(&self.windows[&record_id.surface]);
+                    self.refresh_output_tree(&surface);
+                    self.refresh_input_popup();
+                    self.refresh_pointer(smithay::backend::input::InputTime::now());
+                    self.output_update = true;
+                }
+                geometry.loc = clamped_outer + Point::from((0, titlebar_height)) - content_loc;
+            }
+            Some((_, _, _, Some(placed), _, _, _, _)) => {
+                geometry.loc = placed;
+            }
+            _ => {
+                if (x.is_some() || y.is_some())
+                    && let Some(identity) = window.user_data().get::<X11Identity>()
+                {
+                    identity.client_positioned.set(true);
+                }
+                if let Some(x) = x {
+                    geometry.loc.x = x;
+                }
+                if let Some(y) = y {
+                    geometry.loc.y = y;
+                }
+            }
+        }
         self.xwm_result(window.configure(geometry));
-        if let Some(id) = self
-            .windows
-            .values()
-            .find(|record| record.x11() == Some(&window))
-            .map(|record| record.id.clone())
-        {
+        if let Some(id) = id {
             self.observe_window(&id, super::WindowChange::Geometry);
         }
     }

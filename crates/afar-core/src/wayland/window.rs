@@ -124,6 +124,47 @@ impl Window {
         }
     }
 
+    pub fn prefers_floating(&self) -> bool {
+        let Some(x11) = self.x11() else {
+            return false;
+        };
+        use smithay::xwayland::xwm::WmWindowType;
+        x11.is_skip_taskbar()
+            || x11.is_modal()
+            || matches!(
+                x11.window_type(),
+                Some(
+                    WmWindowType::Dialog
+                        | WmWindowType::Utility
+                        | WmWindowType::Toolbar
+                        | WmWindowType::Splash
+                        | WmWindowType::Menu
+                        | WmWindowType::DropdownMenu
+                        | WmWindowType::PopupMenu
+                        | WmWindowType::Tooltip
+                        | WmWindowType::Combo
+                        | WmWindowType::Notification
+                )
+            )
+    }
+
+    pub fn x11_requested_location(&self) -> Option<Point<i32, Logical>> {
+        let x11 = self.x11()?;
+        let explicit = x11
+            .user_data()
+            .get::<super::xwm::X11Identity>()
+            .is_some_and(|identity| identity.client_positioned.get())
+            || x11
+                .size_hints()
+                .is_some_and(|hints| hints.position.is_some());
+        if !explicit {
+            return None;
+        }
+        let content_loc = self.content_geometry().map_or((0, 0).into(), |g| g.loc);
+        let x11_loc = x11.last_configure().loc;
+        Some(x11_loc + content_loc - Point::from((0, self.titlebar_height)))
+    }
+
     pub fn id(&self) -> &WindowId {
         &self.id
     }

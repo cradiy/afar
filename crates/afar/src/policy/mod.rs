@@ -528,10 +528,10 @@ impl DesktopPolicy {
                                 == crate::config::LayoutKind::Floating)
                 });
                 let open_floating = initial.and_then(|rule| rule.open_floating);
-                let fixed_size_float = window.location().is_none()
+                let auto_float = window.location().is_none()
                     && window.parent().is_none()
                     && open_floating != Some(false)
-                    && window.size_constraints().is_fixed_size();
+                    && (window.size_constraints().is_fixed_size() || window.prefers_floating());
                 if let Some(placement) = saved {
                     let mut geometry = placement.geometry(bounds);
                     geometry.size = window.size_constraints().constrain(geometry.size);
@@ -551,7 +551,7 @@ impl DesktopPolicy {
                             size: Some(geometry.size),
                         }
                     });
-                } else if open_floating == Some(true) || fixed_size_float {
+                } else if open_floating == Some(true) || auto_float {
                     let geometry = control::floating_geometry(
                         window,
                         bounds,
@@ -567,23 +567,27 @@ impl DesktopPolicy {
                     });
                 } else if window.location().is_none() {
                     let size = window.geometry().unwrap().size;
-                    let reference = window
-                        .parent()
-                        .and_then(|parent| view.window(parent))
-                        .and_then(|parent| {
-                            let location = parent
-                                .location()
-                                .or_else(|| staged.get(parent.id()).copied())?;
-                            Some(Rectangle::new(location, parent.geometry()?.size))
-                        })
-                        .unwrap_or(bounds);
-                    let requested = (
-                        i64::from(reference.loc.x)
-                            + (i64::from(reference.size.w) - i64::from(size.w)).div_euclid(2),
-                        i64::from(reference.loc.y)
-                            + (i64::from(reference.size.h) - i64::from(size.h)).div_euclid(2),
-                    )
-                        .into();
+                    let requested = if let Some(loc) = window.x11_requested_location() {
+                        (i64::from(loc.x), i64::from(loc.y)).into()
+                    } else {
+                        let reference = window
+                            .parent()
+                            .and_then(|parent| view.window(parent))
+                            .and_then(|parent| {
+                                let location = parent
+                                    .location()
+                                    .or_else(|| staged.get(parent.id()).copied())?;
+                                Some(Rectangle::new(location, parent.geometry()?.size))
+                            })
+                            .unwrap_or(bounds);
+                        (
+                            i64::from(reference.loc.x)
+                                + (i64::from(reference.size.w) - i64::from(size.w)).div_euclid(2),
+                            i64::from(reference.loc.y)
+                                + (i64::from(reference.size.h) - i64::from(size.h)).div_euclid(2),
+                        )
+                            .into()
+                    };
                     let location = reachable_position(bounds, size, requested);
                     staged.insert(
                         window.id(),

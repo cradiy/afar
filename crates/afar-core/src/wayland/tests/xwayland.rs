@@ -2874,3 +2874,300 @@ fn installed_xwayland_keyboard_grab_inhibits_shortcuts_and_respects_focus_and_ov
     let exited = next_event(&mut loop_, &source, &mut Vec::new());
     assert!(matches!(exited, XWaylandEvent::Exited { .. }));
 }
+
+#[test]
+#[ignore = "requires AFAR_XWAYLAND_EXECUTABLE; run with --test-threads=1"]
+fn installed_xwayland_utility_window_position_and_configure_request_moves() {
+    use smithay::{
+        reexports::x11rb::{
+            protocol::xproto::{
+                AtomEnum, ConfigureWindowAux, CreateWindowAux, PropMode, WindowClass,
+            },
+            wrapper::ConnectionExt as _,
+        },
+        utils::Rectangle,
+    };
+
+    enum Cmd {
+        Move(i32, i32),
+        Sync(i32, i32),
+        Stop,
+    }
+    enum Reply {
+        Initial { normal: u32, utility: u32 },
+        Coords { x: i32, y: i32 },
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            refresh_millihertz: 60_000,
+            size: (1280, 800).into(),
+            scale: 1.0,
+            location: (0, 0).into(),
+        },
+    );
+    server
+        .start_xwayland(options(
+            &PathBuf::from(std::env::var_os("AFAR_XWAYLAND_EXECUTABLE").unwrap()),
+            directory.path(),
+            Duration::from_secs(5),
+        ))
+        .unwrap();
+
+    let (mut loop_, source) = attach(server);
+    let (display, authority) = match next_event(&mut loop_, &source, &mut Vec::new()) {
+        XWaylandEvent::Ready {
+            display,
+            xauthority,
+        } => (display, xauthority),
+        event => panic!("not ready: {event:?}"),
+    };
+    let authentication = cookie(&authority);
+
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let socket = UnixStream::connect(format!(
+            "/tmp/.X11-unix/X{}",
+            display.trim_start_matches(':')
+        ))
+        .unwrap();
+        let stream = DefaultStream::from_unix_stream(socket).unwrap().0;
+        let conn = RustConnection::connect_to_stream_with_auth_info(
+            stream,
+            0,
+            b"MIT-MAGIC-COOKIE-1".to_vec(),
+            authentication,
+        )
+        .unwrap();
+        let atom = |name: &[u8]| conn.intern_atom(false, name).unwrap().reply().unwrap().atom;
+        let screen = &conn.setup().roots[0];
+
+        let normal = conn.generate_id().unwrap();
+        conn.create_window(
+            screen.root_depth,
+            normal,
+            screen.root,
+            0,
+            0,
+            80,
+            60,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new().background_pixel(0x223344),
+        )
+        .unwrap();
+        conn.map_window(normal).unwrap();
+        conn.clear_area(false, normal, 0, 0, 0, 0).unwrap();
+
+        let utility = conn.generate_id().unwrap();
+        conn.create_window(
+            screen.root_depth,
+            utility,
+            screen.root,
+            420,
+            90,
+            48,
+            300,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new().background_pixel(0x884422),
+        )
+        .unwrap();
+        let window_type = atom(b"_NET_WM_WINDOW_TYPE");
+        let utility_type = atom(b"_NET_WM_WINDOW_TYPE_UTILITY");
+        conn.change_property32(
+            PropMode::REPLACE,
+            utility,
+            window_type,
+            AtomEnum::ATOM,
+            &[utility_type],
+        )
+        .unwrap();
+        conn.map_window(utility).unwrap();
+        conn.clear_area(false, utility, 0, 0, 0, 0).unwrap();
+        conn.flush().unwrap();
+
+        reply_tx.send(Reply::Initial { normal, utility }).unwrap();
+
+        let root_coords = |window: u32| {
+            let reply = conn
+                .translate_coordinates(window, screen.root, 0, 0)
+                .unwrap()
+                .reply()
+                .unwrap();
+            (i32::from(reply.dst_x), i32::from(reply.dst_y))
+        };
+
+        loop {
+            match cmd_rx.recv() {
+                Ok(Cmd::Move(x, y)) => {
+                    conn.configure_window(utility, &ConfigureWindowAux::new().x(x).y(y))
+                        .unwrap();
+                    conn.flush().unwrap();
+                    reply_tx
+                        .send(Reply::Coords {
+                            x: root_coords(utility).0,
+                            y: root_coords(utility).1,
+                        })
+                        .unwrap();
+                }
+                Ok(Cmd::Sync(expected_x, expected_y)) => {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let (x, y) = loop {
+                        let coords = root_coords(utility);
+                        if coords == (expected_x, expected_y) {
+                            break coords;
+                        }
+                        if Instant::now() >= deadline {
+                            break coords;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    };
+                    reply_tx.send(Reply::Coords { x, y }).unwrap();
+                }
+                Ok(Cmd::Stop) | Err(_) => break,
+            }
+        }
+    });
+
+    let wait_reply = |loop_: &mut EventLoop<Vec<WaylandEvent>>| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(reply) = reply_rx.try_recv() {
+                return reply;
+            }
+            assert!(Instant::now() < deadline, "X11 utility worker timed out");
+            loop_
+                .dispatch(Duration::from_millis(5), &mut Vec::new())
+                .unwrap();
+        }
+    };
+
+    let Reply::Initial {
+        normal: normal_xid,
+        utility: utility_xid,
+    } = wait_reply(&mut loop_)
+    else {
+        panic!("expected Initial reply");
+    };
+
+    until(&mut loop_, &source, |server| {
+        server
+            .windows()
+            .any(|window| window.x11_window_id() == Some(normal_xid) && window.is_mapped())
+            && server
+                .windows()
+                .any(|window| window.x11_window_id() == Some(utility_xid) && window.is_mapped())
+    });
+
+    let (utility_id, utility_size) = {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        let normal_win = server
+            .windows()
+            .find(|window| window.x11_window_id() == Some(normal_xid))
+            .unwrap();
+        assert!(!normal_win.prefers_floating());
+        assert_eq!(normal_win.x11_requested_location(), None);
+
+        let utility_win = server
+            .windows()
+            .find(|window| window.x11_window_id() == Some(utility_xid))
+            .unwrap();
+        assert!(utility_win.prefers_floating());
+        assert_eq!(
+            utility_win.x11_requested_location(),
+            Some((420, 90).into())
+        );
+        let id = utility_win.id().clone();
+        let size = utility_win.geometry().unwrap().size;
+        assert!(server.place_window(&id, (420, 90).into()));
+        (id, size)
+    };
+
+    // Moving a placed floating X11 window via ConfigureRequest updates compositor and X11 coords.
+    cmd_tx.send(Cmd::Move(560, 140)).unwrap();
+    assert!(matches!(wait_reply(&mut loop_), Reply::Coords { .. }));
+    until(&mut loop_, &source, |server| {
+        server.window(&utility_id).and_then(Window::location) == Some((560, 140).into())
+    });
+    cmd_tx.send(Cmd::Sync(560, 140)).unwrap();
+    assert!(matches!(
+        wait_reply(&mut loop_),
+        Reply::Coords { x: 560, y: 140 }
+    ));
+
+    // Out-of-bounds ConfigureRequest moves clamp to the reachable output work area.
+    let clamped_x = 1280 - utility_size.w;
+    cmd_tx.send(Cmd::Move(5000, -200)).unwrap();
+    assert!(matches!(wait_reply(&mut loop_), Reply::Coords { .. }));
+    until(&mut loop_, &source, |server| {
+        server.window(&utility_id).and_then(Window::location) == Some((clamped_x, 0).into())
+    });
+    cmd_tx.send(Cmd::Sync(clamped_x, 0)).unwrap();
+    let Reply::Coords { x, y } = wait_reply(&mut loop_) else {
+        panic!("expected Coords reply");
+    };
+    assert_eq!((x, y), (clamped_x, 0));
+
+    // While tiled, client ConfigureRequest(x, y) cannot move the window away from its tile.
+    {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        let mapping = server.window(&utility_id).unwrap().mapping().unwrap();
+        assert!(
+            server
+                .arrange_windows(|_| {
+                    vec![WindowPlacement::Tiled {
+                        target: mapping,
+                        geometry: Rectangle::new((0, 0).into(), (640, 800).into()),
+                    }]
+                })
+                .is_ok()
+        );
+        assert_eq!(
+            server.window(&utility_id).unwrap().location(),
+            Some((0, 0).into())
+        );
+    }
+    cmd_tx.send(Cmd::Sync(0, 0)).unwrap();
+    let Reply::Coords { x, y } = wait_reply(&mut loop_) else {
+        panic!("expected tiled Coords reply");
+    };
+    assert_eq!((x, y), (0, 0));
+
+    cmd_tx.send(Cmd::Move(300, 200)).unwrap();
+    assert!(matches!(wait_reply(&mut loop_), Reply::Coords { .. }));
+    for _ in 0..5 {
+        loop_
+            .dispatch(Duration::from_millis(5), &mut Vec::new())
+            .unwrap();
+    }
+    assert_eq!(
+        source
+            .as_source_ref()
+            .server()
+            .window(&utility_id)
+            .unwrap()
+            .location(),
+        Some((0, 0).into())
+    );
+    cmd_tx.send(Cmd::Sync(0, 0)).unwrap();
+    let Reply::Coords { x, y } = wait_reply(&mut loop_) else {
+        panic!("expected tiled Coords reply after blocked move");
+    };
+    assert_eq!((x, y), (0, 0));
+
+    cmd_tx.send(Cmd::Stop).unwrap();
+    worker.join().unwrap();
+    assert!(source.as_source_mut().server_mut().stop_xwayland().unwrap());
+    let exited = next_event(&mut loop_, &source, &mut Vec::new());
+    assert!(matches!(exited, XWaylandEvent::Exited { .. }));
+}

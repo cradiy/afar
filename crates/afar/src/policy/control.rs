@@ -602,20 +602,33 @@ pub(super) fn floating_geometry(
     let size = window
         .floating_user_size()
         .or(configured)
+        .or_else(|| {
+            window
+                .prefers_floating()
+                .then(|| {
+                    window
+                        .floating_natural_size()
+                        .or_else(|| window.geometry().map(|geometry| geometry.size))
+                })
+                .flatten()
+        })
         .unwrap_or_else(|| initial_floating_size(window.floating_natural_size(), area.size));
     let size = window
         .size_constraints()
         .constrain((size.w.min(area.size.w), size.h.min(area.size.h)).into());
-    let location = window.floating_restore_location().map_or_else(
-        || {
-            (
-                i64::from(area.loc.x) + (i64::from(area.size.w) - i64::from(size.w)) / 2,
-                i64::from(area.loc.y) + (i64::from(area.size.h) - i64::from(size.h)) / 2,
-            )
-                .into()
-        },
-        |location| (i64::from(location.x), i64::from(location.y)).into(),
-    );
+    let location = window
+        .floating_restore_location()
+        .or_else(|| window.x11_requested_location())
+        .map_or_else(
+            || {
+                (
+                    i64::from(area.loc.x) + (i64::from(area.size.w) - i64::from(size.w)) / 2,
+                    i64::from(area.loc.y) + (i64::from(area.size.h) - i64::from(size.h)) / 2,
+                )
+                    .into()
+            },
+            |location| (i64::from(location.x), i64::from(location.y)).into(),
+        );
     Rectangle::new(reachable_position(area, size, location), size)
 }
 
