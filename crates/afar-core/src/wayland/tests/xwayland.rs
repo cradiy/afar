@@ -1304,7 +1304,7 @@ def bind(interface, version, obj):
 bind('wl_compositor', 5, 4)
 bind('xwayland_shell_v1', 1, 5)
 if case == 'denied':
-    write_report(str(globals['xwayland_shell_v1']))
+    write_report(f"{globals['xwayland_shell_v1']} {globals['zwp_xwayland_keyboard_grab_manager_v1']}")
     while not report.with_suffix('.release').exists(): time.sleep(.005)
 ints(4, 0, 6)
 ints(5, 1, 7, 6)
@@ -1333,8 +1333,10 @@ while True:
 write_report('accepted')
 "#;
 
+use wayland_protocols::xwayland::keyboard_grab::zv1::client::zwp_xwayland_keyboard_grab_manager_v1::ZwpXwaylandKeyboardGrabManagerV1;
 use wayland_protocols::xwayland::shell::v1::client::xwayland_shell_v1::XwaylandShellV1;
 delegate_noop!(Probe: XwaylandShellV1);
+delegate_noop!(Probe: ZwpXwaylandKeyboardGrabManagerV1);
 
 #[test]
 fn privileged_shell_checks_serial_lifetimes_and_denies_ordinary_bindings() {
@@ -1373,20 +1375,45 @@ fn privileged_shell_checks_serial_lifetimes_and_denies_ordinary_bindings() {
             .unwrap();
         if case == "denied" {
             until(&mut loop_, &source, |_| report.exists());
-            let name: u32 = fs::read_to_string(&report).unwrap().parse().unwrap();
+            let names: Vec<u32> = fs::read_to_string(&report)
+                .unwrap()
+                .split_whitespace()
+                .map(|part| part.parse().unwrap())
+                .collect();
+            let [shell_name, grab_name] = names.as_slice() else {
+                panic!("expected two privileged XWayland global names, got {names:?}");
+            };
             let mut intruder = TestClient::connect(source.as_source_mut().server_mut());
             assert!(
                 !intruder.probe.xwayland_shell_seen,
-                "ordinary registry must hide the XWayland global"
+                "ordinary registry must hide xwayland_shell_v1"
+            );
+            assert!(
+                !intruder.probe.xwayland_keyboard_grab_seen,
+                "ordinary registry must hide zwp_xwayland_keyboard_grab_manager_v1"
             );
             let registry = intruder
                 .connection
                 .display()
                 .get_registry(&intruder.queue.handle(), ());
-            let _forbidden: XwaylandShellV1 = registry.bind(name, 1, &intruder.queue.handle(), ());
+            let _forbidden: XwaylandShellV1 =
+                registry.bind(*shell_name, 1, &intruder.queue.handle(), ());
             intruder.connection.flush().unwrap();
             until(&mut loop_, &source, |_| intruder.data.upgrade().is_none());
             assert!(intruder.queue.roundtrip(&mut intruder.probe).is_err());
+
+            let mut grab_intruder = TestClient::connect(source.as_source_mut().server_mut());
+            assert!(!grab_intruder.probe.xwayland_keyboard_grab_seen);
+            let registry = grab_intruder
+                .connection
+                .display()
+                .get_registry(&grab_intruder.queue.handle(), ());
+            let _forbidden: ZwpXwaylandKeyboardGrabManagerV1 =
+                registry.bind(*grab_name, 1, &grab_intruder.queue.handle(), ());
+            grab_intruder.connection.flush().unwrap();
+            until(&mut loop_, &source, |_| grab_intruder.data.upgrade().is_none());
+            assert!(grab_intruder.queue.roundtrip(&mut grab_intruder.probe).is_err());
+
             survivor.sync_with(|| {
                 loop_
                     .dispatch(Duration::from_millis(5), &mut Vec::new())
@@ -2483,6 +2510,363 @@ fn installed_xwayland_hidpi_scaling_sets_client_scale_xsettings_and_updates_dyna
     assert_eq!(updated_xsettings.get("Gdk/WindowScalingFactor"), Some(&1));
     assert_eq!(updated_xsettings.get("Gdk/UnscaledDPI"), Some(&147456));
     assert_eq!((scaled_w, scaled_h), (180, 120));
+
+    cmd_tx.send(Cmd::Stop).unwrap();
+    worker.join().unwrap();
+    assert!(source.as_source_mut().server_mut().stop_xwayland().unwrap());
+    let exited = next_event(&mut loop_, &source, &mut Vec::new());
+    assert!(matches!(exited, XWaylandEvent::Exited { .. }));
+}
+
+#[test]
+#[ignore = "requires AFAR_XWAYLAND_EXECUTABLE; run with --test-threads=1"]
+fn installed_xwayland_keyboard_grab_inhibits_shortcuts_and_respects_focus_and_override() {
+    use rustix::fs::{MemfdFlags, memfd_create};
+    use selection_bridge::WindowConfigureLog;
+    use smithay::{
+        backend::input::{InputTime, KeyState},
+        input::keyboard::{Keycode, xkb::keysyms},
+        reexports::x11rb::{
+            CURRENT_TIME,
+            protocol::{
+                Event,
+                xproto::{CreateWindowAux, EventMask, GrabMode, GrabStatus, WindowClass},
+            },
+        },
+    };
+    use std::{cell::Cell, rc::Rc};
+
+    enum Cmd {
+        Grab,
+        Ungrab,
+        WaitKeyRelease(u8),
+        Stop,
+    }
+    enum Reply {
+        Mapped(u32),
+        Done,
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            refresh_millihertz: 60_000,
+            size: (640, 480).into(),
+            scale: 1.0,
+            location: (0, 0).into(),
+        },
+    );
+
+    let shortcut_hits = Rc::new(Cell::new(0usize));
+    let captured = shortcut_hits.clone();
+    server.set_keyboard_filter(move |_, symbol, _, inhibited, _, _| {
+        match symbol.modified_sym().raw() {
+            keysyms::KEY_F12 => KeyboardAction::ToggleShortcutInhibition,
+            keysyms::KEY_F6 if !inhibited => {
+                captured.set(captured.get() + 1);
+                KeyboardAction::Consume
+            }
+            _ => KeyboardAction::Forward,
+        }
+    });
+
+    let mut native = TestClient::connect(&mut server);
+    let (_native_surface, _native_xdg, _native_top, _native_buf, native_id) = {
+        let surface = native.create_surface();
+        let cfg = WindowConfigureLog::default();
+        let xdg = native.probe.xdg.as_ref().unwrap().get_xdg_surface(
+            &surface,
+            &native.queue.handle(),
+            cfg.clone(),
+        );
+        let top = xdg.get_toplevel(&native.queue.handle(), cfg.clone());
+        surface.commit();
+        native.sync(&mut server);
+        let serial = *cfg.lock().unwrap().0.last().unwrap();
+        let file = fs::File::from(memfd_create(c"afar-x11-grab-shm", MemfdFlags::CLOEXEC).unwrap());
+        let (w, h) = (40, 30);
+        file.set_len((w * h * 4) as u64).unwrap();
+        let pool = native.probe.shm.as_ref().unwrap().create_pool(
+            std::os::fd::AsFd::as_fd(&file),
+            w * h * 4,
+            &native.queue.handle(),
+            (),
+        );
+        let buffer = pool.create_buffer(
+            0,
+            w,
+            h,
+            w * 4,
+            wayland_client::protocol::wl_shm::Format::Argb8888,
+            &native.queue.handle(),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        pool.destroy();
+        xdg.ack_configure(serial);
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+        surface.commit();
+        native.sync(&mut server);
+        let sid = native.server_surface(&server, &surface).id();
+        let id = server
+            .windows()
+            .find(|window| window.surface_id() == &sid)
+            .unwrap()
+            .id()
+            .clone();
+        (surface, xdg, top, (file, buffer), id)
+    };
+
+    server
+        .start_xwayland(options(
+            &PathBuf::from(std::env::var_os("AFAR_XWAYLAND_EXECUTABLE").unwrap()),
+            directory.path(),
+            Duration::from_secs(5),
+        ))
+        .unwrap();
+    let (mut loop_, source) = attach(server);
+    let (display, authority) = match next_event(&mut loop_, &source, &mut Vec::new()) {
+        XWaylandEvent::Ready {
+            display,
+            xauthority,
+        } => (display, xauthority),
+        event => panic!("not ready: {event:?}"),
+    };
+    let authentication = cookie(&authority);
+
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let socket = UnixStream::connect(format!(
+            "/tmp/.X11-unix/X{}",
+            display.trim_start_matches(':')
+        ))
+        .unwrap();
+        let stream = DefaultStream::from_unix_stream(socket).unwrap().0;
+        let conn = RustConnection::connect_to_stream_with_auth_info(
+            stream,
+            0,
+            b"MIT-MAGIC-COOKIE-1".to_vec(),
+            authentication,
+        )
+        .unwrap();
+        let screen = &conn.setup().roots[0];
+        let window = conn.generate_id().unwrap();
+        conn.create_window(
+            screen.root_depth,
+            window,
+            screen.root,
+            0,
+            0,
+            100,
+            80,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new()
+                .background_pixel(0x224466)
+                .event_mask(EventMask::KEY_PRESS | EventMask::KEY_RELEASE),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        conn.map_window(window).unwrap();
+        conn.clear_area(false, window, 0, 0, 0, 0).unwrap();
+        conn.flush().unwrap();
+        reply_tx.send(Reply::Mapped(window)).unwrap();
+
+        loop {
+            match cmd_rx.recv() {
+                Ok(Cmd::Grab) => {
+                    let reply = conn
+                        .grab_keyboard(
+                            false,
+                            window,
+                            CURRENT_TIME,
+                            GrabMode::ASYNC,
+                            GrabMode::ASYNC,
+                        )
+                        .unwrap()
+                        .reply()
+                        .unwrap();
+                    assert_eq!(reply.status, GrabStatus::SUCCESS);
+                    conn.flush().unwrap();
+                    reply_tx.send(Reply::Done).unwrap();
+                }
+                Ok(Cmd::Ungrab) => {
+                    conn.ungrab_keyboard(CURRENT_TIME).unwrap().check().unwrap();
+                    conn.flush().unwrap();
+                    reply_tx.send(Reply::Done).unwrap();
+                }
+                Ok(Cmd::WaitKeyRelease(detail)) => {
+                    let mut saw_press = false;
+                    loop {
+                        match conn.wait_for_event().unwrap() {
+                            Event::KeyPress(ev) if ev.detail == detail => {
+                                saw_press = true;
+                            }
+                            Event::KeyRelease(ev) if ev.detail == detail && saw_press => {
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    reply_tx.send(Reply::Done).unwrap();
+                }
+                Ok(Cmd::Stop) | Err(_) => break,
+            }
+        }
+    });
+
+    let wait_reply = |loop_: &mut EventLoop<Vec<WaylandEvent>>| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(reply) = reply_rx.try_recv() {
+                return reply;
+            }
+            assert!(Instant::now() < deadline, "X11 keyboard grab worker timed out");
+            loop_
+                .dispatch(Duration::from_millis(5), &mut Vec::new())
+                .unwrap();
+        }
+    };
+
+    let Reply::Mapped(xid) = wait_reply(&mut loop_) else {
+        panic!("expected Mapped reply");
+    };
+    until(&mut loop_, &source, |server| {
+        server
+            .windows()
+            .any(|window| window.x11_window_id() == Some(xid) && window.is_mapped())
+    });
+    let x11_id = {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        let x11_id = server
+            .windows()
+            .find(|window| window.x11_window_id() == Some(xid))
+            .unwrap()
+            .id()
+            .clone();
+        assert!(server.place_window(&native_id, (0, 0).into()));
+        assert!(server.place_window(&x11_id, (80, 0).into()));
+        assert!(server.set_keyboard_focus(Some(&x11_id)));
+        x11_id
+    };
+    until(&mut loop_, &source, |server| {
+        !server.keyboard_handoff_pending()
+    });
+    assert!(!source.as_source_ref().server().keyboard_shortcuts_inhibited());
+
+    // 1. Focused X11 window calling XGrabKeyboard inhibits compositor shortcuts and receives F6.
+    cmd_tx.send(Cmd::Grab).unwrap();
+    assert!(matches!(wait_reply(&mut loop_), Reply::Done));
+    until(&mut loop_, &source, |server| {
+        server.keyboard_shortcuts_inhibited()
+    });
+
+    let send_evdev = |loop_: &mut EventLoop<Vec<WaylandEvent>>,
+                      source: &Dispatcher<'static, WaylandSource, Vec<WaylandEvent>>,
+                      evdev: u32,
+                      time: u32| {
+        {
+            let mut guard = source.as_source_mut();
+            let server = guard.server_mut();
+            server.keyboard_key(
+                Keycode::new(evdev + 8),
+                KeyState::Pressed,
+                InputTime::from_millis(time),
+            );
+            server.keyboard_key(
+                Keycode::new(evdev + 8),
+                KeyState::Released,
+                InputTime::from_millis(time + 1),
+            );
+            server.flush().unwrap();
+        }
+        loop_
+            .dispatch(Duration::from_millis(5), &mut Vec::new())
+            .unwrap();
+    };
+
+    let f6_evdev = 64u32;
+    let f12_evdev = 88u32;
+    send_evdev(&mut loop_, &source, f6_evdev, 1);
+    cmd_tx
+        .send(Cmd::WaitKeyRelease((f6_evdev + 8) as u8))
+        .unwrap();
+    assert!(matches!(wait_reply(&mut loop_), Reply::Done));
+    assert_eq!(shortcut_hits.get(), 0, "F6 must reach grabbing X11 window");
+
+    // 2. User override (ToggleShortcutInhibition via F12) disables X11 grab inhibition.
+    send_evdev(&mut loop_, &source, f12_evdev, 3);
+    assert!(
+        !source.as_source_ref().server().keyboard_shortcuts_inhibited(),
+        "F12 must toggle off X11 grab shortcut inhibition"
+    );
+    send_evdev(&mut loop_, &source, f6_evdev, 5);
+    assert_eq!(shortcut_hits.get(), 1);
+
+    // 3. Re-grabbing X11 keyboard does not override the user's surface toggle.
+    cmd_tx.send(Cmd::Ungrab).unwrap();
+    assert!(matches!(wait_reply(&mut loop_), Reply::Done));
+    until(&mut loop_, &source, |server| {
+        !server.keyboard_shortcuts_inhibited()
+    });
+    cmd_tx.send(Cmd::Grab).unwrap();
+    assert!(matches!(wait_reply(&mut loop_), Reply::Done));
+    loop_
+        .dispatch(Duration::from_millis(20), &mut Vec::new())
+        .unwrap();
+    assert!(
+        !source.as_source_ref().server().keyboard_shortcuts_inhibited(),
+        "re-grabbing cannot bypass user override"
+    );
+    send_evdev(&mut loop_, &source, f6_evdev, 7);
+    assert_eq!(shortcut_hits.get(), 2);
+
+    // 4. Re-enabling via F12 restores inhibition, and moving focus to native clears it.
+    send_evdev(&mut loop_, &source, f12_evdev, 9);
+    assert!(source.as_source_ref().server().keyboard_shortcuts_inhibited());
+
+    assert!(
+        source
+            .as_source_mut()
+            .server_mut()
+            .set_keyboard_focus(Some(&native_id))
+    );
+    loop_
+        .dispatch(Duration::from_millis(5), &mut Vec::new())
+        .unwrap();
+    assert!(
+        !source.as_source_ref().server().keyboard_shortcuts_inhibited(),
+        "X11 grab must not inhibit shortcuts when focus moves to a native window"
+    );
+    assert_eq!(source.as_source_ref().server().keyboard_focus(), Some(&native_id));
+    send_evdev(&mut loop_, &source, f6_evdev, 11);
+    assert_eq!(shortcut_hits.get(), 3);
+
+    // 5. Returning focus to the X11 window restores inhibition until XUngrabKeyboard.
+    assert!(
+        source
+            .as_source_mut()
+            .server_mut()
+            .set_keyboard_focus(Some(&x11_id))
+    );
+    until(&mut loop_, &source, |server| {
+        !server.keyboard_handoff_pending() && server.keyboard_shortcuts_inhibited()
+    });
+
+    cmd_tx.send(Cmd::Ungrab).unwrap();
+    assert!(matches!(wait_reply(&mut loop_), Reply::Done));
+    until(&mut loop_, &source, |server| {
+        !server.keyboard_shortcuts_inhibited()
+    });
+    send_evdev(&mut loop_, &source, f6_evdev, 13);
+    assert_eq!(shortcut_hits.get(), 4);
 
     cmd_tx.send(Cmd::Stop).unwrap();
     worker.join().unwrap();

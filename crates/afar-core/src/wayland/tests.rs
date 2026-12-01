@@ -87,6 +87,7 @@ struct Probe {
     seat_name: Option<String>,
     seat_caps: Option<wl_seat::Capability>,
     xwayland_shell_seen: bool,
+    xwayland_keyboard_grab_seen: bool,
 }
 
 fn roundtrip(
@@ -258,6 +259,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                     state.decorations = Some(registry.bind(name, 1, qh, ()));
                 }
                 "xwayland_shell_v1" => state.xwayland_shell_seen = true,
+                "zwp_xwayland_keyboard_grab_manager_v1" => {
+                    state.xwayland_keyboard_grab_seen = true
+                }
                 "wl_compositor" => state.compositor = Some(registry.bind(name, 5, qh, ())),
                 "wl_subcompositor" => state.subcompositor = Some(registry.bind(name, 1, qh, ())),
                 "wl_shm" => state.shm = Some(registry.bind(name, 2, qh, ())),

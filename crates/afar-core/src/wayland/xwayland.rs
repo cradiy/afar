@@ -197,6 +197,11 @@ impl WaylandServer {
             Some(smithay::wayland::xwayland_shell::XWaylandShellState::new::<
                 super::State,
             >(&self.display.handle()));
+        self.state.xwayland_keyboard_grab = Some(
+            smithay::wayland::xwayland_keyboard_grab::XWaylandKeyboardGrabState::new::<super::State>(
+                &self.display.handle(),
+            ),
+        );
         let mut command = Command::new(options.executable);
         command
             .env_clear()
@@ -220,7 +225,7 @@ impl WaylandServer {
         let (mut process, client) = match spawned {
             Ok(value) => value,
             Err(error) => {
-                self.remove_xwayland_shell();
+                self.remove_xwayland_globals();
                 return Err(error);
             }
         };
@@ -282,7 +287,7 @@ impl WaylandServer {
                 self.state.xwayland_client = None;
                 self.disconnected_clients.lock().unwrap().push(client_id);
                 self.retire_disconnected_clients()?;
-                self.remove_xwayland_shell();
+                self.remove_xwayland_globals();
                 return Err(error);
             }
         }
@@ -309,11 +314,16 @@ impl WaylandServer {
         }
     }
 
-    fn remove_xwayland_shell(&mut self) {
+    fn remove_xwayland_globals(&mut self) {
         if let Some(shell) = self.state.xwayland_shell.take() {
             self.display
                 .handle()
                 .remove_global::<super::State>(shell.global());
+        }
+        if let Some(grab) = self.state.xwayland_keyboard_grab.take() {
+            self.display
+                .handle()
+                .remove_global::<super::State>(grab.global());
         }
     }
 
@@ -434,7 +444,7 @@ impl WaylandServer {
                 self.state.xwm_error.take();
                 drop(session);
                 self.retire_disconnected_clients()?;
-                self.remove_xwayland_shell();
+                self.remove_xwayland_globals();
                 self.xwayland
                     .publish(XWaylandEvent::Exited { status, reason });
                 Ok(())

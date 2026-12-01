@@ -333,6 +333,7 @@ impl WaylandServer {
             animations: Animations::default(),
             closing: Vec::new(),
             xwayland_shell: None,
+            xwayland_keyboard_grab: None,
             xwayland_client: None,
             xwm: None,
             x11_keys: None,
@@ -744,6 +745,8 @@ struct State {
     dialog_focus_dirty: bool,
     management: toplevel_management::Management,
     xwayland_shell: Option<smithay::wayland::xwayland_shell::XWaylandShellState>,
+    xwayland_keyboard_grab:
+        Option<smithay::wayland::xwayland_keyboard_grab::XWaylandKeyboardGrabState>,
     xwayland_client: Option<smithay::reexports::wayland_server::Client>,
     xwm: Option<smithay::xwayland::X11Wm>,
     x11_keys: Option<keyboard::PendingKeys>,
