@@ -431,24 +431,25 @@ impl State {
             return;
         }
         if !popup.native.is_initial_configure_sent() {
-            popup.in_flight = Some(
+            popup.in_flight = Some(if let Some(token) = popup.reposition.take() {
+                popup.native.send_repositioned(token)
+            } else {
                 popup
                     .native
                     .send_configure()
-                    .expect("initial popup configure is permitted"),
-            );
-        } else if popup.mapped {
-            if let Some(token) = popup.reposition.take() {
-                popup.in_flight = Some(popup.native.send_repositioned(token));
-            } else if popup
+                    .expect("initial popup configure is permitted")
+            });
+        } else if let Some(token) = popup.reposition.take() {
+            popup.in_flight = Some(popup.native.send_repositioned(token));
+        } else if popup.mapped
+            && popup
                 .native
                 .with_committed_state(|state| state.is_some_and(|state| state.positioner.reactive))
-            {
-                popup.in_flight = popup
-                    .native
-                    .send_pending_configure()
-                    .expect("committed reactive positioner permits reconfiguration");
-            }
+        {
+            popup.in_flight = popup
+                .native
+                .send_pending_configure()
+                .expect("committed reactive positioner permits reconfiguration");
         }
     }
 
@@ -570,16 +571,14 @@ impl State {
             return;
         };
         let id = popup.id.clone();
-        if !popup.mapped {
-            self.dismiss_popup(&id);
-            return;
-        }
         popup
             .native
             .with_pending_state(|state| state.positioner = positioner);
         popup.reposition = Some(token);
         if self.constrain_popup(&id, true) {
-            self.send_popup_pending(&id);
+            if self.popups[&id.surface].native.is_initial_configure_sent() {
+                self.send_popup_pending(&id);
+            }
         } else {
             self.dismiss_popup(&id);
         }

@@ -550,6 +550,96 @@ fn reposition_tokens_keep_wire_order_and_skip_superseded_pending_requests() {
 }
 
 #[test]
+fn reposition_before_first_map_coalesces_and_maps_without_dismissal() {
+    use smithay::backend::input::ButtonState;
+    use wayland_client::protocol::wl_pointer;
+
+    let mut server = server();
+    let mut client = TestClient::connect(&mut server);
+    let log = Log::default();
+    let (parent, _buffer, _owner) = make_parent(&mut client, &mut server, &log, (0, 0));
+    let (_pointer, pe) = pointer::bind(&mut client, &mut server);
+    server.pointer_motion((1.0, 1.0).into(), InputTime::now());
+    server.pointer_button(0x111, ButtonState::Pressed, InputTime::now());
+    client.sync(&mut server);
+    let grab_serial = pointer::take(&pe)
+        .into_iter()
+        .find_map(|event| match event {
+            pointer::Event::Button(_, wl_pointer::ButtonState::Pressed, serial) => Some(serial),
+            _ => None,
+        })
+        .unwrap();
+    take(&log);
+
+    // 1. Qt6/Telegram flow: get_popup -> grab -> initial empty commit -> reposition before first buffer.
+    let initial_pos = positioner(&client, (2, 1), (0, 0), false);
+    let popup = Pop::new(&client, &parent.xdg, &initial_pos, &log);
+    popup
+        .role
+        .grab(client.probe.seat.as_ref().unwrap(), grab_serial);
+    let first = popup.initial(&mut client, &mut server);
+    let role_id = popup.role.id().protocol_id();
+    assert!(matches!(
+        &take(&log)[..],
+        [Event::Configure(id, 1, 1, 2, 1), Event::Surface(_, s)] if *id == role_id && *s == first
+    ));
+
+    let skipped = positioner(&client, (2, 1), (2, 0), false);
+    let final_pos = positioner(&client, (2, 1), (4, 0), false);
+    popup.role.reposition(&skipped, 1);
+    popup.role.reposition(&final_pos, 2);
+    client.sync(&mut server);
+    assert!(take(&log).is_empty());
+
+    popup.xdg.ack_configure(first);
+    client.sync(&mut server);
+    let second = popup.serial();
+    assert!(matches!(
+        &take(&log)[..],
+        [Event::Token(t_id, 2), Event::Configure(c_id, 5, 1, 2, 1), Event::Surface(_, s)]
+            if *t_id == role_id && *c_id == role_id && *s == second
+    ));
+
+    let id = popup.id(&client, &server);
+    let image = solid(&client, (2, 1), 0xffffffff);
+    popup.xdg.ack_configure(second);
+    image.attach(&popup.surface);
+    popup.surface.commit();
+    client.sync(&mut server);
+    assert!(server.popup(&id).unwrap().is_mapped());
+    assert_eq!(server.popup_location(&id), Some((5.0, 1.0).into()));
+    assert!(server.state.popup_grab.is_some());
+
+    server.pointer_button(0x111, ButtonState::Released, InputTime::now());
+    popup.role.destroy();
+    client.sync(&mut server);
+    assert!(server.state.popup_grab.is_none());
+
+    // 2. Reposition queued before the initial empty commit is emitted on that commit.
+    take(&log);
+    let early = Pop::new(&client, &parent.xdg, &initial_pos, &log);
+    let early_role = early.role.id().protocol_id();
+    early.role.reposition(&skipped, 7);
+    early.role.reposition(&final_pos, 8);
+    client.sync(&mut server);
+    assert!(take(&log).is_empty());
+
+    let early_serial = early.initial(&mut client, &mut server);
+    assert!(matches!(
+        &take(&log)[..],
+        [Event::Token(t_id, 8), Event::Configure(c_id, 5, 1, 2, 1), Event::Surface(_, s)]
+            if *t_id == early_role && *c_id == early_role && *s == early_serial
+    ));
+    let early_id = early.id(&client, &server);
+    early.xdg.ack_configure(early_serial);
+    image.attach(&early.surface);
+    early.surface.commit();
+    client.sync(&mut server);
+    assert!(server.popup(&early_id).unwrap().is_mapped());
+    assert_eq!(server.popup_location(&early_id), Some((5.0, 1.0).into()));
+}
+
+#[test]
 fn parent_host_and_output_lifecycles_dismiss_nested_popups_once_in_reverse_order() {
     for case in 0..8 {
         let mut server = server();
