@@ -438,6 +438,95 @@ impl State {
         );
     }
 
+    pub(super) fn begin_x11_interaction(
+        &mut self,
+        target: &smithay::xwayland::X11Surface,
+        x11_button: u32,
+        edge: Option<xdg_toplevel::ResizeEdge>,
+    ) {
+        log::info!(
+            target: "afar::interaction",
+            "X11 client operation request window={} button={x11_button} edge={edge:?}",
+            target.window_id()
+        );
+        if !self.interaction_allowed(edge)
+            || !self.pointer_present
+            || self.pointer_constraints.is_active()
+            || self.exclusive_layer().is_some()
+            || self.touch_grabbed()
+        {
+            log::warn!(
+                target: "afar::interaction",
+                "X11 client operation rejected: interaction, drag, popup, lock, constraint, exclusive layer, touch or invalid resize edge"
+            );
+            return;
+        }
+        let expected_button = match x11_button {
+            0 => None,
+            1 => Some(0x110),
+            2 => Some(0x112),
+            3 => Some(0x111),
+            _ => {
+                log::warn!(
+                    target: "afar::interaction",
+                    "X11 client operation rejected: unsupported X11 button {x11_button}"
+                );
+                return;
+            }
+        };
+        let pointer = self.pointer.clone();
+        let Some(start) = pointer.grab_start_data().filter(|start| {
+            pointer.is_button_pressed(start.button)
+                && start.focus.is_some()
+                && expected_button.is_none_or(|button| start.button == button)
+        }) else {
+            log::warn!(
+                target: "afar::interaction",
+                "X11 client operation rejected: no matching held pointer press with a focused surface"
+            );
+            return;
+        };
+        let location = pointer.current_location();
+        let mut root = start.focus.as_ref().unwrap().0.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        let Some(window) = self.windows.get(&root.id()).filter(|window| {
+            window.x11() == Some(target)
+                && window.mapped
+                && !window.is_minimized()
+                && window.location.is_some()
+                && ((window.accepts_normal_operation() && edge.is_some())
+                    || window.accepts_floating_operation()
+                    || (edge.is_none()
+                        && (window.accepts_maximized_move() || window.accepts_normal_operation())))
+        }) else {
+            log::warn!(
+                target: "afar::interaction",
+                "X11 client operation rejected: press does not belong to an eligible target window"
+            );
+            return;
+        };
+        let initial = Rectangle::new(window.location.unwrap(), window.geometry().unwrap().size);
+        let id = window.id.clone();
+        let edges = edge.map(Edges);
+        self.start_interaction(
+            Interaction {
+                input: Input::Pointer,
+                serial: SERIAL_COUNTER.next_serial(),
+                window: id,
+                start: location,
+                initial,
+                edges,
+                restore: None,
+                unsnap: None,
+                layout_resize: None,
+                last_motion: None,
+            },
+            Some(start),
+        );
+    }
+
     fn setup_interaction_state(&mut self, interaction: &mut Interaction) {
         let window = self.windows.get_mut(&interaction.window.surface).unwrap();
         let visual = window.visual_location().to_i32_round();

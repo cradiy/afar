@@ -868,6 +868,7 @@ fn installed_x11_windows_share_scene_and_retire_each_surface_association() {
             b"_NET_WM_STATE_MAXIMIZED_HORZ",
             b"_NET_WM_STATE_FULLSCREEN",
             b"_NET_WM_STATE_ABOVE",
+            b"_NET_WM_MOVERESIZE",
         ]
         .into_iter()
         .map(atom)
@@ -3620,6 +3621,316 @@ fn installed_xwayland_override_redirect_renders_routes_pointer_moves_and_retires
         server.pointer_motion((50., 40.).into(), InputTime::now());
         assert_eq!(server.pointer_focus(), Some(main_id.surface.clone()));
     }
+
+    cmd_tx.send(Cmd::Stop).unwrap();
+    worker.join().unwrap();
+    assert!(source.as_source_mut().server_mut().stop_xwayland().unwrap());
+    let exited = next_event(&mut loop_, &source, &mut Vec::new());
+    assert!(matches!(exited, XWaylandEvent::Exited { .. }));
+}
+
+#[test]
+#[ignore = "requires AFAR_XWAYLAND_EXECUTABLE; run with --test-threads=1"]
+fn installed_xwayland_net_wm_moveresize_moves_and_resizes_floating_windows() {
+    use smithay::{
+        backend::input::{ButtonState, InputTime},
+        reexports::x11rb::protocol::{
+            Event,
+            xproto::{ClientMessageEvent, CreateWindowAux, EventMask, WindowClass},
+        },
+    };
+
+    enum Cmd {
+        SendMoveResize {
+            x_root: u32,
+            y_root: u32,
+            direction: u32,
+            button: u32,
+        },
+        WaitButtonPressAndSendMoveResize {
+            x_root: u32,
+            y_root: u32,
+            direction: u32,
+            button: u32,
+        },
+        Stop,
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            refresh_millihertz: 60_000,
+            size: (640, 480).into(),
+            scale: 1.0,
+            location: (0, 0).into(),
+        },
+    );
+    server
+        .start_xwayland(options(
+            &PathBuf::from(std::env::var_os("AFAR_XWAYLAND_EXECUTABLE").unwrap()),
+            directory.path(),
+            Duration::from_secs(5),
+        ))
+        .unwrap();
+
+    let (mut loop_, source) = attach(server);
+    let (display, authority) = match next_event(&mut loop_, &source, &mut Vec::new()) {
+        XWaylandEvent::Ready {
+            display,
+            xauthority,
+        } => (display, xauthority),
+        event => panic!("not ready: {event:?}"),
+    };
+    let authentication = cookie(&authority);
+
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let socket = UnixStream::connect(format!(
+            "/tmp/.X11-unix/X{}",
+            display.trim_start_matches(':')
+        ))
+        .unwrap();
+        let stream = DefaultStream::from_unix_stream(socket).unwrap().0;
+        let conn = RustConnection::connect_to_stream_with_auth_info(
+            stream,
+            0,
+            b"MIT-MAGIC-COOKIE-1".to_vec(),
+            authentication,
+        )
+        .unwrap();
+        let screen = &conn.setup().roots[0];
+        let moveresize_atom = conn
+            .intern_atom(false, b"_NET_WM_MOVERESIZE")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+
+        let xid = conn.generate_id().unwrap();
+        conn.create_window(
+            screen.root_depth,
+            xid,
+            screen.root,
+            0,
+            0,
+            160,
+            120,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new()
+                .background_pixel(0x336699)
+                .event_mask(
+                    EventMask::BUTTON_PRESS
+                        | EventMask::BUTTON_RELEASE
+                        | EventMask::POINTER_MOTION
+                        | EventMask::STRUCTURE_NOTIFY,
+                ),
+        )
+        .unwrap();
+        conn.map_window(xid).unwrap();
+        conn.flush().unwrap();
+        reply_tx.send(xid).unwrap();
+
+        let send_moveresize = |x_root: u32, y_root: u32, direction: u32, button: u32| {
+            let msg = ClientMessageEvent::new(
+                32,
+                xid,
+                moveresize_atom,
+                [x_root, y_root, direction, button, 1],
+            );
+            conn.send_event(
+                false,
+                screen.root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                msg,
+            )
+            .unwrap();
+            conn.get_input_focus().unwrap().reply().unwrap();
+        };
+
+        loop {
+            match cmd_rx.recv() {
+                Ok(Cmd::SendMoveResize {
+                    x_root,
+                    y_root,
+                    direction,
+                    button,
+                }) => {
+                    send_moveresize(x_root, y_root, direction, button);
+                    reply_tx.send(0).unwrap();
+                }
+                Ok(Cmd::WaitButtonPressAndSendMoveResize {
+                    x_root,
+                    y_root,
+                    direction,
+                    button,
+                }) => {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    loop {
+                        if let Some(ev) = conn.poll_for_event().unwrap() {
+                            if let Event::ButtonPress(bp) = ev
+                                && bp.event == xid
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        assert!(Instant::now() < deadline, "X11 ButtonPress timed out");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    send_moveresize(x_root, y_root, direction, button);
+                    conn.flush().unwrap();
+                    reply_tx.send(0).unwrap();
+                }
+                Ok(Cmd::Stop) | Err(_) => break,
+            }
+        }
+    });
+
+    let wait_reply = |loop_: &mut EventLoop<Vec<WaylandEvent>>| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(value) = reply_rx.try_recv() {
+                return value;
+            }
+            assert!(Instant::now() < deadline, "X11 moveresize worker timed out");
+            loop_
+                .dispatch(Duration::from_millis(5), &mut Vec::new())
+                .unwrap();
+        }
+    };
+
+    let xid = wait_reply(&mut loop_);
+    until(&mut loop_, &source, |server| {
+        server
+            .windows()
+            .any(|window| window.x11_window_id() == Some(xid) && window.is_mapped())
+    });
+    let id = {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        let id = server
+            .windows()
+            .find(|window| window.x11_window_id() == Some(xid))
+            .unwrap()
+            .id()
+            .clone();
+        assert!(server.place_window(&id, (100, 80).into()));
+        id
+    };
+
+    // 1. Without a held pointer button, _NET_WM_MOVERESIZE must be rejected.
+    {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        server.pointer_motion((180., 140.).into(), InputTime::now());
+        server.flush().unwrap();
+    }
+    cmd_tx
+        .send(Cmd::SendMoveResize {
+            x_root: 180,
+            y_root: 140,
+            direction: 8,
+            button: 1,
+        })
+        .unwrap();
+    wait_reply(&mut loop_);
+    {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        assert!(!server.state.pointer_interacting());
+        server.pointer_motion((220., 170.).into(), InputTime::now());
+        assert_eq!(
+            server.window(&id).unwrap().location(),
+            Some((100, 80).into())
+        );
+    }
+
+    // 2. Client-initiated move while holding button 1 moves the window.
+    {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        server.pointer_motion((180., 140.).into(), InputTime::now());
+        assert_eq!(server.pointer_focus(), Some(id.surface.clone()));
+        server.pointer_button(0x110, ButtonState::Pressed, InputTime::now());
+        server.flush().unwrap();
+    }
+    cmd_tx
+        .send(Cmd::WaitButtonPressAndSendMoveResize {
+            x_root: 180,
+            y_root: 140,
+            direction: 8,
+            button: 1,
+        })
+        .unwrap();
+    wait_reply(&mut loop_);
+    until(&mut loop_, &source, |server| {
+        server.state.pointer_interacting()
+    });
+    {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        server.pointer_motion((260., 190.).into(), InputTime::now());
+        server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+        server.flush().unwrap();
+        assert!(!server.state.pointer_interacting());
+        assert_eq!(
+            server.window(&id).unwrap().location(),
+            Some((180, 130).into())
+        );
+    }
+
+    // 3. Client-initiated BottomRight resize while holding button 1 grows the window.
+    {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        server.pointer_motion((335., 245.).into(), InputTime::now());
+        assert_eq!(server.pointer_focus(), Some(id.surface.clone()));
+        server.pointer_button(0x110, ButtonState::Pressed, InputTime::now());
+        server.flush().unwrap();
+    }
+    cmd_tx
+        .send(Cmd::WaitButtonPressAndSendMoveResize {
+            x_root: 335,
+            y_root: 245,
+            direction: 4,
+            button: 1,
+        })
+        .unwrap();
+    wait_reply(&mut loop_);
+    until(&mut loop_, &source, |server| {
+        server.state.pointer_interacting()
+    });
+    {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        server.pointer_motion((375., 275.).into(), InputTime::now());
+        server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+        server.flush().unwrap();
+        assert!(!server.state.pointer_interacting());
+    }
+    let mut renderer = smithay::backend::renderer::pixman::PixmanRenderer::new().unwrap();
+    until(&mut loop_, &source, |server| {
+        let _ = scene_pixel_at(server, &mut renderer, (190, 140));
+        server
+            .window(&id)
+            .and_then(|window| window.geometry())
+            .is_some_and(|geom| geom.size == (200, 150).into())
+    });
+    assert_eq!(
+        source
+            .as_source_ref()
+            .server()
+            .window(&id)
+            .unwrap()
+            .location(),
+        Some((180, 130).into())
+    );
 
     cmd_tx.send(Cmd::Stop).unwrap();
     worker.join().unwrap();

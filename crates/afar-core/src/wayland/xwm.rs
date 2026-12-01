@@ -59,6 +59,7 @@ impl Runtime {
                         "_NET_WM_STATE_MAXIMIZED_HORZ",
                         "_NET_WM_STATE_FULLSCREEN",
                         "_NET_WM_STATE_ABOVE",
+                        "_NET_WM_MOVERESIZE",
                     ]),
                     true,
                 )
@@ -581,14 +582,29 @@ impl XwmHandler for State {
             self.xwm_result(window.set_mapped(true));
         }
     }
-    fn move_request(&mut self, _: XwmId, _: X11Surface, _: u32) {}
+    fn move_request(&mut self, _: XwmId, window: X11Surface, button: u32) {
+        self.begin_x11_interaction(&window, button, None);
+    }
     fn resize_request(
         &mut self,
         _: XwmId,
-        _: X11Surface,
-        _: u32,
-        _: smithay::xwayland::xwm::ResizeEdge,
+        window: X11Surface,
+        button: u32,
+        resize_edge: smithay::xwayland::xwm::ResizeEdge,
     ) {
+        use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge as XdgResizeEdge;
+        use smithay::xwayland::xwm::ResizeEdge as X11ResizeEdge;
+        let edge = match resize_edge {
+            X11ResizeEdge::Top => XdgResizeEdge::Top,
+            X11ResizeEdge::Bottom => XdgResizeEdge::Bottom,
+            X11ResizeEdge::Left => XdgResizeEdge::Left,
+            X11ResizeEdge::TopLeft => XdgResizeEdge::TopLeft,
+            X11ResizeEdge::BottomLeft => XdgResizeEdge::BottomLeft,
+            X11ResizeEdge::Right => XdgResizeEdge::Right,
+            X11ResizeEdge::TopRight => XdgResizeEdge::TopRight,
+            X11ResizeEdge::BottomRight => XdgResizeEdge::BottomRight,
+        };
+        self.begin_x11_interaction(&window, button, Some(edge));
     }
     fn mapped_override_redirect_window(&mut self, _: XwmId, _: X11Surface) {}
     fn unmapped_window(&mut self, _: XwmId, window: X11Surface) {
