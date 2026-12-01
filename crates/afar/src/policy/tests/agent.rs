@@ -42,6 +42,9 @@ fn call_agent(
             let result = server.capture_agent_space_png(shot.space, &shot.path, shot.advance_frame);
             crate::control::agent_screenshot_reply(shot.space, &shot.path, result)
         }
+        Processed::AgentClipboardRead(_) => {
+            panic!("test helper expects synchronous/server-owned clipboard selection")
+        }
         _ => panic!("unexpected agent_request outcome"),
     };
     observations.sync(server, policy, reload).unwrap();
@@ -678,4 +681,147 @@ fn agent_view_control_supports_viewport_host_window_and_disconnect_fallback() {
     assert_eq!(snap["agent_view"]["viewport"], Value::Null);
     assert_eq!(snap["agent_view"]["host_window"], Value::Null);
     assert_eq!(snap["agent_view"]["mode"], "takeover");
+}
+
+#[test]
+fn agent_control_clipboard_roundtrip_validation_and_takeover_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let reload =
+        ReloadSource::new(FileSelection::resolve(Some(dir.path().join("config.kdl"))).unwrap())
+            .unwrap();
+    let mut server = WaylandServer::new().unwrap();
+    let mut observations = Observations::new(&mut server, Publisher::new().unwrap());
+    observations.set_agent_socket_dir(dir.path().to_path_buf());
+    let policy = DesktopPolicy::new(&mut server, floating_settings()).unwrap();
+    output(&mut server, (1280, 720), 1.0);
+
+    let space = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.create",
+        json!({ "name": "clip-rpc" }),
+    )
+    .unwrap();
+    let space_handle = space["id"].as_str().unwrap().to_owned();
+
+    // Empty clipboard returns null mime/text.
+    let empty = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.clipboard.get",
+        json!({ "space": space_handle }),
+    )
+    .unwrap();
+    assert_eq!(empty["mime"], Value::Null);
+    assert_eq!(empty["text"], Value::Null);
+    assert_eq!(empty["available_mimes"], json!([]));
+
+    // Set UTF-8 text and read it back via default and explicit MIME.
+    let set_reply = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.clipboard.set",
+        json!({ "space": space_handle, "text": "hello 世界" }),
+    )
+    .unwrap();
+    assert_eq!(set_reply["mime"], "text/plain;charset=utf-8");
+    assert_eq!(set_reply["bytes"], "hello 世界".len());
+
+    let got = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.clipboard.get",
+        json!({ "space": space_handle }),
+    )
+    .unwrap();
+    assert_eq!(got["mime"], "text/plain;charset=utf-8");
+    assert_eq!(got["text"], "hello 世界");
+    assert_eq!(
+        got["available_mimes"],
+        json!(["text/plain;charset=utf-8", "text/plain"])
+    );
+
+    let got_plain = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.clipboard.get",
+        json!({ "space": space_handle, "mime": "text/plain" }),
+    )
+    .unwrap();
+    assert_eq!(got_plain["mime"], "text/plain");
+    assert_eq!(got_plain["text"], "hello 世界");
+
+    // Validation errors.
+    let bad_mime = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.clipboard.set",
+        json!({ "space": space_handle, "text": "x", "mime": "text/plain invalid" }),
+    )
+    .unwrap_err();
+    assert_eq!(bad_mime.code, "invalid_params");
+
+    let missing_space = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.clipboard.get",
+        json!({ "space": "s999" }),
+    )
+    .unwrap_err();
+    assert_eq!(missing_space.code, "not_found");
+
+    // Exclusive human takeover blocks agent.clipboard.set while keeping agent.clipboard.get readable.
+    call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.view",
+        json!({ "space": space_handle, "mode": "takeover", "exclusive": true }),
+    )
+    .unwrap();
+    let blocked = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.clipboard.set",
+        json!({ "space": space_handle, "text": "overwrite" }),
+    )
+    .unwrap_err();
+    assert_eq!(blocked.code, "takeover_active");
+    let still_readable = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.clipboard.get",
+        json!({ "space": space_handle }),
+    )
+    .unwrap();
+    assert_eq!(still_readable["text"], "hello 世界");
 }

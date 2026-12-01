@@ -1684,3 +1684,152 @@ fn detached_agent_space_releases_old_shm_buffer_on_new_commit_after_screenshot()
         "second shm buffer stayed retained after reusing first buffer"
     );
 }
+
+#[test]
+fn agent_space_server_clipboard_set_and_read_are_isolated_per_space_and_respect_lock() {
+    let mut server = setup_server();
+    let agent_a = server.create_agent_space_with_output("clip-a", (160, 120).into(), 1.0);
+    let agent_b = server.create_agent_space_with_output("clip-b", (160, 120).into(), 1.0);
+    let dir = tempfile::tempdir().unwrap();
+    let sock_a = dir.path().join("clip-a.sock");
+    let sock_b = dir.path().join("clip-b.sock");
+    server.bind_agent_space_socket(agent_a, sock_a.clone()).unwrap();
+    server.bind_agent_space_socket(agent_b, sock_b.clone()).unwrap();
+
+    let mut desktop = TestClient::connect(&mut server);
+    let (_d_mgr, _d_dev, d_log, _d_kbd, _d_keys) = clipboard_pair(&mut desktop, &mut server);
+    let d_win = Native::new(&desktop);
+    let d_buf = solid(&desktop, (20, 20), 0xff111111);
+    d_win.map(&mut desktop, &mut server, &d_buf);
+    let d_id = d_win.id(&server, &desktop);
+    assert!(server.place_window(&d_id, (0, 0).into()));
+    assert!(server.set_keyboard_focus(Some(&d_id)));
+    desktop.sync(&mut server);
+
+    let mut ca = connect_agent_socket(&mut server, &sock_a);
+    let (ca_mgr, ca_dev, ca_log, _ca_kbd, ca_keys) = clipboard_pair(&mut ca, &mut server);
+    let ca_win = Native::new(&ca);
+    let ca_buf = solid(&ca, (20, 20), 0xff222222);
+    ca_win.map(&mut ca, &mut server, &ca_buf);
+    let ca_id = ca_win.id(&server, &ca);
+    assert!(server.place_window(&ca_id, (0, 0).into()));
+    assert!(server.agent_space_focus_window(agent_a, Some(&ca_id)));
+    ca.sync(&mut server);
+
+    let mut cb = connect_agent_socket(&mut server, &sock_b);
+    let (_cb_mgr, _cb_dev, cb_log, _cb_kbd, _cb_keys) = clipboard_pair(&mut cb, &mut server);
+    let cb_win = Native::new(&cb);
+    let cb_buf = solid(&cb, (20, 20), 0xff333333);
+    cb_win.map(&mut cb, &mut server, &cb_buf);
+    let cb_id = cb_win.id(&server, &cb);
+    assert!(server.place_window(&cb_id, (0, 0).into()));
+    assert!(server.agent_space_focus_window(agent_b, Some(&cb_id)));
+    cb.sync(&mut server);
+
+    // Initially empty.
+    assert!(matches!(
+        server.agent_space_read_clipboard(agent_a, None).unwrap(),
+        AgentClipboardRead::Empty { available_mimes } if available_mimes.is_empty()
+    ));
+
+    // Server sets UTF-8 clipboard on agent_a: readable immediately and delivered to agent_a client.
+    let payload = "你好 Agent\n".as_bytes().to_vec();
+    let written = server
+        .agent_space_set_clipboard(agent_a, "text/plain;charset=utf-8", payload.clone())
+        .unwrap();
+    assert_eq!(written, payload.len());
+    match server.agent_space_read_clipboard(agent_a, None).unwrap() {
+        AgentClipboardRead::Immediate {
+            mime,
+            bytes,
+            available_mimes,
+        } => {
+            assert_eq!(mime, "text/plain;charset=utf-8");
+            assert_eq!(bytes, payload);
+            assert_eq!(available_mimes, ["text/plain;charset=utf-8", "text/plain"]);
+        }
+        other => panic!("expected immediate clipboard payload, got {other:?}"),
+    }
+
+    ca.sync(&mut server);
+    desktop.sync(&mut server);
+    cb.sync(&mut server);
+    assert!(
+        d_log.lock().unwrap().selection.is_none(),
+        "desktop clipboard must remain isolated"
+    );
+    assert!(
+        cb_log.lock().unwrap().selection.is_none(),
+        "other agent space clipboard must remain isolated"
+    );
+    let offer = ca_log.lock().unwrap().selection.clone().unwrap();
+    let (mut reader, writer) = UnixStream::pair().unwrap();
+    reader
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    offer.receive("text/plain;charset=utf-8".into(), writer.as_fd());
+    drop(writer);
+    ca.sync(&mut server);
+    let mut received = Vec::new();
+    reader.read_to_end(&mut received).unwrap();
+    assert_eq!(received, payload);
+
+    // Agent_a client owns selection; server reads via pipe fd.
+    let serial = ca_keys
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            keyboard::Event::Enter(_, _, serial) => Some(*serial),
+            _ => None,
+        })
+        .unwrap();
+    let src_log = AgentSourceLog::default();
+    let src = ca_mgr.create_data_source(&ca.queue.handle(), src_log.clone());
+    src.offer("text/plain;charset=utf-8".into());
+    ca_dev.set_selection(Some(&src), serial);
+    ca.sync(&mut server);
+
+    let (mime, read_fd, available_mimes) =
+        match server.agent_space_read_clipboard(agent_a, None).unwrap() {
+            AgentClipboardRead::Pending {
+                mime,
+                read_fd,
+                available_mimes,
+            } => (mime, read_fd, available_mimes),
+            other => panic!("expected pending pipe read, got {other:?}"),
+        };
+    assert_eq!(mime, "text/plain;charset=utf-8");
+    assert_eq!(available_mimes, ["text/plain;charset=utf-8"]);
+    ca.sync(&mut server);
+    let (sent_mime, write_fd) = src_log.lock().unwrap().sends.pop().unwrap();
+    assert_eq!(sent_mime, "text/plain;charset=utf-8");
+    let mut pipe_writer = File::from(write_fd);
+    pipe_writer.write_all(b"from-agent-client").unwrap();
+    drop(pipe_writer);
+    let mut pipe_reader = File::from(read_fd);
+    let mut actual = Vec::new();
+    pipe_reader.read_to_end(&mut actual).unwrap();
+    assert_eq!(actual, b"from-agent-client");
+
+    // Clearing client selection updates tracked mimes to Empty.
+    ca_dev.set_selection(None, serial);
+    ca.sync(&mut server);
+    assert!(matches!(
+        server.agent_space_read_clipboard(agent_a, None).unwrap(),
+        AgentClipboardRead::Empty { available_mimes } if available_mimes.is_empty()
+    ));
+
+    // Session lock blocks clipboard RPCs.
+    server.enable_session_lock();
+    let _lock = super::session_lock::Locker::new(&mut server);
+    assert!(matches!(
+        server.agent_space_set_clipboard(agent_a, "text/plain;charset=utf-8", b"x".to_vec()),
+        Err(OperationError::Locked)
+    ));
+    assert!(matches!(
+        server.agent_space_read_clipboard(agent_a, None),
+        Err(OperationError::Locked)
+    ));
+}

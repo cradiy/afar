@@ -235,3 +235,116 @@ fn cli_executes_window_screenshot_with_optional_target_and_output_path() {
         [json!({"target": "w3", "path": "/tmp/w3.png"})]
     );
 }
+
+#[test]
+fn cli_executes_agent_clipboard_get_and_set_with_text_and_stdin() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let runtime = tempfile::tempdir().unwrap();
+    let endpoint = Endpoint::bind(Some(runtime.path()), None).unwrap();
+    let path = endpoint.path().to_owned();
+    let (ready, receive) = mpsc::channel();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = seen.clone();
+    let worker = thread::spawn(move || {
+        let mut loop_ = EventLoop::<()>::try_new().unwrap();
+        let signal = loop_.get_signal();
+        let (stop, source) = make_ping().unwrap();
+        loop_
+            .handle()
+            .insert_source(source, move |_, _, _| signal.stop())
+            .unwrap();
+        loop_
+            .handle()
+            .insert_source(Source::new(endpoint).unwrap(), move |incoming, _, _| {
+                recorded.lock().unwrap().push((
+                    incoming.request.method,
+                    serde_json::Value::Object(incoming.request.params),
+                ));
+                incoming.responder.respond(Ok(json!({ "ok": true })))
+            })
+            .unwrap();
+        ready.send(stop).unwrap();
+        loop_.run(None, &mut (), |_| {}).unwrap();
+    });
+    let stop = receive.recv().unwrap();
+
+    let set_text = Command::new(env!("CARGO_BIN_EXE_afar-ctl"))
+        .args([
+            "--socket",
+            path.to_str().unwrap(),
+            "agent",
+            "clipboard",
+            "set",
+            "--space",
+            "s2",
+            "--text",
+            "hello",
+        ])
+        .output()
+        .unwrap();
+    assert!(set_text.status.success());
+
+    let mut set_stdin_child = Command::new(env!("CARGO_BIN_EXE_afar-ctl"))
+        .args([
+            "--socket",
+            path.to_str().unwrap(),
+            "agent",
+            "clipboard",
+            "set",
+            "--space",
+            "s2",
+            "--stdin",
+            "--mime",
+            "text/plain",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    set_stdin_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all("多行\n文本".as_bytes())
+        .unwrap();
+    let set_stdin = set_stdin_child.wait_with_output().unwrap();
+    assert!(set_stdin.status.success());
+
+    let get_out = Command::new(env!("CARGO_BIN_EXE_afar-ctl"))
+        .args([
+            "--socket",
+            path.to_str().unwrap(),
+            "agent",
+            "clipboard",
+            "get",
+            "--space",
+            "s2",
+            "--mime",
+            "text/plain",
+        ])
+        .output()
+        .unwrap();
+    assert!(get_out.status.success());
+
+    stop.ping();
+    worker.join().unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            (
+                "agent.clipboard.set".into(),
+                json!({ "space": "s2", "text": "hello" })
+            ),
+            (
+                "agent.clipboard.set".into(),
+                json!({ "space": "s2", "text": "多行\n文本", "mime": "text/plain" })
+            ),
+            (
+                "agent.clipboard.get".into(),
+                json!({ "space": "s2", "mime": "text/plain" })
+            ),
+        ]
+    );
+}

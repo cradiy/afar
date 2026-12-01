@@ -1,5 +1,5 @@
 use std::{
-    io::{self, Write},
+    io::{self, Read as _, Write},
     path::PathBuf,
     process::ExitCode,
 };
@@ -89,6 +89,26 @@ enum AgentScrollSourceArg {
     Wheel,
     Finger,
     Continuous,
+}
+
+#[derive(Subcommand)]
+enum AgentClipboardCommand {
+    Get {
+        #[arg(long)]
+        space: String,
+        #[arg(long)]
+        mime: Option<String>,
+    },
+    Set {
+        #[arg(long)]
+        space: String,
+        #[arg(long, required_unless_present = "stdin", conflicts_with = "stdin")]
+        text: Option<String>,
+        #[arg(long)]
+        stdin: bool,
+        #[arg(long)]
+        mime: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -187,6 +207,10 @@ enum AgentCommand {
         space: String,
         #[arg(long)]
         window: Option<String>,
+    },
+    Clipboard {
+        #[command(subcommand)]
+        operation: AgentClipboardCommand,
     },
     Preview {
         #[arg(long)]
@@ -531,6 +555,37 @@ fn run_agent(
                 "event": { "type": "focus_window", "window": window },
             }),
         )?,
+        AgentCommand::Clipboard { operation } => match operation {
+            AgentClipboardCommand::Get { space, mime } => {
+                let mut params = serde_json::Map::new();
+                params.insert("space".into(), afar_control::json!(space));
+                if let Some(mime) = mime {
+                    params.insert("mime".into(), afar_control::json!(mime));
+                }
+                client.call("agent.clipboard.get", serde_json::Value::Object(params))?
+            }
+            AgentClipboardCommand::Set {
+                space,
+                text,
+                stdin,
+                mime,
+            } => {
+                let payload = if stdin {
+                    let mut buf = String::new();
+                    io::stdin().read_to_string(&mut buf)?;
+                    buf
+                } else {
+                    text.expect("clap requires text or --stdin")
+                };
+                let mut params = serde_json::Map::new();
+                params.insert("space".into(), afar_control::json!(space));
+                params.insert("text".into(), afar_control::json!(payload));
+                if let Some(mime) = mime {
+                    params.insert("mime".into(), afar_control::json!(mime));
+                }
+                client.call("agent.clipboard.set", serde_json::Value::Object(params))?
+            }
+        },
         AgentCommand::Preview { space } => client.call(
             "agent.view",
             afar_control::json!({ "space": space, "mode": "preview" }),

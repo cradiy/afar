@@ -122,7 +122,7 @@ Agent Space 控制接口集成于既有按行分隔 JSON 的 `afar-control` 协�
 ### 6.1 能力发现与状态扩展
 
 - 顶层 `afar-control` v1 控制方法新增：
-  `agent.create`、`agent.list`、`agent.state`、`agent.destroy`、`agent.spawn`、`agent.input`、`agent.screenshot`、`agent.view`。
+  `agent.create`、`agent.list`、`agent.state`、`agent.destroy`、`agent.spawn`、`agent.input`、`agent.screenshot`、`agent.clipboard.get`、`agent.clipboard.set`、`agent.view`。
 - `hello.actions` 中面向 `command.execute` 的交互工作空间动作包括：
   `space.switch`、`space.step` 与 `window.move_to_space`。
 - `state.get` 返回对象新增字段：
@@ -245,7 +245,23 @@ Agent Space 控制接口集成于既有按行分隔 JSON 的 `afar-control` 协�
 
 返回结果：`{ "space": "<handle>", "path": "<path>", "width": <i32>, "height": <i32>, "bytes": <usize> }`。
 
-### 6.5 视图控制（`agent.view`）
+### 6.5 隔离剪贴板（`agent.clipboard.set` / `agent.clipboard.get`）
+
+剪贴板操作仅作用于目标 Agent Space 独占的 `wl_seat`，不会读取或覆盖交互桌面剪贴板：
+
+- **`agent.clipboard.set`**：
+  - 请求参数：`{ "space": "<handle>", "text": "<utf8>", "mime"?: "<string>" }`。
+    - `text`：长度 `0..=49152` 字节的合法 UTF-8 字符串，禁止包含 NUL（`\0`）。
+    - `mime`：可选的非空 MIME 字符串（`<= 128` 字节，无空白字符和 NUL），默认 `"text/plain;charset=utf-8"`（使用默认值时会同时提供 `"text/plain;charset=utf-8"` 与 `"text/plain"`）。
+  - 若当前空间处于人类独占 `takeover` 模式，则返回 `takeover_active` 错误。
+  - 返回结果：`{ "space": "<handle>", "mime": "<string>", "bytes": <usize> }`。
+- **`agent.clipboard.get`**：
+  - 请求参数：`{ "space": "<handle>", "mime"?: "<string>" }`；省略 `mime` 时优先匹配 `"text/plain;charset=utf-8"`，其次 `"text/plain"`。
+  - 返回结果：`{ "space": "<handle>", "mime": <string|null>, "text": <utf8|null>, "available_mimes": ["..."] }`。
+  - 无选区或无匹配 MIME 时返回 `"mime": null`、`"text": null` 及当前 `available_mimes`。
+  - 若客户端选区超过 `262144` 字节返回 `resource_limit`；非 UTF-8 内容返回 `unsupported_operation`。
+
+### 6.6 视图控制（`agent.view`）
 
 请求参数：
 
@@ -272,7 +288,7 @@ Agent Space 控制接口集成于既有按行分隔 JSON 的 `afar-control` 协�
 }
 ```
 
-### 6.6 错误码
+### 6.7 错误码
 
 - `invalid_params`：参数格式错误、尺寸/缩放越界、未知字段、`key_combo` 键名无效或重复、`pointer_scroll` 坐标未成对或增量为零。
 - `not_found`：未知或非 Agent 空间句柄，或窗口未在该空间映射。
@@ -303,6 +319,8 @@ Agent Space 控制接口集成于既有按行分隔 JSON 的 `afar-control` 协�
 - `afar-ctl agent combo --space <HANDLE> --keys Ctrl+Shift+t`
 - `afar-ctl agent scroll --space <HANDLE> [--x <X> --y <Y>] [--dx <DX>] [--dy <DY>] [--source wheel|finger|continuous]`
 - `afar-ctl agent focus --space <HANDLE> [--window <WINDOW_HANDLE>]`
+- `afar-ctl agent clipboard get --space <HANDLE> [--mime <MIME>]`
+- `afar-ctl agent clipboard set --space <HANDLE> (--text <STRING> | --stdin) [--mime <MIME>]`
 - `afar-ctl agent preview --space <HANDLE>`
 - `afar-ctl agent observe --space <HANDLE>`
 - `afar-ctl agent takeover --space <HANDLE> [--shared]`

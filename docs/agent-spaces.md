@@ -188,7 +188,8 @@ protocol (`protocol: 1` advertised by `hello`).
 
 - Top-level `afar-control` v1 methods added for Agent Spaces:
   `agent.create`, `agent.list`, `agent.state`, `agent.destroy`, `agent.spawn`,
-  `agent.input`, `agent.screenshot`, `agent.view`.
+  `agent.input`, `agent.screenshot`, `agent.clipboard.get`, `agent.clipboard.set`,
+  `agent.view`.
 - `hello.actions` advertises interactive workspace actions under
   `command.execute`: `space.switch`, `space.step`, and `window.move_to_space`.
 - `state.get` includes:
@@ -350,7 +351,23 @@ Rendering and frame-pacing behavior:
 
 Result: `{ "space": "<handle>", "path": "<path>", "width": <i32>, "height": <i32>, "bytes": <usize> }`.
 
-### 6.5 View Control (`agent.view`)
+### 6.5 Isolated Clipboard (`agent.clipboard.set` / `agent.clipboard.get`)
+
+Clipboard operations target only the dedicated `wl_seat` of the given Agent Space and never read or overwrite the interactive desktop clipboard:
+
+- **`agent.clipboard.set`**:
+  - Request params: `{ "space": "<handle>", "text": "<utf8>", "mime"?: "<string>" }`.
+    - `text`: UTF-8 string up to `49152` bytes without NUL (`\0`).
+    - `mime`: optional non-empty MIME type up to `128` bytes without whitespace or NUL; defaults to `"text/plain;charset=utf-8"` (when using the default, `"text/plain"` is also offered alongside `"text/plain;charset=utf-8"`).
+  - Rejected with `takeover_active` while exclusive human takeover is active on `space`.
+  - Result: `{ "space": "<handle>", "mime": "<string>", "bytes": <usize> }`.
+- **`agent.clipboard.get`**:
+  - Request params: `{ "space": "<handle>", "mime"?: "<string>" }`. When `mime` is omitted, Afar prefers `"text/plain;charset=utf-8"` and falls back to `"text/plain"`.
+  - Result: `{ "space": "<handle>", "mime": <string|null>, "text": <utf8|null>, "available_mimes": ["..."] }`.
+  - When no selection exists or no offered MIME matches, returns `"mime": null` and `"text": null` along with `available_mimes`.
+  - Client selections exceeding `262144` bytes return `resource_limit`; non-UTF-8 payloads return `unsupported_operation`.
+
+### 6.6 View Control (`agent.view`)
 
 Request params:
 
@@ -377,7 +394,7 @@ Result:
 }
 ```
 
-### 6.6 Error Codes
+### 6.7 Error Codes
 
 Agent Space handlers report structured `afar-control` error codes:
 
@@ -416,6 +433,8 @@ Agent Space handlers report structured `afar-control` error codes:
 - `afar-ctl agent combo --space <HANDLE> --keys Ctrl+Shift+t`
 - `afar-ctl agent scroll --space <HANDLE> [--x <X> --y <Y>] [--dx <DX>] [--dy <DY>] [--source wheel|finger|continuous]`
 - `afar-ctl agent focus --space <HANDLE> [--window <WINDOW_HANDLE>]`
+- `afar-ctl agent clipboard get --space <HANDLE> [--mime <MIME>]`
+- `afar-ctl agent clipboard set --space <HANDLE> (--text <STRING> | --stdin) [--mime <MIME>]`
 - `afar-ctl agent preview --space <HANDLE>`
 - `afar-ctl agent observe --space <HANDLE>`
 - `afar-ctl agent takeover --space <HANDLE> [--shared]`

@@ -2,8 +2,12 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     fs, io,
-    os::{fd::AsFd, unix::net::UnixStream},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::net::UnixStream,
+    },
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -35,7 +39,14 @@ use smithay::{
     wayland::{
         compositor::{SurfaceAttributes, TraversalAction, with_surface_tree_downward},
         output::OutputGlobal,
-        selection::{data_device::set_data_device_focus, primary_selection::set_primary_focus},
+        selection::{
+            data_device::{
+                SelectionRequestError, current_data_device_selection_userdata,
+                request_data_device_client_selection, set_data_device_focus,
+                set_data_device_selection,
+            },
+            primary_selection::set_primary_focus,
+        },
         text_input::TextInputSeat,
     },
 };
@@ -46,6 +57,7 @@ use super::{
     ClientState, OperationError, OutputConfiguration, SpaceId, State, WaylandServer, WindowId,
     WlSurface,
     appearance::AppearanceRenderer,
+    data_device::SelectionPayload,
     input_activity::InputSerials,
     overlay::{CARD, CARD_HOVER, OUTLINE, Overlay, OverlayGeometry, PANEL, color as overlay_color},
     scene::{SceneElement, SceneHit, WindowHit},
@@ -152,6 +164,23 @@ pub struct AgentScreenshot {
     pub bytes: usize,
 }
 
+#[derive(Debug)]
+pub enum AgentClipboardRead {
+    Empty {
+        available_mimes: Vec<String>,
+    },
+    Immediate {
+        mime: String,
+        bytes: Vec<u8>,
+        available_mimes: Vec<String>,
+    },
+    Pending {
+        mime: String,
+        read_fd: OwnedFd,
+        available_mimes: Vec<String>,
+    },
+}
+
 pub(super) struct AgentRuntime {
     pub(super) space: SpaceId,
     pub(super) output: Output,
@@ -172,6 +201,7 @@ pub(super) struct AgentRuntime {
     pub(super) commit_generation: u64,
     pub(super) last_input_at: Option<Instant>,
     pub(super) last_input_commit_generation: u64,
+    pub(super) clipboard_mimes: Vec<String>,
 }
 
 pub(super) struct AgentSpaces {
@@ -278,6 +308,17 @@ impl AgentSpaces {
         }
     }
 
+    pub(super) fn set_agent_clipboard_mimes(&mut self, seat: &Seat<State>, mimes: Vec<String>) {
+        if let Some(runtime) = self
+            .runtimes
+            .values_mut()
+            .find(|runtime| &runtime.seat == seat)
+        {
+            runtime.clipboard_mimes = mimes;
+            runtime.last_activity = Instant::now();
+        }
+    }
+
     pub(super) fn retire_clients(&mut self, disconnected: &[ClientId]) {
         for runtime in self.runtimes.values_mut() {
             runtime.clients.retain(|id| !disconnected.contains(id));
@@ -372,6 +413,7 @@ impl AgentSpaces {
                 commit_generation: 0,
                 last_input_at: None,
                 last_input_commit_generation: 0,
+                clipboard_mimes: Vec::new(),
             },
         );
     }
@@ -1722,6 +1764,102 @@ impl WaylandServer {
         }
         self.state
             .forward_key_to_agent_space(space, key, state, SERIAL_COUNTER.next_serial(), time)
+    }
+
+    pub fn agent_space_set_clipboard(
+        &mut self,
+        space: SpaceId,
+        mime: &str,
+        bytes: Vec<u8>,
+    ) -> Result<usize, OperationError> {
+        if self.session_locked() {
+            return Err(OperationError::Locked);
+        }
+        let Some(runtime) = self.state.agent_spaces.runtimes.get_mut(&space) else {
+            return Err(OperationError::StaleTarget);
+        };
+        let mime_types = if mime == "text/plain;charset=utf-8" {
+            vec![
+                "text/plain;charset=utf-8".to_owned(),
+                "text/plain".to_owned(),
+            ]
+        } else {
+            vec![mime.to_owned()]
+        };
+        let seat = runtime.seat.clone();
+        let len = bytes.len();
+        runtime.clipboard_mimes = mime_types.clone();
+        set_data_device_selection::<State>(
+            &self.state.data_device.display,
+            &seat,
+            mime_types.clone(),
+            SelectionPayload::AgentClipboard {
+                mime_types,
+                bytes: Arc::from(bytes),
+            },
+        );
+        self.state.agent_spaces.touch(space);
+        let _ = self.flush();
+        Ok(len)
+    }
+
+    pub fn agent_space_read_clipboard(
+        &mut self,
+        space: SpaceId,
+        requested_mime: Option<&str>,
+    ) -> Result<AgentClipboardRead, OperationError> {
+        if self.session_locked() {
+            return Err(OperationError::Locked);
+        }
+        let Some(runtime) = self.state.agent_spaces.runtimes.get(&space) else {
+            return Err(OperationError::StaleTarget);
+        };
+        let seat = runtime.seat.clone();
+        let available_mimes = runtime.clipboard_mimes.clone();
+        let target_mime = match requested_mime {
+            Some(req) => {
+                if available_mimes.iter().any(|mime| mime == req) {
+                    Some(req.to_owned())
+                } else {
+                    None
+                }
+            }
+            None => ["text/plain;charset=utf-8", "text/plain"]
+                .into_iter()
+                .find(|candidate| available_mimes.iter().any(|mime| mime == candidate))
+                .map(str::to_owned),
+        };
+        self.state.agent_spaces.touch(space);
+        let Some(mime) = target_mime else {
+            return Ok(AgentClipboardRead::Empty { available_mimes });
+        };
+        if let Some(payload) = current_data_device_selection_userdata::<State>(&seat) {
+            if let SelectionPayload::AgentClipboard { bytes, .. } = &*payload {
+                return Ok(AgentClipboardRead::Immediate {
+                    mime,
+                    bytes: bytes.to_vec(),
+                    available_mimes,
+                });
+            }
+            return Ok(AgentClipboardRead::Empty { available_mimes });
+        }
+        let (read_fd, write_fd) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK)
+                .map_err(|_| OperationError::Failed)?;
+        match request_data_device_client_selection::<State>(&seat, mime.clone(), write_fd) {
+            Ok(()) => {
+                let _ = self.flush();
+                Ok(AgentClipboardRead::Pending {
+                    mime,
+                    read_fd,
+                    available_mimes,
+                })
+            }
+            Err(SelectionRequestError::NoSelection | SelectionRequestError::InvalidMimetype) => {
+                Ok(AgentClipboardRead::Empty { available_mimes })
+            }
+            Err(_) => Err(OperationError::Failed),
+        }
     }
 
     pub fn capture_agent_space_png(

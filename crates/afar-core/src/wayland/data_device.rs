@@ -89,6 +89,10 @@ const CLIPBOARD_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) enum SelectionPayload {
     Png(Arc<[u8]>),
     X11(XwmId),
+    AgentClipboard {
+        mime_types: Vec<String>,
+        bytes: Arc<[u8]>,
+    },
 }
 
 fn spawn_selection_writer(fd: OwnedFd, bytes: Arc<[u8]>) {
@@ -110,6 +114,12 @@ impl SelectionHandler for State {
         seat: Seat<Self>,
     ) {
         if seat != self.seat {
+            if ty == SelectionTarget::Clipboard {
+                self.agent_spaces.set_agent_clipboard_mimes(
+                    &seat,
+                    source.map_or_else(Vec::new, |source| source.mime_types()),
+                );
+            }
             return;
         }
         if let Some(xwm) = self.xwm.as_mut() {
@@ -126,6 +136,15 @@ impl SelectionHandler for State {
         seat: Seat<Self>,
         user_data: &Self::SelectionUserData,
     ) {
+        if let SelectionPayload::AgentClipboard { mime_types, bytes } = user_data {
+            if seat != self.seat
+                && ty == SelectionTarget::Clipboard
+                && mime_types.contains(&mime_type)
+            {
+                spawn_selection_writer(fd, Arc::clone(bytes));
+            }
+            return;
+        }
         if seat != self.seat {
             return;
         }
@@ -142,6 +161,7 @@ impl SelectionHandler for State {
                     log::debug!("Failed to fulfill Wayland request from X11 selection: {error}");
                 }
             }
+            SelectionPayload::AgentClipboard { .. } => unreachable!(),
         }
     }
 }
@@ -164,7 +184,9 @@ impl State {
                         }
                         return;
                     }
-                    Some(SelectionPayload::X11(_)) => return,
+                    Some(SelectionPayload::X11(_)) | Some(SelectionPayload::AgentClipboard { .. }) => {
+                        return;
+                    }
                     None => {}
                 }
                 if let Err(error) =

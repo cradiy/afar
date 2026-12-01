@@ -56,6 +56,7 @@ struct Session {
     control_token: Option<RegistrationToken>,
     observations: crate::control::Observations,
     agent_screenshots: crate::control::AgentScreenshotQueue,
+    agent_clipboards: crate::control::AgentClipboardQueue,
     host_focused: bool,
     host_cursor: Option<CursorImage>,
     capture_cursor: Option<crate::cursor::NativeCursor>,
@@ -348,6 +349,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
         control_token: Some(control_token),
         observations,
         agent_screenshots: crate::control::AgentScreenshotQueue::default(),
+        agent_clipboards: crate::control::AgentClipboardQueue::default(),
         host_focused: false,
         host_cursor: None,
         capture_cursor,
@@ -495,6 +497,15 @@ impl Session {
                 self.pace_agent_spaces(server);
                 Ok(())
             }
+            Ok(crate::control::Response::AgentClipboardRead(clip)) => {
+                self.agent_clipboards.request(
+                    &self.handle,
+                    clip,
+                    responder,
+                    |session, id, file| session.read_agent_clipboard(id, file),
+                    |session, id| session.finish_agent_clipboard_timeout(id),
+                )
+            }
             Ok(crate::control::Response::WindowScreenshot(shot)) => {
                 let wayland = self.wayland.clone();
                 let mut wayland = wayland.as_source_mut();
@@ -558,6 +569,22 @@ impl Session {
         }
     }
 
+    fn read_agent_clipboard(&mut self, id: u64, file: &std::fs::File) -> calloop::PostAction {
+        if self.closing {
+            return calloop::PostAction::Remove;
+        }
+        self.agent_clipboards.readable(&self.handle, id, file)
+    }
+
+    fn finish_agent_clipboard_timeout(&mut self, id: u64) {
+        if self.closing {
+            return;
+        }
+        if let Err(error) = self.agent_clipboards.complete_timeout(&self.handle, id) {
+            self.fail(error.into());
+        }
+    }
+
     fn control_request(
         &mut self,
         request: afar_control::Request,
@@ -594,6 +621,9 @@ impl Session {
             }
             crate::control::Processed::AgentScreenshot(shot) => {
                 return Ok(crate::control::Response::AgentScreenshot(shot));
+            }
+            crate::control::Processed::AgentClipboardRead(clip) => {
+                return Ok(crate::control::Response::AgentClipboardRead(clip));
             }
             crate::control::Processed::WindowScreenshot(shot) => {
                 return Ok(crate::control::Response::WindowScreenshot(shot));
@@ -661,6 +691,7 @@ impl Session {
     fn close(&mut self) {
         self.closing = true;
         self.agent_screenshots.close(&self.handle);
+        self.agent_clipboards.close(&self.handle);
         if let Some(timer) = self.capture_cursor_timer.take() {
             self.handle.remove(timer);
         }

@@ -1,5 +1,6 @@
 use std::{
-    io,
+    io::{self, Read as _},
+    os::fd::OwnedFd,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -9,10 +10,12 @@ use afar_control::{
     Source, Value, json,
 };
 use afar_core::wayland::{
-    AgentScreenshot, OperationOutcome, SpaceId, WaylandServer, Window, WindowId, WindowMode,
+    AgentClipboardRead, AgentScreenshot, OperationError, OperationOutcome, SpaceId, WaylandServer,
+    Window, WindowId, WindowMode,
 };
 use calloop::{
-    LoopHandle, RegistrationToken,
+    Interest, LoopHandle, Mode as PollMode, PostAction, RegistrationToken,
+    generic::Generic,
     timer::{TimeoutAction, Timer},
 };
 use smithay::backend::input::InputTime;
@@ -97,6 +100,7 @@ pub(crate) enum Processed {
         argv: std::sync::Arc<[String]>,
     },
     AgentScreenshot(AgentScreenshotRequest),
+    AgentClipboardRead(AgentClipboardReadRequest),
     WindowScreenshot(WindowScreenshotRequest),
     Quit,
 }
@@ -105,6 +109,13 @@ pub(crate) struct AgentScreenshotRequest {
     pub space: SpaceId,
     pub path: PathBuf,
     pub advance_frame: bool,
+}
+
+pub(crate) struct AgentClipboardReadRequest {
+    pub space: SpaceId,
+    pub mime: String,
+    pub read_fd: OwnedFd,
+    pub available_mimes: Vec<String>,
 }
 
 pub(crate) struct WindowScreenshotRequest {
@@ -121,6 +132,7 @@ pub(crate) enum Response {
         argv: std::sync::Arc<[String]>,
     },
     AgentScreenshot(AgentScreenshotRequest),
+    AgentClipboardRead(AgentClipboardReadRequest),
     WindowScreenshot(WindowScreenshotRequest),
     Quit(Value),
 }
@@ -245,6 +257,158 @@ impl AgentScreenshotQueue {
         }
         for entry in self.pending.drain(..) {
             handle.remove(entry.timer);
+        }
+    }
+}
+
+const MAX_AGENT_CLIPBOARD_SET_BYTES: usize = 48 * 1024;
+const MAX_AGENT_CLIPBOARD_GET_BYTES: usize = 256 * 1024;
+const AGENT_CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_PENDING_AGENT_CLIPBOARD_READS: usize = 16;
+
+struct PendingAgentClipboard {
+    id: u64,
+    space: SpaceId,
+    mime: String,
+    available_mimes: Vec<String>,
+    bytes: Vec<u8>,
+    responder: Responder,
+    fd_token: RegistrationToken,
+    timer_token: RegistrationToken,
+}
+
+#[derive(Default)]
+pub(crate) struct AgentClipboardQueue {
+    next_id: u64,
+    pending: Vec<PendingAgentClipboard>,
+}
+
+impl AgentClipboardQueue {
+    pub(crate) fn request<S: 'static>(
+        &mut self,
+        handle: &LoopHandle<'static, S>,
+        request: AgentClipboardReadRequest,
+        responder: Responder,
+        on_readable: impl Fn(&mut S, u64, &std::fs::File) -> PostAction + 'static,
+        on_timeout: impl Fn(&mut S, u64) + 'static,
+    ) -> io::Result<()> {
+        if self.pending.len() >= MAX_PENDING_AGENT_CLIPBOARD_READS {
+            return responder.respond(Err(Failure::new(
+                "resource_limit",
+                "Too many pending agent clipboard reads",
+            )));
+        }
+        self.next_id = self.next_id.wrapping_add(1);
+        let id = self.next_id;
+        let timer_token = handle
+            .insert_source(
+                Timer::from_duration(AGENT_CLIPBOARD_READ_TIMEOUT),
+                move |_, _, state| {
+                    on_timeout(state, id);
+                    TimeoutAction::Drop
+                },
+            )
+            .map_err(|error| error.error)?;
+        let file = std::fs::File::from(request.read_fd);
+        let fd_token = match handle.insert_source(
+            Generic::new(file, Interest::READ, PollMode::Level),
+            move |_, file, state| Ok(on_readable(state, id, file)),
+        ) {
+            Ok(token) => token,
+            Err(error) => {
+                handle.remove(timer_token);
+                return Err(error.error.into());
+            }
+        };
+        self.pending.push(PendingAgentClipboard {
+            id,
+            space: request.space,
+            mime: request.mime,
+            available_mimes: request.available_mimes,
+            bytes: Vec::new(),
+            responder,
+            fd_token,
+            timer_token,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn readable<S>(
+        &mut self,
+        handle: &LoopHandle<'static, S>,
+        id: u64,
+        mut file: &std::fs::File,
+    ) -> PostAction {
+        let Some(index) = self.pending.iter().position(|entry| entry.id == id) else {
+            return PostAction::Remove;
+        };
+        let mut chunk = [0u8; 8192];
+        loop {
+            match file.read(&mut chunk) {
+                Ok(0) => {
+                    let entry = self.pending.remove(index);
+                    handle.remove(entry.timer_token);
+                    let reply = match String::from_utf8(entry.bytes) {
+                        Ok(text) => Ok(json!({
+                            "space": space_handle(entry.space),
+                            "mime": entry.mime,
+                            "text": text,
+                            "available_mimes": entry.available_mimes,
+                        })),
+                        Err(_) => Err(Failure::new(
+                            "unsupported_operation",
+                            "Clipboard selection is not valid UTF-8",
+                        )),
+                    };
+                    let _ = entry.responder.respond(reply);
+                    return PostAction::Remove;
+                }
+                Ok(n) => {
+                    let entry = &mut self.pending[index];
+                    if entry.bytes.len() + n > MAX_AGENT_CLIPBOARD_GET_BYTES {
+                        let entry = self.pending.remove(index);
+                        handle.remove(entry.timer_token);
+                        let _ = entry.responder.respond(Err(Failure::new(
+                            "resource_limit",
+                            "Clipboard selection exceeds 256 KiB read limit",
+                        )));
+                        return PostAction::Remove;
+                    }
+                    entry.bytes.extend_from_slice(&chunk[..n]);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    return PostAction::Continue;
+                }
+                Err(error) => {
+                    let entry = self.pending.remove(index);
+                    handle.remove(entry.timer_token);
+                    let _ = entry.responder.respond(Err(Failure::new(
+                        "internal_error",
+                        format!("Failed reading clipboard selection: {error}"),
+                    )));
+                    return PostAction::Remove;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn complete_timeout<S>(&mut self, handle: &LoopHandle<'static, S>, id: u64) -> io::Result<()> {
+        let Some(index) = self.pending.iter().position(|entry| entry.id == id) else {
+            return Ok(());
+        };
+        let entry = self.pending.remove(index);
+        handle.remove(entry.fd_token);
+        entry.responder.respond(Err(Failure::new(
+            "internal_error",
+            "Timed out reading clipboard selection",
+        )))
+    }
+
+    pub(crate) fn close<S>(&mut self, handle: &LoopHandle<'static, S>) {
+        for entry in self.pending.drain(..) {
+            handle.remove(entry.fd_token);
+            handle.remove(entry.timer_token);
         }
     }
 }
@@ -1216,6 +1380,12 @@ fn handle_agent_request(
                 Err(error) => Processed::Agent(Err(error)),
             };
         }
+        "agent.clipboard.set" => agent_clipboard_set(server, &request),
+        "agent.clipboard.get" => match agent_clipboard_get(server, &request) {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(pending)) => return Processed::AgentClipboardRead(pending),
+            Err(error) => Err(error),
+        },
         "agent.view" => agent_view(server, connection, &request),
         _ => Err(Failure::new("unknown_method", "Unknown control method")),
     };
@@ -1736,6 +1906,133 @@ pub(crate) fn agent_screenshot_reply(
         "height": shot.height,
         "bytes": shot.bytes,
     }))
+}
+
+fn parse_clipboard_mime(value: Option<&Value>) -> Result<Option<&str>, Failure> {
+    match value {
+        None => Ok(None),
+        Some(raw) => raw
+            .as_str()
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 128
+                    && !s.contains('\0')
+                    && !s.bytes().any(|b| b.is_ascii_whitespace())
+            })
+            .map(Some)
+            .ok_or_else(|| {
+                Failure::new(
+                    "invalid_params",
+                    "mime must be a non-empty MIME string (<= 128 bytes) without whitespace or NUL",
+                )
+            }),
+    }
+}
+
+fn map_clipboard_operation_error(error: OperationError) -> Failure {
+    match error {
+        OperationError::Locked => Failure::new("locked", "Session is locked"),
+        OperationError::Inactive => Failure::new("inactive", "Input is inactive"),
+        OperationError::StaleTarget => Failure::new("not_found", "Agent space not found"),
+        OperationError::BlockedTarget => Failure::new("blocked_target", error.to_string()),
+        OperationError::Unsupported => Failure::new("unsupported_operation", error.to_string()),
+        OperationError::NoOutput | OperationError::Busy | OperationError::Failed => {
+            Failure::new("internal_error", error.to_string())
+        }
+    }
+}
+
+fn agent_clipboard_set(server: &mut WaylandServer, request: &Request) -> Reply {
+    let invalid = |msg: &str| Failure::new("invalid_params", msg);
+    for key in request.params.keys() {
+        if !matches!(key.as_str(), "space" | "text" | "mime") {
+            return Err(invalid("Unknown parameter for agent.clipboard.set"));
+        }
+    }
+    let space = parse_agent_space_param(server, request)?;
+    if server.agent_space_input_blocked(space) {
+        return Err(Failure::new(
+            "takeover_active",
+            "Human exclusive takeover is active on this agent space",
+        ));
+    }
+    let text = request
+        .params
+        .get("text")
+        .and_then(Value::as_str)
+        .filter(|s| s.len() <= MAX_AGENT_CLIPBOARD_SET_BYTES && !s.contains('\0'))
+        .ok_or_else(|| {
+            invalid("text must be a UTF-8 string (<= 49152 bytes) without NUL")
+        })?;
+    let mime = parse_clipboard_mime(request.params.get("mime"))?
+        .unwrap_or("text/plain;charset=utf-8");
+    let bytes = server
+        .agent_space_set_clipboard(space, mime, text.as_bytes().to_vec())
+        .map_err(map_clipboard_operation_error)?;
+    Ok(json!({
+        "space": space_handle(space),
+        "mime": mime,
+        "bytes": bytes,
+    }))
+}
+
+fn agent_clipboard_get(
+    server: &mut WaylandServer,
+    request: &Request,
+) -> Result<Result<Value, AgentClipboardReadRequest>, Failure> {
+    let invalid = |msg: &str| Failure::new("invalid_params", msg);
+    for key in request.params.keys() {
+        if !matches!(key.as_str(), "space" | "mime") {
+            return Err(invalid("Unknown parameter for agent.clipboard.get"));
+        }
+    }
+    let space = parse_agent_space_param(server, request)?;
+    let mime = parse_clipboard_mime(request.params.get("mime"))?;
+    match server
+        .agent_space_read_clipboard(space, mime)
+        .map_err(map_clipboard_operation_error)?
+    {
+        AgentClipboardRead::Empty { available_mimes } => Ok(Ok(json!({
+            "space": space_handle(space),
+            "mime": Value::Null,
+            "text": Value::Null,
+            "available_mimes": available_mimes,
+        }))),
+        AgentClipboardRead::Immediate {
+            mime,
+            bytes,
+            available_mimes,
+        } => {
+            if bytes.len() > MAX_AGENT_CLIPBOARD_GET_BYTES {
+                return Err(Failure::new(
+                    "resource_limit",
+                    "Clipboard selection exceeds 256 KiB read limit",
+                ));
+            }
+            let text = String::from_utf8(bytes).map_err(|_| {
+                Failure::new(
+                    "unsupported_operation",
+                    "Clipboard selection is not valid UTF-8",
+                )
+            })?;
+            Ok(Ok(json!({
+                "space": space_handle(space),
+                "mime": mime,
+                "text": text,
+                "available_mimes": available_mimes,
+            })))
+        }
+        AgentClipboardRead::Pending {
+            mime,
+            read_fd,
+            available_mimes,
+        } => Ok(Err(AgentClipboardReadRequest {
+            space,
+            mime,
+            read_fd,
+            available_mimes,
+        })),
+    }
 }
 
 pub(crate) fn window_screenshot_params(
