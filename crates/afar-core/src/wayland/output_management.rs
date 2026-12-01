@@ -373,6 +373,100 @@ impl WaylandServer {
             .failed();
     }
 
+    fn park_output_record(&mut self, target: &WeakOutput) {
+        let output = self.state.outputs.get(target).unwrap();
+        let mut head = Snapshot::read(output);
+        head.enabled = false;
+        let scaling = output.scaling;
+        if let Some(management) = self.state.output_management.as_mut()
+            && !management
+                .parked
+                .iter()
+                .any(|parked| &parked.head.backend == target)
+        {
+            management.parked.push(ParkedOutput { head, scaling });
+        }
+        self.remove_output(target);
+        self.confirm_removed_output_lock(target);
+    }
+
+    fn unpark_output_record(
+        &mut self,
+        target: &WeakOutput,
+        description: &OutputDescription,
+    ) -> Option<WeakOutput> {
+        let management = self.state.output_management.as_mut()?;
+        let index = management
+            .parked
+            .iter()
+            .position(|parked| &parked.head.backend == target)?;
+        let parked = management.parked.remove(index);
+        let headless = self.state.outputs.is_empty();
+        let output = self.install_output(
+            description.clone(),
+            parked.head.configuration,
+            parked.scaling,
+            OutputPower::new(self.state.output_power.available()),
+        );
+        let identity = output.downgrade();
+        self.state
+            .outputs
+            .get_mut(&identity)
+            .unwrap()
+            .management_head = Some(parked.head.identity);
+        if headless {
+            self.restore_headless_output(&output);
+        }
+        Some(identity)
+    }
+
+    /// Parks an active output (e.g. a closed laptop lid panel) while keeping its
+    /// management head metadata and geometry so it can be restored cleanly later.
+    pub fn park_output(&mut self, identity: &WeakOutput) -> bool {
+        if self.state.outputs.get(identity).is_none() {
+            return false;
+        }
+        if self
+            .state
+            .output_management
+            .as_ref()
+            .is_some_and(|management| {
+                management
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| &pending.output == identity)
+            })
+        {
+            self.reject_output_change();
+        }
+        self.park_output_record(identity);
+        true
+    }
+
+    /// Restores a previously parked output with updated hardware description.
+    pub fn unpark_output(
+        &mut self,
+        identity: &WeakOutput,
+        description: &OutputDescription,
+    ) -> Option<WeakOutput> {
+        if self
+            .state
+            .output_management
+            .as_ref()
+            .is_some_and(|management| {
+                management
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| &pending.output == identity)
+            })
+        {
+            self.reject_output_change();
+        }
+        let new_identity = self.unpark_output_record(identity, description)?;
+        self.state.refresh_output_configuration();
+        Some(new_identity)
+    }
+
     pub fn finish_output_change(&mut self, description: &OutputDescription) -> Option<WeakOutput> {
         let management = self.state.output_management.as_mut().unwrap();
         let mut pending = management.pending.take().unwrap();
@@ -383,45 +477,18 @@ impl WaylandServer {
         management.applying = Some(pending.resource);
         let new_identity = match pending.change {
             OutputHardwareChange::Enabled(true) => {
-                let index = management
-                    .parked
-                    .iter()
-                    .position(|parked| parked.head.backend == pending.output)
-                    .unwrap();
-                let parked = management.parked.remove(index);
-                let headless = self.state.outputs.is_empty();
-                let output = self.install_output(
-                    description.clone(),
-                    parked.head.configuration,
-                    parked.scaling,
-                    OutputPower::new(self.state.output_power.available()),
-                );
-                let identity = output.downgrade();
-                self.state
-                    .outputs
-                    .get_mut(&identity)
-                    .unwrap()
-                    .management_head = Some(parked.head.identity);
-                if headless {
-                    self.restore_headless_output(&output);
-                }
+                let target = pending.output.clone();
+                let identity = self.unpark_output_record(&target, description).unwrap();
                 for change in &mut pending.geometry {
-                    if change.output == pending.output {
+                    if change.output == target {
                         change.output = identity.clone();
                     }
                 }
                 Some(identity)
             }
             OutputHardwareChange::Enabled(false) => {
-                let output = self.state.outputs.get(&pending.output).unwrap();
-                let mut head = Snapshot::read(output);
-                head.enabled = false;
-                management.parked.push(ParkedOutput {
-                    head,
-                    scaling: output.scaling,
-                });
-                self.remove_output(&pending.output);
-                self.confirm_removed_output_lock(&pending.output);
+                let target = pending.output.clone();
+                self.park_output_record(&target);
                 None
             }
             OutputHardwareChange::Mode(_) => None,

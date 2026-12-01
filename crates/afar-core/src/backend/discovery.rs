@@ -61,12 +61,25 @@ impl std::error::Error for DrmOutputError {
 pub struct DrmConnector {
     pub handle: connector::Handle,
     pub name: String,
+    pub interface: connector::Interface,
     pub state: connector::State,
     pub physical_size: Option<(u32, u32)>,
     pub subpixel: connector::SubPixel,
     pub modes: Vec<control::Mode>,
     pub possible_crtcs: Vec<crtc::Handle>,
     pub current_crtc: Option<crtc::Handle>,
+}
+
+impl DrmConnector {
+    /// Returns true for built-in laptop or tablet display panels (eDP, LVDS, DSI).
+    pub fn is_internal(&self) -> bool {
+        matches!(
+            self.interface,
+            connector::Interface::EmbeddedDisplayPort
+                | connector::Interface::LVDS
+                | connector::Interface::DSI
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,6 +155,7 @@ fn scan(device: &QueryDevice, kind: DrmProbeKind) -> Result<Vec<DrmConnector>, D
         scanned.push(DrmConnector {
             handle: *handle,
             name: info.to_string(),
+            interface: info.interface(),
             state: info.state(),
             physical_size: info.size(),
             subpixel: info.subpixel(),

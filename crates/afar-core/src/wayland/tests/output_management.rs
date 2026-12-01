@@ -20,6 +20,7 @@ struct Events {
 #[derive(Default)]
 struct HeadEvents {
     name: String,
+    enabled: bool,
     scale: f64,
     position: (i32, i32),
     mode: Option<mode::ZwlrOutputModeV1>,
@@ -96,6 +97,7 @@ impl Dispatch<head::ZwlrOutputHeadV1, HeadLog> for Probe {
         assert!(!log.finished);
         match event {
             head::Event::Name { name } => log.name = name,
+            head::Event::Enabled { enabled } => log.enabled = enabled != 0,
             head::Event::CurrentMode { mode } => log.mode = Some(mode),
             head::Event::Scale { scale } => log.scale = scale,
             head::Event::Position { x, y } => log.position = (x, y),

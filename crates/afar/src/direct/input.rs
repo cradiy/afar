@@ -4,7 +4,9 @@ use afar_core::{
 };
 use calloop::Dispatcher;
 use smithay::backend::{
-    input::{InputEvent, InputTime, KeyboardKeyEvent},
+    input::{
+        InputEvent, InputTime, KeyboardKeyEvent, Switch, SwitchState, SwitchToggleEvent,
+    },
     session::Event as SeatEvent,
 };
 
@@ -173,6 +175,24 @@ impl Session {
                 KeyAction::Consume => consumed = true,
                 KeyAction::Forward => (),
             }
+        }
+        if let InputEvent::SwitchToggle { event } = &event {
+            if self.seat.is_active() && SwitchToggleEvent::switch(event) == Some(Switch::Lid) {
+                let closed = SwitchToggleEvent::state(event) == SwitchState::On;
+                if closed != self.lid_closed {
+                    log::info!(
+                        "Laptop lid {}",
+                        if closed { "closed" } else { "opened" }
+                    );
+                    self.lid_closed = closed;
+                    self.lid_pending = true;
+                    let source = self.wayland.clone();
+                    let mut source = source.as_source_mut();
+                    let server = source.server_mut();
+                    self.update(server, true, true)?;
+                }
+            }
+            return Ok(());
         }
         if !self.active
             && !matches!(

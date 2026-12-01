@@ -61,6 +61,8 @@ struct OutputBinding {
     description: OutputDescription,
     identity: smithay::output::WeakOutput,
     desktop_enabled: bool,
+    internal: bool,
+    lid_disabled: bool,
 }
 
 impl Device {
@@ -105,6 +107,8 @@ struct Session {
     bindings: VtBindings,
     pointer_initialized: bool,
     active: bool,
+    lid_closed: bool,
+    lid_pending: bool,
     closing: bool,
     control_token: Option<RegistrationToken>,
     observations: crate::control::Observations,
@@ -290,6 +294,8 @@ pub(super) fn run(
         bindings,
         pointer_initialized: false,
         active: false,
+        lid_closed: false,
+        lid_pending: false,
         closing: false,
         control_token: Some(control_token),
         observations,
@@ -791,11 +797,12 @@ impl Session {
             let device = graphics.device_mut();
             let mut changed = self.apply_output_change(device, server)?;
             changed |= self.apply_configured_output_modes(device, server)?;
+            changed |= self.apply_lid_outputs(device, server)?;
             if self.apply_output_power(device, server) {
                 self.queue_render();
             }
             drop(graphics);
-            if changed && !self.active {
+            if changed {
                 self.activate_input(server);
             }
         }

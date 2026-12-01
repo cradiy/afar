@@ -275,3 +275,186 @@ fn a_finished_mode_cannot_configure_its_still_live_head() {
     healthy.client.sync(&mut server);
     assert_eq!(healthy.log.lock().unwrap().snapshots.len(), 1);
 }
+
+mod lock_probe {
+    use super::*;
+    use wayland_client::protocol::wl_output;
+    use wayland_protocols::ext::session_lock::v1::client::{
+        ext_session_lock_manager_v1 as manager, ext_session_lock_surface_v1 as lock_surface,
+        ext_session_lock_v1 as lock,
+    };
+
+    #[derive(Default)]
+    pub(super) struct LockGlobals {
+        pub(super) manager: Option<manager::ExtSessionLockManagerV1>,
+        pub(super) outputs: Vec<wl_output::WlOutput>,
+    }
+    pub(super) type SharedLockGlobals = Arc<Mutex<LockGlobals>>;
+    #[derive(Default)]
+    pub(super) struct LockEvents {
+        pub(super) locked: usize,
+        pub(super) finished: usize,
+        pub(super) configures: usize,
+    }
+    pub(super) type LockLog = Arc<Mutex<LockEvents>>;
+
+    impl Dispatch<wl_registry::WlRegistry, SharedLockGlobals> for Probe {
+        fn event(
+            _: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            globals: &SharedLockGlobals,
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                let mut globals = globals.lock().unwrap();
+                match interface.as_str() {
+                    "ext_session_lock_manager_v1" => {
+                        globals.manager = Some(registry.bind(name, 1, qh, ()));
+                    }
+                    "wl_output" => {
+                        globals.outputs.push(registry.bind(name, version.min(4), qh, ()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    impl Dispatch<lock::ExtSessionLockV1, LockLog> for Probe {
+        fn event(
+            _: &mut Self,
+            _: &lock::ExtSessionLockV1,
+            event: lock::Event,
+            log: &LockLog,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            let mut log = log.lock().unwrap();
+            match event {
+                lock::Event::Locked => log.locked += 1,
+                lock::Event::Finished => log.finished += 1,
+                _ => {}
+            }
+        }
+    }
+
+    impl Dispatch<lock_surface::ExtSessionLockSurfaceV1, LockLog> for Probe {
+        fn event(
+            _: &mut Self,
+            surface: &lock_surface::ExtSessionLockSurfaceV1,
+            event: lock_surface::Event,
+            log: &LockLog,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let lock_surface::Event::Configure { serial, .. } = event {
+                log.lock().unwrap().configures += 1;
+                surface.ack_configure(serial);
+            }
+        }
+    }
+}
+
+#[test]
+fn compositor_park_and_unpark_preserve_management_head_and_respect_session_lock() {
+    let (mut server, first, second) = heads();
+    server.enable_session_lock();
+    let mut watcher = Watcher::new(&mut server);
+    let internal_head = watcher.named("afar-nested-0");
+    let external_head = watcher.named("DP-1");
+
+    // Customize internal output geometry via wlr-output-management before parking it.
+    let (config, results) = watcher.transaction();
+    let internal_cfg = watcher.enable(&config, "afar-nested-0");
+    internal_cfg.set_scale(1.5);
+    internal_cfg.set_position(-800, 100);
+    watcher.enable(&config, "DP-1");
+    config.apply();
+    watcher.client.sync(&mut server);
+    assert_eq!(*results.lock().unwrap(), ["succeeded"]);
+
+    // Part 1: Parking internal head removes it from desktop outputs (clamshell)
+    // while keeping its management head object alive with enabled=false.
+    assert!(server.park_output(&first));
+    watcher.client.sync(&mut server);
+    assert_eq!(server.outputs().len(), 1);
+    assert_eq!(server.output_name().as_deref(), Some("DP-1"));
+    assert_eq!(watcher.named("afar-nested-0"), internal_head);
+    assert_eq!(watcher.named("DP-1"), external_head);
+    assert!(!internal_head.data::<HeadLog>().unwrap().lock().unwrap().enabled);
+    assert!(external_head.data::<HeadLog>().unwrap().lock().unwrap().enabled);
+
+    // Unparking restores the internal output with its saved geometry and same head object.
+    let restored = server
+        .unpark_output(
+            &first,
+            &OutputDescription {
+                name: "afar-nested-0".into(),
+                ..OutputDescription::nested()
+            },
+        )
+        .expect("parked head should unpark");
+    watcher.client.sync(&mut server);
+    assert_eq!(server.outputs().len(), 2);
+    assert_eq!(watcher.named("afar-nested-0"), internal_head);
+    let head_state = internal_head.data::<HeadLog>().unwrap().lock().unwrap();
+    assert!(head_state.enabled);
+    assert_eq!(head_state.scale, 1.5);
+    assert_eq!(head_state.position, (-800, 100));
+    drop(head_state);
+
+    // Part 2: Parking down to 0 outputs and unparking under an active session lock
+    // preserves lock state and re-advertises outputs for the lock client.
+    let mut locker = TestClient::connect(&mut server);
+    let globals = lock_probe::SharedLockGlobals::default();
+    locker
+        .connection
+        .display()
+        .get_registry(&locker.queue.handle(), globals.clone());
+    locker.sync(&mut server);
+    let manager = globals.lock().unwrap().manager.clone().unwrap();
+    let lock_log = lock_probe::LockLog::default();
+    let _lock = manager.lock(&locker.queue.handle(), lock_log.clone());
+    locker.sync(&mut server);
+    assert!(server.session_locked());
+
+    assert!(server.park_output(&second));
+    assert!(server.park_output(&restored));
+    assert_eq!(server.outputs().len(), 0);
+    assert!(server.confirm_headless_session_lock());
+    locker.sync(&mut server);
+    assert!(server.session_locked());
+    assert_eq!(lock_log.lock().unwrap().locked, 1);
+    assert_eq!(lock_log.lock().unwrap().finished, 0);
+
+    let unparked = server
+        .unpark_output(
+            &restored,
+            &OutputDescription {
+                name: "afar-nested-0".into(),
+                ..OutputDescription::nested()
+            },
+        )
+        .expect("internal head should unpark under session lock");
+    locker.sync(&mut server);
+    assert!(server.session_locked());
+    assert_eq!(server.outputs().len(), 1);
+    let restored_wl_output = globals.lock().unwrap().outputs.last().unwrap().clone();
+    let lock_surface = locker.create_surface();
+    let _lock_role = _lock.get_lock_surface(
+        &lock_surface,
+        &restored_wl_output,
+        &locker.queue.handle(),
+        lock_log.clone(),
+    );
+    locker.sync(&mut server);
+    assert!(lock_log.lock().unwrap().configures > 0);
+    let _ = unparked;
+}

@@ -45,6 +45,7 @@ fn connector(id: u32) -> DrmConnector {
     DrmConnector {
         handle: control::from_u32(id).unwrap(),
         name: format!("DP-{id}"),
+        interface: connector::Interface::DisplayPort,
         state: connector::State::Connected,
         physical_size: Some((600, 340)),
         subpixel: connector::SubPixel::Unknown,
@@ -193,5 +194,22 @@ fn kernel_connector_snapshot_matches_sysfs_and_refreshes_without_duplicate_event
             replace(&mut previous, vec![populated.clone()]),
             vec![DrmConnectorChange::Changed(populated.clone())]
         );
+    }
+}
+
+#[test]
+fn internal_connector_classification_matches_embedded_panels() {
+    for (interface, expected) in [
+        (connector::Interface::EmbeddedDisplayPort, true),
+        (connector::Interface::LVDS, true),
+        (connector::Interface::DSI, true),
+        (connector::Interface::DisplayPort, false),
+        (connector::Interface::HDMIA, false),
+        (connector::Interface::VGA, false),
+        (connector::Interface::Virtual, false),
+    ] {
+        let mut item = connector(1);
+        item.interface = interface;
+        assert_eq!(item.is_internal(), expected, "unexpected classification for {interface:?}");
     }
 }

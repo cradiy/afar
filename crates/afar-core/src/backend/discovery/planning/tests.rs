@@ -11,6 +11,7 @@ fn connector(id: u32, crtcs: &[u32], current: Option<u32>) -> DrmConnector {
     DrmConnector {
         handle: control::from_u32(id).unwrap(),
         name: format!("DP-{id}"),
+        interface: connector::Interface::DisplayPort,
         state: connector::State::Connected,
         physical_size: None,
         subpixel: connector::SubPixel::Unknown,

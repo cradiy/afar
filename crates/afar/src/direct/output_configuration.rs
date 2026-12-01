@@ -11,7 +11,9 @@ impl Session {
         let source = self.wayland.clone();
         let mut source = source.as_source_mut();
         let server = source.server_mut();
-        if server.pending_output_change().is_some() || server.has_pending_configured_output_modes()
+        if server.pending_output_change().is_some()
+            || server.has_pending_configured_output_modes()
+            || self.lid_pending
         {
             self.update(server, false, false)?;
         }
@@ -155,10 +157,96 @@ impl Session {
         }
         if let OutputHardwareChange::Enabled(enabled) = change {
             binding.desktop_enabled = enabled;
+            binding.lid_disabled = false;
         }
         if redraw {
             self.queue_render();
         }
         Ok(true)
+    }
+
+    pub(super) fn apply_lid_outputs(
+        &mut self,
+        device: &mut DirectDevice,
+        server: &mut WaylandServer,
+    ) -> Result<bool> {
+        if !self.lid_pending || !self.seat.is_active() || !device.kms().is_active() {
+            return Ok(false);
+        }
+        let Some(selected) = self
+            .device
+            .as_mut()
+            .filter(|device| device.state == DeviceState::Connected)
+        else {
+            return Ok(false);
+        };
+        let mut changed = false;
+        let mut redraw = false;
+        let mut still_pending = false;
+        for output in selected.outputs.values_mut() {
+            let Some(binding) = output.binding.as_mut() else {
+                continue;
+            };
+            if !binding.internal {
+                continue;
+            }
+            let Some(id) = binding.kms.as_ref() else {
+                continue;
+            };
+            if self.lid_closed && binding.desktop_enabled {
+                match device.set_output_enabled(id, false) {
+                    Ok(_) => {
+                        if let Some(token) = output.cursor_timer.take() {
+                            self.handle.remove(token);
+                        }
+                        if server.park_output(&binding.identity) {
+                            binding.desktop_enabled = false;
+                            binding.lid_disabled = true;
+                            changed = true;
+                        }
+                    }
+                    Err(DirectDeviceError::Kms(KmsError::FramePending)) => {
+                        still_pending = true;
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "Cannot disable internal output {} on lid close: {error}",
+                            binding.description.name
+                        );
+                    }
+                }
+            } else if !self.lid_closed && binding.lid_disabled && !binding.desktop_enabled {
+                match device.set_output_enabled(id, true) {
+                    Ok(needs_redraw) => {
+                        if let Some(identity) =
+                            server.unpark_output(&binding.identity, &binding.description)
+                        {
+                            binding.identity = identity;
+                            binding.desktop_enabled = true;
+                            binding.lid_disabled = false;
+                            if let Err(error) = device.enable_gamma_control(id, server) {
+                                log::warn!("Output gamma control unavailable: {error}");
+                            }
+                            changed = true;
+                            redraw |= needs_redraw;
+                        }
+                    }
+                    Err(DirectDeviceError::Kms(KmsError::FramePending)) => {
+                        still_pending = true;
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "Cannot re-enable internal output {} on lid open: {error}",
+                            binding.description.name
+                        );
+                    }
+                }
+            }
+        }
+        self.lid_pending = still_pending;
+        if redraw {
+            self.queue_render();
+        }
+        Ok(changed)
     }
 }

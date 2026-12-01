@@ -128,7 +128,11 @@ impl Session {
                     log::warn!("Output capture failed: {error}");
                 }
                 let redraw = session.apply_output_power(device, server);
-                if progress.redraw || redraw || server.pending_output_change().is_some() {
+                if progress.redraw
+                    || redraw
+                    || session.lid_pending
+                    || server.pending_output_change().is_some()
+                {
                     session.queue_render();
                 }
                 server.flush()?;
@@ -597,7 +601,12 @@ impl Session {
                     description,
                     identity,
                     desktop_enabled: true,
+                    internal: connector.is_internal(),
+                    lid_disabled: false,
                 });
+                if self.lid_closed && connector.is_internal() {
+                    self.lid_pending = true;
+                }
             } else if let Some(binding) = &mut output.binding {
                 let (current, mode) = device
                     .kms()
