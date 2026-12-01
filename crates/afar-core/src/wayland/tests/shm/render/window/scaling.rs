@@ -8,7 +8,7 @@ const RED: u32 = 0xffff0000;
 const BLUE: u32 = 0xff0000ff;
 const GREEN: u32 = 0xff00ff00;
 const BLACK: u32 = 0xff000000;
-type Scales = Arc<Mutex<Vec<(u32, u32)>>>;
+pub(super) type Scales = Arc<Mutex<Vec<(u32, u32)>>>;
 
 impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, Scales> for Probe {
     fn event(
@@ -34,7 +34,7 @@ fn viewport(client: &TestClient, surface: &wl_surface::WlSurface) -> wp_viewport
         .unwrap()
         .get_viewport(surface, &client.queue.handle(), ())
 }
-fn fractional(
+pub(super) fn fractional(
     client: &TestClient,
     surface: &wl_surface::WlSurface,
     log: &Scales,

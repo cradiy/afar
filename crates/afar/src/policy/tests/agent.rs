@@ -825,3 +825,208 @@ fn agent_control_clipboard_roundtrip_validation_and_takeover_guard() {
     .unwrap();
     assert_eq!(still_readable["text"], "hello 世界");
 }
+
+#[test]
+fn agent_control_window_operations_and_dynamic_resize_validate_and_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let reload =
+        ReloadSource::new(FileSelection::resolve(Some(dir.path().join("config.kdl"))).unwrap())
+            .unwrap();
+    let mut server = WaylandServer::new().unwrap();
+    let mut observations = Observations::new(&mut server, Publisher::new().unwrap());
+    observations.set_agent_socket_dir(dir.path().to_path_buf());
+    let mut policy = DesktopPolicy::new(&mut server, floating_settings()).unwrap();
+    output(&mut server, (1280, 720), 1.0);
+
+    let mut desktop_client = Client::new(&mut server);
+    let desktop_win = desktop_client.window(&mut server, (200, 150));
+    policy.reconcile_windows(&mut server, true);
+    let desktop_handle = format!(
+        "w{}",
+        server
+            .window(&desktop_win.id)
+            .unwrap()
+            .mapping_order()
+            .unwrap()
+    );
+
+    let created = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.create",
+        json!({ "name": "win-ops", "width": 640, "height": 480 }),
+    )
+    .unwrap();
+    let space_handle = created["id"].as_str().unwrap().to_owned();
+    let sock_path = created["socket"].as_str().unwrap().to_owned();
+
+    let stream = UnixStream::connect(&sock_path).unwrap();
+    server.dispatch().unwrap();
+    let conn = Connection::from_socket(stream).unwrap();
+    let mut queue: EventQueue<AgentClientProbe> = conn.new_event_queue();
+    let mut probe = AgentClientProbe::default();
+    conn.display().get_registry(&queue.handle(), ());
+    pump_agent_client(&conn, &mut queue, &mut probe, &mut server);
+
+    let surface = probe
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&queue.handle(), ());
+    let xdg = probe
+        .shell
+        .as_ref()
+        .unwrap()
+        .get_xdg_surface(&surface, &queue.handle(), ());
+    let top = xdg.get_toplevel(&queue.handle(), ());
+    surface.commit();
+    pump_agent_client(&conn, &mut queue, &mut probe, &mut server);
+    let serial = *probe.serials.last().unwrap();
+    xdg.ack_configure(serial);
+
+    let file = File::from(
+        rustix::fs::memfd_create(c"agent-ops-buf", rustix::fs::MemfdFlags::CLOEXEC).unwrap(),
+    );
+    file.set_len(120 * 80 * 4).unwrap();
+    let pixels_raw: Vec<u8> = [0xff00aa44_u32; 120 * 80]
+        .into_iter()
+        .flat_map(u32::to_ne_bytes)
+        .collect();
+    file.write_all_at(&pixels_raw, 0).unwrap();
+    let pool = probe
+        .shm
+        .as_ref()
+        .unwrap()
+        .create_pool(file.as_fd(), 120 * 80 * 4, &queue.handle(), ());
+    let buf = pool.create_buffer(
+        0,
+        120,
+        80,
+        120 * 4,
+        wayland_client::protocol::wl_shm::Format::Argb8888,
+        &queue.handle(),
+        (),
+    );
+    pool.destroy();
+    surface.attach(Some(&buf), 0, 0);
+    surface.damage_buffer(0, 0, 120, 80);
+    surface.commit();
+    pump_agent_client(&conn, &mut queue, &mut probe, &mut server);
+    policy.reconcile_windows(&mut server, true);
+
+    let state = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.state",
+        json!({ "space": space_handle }),
+    )
+    .unwrap();
+    let agent_handle = state["windows"][0]["id"].as_str().unwrap().to_owned();
+
+    // Desktop windows are out of bounds for agent.window.
+    let cross_space = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.window",
+        json!({ "space": space_handle, "window": desktop_handle, "action": "close" }),
+    )
+    .unwrap_err();
+    assert_eq!(cross_space.code, "not_found");
+
+    // Move and resize succeed on normal agent window.
+    let moved = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.window",
+        json!({ "space": space_handle, "window": agent_handle, "action": "move", "x": 15, "y": 25 }),
+    )
+    .unwrap();
+    assert_eq!(moved["applied"], true);
+
+    let resized_win = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.window",
+        json!({
+            "space": space_handle,
+            "window": agent_handle,
+            "action": "resize",
+            "width": 240,
+            "height": 180
+        }),
+    )
+    .unwrap();
+    assert_eq!(resized_win["applied"], true);
+
+    let mode_reply = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.window",
+        json!({
+            "space": space_handle,
+            "window": agent_handle,
+            "action": "set_mode",
+            "mode": "maximized"
+        }),
+    )
+    .unwrap();
+    assert_eq!(mode_reply["applied"], true);
+
+    // Resize virtual output dynamically and verify updated metadata.
+    let resized_space = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.resize",
+        json!({ "space": space_handle, "width": 1024, "height": 768, "scale": 2.0 }),
+    )
+    .unwrap();
+    assert_eq!(resized_space["width"], 1024);
+    assert_eq!(resized_space["height"], 768);
+    assert_eq!(resized_space["scale"], 2.0);
+
+    // Exclusive human takeover blocks agent.window mutations.
+    call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.view",
+        json!({ "space": space_handle, "mode": "takeover", "exclusive": true }),
+    )
+    .unwrap();
+    let blocked = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.window",
+        json!({ "space": space_handle, "window": agent_handle, "action": "close" }),
+    )
+    .unwrap_err();
+    assert_eq!(blocked.code, "takeover_active");
+
+    drop((top, xdg, surface, buf, file));
+}

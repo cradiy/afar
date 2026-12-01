@@ -284,7 +284,7 @@ impl State {
         if self.session_lock.active() {
             return false;
         }
-        if self.outputs.is_empty() || self.window_geometry_busy(id) {
+        if self.window_geometry_busy(id) {
             return false;
         }
         let Some(window) = self
@@ -293,6 +293,9 @@ impl State {
         else {
             return false;
         };
+        if self.outputs.is_empty() && !self.agent_spaces.contains(window.space) {
+            return false;
+        }
         let old = (window.mode.maximized, window.mode.fullscreen);
         let desired = match action {
             WindowModeAction::ToggleMaximize => (!old.0 || old.1, false),
@@ -460,35 +463,45 @@ impl State {
         let Some(window) = self.windows.get(&id) else {
             return;
         };
-        log::info!(target: "afar::window", "Mode request window={:?} mapping={:?} app_id={:?} maximized={maximized:?} fullscreen={fullscreen:?} current={:?} output={} locked={}", window.id, window.mapping_order(), window.app_id(), window.mode(), !self.outputs.is_empty(), self.session_lock.active());
+        let has_output = !self.outputs.is_empty() || self.agent_spaces.contains(window.space);
+        log::info!(target: "afar::window", "Mode request window={:?} mapping={:?} app_id={:?} maximized={maximized:?} fullscreen={fullscreen:?} current={:?} output={} locked={}", window.id, window.mapping_order(), window.app_id(), window.mode(), has_output, self.session_lock.active());
         let normal = window.normal_geometry();
         let window_id = window.id.clone();
         self.supersede_interaction(&window_id);
         let window = self.windows.get_mut(&id).unwrap();
         if let Some(value) = maximized {
-            window.mode.maximized = value && !self.outputs.is_empty();
+            window.mode.maximized = value && has_output;
         }
         if let Some(value) = fullscreen {
-            window.mode.fullscreen = value && !self.outputs.is_empty();
+            window.mode.fullscreen = value && has_output;
         }
         self.configure_mode(&id, reply, normal);
     }
 
     fn mode_target(&self, window: &Window) -> Target {
         let output = self.window_output(window);
-        let area = output.map(|output| {
-            let configuration = output.configuration;
-            Rectangle::new(
-                configuration.location,
-                configuration
-                    .size
-                    .to_f64()
-                    .to_logical(configuration.scale)
-                    .to_i32_round(),
-            )
-        });
+        let area = output
+            .map(|output| {
+                let configuration = output.configuration;
+                Rectangle::new(
+                    configuration.location,
+                    configuration
+                        .size
+                        .to_f64()
+                        .to_logical(configuration.scale)
+                        .to_i32_round(),
+                )
+            })
+            .or_else(|| {
+                self.agent_spaces.configuration(window.space).map(|config| {
+                    Rectangle::new(
+                        (0, 0).into(),
+                        config.bounds().size.to_i32_round(),
+                    )
+                })
+            });
         let area = if window.mode.maximized && !window.mode.fullscreen {
-            output.map(|output| output.work_area)
+            output.map(|output| output.work_area).or(area)
         } else {
             area
         };
@@ -513,7 +526,7 @@ impl State {
         self.configure_mode_inner(id, false, None, true);
     }
 
-    fn configure_mode(
+    pub(super) fn configure_mode(
         &mut self,
         id: &super::ObjectId,
         reply: bool,
@@ -755,17 +768,13 @@ impl State {
             window.titlebar_height = next_titlebar_height.unwrap();
             window.refresh_decoration_effective_for_mode(transition.target.mode);
             if window.mode.applied == WindowMode::Fullscreen {
-                let size = self
-                    .outputs
-                    .get(
-                        &window
-                            .output
-                            .as_ref()
-                            .expect("mapped fullscreen window has an output")
-                            .downgrade(),
-                    )
-                    .expect("fullscreen output is registered")
-                    .configuration
+                let size = window
+                    .output
+                    .as_ref()
+                    .and_then(|output| self.outputs.get(&output.downgrade()))
+                    .map(|output| output.configuration)
+                    .or_else(|| self.agent_spaces.configuration(window.space))
+                    .expect("fullscreen window has a registered output or agent space")
                     .bounds()
                     .size
                     .to_i32_ceil();
@@ -1021,13 +1030,18 @@ impl State {
         let ids: Vec<_> = self.windows.keys().cloned().collect();
         for id in ids {
             let window = self.windows.get_mut(&id).unwrap();
-            if let Some(output) = window
+            let backdrop_size = window
                 .output
                 .as_ref()
                 .and_then(|output| self.outputs.get(&output.downgrade()))
-                && let Some(backdrop) = &mut window.mode.backdrop
-            {
-                backdrop.resize(output.configuration.bounds().size.to_i32_ceil());
+                .map(|output| output.configuration.bounds().size.to_i32_ceil())
+                .or_else(|| {
+                    self.agent_spaces
+                        .configuration(window.space)
+                        .map(|config| config.bounds().size.to_i32_ceil())
+                });
+            if let (Some(size), Some(backdrop)) = (backdrop_size, &mut window.mode.backdrop) {
+                backdrop.resize(size);
             }
             if window.x11().is_some() {
                 if window.mode() != WindowMode::Normal {

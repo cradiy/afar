@@ -1833,3 +1833,146 @@ fn agent_space_server_clipboard_set_and_read_are_isolated_per_space_and_respect_
         Err(OperationError::Locked)
     ));
 }
+
+#[test]
+fn agent_space_window_actions_and_dynamic_resize_work_without_desktop_outputs() {
+    use crate::wayland::{AgentWindowAction, WindowMode};
+
+    let mut server = WaylandServer::new().unwrap();
+    let agent = server.create_agent_space_with_output("agent-ops", (320, 240).into(), 1.0);
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("agent-ops.sock");
+    server.bind_agent_space_socket(agent, sock.clone()).unwrap();
+
+    let mut client = connect_agent_socket(&mut server, &sock);
+    let win = Native::new(&client);
+    let scales = super::scaling::Scales::default();
+    let _frac = super::scaling::fractional(&client, &win.surface, &scales);
+    let buf = solid(&client, (80, 60), 0xff224466);
+    win.map(&mut client, &mut server, &buf);
+    let id = win.id(&server, &client);
+    assert!(server.place_window(&id, (5, 5).into()));
+    client.sync(&mut server);
+    assert!(
+        scales.lock().unwrap().iter().any(|(_, s)| *s == 120),
+        "expected initial 1.0x (120) preferred scale, got {:?}",
+        *scales.lock().unwrap()
+    );
+
+    // Move and resize while normal.
+    assert!(
+        server
+            .agent_space_window_action(agent, &id, AgentWindowAction::Move((20, 30).into()))
+            .unwrap()
+    );
+    assert_eq!(server.window(&id).unwrap().location(), Some((20, 30).into()));
+
+    assert!(
+        server
+            .agent_space_window_action(agent, &id, AgentWindowAction::Resize((140, 90).into()))
+            .unwrap()
+    );
+    client.sync(&mut server);
+    let serial = *win.events.lock().unwrap().serials.last().unwrap();
+    assert_eq!(*win.events.lock().unwrap().sizes.last().unwrap(), (140, 90));
+    let resized_buf = solid(&client, (140, 90), 0xff226644);
+    win.xdg.ack_configure(serial);
+    resized_buf.attach(&win.surface);
+    win.surface.commit();
+    client.sync(&mut server);
+    assert_eq!(server.window(&id).unwrap().geometry().unwrap().size, (140, 90).into());
+
+    // Maximize sizes against virtual output even with zero desktop outputs.
+    assert!(
+        server
+            .agent_space_window_action(
+                agent,
+                &id,
+                AgentWindowAction::SetMode(WindowMode::Maximized)
+            )
+            .unwrap()
+    );
+    client.sync(&mut server);
+    let (serial, max_size) = {
+        let events = win.events.lock().unwrap();
+        (*events.serials.last().unwrap(), *events.sizes.last().unwrap())
+    };
+    assert_eq!(max_size, (320, 240));
+    let max_buf = solid(&client, (320, 240), 0xff335577);
+    win.xdg.ack_configure(serial);
+    max_buf.attach(&win.surface);
+    win.surface.commit();
+    client.sync(&mut server);
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Maximized);
+    assert_eq!(server.window(&id).unwrap().location(), Some((0, 0).into()));
+
+    // Moving while maximized is rejected cleanly.
+    assert!(matches!(
+        server.agent_space_window_action(agent, &id, AgentWindowAction::Move((1, 1).into())),
+        Err(OperationError::Unsupported)
+    ));
+
+    // Dynamically resize Agent Space virtual output & scale: updates fractional scale,
+    // reconfigures the maximized window, and exports a screenshot at the new physical size.
+    scales.lock().unwrap().clear();
+    server
+        .resize_agent_space(agent, (640, 480).into(), Some(1.5))
+        .unwrap();
+    client.sync(&mut server);
+    assert!(
+        scales.lock().unwrap().iter().any(|(_, s)| *s == 180),
+        "expected 1.5x (180) preferred scale after resize, got {:?}",
+        *scales.lock().unwrap()
+    );
+    let (serial, new_max_size) = {
+        let events = win.events.lock().unwrap();
+        (*events.serials.last().unwrap(), *events.sizes.last().unwrap())
+    };
+    assert_eq!(new_max_size, (427, 320));
+    let new_max_buf = solid(&client, (427, 320), 0xff557799);
+    win.xdg.ack_configure(serial);
+    new_max_buf.attach(&win.surface);
+    win.surface.commit();
+    client.sync(&mut server);
+    assert_eq!(
+        server.window(&id).unwrap().geometry().unwrap().size,
+        (427, 320).into()
+    );
+
+    let shot_path = dir.path().join("resized.png");
+    let shot = server
+        .capture_agent_space_png(agent, &shot_path, false)
+        .unwrap();
+    assert_eq!((shot.width, shot.height), (640, 480));
+
+    // Fullscreen also works without desktop outputs, and Close delivers xdg_toplevel.close.
+    assert!(
+        server
+            .agent_space_window_action(
+                agent,
+                &id,
+                AgentWindowAction::SetMode(WindowMode::Fullscreen)
+            )
+            .unwrap()
+    );
+    client.sync(&mut server);
+    let (serial, fs_size) = {
+        let events = win.events.lock().unwrap();
+        (*events.serials.last().unwrap(), *events.sizes.last().unwrap())
+    };
+    assert_eq!(fs_size, (427, 320));
+    let fs_buf = solid(&client, (427, 320), 0xff112233);
+    win.xdg.ack_configure(serial);
+    fs_buf.attach(&win.surface);
+    win.surface.commit();
+    client.sync(&mut server);
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Fullscreen);
+
+    assert!(
+        server
+            .agent_space_window_action(agent, &id, AgentWindowAction::Close)
+            .unwrap()
+    );
+    client.sync(&mut server);
+    assert_eq!(win.events.lock().unwrap().closes, 1);
+}

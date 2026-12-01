@@ -10,8 +10,8 @@ use afar_control::{
     Source, Value, json,
 };
 use afar_core::wayland::{
-    AgentClipboardRead, AgentScreenshot, OperationError, OperationOutcome, SpaceId, WaylandServer,
-    Window, WindowId, WindowMode,
+    AgentClipboardRead, AgentScreenshot, AgentWindowAction, OperationError, OperationOutcome,
+    SpaceId, WaylandServer, Window, WindowId, WindowMode,
 };
 use calloop::{
     Interest, LoopHandle, Mode as PollMode, PostAction, RegistrationToken,
@@ -1387,6 +1387,8 @@ fn handle_agent_request(
             Err(error) => Err(error),
         },
         "agent.view" => agent_view(server, connection, &request),
+        "agent.window" => agent_window(server, &request),
+        "agent.resize" => agent_resize(server, &request),
         _ => Err(Failure::new("unknown_method", "Unknown control method")),
     };
     Processed::Agent(reply)
@@ -1929,7 +1931,7 @@ fn parse_clipboard_mime(value: Option<&Value>) -> Result<Option<&str>, Failure> 
     }
 }
 
-fn map_clipboard_operation_error(error: OperationError) -> Failure {
+fn map_agent_operation_error(error: OperationError) -> Failure {
     match error {
         OperationError::Locked => Failure::new("locked", "Session is locked"),
         OperationError::Inactive => Failure::new("inactive", "Input is inactive"),
@@ -1968,7 +1970,7 @@ fn agent_clipboard_set(server: &mut WaylandServer, request: &Request) -> Reply {
         .unwrap_or("text/plain;charset=utf-8");
     let bytes = server
         .agent_space_set_clipboard(space, mime, text.as_bytes().to_vec())
-        .map_err(map_clipboard_operation_error)?;
+        .map_err(map_agent_operation_error)?;
     Ok(json!({
         "space": space_handle(space),
         "mime": mime,
@@ -1990,7 +1992,7 @@ fn agent_clipboard_get(
     let mime = parse_clipboard_mime(request.params.get("mime"))?;
     match server
         .agent_space_read_clipboard(space, mime)
-        .map_err(map_clipboard_operation_error)?
+        .map_err(map_agent_operation_error)?
     {
         AgentClipboardRead::Empty { available_mimes } => Ok(Ok(json!({
             "space": space_handle(space),
@@ -2033,6 +2035,148 @@ fn agent_clipboard_get(
             available_mimes,
         })),
     }
+}
+
+fn agent_window(server: &mut WaylandServer, request: &Request) -> Reply {
+    let invalid = |msg: &str| Failure::new("invalid_params", msg);
+    let space = parse_agent_space_param(server, request)?;
+    if server.session_locked() {
+        return Err(Failure::new("locked", "Session is locked"));
+    }
+    if server.agent_space_input_blocked(space) {
+        return Err(Failure::new(
+            "takeover_active",
+            "Human exclusive takeover is active on this agent space",
+        ));
+    }
+    let window_str = request
+        .params
+        .get("window")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("window handle is required"))?;
+    let mapping = parse_window_handle(window_str).ok_or_else(|| invalid("Invalid window handle"))?;
+    let id = server
+        .mapped_windows()
+        .find(|w| w.space() == space && w.mapping_order() == Some(mapping))
+        .map(|w| w.id().clone())
+        .ok_or_else(|| Failure::new("not_found", "Window not found in space"))?;
+    let action_name = request
+        .params
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("action is required"))?;
+    let action = match action_name {
+        "close" => {
+            if request.params.len() != 3 {
+                return Err(invalid("close expects only space, window, and action"));
+            }
+            AgentWindowAction::Close
+        }
+        "move" => {
+            for key in request.params.keys() {
+                if !matches!(key.as_str(), "space" | "window" | "action" | "x" | "y") {
+                    return Err(invalid("Unknown parameter for agent.window move"));
+                }
+            }
+            let x = request
+                .params
+                .get("x")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .ok_or_else(|| invalid("x must be an integer"))?;
+            let y = request
+                .params
+                .get("y")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .ok_or_else(|| invalid("y must be an integer"))?;
+            AgentWindowAction::Move((x, y).into())
+        }
+        "resize" => {
+            for key in request.params.keys() {
+                if !matches!(key.as_str(), "space" | "window" | "action" | "width" | "height") {
+                    return Err(invalid("Unknown parameter for agent.window resize"));
+                }
+            }
+            let width = request
+                .params
+                .get("width")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .filter(|w| (1..=7680).contains(w))
+                .ok_or_else(|| invalid("width must be in 1..=7680"))?;
+            let height = request
+                .params
+                .get("height")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .filter(|h| (1..=7680).contains(h))
+                .ok_or_else(|| invalid("height must be in 1..=7680"))?;
+            AgentWindowAction::Resize((width, height).into())
+        }
+        "set_mode" => {
+            for key in request.params.keys() {
+                if !matches!(key.as_str(), "space" | "window" | "action" | "mode") {
+                    return Err(invalid("Unknown parameter for agent.window set_mode"));
+                }
+            }
+            let mode = match request.params.get("mode").and_then(Value::as_str) {
+                Some("normal") => WindowMode::Normal,
+                Some("maximized") => WindowMode::Maximized,
+                Some("fullscreen") => WindowMode::Fullscreen,
+                _ => return Err(invalid("mode must be normal, maximized, or fullscreen")),
+            };
+            AgentWindowAction::SetMode(mode)
+        }
+        _ => return Err(invalid("action must be close, move, resize, or set_mode")),
+    };
+    let applied = server
+        .agent_space_window_action(space, &id, action)
+        .map_err(map_agent_operation_error)?;
+    Ok(json!({
+        "space": space_handle(space),
+        "window": window_str,
+        "applied": applied,
+    }))
+}
+
+fn agent_resize(server: &mut WaylandServer, request: &Request) -> Reply {
+    let invalid = |msg: &str| Failure::new("invalid_params", msg);
+    for key in request.params.keys() {
+        if !matches!(key.as_str(), "space" | "width" | "height" | "scale") {
+            return Err(invalid("Unknown parameter for agent.resize"));
+        }
+    }
+    let space = parse_agent_space_param(server, request)?;
+    let width = request
+        .params
+        .get("width")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .filter(|w| (64..=7680).contains(w))
+        .ok_or_else(|| invalid("width must be in 64..=7680"))?;
+    let height = request
+        .params
+        .get("height")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .filter(|h| (64..=7680).contains(h))
+        .ok_or_else(|| invalid("height must be in 64..=7680"))?;
+    let scale = match request.params.get("scale") {
+        None => None,
+        Some(v) => Some(
+            v.as_f64()
+                .filter(|s| s.is_finite() && (0.5..=4.0).contains(s))
+                .ok_or_else(|| invalid("scale must be in 0.5..=4.0"))?,
+        ),
+    };
+    server
+        .resize_agent_space(space, (width, height).into(), scale)
+        .map_err(map_agent_operation_error)?;
+    let meta = server
+        .agent_space_meta(space)
+        .ok_or_else(|| Failure::new("not_found", "Agent space not found"))?;
+    Ok(agent_space_record(&meta))
 }
 
 pub(crate) fn window_screenshot_params(

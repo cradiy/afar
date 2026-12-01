@@ -5,7 +5,7 @@ use smithay::wayland::{
     fractional_scale::{FractionalScaleHandler, FractionalScaleStateUserData},
 };
 
-use super::{OutputConfiguration, State, WlSurface};
+use super::{OutputConfiguration, Resource, State, WlSurface};
 
 fn send_preferences(surface: &WlSurface, states: &SurfaceData, output: OutputConfiguration) {
     let scale = output.scale;
@@ -20,10 +20,27 @@ fn send_preferences(surface: &WlSurface, states: &SurfaceData, output: OutputCon
 impl State {
     fn surface_preference_output(&self, surface: &WlSurface) -> Option<OutputConfiguration> {
         let owner = self.surface_owner(surface);
+        if let Some(super::scene::SceneOwner::Window(id)) = &owner
+            && let Some(config) = self
+                .windows
+                .get(&id.surface)
+                .and_then(|window| self.agent_spaces.configuration(window.space))
+        {
+            return Some(config);
+        }
         let output = match owner {
             Some(owner) => self.scene_owner_output(&owner),
             None if self.is_drag_icon_tree(surface) => self.drag_icon_output(),
-            None => self.outputs.focused(),
+            None => {
+                if let Some(config) = surface
+                    .client()
+                    .and_then(|client| super::ClientState::space(&client))
+                    .and_then(|space| self.agent_spaces.configuration(space))
+                {
+                    return Some(config);
+                }
+                self.outputs.focused()
+            }
         };
         output.map(|output| output.configuration)
     }

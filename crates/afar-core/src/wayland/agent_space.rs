@@ -164,6 +164,14 @@ pub struct AgentScreenshot {
     pub bytes: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentWindowAction {
+    Close,
+    Move(Point<i32, Logical>),
+    Resize(Size<i32, Logical>),
+    SetMode(super::WindowMode),
+}
+
 #[derive(Debug)]
 pub enum AgentClipboardRead {
     Empty {
@@ -1179,6 +1187,147 @@ impl WaylandServer {
 
     pub fn is_agent_space(&self, space: SpaceId) -> bool {
         self.state.spaces.is_agent(space)
+    }
+
+    pub fn resize_agent_space(
+        &mut self,
+        space: SpaceId,
+        size: Size<i32, Physical>,
+        scale: Option<f64>,
+    ) -> Result<(), OperationError> {
+        if self.session_locked() {
+            return Err(OperationError::Locked);
+        }
+        if size.w <= 0 || size.h <= 0 || scale.is_some_and(|s| !s.is_finite() || s <= 0.0) {
+            return Err(OperationError::Unsupported);
+        }
+        let Some(runtime) = self.state.agent_spaces.runtimes.get_mut(&space) else {
+            return Err(OperationError::StaleTarget);
+        };
+        let old_size = runtime.configuration.size;
+        let old_scale = runtime.configuration.scale;
+        let new_scale = scale.unwrap_or(old_scale);
+        if old_size == size && (old_scale - new_scale).abs() <= f64::EPSILON {
+            return Ok(());
+        }
+        runtime.configuration.size = size;
+        runtime.configuration.scale = new_scale;
+        let mode = Mode {
+            size,
+            refresh: runtime.configuration.refresh_millihertz,
+        };
+        let old_mode = Mode {
+            size: old_size,
+            refresh: runtime.configuration.refresh_millihertz,
+        };
+        if mode != old_mode {
+            runtime.output.delete_mode(old_mode);
+            runtime.output.set_preferred(mode);
+        }
+        runtime.output.change_current_state(
+            (mode != old_mode).then_some(mode),
+            None,
+            ((old_scale - new_scale).abs() > f64::EPSILON)
+                .then_some(Scale::Fractional(new_scale)),
+            None,
+        );
+        let backdrop_size = runtime.configuration.bounds().size.to_i32_ceil();
+        let surfaces: Vec<_> = self
+            .state
+            .windows
+            .values()
+            .filter(|window| window.mapped && window.space == space)
+            .map(|window| window.surface().clone())
+            .collect();
+        for surface in &surfaces {
+            self.state.refresh_surface_tree_preferences(surface);
+            if let Some(backdrop) = self
+                .state
+                .windows
+                .get_mut(&surface.id())
+                .and_then(|window| window.mode.backdrop.as_mut())
+            {
+                backdrop.resize(backdrop_size);
+            }
+            self.state.configure_mode(&surface.id(), false, None);
+        }
+        self.state.agent_spaces.touch(space);
+        if self
+            .state
+            .agent_spaces
+            .view
+            .as_ref()
+            .is_some_and(|view| view.space == space)
+        {
+            self.state.output_update = true;
+        }
+        let _ = self.flush();
+        Ok(())
+    }
+
+    pub fn agent_space_window_action(
+        &mut self,
+        space: SpaceId,
+        id: &WindowId,
+        action: AgentWindowAction,
+    ) -> Result<bool, OperationError> {
+        if self.session_locked() {
+            return Err(OperationError::Locked);
+        }
+        if !self.state.agent_spaces.contains(space) {
+            return Err(OperationError::StaleTarget);
+        }
+        let Some(window) = self
+            .window(id)
+            .filter(|window| window.mapped && window.space == space && window.surface().is_alive())
+        else {
+            return Err(OperationError::StaleTarget);
+        };
+        let accepts_tab_collection = window.accepts_tab_collection();
+        let accepts_floating = window.accepts_floating_operation();
+        let applied = match action {
+            AgentWindowAction::Close => self.close_window(id),
+            AgentWindowAction::Move(location) => {
+                if !accepts_floating {
+                    return Err(OperationError::Unsupported);
+                }
+                self.place_window(id, location)
+            }
+            AgentWindowAction::Resize(size) => {
+                if size.w <= 0 || size.h <= 0 || !accepts_floating {
+                    return Err(OperationError::Unsupported);
+                }
+                self.configure_window(id, size).is_some()
+            }
+            AgentWindowAction::SetMode(mode) => {
+                if !accepts_tab_collection || self.state.window_geometry_busy(id) {
+                    return Err(OperationError::Unsupported);
+                }
+                let action = match mode {
+                    super::WindowMode::Normal => super::window_mode::WindowModeAction::Restore,
+                    super::WindowMode::Maximized => {
+                        super::window_mode::WindowModeAction::SetMaximized(true)
+                    }
+                    super::WindowMode::Fullscreen => {
+                        super::window_mode::WindowModeAction::SetFullscreen(true)
+                    }
+                };
+                self.change_window_mode(id, action)
+            }
+        };
+        self.state.agent_spaces.touch(space);
+        if applied
+            && self
+                .state
+                .agent_spaces
+                .view
+                .as_ref()
+                .is_some_and(|view| view.space == space)
+        {
+            self.state.output_update = true;
+        }
+        let _ = self.flush();
+        Ok(applied)
     }
 
     pub fn set_agent_space_lifetime(

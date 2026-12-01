@@ -348,3 +348,101 @@ fn cli_executes_agent_clipboard_get_and_set_with_text_and_stdin() {
         ]
     );
 }
+
+#[test]
+fn cli_executes_agent_resize_and_window_commands() {
+    let runtime = tempfile::tempdir().unwrap();
+    let endpoint = Endpoint::bind(Some(runtime.path()), None).unwrap();
+    let path = endpoint.path().to_owned();
+    let (ready, receive) = mpsc::channel();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = seen.clone();
+    let worker = thread::spawn(move || {
+        let mut loop_ = EventLoop::<()>::try_new().unwrap();
+        let signal = loop_.get_signal();
+        let (stop, source) = make_ping().unwrap();
+        loop_
+            .handle()
+            .insert_source(source, move |_, _, _| signal.stop())
+            .unwrap();
+        loop_
+            .handle()
+            .insert_source(Source::new(endpoint).unwrap(), move |incoming, _, _| {
+                recorded.lock().unwrap().push((
+                    incoming.request.method,
+                    serde_json::Value::Object(incoming.request.params),
+                ));
+                incoming.responder.respond(Ok(json!({ "ok": true })))
+            })
+            .unwrap();
+        ready.send(stop).unwrap();
+        loop_.run(None, &mut (), |_| {}).unwrap();
+    });
+    let stop = receive.recv().unwrap();
+
+    for args in [
+        vec![
+            "agent", "resize", "--space", "s2", "--width", "1920", "--height", "1080", "--scale",
+            "1.5",
+        ],
+        vec!["agent", "window", "close", "--space", "s2", "--window", "w3"],
+        vec![
+            "agent", "window", "move", "--space", "s2", "--window", "w3", "--x", "-10", "--y",
+            "20",
+        ],
+        vec![
+            "agent", "window", "resize", "--space", "s2", "--window", "w3", "--width", "800",
+            "--height", "600",
+        ],
+        vec![
+            "agent", "window", "mode", "--space", "s2", "--window", "w3", "--mode", "maximized",
+        ],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_afar-ctl"))
+            .arg("--socket")
+            .arg(&path)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    stop.ping();
+    worker.join().unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            (
+                "agent.resize".into(),
+                json!({ "space": "s2", "width": 1920, "height": 1080, "scale": 1.5 })
+            ),
+            (
+                "agent.window".into(),
+                json!({ "space": "s2", "window": "w3", "action": "close" })
+            ),
+            (
+                "agent.window".into(),
+                json!({ "space": "s2", "window": "w3", "action": "move", "x": -10, "y": 20 })
+            ),
+            (
+                "agent.window".into(),
+                json!({
+                    "space": "s2",
+                    "window": "w3",
+                    "action": "resize",
+                    "width": 800,
+                    "height": 600
+                })
+            ),
+            (
+                "agent.window".into(),
+                json!({ "space": "s2", "window": "w3", "action": "set_mode", "mode": "maximized" })
+            ),
+        ]
+    );
+}

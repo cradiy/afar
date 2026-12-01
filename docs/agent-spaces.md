@@ -189,7 +189,7 @@ protocol (`protocol: 1` advertised by `hello`).
 - Top-level `afar-control` v1 methods added for Agent Spaces:
   `agent.create`, `agent.list`, `agent.state`, `agent.destroy`, `agent.spawn`,
   `agent.input`, `agent.screenshot`, `agent.clipboard.get`, `agent.clipboard.set`,
-  `agent.view`.
+  `agent.window`, `agent.resize`, `agent.view`.
 - `hello.actions` advertises interactive workspace actions under
   `command.execute`: `space.switch`, `space.step`, and `window.move_to_space`.
 - `state.get` includes:
@@ -367,7 +367,22 @@ Clipboard operations target only the dedicated `wl_seat` of the given Agent Spac
   - When no selection exists or no offered MIME matches, returns `"mime": null` and `"text": null` along with `available_mimes`.
   - Client selections exceeding `262144` bytes return `resource_limit`; non-UTF-8 payloads return `unsupported_operation`.
 
-### 6.6 View Control (`agent.view`)
+### 6.6 Window Control & Output Resize (`agent.window` / `agent.resize`)
+
+- **`agent.window`**:
+  - Request params:
+    - `{ "space": "<handle>", "window": "<window_handle>", "action": "close" }`
+    - `{ "space": "<handle>", "window": "<window_handle>", "action": "move", "x": <i32>, "y": <i32> }`
+    - `{ "space": "<handle>", "window": "<window_handle>", "action": "resize", "width": <1..=7680>, "height": <1..=7680> }`
+    - `{ "space": "<handle>", "window": "<window_handle>", "action": "set_mode", "mode": "normal"|"maximized"|"fullscreen" }`
+  - Target `window` must be currently mapped inside `space` (`not_found` otherwise). Rejected with `takeover_active` during exclusive takeover. `move`/`resize` require `normal` window mode (`unsupported_operation` otherwise).
+  - Result: `{ "space": "<handle>", "window": "<window_handle>", "applied": <bool> }`.
+- **`agent.resize`**:
+  - Request params: `{ "space": "<handle>", "width": <64..=7680>, "height": <64..=7680>, "scale"?: <0.5..=4.0> }`.
+  - Updates the Agent Space virtual `wl_output` resolution and scale, refreshes surface scale preferences, and reconfigures maximized/fullscreen windows in `space` to match the new output bounds.
+  - Result: updated `<agent_space_record>`.
+
+### 6.7 View Control (`agent.view`)
 
 Request params:
 
@@ -394,7 +409,7 @@ Result:
 }
 ```
 
-### 6.7 Error Codes
+### 6.8 Error Codes
 
 Agent Space handlers report structured `afar-control` error codes:
 
@@ -435,6 +450,8 @@ Agent Space handlers report structured `afar-control` error codes:
 - `afar-ctl agent focus --space <HANDLE> [--window <WINDOW_HANDLE>]`
 - `afar-ctl agent clipboard get --space <HANDLE> [--mime <MIME>]`
 - `afar-ctl agent clipboard set --space <HANDLE> (--text <STRING> | --stdin) [--mime <MIME>]`
+- `afar-ctl agent window close|move|resize|mode --space <HANDLE> --window <WINDOW_HANDLE> ...`
+- `afar-ctl agent resize --space <HANDLE> --width <WIDTH> --height <HEIGHT> [--scale <SCALE>]`
 - `afar-ctl agent preview --space <HANDLE>`
 - `afar-ctl agent observe --space <HANDLE>`
 - `afar-ctl agent takeover --space <HANDLE> [--shared]`

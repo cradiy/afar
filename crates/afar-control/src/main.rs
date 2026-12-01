@@ -112,6 +112,44 @@ enum AgentClipboardCommand {
 }
 
 #[derive(Subcommand)]
+enum AgentWindowCommand {
+    Close {
+        #[arg(long)]
+        space: String,
+        #[arg(long)]
+        window: String,
+    },
+    Move {
+        #[arg(long)]
+        space: String,
+        #[arg(long)]
+        window: String,
+        #[arg(long, allow_hyphen_values = true)]
+        x: i32,
+        #[arg(long, allow_hyphen_values = true)]
+        y: i32,
+    },
+    Resize {
+        #[arg(long)]
+        space: String,
+        #[arg(long)]
+        window: String,
+        #[arg(long)]
+        width: i32,
+        #[arg(long)]
+        height: i32,
+    },
+    Mode {
+        #[arg(long)]
+        space: String,
+        #[arg(long)]
+        window: String,
+        #[arg(long, value_enum)]
+        mode: afar_control::Mode,
+    },
+}
+
+#[derive(Subcommand)]
 enum AgentCommand {
     Create {
         #[arg(long)]
@@ -211,6 +249,20 @@ enum AgentCommand {
     Clipboard {
         #[command(subcommand)]
         operation: AgentClipboardCommand,
+    },
+    Resize {
+        #[arg(long)]
+        space: String,
+        #[arg(long)]
+        width: i32,
+        #[arg(long)]
+        height: i32,
+        #[arg(long)]
+        scale: Option<f64>,
+    },
+    Window {
+        #[command(subcommand)]
+        operation: AgentWindowCommand,
     },
     Preview {
         #[arg(long)]
@@ -585,6 +637,74 @@ fn run_agent(
                 }
                 client.call("agent.clipboard.set", serde_json::Value::Object(params))?
             }
+        },
+        AgentCommand::Resize {
+            space,
+            width,
+            height,
+            scale,
+        } => {
+            let mut params = serde_json::Map::new();
+            params.insert("space".into(), afar_control::json!(space));
+            params.insert("width".into(), afar_control::json!(width));
+            params.insert("height".into(), afar_control::json!(height));
+            if let Some(scale) = scale {
+                params.insert("scale".into(), afar_control::json!(scale));
+            }
+            client.call("agent.resize", serde_json::Value::Object(params))?
+        }
+        AgentCommand::Window { operation } => match operation {
+            AgentWindowCommand::Close { space, window } => client.call(
+                "agent.window",
+                afar_control::json!({
+                    "space": space,
+                    "window": window,
+                    "action": "close",
+                }),
+            )?,
+            AgentWindowCommand::Move {
+                space,
+                window,
+                x,
+                y,
+            } => client.call(
+                "agent.window",
+                afar_control::json!({
+                    "space": space,
+                    "window": window,
+                    "action": "move",
+                    "x": x,
+                    "y": y,
+                }),
+            )?,
+            AgentWindowCommand::Resize {
+                space,
+                window,
+                width,
+                height,
+            } => client.call(
+                "agent.window",
+                afar_control::json!({
+                    "space": space,
+                    "window": window,
+                    "action": "resize",
+                    "width": width,
+                    "height": height,
+                }),
+            )?,
+            AgentWindowCommand::Mode {
+                space,
+                window,
+                mode,
+            } => client.call(
+                "agent.window",
+                afar_control::json!({
+                    "space": space,
+                    "window": window,
+                    "action": "set_mode",
+                    "mode": mode,
+                }),
+            )?,
         },
         AgentCommand::Preview { space } => client.call(
             "agent.view",

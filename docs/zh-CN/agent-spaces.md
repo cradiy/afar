@@ -122,7 +122,7 @@ Agent Space 控制接口集成于既有按行分隔 JSON 的 `afar-control` 协�
 ### 6.1 能力发现与状态扩展
 
 - 顶层 `afar-control` v1 控制方法新增：
-  `agent.create`、`agent.list`、`agent.state`、`agent.destroy`、`agent.spawn`、`agent.input`、`agent.screenshot`、`agent.clipboard.get`、`agent.clipboard.set`、`agent.view`。
+  `agent.create`、`agent.list`、`agent.state`、`agent.destroy`、`agent.spawn`、`agent.input`、`agent.screenshot`、`agent.clipboard.get`、`agent.clipboard.set`、`agent.window`、`agent.resize`、`agent.view`。
 - `hello.actions` 中面向 `command.execute` 的交互工作空间动作包括：
   `space.switch`、`space.step` 与 `window.move_to_space`。
 - `state.get` 返回对象新增字段：
@@ -261,7 +261,22 @@ Agent Space 控制接口集成于既有按行分隔 JSON 的 `afar-control` 协�
   - 无选区或无匹配 MIME 时返回 `"mime": null`、`"text": null` 及当前 `available_mimes`。
   - 若客户端选区超过 `262144` 字节返回 `resource_limit`；非 UTF-8 内容返回 `unsupported_operation`。
 
-### 6.6 视图控制（`agent.view`）
+### 6.6 窗口控制与虚拟屏调整（`agent.window` / `agent.resize`）
+
+- **`agent.window`**：
+  - 请求参数：
+    - `{ "space": "<handle>", "window": "<window_handle>", "action": "close" }`
+    - `{ "space": "<handle>", "window": "<window_handle>", "action": "move", "x": <i32>, "y": <i32> }`
+    - `{ "space": "<handle>", "window": "<window_handle>", "action": "resize", "width": <1..=7680>, "height": <1..=7680> }`
+    - `{ "space": "<handle>", "window": "<window_handle>", "action": "set_mode", "mode": "normal"|"maximized"|"fullscreen" }`
+  - 目标 `window` 必须是当前已映射在 `space` 内的窗口（否则返回 `not_found`）。人类独占 `takeover` 期间返回 `takeover_active`；`move` 与 `resize` 仅支持 `normal` 模式窗口（否则返回 `unsupported_operation`）。
+  - 返回结果：`{ "space": "<handle>", "window": "<window_handle>", "applied": <bool> }`。
+- **`agent.resize`**：
+  - 请求参数：`{ "space": "<handle>", "width": <64..=7680>, "height": <64..=7680>, "scale"?: <0.5..=4.0> }`。
+  - 更新目标 Agent Space 虚拟 `wl_output` 的分辨率与缩放系数，刷新表面缩放偏好，并将该空间内已最大化或全屏的窗口重配到新的虚拟屏幕边界。
+  - 返回结果：更新后的 `<agent_space_record>`。
+
+### 6.7 视图控制（`agent.view`）
 
 请求参数：
 
@@ -288,7 +303,7 @@ Agent Space 控制接口集成于既有按行分隔 JSON 的 `afar-control` 协�
 }
 ```
 
-### 6.7 错误码
+### 6.8 错误码
 
 - `invalid_params`：参数格式错误、尺寸/缩放越界、未知字段、`key_combo` 键名无效或重复、`pointer_scroll` 坐标未成对或增量为零。
 - `not_found`：未知或非 Agent 空间句柄，或窗口未在该空间映射。
@@ -321,6 +336,8 @@ Agent Space 控制接口集成于既有按行分隔 JSON 的 `afar-control` 协�
 - `afar-ctl agent focus --space <HANDLE> [--window <WINDOW_HANDLE>]`
 - `afar-ctl agent clipboard get --space <HANDLE> [--mime <MIME>]`
 - `afar-ctl agent clipboard set --space <HANDLE> (--text <STRING> | --stdin) [--mime <MIME>]`
+- `afar-ctl agent window close|move|resize|mode --space <HANDLE> --window <WINDOW_HANDLE> ...`
+- `afar-ctl agent resize --space <HANDLE> --width <WIDTH> --height <HEIGHT> [--scale <SCALE>]`
 - `afar-ctl agent preview --space <HANDLE>`
 - `afar-ctl agent observe --space <HANDLE>`
 - `afar-ctl agent takeover --space <HANDLE> [--shared]`
