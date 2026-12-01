@@ -224,6 +224,9 @@ impl WaylandServer {
                 return Err(error);
             }
         };
+        let scale = self.state.desired_xwayland_scale();
+        compositor_state(&client).set_client_scale(scale);
+        self.state.xwayland_client = Some(client.clone());
         let client_id = client.id();
         let setup = (|| -> io::Result<Session> {
             let poll = epoll::create(epoll::CreateFlags::CLOEXEC)?;
@@ -276,6 +279,7 @@ impl WaylandServer {
         match setup {
             Ok(session) => self.xwayland.session = Some(session),
             Err(error) => {
+                self.state.xwayland_client = None;
                 self.disconnected_clients.lock().unwrap().push(client_id);
                 self.retire_disconnected_clients()?;
                 self.remove_xwayland_shell();
@@ -415,6 +419,7 @@ impl WaylandServer {
                 for surface in surfaces {
                     self.state.remove_window(&surface);
                 }
+                self.state.xwayland_client = None;
                 self.state.xwm.take();
                 self.state.clear_x11_selection(
                     None,

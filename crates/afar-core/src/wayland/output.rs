@@ -981,6 +981,7 @@ impl State {
         self.arrange_layers();
         self.configure_lock_surface();
         self.refresh_output_preferences();
+        self.sync_xwayland_scale();
         self.reconfigure_window_modes();
         self.refresh_all_popups();
         self.refresh_input_popup();

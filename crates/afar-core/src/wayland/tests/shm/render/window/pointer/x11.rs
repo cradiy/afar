@@ -119,7 +119,7 @@ fn installed_x11_pointer_cursor_grabs_and_retirement_share_native_routing() {
             ids.push(id);
         }
         let bitmap = conn.generate_id().unwrap();
-        conn.create_pixmap(1, bitmap, root, 4, 3).unwrap();
+        conn.create_pixmap(1, bitmap, root, 6, 6).unwrap();
         let gc = conn.generate_id().unwrap();
         conn.create_gc(gc, bitmap, &CreateGCAux::new().foreground(1))
             .unwrap();
@@ -129,13 +129,13 @@ fn installed_x11_pointer_cursor_grabs_and_retirement_share_native_routing() {
             &[XRectangle {
                 x: 0,
                 y: 0,
-                width: 4,
-                height: 3,
+                width: 6,
+                height: 6,
             }],
         )
         .unwrap();
         let mut cursor = conn.generate_id().unwrap();
-        conn.create_cursor(cursor, bitmap, bitmap, 65535, 0, 0, 0, 0, 0, 1, 2)
+        conn.create_cursor(cursor, bitmap, bitmap, 65535, 0, 0, 0, 0, 0, 1, 3)
             .unwrap();
         for id in &ids {
             conn.change_window_attributes(*id, &ChangeWindowAttributesAux::new().cursor(cursor))
@@ -148,7 +148,7 @@ fn installed_x11_pointer_cursor_grabs_and_retirement_share_native_routing() {
                 match command {
                     Command::Color => {
                         let next = conn.generate_id().unwrap();
-                        conn.create_cursor(next, bitmap, bitmap, 0, 65535, 0, 0, 0, 0, 2, 1)
+                        conn.create_cursor(next, bitmap, bitmap, 0, 65535, 0, 0, 0, 0, 3, 1)
                             .unwrap();
                         for id in &ids {
                             conn.change_window_attributes(
@@ -239,7 +239,7 @@ fn installed_x11_pointer_cursor_grabs_and_retirement_share_native_routing() {
     // X server's placement before asserting the first enter's root coordinates.
     until(&mut loop_, &source, |_| {
         let log = events.lock().unwrap();
-        [(xids[0], 12, 24), (xids[1], 70, 24)]
+        [(xids[0], 18, 36), (xids[1], 105, 36)]
             .iter()
             .all(|(window, x, y)| {
                 log.iter().any(|event| {
@@ -256,7 +256,7 @@ fn installed_x11_pointer_cursor_grabs_and_retirement_share_native_routing() {
     }
     until(&mut loop_, &source, |_| {
         events.lock().unwrap().iter().any(|event|
-        matches!(event, XEvent::EnterNotify(e) if e.event == xids[0] && (e.event_x,e.event_y)==(10,10) && (e.root_x,e.root_y)==(22,34)))
+        matches!(event, XEvent::EnterNotify(e) if e.event == xids[0] && (e.event_x,e.event_y)==(16,15) && (e.root_x,e.root_y)==(34,51)))
     });
     native.sync_with(|| {
         loop_
@@ -326,7 +326,7 @@ fn installed_x11_pointer_cursor_grabs_and_retirement_share_native_routing() {
     }
     until(&mut loop_, &source, |_| {
         let log = events.lock().unwrap();
-        log.iter().any(|event| matches!(event, XEvent::ButtonRelease(e) if e.event==xids[0] && e.detail==1 && e.event_x==68))
+        log.iter().any(|event| matches!(event, XEvent::ButtonRelease(e) if e.event==xids[0] && e.detail==1 && e.event_x==102))
             && log.iter().any(|event| matches!(event, XEvent::ButtonRelease(e) if e.event==xids[1] && e.detail==5))
     });
     let delivered: Vec<_> = events

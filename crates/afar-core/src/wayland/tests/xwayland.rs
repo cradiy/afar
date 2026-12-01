@@ -2169,3 +2169,324 @@ fn installed_xwayland_clipboard_and_primary_selection_bridge_and_respect_focus_a
     assert!(data.selection_seen > seen_clip_before_exit && data.selection.is_none());
     assert!(prim.selection_seen > seen_prim_before_exit && prim.selection.is_none());
 }
+
+#[test]
+#[ignore = "requires AFAR_XWAYLAND_EXECUTABLE; run with --test-threads=1"]
+fn installed_xwayland_hidpi_scaling_sets_client_scale_xsettings_and_updates_dynamically() {
+    use smithay::reexports::x11rb::{
+        protocol::xproto::{
+            Atom, AtomEnum, CreateWindowAux, EventMask, PropMode, WindowClass,
+        },
+        wrapper::ConnectionExt as _,
+    };
+    use std::collections::BTreeMap;
+
+    fn parse_xsettings_integers(data: &[u8]) -> BTreeMap<String, i32> {
+        let mut out = BTreeMap::new();
+        if data.len() < 12 {
+            return out;
+        }
+        let le = data[0] == 0;
+        let read_u16 = |b: &[u8]| {
+            let arr: [u8; 2] = b.try_into().unwrap();
+            if le { u16::from_le_bytes(arr) } else { u16::from_be_bytes(arr) }
+        };
+        let read_i32 = |b: &[u8]| {
+            let arr: [u8; 4] = b.try_into().unwrap();
+            if le { i32::from_le_bytes(arr) } else { i32::from_be_bytes(arr) }
+        };
+        let count = read_i32(&data[8..12]).max(0) as usize;
+        let mut off = 12usize;
+        for _ in 0..count {
+            if off + 4 > data.len() {
+                break;
+            }
+            let ty = data[off];
+            let name_len = read_u16(&data[off + 2..off + 4]) as usize;
+            off += 4;
+            let pad = (4 - (name_len % 4)) % 4;
+            if off + name_len + pad + 4 > data.len() {
+                break;
+            }
+            let name = String::from_utf8(data[off..off + name_len].to_vec()).unwrap();
+            off += name_len + pad + 4;
+            if ty == 0 && off + 4 <= data.len() {
+                out.insert(name, read_i32(&data[off..off + 4]));
+                off += 4;
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    enum Cmd {
+        ConfigureAndRead,
+        ReadAfterScale,
+        Stop,
+    }
+    enum Reply {
+        Initial {
+            screen_size: (u16, u16),
+            xsettings: BTreeMap<String, i32>,
+            window: u32,
+        },
+        Geometry {
+            width: u16,
+            height: u16,
+        },
+        AfterScale {
+            xsettings: BTreeMap<String, i32>,
+            width: u16,
+            height: u16,
+        },
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = WaylandServer::new().unwrap();
+    let initial_cfg = OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
+        refresh_millihertz: 60_000,
+        size: (640, 480).into(),
+        scale: 2.0,
+        location: (0, 0).into(),
+    };
+    server.publish_output(OutputDescription::nested(), initial_cfg);
+    let output_id = server.output_identity().unwrap();
+    server
+        .start_xwayland(options(
+            &PathBuf::from(std::env::var_os("AFAR_XWAYLAND_EXECUTABLE").unwrap()),
+            directory.path(),
+            Duration::from_secs(5),
+        ))
+        .unwrap();
+    let (mut loop_, source) = attach(server);
+    let (display, authority) = match next_event(&mut loop_, &source, &mut Vec::new()) {
+        XWaylandEvent::Ready {
+            display,
+            xauthority,
+        } => (display, xauthority),
+        event => panic!("not ready: {event:?}"),
+    };
+    let authentication = cookie(&authority);
+
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let socket = UnixStream::connect(format!(
+            "/tmp/.X11-unix/X{}",
+            display.trim_start_matches(':')
+        ))
+        .unwrap();
+        let stream = DefaultStream::from_unix_stream(socket).unwrap().0;
+        let conn = RustConnection::connect_to_stream_with_auth_info(
+            stream,
+            0,
+            b"MIT-MAGIC-COOKIE-1".to_vec(),
+            authentication,
+        )
+        .unwrap();
+        let screen = &conn.setup().roots[0];
+        let screen_size = (screen.width_in_pixels, screen.height_in_pixels);
+        let intern = |name: &[u8]| conn.intern_atom(false, name).unwrap().reply().unwrap().atom;
+        let sel_atom: Atom = intern(b"_XSETTINGS_S0");
+        let prop_atom: Atom = intern(b"_XSETTINGS_SETTINGS");
+
+        let read_xsettings = || -> BTreeMap<String, i32> {
+            let owner = conn
+                .get_selection_owner(sel_atom)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .owner;
+            if owner == smithay::reexports::x11rb::NONE {
+                return BTreeMap::new();
+            }
+            let prop = conn
+                .get_property(false, owner, prop_atom, prop_atom, 0, 4096)
+                .unwrap()
+                .reply()
+                .unwrap();
+            parse_xsettings_integers(&prop.value)
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let xsettings = loop {
+            let map = read_xsettings();
+            if map.contains_key("Xft/DPI") {
+                break map;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for initial XSETTINGS");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+
+        let window = conn.generate_id().unwrap();
+        conn.create_window(
+            screen.root_depth,
+            window,
+            screen.root,
+            0,
+            0,
+            200,
+            100,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new()
+                .background_pixel(0x336699)
+                .event_mask(EventMask::STRUCTURE_NOTIFY),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        conn.change_property8(
+            PropMode::REPLACE,
+            window,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"hidpi\0AfarHiDpi\0",
+        )
+        .unwrap();
+        conn.map_window(window).unwrap();
+        conn.clear_area(false, window, 0, 0, 0, 0).unwrap();
+        conn.flush().unwrap();
+
+        reply_tx
+            .send(Reply::Initial {
+                screen_size,
+                xsettings,
+                window,
+            })
+            .unwrap();
+
+        loop {
+            match cmd_rx.recv() {
+                Ok(Cmd::ConfigureAndRead) => {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let (width, height) = loop {
+                        let geom = conn.get_geometry(window).unwrap().reply().unwrap();
+                        if geom.width == 240 && geom.height == 160 {
+                            break (geom.width, geom.height);
+                        }
+                        assert!(
+                            Instant::now() < deadline,
+                            "expected configure to scale 120x80 -> 240x160, got {}x{}",
+                            geom.width,
+                            geom.height
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    };
+                    reply_tx.send(Reply::Geometry { width, height }).unwrap();
+                }
+                Ok(Cmd::ReadAfterScale) => {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let (xsettings, width, height) = loop {
+                        let map = read_xsettings();
+                        let geom = conn.get_geometry(window).unwrap().reply().unwrap();
+                        if map.get("Xft/DPI") == Some(&147456)
+                            && geom.width == 180
+                            && geom.height == 120
+                        {
+                            break (map, geom.width, geom.height);
+                        }
+                        assert!(
+                            Instant::now() < deadline,
+                            "expected 1.5x XSETTINGS (147456) and 180x120 geom, got {map:?} and {}x{}",
+                            geom.width,
+                            geom.height
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    };
+                    reply_tx
+                        .send(Reply::AfterScale {
+                            xsettings,
+                            width,
+                            height,
+                        })
+                        .unwrap();
+                }
+                Ok(Cmd::Stop) | Err(_) => break,
+            }
+        }
+    });
+
+    let wait_reply = |loop_: &mut EventLoop<Vec<WaylandEvent>>| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(reply) = reply_rx.try_recv() {
+                return reply;
+            }
+            assert!(Instant::now() < deadline, "XWayland HiDPI worker timed out");
+            loop_
+                .dispatch(Duration::from_millis(5), &mut Vec::new())
+                .unwrap();
+        }
+    };
+
+    let Reply::Initial {
+        screen_size,
+        xsettings,
+        window: xid,
+    } = wait_reply(&mut loop_)
+    else {
+        panic!("expected initial reply");
+    };
+    assert_eq!(screen_size, (640, 480));
+    assert_eq!(xsettings.get("Xft/DPI"), Some(&196608));
+    assert_eq!(xsettings.get("Gdk/WindowScalingFactor"), Some(&2));
+    assert_eq!(xsettings.get("Gdk/UnscaledDPI"), Some(&98304));
+
+    until(&mut loop_, &source, |server| {
+        server
+            .windows()
+            .any(|window| window.x11_window_id() == Some(xid) && window.is_mapped())
+    });
+    let x11_id = {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        let win = server
+            .windows()
+            .find(|window| window.x11_window_id() == Some(xid))
+            .unwrap();
+        assert_eq!(win.geometry().unwrap().size, (100, 50).into());
+        let id = win.id().clone();
+        assert!(server.place_window(&id, (10, 20).into()));
+        assert!(server.configure_window(&id, (120, 80).into()).is_none());
+        id
+    };
+
+    cmd_tx.send(Cmd::ConfigureAndRead).unwrap();
+    let Reply::Geometry { width, height } = wait_reply(&mut loop_) else {
+        panic!("expected geometry reply");
+    };
+    assert_eq!((width, height), (240, 160));
+
+    assert!(source.as_source_mut().server_mut().configure_output(
+        &output_id,
+        OutputConfiguration {
+            scale: 1.5,
+            ..initial_cfg
+        },
+    ));
+    let _ = x11_id;
+
+    cmd_tx.send(Cmd::ReadAfterScale).unwrap();
+    let Reply::AfterScale {
+        xsettings: updated_xsettings,
+        width: scaled_w,
+        height: scaled_h,
+    } = wait_reply(&mut loop_)
+    else {
+        panic!("expected updated scale reply");
+    };
+    assert_eq!(updated_xsettings.get("Xft/DPI"), Some(&147456));
+    assert_eq!(updated_xsettings.get("Gdk/WindowScalingFactor"), Some(&1));
+    assert_eq!(updated_xsettings.get("Gdk/UnscaledDPI"), Some(&147456));
+    assert_eq!((scaled_w, scaled_h), (180, 120));
+
+    cmd_tx.send(Cmd::Stop).unwrap();
+    worker.join().unwrap();
+    assert!(source.as_source_mut().server_mut().stop_xwayland().unwrap());
+    let exited = next_event(&mut loop_, &source, &mut Vec::new());
+    assert!(matches!(exited, XWaylandEvent::Exited { .. }));
+}

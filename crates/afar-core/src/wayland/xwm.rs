@@ -83,6 +83,7 @@ impl Runtime {
                 .map_err(|error| io::Error::other(error.to_string()))?;
             state.xwm = Some(wm);
             state.sync_compositor_selection_to_xwm();
+            state.sync_xwayland_xsettings();
             return Ok(true);
         }
         Ok(false)
@@ -101,7 +102,73 @@ struct X11Identity {
     parent: RefCell<Option<Weak<()>>>,
 }
 
+pub(super) fn xwayland_xsettings_dpi(scale: f64) -> (i32, i32, i32) {
+    let scale = scale.max(1.0);
+    let int_scale = scale.floor().max(1.0) as i32;
+    let xft_dpi = (scale * 96.0 * 1024.0).round() as i32;
+    let gdk_unscaled_dpi = ((scale / f64::from(int_scale)) * 96.0 * 1024.0).round() as i32;
+    (xft_dpi, int_scale, gdk_unscaled_dpi)
+}
+
 impl State {
+    pub(super) fn desired_xwayland_scale(&self) -> f64 {
+        self.outputs
+            .iter()
+            .map(|output| output.configuration.scale)
+            .fold(1.0_f64, f64::max)
+            .max(1.0)
+    }
+
+    pub(super) fn sync_xwayland_xsettings(&mut self) {
+        let scale = self.desired_xwayland_scale();
+        let (xft_dpi, int_scale, gdk_unscaled_dpi) = xwayland_xsettings_dpi(scale);
+        let Some(xwm) = self.xwm.as_mut() else {
+            return;
+        };
+        use smithay::xwayland::xwm::settings::Value;
+        if let Err(error) = xwm.set_xsettings(
+            [
+                ("Xft/DPI".to_owned(), Value::Integer(xft_dpi)),
+                (
+                    "Gdk/WindowScalingFactor".to_owned(),
+                    Value::Integer(int_scale),
+                ),
+                (
+                    "Gdk/UnscaledDPI".to_owned(),
+                    Value::Integer(gdk_unscaled_dpi),
+                ),
+            ]
+            .into_iter(),
+        ) {
+            log::warn!("Failed to update XWayland XSETTINGS: {error}");
+        }
+    }
+
+    pub(super) fn sync_xwayland_scale(&mut self) {
+        let Some(client) = self.xwayland_client.as_ref() else {
+            return;
+        };
+        let new_scale = self.desired_xwayland_scale();
+        let state = super::xwayland::compositor_state(client);
+        if (state.client_scale() - new_scale).abs() <= f64::EPSILON {
+            return;
+        }
+        state.set_client_scale(new_scale);
+        for output in self.outputs.iter() {
+            output.output.change_current_state(None, None, None, None);
+        }
+        self.sync_xwayland_xsettings();
+        let x11_ids: Vec<_> = self
+            .windows
+            .values()
+            .filter(|window| window.x11().is_some() && window.mapped && window.location.is_some())
+            .map(|window| window.id.clone())
+            .collect();
+        for id in x11_ids {
+            self.placed_x11(&id);
+        }
+    }
+
     pub(super) fn xwm_result<T, E: std::fmt::Display>(
         &mut self,
         result: Result<T, E>,
