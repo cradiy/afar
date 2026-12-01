@@ -725,8 +725,9 @@ impl XdgShellHandler for State {
             .client()
             .and_then(|client| super::ClientState::space(&client))
             .filter(|&space| self.spaces.is_agent(space));
+        let surface_id = native.wl_surface().id();
         let id = WindowId {
-            surface: native.wl_surface().id(),
+            surface: surface_id.clone(),
             role: WindowRole::Native(native.xdg_toplevel().id()),
         };
         self.windows.insert(
@@ -762,6 +763,9 @@ impl XdgShellHandler for State {
                 pending_always_on_top: false,
             },
         );
+        if self.kde_surface_decorations.contains_key(&surface_id) {
+            self.refresh_window_decoration(&surface_id, false);
+        }
     }
 
     fn toplevel_destroyed(&mut self, native: ToplevelSurface) {

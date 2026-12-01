@@ -3,8 +3,46 @@ use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
     zxdg_toplevel_decoration_v1::{self, Mode},
 };
+use wayland_protocols_misc::server_decoration::client::{
+    org_kde_kwin_server_decoration::{self, Mode as KdeMode, OrgKdeKwinServerDecoration},
+    org_kde_kwin_server_decoration_manager::{
+        self, Mode as KdeDefaultMode, OrgKdeKwinServerDecorationManager,
+    },
+};
 
 delegate_noop!(Probe: ZxdgDecorationManagerV1);
+
+impl Dispatch<OrgKdeKwinServerDecorationManager, ()> for Probe {
+    fn event(
+        state: &mut Self,
+        _: &OrgKdeKwinServerDecorationManager,
+        event: org_kde_kwin_server_decoration_manager::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let org_kde_kwin_server_decoration_manager::Event::DefaultMode { mode } = event {
+            state
+                .kde_default_modes
+                .push(mode.into_result().unwrap());
+        }
+    }
+}
+
+impl Dispatch<OrgKdeKwinServerDecoration, Arc<Mutex<Vec<KdeMode>>>> for Probe {
+    fn event(
+        _: &mut Self,
+        _: &OrgKdeKwinServerDecoration,
+        event: org_kde_kwin_server_decoration::Event,
+        modes: &Arc<Mutex<Vec<KdeMode>>>,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let org_kde_kwin_server_decoration::Event::Mode { mode } = event {
+            modes.lock().unwrap().push(mode.into_result().unwrap());
+        }
+    }
+}
 
 impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, Arc<Mutex<Vec<Mode>>>>
     for Probe
@@ -447,4 +485,196 @@ fn ssd_titlebar_renders_and_routes_drag_double_click_resize_and_buttons() {
     server.pointer_button(0x110, ButtonState::Released, InputTime::now());
     client.sync(&mut server);
     assert_eq!(native.events.lock().unwrap().closes, 1);
+}
+
+#[test]
+fn xdg_decoration_always_replies_with_configure_on_rejected_mode_requests_and_recreation() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut client = TestClient::connect(&mut server);
+    let native = Native::new(&client);
+    let modes = Arc::new(Mutex::new(Vec::new()));
+    let mut decoration = client
+        .probe
+        .decorations
+        .as_ref()
+        .unwrap()
+        .get_toplevel_decoration(&native.top, &client.queue.handle(), modes.clone());
+    let initial_serial = native.initial(&mut client, &mut server);
+    assert_eq!(*modes.lock().unwrap(), [Mode::ServerSide]);
+    let buffer = client.buffer(4, 2, wl_shm::Format::Argb8888);
+    native.xdg.ack_configure(initial_serial);
+    buffer.attach(&native.surface);
+    native.surface.commit();
+    client.sync(&mut server);
+
+    // Rejected ClientSide request in tiled mode must still reply with ServerSide + xdg configure.
+    let before = native.events.lock().unwrap().serials.len();
+    decoration.set_mode(Mode::ClientSide);
+    client.sync(&mut server);
+    assert_eq!(*modes.lock().unwrap(), [Mode::ServerSide, Mode::ServerSide]);
+    assert!(native.events.lock().unwrap().serials.len() > before);
+
+    // Unsetting mode must likewise reply with a fresh ServerSide + xdg configure.
+    let before = native.events.lock().unwrap().serials.len();
+    decoration.unset_mode();
+    client.sync(&mut server);
+    assert_eq!(
+        *modes.lock().unwrap(),
+        [Mode::ServerSide, Mode::ServerSide, Mode::ServerSide]
+    );
+    assert!(native.events.lock().unwrap().serials.len() > before);
+
+    // Recreating the decoration object on an already-configured toplevel must reply immediately.
+    decoration.destroy();
+    client.sync(&mut server);
+    let recreate_modes = Arc::new(Mutex::new(Vec::new()));
+    let before = native.events.lock().unwrap().serials.len();
+    decoration = client
+        .probe
+        .decorations
+        .as_ref()
+        .unwrap()
+        .get_toplevel_decoration(&native.top, &client.queue.handle(), recreate_modes.clone());
+    client.sync(&mut server);
+    assert_eq!(*recreate_modes.lock().unwrap(), [Mode::ServerSide]);
+    assert!(native.events.lock().unwrap().serials.len() > before);
+
+    decoration.destroy();
+    native.destroy();
+    client.sync(&mut server);
+}
+
+#[test]
+fn kde_server_decoration_negotiates_across_layouts_overrides_and_prevents_loops() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut client = TestClient::connect(&mut server);
+    client.sync(&mut server);
+    assert_eq!(client.probe.kde_default_modes, [KdeDefaultMode::Server]);
+
+    // Pre-creating KDE decoration before get_toplevel initializes and syncs when toplevel arrives.
+    let early_surface = client
+        .probe
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&client.queue.handle(), ());
+    let early_modes = Arc::new(Mutex::new(Vec::new()));
+    let early_kde = client
+        .probe
+        .kde_decorations
+        .as_ref()
+        .unwrap()
+        .create(&early_surface, &client.queue.handle(), early_modes.clone());
+    client.sync(&mut server);
+    assert_eq!(*early_modes.lock().unwrap(), [KdeMode::Server]);
+    early_kde.release();
+    early_surface.destroy();
+    client.sync(&mut server);
+
+    // Tiled mode advertises Server, ignores ack echoes, rejects Client once without looping.
+    let native = Native::new(&client);
+    let modes = Arc::new(Mutex::new(Vec::new()));
+    let kde = client
+        .probe
+        .kde_decorations
+        .as_ref()
+        .unwrap()
+        .create(&native.surface, &client.queue.handle(), modes.clone());
+    let buffer = client.buffer(4, 2, wl_shm::Format::Argb8888);
+    native.map(&mut client, &mut server, &buffer);
+    let id = native.id(&server, &client);
+    assert_eq!(*modes.lock().unwrap(), [KdeMode::Server]);
+    assert_eq!(
+        server.window(&id).unwrap().effective_decoration(),
+        EffectiveDecoration::Borderless
+    );
+
+    // Acknowledging the server's chosen mode must not echo back.
+    kde.request_mode(KdeMode::Server);
+    client.sync(&mut server);
+    assert_eq!(*modes.lock().unwrap(), [KdeMode::Server]);
+
+    // Requesting Client while tiled emits one Server rejection and suppresses identical repeats.
+    kde.request_mode(KdeMode::Client);
+    client.sync(&mut server);
+    assert_eq!(*modes.lock().unwrap(), [KdeMode::Server, KdeMode::Server]);
+    kde.request_mode(KdeMode::Client);
+    client.sync(&mut server);
+    assert_eq!(*modes.lock().unwrap(), [KdeMode::Server, KdeMode::Server]);
+
+    // Switching to Floating honors the client's remembered Client request.
+    server.set_client_window_decorations(true);
+    client.sync(&mut server);
+    assert_eq!(
+        *modes.lock().unwrap(),
+        [KdeMode::Server, KdeMode::Server, KdeMode::Client]
+    );
+    assert_eq!(
+        server.window(&id).unwrap().effective_decoration(),
+        EffectiveDecoration::ClientSide
+    );
+
+    // Client can toggle None (borderless) and Server (Afar SSD) in Floating.
+    kde.request_mode(KdeMode::None);
+    client.sync(&mut server);
+    assert_eq!(
+        *modes.lock().unwrap(),
+        [
+            KdeMode::Server,
+            KdeMode::Server,
+            KdeMode::Client,
+            KdeMode::None
+        ]
+    );
+    assert_eq!(
+        server.window(&id).unwrap().effective_decoration(),
+        EffectiveDecoration::Borderless
+    );
+
+    kde.request_mode(KdeMode::Server);
+    client.sync(&mut server);
+    assert_eq!(
+        *modes.lock().unwrap(),
+        [
+            KdeMode::Server,
+            KdeMode::Server,
+            KdeMode::Client,
+            KdeMode::None,
+            KdeMode::Server
+        ]
+    );
+    assert_eq!(
+        server.window(&id).unwrap().effective_decoration(),
+        EffectiveDecoration::ServerSideTitlebar
+    );
+
+    // Per-app titlebar overrides drive KDE decoration mode as well.
+    native.top.set_app_id("demo.kde".into());
+    client.sync(&mut server);
+    server.set_titlebar_overrides(vec![crate::wayland::TitlebarRule {
+        app_id: Some("demo.*".to_string()),
+        title: None,
+        enabled: false,
+    }]);
+    client.sync(&mut server);
+    assert_eq!(modes.lock().unwrap().last(), Some(&KdeMode::Client));
+    assert_eq!(
+        server.window(&id).unwrap().effective_decoration(),
+        EffectiveDecoration::ClientSide
+    );
+
+    // New clients binding in Floating with titlebars disabled see DefaultMode::Client.
+    server.set_titlebar_overrides(Vec::new());
+    server.set_titlebars_enabled(false);
+    let mut floating_client = TestClient::connect(&mut server);
+    floating_client.sync(&mut server);
+    assert_eq!(
+        floating_client.probe.kde_default_modes,
+        [KdeDefaultMode::Client]
+    );
+
+    kde.release();
+    native.destroy();
+    client.sync(&mut server);
+    assert!(server.window(&id).is_none());
 }

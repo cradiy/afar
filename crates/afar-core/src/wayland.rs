@@ -344,6 +344,12 @@ impl WaylandServer {
             _decorations: smithay::wayland::shell::xdg::decoration::XdgDecorationState::new::<State>(
                 &display.handle(),
             ),
+            kde_decorations:
+                smithay::wayland::shell::kde::decoration::KdeDecorationState::new::<State>(
+                    &display.handle(),
+                    smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode::Server,
+                ),
+            kde_surface_decorations: HashMap::new(),
             xdg_shell: XdgShellState::new_with_capabilities::<State>(
                 &display.handle(),
                 [
@@ -741,6 +747,8 @@ struct State {
     closing: Vec<transition::Closing>,
     xdg_shell: XdgShellState,
     _decorations: smithay::wayland::shell::xdg::decoration::XdgDecorationState,
+    kde_decorations: smithay::wayland::shell::kde::decoration::KdeDecorationState,
+    kde_surface_decorations: HashMap<ObjectId, decoration::KdeSurfaceDecoration>,
     foreign_toplevels: foreign_toplevel::Toplevels,
     xdg_foreign: XdgForeignState,
     _dialogs: smithay::wayland::shell::xdg::dialog::XdgDialogState,
@@ -940,6 +948,7 @@ impl CompositorHandler for State {
         self.surfaces.remove(&surface.id());
         self.remove_layer(&surface.id());
         self.remove_window(&surface.id());
+        self.retire_kde_decoration(&surface.id());
         self.remove_x11_override_redirect(&surface.id());
         self.remove_popup(&surface.id(), false);
         self.retire_input_popup(surface);

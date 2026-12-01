@@ -76,6 +76,8 @@ struct Probe {
     xdg: Option<xdg_wm_base::XdgWmBase>,
     system_bell: Option<xdg_system_bell_v1::XdgSystemBellV1>,
     decorations: Option<wayland_protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
+    kde_decorations: Option<wayland_protocols_misc::server_decoration::client::org_kde_kwin_server_decoration_manager::OrgKdeKwinServerDecorationManager>,
+    kde_default_modes: Vec<wayland_protocols_misc::server_decoration::client::org_kde_kwin_server_decoration_manager::Mode>,
     dialogs: Option<xdg_wm_dialog_v1::XdgWmDialogV1>,
     xdg_exporter: Option<zxdg_exporter_v2::ZxdgExporterV2>,
     xdg_importer: Option<zxdg_importer_v2::ZxdgImporterV2>,
@@ -257,6 +259,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                 "zxdg_decoration_manager_v1" => {
                     assert_eq!(version, 1);
                     state.decorations = Some(registry.bind(name, 1, qh, ()));
+                }
+                "org_kde_kwin_server_decoration_manager" => {
+                    assert_eq!(version, 1);
+                    state.kde_decorations = Some(registry.bind(name, 1, qh, ()));
                 }
                 "xwayland_shell_v1" => state.xwayland_shell_seen = true,
                 "zwp_xwayland_keyboard_grab_manager_v1" => {
