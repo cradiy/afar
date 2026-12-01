@@ -280,20 +280,25 @@ Supported `event.type` variants:
 2. **`pointer_button`**:
    `{ "type": "pointer_button", "button": "left"|"right"|"middle"|<u32>, "state": "pressed"|"released" }`
 3. **`pointer_click`**:
-   `{ "type": "pointer_click", "x": <f64>, "y": <f64>, "button"?: "left"|"right"|"middle"|<u32> }`
-   Moves to `(x, y)`, focuses any mapped hit window on press, and emits press +
-   release for `button` (default `"left"`).
-4. **`pointer_scroll`**:
+   `{ "type": "pointer_click", "x": <f64>, "y": <f64>, "button"?: "left"|"right"|"middle"|<u32>, "count"?: <1..=3> }`
+   Moves to `(x, y)`, focuses any mapped hit window on press, and emits `count`
+   (default `1`) press + release pairs for `button` (default `"left"`).
+4. **`pointer_drag`**:
+   `{ "type": "pointer_drag", "from_x": <f64>, "from_y": <f64>, "to_x": <f64>, "to_y": <f64>, "button"?: "left"|"right"|"middle"|<u32>, "steps"?: <1..=64> }`
+   Moves to `(from_x, from_y)`, presses `button` (default `"left"`), emits
+   `steps` (default `8`) linearly interpolated motion events to `(to_x, to_y)`,
+   and releases `button`.
+5. **`pointer_scroll`**:
    `{ "type": "pointer_scroll", "x"?: <f64>, "y"?: <f64>, "dx"?: <f64>, "dy"?: <f64>, "source"?: "wheel"|"finger"|"continuous" }`
    - `x` and `y` must either both be present (finite `f64`) or both be omitted.
    - `dx` and `dy` default to `0.0` (must be finite); at least one must be
      non-zero.
    - `source` defaults to `"wheel"`. When `"wheel"`, discrete `v120` values are
      computed as `(delta * 8.0).round()` alongside continuous axis values.
-5. **`key`**:
+6. **`key`**:
    `{ "type": "key", "keycode": <u32>, "state": "pressed"|"released" }`
    `keycode` is a Linux evdev keycode (`xkb = evdev + 8`).
-6. **`key_combo`**:
+7. **`key_combo`**:
    `{ "type": "key_combo", "keys": [<key_name>, ...] }`
    - `keys`: `1..=8` unique key names (case-insensitive) or `"evdev:<u32>"`.
    - Supported named keys include modifiers (`ctrl`/`lctrl`/`rctrl`,
@@ -307,7 +312,7 @@ Supported `event.type` variants:
      `semicolon`, `apostrophe`, `grave`, `backslash`, `comma`, `period`,
      `slash`).
    - Presses keys in array order and releases them in reverse order.
-7. **`text`**:
+8. **`text`**:
    `{ "type": "text", "text": "<utf8>" }`
    - `text`: `1..=4096` UTF-8 bytes without NUL (`\0`).
    - Requires a live focused window on the Agent Space (`no_focused_window` if
@@ -321,7 +326,7 @@ Supported `event.type` variants:
        cannot map to US-QWERTY without active `zwp_text_input_v3`, the request
        fails with `unsupported_operation` before emitting any partial
        keystrokes.
-8. **`focus_window`**:
+9. **`focus_window`**:
    `{ "type": "focus_window", "window": <handle|null> }`
    Updates window activation, keyboard focus, data-device/primary-selection
    focus, and `zwp_text_input_v3` enter/leave state on the Agent Space seat.
@@ -335,6 +340,8 @@ Request params:
 | `space` | string | Yes | Agent Space handle |
 | `path` | string | Yes | Non-empty path without NUL where a PNG file is written |
 | `advance_frame` | boolean | No | Sends pending frame callbacks on the space before rendering (default `false`) |
+| `window` | string | No | Target window handle (`"<wN>"`) mapped inside `space` (mutually exclusive with `region`) |
+| `region` | object | No | Logical capture rect `{ "x": i32, "y": i32, "width": 1..=7680, "height": 1..=7680 }` clamped to virtual output bounds (mutually exclusive with `window`) |
 
 Rendering and frame-pacing behavior:
 
@@ -440,8 +447,9 @@ Agent Space handlers report structured `afar-control` error codes:
 - `afar-ctl agent state --space <HANDLE>`
 - `afar-ctl agent destroy --space <HANDLE>`
 - `afar-ctl agent spawn --space <HANDLE> -- <PROGRAM> [ARGS...]`
-- `afar-ctl agent screenshot --space <HANDLE> --output <PATH> [--advance-frame]`
-- `afar-ctl agent click --space <HANDLE> --x <X> --y <Y> [--button left|right|middle]`
+- `afar-ctl agent screenshot --space <HANDLE> --output <PATH> [--advance-frame] [--window <WINDOW_HANDLE> | --region <X,Y,W,H>]`
+- `afar-ctl agent click --space <HANDLE> --x <X> --y <Y> [--button left|right|middle] [--count 1..=3]`
+- `afar-ctl agent drag --space <HANDLE> --from-x <X> --from-y <Y> --to-x <X> --to-y <Y> [--button left|right|middle] [--steps 8]`
 - `afar-ctl agent motion --space <HANDLE> --x <X> --y <Y>`
 - `afar-ctl agent key --space <HANDLE> --keycode <EVDEV> [--state pressed|released]`
 - `afar-ctl agent type --space <HANDLE> --text <STRING>`

@@ -202,29 +202,32 @@ Agent Space 控制接口集成于既有按行分隔 JSON 的 `afar-control` 协�
 2. **`pointer_button`**：
    `{ "type": "pointer_button", "button": "left"|"right"|"middle"|<u32>, "state": "pressed"|"released" }`
 3. **`pointer_click`**：
-   `{ "type": "pointer_click", "x": <f64>, "y": <f64>, "button"?: "left"|"right"|"middle"|<u32> }`
-   移动至 `(x, y)`，按下时聚焦命中的已映射窗口，并依次发送按下与释放事件（默认 `button` 为 `"left"`）。
-4. **`pointer_scroll`**：
+   `{ "type": "pointer_click", "x": <f64>, "y": <f64>, "button"?: "left"|"right"|"middle"|<u32>, "count"?: <1..=3> }`
+   移动至 `(x, y)`，按下时聚焦命中的已映射窗口，并按 `count`（默认 `1`）次依次发送按下与释放事件（默认 `button` 为 `"left"`）。
+4. **`pointer_drag`**：
+   `{ "type": "pointer_drag", "from_x": <f64>, "from_y": <f64>, "to_x": <f64>, "to_y": <f64>, "button"?: "left"|"right"|"middle"|<u32>, "steps"?: <1..=64> }`
+   移动至 `(from_x, from_y)` 并按下 `button`（默认 `"left"`），线性插值发出 `steps`（默认 `8`）次移动事件到达 `(to_x, to_y)` 后释放按钮。
+5. **`pointer_scroll`**：
    `{ "type": "pointer_scroll", "x"?: <f64>, "y"?: <f64>, "dx"?: <f64>, "dy"?: <f64>, "source"?: "wheel"|"finger"|"continuous" }`
    - `x` 与 `y` 必须同时提供（有限 `f64`）或同时省略。
    - `dx` 与 `dy` 默认均为 `0.0`（有限浮点数），且至少有一项非零。
    - `source` 默认 `"wheel"`；当来源为 `"wheel"` 时，除连续滚动增量外还会按 `(delta * 8.0).round()` 计算并发送离散 `v120` 步进。
-5. **`key`**：
+6. **`key`**：
    `{ "type": "key", "keycode": <u32>, "state": "pressed"|"released" }`
    `keycode` 为 Linux evdev 键码（内部换算 `xkb = evdev + 8`）。
-6. **`key_combo`**：
+7. **`key_combo`**：
    `{ "type": "key_combo", "keys": [<key_name>, ...] }`
    - `keys`：`1..=8` 个不重复键名（大小写不敏感）或 `"evdev:<u32>"`。
    - 支持常用命名键：修饰键（`ctrl`/`lctrl`/`rctrl`、`shift`/`lshift`/`rshift`、`alt`/`lalt`/`ralt`/`altgr`、`super`/`meta`/`lsuper`/`rsuper`）、导航编辑键（`esc`/`escape`、`enter`/`return`、`tab`、`space`、`backspace`、`delete`/`del`、`insert`/`ins`、`home`、`end`、`pageup`/`pgup`、`pagedown`/`pgdn`、`up`、`down`、`left`、`right`、`capslock`、`printscreen`）、功能键（`f1`..`f12`）、单字符字母 `a`..`z`、数字 `0`..`9` 与常见美式键盘标点（`minus`、`equal`、`leftbrace`、`rightbrace`、`semicolon`、`apostrophe`、`grave`、`backslash`、`comma`、`period`、`slash`）。
    - 按数组顺序依次按下全部键，再按**逆序**逐一释放。
-7. **`text`**：
+8. **`text`**：
    `{ "type": "text", "text": "<utf8>" }`
    - `text`：`1..=4096` 字节的合法 UTF-8 字符串，禁止包含 NUL（`\0`）。
    - 要求目标 Agent Space 存在存活的聚焦窗口（无聚焦窗口时返回 `no_focused_window`）。
    - **投递策略**：
      - 当聚焦窗口在当前 Agent Seat 上启用了活跃的 `zwp_text_input_v3` 时，直接通过 `commit_string` + `done` 提交完整 UTF-8 字符串（支持任意中文及 Unicode 字符）。
      - 否则自动回退为 US-QWERTY 键盘序列，支持可打印 ASCII（`0x20..=0x7e`）、`'\n'`（Enter）与 `'\t'`（Tab）。若无活跃 `text-input-v3` 且文本中包含任何无法映射到 US-QWERTY 的字符，请求在发出任何按键前整体拒绝并返回 `unsupported_operation`。
-8. **`focus_window`**：
+9. **`focus_window`**：
    `{ "type": "focus_window", "window": <handle|null> }`
    同步更新窗口激活状态、键盘焦点、剪贴板/主选区焦点以及该 Agent Seat 上的 `zwp_text_input_v3` `enter`/`leave` 状态。
 
@@ -237,6 +240,8 @@ Agent Space 控制接口集成于既有按行分隔 JSON 的 `afar-control` 协�
 | `space` | string | 是 | Agent Space 句柄 |
 | `path` | string | 是 | 输出 PNG 的非空路径（不可含 NUL） |
 | `advance_frame` | boolean | 否 | 渲染前先向该空间推送挂起的 frame 回调（默认 `false`） |
+| `window` | string | 否 | 目标窗口句柄（如 `"w1"`），仅截取已映射在 `space` 内的该窗口（与 `region` 互斥） |
+| `region` | object | 否 | 逻辑裁剪矩形 `{ "x": i32, "y": i32, "width": 1..=7680, "height": 1..=7680 }`，自动钳位至虚拟屏边界（与 `window` 互斥） |
 
 渲染与帧回调行为：
 
@@ -326,8 +331,9 @@ Agent Space 控制接口集成于既有按行分隔 JSON 的 `afar-control` 协�
 - `afar-ctl agent state --space <HANDLE>`
 - `afar-ctl agent destroy --space <HANDLE>`
 - `afar-ctl agent spawn --space <HANDLE> -- <PROGRAM> [ARGS...]`
-- `afar-ctl agent screenshot --space <HANDLE> --output <PATH> [--advance-frame]`
-- `afar-ctl agent click --space <HANDLE> --x <X> --y <Y> [--button left|right|middle]`
+- `afar-ctl agent screenshot --space <HANDLE> --output <PATH> [--advance-frame] [--window <WINDOW_HANDLE> | --region <X,Y,W,H>]`
+- `afar-ctl agent click --space <HANDLE> --x <X> --y <Y> [--button left|right|middle] [--count 1..=3]`
+- `afar-ctl agent drag --space <HANDLE> --from-x <X> --from-y <Y> --to-x <X> --to-y <Y> [--button left|right|middle] [--steps 8]`
 - `afar-ctl agent motion --space <HANDLE> --x <X> --y <Y>`
 - `afar-ctl agent key --space <HANDLE> --keycode <EVDEV> [--state pressed|released]`
 - `afar-ctl agent type --space <HANDLE> --text <STRING>`

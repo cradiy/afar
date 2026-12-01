@@ -489,8 +489,15 @@ impl Session {
                     server,
                     shot,
                     responder,
-                    |server, space, path, advance_frame| {
-                        capture_nested_agent_screenshot(output, server, space, path, advance_frame)
+                    |server, space, path, advance_frame, clip| {
+                        capture_nested_agent_screenshot(
+                            output,
+                            server,
+                            space,
+                            path,
+                            advance_frame,
+                            clip,
+                        )
                     },
                     |session, id| session.finish_agent_screenshot_timeout(id),
                 )?;
@@ -535,8 +542,8 @@ impl Session {
         if let Err(error) = self.agent_screenshots.pace(
             &self.handle,
             server,
-            |server, space, path, advance_frame| {
-                capture_nested_agent_screenshot(output, server, space, path, advance_frame)
+            |server, space, path, advance_frame, clip| {
+                capture_nested_agent_screenshot(output, server, space, path, advance_frame, clip)
             },
             |session| {
                 if session.closing {
@@ -561,8 +568,8 @@ impl Session {
         if let Err(error) = self.agent_screenshots.complete_timeout(
             id,
             wayland.server_mut(),
-            |server, space, path, advance_frame| {
-                capture_nested_agent_screenshot(output, server, space, path, advance_frame)
+            |server, space, path, advance_frame, clip| {
+                capture_nested_agent_screenshot(output, server, space, path, advance_frame, clip)
             },
         ) {
             self.fail(error.into());
@@ -1066,8 +1073,9 @@ fn capture_nested_agent_screenshot(
     space: afar_core::wayland::SpaceId,
     path: &Path,
     advance_frame: bool,
+    clip: &afar_core::wayland::AgentScreenshotClip,
 ) -> afar_control::Reply {
     let result =
-        server.capture_agent_space_png_gles(output.renderer(), space, path, advance_frame);
+        server.capture_agent_space_png_gles(output.renderer(), space, path, advance_frame, clip);
     crate::control::agent_screenshot_reply(space, path, result)
 }

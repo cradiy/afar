@@ -446,3 +446,113 @@ fn cli_executes_agent_resize_and_window_commands() {
         ]
     );
 }
+
+#[test]
+fn cli_executes_agent_click_count_drag_and_cropped_screenshot_commands() {
+    let runtime = tempfile::tempdir().unwrap();
+    let endpoint = Endpoint::bind(Some(runtime.path()), None).unwrap();
+    let path = endpoint.path().to_owned();
+    let (ready, receive) = mpsc::channel();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = seen.clone();
+    let worker = thread::spawn(move || {
+        let mut loop_ = EventLoop::<()>::try_new().unwrap();
+        let signal = loop_.get_signal();
+        let (stop, source) = make_ping().unwrap();
+        loop_
+            .handle()
+            .insert_source(source, move |_, _, _| signal.stop())
+            .unwrap();
+        loop_
+            .handle()
+            .insert_source(Source::new(endpoint).unwrap(), move |incoming, _, _| {
+                recorded.lock().unwrap().push((
+                    incoming.request.method,
+                    serde_json::Value::Object(incoming.request.params),
+                ));
+                incoming.responder.respond(Ok(json!({ "ok": true })))
+            })
+            .unwrap();
+        ready.send(stop).unwrap();
+        loop_.run(None, &mut (), |_| {}).unwrap();
+    });
+    let stop = receive.recv().unwrap();
+
+    for args in [
+        vec![
+            "agent", "click", "--space", "s2", "--x", "12", "--y", "34", "--count", "2",
+        ],
+        vec![
+            "agent", "drag", "--space", "s2", "--from-x", "10", "--from-y", "20", "--to-x",
+            "110", "--to-y", "220", "--button", "right", "--steps", "12",
+        ],
+        vec![
+            "agent", "screenshot", "--space", "s2", "--output", "/tmp/w.png", "--window", "w3",
+        ],
+        vec![
+            "agent", "screenshot", "--space", "s2", "--output", "/tmp/r.png", "--region",
+            "5,10,80,60",
+        ],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_afar-ctl"))
+            .arg("--socket")
+            .arg(&path)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    stop.ping();
+    worker.join().unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            (
+                "agent.input".into(),
+                json!({
+                    "space": "s2",
+                    "event": { "type": "pointer_click", "x": 12.0, "y": 34.0, "button": "left", "count": 2 }
+                })
+            ),
+            (
+                "agent.input".into(),
+                json!({
+                    "space": "s2",
+                    "event": {
+                        "type": "pointer_drag",
+                        "from_x": 10.0,
+                        "from_y": 20.0,
+                        "to_x": 110.0,
+                        "to_y": 220.0,
+                        "button": "right",
+                        "steps": 12
+                    }
+                })
+            ),
+            (
+                "agent.screenshot".into(),
+                json!({
+                    "space": "s2",
+                    "path": "/tmp/w.png",
+                    "advance_frame": false,
+                    "window": "w3"
+                })
+            ),
+            (
+                "agent.screenshot".into(),
+                json!({
+                    "space": "s2",
+                    "path": "/tmp/r.png",
+                    "advance_frame": false,
+                    "region": { "x": 5, "y": 10, "width": 80, "height": 60 }
+                })
+            ),
+        ]
+    );
+}

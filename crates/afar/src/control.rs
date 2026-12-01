@@ -10,8 +10,8 @@ use afar_control::{
     Source, Value, json,
 };
 use afar_core::wayland::{
-    AgentClipboardRead, AgentScreenshot, AgentWindowAction, OperationError, OperationOutcome,
-    SpaceId, WaylandServer, Window, WindowId, WindowMode,
+    AgentClipboardRead, AgentScreenshot, AgentScreenshotClip, AgentWindowAction, OperationError,
+    OperationOutcome, SpaceId, WaylandServer, Window, WindowId, WindowMode,
 };
 use calloop::{
     Interest, LoopHandle, Mode as PollMode, PostAction, RegistrationToken,
@@ -109,6 +109,7 @@ pub(crate) struct AgentScreenshotRequest {
     pub space: SpaceId,
     pub path: PathBuf,
     pub advance_frame: bool,
+    pub clip: AgentScreenshotClip,
 }
 
 pub(crate) struct AgentClipboardReadRequest {
@@ -141,6 +142,7 @@ struct PendingAgentScreenshot {
     id: u64,
     space: SpaceId,
     path: PathBuf,
+    clip: AgentScreenshotClip,
     before_generation: u64,
     responder: Responder,
     timer: RegistrationToken,
@@ -160,7 +162,7 @@ impl AgentScreenshotQueue {
         server: &mut WaylandServer,
         shot: AgentScreenshotRequest,
         responder: Responder,
-        mut capture: impl FnMut(&mut WaylandServer, SpaceId, &Path, bool) -> Reply,
+        mut capture: impl FnMut(&mut WaylandServer, SpaceId, &Path, bool, &AgentScreenshotClip) -> Reply,
         on_timeout: impl Fn(&mut S, u64) + 'static,
     ) -> io::Result<()> {
         const SETTLE_TIMEOUT: Duration = Duration::from_millis(150);
@@ -169,11 +171,12 @@ impl AgentScreenshotQueue {
             space,
             path,
             advance_frame,
+            clip,
         } = shot;
         if !server.agent_space_needs_frame_settle(space, Instant::now(), advance_frame)
             || self.pending.len() >= MAX_PENDING_SCREENSHOTS
         {
-            return responder.respond(capture(server, space, &path, advance_frame));
+            return responder.respond(capture(server, space, &path, advance_frame, &clip));
         }
         server.send_agent_space_frame_callbacks(
             space,
@@ -193,6 +196,7 @@ impl AgentScreenshotQueue {
             id,
             space,
             path,
+            clip,
             before_generation,
             responder,
             timer,
@@ -204,13 +208,13 @@ impl AgentScreenshotQueue {
         &mut self,
         id: u64,
         server: &mut WaylandServer,
-        mut capture: impl FnMut(&mut WaylandServer, SpaceId, &Path, bool) -> Reply,
+        mut capture: impl FnMut(&mut WaylandServer, SpaceId, &Path, bool, &AgentScreenshotClip) -> Reply,
     ) -> io::Result<()> {
         let Some(index) = self.pending.iter().position(|entry| entry.id == id) else {
             return Ok(());
         };
         let entry = self.pending.remove(index);
-        let reply = capture(server, entry.space, &entry.path, false);
+        let reply = capture(server, entry.space, &entry.path, false, &entry.clip);
         entry.responder.respond(reply)
     }
 
@@ -218,7 +222,7 @@ impl AgentScreenshotQueue {
         &mut self,
         handle: &LoopHandle<'static, S>,
         server: &mut WaylandServer,
-        mut capture: impl FnMut(&mut WaylandServer, SpaceId, &Path, bool) -> Reply,
+        mut capture: impl FnMut(&mut WaylandServer, SpaceId, &Path, bool, &AgentScreenshotClip) -> Reply,
         on_pace: impl Fn(&mut S) + 'static,
     ) -> io::Result<()> {
         if let Some(token) = self.frame_timer.take() {
@@ -242,7 +246,7 @@ impl AgentScreenshotQueue {
             if ready {
                 let entry = self.pending.remove(index);
                 handle.remove(entry.timer);
-                let reply = capture(server, entry.space, &entry.path, false);
+                let reply = capture(server, entry.space, &entry.path, false, &entry.clip);
                 entry.responder.respond(reply)?;
             } else {
                 index += 1;
@@ -1591,7 +1595,7 @@ fn agent_input(server: &mut WaylandServer, request: &Request) -> Reply {
         }
         "pointer_click" => {
             for key in event.keys() {
-                if !matches!(key.as_str(), "type" | "x" | "y" | "button") {
+                if !matches!(key.as_str(), "type" | "x" | "y" | "button" | "count") {
                     return Err(invalid("Unknown field in pointer_click"));
                 }
             }
@@ -1609,11 +1613,74 @@ fn agent_input(server: &mut WaylandServer, request: &Request) -> Reply {
                 None => 0x110,
                 Some(v) => parse_pointer_button(v)?,
             };
-            let moved = server.agent_space_pointer_motion(space, (x, y).into(), time);
-            let pressed = server.agent_space_pointer_button(space, button, ButtonState::Pressed, time);
-            let released =
-                server.agent_space_pointer_button(space, button, ButtonState::Released, time);
-            moved && pressed && released
+            let count = match event.get("count") {
+                None => 1,
+                Some(v) => v
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|c| (1..=3).contains(c))
+                    .ok_or_else(|| invalid("count must be in 1..=3"))?,
+            };
+            let mut applied = server.agent_space_pointer_motion(space, (x, y).into(), time);
+            for click in 0..count {
+                let click_time = InputTime::from_micros(
+                    time.micros().saturating_add(u64::from(click) * 10_000),
+                );
+                applied &= server.agent_space_pointer_button(
+                    space,
+                    button,
+                    ButtonState::Pressed,
+                    click_time,
+                );
+                applied &= server.agent_space_pointer_button(
+                    space,
+                    button,
+                    ButtonState::Released,
+                    click_time,
+                );
+            }
+            applied
+        }
+        "pointer_drag" => {
+            for key in event.keys() {
+                if !matches!(
+                    key.as_str(),
+                    "type" | "from_x" | "from_y" | "to_x" | "to_y" | "button" | "steps"
+                ) {
+                    return Err(invalid("Unknown field in pointer_drag"));
+                }
+            }
+            let finite = |key: &str| {
+                event
+                    .get(key)
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| invalid(&format!("{key} must be finite")))
+            };
+            let from_x = finite("from_x")?;
+            let from_y = finite("from_y")?;
+            let to_x = finite("to_x")?;
+            let to_y = finite("to_y")?;
+            let button = match event.get("button") {
+                None => 0x110,
+                Some(v) => parse_pointer_button(v)?,
+            };
+            let steps = match event.get("steps") {
+                None => 8,
+                Some(v) => v
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|s| (1..=64).contains(s))
+                    .ok_or_else(|| invalid("steps must be in 1..=64"))?,
+            };
+            server.agent_space_pointer_drag(
+                space,
+                (from_x, from_y).into(),
+                (to_x, to_y).into(),
+                button,
+                steps,
+                time,
+            )
         }
         "key" => {
             if event.len() != 3 {
@@ -1864,7 +1931,10 @@ fn agent_screenshot_params(
 ) -> Result<AgentScreenshotRequest, Failure> {
     let invalid = |msg: &str| Failure::new("invalid_params", msg);
     for key in request.params.keys() {
-        if !matches!(key.as_str(), "space" | "path" | "advance_frame") {
+        if !matches!(
+            key.as_str(),
+            "space" | "path" | "advance_frame" | "window" | "region"
+        ) {
             return Err(invalid("Unknown parameter for agent.screenshot"));
         }
     }
@@ -1881,10 +1951,56 @@ fn agent_screenshot_params(
             .as_bool()
             .ok_or_else(|| invalid("advance_frame must be boolean"))?,
     };
+    let clip = match (request.params.get("window"), request.params.get("region")) {
+        (Some(_), Some(_)) => return Err(invalid("window and region are mutually exclusive")),
+        (Some(window_val), None) => {
+            let window_str = window_val
+                .as_str()
+                .ok_or_else(|| invalid("window must be a window handle"))?;
+            let mapping =
+                parse_window_handle(window_str).ok_or_else(|| invalid("Invalid window handle"))?;
+            let id = server
+                .mapped_windows()
+                .find(|w| w.space() == space && w.mapping_order() == Some(mapping))
+                .map(|w| w.id().clone())
+                .ok_or_else(|| Failure::new("not_found", "Window not found in space"))?;
+            AgentScreenshotClip::Window(id)
+        }
+        (None, Some(region_val)) => {
+            let region = region_val
+                .as_object()
+                .ok_or_else(|| invalid("region must be an object"))?;
+            for key in region.keys() {
+                if !matches!(key.as_str(), "x" | "y" | "width" | "height") {
+                    return Err(invalid("Unknown field in agent.screenshot region"));
+                }
+            }
+            let int = |key: &str| {
+                region
+                    .get(key)
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok())
+                    .ok_or_else(|| invalid(&format!("region.{key} must be an integer")))
+            };
+            let x = int("x")?;
+            let y = int("y")?;
+            let width = int("width")?;
+            let height = int("height")?;
+            if !(1..=7680).contains(&width) || !(1..=7680).contains(&height) {
+                return Err(invalid("region width and height must be in 1..=7680"));
+            }
+            AgentScreenshotClip::Region(smithay::utils::Rectangle::new(
+                (x, y).into(),
+                (width, height).into(),
+            ))
+        }
+        (None, None) => AgentScreenshotClip::Full,
+    };
     Ok(AgentScreenshotRequest {
         space,
         path: PathBuf::from(path_str),
         advance_frame,
+        clip,
     })
 }
 
@@ -1896,6 +2012,7 @@ pub(crate) fn agent_screenshot_reply(
     let shot = result.map_err(|error| {
         let code = match error.kind() {
             io::ErrorKind::NotFound => "not_found",
+            io::ErrorKind::PermissionDenied => "locked",
             io::ErrorKind::InvalidInput => "invalid_params",
             _ => "internal_error",
         };

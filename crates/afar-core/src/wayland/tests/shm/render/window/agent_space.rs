@@ -674,7 +674,7 @@ fn agent_view_preview_observe_takeover_rendering_input_and_png_capture() {
     // 1. Offscreen PNG capture produces valid 120x80 RGBA PNG containing blue without red.
     let png_path = dir.path().join("agent.png");
     let shot = server
-        .capture_agent_space_png(agent, &png_path, true)
+        .capture_agent_space_png(agent, &png_path, true, &crate::wayland::AgentScreenshotClip::Full)
         .unwrap();
     assert_eq!((shot.width, shot.height), (120, 80));
     let decoder = png::Decoder::new(std::io::BufReader::new(File::open(&png_path).unwrap()));
@@ -1652,7 +1652,9 @@ fn detached_agent_space_releases_old_shm_buffer_on_new_commit_after_screenshot()
     agent_client.sync(&mut server);
 
     let shot = dir.path().join("shot1.png");
-    server.capture_agent_space_png(agent, &shot, false).unwrap();
+    server
+        .capture_agent_space_png(agent, &shot, false, &crate::wayland::AgentScreenshotClip::Full)
+        .unwrap();
     assert_eq!(buf1.releases(), 0);
 
     // Committing a replacement wl_shm buffer in a detached Agent Space must release
@@ -1941,7 +1943,12 @@ fn agent_space_window_actions_and_dynamic_resize_work_without_desktop_outputs() 
 
     let shot_path = dir.path().join("resized.png");
     let shot = server
-        .capture_agent_space_png(agent, &shot_path, false)
+        .capture_agent_space_png(
+            agent,
+            &shot_path,
+            false,
+            &crate::wayland::AgentScreenshotClip::Full,
+        )
         .unwrap();
     assert_eq!((shot.width, shot.height), (640, 480));
 
@@ -1975,4 +1982,125 @@ fn agent_space_window_actions_and_dynamic_resize_work_without_desktop_outputs() 
     );
     client.sync(&mut server);
     assert_eq!(win.events.lock().unwrap().closes, 1);
+}
+
+#[test]
+fn agent_space_pointer_drag_and_cropped_screenshots_work_accurately() {
+    use crate::wayland::AgentScreenshotClip;
+
+    let mut server = setup_server();
+    let agent = server.create_agent_space_with_output("agent-drag-shot", (160, 120).into(), 1.0);
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("agent-drag-shot.sock");
+    server.bind_agent_space_socket(agent, sock.clone()).unwrap();
+
+    let mut desktop = TestClient::connect(&mut server);
+    let (_d_ptr, d_ptr_events) = pointer::bind(&mut desktop, &mut server);
+    let mut client = connect_agent_socket(&mut server, &sock);
+    let (_ptr, ptr_events) = pointer::bind(&mut client, &mut server);
+
+    let win = Native::new(&client);
+    let red_buf = solid(&client, (50, 40), 0xffff0000);
+    win.map(&mut client, &mut server, &red_buf);
+    let id = win.id(&server, &client);
+    assert!(server.place_window(&id, (40, 30).into()));
+    client.sync(&mut server);
+    let _ = pointer::take(&ptr_events);
+    let _ = pointer::take(&d_ptr_events);
+
+    // 1. Pointer drag emits press at origin -> interpolated motion steps -> release at destination.
+    assert!(server.agent_space_pointer_drag(
+        agent,
+        (50.0, 40.0).into(),
+        (70.0, 60.0).into(),
+        0x110,
+        4,
+        InputTime::from_millis(100),
+    ));
+    client.sync(&mut server);
+    desktop.sync(&mut server);
+    assert!(
+        pointer::take(&d_ptr_events).is_empty(),
+        "agent_space_pointer_drag must not leak pointer events to desktop"
+    );
+    let events = pointer::take(&ptr_events);
+    let motions: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            pointer::Event::Motion(x, y) => Some((*x, *y)),
+            _ => None,
+        })
+        .collect();
+    let buttons: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            pointer::Event::Button(btn, state, _) => Some((*btn, *state)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(buttons.len(), 2);
+    assert_eq!(buttons[0], (0x110, wl_pointer::ButtonState::Pressed));
+    assert_eq!(buttons[1], (0x110, wl_pointer::ButtonState::Released));
+    assert!(
+        motions.len() >= 4,
+        "expected interpolated motion steps, got {motions:?}"
+    );
+    assert_eq!(*motions.last().unwrap(), (30.0, 30.0));
+
+    // 2. Window-clipped screenshot exports exact 50x40 window pixels without surrounding black space.
+    let win_shot_path = dir.path().join("window.png");
+    let win_shot = server
+        .capture_agent_space_png(
+            agent,
+            &win_shot_path,
+            false,
+            &AgentScreenshotClip::Window(id.clone()),
+        )
+        .unwrap();
+    assert_eq!((win_shot.width, win_shot.height), (50, 40));
+    let decoder = png::Decoder::new(std::io::BufReader::new(File::open(&win_shot_path).unwrap()));
+    let mut reader = decoder.read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    reader.next_frame(&mut pixels).unwrap();
+    assert!(pixels.as_chunks::<4>().0.iter().all(|px| *px == [255, 0, 0, 255]));
+
+    // 3. Region-clipped screenshot crops to window interior and clamps out-of-bounds cleanly.
+    let region_path = dir.path().join("region.png");
+    let region_shot = server
+        .capture_agent_space_png(
+            agent,
+            &region_path,
+            false,
+            &AgentScreenshotClip::Region(smithay::utils::Rectangle::new(
+                (45, 35).into(),
+                (30, 20).into(),
+            )),
+        )
+        .unwrap();
+    assert_eq!((region_shot.width, region_shot.height), (30, 20));
+    let decoder = png::Decoder::new(std::io::BufReader::new(File::open(&region_path).unwrap()));
+    let mut reader = decoder.read_info().unwrap();
+    let mut region_pixels = vec![0; reader.output_buffer_size().unwrap()];
+    reader.next_frame(&mut region_pixels).unwrap();
+    assert!(
+        region_pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| *px == [255, 0, 0, 255])
+    );
+
+    let oob_path = dir.path().join("oob.png");
+    let oob = server
+        .capture_agent_space_png(
+            agent,
+            &oob_path,
+            false,
+            &AgentScreenshotClip::Region(smithay::utils::Rectangle::new(
+                (500, 500).into(),
+                (20, 20).into(),
+            )),
+        )
+        .unwrap_err();
+    assert_eq!(oob.kind(), std::io::ErrorKind::InvalidInput);
 }

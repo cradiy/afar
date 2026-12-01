@@ -816,7 +816,7 @@ impl WaylandServer {
         self.capture_screenshot_with_renderer::<GlesRenderer, GlesTexture>(renderer, target)
     }
 
-    fn capture_screenshot_with_renderer<R, T>(
+    pub(super) fn capture_screenshot_with_renderer<R, T>(
         &mut self,
         renderer: &mut R,
         target: &ScreenshotTarget,

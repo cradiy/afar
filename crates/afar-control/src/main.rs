@@ -187,6 +187,10 @@ enum AgentCommand {
         output: PathBuf,
         #[arg(long)]
         advance_frame: bool,
+        #[arg(long, conflicts_with = "region")]
+        window: Option<String>,
+        #[arg(long, conflicts_with = "window")]
+        region: Option<String>,
     },
     Click {
         #[arg(long)]
@@ -197,6 +201,24 @@ enum AgentCommand {
         y: f64,
         #[arg(long, value_enum, default_value_t = AgentButtonArg::Left)]
         button: AgentButtonArg,
+        #[arg(long, default_value_t = 1)]
+        count: u32,
+    },
+    Drag {
+        #[arg(long)]
+        space: String,
+        #[arg(long, allow_hyphen_values = true)]
+        from_x: f64,
+        #[arg(long, allow_hyphen_values = true)]
+        from_y: f64,
+        #[arg(long, allow_hyphen_values = true)]
+        to_x: f64,
+        #[arg(long, allow_hyphen_values = true)]
+        to_y: f64,
+        #[arg(long, value_enum, default_value_t = AgentButtonArg::Left)]
+        button: AgentButtonArg,
+        #[arg(long, default_value_t = 8)]
+        steps: u32,
     },
     Motion {
         #[arg(long)]
@@ -497,32 +519,91 @@ fn run_agent(
             space,
             output,
             advance_frame,
-        } => client.call(
-            "agent.screenshot",
-            afar_control::json!({
-                "space": space,
-                "path": output,
-                "advance_frame": advance_frame,
-            }),
-        )?,
+            window,
+            region,
+        } => {
+            let mut params = serde_json::Map::new();
+            params.insert("space".into(), afar_control::json!(space));
+            params.insert("path".into(), afar_control::json!(output));
+            params.insert("advance_frame".into(), afar_control::json!(advance_frame));
+            if let Some(window) = window {
+                params.insert("window".into(), afar_control::json!(window));
+            }
+            if let Some(region_raw) = region {
+                let parts: Vec<&str> = region_raw.split(',').collect();
+                if parts.len() != 4 {
+                    return Err("region must be X,Y,WIDTH,HEIGHT".into());
+                }
+                let x: i32 = parts[0].trim().parse()?;
+                let y: i32 = parts[1].trim().parse()?;
+                let width: i32 = parts[2].trim().parse()?;
+                let height: i32 = parts[3].trim().parse()?;
+                params.insert(
+                    "region".into(),
+                    afar_control::json!({
+                        "x": x,
+                        "y": y,
+                        "width": width,
+                        "height": height,
+                    }),
+                );
+            }
+            client.call("agent.screenshot", serde_json::Value::Object(params))?
+        }
         AgentCommand::Click {
             space,
             x,
             y,
             button,
+            count,
+        } => {
+            let mut event = serde_json::Map::new();
+            event.insert("type".into(), afar_control::json!("pointer_click"));
+            event.insert("x".into(), afar_control::json!(x));
+            event.insert("y".into(), afar_control::json!(y));
+            event.insert(
+                "button".into(),
+                afar_control::json!(match button {
+                    AgentButtonArg::Left => "left",
+                    AgentButtonArg::Right => "right",
+                    AgentButtonArg::Middle => "middle",
+                }),
+            );
+            if count != 1 {
+                event.insert("count".into(), afar_control::json!(count));
+            }
+            client.call(
+                "agent.input",
+                afar_control::json!({
+                    "space": space,
+                    "event": serde_json::Value::Object(event),
+                }),
+            )?
+        }
+        AgentCommand::Drag {
+            space,
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+            button,
+            steps,
         } => client.call(
             "agent.input",
             afar_control::json!({
                 "space": space,
                 "event": {
-                    "type": "pointer_click",
-                    "x": x,
-                    "y": y,
+                    "type": "pointer_drag",
+                    "from_x": from_x,
+                    "from_y": from_y,
+                    "to_x": to_x,
+                    "to_y": to_y,
                     "button": match button {
                         AgentButtonArg::Left => "left",
                         AgentButtonArg::Right => "right",
                         AgentButtonArg::Middle => "middle",
                     },
+                    "steps": steps,
                 },
             }),
         )?,

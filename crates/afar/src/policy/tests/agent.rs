@@ -39,7 +39,12 @@ fn call_agent(
             "argv": argv.as_ref(),
         })),
         Processed::AgentScreenshot(shot) => {
-            let result = server.capture_agent_space_png(shot.space, &shot.path, shot.advance_frame);
+            let result = server.capture_agent_space_png(
+                shot.space,
+                &shot.path,
+                shot.advance_frame,
+                &shot.clip,
+            );
             crate::control::agent_screenshot_reply(shot.space, &shot.path, result)
         }
         Processed::AgentClipboardRead(_) => {
@@ -1027,6 +1032,228 @@ fn agent_control_window_operations_and_dynamic_resize_validate_and_scope() {
     )
     .unwrap_err();
     assert_eq!(blocked.code, "takeover_active");
+
+    drop((top, xdg, surface, buf, file));
+}
+
+#[test]
+fn agent_control_click_count_drag_and_cropped_screenshots_validate_and_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let reload =
+        ReloadSource::new(FileSelection::resolve(Some(dir.path().join("config.kdl"))).unwrap())
+            .unwrap();
+    let mut server = WaylandServer::new().unwrap();
+    let mut observations = Observations::new(&mut server, Publisher::new().unwrap());
+    observations.set_agent_socket_dir(dir.path().to_path_buf());
+    let mut policy = DesktopPolicy::new(&mut server, floating_settings()).unwrap();
+    output(&mut server, (1280, 720), 1.0);
+
+    let created = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.create",
+        json!({ "name": "drag-shot", "width": 320, "height": 240 }),
+    )
+    .unwrap();
+    let space_handle = created["id"].as_str().unwrap().to_owned();
+    let sock_path = created["socket"].as_str().unwrap().to_owned();
+
+    let stream = UnixStream::connect(&sock_path).unwrap();
+    server.dispatch().unwrap();
+    let conn = Connection::from_socket(stream).unwrap();
+    let mut queue: EventQueue<AgentClientProbe> = conn.new_event_queue();
+    let mut probe = AgentClientProbe::default();
+    conn.display().get_registry(&queue.handle(), ());
+    pump_agent_client(&conn, &mut queue, &mut probe, &mut server);
+
+    let surface = probe
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&queue.handle(), ());
+    let xdg = probe
+        .shell
+        .as_ref()
+        .unwrap()
+        .get_xdg_surface(&surface, &queue.handle(), ());
+    let top = xdg.get_toplevel(&queue.handle(), ());
+    surface.commit();
+    pump_agent_client(&conn, &mut queue, &mut probe, &mut server);
+    let serial = *probe.serials.last().unwrap();
+    xdg.ack_configure(serial);
+
+    let file = File::from(
+        rustix::fs::memfd_create(c"agent-drag-shot-buf", rustix::fs::MemfdFlags::CLOEXEC).unwrap(),
+    );
+    file.set_len(80 * 50 * 4).unwrap();
+    let pixels_raw: Vec<u8> = [0xff1188ee_u32; 80 * 50]
+        .into_iter()
+        .flat_map(u32::to_ne_bytes)
+        .collect();
+    file.write_all_at(&pixels_raw, 0).unwrap();
+    let pool = probe
+        .shm
+        .as_ref()
+        .unwrap()
+        .create_pool(file.as_fd(), 80 * 50 * 4, &queue.handle(), ());
+    let buf = pool.create_buffer(
+        0,
+        80,
+        50,
+        80 * 4,
+        wayland_client::protocol::wl_shm::Format::Argb8888,
+        &queue.handle(),
+        (),
+    );
+    pool.destroy();
+    surface.attach(Some(&buf), 0, 0);
+    surface.damage_buffer(0, 0, 80, 50);
+    surface.commit();
+    pump_agent_client(&conn, &mut queue, &mut probe, &mut server);
+    policy.reconcile_windows(&mut server, true);
+
+    let state = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.state",
+        json!({ "space": space_handle }),
+    )
+    .unwrap();
+    let window_handle = state["windows"][0]["id"].as_str().unwrap().to_owned();
+
+    // Double-click and validation.
+    let dbl = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.input",
+        json!({
+            "space": space_handle,
+            "event": { "type": "pointer_click", "x": 10.0, "y": 10.0, "count": 2 }
+        }),
+    )
+    .unwrap();
+    assert_eq!(dbl["applied"], true);
+
+    let bad_count = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.input",
+        json!({
+            "space": space_handle,
+            "event": { "type": "pointer_click", "x": 10.0, "y": 10.0, "count": 4 }
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(bad_count.code, "invalid_params");
+
+    // Pointer drag and validation.
+    let drag = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.input",
+        json!({
+            "space": space_handle,
+            "event": {
+                "type": "pointer_drag",
+                "from_x": 10.0,
+                "from_y": 10.0,
+                "to_x": 60.0,
+                "to_y": 40.0,
+                "steps": 4
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(drag["applied"], true);
+
+    let bad_drag = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.input",
+        json!({
+            "space": space_handle,
+            "event": {
+                "type": "pointer_drag",
+                "from_x": 10.0,
+                "from_y": 10.0,
+                "to_x": 60.0,
+                "to_y": 40.0,
+                "steps": 0
+            }
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(bad_drag.code, "invalid_params");
+
+    // Cropped screenshots: window, region, and mutual exclusion.
+    let win_shot = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.screenshot",
+        json!({
+            "space": space_handle,
+            "path": dir.path().join("win.png"),
+            "window": window_handle
+        }),
+    )
+    .unwrap();
+    assert_eq!(win_shot["width"], 80);
+    assert_eq!(win_shot["height"], 50);
+
+    let reg_shot = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.screenshot",
+        json!({
+            "space": space_handle,
+            "path": dir.path().join("reg.png"),
+            "region": { "x": 10, "y": 10, "width": 40, "height": 25 }
+        }),
+    )
+    .unwrap();
+    assert_eq!(reg_shot["width"], 40);
+    assert_eq!(reg_shot["height"], 25);
+
+    let both = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.screenshot",
+        json!({
+            "space": space_handle,
+            "path": dir.path().join("bad.png"),
+            "window": window_handle,
+            "region": { "x": 0, "y": 0, "width": 10, "height": 10 }
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(both.code, "invalid_params");
 
     drop((top, xdg, surface, buf, file));
 }

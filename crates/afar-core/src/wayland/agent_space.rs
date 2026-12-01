@@ -164,6 +164,13 @@ pub struct AgentScreenshot {
     pub bytes: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentScreenshotClip {
+    Full,
+    Region(Rectangle<i32, Logical>),
+    Window(WindowId),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentWindowAction {
     Close,
@@ -1871,6 +1878,46 @@ impl WaylandServer {
         true
     }
 
+    pub fn agent_space_pointer_drag(
+        &mut self,
+        space: SpaceId,
+        from: Point<f64, Logical>,
+        to: Point<f64, Logical>,
+        button: u32,
+        steps: u32,
+        time: InputTime,
+    ) -> bool {
+        if self.session_locked()
+            || steps == 0
+            || !from.x.is_finite()
+            || !from.y.is_finite()
+            || !to.x.is_finite()
+            || !to.y.is_finite()
+            || !self.state.agent_spaces.contains(space)
+        {
+            return false;
+        }
+        if !self.agent_space_pointer_motion(space, from, time)
+            || !self.agent_space_pointer_button(space, button, ButtonState::Pressed, time)
+        {
+            return false;
+        }
+        for step in 1..=steps {
+            let progress = f64::from(step) / f64::from(steps);
+            let point = (
+                from.x + (to.x - from.x) * progress,
+                from.y + (to.y - from.y) * progress,
+            )
+                .into();
+            let step_time =
+                InputTime::from_micros(time.micros().saturating_add(u64::from(step) * 8_000));
+            let _ = self.agent_space_pointer_motion(space, point, step_time);
+        }
+        let end_time =
+            InputTime::from_micros(time.micros().saturating_add((u64::from(steps) + 1) * 8_000));
+        self.agent_space_pointer_button(space, button, ButtonState::Released, end_time)
+    }
+
     pub fn agent_space_pointer_axis(
         &mut self,
         space: SpaceId,
@@ -2016,9 +2063,10 @@ impl WaylandServer {
         space: SpaceId,
         path: &Path,
         advance_frame: bool,
+        clip: &AgentScreenshotClip,
     ) -> Result<AgentScreenshot, io::Error> {
         let mut renderer = PixmanRenderer::new().map_err(io::Error::other)?;
-        self.capture_agent_space_png_with_renderer(&mut renderer, space, path, advance_frame)
+        self.capture_agent_space_png_with_renderer(&mut renderer, space, path, advance_frame, clip)
     }
 
     pub fn capture_agent_space_png_gles(
@@ -2027,6 +2075,7 @@ impl WaylandServer {
         space: SpaceId,
         path: &Path,
         advance_frame: bool,
+        clip: &AgentScreenshotClip,
     ) -> Result<AgentScreenshot, io::Error> {
         self.prepare_dmabuf_imports(renderer)
             .map_err(io::Error::other)?;
@@ -2035,6 +2084,7 @@ impl WaylandServer {
             space,
             path,
             advance_frame,
+            clip,
         )
     }
 
@@ -2044,6 +2094,7 @@ impl WaylandServer {
         space: SpaceId,
         path: &Path,
         advance_frame: bool,
+        clip: &AgentScreenshotClip,
     ) -> Result<AgentScreenshot, io::Error>
     where
         R: AppearanceRenderer + Offscreen<T> + ExportMem + Bind<T>,
@@ -2066,6 +2117,53 @@ impl WaylandServer {
                 "Target space is not an active agent space",
             ));
         };
+        if let AgentScreenshotClip::Window(window_id) = clip
+            && !self
+                .window(window_id)
+                .is_some_and(|w| w.mapped && w.space == space)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Target window is not mapped in the agent space",
+            ));
+        }
+        let region_copy_rect = match clip {
+            AgentScreenshotClip::Full | AgentScreenshotClip::Window(_) => None,
+            AgentScreenshotClip::Region(rect) => {
+                if rect.size.w <= 0 || rect.size.h <= 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Screenshot region must have positive size",
+                    ));
+                }
+                let output_bounds = Rectangle::from_size(config.bounds().size.to_i32_round());
+                let Some(clipped) = output_bounds.intersection(*rect) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Screenshot region does not intersect the agent space output",
+                    ));
+                };
+                if clipped.size.w <= 0 || clipped.size.h <= 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Screenshot region does not intersect the agent space output",
+                    ));
+                }
+                let x0 = (f64::from(clipped.loc.x) * config.scale)
+                    .floor()
+                    .clamp(0.0, f64::from(config.size.w - 1)) as i32;
+                let y0 = (f64::from(clipped.loc.y) * config.scale)
+                    .floor()
+                    .clamp(0.0, f64::from(config.size.h - 1)) as i32;
+                let x1 = (f64::from(clipped.loc.x + clipped.size.w) * config.scale)
+                    .ceil()
+                    .clamp(f64::from(x0 + 1), f64::from(config.size.w)) as i32;
+                let y1 = (f64::from(clipped.loc.y + clipped.size.h) * config.scale)
+                    .ceil()
+                    .clamp(f64::from(y0 + 1), f64::from(config.size.h)) as i32;
+                Some(Rectangle::new((x0, y0).into(), (x1 - x0, y1 - y0).into()))
+            }
+        };
         if advance_frame {
             self.send_agent_space_frame_callbacks(
                 space,
@@ -2076,7 +2174,21 @@ impl WaylandServer {
             }
             let _ = self.flush();
         }
+        if let AgentScreenshotClip::Window(window_id) = clip {
+            let captured = self.capture_screenshot_with_renderer(
+                renderer,
+                &super::ScreenshotTarget::Window(window_id.clone()),
+            )?;
+            write_png_file(parent, path, &captured.png)?;
+            self.state.agent_spaces.touch(space);
+            return Ok(AgentScreenshot {
+                width: captured.width as i32,
+                height: captured.height as i32,
+                bytes: captured.png.len(),
+            });
+        }
         let buffer_size = (config.size.w, config.size.h).into();
+        let copy_rect = region_copy_rect.unwrap_or_else(|| Rectangle::from_size(buffer_size));
         let mut image = renderer
             .create_buffer(Fourcc::Argb8888, buffer_size)
             .map_err(io::Error::other)?;
@@ -2101,11 +2213,7 @@ impl WaylandServer {
                 .map_err(io::Error::other)?;
             rendered.sync.wait().map_err(io::Error::other)?;
             let mapping = renderer
-                .copy_framebuffer(
-                    &target,
-                    Rectangle::from_size(buffer_size),
-                    Fourcc::Argb8888,
-                )
+                .copy_framebuffer(&target, copy_rect, Fourcc::Argb8888)
                 .map_err(io::Error::other)?;
             let raw = renderer.map_texture(&mapping).map_err(io::Error::other)?;
             let mut rgba = Vec::with_capacity(raw.len());
@@ -2122,20 +2230,21 @@ impl WaylandServer {
         };
         let mut encoded = Vec::new();
         {
-            let mut encoder =
-                png::Encoder::new(&mut encoded, config.size.w as u32, config.size.h as u32);
+            let mut encoder = png::Encoder::new(
+                &mut encoded,
+                copy_rect.size.w as u32,
+                copy_rect.size.h as u32,
+            );
             encoder.set_color(png::ColorType::Rgba);
             encoder.set_depth(png::BitDepth::Eight);
             let mut writer = encoder.write_header().map_err(io::Error::other)?;
             writer.write_image_data(&rgba).map_err(io::Error::other)?;
         }
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        io::Write::write_all(&mut temp, &encoded)?;
-        temp.persist(path).map_err(|error| error.error)?;
+        write_png_file(parent, path, &encoded)?;
         self.state.agent_spaces.touch(space);
         Ok(AgentScreenshot {
-            width: config.size.w,
-            height: config.size.h,
+            width: copy_rect.size.w,
+            height: copy_rect.size.h,
             bytes: encoded.len(),
         })
     }
@@ -2683,6 +2792,13 @@ impl WaylandServer {
         }
         self.agent_space_pointer_axis(space, frame)
     }
+}
+
+fn write_png_file(parent: &Path, path: &Path, encoded: &[u8]) -> io::Result<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    io::Write::write_all(&mut temp, encoded)?;
+    temp.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 /// Maps printable US-QWERTY ASCII plus newline and tab to `(evdev_code, needs_shift)`.
