@@ -103,6 +103,14 @@ pub(super) struct X11Identity {
     pub(super) client_positioned: Cell<bool>,
 }
 
+pub(super) struct X11OverrideRedirect {
+    pub(super) surface: WlSurface,
+    pub(super) window: X11Surface,
+    pub(super) space: super::SpaceId,
+    pub(super) location: Point<i32, Logical>,
+    pub(super) mapped: bool,
+}
+
 pub(super) fn xwayland_xsettings_dpi(scale: f64) -> (i32, i32, i32) {
     let scale = scale.max(1.0);
     let int_scale = scale.floor().max(1.0) as i32;
@@ -381,6 +389,44 @@ impl State {
         ));
         (clamped, Some(target.output.clone()))
     }
+    pub(super) fn commit_x11_override_redirect(&mut self, surface: &WlSurface) {
+        let Some(entry) = self.x11_override_redirect.get_mut(&surface.id()) else {
+            return;
+        };
+        let has_buffer = smithay::backend::renderer::utils::with_renderer_surface_state(
+            surface,
+            |states| states.buffer().is_some(),
+        )
+        .unwrap_or(false);
+        if entry.mapped != has_buffer {
+            entry.mapped = has_buffer;
+            self.output_update = true;
+        }
+    }
+
+    pub(super) fn remove_x11_override_redirect(
+        &mut self,
+        surface_id: &super::ObjectId,
+    ) -> bool {
+        if self.x11_override_redirect.remove(surface_id).is_some() {
+            self.x11_override_redirect_order.retain(|id| id != surface_id);
+            self.output_update = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn x11_override_redirect_origin(
+        &self,
+        surface_id: &super::ObjectId,
+    ) -> Option<Point<f64, Logical>> {
+        self.x11_override_redirect
+            .get(surface_id)
+            .filter(|entry| entry.mapped && entry.space == self.spaces.active())
+            .map(|entry| entry.location.to_f64())
+    }
+
     fn retire_x11_window(&mut self, window: &X11Surface) {
         let surface = self
             .windows
@@ -390,6 +436,17 @@ impl State {
         if let Some(surface) = surface {
             self.remove_window(&surface);
             self.output_update = true;
+            self.refresh_pointer(smithay::backend::input::InputTime::now());
+            return;
+        }
+        let or_surface = self
+            .x11_override_redirect
+            .values()
+            .find(|entry| entry.window.window_id() == window.window_id())
+            .map(|entry| entry.surface.id());
+        if let Some(surface_id) = or_surface
+            && self.remove_x11_override_redirect(&surface_id)
+        {
             self.refresh_pointer(smithay::backend::input::InputTime::now());
         }
     }
@@ -402,6 +459,33 @@ impl XWaylandShellHandler for State {
     }
     fn surface_associated(&mut self, _: XwmId, surface: WlSurface, window: X11Surface) {
         if window.is_override_redirect() {
+            let space = window
+                .is_transient_for()
+                .and_then(|xid| {
+                    self.windows
+                        .values()
+                        .find(|record| record.x11_window_id() == Some(xid))
+                        .map(|record| record.space)
+                })
+                .unwrap_or_else(|| self.spaces.active());
+            let initial_loc = window.last_configure().loc;
+            let surface_id = surface.id();
+            self.remove_x11_override_redirect(&surface_id);
+            self.x11_override_redirect.insert(
+                surface_id.clone(),
+                X11OverrideRedirect {
+                    surface: surface.clone(),
+                    window,
+                    space,
+                    location: initial_loc,
+                    mapped: false,
+                },
+            );
+            self.x11_override_redirect_order.push(surface_id);
+            self.commit_x11_override_redirect(&surface);
+            self.refresh_output_tree(&surface);
+            self.refresh_pointer(smithay::backend::input::InputTime::now());
+            self.output_update = true;
             return;
         }
         let initial_above = window.is_above();
@@ -671,10 +755,45 @@ impl XwmHandler for State {
     fn configure_notify(
         &mut self,
         _: XwmId,
-        _: X11Surface,
-        _: Rectangle<i32, Logical>,
-        _: Option<u32>,
+        window: X11Surface,
+        geometry: Rectangle<i32, Logical>,
+        above: Option<u32>,
     ) {
+        if !window.is_override_redirect() {
+            return;
+        }
+        let Some(surface_id) = self
+            .x11_override_redirect
+            .iter()
+            .find(|(_, entry)| entry.window == window)
+            .map(|(id, _)| id.clone())
+        else {
+            return;
+        };
+        let surface = {
+            let entry = self.x11_override_redirect.get_mut(&surface_id).unwrap();
+            entry.location = geometry.loc;
+            entry.surface.clone()
+        };
+        self.x11_override_redirect_order.retain(|id| id != &surface_id);
+        match above {
+            None => self.x11_override_redirect_order.insert(0, surface_id),
+            Some(sibling_xid) => {
+                if let Some(pos) = self.x11_override_redirect_order.iter().position(|id| {
+                    self.x11_override_redirect.get(id).is_some_and(|entry| {
+                        entry.window.window_id() == sibling_xid
+                            || entry.window.mapped_window_id() == Some(sibling_xid)
+                    })
+                }) {
+                    self.x11_override_redirect_order.insert(pos + 1, surface_id);
+                } else {
+                    self.x11_override_redirect_order.push(surface_id);
+                }
+            }
+        }
+        self.refresh_output_tree(&surface);
+        self.refresh_pointer(smithay::backend::input::InputTime::now());
+        self.output_update = true;
     }
     fn property_notify(&mut self, _: XwmId, window: X11Surface, property: WmWindowProperty) {
         if matches!(property, WmWindowProperty::Title | WmWindowProperty::Class)

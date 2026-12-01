@@ -31,6 +31,7 @@ pub(super) enum FrameOwner {
     Popup(PopupId),
     InputPopup(super::input_method::InputPopupId),
     DragIcon(ObjectId, u64),
+    X11OverrideRedirect(ObjectId, u32),
 }
 
 /// Callback boundaries belonging to one successful composition. Requests stay
@@ -246,20 +247,26 @@ pub(super) fn frame_owner(server: &WaylandServer, surface: &WlSurface) -> Option
                 if server.session_locked() {
                     return None;
                 }
-                let window = server
-                    .state
-                    .windows
-                    .get(&current.id())
-                    .filter(|window| {
-                        window.is_mapped()
-                            && !window.is_minimized()
-                            && server.state.window_space_rendered(window)
-                    })?;
-                owner = FrameOwner::Window(
-                    window.id().clone(),
-                    window.mapping_order().unwrap(),
-                    window.visibility_generation(),
-                );
+                if let Some(window) = server.state.windows.get(&current.id()) {
+                    if !window.is_mapped()
+                        || window.is_minimized()
+                        || !server.state.window_space_rendered(window)
+                    {
+                        return None;
+                    }
+                    owner = FrameOwner::Window(
+                        window.id().clone(),
+                        window.mapping_order().unwrap(),
+                        window.visibility_generation(),
+                    );
+                } else {
+                    let or = server
+                        .state
+                        .x11_override_redirect
+                        .get(&current.id())
+                        .filter(|or| or.mapped && or.space == server.state.spaces.active())?;
+                    owner = FrameOwner::X11OverrideRedirect(current.id(), or.window.window_id());
+                }
             }
             Some(smithay::wayland::shell::wlr_layer::LAYER_SURFACE_ROLE) => {
                 if server.session_locked() {

@@ -1474,6 +1474,38 @@ impl State {
                 input: false,
             })?;
         }
+        for id in self.x11_override_redirect_order.iter().rev() {
+            let entry = &self.x11_override_redirect[id];
+            if !entry.mapped || entry.space != self.spaces.active() {
+                continue;
+            }
+            if let Some(identity) = identity
+                && let Some(out) = self.outputs.get(identity)
+            {
+                let size = smithay::backend::renderer::utils::with_renderer_surface_state(
+                    &entry.surface,
+                    |states| states.surface_size(),
+                )
+                .flatten()
+                .unwrap_or_else(|| entry.window.bbox().size);
+                if size.w > 0
+                    && size.h > 0
+                    && !Rectangle::new(entry.location.to_f64(), size.to_f64())
+                        .overlaps(out.configuration.bounds())
+                {
+                    continue;
+                }
+            }
+            visit(SceneNode::Tree {
+                surface: &entry.surface,
+                origin: entry.location.to_f64(),
+                window: None,
+                layer: None,
+                input: true,
+                decorate: false,
+                cursor: false,
+            })?;
+        }
         // Keep the managed stack intact, including raised dialogs. Passive Top
         // layers sit below the lowest visible fullscreen branch; modal and
         // actively focused shell branches remain above it.

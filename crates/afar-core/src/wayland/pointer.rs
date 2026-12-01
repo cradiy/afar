@@ -441,6 +441,7 @@ impl State {
                     .or_else(|| self.layer_origin(&current.id()))
                     .or_else(|| self.popup_root_origin(&current.id()))
                     .or_else(|| self.input_popup_origin(&current.id()))
+                    .or_else(|| self.x11_override_redirect_origin(&current.id()))
                     .map(|origin| super::scene::SurfaceTransform {
                         origin: origin + offset.upscale(scale),
                         scale,

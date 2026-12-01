@@ -501,6 +501,15 @@ fn scene_pixel(
     server: &mut WaylandServer,
     renderer: &mut smithay::backend::renderer::pixman::PixmanRenderer,
 ) -> u32 {
+    // The pointer is at (20, 20); its asynchronous cursor must not cover the probe.
+    scene_pixel_at(server, renderer, (50, 30))
+}
+
+fn scene_pixel_at(
+    server: &mut WaylandServer,
+    renderer: &mut smithay::backend::renderer::pixman::PixmanRenderer,
+    sample: (i32, i32),
+) -> u32 {
     use crate::composition::{OutputCompositor, OutputGeometry};
     use smithay::backend::{
         allocator::Fourcc,
@@ -547,8 +556,6 @@ fn scene_pixel(
         )
         .unwrap();
     let bytes = renderer.map_texture(&mapping).unwrap();
-    // The pointer is at (20, 20); its asynchronous cursor must not cover the probe.
-    let sample = (50, 30);
     let offset = ((sample.1 * size.w + sample.0) * 4) as usize;
     u32::from_ne_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }
@@ -3334,6 +3341,285 @@ fn installed_xwayland_utility_window_position_and_configure_request_moves() {
         panic!("expected tiled Coords reply after blocked move");
     };
     assert_eq!((x, y), (0, 0));
+
+    cmd_tx.send(Cmd::Stop).unwrap();
+    worker.join().unwrap();
+    assert!(source.as_source_mut().server_mut().stop_xwayland().unwrap());
+    let exited = next_event(&mut loop_, &source, &mut Vec::new());
+    assert!(matches!(exited, XWaylandEvent::Exited { .. }));
+}
+
+#[test]
+#[ignore = "requires AFAR_XWAYLAND_EXECUTABLE; run with --test-threads=1"]
+fn installed_xwayland_override_redirect_renders_routes_pointer_moves_and_retires() {
+    use smithay::{
+        backend::input::{ButtonState, InputTime},
+        reexports::x11rb::protocol::{
+            Event,
+            xproto::{ConfigureWindowAux, CreateWindowAux, EventMask, WindowClass},
+        },
+    };
+
+    enum Cmd {
+        MapOr,
+        WaitButtonPress,
+        MoveOr(i32, i32),
+        UnmapOr,
+        Stop,
+    }
+    enum Reply {
+        MainMapped(u32),
+        OrMapped(u32),
+        ButtonPressAt(i16, i16),
+        Done,
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            refresh_millihertz: 60_000,
+            size: (320, 240).into(),
+            scale: 1.0,
+            location: (0, 0).into(),
+        },
+    );
+    server
+        .start_xwayland(options(
+            &PathBuf::from(std::env::var_os("AFAR_XWAYLAND_EXECUTABLE").unwrap()),
+            directory.path(),
+            Duration::from_secs(5),
+        ))
+        .unwrap();
+
+    let (mut loop_, source) = attach(server);
+    let (display, authority) = match next_event(&mut loop_, &source, &mut Vec::new()) {
+        XWaylandEvent::Ready {
+            display,
+            xauthority,
+        } => (display, xauthority),
+        event => panic!("not ready: {event:?}"),
+    };
+    let authentication = cookie(&authority);
+
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let socket = UnixStream::connect(format!(
+            "/tmp/.X11-unix/X{}",
+            display.trim_start_matches(':')
+        ))
+        .unwrap();
+        let stream = DefaultStream::from_unix_stream(socket).unwrap().0;
+        let conn = RustConnection::connect_to_stream_with_auth_info(
+            stream,
+            0,
+            b"MIT-MAGIC-COOKIE-1".to_vec(),
+            authentication,
+        )
+        .unwrap();
+        let screen = &conn.setup().roots[0];
+
+        let main_xid = conn.generate_id().unwrap();
+        conn.create_window(
+            screen.root_depth,
+            main_xid,
+            screen.root,
+            10,
+            10,
+            120,
+            100,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new().background_pixel(0x2244aa),
+        )
+        .unwrap();
+        conn.map_window(main_xid).unwrap();
+        conn.clear_area(false, main_xid, 0, 0, 0, 0).unwrap();
+        conn.flush().unwrap();
+
+        reply_tx.send(Reply::MainMapped(main_xid)).unwrap();
+        let mut or_xid = None;
+
+        loop {
+            match cmd_rx.recv() {
+                Ok(Cmd::MapOr) => {
+                    let xid = conn.generate_id().unwrap();
+                    conn.create_window(
+                        screen.root_depth,
+                        xid,
+                        screen.root,
+                        40,
+                        30,
+                        60,
+                        40,
+                        0,
+                        WindowClass::INPUT_OUTPUT,
+                        0,
+                        &CreateWindowAux::new()
+                            .override_redirect(1)
+                            .background_pixel(0xee4422)
+                            .event_mask(
+                                EventMask::BUTTON_PRESS
+                                    | EventMask::BUTTON_RELEASE
+                                    | EventMask::POINTER_MOTION,
+                            ),
+                    )
+                    .unwrap();
+                    conn.map_window(xid).unwrap();
+                    conn.clear_area(false, xid, 0, 0, 0, 0).unwrap();
+                    conn.flush().unwrap();
+                    or_xid = Some(xid);
+                    reply_tx.send(Reply::OrMapped(xid)).unwrap();
+                }
+                Ok(Cmd::WaitButtonPress) => {
+                    let xid = or_xid.unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let pos = loop {
+                        if let Some(ev) = conn.poll_for_event().unwrap() {
+                            if let Event::ButtonPress(bp) = ev
+                                && bp.event == xid
+                            {
+                                break (bp.event_x, bp.event_y);
+                            }
+                            continue;
+                        }
+                        assert!(Instant::now() < deadline, "X11 OR ButtonPress timed out");
+                        std::thread::sleep(Duration::from_millis(5));
+                    };
+                    reply_tx.send(Reply::ButtonPressAt(pos.0, pos.1)).unwrap();
+                }
+                Ok(Cmd::MoveOr(x, y)) => {
+                    let xid = or_xid.unwrap();
+                    conn.configure_window(xid, &ConfigureWindowAux::new().x(x).y(y))
+                        .unwrap();
+                    conn.get_input_focus().unwrap().reply().unwrap();
+                    reply_tx.send(Reply::Done).unwrap();
+                }
+                Ok(Cmd::UnmapOr) => {
+                    let xid = or_xid.unwrap();
+                    conn.unmap_window(xid).unwrap();
+                    conn.get_input_focus().unwrap().reply().unwrap();
+                    reply_tx.send(Reply::Done).unwrap();
+                }
+                Ok(Cmd::Stop) | Err(_) => break,
+            }
+        }
+    });
+
+    let wait_reply = |loop_: &mut EventLoop<Vec<WaylandEvent>>| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(reply) = reply_rx.try_recv() {
+                return reply;
+            }
+            assert!(Instant::now() < deadline, "X11 OR worker timed out");
+            loop_
+                .dispatch(Duration::from_millis(5), &mut Vec::new())
+                .unwrap();
+        }
+    };
+
+    let Reply::MainMapped(main_xid) = wait_reply(&mut loop_) else {
+        panic!("expected MainMapped reply");
+    };
+    until(&mut loop_, &source, |server| {
+        server
+            .windows()
+            .any(|window| window.x11_window_id() == Some(main_xid) && window.is_mapped())
+    });
+
+    let main_id = {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        let id = server
+            .windows()
+            .find(|window| window.x11_window_id() == Some(main_xid))
+            .unwrap()
+            .id()
+            .clone();
+        assert!(server.place_window(&id, (10, 10).into()));
+        assert!(server.set_keyboard_focus(Some(&id)));
+        id
+    };
+    until(&mut loop_, &source, |server| {
+        !server.keyboard_handoff_pending() && server.keyboard_focus() == Some(&main_id)
+    });
+
+    cmd_tx.send(Cmd::MapOr).unwrap();
+    let Reply::OrMapped(or_xid) = wait_reply(&mut loop_) else {
+        panic!("expected OrMapped reply");
+    };
+
+    let mut renderer = smithay::backend::renderer::pixman::PixmanRenderer::new().unwrap();
+    until(&mut loop_, &source, |server| {
+        scene_pixel_at(server, &mut renderer, (50, 40)) == 0xffee4422
+    });
+    assert!(
+        source
+            .as_source_ref()
+            .server()
+            .windows()
+            .all(|window| window.x11_window_id() != Some(or_xid))
+    );
+    {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        assert_eq!(
+            scene_pixel_at(server, &mut renderer, (15, 15)),
+            0xff2244aa
+        );
+        server.pointer_motion((50., 40.).into(), InputTime::now());
+        let focus = server.pointer_focus().unwrap();
+        assert_ne!(
+            focus, main_id.surface,
+            "pointer over OR popup must target OR surface instead of main window"
+        );
+        server.pointer_button(0x110, ButtonState::Pressed, InputTime::now());
+        server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+        server.flush().unwrap();
+    }
+
+    cmd_tx.send(Cmd::WaitButtonPress).unwrap();
+    let Reply::ButtonPressAt(bx, by) = wait_reply(&mut loop_) else {
+        panic!("expected ButtonPressAt reply");
+    };
+    assert_eq!((bx, by), (10, 10));
+    assert_eq!(
+        source.as_source_ref().server().keyboard_focus(),
+        Some(&main_id)
+    );
+
+    // Moving the OR window updates scene rendering and pointer hit-testing.
+    cmd_tx.send(Cmd::MoveOr(140, 80)).unwrap();
+    assert!(matches!(wait_reply(&mut loop_), Reply::Done));
+    until(&mut loop_, &source, |server| {
+        scene_pixel_at(server, &mut renderer, (150, 90)) == 0xffee4422
+    });
+    assert_eq!(
+        scene_pixel_at(
+            source.as_source_mut().server_mut(),
+            &mut renderer,
+            (50, 40)
+        ),
+        0xff2244aa
+    );
+
+    // Unmapping removes the OR window cleanly and restores pointer focus underneath.
+    cmd_tx.send(Cmd::UnmapOr).unwrap();
+    assert!(matches!(wait_reply(&mut loop_), Reply::Done));
+    until(&mut loop_, &source, |server| {
+        scene_pixel_at(server, &mut renderer, (150, 90)) == 0xff000000
+    });
+    {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        server.pointer_motion((50., 40.).into(), InputTime::now());
+        assert_eq!(server.pointer_focus(), Some(main_id.surface.clone()));
+    }
 
     cmd_tx.send(Cmd::Stop).unwrap();
     worker.join().unwrap();

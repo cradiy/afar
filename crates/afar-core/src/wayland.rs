@@ -397,6 +397,8 @@ impl WaylandServer {
             spaces: space::Spaces::new(),
             agent_spaces,
             windows: HashMap::new(),
+            x11_override_redirect: HashMap::new(),
+            x11_override_redirect_order: Vec::new(),
             mapping_sequence: 0,
             app_menu_sequence: 0,
             mapped_order: Vec::new(),
@@ -758,6 +760,8 @@ struct State {
     spaces: space::Spaces,
     agent_spaces: agent_space::AgentSpaces,
     windows: HashMap<ObjectId, Window>,
+    x11_override_redirect: HashMap<ObjectId, xwm::X11OverrideRedirect>,
+    x11_override_redirect_order: Vec<ObjectId>,
     mapping_sequence: u64,
     app_menu_sequence: u64,
     mapped_order: Vec<WindowId>,
@@ -906,6 +910,7 @@ impl CompositorHandler for State {
         self.commit_layer(surface);
         self.pointer_constraints.surface_committed(&surface.id());
         let mapping_changed = self.commit_window(surface);
+        self.commit_x11_override_redirect(surface);
         self.commit_icon(surface);
         self.commit_resize(surface);
         self.commit_mode(surface);
@@ -935,6 +940,7 @@ impl CompositorHandler for State {
         self.surfaces.remove(&surface.id());
         self.remove_layer(&surface.id());
         self.remove_window(&surface.id());
+        self.remove_x11_override_redirect(&surface.id());
         self.remove_popup(&surface.id(), false);
         self.retire_input_popup(surface);
         self.retire_cursor(&surface.id());

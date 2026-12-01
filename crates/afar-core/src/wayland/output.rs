@@ -819,6 +819,7 @@ impl State {
             .or_else(|| self.popup_root_origin(&root_id))
             .or_else(|| self.input_popup_origin(&root_id))
             .or_else(|| self.drag_icon_origin(&root_id))
+            .or_else(|| self.x11_override_redirect_origin(&root_id))
             .or_else(|| {
                 self.tablets
                     .surface_cursors()

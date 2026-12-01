@@ -440,6 +440,9 @@ impl WaylandServer {
                     smithay::wayland::selection::SelectionTarget::Primary,
                 );
                 self.state.x11_ids.clear();
+                self.state.x11_override_redirect.clear();
+                self.state.x11_override_redirect_order.clear();
+                self.state.output_update = true;
                 self.state.xwm_setup.take();
                 self.state.xwm_error.take();
                 drop(session);
