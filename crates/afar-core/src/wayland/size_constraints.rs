@@ -8,7 +8,7 @@ use smithay::{
     xwayland::X11Surface,
 };
 
-use super::Window;
+use super::{Resource, Window};
 
 /// A value snapshot of committed native limits or X11 size hints. Capturing it
 /// holds no protocol resources; later client updates do not change its result.
@@ -32,11 +32,64 @@ impl Window {
         let mut constraints = if let Some(native) = self.native() {
             WindowSizeConstraints::native(native)
         } else {
-            WindowSizeConstraints::x11(self.x11().unwrap())
+            let scale = self.surface().client().map_or(1.0, |client| {
+                super::xwayland::compositor_state(&client).client_scale()
+            });
+            WindowSizeConstraints::x11(self.x11().unwrap(), scale)
         };
         constraints.titlebar_height = self.titlebar_height;
         constraints
     }
+}
+
+fn scale_x11_hints(mut hints: WmSizeHints, scale: f64) -> WmSizeHints {
+    if !scale.is_finite() || scale <= 0.0 || (scale - 1.0).abs() <= f64::EPSILON {
+        return hints;
+    }
+    let scale_pos = |value: i32| {
+        if value > 0 {
+            ((f64::from(value) / scale).round() as i32).max(1)
+        } else {
+            value
+        }
+    };
+    let scale_nonneg = |value: i32| {
+        if value > 0 {
+            (f64::from(value) / scale).round() as i32
+        } else {
+            value
+        }
+    };
+    let scale_max = |value: i32| {
+        if value >= i32::from(u16::MAX) {
+            value
+        } else {
+            scale_pos(value)
+        }
+    };
+    let orig_min = hints.min_size;
+    let orig_max = hints.max_size;
+    hints.min_size = hints.min_size.map(|(w, h)| (scale_pos(w), scale_pos(h)));
+    hints.max_size = hints.max_size.map(|(w, h)| (scale_max(w), scale_max(h)));
+    hints.base_size = hints
+        .base_size
+        .map(|(w, h)| (scale_nonneg(w), scale_nonneg(h)));
+    hints.size_increment = hints
+        .size_increment
+        .map(|(w, h)| (scale_pos(w), scale_pos(h)));
+    if let (Some((ow_min, oh_min)), Some((ow_max, oh_max))) = (orig_min, orig_max)
+        && let (Some((w_min, h_min)), Some((mut w_max, mut h_max))) =
+            (hints.min_size, hints.max_size)
+    {
+        if ow_min <= ow_max {
+            w_max = w_max.max(w_min);
+        }
+        if oh_min <= oh_max {
+            h_max = h_max.max(h_min);
+        }
+        hints.max_size = Some((w_max, h_max));
+    }
+    hints
 }
 
 impl WindowSizeConstraints {
@@ -54,9 +107,12 @@ impl WindowSizeConstraints {
         })
     }
 
-    pub(super) fn x11(window: &X11Surface) -> Self {
+    pub(super) fn x11(window: &X11Surface, client_scale: f64) -> Self {
         Self {
-            inner: Constraints::X11(window.size_hints().unwrap_or_default()),
+            inner: Constraints::X11(scale_x11_hints(
+                window.size_hints().unwrap_or_default(),
+                client_scale,
+            )),
             titlebar_height: 0,
         }
     }
@@ -325,5 +381,60 @@ mod tests {
             ..Default::default()
         };
         assert!(!WindowSizeConstraints::for_x11_hints_test(x11_range, 0).is_fixed_size());
+    }
+
+    #[test]
+    fn scale_x11_hints_converts_client_pixels_to_logical_bounds() {
+        use smithay::reexports::x11rb::properties::AspectRatio;
+
+        let toolbar = scale_x11_hints(
+            WmSizeHints {
+                min_size: Some((81, 759)),
+                max_size: Some((81, 759)),
+                base_size: Some((0, 0)),
+                size_increment: Some((2, 2)),
+                ..Default::default()
+            },
+            1.5,
+        );
+        assert_eq!(toolbar.min_size, Some((54, 506)));
+        assert_eq!(toolbar.max_size, Some((54, 506)));
+        assert_eq!(toolbar.base_size, Some((0, 0)));
+        assert_eq!(toolbar.size_increment, Some((1, 1)));
+        let constraints = WindowSizeConstraints::for_x11_hints_test(toolbar, 0);
+        assert!(constraints.is_fixed_size());
+        assert_eq!(
+            constraints.constrain_content((54, 506).into()),
+            (54, 506).into()
+        );
+        assert_eq!(
+            constraints.constrain_content((81, 759).into()),
+            (54, 506).into()
+        );
+
+        let aspect = Some((AspectRatio::new(1, 2), AspectRatio::new(1, 2)));
+        let emulator = scale_x11_hints(
+            WmSizeHints {
+                min_size: Some((300, 300)),
+                base_size: Some((-2, -2)),
+                size_increment: Some((2, 2)),
+                aspect,
+                ..Default::default()
+            },
+            1.5,
+        );
+        assert_eq!(emulator.min_size, Some((200, 200)));
+        assert_eq!(emulator.base_size, Some((-2, -2)));
+        assert_eq!(emulator.size_increment, Some((1, 1)));
+        let (min_aspect, max_aspect) = emulator.aspect.unwrap();
+        assert_eq!(
+            (
+                min_aspect.numerator,
+                min_aspect.denominator,
+                max_aspect.numerator,
+                max_aspect.denominator,
+            ),
+            (1, 2, 1, 2)
+        );
     }
 }

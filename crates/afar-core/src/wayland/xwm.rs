@@ -170,6 +170,12 @@ impl State {
         }
     }
 
+    fn xwayland_client_scale(&self) -> f64 {
+        self.xwayland_client.as_ref().map_or(1.0, |client| {
+            super::xwayland::compositor_state(client).client_scale()
+        })
+    }
+
     pub(super) fn xwm_result<T, E: std::fmt::Display>(
         &mut self,
         result: Result<T, E>,
@@ -485,7 +491,8 @@ impl XwmHandler for State {
     }
     fn map_window_request(&mut self, _: XwmId, window: X11Surface) {
         let mut geometry = window.last_configure();
-        geometry.size = WindowSizeConstraints::x11(&window).constrain_content(geometry.size);
+        geometry.size = WindowSizeConstraints::x11(&window, self.xwayland_client_scale())
+            .constrain_content(geometry.size);
         if self.xwm_result(window.configure(geometry)).is_some() {
             self.xwm_result(window.set_mapped(true));
         }
@@ -535,6 +542,19 @@ impl XwmHandler for State {
                     && !record.is_minimized()
                     && record.location.is_some()
                     && record.accepts_floating_operation();
+                let parent_offscreen = record
+                    .parent
+                    .as_ref()
+                    .and_then(|parent_id| self.windows.get(&parent_id.surface))
+                    .and_then(|parent| {
+                        let parent_loc = parent.location?;
+                        let parent_size = parent.geometry()?.size;
+                        let parent_rect = Rectangle::new(parent_loc, parent_size);
+                        let parent_output = parent.output.as_ref()?;
+                        let work_area = self.outputs.get(&parent_output.downgrade())?.work_area;
+                        Some(parent_rect.intersection(work_area).is_none())
+                    })
+                    .unwrap_or(false);
                 (
                     record.id.clone(),
                     record.location,
@@ -544,6 +564,7 @@ impl XwmHandler for State {
                     record.titlebar_height,
                     constrained_outer,
                     floating_eligible,
+                    parent_offscreen,
                 )
             });
         let id = record_info.as_ref().map(|info| info.0.clone());
@@ -559,7 +580,8 @@ impl XwmHandler for State {
                 geometry.size.h = height as i32;
             }
         }
-        geometry.size = WindowSizeConstraints::x11(&window).constrain_content(geometry.size);
+        geometry.size = WindowSizeConstraints::x11(&window, self.xwayland_client_scale())
+            .constrain_content(geometry.size);
 
         let can_move = !self.session_lock.active()
             && record_info
@@ -575,6 +597,7 @@ impl XwmHandler for State {
                 titlebar_height,
                 _,
                 _,
+                parent_offscreen,
             )) if can_move && (x.is_some() || y.is_some()) => {
                 let mut requested_content = placed;
                 if let Some(x) = x {
@@ -589,11 +612,15 @@ impl XwmHandler for State {
                     geometry.size.w.max(1),
                     (geometry.size.h + titlebar_height).max(1),
                 ));
-                let (clamped_outer, target_output) = self.clamp_x11_floating_position(
-                    previous_output.as_ref(),
-                    requested_outer,
-                    outer_size,
-                );
+                let (clamped_outer, target_output) = if parent_offscreen {
+                    (requested_outer, previous_output.clone())
+                } else {
+                    self.clamp_x11_floating_position(
+                        previous_output.as_ref(),
+                        requested_outer,
+                        outer_size,
+                    )
+                };
                 let location_changed = previous_location != Some(clamped_outer);
                 let output_changed =
                     target_output.is_some() && previous_output.as_ref() != target_output.as_ref();
@@ -619,7 +646,7 @@ impl XwmHandler for State {
                 }
                 geometry.loc = clamped_outer + Point::from((0, titlebar_height)) - content_loc;
             }
-            Some((_, _, _, Some(placed), _, _, _, _)) => {
+            Some((_, _, _, Some(placed), _, _, _, _, _)) => {
                 geometry.loc = placed;
             }
             _ => {

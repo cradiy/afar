@@ -554,3 +554,40 @@ fn floating_windows_stack_above_tiled_windows_only_in_tiling_layouts() {
         assert_eq!(server.window_under(overlap).unwrap().window, tiled.id);
     }
 }
+
+#[test]
+fn portrait_natural_size_is_preserved_when_floated_unless_both_axes_exceed_fraction() {
+    let settings = Settings::parse(
+        std::path::Path::new("portrait.kdl"),
+        r#"window-rules {
+            rule app-id="test.portrait" { open-floating #true; }
+            rule app-id="test.large" { open-floating #true; }
+        }"#,
+    )
+    .unwrap();
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, settings).unwrap();
+    output(&mut server, (1691, 1004), 1.);
+    let mut client = Client::new(&mut server);
+
+    let portrait = client.window_with(&mut server, (456, 964), |top| {
+        top.set_app_id("test.portrait".into());
+    });
+    let large = client.window_with(&mut server, (1500, 950), |top| {
+        top.set_app_id("test.large".into());
+    });
+    policy.reconcile_windows(&mut server, true);
+
+    client.sync(&mut server);
+    assert!(server.window(&portrait.id).unwrap().has_floating_override());
+    assert_eq!(
+        server.window(&portrait.id).unwrap().geometry().unwrap().size,
+        (456, 964).into()
+    );
+    assert!(server.window_pending(&portrait.id).is_none());
+    assert_eq!(
+        server.window_pending(&large.id).unwrap().size,
+        Some((1183, 702).into())
+    );
+    client.commit(&mut server, &large.surface, (1183, 702));
+}

@@ -2520,6 +2520,176 @@ fn installed_xwayland_hidpi_scaling_sets_client_scale_xsettings_and_updates_dyna
 
 #[test]
 #[ignore = "requires AFAR_XWAYLAND_EXECUTABLE; run with --test-threads=1"]
+fn installed_xwayland_hidpi_fixed_size_hints_do_not_double_scale() {
+    use smithay::reexports::x11rb::{
+        properties::WmSizeHints,
+        protocol::xproto::{AtomEnum, CreateWindowAux, PropMode, WindowClass},
+        wrapper::ConnectionExt as _,
+    };
+
+    enum Cmd {
+        ReadSize,
+        Stop,
+    }
+    enum Reply {
+        Mapped(u32),
+        Size(u16, u16),
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            refresh_millihertz: 60_000,
+            size: (2560, 1600).into(),
+            scale: 1.5,
+            location: (0, 0).into(),
+        },
+    );
+    server
+        .start_xwayland(options(
+            &PathBuf::from(std::env::var_os("AFAR_XWAYLAND_EXECUTABLE").unwrap()),
+            directory.path(),
+            Duration::from_secs(5),
+        ))
+        .unwrap();
+
+    let (mut loop_, source) = attach(server);
+    let (display, authority) = match next_event(&mut loop_, &source, &mut Vec::new()) {
+        XWaylandEvent::Ready {
+            display,
+            xauthority,
+        } => (display, xauthority),
+        event => panic!("not ready: {event:?}"),
+    };
+    let authentication = cookie(&authority);
+
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let socket = UnixStream::connect(format!(
+            "/tmp/.X11-unix/X{}",
+            display.trim_start_matches(':')
+        ))
+        .unwrap();
+        let stream = DefaultStream::from_unix_stream(socket).unwrap().0;
+        let conn = RustConnection::connect_to_stream_with_auth_info(
+            stream,
+            0,
+            b"MIT-MAGIC-COOKIE-1".to_vec(),
+            authentication,
+        )
+        .unwrap();
+        let atom = |name: &[u8]| conn.intern_atom(false, name).unwrap().reply().unwrap().atom;
+        let screen = &conn.setup().roots[0];
+
+        let utility = conn.generate_id().unwrap();
+        conn.create_window(
+            screen.root_depth,
+            utility,
+            screen.root,
+            704,
+            83,
+            81,
+            759,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new().background_pixel(0xefefef),
+        )
+        .unwrap();
+        let window_type = atom(b"_NET_WM_WINDOW_TYPE");
+        let utility_type = atom(b"_NET_WM_WINDOW_TYPE_UTILITY");
+        conn.change_property32(
+            PropMode::REPLACE,
+            utility,
+            window_type,
+            AtomEnum::ATOM,
+            &[utility_type],
+        )
+        .unwrap();
+        WmSizeHints {
+            min_size: Some((81, 759)),
+            max_size: Some((81, 759)),
+            base_size: Some((0, 0)),
+            size_increment: Some((2, 2)),
+            ..Default::default()
+        }
+        .set_normal_hints(&conn, utility)
+        .unwrap();
+        conn.map_window(utility).unwrap();
+        conn.clear_area(false, utility, 0, 0, 0, 0).unwrap();
+        conn.flush().unwrap();
+        reply_tx.send(Reply::Mapped(utility)).unwrap();
+
+        while let Ok(Cmd::ReadSize) = cmd_rx.recv() {
+            let geom = conn.get_geometry(utility).unwrap().reply().unwrap();
+            reply_tx
+                .send(Reply::Size(geom.width, geom.height))
+                .unwrap();
+        }
+    });
+
+    let wait_reply = |loop_: &mut EventLoop<Vec<WaylandEvent>>| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(reply) = reply_rx.try_recv() {
+                return reply;
+            }
+            assert!(Instant::now() < deadline, "X11 HiDPI hints worker timed out");
+            loop_
+                .dispatch(Duration::from_millis(5), &mut Vec::new())
+                .unwrap();
+        }
+    };
+
+    let Reply::Mapped(utility_xid) = wait_reply(&mut loop_) else {
+        panic!("expected Mapped reply");
+    };
+    until(&mut loop_, &source, |server| {
+        server
+            .windows()
+            .any(|window| window.x11_window_id() == Some(utility_xid) && window.is_mapped())
+    });
+
+    {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        let utility_win = server
+            .windows()
+            .find(|window| window.x11_window_id() == Some(utility_xid))
+            .unwrap();
+        assert!(utility_win.prefers_floating());
+        assert!(utility_win.size_constraints().is_fixed_size());
+        assert_eq!(utility_win.geometry().unwrap().size, (54, 506).into());
+        let id = utility_win.id().clone();
+        assert!(server.place_window(&id, (469, 55).into()));
+        assert_eq!(
+            server.window(&id).unwrap().geometry().unwrap().size,
+            (54, 506).into()
+        );
+    }
+
+    loop_
+        .dispatch(Duration::from_millis(20), &mut Vec::new())
+        .unwrap();
+    cmd_tx.send(Cmd::ReadSize).unwrap();
+    let Reply::Size(width, height) = wait_reply(&mut loop_) else {
+        panic!("expected Size reply");
+    };
+    assert_eq!((width, height), (81, 759));
+
+    cmd_tx.send(Cmd::Stop).unwrap();
+    worker.join().unwrap();
+    assert!(source.as_source_mut().server_mut().stop_xwayland().unwrap());
+    let exited = next_event(&mut loop_, &source, &mut Vec::new());
+    assert!(matches!(exited, XWaylandEvent::Exited { .. }));
+}
+
+#[test]
+#[ignore = "requires AFAR_XWAYLAND_EXECUTABLE; run with --test-threads=1"]
 fn installed_xwayland_keyboard_grab_inhibits_shortcuts_and_respects_focus_and_override() {
     use rustix::fs::{MemfdFlags, memfd_create};
     use selection_bridge::WindowConfigureLog;

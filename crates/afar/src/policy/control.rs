@@ -599,16 +599,24 @@ pub(super) fn floating_geometry(
     area: Rectangle<i32, Logical>,
     configured: Option<Size<i32, Logical>>,
 ) -> Rectangle<i32, Logical> {
+    let bounds = floating_fraction(area.size);
+    let natural = window
+        .floating_natural_size()
+        .or_else(|| window.geometry().map(|geometry| geometry.size));
     let size = window
         .floating_user_size()
         .or(configured)
+        .or_else(|| window.prefers_floating().then_some(natural).flatten())
         .or_else(|| {
             window
-                .prefers_floating()
+                .location()
+                .is_none()
                 .then(|| {
-                    window
-                        .floating_natural_size()
-                        .or_else(|| window.geometry().map(|geometry| geometry.size))
+                    natural.filter(|size| {
+                        size.w <= area.size.w
+                            && size.h <= area.size.h
+                            && (size.w <= bounds.w || size.h <= bounds.h)
+                    })
                 })
                 .flatten()
         })
@@ -632,14 +640,18 @@ pub(super) fn floating_geometry(
     Rectangle::new(reachable_position(area, size, location), size)
 }
 
+fn floating_fraction(area: Size<i32, Logical>) -> Size<i32, Logical> {
+    Size::from((
+        (i64::from(area.w) * 7 / 10).max(1) as i32,
+        (i64::from(area.h) * 7 / 10).max(1) as i32,
+    ))
+}
+
 fn initial_floating_size(
     natural: Option<Size<i32, Logical>>,
     area: Size<i32, Logical>,
 ) -> Size<i32, Logical> {
-    let bounds = Size::from((
-        (i64::from(area.w) * 7 / 10).max(1) as i32,
-        (i64::from(area.h) * 7 / 10).max(1) as i32,
-    ));
+    let bounds = floating_fraction(area);
     natural
         .filter(|size| size.w <= bounds.w && size.h <= bounds.h)
         .unwrap_or(bounds)
