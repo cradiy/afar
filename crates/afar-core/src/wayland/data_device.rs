@@ -10,17 +10,23 @@ use smithay::{
     reexports::wayland_server::DisplayHandle,
     utils::Serial,
     wayland::selection::{
-        SelectionHandler, SelectionTarget,
+        SelectionHandler, SelectionSource, SelectionTarget,
         data_device::{
-            DataDeviceHandler, DataDeviceState, set_data_device_focus,
-            set_data_device_selection,
+            DataDeviceHandler, DataDeviceState, clear_data_device_selection,
+            current_data_device_selection_userdata, request_data_device_client_selection,
+            set_data_device_focus, set_data_device_selection,
         },
         ext_data_control::{DataControlHandler, DataControlState},
-        primary_selection::{PrimarySelectionHandler, PrimarySelectionState, set_primary_focus},
+        primary_selection::{
+            PrimarySelectionHandler, PrimarySelectionState, clear_primary_selection,
+            current_primary_selection_userdata, request_primary_client_selection, set_primary_focus,
+            set_primary_selection,
+        },
         wlr_data_control::{
             DataControlHandler as WlrDataControlHandler, DataControlState as WlrDataControlState,
         },
     },
+    xwayland::xwm::XwmId,
 };
 
 use super::{InputActivity, Resource, State, WlSurface};
@@ -79,28 +85,164 @@ impl State {
 const PNG_MIME_TYPE: &str = "image/png";
 const CLIPBOARD_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[derive(Debug, Clone)]
+pub(super) enum SelectionPayload {
+    Png(Arc<[u8]>),
+    X11(XwmId),
+}
+
+fn spawn_selection_writer(fd: OwnedFd, bytes: Arc<[u8]>) {
+    if let Err(error) = std::thread::Builder::new()
+        .name("afar-clipboard".into())
+        .spawn(move || write_selection_bytes(fd, &bytes))
+    {
+        log::warn!("Failed to spawn clipboard writer thread: {error}");
+    }
+}
+
 impl SelectionHandler for State {
-    type SelectionUserData = Option<Arc<[u8]>>;
+    type SelectionUserData = SelectionPayload;
+
+    fn new_selection(
+        &mut self,
+        ty: SelectionTarget,
+        source: Option<SelectionSource>,
+        seat: Seat<Self>,
+    ) {
+        if seat != self.seat {
+            return;
+        }
+        if let Some(xwm) = self.xwm.as_mut() {
+            let result = xwm.new_selection(ty, source.map(|source| source.mime_types()));
+            self.xwm_result(result);
+        }
+    }
 
     fn send_selection(
         &mut self,
         ty: SelectionTarget,
         mime_type: String,
         fd: OwnedFd,
-        _seat: Seat<Self>,
+        seat: Seat<Self>,
         user_data: &Self::SelectionUserData,
     ) {
-        if ty != SelectionTarget::Clipboard || mime_type != PNG_MIME_TYPE {
+        if seat != self.seat {
             return;
         }
-        let Some(bytes) = user_data.as_ref().map(Arc::clone) else {
-            return;
+        match user_data {
+            SelectionPayload::Png(bytes) => {
+                if ty == SelectionTarget::Clipboard && mime_type == PNG_MIME_TYPE {
+                    spawn_selection_writer(fd, Arc::clone(bytes));
+                }
+            }
+            SelectionPayload::X11(xwm_id) => {
+                if let Some(xwm) = self.xwm.as_mut().filter(|current| current.id() == *xwm_id)
+                    && let Err(error) = xwm.send_selection(ty, mime_type, fd)
+                {
+                    log::debug!("Failed to fulfill Wayland request from X11 selection: {error}");
+                }
+            }
+        }
+    }
+}
+
+impl State {
+    pub(super) fn send_selection_to_x11(
+        &mut self,
+        selection: SelectionTarget,
+        mime_type: String,
+        fd: OwnedFd,
+    ) {
+        match selection {
+            SelectionTarget::Clipboard => {
+                let server_payload =
+                    current_data_device_selection_userdata::<Self>(&self.seat).map(|data| data.clone());
+                match server_payload {
+                    Some(SelectionPayload::Png(bytes)) => {
+                        if mime_type == PNG_MIME_TYPE {
+                            spawn_selection_writer(fd, bytes);
+                        }
+                        return;
+                    }
+                    Some(SelectionPayload::X11(_)) => return,
+                    None => {}
+                }
+                if let Err(error) =
+                    request_data_device_client_selection::<Self>(&self.seat, mime_type, fd)
+                {
+                    log::debug!("Failed to fulfill X11 clipboard request: {error}");
+                }
+            }
+            SelectionTarget::Primary => {
+                let has_server_payload =
+                    current_primary_selection_userdata::<Self>(&self.seat).is_some();
+                if has_server_payload {
+                    return;
+                }
+                if let Err(error) =
+                    request_primary_client_selection::<Self>(&self.seat, mime_type, fd)
+                {
+                    log::debug!("Failed to fulfill X11 primary selection request: {error}");
+                }
+            }
+        }
+    }
+
+    pub(super) fn set_x11_selection(
+        &mut self,
+        xwm: XwmId,
+        selection: SelectionTarget,
+        mime_types: Vec<String>,
+    ) {
+        match selection {
+            SelectionTarget::Clipboard => set_data_device_selection::<Self>(
+                &self.data_device.display,
+                &self.seat,
+                mime_types,
+                SelectionPayload::X11(xwm),
+            ),
+            SelectionTarget::Primary => set_primary_selection::<Self>(
+                &self.data_device.display,
+                &self.seat,
+                mime_types,
+                SelectionPayload::X11(xwm),
+            ),
+        }
+    }
+
+    pub(super) fn clear_x11_selection(
+        &mut self,
+        xwm: Option<XwmId>,
+        selection: SelectionTarget,
+    ) {
+        let matches_owner = |payload: &SelectionPayload| {
+            matches!(payload, SelectionPayload::X11(owner) if xwm.is_none_or(|expected| *owner == expected))
         };
-        if let Err(error) = std::thread::Builder::new()
-            .name("afar-clipboard".into())
-            .spawn(move || write_selection_bytes(fd, &bytes))
-        {
-            log::warn!("Failed to spawn clipboard writer thread: {error}");
+        match selection {
+            SelectionTarget::Clipboard => {
+                let owned = current_data_device_selection_userdata::<Self>(&self.seat)
+                    .is_some_and(|payload| matches_owner(&payload));
+                if owned {
+                    clear_data_device_selection::<Self>(&self.data_device.display, &self.seat);
+                }
+            }
+            SelectionTarget::Primary => {
+                let owned = current_primary_selection_userdata::<Self>(&self.seat)
+                    .is_some_and(|payload| matches_owner(&payload));
+                if owned {
+                    clear_primary_selection::<Self>(&self.data_device.display, &self.seat);
+                }
+            }
+        }
+    }
+
+    pub(super) fn sync_compositor_selection_to_xwm(&mut self) {
+        let has_png = current_data_device_selection_userdata::<Self>(&self.seat)
+            .is_some_and(|payload| matches!(&*payload, SelectionPayload::Png(_)));
+        if has_png && let Some(xwm) = self.xwm.as_mut() {
+            let result =
+                xwm.new_selection(SelectionTarget::Clipboard, Some(vec![PNG_MIME_TYPE.to_owned()]));
+            self.xwm_result(result);
         }
     }
 }
@@ -229,8 +371,9 @@ impl super::WaylandServer {
             &self.state.data_device.display,
             &self.state.seat,
             vec![PNG_MIME_TYPE.to_owned()],
-            Some(png),
+            SelectionPayload::Png(png),
         );
+        self.state.sync_compositor_selection_to_xwm();
     }
 
     /// Enable standard xdg-toplevel-drag v1 with pointer and touch window moves.

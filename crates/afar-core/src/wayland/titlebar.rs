@@ -1241,11 +1241,11 @@ impl PointerGrab<State> for TitlebarGrab {
                         )
                     })
                     == Some(TitlebarPart::Button(*kind));
-                if let Some(TitlebarPress::Button { inside: slot, .. }) = &mut data.titlebar_press {
-                    if *slot != inside {
-                        *slot = inside;
-                        data.output_update = true;
-                    }
+                if let Some(TitlebarPress::Button { inside: slot, .. }) = &mut data.titlebar_press
+                    && *slot != inside
+                {
+                    *slot = inside;
+                    data.output_update = true;
                 }
                 let next_hover = inside.then(|| (window.clone(), TitlebarPart::Button(*kind)));
                 data.set_hovered_titlebar(next_hover);
@@ -1327,6 +1327,14 @@ impl PointerGrab<State> for TitlebarGrab {
     fn gesture_hold_end(&mut self, _: &mut State, _: &mut PointerInnerHandle<'_, State>, _: &smithay::input::pointer::GestureHoldEndEvent) {}
 }
 
+pub(super) struct TitlebarRenderParams {
+    pub(super) location: Point<f64, Physical>,
+    pub(super) resize: Scale<f64>,
+    pub(super) scale: Scale<f64>,
+    pub(super) opacity: f32,
+    pub(super) corner_radius: u32,
+}
+
 impl State {
     pub(super) fn set_hovered_titlebar(&mut self, next: Option<(WindowId, TitlebarPart)>) {
         if self.hovered_titlebar != next {
@@ -1375,15 +1383,18 @@ impl State {
         &self,
         renderer: &mut R,
         window: &Window,
-        location: Point<f64, Physical>,
-        resize: Scale<f64>,
-        scale: Scale<f64>,
-        opacity: f32,
-        corner_radius: u32,
+        params: TitlebarRenderParams,
     ) -> Result<Option<MemoryRenderBufferRenderElement<R>>, R::Error>
     where
         R::TextureId: Send + Clone + 'static,
     {
+        let TitlebarRenderParams {
+            location,
+            resize,
+            scale,
+            opacity,
+            corner_radius,
+        } = params;
         if window.titlebar_height <= 0 || !window.mapped {
             return Ok(None);
         }
@@ -1566,8 +1577,10 @@ mod tests {
             TitlebarButtonStyle::TrafficLights,
             TitlebarButtonStyle::Minimal,
         ] {
-            let mut style = TitlebarStyle::default();
-            style.button_style = button_style;
+            let mut style = TitlebarStyle {
+                button_style,
+                ..Default::default()
+            };
             style.icons.close = TitlebarIconSource::Glyph("X".into());
             let argb = rasterize_titlebar(
                 &style,

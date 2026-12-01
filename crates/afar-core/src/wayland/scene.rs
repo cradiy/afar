@@ -765,11 +765,13 @@ impl WaylandServer {
                         match self.state.window_titlebar_element(
                             renderer,
                             win,
-                            titlebar_loc,
-                            resize,
-                            scale,
-                            opacity,
-                            style.corner_radius,
+                            super::titlebar::TitlebarRenderParams {
+                                location: titlebar_loc,
+                                resize,
+                                scale,
+                                opacity,
+                                corner_radius: style.corner_radius,
+                            },
                         ) {
                             Ok(Some(element)) => {
                                 tree.push((SceneElement::Decoration(element), None));

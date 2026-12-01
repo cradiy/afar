@@ -1127,13 +1127,13 @@ impl State {
                 } else {
                     window.resize = None;
                 }
-            } else if window.x11().is_some() && window.resize.take().is_some() {
-                if let Some(size) = window.geometry().map(|g| g.size)
-                    && size != interaction.initial.size
-                {
-                    window.floating.user_size = Some(size);
-                    window.floating.position_recovered = false;
-                }
+            } else if window.x11().is_some()
+                && window.resize.take().is_some()
+                && let Some(size) = window.geometry().map(|g| g.size)
+                && size != interaction.initial.size
+            {
+                window.floating.user_size = Some(size);
+                window.floating.position_recovered = false;
             }
         }
         if matches!(interaction.input, Input::Pointer) {

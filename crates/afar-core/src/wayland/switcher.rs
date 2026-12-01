@@ -1189,11 +1189,13 @@ impl WaylandServer {
             && let Some(titlebar) = self.state.window_titlebar_element(
                 renderer,
                 window,
-                corner.to_f64(),
-                Scale::from(fit),
-                scale,
-                opacity,
-                self.state.appearance.corner_radius,
+                super::titlebar::TitlebarRenderParams {
+                    location: corner.to_f64(),
+                    resize: Scale::from(fit),
+                    scale,
+                    opacity,
+                    corner_radius: self.state.appearance.corner_radius,
+                },
             )?
         {
             elements.push(SceneElement::Decoration(titlebar));

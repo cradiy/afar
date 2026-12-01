@@ -1,13 +1,13 @@
 use std::{
     cell::RefCell,
     io,
-    os::unix::net::UnixStream,
+    os::{fd::OwnedFd, unix::net::UnixStream},
     sync::{Arc, Weak},
     time::Duration,
 };
 
 use super::{
-    State, Window, WindowId, WindowSizeConstraints, WlSurface,
+    InputActivity, State, Window, WindowId, WindowSizeConstraints, WlSurface,
     window::{WindowProtocol, WindowRole},
 };
 use smithay::{
@@ -16,7 +16,7 @@ use smithay::{
         wayland_server::{Client, DisplayHandle, Resource},
     },
     utils::{Logical, Rectangle},
-    wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState},
+    wayland::{selection::SelectionTarget, xwayland_shell::{XWaylandShellHandler, XWaylandShellState}},
     xwayland::{
         X11Surface, X11Wm, XwmHandler,
         xwm::{Reorder, WmWindowProperty, XwmId},
@@ -82,6 +82,7 @@ impl Runtime {
             wm.set_keyboard_focus(None)
                 .map_err(|error| io::Error::other(error.to_string()))?;
             state.xwm = Some(wm);
+            state.sync_compositor_selection_to_xwm();
             return Ok(true);
         }
         Ok(false)
@@ -508,6 +509,41 @@ impl XwmHandler for State {
     }
     fn unabove_request(&mut self, _: XwmId, window: X11Surface) {
         self.request_x11_above(&window, false);
+    }
+    fn allow_selection_access(&mut self, xwm: XwmId, _: SelectionTarget) -> bool {
+        !self.session_lock.active()
+            && self.input_activity == InputActivity::Enabled
+            && self.xwm.as_ref().is_some_and(|current| current.id() == xwm)
+            && self
+                .focused_window()
+                .is_some_and(|id| self.windows[&id.surface].x11().is_some())
+    }
+    fn send_selection(
+        &mut self,
+        xwm: XwmId,
+        selection: SelectionTarget,
+        mime_type: String,
+        fd: OwnedFd,
+    ) {
+        if !self.allow_selection_access(xwm, selection) {
+            return;
+        }
+        self.send_selection_to_x11(selection, mime_type, fd);
+    }
+    fn new_selection(&mut self, xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
+        if self.session_lock.active()
+            || self.input_activity != InputActivity::Enabled
+            || !self.xwm.as_ref().is_some_and(|current| current.id() == xwm)
+        {
+            return;
+        }
+        self.set_x11_selection(xwm, selection, mime_types);
+    }
+    fn cleared_selection(&mut self, xwm: XwmId, selection: SelectionTarget) {
+        if !self.xwm.as_ref().is_some_and(|current| current.id() == xwm) {
+            return;
+        }
+        self.clear_x11_selection(Some(xwm), selection);
     }
     fn disconnected(&mut self, _: XwmId) {
         if self.xwm_error.is_none() {

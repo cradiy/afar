@@ -416,6 +416,14 @@ impl WaylandServer {
                     self.state.remove_window(&surface);
                 }
                 self.state.xwm.take();
+                self.state.clear_x11_selection(
+                    None,
+                    smithay::wayland::selection::SelectionTarget::Clipboard,
+                );
+                self.state.clear_x11_selection(
+                    None,
+                    smithay::wayland::selection::SelectionTarget::Primary,
+                );
                 self.state.x11_ids.clear();
                 self.state.xwm_setup.take();
                 self.state.xwm_error.take();

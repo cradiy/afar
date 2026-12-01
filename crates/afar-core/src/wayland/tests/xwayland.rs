@@ -1419,3 +1419,753 @@ fn privileged_shell_checks_serial_lifetimes_and_denies_ordinary_bindings() {
         });
     }
 }
+
+mod selection_bridge {
+    use super::*;
+    use std::os::fd::AsFd;
+    use wayland_client::{
+        Connection, event_created_child,
+        protocol::{
+            wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_keyboard,
+        },
+    };
+    use wayland_protocols::{
+        wp::primary_selection::zv1::client::{
+            zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1 as PrimaryManager,
+            zwp_primary_selection_device_v1::{
+                self as primary_device, ZwpPrimarySelectionDeviceV1 as PrimaryDevice,
+            },
+            zwp_primary_selection_offer_v1::{
+                self as primary_offer, ZwpPrimarySelectionOfferV1 as PrimaryOffer,
+            },
+            zwp_primary_selection_source_v1::{
+                self as primary_source, ZwpPrimarySelectionSourceV1 as PrimarySource,
+            },
+        },
+        xdg::shell::client::{xdg_surface, xdg_toplevel},
+    };
+
+    #[derive(Default)]
+    pub(super) struct WindowConfigure(pub(super) Vec<u32>);
+    pub(super) type WindowConfigureLog = Arc<Mutex<WindowConfigure>>;
+    #[derive(Default)]
+    pub(super) struct KeyboardEnters(pub(super) Vec<u32>);
+    pub(super) type KeyboardEnterLog = Arc<Mutex<KeyboardEnters>>;
+
+    impl Dispatch<xdg_surface::XdgSurface, WindowConfigureLog> for Probe {
+        fn event(
+            _: &mut Self,
+            _: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            log: &WindowConfigureLog,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                log.lock().unwrap().0.push(serial);
+            }
+        }
+    }
+
+    impl Dispatch<xdg_toplevel::XdgToplevel, WindowConfigureLog> for Probe {
+        fn event(
+            _: &mut Self,
+            _: &xdg_toplevel::XdgToplevel,
+            _: xdg_toplevel::Event,
+            _: &WindowConfigureLog,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<wl_keyboard::WlKeyboard, KeyboardEnterLog> for Probe {
+        fn event(
+            _: &mut Self,
+            _: &wl_keyboard::WlKeyboard,
+            event: wl_keyboard::Event,
+            log: &KeyboardEnterLog,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_keyboard::Event::Enter { serial, .. } = event {
+                log.lock().unwrap().0.push(serial);
+            }
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct Managers {
+        pub(super) data: Option<wl_data_device_manager::WlDataDeviceManager>,
+        pub(super) primary: Option<PrimaryManager>,
+    }
+    pub(super) type ManagerLog = Arc<Mutex<Managers>>;
+
+    impl Dispatch<wl_registry::WlRegistry, ManagerLog> for Probe {
+        fn event(
+            _: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            managers: &ManagerLog,
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                ..
+            } = event
+            {
+                let mut managers = managers.lock().unwrap();
+                match interface.as_str() {
+                    "wl_data_device_manager" => {
+                        managers.data = Some(registry.bind(name, 3, qh, ()));
+                    }
+                    "zwp_primary_selection_device_manager_v1" => {
+                        managers.primary = Some(registry.bind(name, 1, qh, ()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct DataState {
+        pub(super) selection: Option<wl_data_offer::WlDataOffer>,
+        pub(super) selection_seen: usize,
+    }
+    pub(super) type DataStateLog = Arc<Mutex<DataState>>;
+    pub(super) type DataOfferMimes = Arc<Mutex<Vec<String>>>;
+
+    impl Dispatch<wl_data_device::WlDataDevice, DataStateLog> for Probe {
+        fn event(
+            _: &mut Self,
+            _: &wl_data_device::WlDataDevice,
+            event: wl_data_device::Event,
+            log: &DataStateLog,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_data_device::Event::Selection { id } = event {
+                let mut log = log.lock().unwrap();
+                log.selection = id;
+                log.selection_seen += 1;
+            }
+        }
+        event_created_child!(Probe, wl_data_device::WlDataDevice, [0 => (wl_data_offer::WlDataOffer, DataOfferMimes::default())]);
+    }
+
+    impl Dispatch<wl_data_offer::WlDataOffer, DataOfferMimes> for Probe {
+        fn event(
+            _: &mut Self,
+            _: &wl_data_offer::WlDataOffer,
+            event: wl_data_offer::Event,
+            mimes: &DataOfferMimes,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_data_offer::Event::Offer { mime_type } = event {
+                mimes.lock().unwrap().push(mime_type);
+            }
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct PrimaryState {
+        pub(super) selection: Option<PrimaryOffer>,
+        pub(super) selection_seen: usize,
+    }
+    pub(super) type PrimaryStateLog = Arc<Mutex<PrimaryState>>;
+    #[derive(Default)]
+    pub(super) struct PrimaryOfferMimes(pub(super) Vec<String>);
+    pub(super) type PrimaryOfferLog = Arc<Mutex<PrimaryOfferMimes>>;
+
+    impl Dispatch<PrimaryDevice, PrimaryStateLog> for Probe {
+        fn event(
+            _: &mut Self,
+            _: &PrimaryDevice,
+            event: primary_device::Event,
+            log: &PrimaryStateLog,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let primary_device::Event::Selection { id } = event {
+                let mut log = log.lock().unwrap();
+                log.selection = id;
+                log.selection_seen += 1;
+            }
+        }
+        event_created_child!(Probe, PrimaryDevice, [0 => (PrimaryOffer, PrimaryOfferLog::default())]);
+    }
+
+    impl Dispatch<PrimaryOffer, PrimaryOfferLog> for Probe {
+        fn event(
+            _: &mut Self,
+            _: &PrimaryOffer,
+            event: primary_offer::Event,
+            mimes: &PrimaryOfferLog,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let primary_offer::Event::Offer { mime_type } = event {
+                mimes.lock().unwrap().0.push(mime_type);
+            }
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct PendingSends {
+        pub(super) clipboard: Vec<(String, std::os::fd::OwnedFd)>,
+        pub(super) primary: Vec<(String, std::os::fd::OwnedFd)>,
+    }
+    pub(super) type PendingSendLog = Arc<Mutex<PendingSends>>;
+
+    impl Dispatch<wl_data_source::WlDataSource, PendingSendLog> for Probe {
+        fn event(
+            _: &mut Self,
+            _: &wl_data_source::WlDataSource,
+            event: wl_data_source::Event,
+            log: &PendingSendLog,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_data_source::Event::Send { mime_type, fd } = event {
+                log.lock().unwrap().clipboard.push((mime_type, fd));
+            }
+        }
+    }
+
+    impl Dispatch<PrimarySource, PendingSendLog> for Probe {
+        fn event(
+            _: &mut Self,
+            _: &PrimarySource,
+            event: primary_source::Event,
+            log: &PendingSendLog,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let primary_source::Event::Send { mime_type, fd } = event {
+                log.lock().unwrap().primary.push((mime_type, fd));
+            }
+        }
+    }
+
+    pub(super) fn pump_client(client: &mut TestClient) {
+        let _ = client.connection.flush();
+        client.queue.dispatch_pending(&mut client.probe).unwrap();
+        if let Some(read) = client.queue.prepare_read() {
+            let fd = read.connection_fd();
+            let mut fds = [rustix::event::PollFd::new(&fd, rustix::event::PollFlags::IN)];
+            if rustix::event::poll(&mut fds, Some(&rustix::event::Timespec::default())).unwrap() > 0
+            {
+                let _ = read.read();
+                client.queue.dispatch_pending(&mut client.probe).unwrap();
+            }
+        }
+    }
+
+    pub(super) fn read_offer_bytes<F>(
+        loop_: &mut EventLoop<'static, Vec<WaylandEvent>>,
+        native: &mut TestClient,
+        request: F,
+    ) -> Vec<u8>
+    where
+        F: FnOnce(std::os::fd::BorrowedFd<'_>),
+    {
+        let (reader, writer) = UnixStream::pair().unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        request(writer.as_fd());
+        drop(writer);
+        pump_client(native);
+        let (done_tx, done_rx) = mpsc::channel();
+        let reader_thread = std::thread::spawn(move || {
+            let mut reader = reader;
+            let mut buf = Vec::new();
+            reader.read_to_end(&mut buf).unwrap();
+            done_tx.send(buf).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let bytes = loop {
+            match done_rx.try_recv() {
+                Ok(bytes) => break bytes,
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(error) => panic!("reader thread failed: {error}"),
+            }
+            assert!(Instant::now() < deadline, "timed out reading X11 selection offer");
+            loop_
+                .dispatch(Duration::from_millis(5), &mut Vec::new())
+                .unwrap();
+            pump_client(native);
+        };
+        reader_thread.join().unwrap();
+        bytes
+    }
+}
+
+#[test]
+#[ignore = "requires AFAR_XWAYLAND_EXECUTABLE; run with --test-threads=1"]
+fn installed_xwayland_clipboard_and_primary_selection_bridge_and_respect_focus_and_lock() {
+    use rustix::fs::{MemfdFlags, memfd_create};
+    use selection_bridge::{
+        DataOfferMimes, DataStateLog, KeyboardEnterLog, ManagerLog, PendingSendLog,
+        PrimaryOfferLog, PrimaryStateLog, WindowConfigureLog, pump_client, read_offer_bytes,
+    };
+    use smithay::reexports::x11rb::{
+        protocol::{
+            Event,
+            xproto::{
+                Atom, AtomEnum, CreateWindowAux, EventMask, PropMode, SELECTION_NOTIFY_EVENT,
+                SelectionNotifyEvent, WindowClass,
+            },
+        },
+        wrapper::ConnectionExt as _,
+    };
+
+    enum WorkerCmd {
+        ReadSelection { primary: bool, mime: &'static [u8] },
+        ClaimSelections,
+        Stop,
+    }
+
+    enum WorkerReply {
+        Mapped(u32),
+        Selection(Option<Vec<u8>>),
+        Claimed,
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            refresh_millihertz: 0,
+            size: (320, 240).into(),
+            scale: 1.,
+            location: (0, 0).into(),
+        },
+    );
+
+    let mut native = TestClient::connect(&mut server);
+    let (_native_surface, _native_xdg, _native_top, _native_buf, native_id) = {
+        let surface = native.create_surface();
+        let cfg = WindowConfigureLog::default();
+        let xdg = native.probe.xdg.as_ref().unwrap().get_xdg_surface(
+            &surface,
+            &native.queue.handle(),
+            cfg.clone(),
+        );
+        let top = xdg.get_toplevel(&native.queue.handle(), cfg.clone());
+        surface.commit();
+        native.sync(&mut server);
+        let serial = *cfg.lock().unwrap().0.last().unwrap();
+        let file = fs::File::from(memfd_create(c"afar-x11-sel-shm", MemfdFlags::CLOEXEC).unwrap());
+        let (w, h) = (40, 30);
+        file.set_len((w * h * 4) as u64).unwrap();
+        let pool = native.probe.shm.as_ref().unwrap().create_pool(
+            std::os::fd::AsFd::as_fd(&file),
+            w * h * 4,
+            &native.queue.handle(),
+            (),
+        );
+        let buffer = pool.create_buffer(
+            0,
+            w,
+            h,
+            w * 4,
+            wayland_client::protocol::wl_shm::Format::Argb8888,
+            &native.queue.handle(),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        pool.destroy();
+        xdg.ack_configure(serial);
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+        surface.commit();
+        native.sync(&mut server);
+        let sid = native.server_surface(&server, &surface).id();
+        let id = server
+            .windows()
+            .find(|window| window.surface_id() == &sid)
+            .unwrap()
+            .id()
+            .clone();
+        (surface, xdg, top, (file, buffer), id)
+    };
+    let keyboard_log = KeyboardEnterLog::default();
+    let _keyboard = native.probe.seat.as_ref().unwrap().get_keyboard(
+        &native.queue.handle(),
+        keyboard_log.clone(),
+    );
+    native.sync(&mut server);
+    let managers = ManagerLog::default();
+    native
+        .connection
+        .display()
+        .get_registry(&native.queue.handle(), managers.clone());
+    native.sync(&mut server);
+    let managers = managers.lock().unwrap();
+    let data_mgr = managers.data.clone().unwrap();
+    let primary_mgr = managers.primary.clone().unwrap();
+    drop(managers);
+    let seat = native.probe.seat.as_ref().unwrap().clone();
+    let data_log = DataStateLog::default();
+    let data_device = data_mgr.get_data_device(&seat, &native.queue.handle(), data_log.clone());
+    let primary_log = PrimaryStateLog::default();
+    let primary_device = primary_mgr.get_device(&seat, &native.queue.handle(), primary_log.clone());
+    native.sync(&mut server);
+
+    server
+        .start_xwayland(options(
+            &PathBuf::from(std::env::var_os("AFAR_XWAYLAND_EXECUTABLE").unwrap()),
+            directory.path(),
+            Duration::from_secs(5),
+        ))
+        .unwrap();
+    let (mut loop_, source) = attach(server);
+    let sync_native = |native: &mut TestClient, loop_: &mut EventLoop<Vec<WaylandEvent>>| {
+        native.sync_with(|| {
+            loop_
+                .dispatch(Duration::from_millis(5), &mut Vec::new())
+                .unwrap()
+        });
+    };
+    let (display, authority) = match next_event(&mut loop_, &source, &mut Vec::new()) {
+        XWaylandEvent::Ready {
+            display,
+            xauthority,
+        } => (display, xauthority),
+        event => panic!("not ready: {event:?}"),
+    };
+    let authentication = cookie(&authority);
+
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let socket = UnixStream::connect(format!(
+            "/tmp/.X11-unix/X{}",
+            display.trim_start_matches(':')
+        ))
+        .unwrap();
+        let stream = DefaultStream::from_unix_stream(socket).unwrap().0;
+        let conn = RustConnection::connect_to_stream_with_auth_info(
+            stream,
+            0,
+            b"MIT-MAGIC-COOKIE-1".to_vec(),
+            authentication,
+        )
+        .unwrap();
+        let screen = &conn.setup().roots[0];
+        let window = conn.generate_id().unwrap();
+        conn.create_window(
+            screen.root_depth,
+            window,
+            screen.root,
+            0,
+            0,
+            60,
+            40,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new()
+                .background_pixel(0x224466)
+                .event_mask(EventMask::PROPERTY_CHANGE),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        conn.map_window(window).unwrap();
+        conn.clear_area(false, window, 0, 0, 0, 0).unwrap();
+        conn.flush().unwrap();
+
+        let intern = |name: &[u8]| conn.intern_atom(false, name).unwrap().reply().unwrap().atom;
+        let clipboard_atom = intern(b"CLIPBOARD");
+        let primary_atom = intern(b"PRIMARY");
+        let utf8_atom = intern(b"UTF8_STRING");
+        let targets_atom = intern(b"TARGETS");
+        let recv_prop = intern(b"AFAR_TEST_SEL");
+
+        reply_tx.send(WorkerReply::Mapped(window)).unwrap();
+
+        let serve_selection_request = |req: smithay::reexports::x11rb::protocol::xproto::SelectionRequestEvent| {
+            let mut prop = AtomEnum::NONE.into();
+            if req.property != u32::from(AtomEnum::NONE) {
+                if req.target == targets_atom {
+                    conn.change_property32(
+                        PropMode::REPLACE,
+                        req.requestor,
+                        req.property,
+                        AtomEnum::ATOM,
+                        &[targets_atom, utf8_atom],
+                    )
+                    .unwrap();
+                    prop = req.property;
+                } else if req.target == utf8_atom {
+                    let payload = if req.selection == clipboard_atom {
+                        b"x11-clip".as_slice()
+                    } else {
+                        b"x11-primary".as_slice()
+                    };
+                    conn.change_property8(
+                        PropMode::REPLACE,
+                        req.requestor,
+                        req.property,
+                        utf8_atom,
+                        payload,
+                    )
+                    .unwrap();
+                    prop = req.property;
+                }
+            }
+            conn.send_event(
+                false,
+                req.requestor,
+                EventMask::NO_EVENT,
+                SelectionNotifyEvent {
+                    response_type: SELECTION_NOTIFY_EVENT,
+                    sequence: 0,
+                    time: req.time,
+                    requestor: req.requestor,
+                    selection: req.selection,
+                    target: req.target,
+                    property: prop,
+                },
+            )
+            .unwrap();
+            conn.flush().unwrap();
+        };
+
+        loop {
+            while let Some(event) = conn.poll_for_event().unwrap() {
+                if let Event::SelectionRequest(req) = event {
+                    serve_selection_request(req);
+                }
+            }
+            match cmd_rx.try_recv() {
+                Ok(WorkerCmd::ReadSelection { primary, mime }) => {
+                    let selection = if primary { primary_atom } else { clipboard_atom };
+                    let target: Atom = intern(mime);
+                    conn.delete_property(window, recv_prop).unwrap();
+                    conn.convert_selection(window, selection, target, recv_prop, 0u32)
+                        .unwrap();
+                    conn.flush().unwrap();
+                    let data = loop {
+                        match conn.wait_for_event().unwrap() {
+                            Event::SelectionNotify(notify) if notify.requestor == window => {
+                                if notify.property == u32::from(AtomEnum::NONE) {
+                                    break None;
+                                }
+                                let reply = conn
+                                    .get_property(true, window, recv_prop, AtomEnum::ANY, 0, 1024)
+                                    .unwrap()
+                                    .reply()
+                                    .unwrap();
+                                break Some(reply.value);
+                            }
+                            Event::SelectionRequest(req) => serve_selection_request(req),
+                            _ => {}
+                        }
+                    };
+                    reply_tx.send(WorkerReply::Selection(data)).unwrap();
+                }
+                Ok(WorkerCmd::ClaimSelections) => {
+                    conn.set_selection_owner(window, clipboard_atom, 0u32).unwrap();
+                    conn.set_selection_owner(window, primary_atom, 0u32).unwrap();
+                    conn.flush().unwrap();
+                    reply_tx.send(WorkerReply::Claimed).unwrap();
+                }
+                Ok(WorkerCmd::Stop) | Err(mpsc::TryRecvError::Disconnected) => break,
+                Err(mpsc::TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+    });
+
+    let WorkerReply::Mapped(xid) = reply_rx.recv().unwrap() else {
+        panic!("expected mapped X11 window");
+    };
+    until(&mut loop_, &source, |server| {
+        server
+            .windows()
+            .any(|window| window.x11_window_id() == Some(xid) && window.is_mapped())
+    });
+    let x11_id = {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        assert!(server.place_window(&native_id, (0, 0).into()));
+        let x11_id = server
+            .windows()
+            .find(|window| window.x11_window_id() == Some(xid))
+            .unwrap()
+            .id()
+            .clone();
+        assert!(server.place_window(&x11_id, (80, 0).into()));
+        assert!(server.set_keyboard_focus(Some(&native_id)));
+        x11_id
+    };
+    sync_native(&mut native, &mut loop_);
+    let serial = *keyboard_log.lock().unwrap().0.last().unwrap();
+
+    // Native client owns both Clipboard and Primary selections.
+    let pending_sends = PendingSendLog::default();
+    let clip_src = data_mgr.create_data_source(&native.queue.handle(), pending_sends.clone());
+    clip_src.offer("text/plain;charset=utf-8".into());
+    data_device.set_selection(Some(&clip_src), serial);
+    let prim_src = primary_mgr.create_source(&native.queue.handle(), pending_sends.clone());
+    prim_src.offer("text/plain;charset=utf-8".into());
+    primary_device.set_selection(Some(&prim_src), serial);
+    sync_native(&mut native, &mut loop_);
+
+    let wait_worker = |loop_: &mut EventLoop<Vec<WaylandEvent>>,
+                       native: &mut TestClient,
+                       pending_sends: &PendingSendLog| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(reply) = reply_rx.try_recv() {
+                return reply;
+            }
+            assert!(Instant::now() < deadline, "X11 selection worker timed out");
+            loop_
+                .dispatch(Duration::from_millis(5), &mut Vec::new())
+                .unwrap();
+            pump_client(native);
+            let (clip_sends, prim_sends) = {
+                let mut guard = pending_sends.lock().unwrap();
+                (
+                    std::mem::take(&mut guard.clipboard),
+                    std::mem::take(&mut guard.primary),
+                )
+            };
+            for (_, fd) in clip_sends {
+                let mut file = std::fs::File::from(fd);
+                let _ = file.write_all(b"wl-clip");
+            }
+            for (_, fd) in prim_sends {
+                let mut file = std::fs::File::from(fd);
+                let _ = file.write_all(b"wl-primary");
+            }
+        }
+    };
+
+    // 1. Unfocused X11 cannot read Wayland selections.
+    cmd_tx
+        .send(WorkerCmd::ReadSelection {
+            primary: false,
+            mime: b"UTF8_STRING",
+        })
+        .unwrap();
+    let WorkerReply::Selection(denied) = wait_worker(&mut loop_, &mut native, &pending_sends) else {
+        panic!("expected selection reply");
+    };
+    assert_eq!(denied, None, "unfocused X11 client must not read clipboard");
+
+    // 2. Focused X11 reads Wayland clipboard and primary selections.
+    assert!(source.as_source_mut().server_mut().set_keyboard_focus(Some(&x11_id)));
+    loop_.dispatch(Duration::from_millis(5), &mut Vec::new()).unwrap();
+
+    cmd_tx
+        .send(WorkerCmd::ReadSelection {
+            primary: false,
+            mime: b"UTF8_STRING",
+        })
+        .unwrap();
+    let WorkerReply::Selection(x11_got_clip) =
+        wait_worker(&mut loop_, &mut native, &pending_sends)
+    else {
+        panic!("expected selection reply");
+    };
+    assert_eq!(x11_got_clip.as_deref(), Some(b"wl-clip".as_slice()));
+
+    cmd_tx
+        .send(WorkerCmd::ReadSelection {
+            primary: true,
+            mime: b"UTF8_STRING",
+        })
+        .unwrap();
+    let WorkerReply::Selection(x11_got_prim) =
+        wait_worker(&mut loop_, &mut native, &pending_sends)
+    else {
+        panic!("expected selection reply");
+    };
+    assert_eq!(x11_got_prim.as_deref(), Some(b"wl-primary".as_slice()));
+
+    // 3. Compositor-owned PNG clipboard reaches X11.
+    let png_bytes = b"\x89PNG\r\n\x1a\nclip";
+    source
+        .as_source_mut()
+        .server_mut()
+        .set_clipboard_png(Arc::from(png_bytes.as_slice()));
+    loop_.dispatch(Duration::from_millis(5), &mut Vec::new()).unwrap();
+    cmd_tx
+        .send(WorkerCmd::ReadSelection {
+            primary: false,
+            mime: b"image/png",
+        })
+        .unwrap();
+    let WorkerReply::Selection(x11_got_png) = wait_worker(&mut loop_, &mut native, &pending_sends)
+    else {
+        panic!("expected selection reply");
+    };
+    assert_eq!(x11_got_png.as_deref(), Some(png_bytes.as_slice()));
+
+    // 4. X11 claims CLIPBOARD + PRIMARY; focused native Wayland client reads both.
+    cmd_tx.send(WorkerCmd::ClaimSelections).unwrap();
+    assert!(matches!(
+        wait_worker(&mut loop_, &mut native, &pending_sends),
+        WorkerReply::Claimed
+    ));
+    assert!(source.as_source_mut().server_mut().set_keyboard_focus(Some(&native_id)));
+    until(&mut loop_, &source, |_| {
+        pump_client(&mut native);
+        let data = data_log.lock().unwrap();
+        let prim = primary_log.lock().unwrap();
+        let clip_ready = data.selection.as_ref().is_some_and(|offer| {
+            offer
+                .data::<DataOfferMimes>()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|mime| mime == "text/plain;charset=utf-8")
+        });
+        let prim_ready = prim.selection.as_ref().is_some_and(|offer| {
+            offer
+                .data::<PrimaryOfferLog>()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .0
+                .iter()
+                .any(|mime| mime == "text/plain;charset=utf-8")
+        });
+        clip_ready && prim_ready
+    });
+    let clip_offer = data_log.lock().unwrap().selection.clone().unwrap();
+    let clip_bytes = read_offer_bytes(&mut loop_, &mut native, |fd| {
+        clip_offer.receive("text/plain;charset=utf-8".into(), fd);
+    });
+    assert_eq!(clip_bytes, b"x11-clip");
+
+    let prim_offer = primary_log.lock().unwrap().selection.clone().unwrap();
+    let prim_bytes = read_offer_bytes(&mut loop_, &mut native, |fd| {
+        prim_offer.receive("text/plain;charset=utf-8".into(), fd);
+    });
+    assert_eq!(prim_bytes, b"x11-primary");
+
+    // 5. Stopping XWayland clears X11-owned Wayland selections.
+    let seen_clip_before_exit = data_log.lock().unwrap().selection_seen;
+    let seen_prim_before_exit = primary_log.lock().unwrap().selection_seen;
+    cmd_tx.send(WorkerCmd::Stop).unwrap();
+    worker.join().unwrap();
+    assert!(source.as_source_mut().server_mut().stop_xwayland().unwrap());
+    let exited = next_event(&mut loop_, &source, &mut Vec::new());
+    assert!(matches!(exited, XWaylandEvent::Exited { .. }));
+    sync_native(&mut native, &mut loop_);
+    let data = data_log.lock().unwrap();
+    let prim = primary_log.lock().unwrap();
+    assert!(data.selection_seen > seen_clip_before_exit && data.selection.is_none());
+    assert!(prim.selection_seen > seen_prim_before_exit && prim.selection.is_none());
+}

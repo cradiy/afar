@@ -861,11 +861,13 @@ impl WaylandServer {
                         .window_titlebar_element(
                             renderer,
                             window,
-                            (0.0, 0.0).into(),
-                            Scale::from(1.0),
-                            Scale::from(plan.scale),
-                            1.0,
-                            self.state.appearance.corner_radius,
+                            super::titlebar::TitlebarRenderParams {
+                                location: (0.0, 0.0).into(),
+                                resize: Scale::from(1.0),
+                                scale: Scale::from(plan.scale),
+                                opacity: 1.0,
+                                corner_radius: self.state.appearance.corner_radius,
+                            },
                         )
                         .map_err(io::Error::other)?
                     {
