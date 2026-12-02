@@ -642,3 +642,125 @@ window-rules {
     assert!(!server.window(&resizable.id).unwrap().has_floating_override());
     assert!(server.window(&resizable.id).unwrap().tiled_geometry().is_some());
 }
+
+#[test]
+fn late_title_update_applies_initial_title_rule_once_and_respects_manual_override() {
+    let initial = settings(
+        r#"window-rules {
+        rule title="Android Emulator*" { open-floating #true; }
+    }"#,
+    );
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, initial).unwrap();
+    output(&mut server, (1691, 1004), 1.);
+    let mut client = Client::new(&mut server);
+
+    // Window maps with a placeholder title, so it starts tiled.
+    let first = client.window_with(&mut server, (456, 964), |top| {
+        top.set_app_id("Emulator".into());
+        top.set_title("Emulator".into());
+    });
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &mut policy, &[&first]);
+    assert!(!server.window(&first.id).unwrap().has_floating_override());
+    assert!(server.window(&first.id).unwrap().tiled_geometry().is_some());
+
+    // Late title update within the initial window matches the snapshot rule and preserves portrait size.
+    first
+        .top
+        .set_title("Android Emulator - Pixel_10:5554".into());
+    first.surface.commit();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &mut policy, &[&first]);
+    let window = server.window(&first.id).unwrap();
+    assert!(window.has_floating_override());
+    assert!(window.tiled_geometry().is_none());
+    assert_eq!(window.geometry().unwrap().size, (456, 964).into());
+
+    // Manual tiling settles the initial rule; subsequent title updates stay tiled.
+    command(
+        &mut policy,
+        &mut server,
+        &first,
+        afar_control::Action::SetFloating { floating: false },
+    );
+    settle(&mut client, &mut server, &mut policy, &[&first]);
+    assert!(!server.window(&first.id).unwrap().has_floating_override());
+    first
+        .top
+        .set_title("Android Emulator - Pixel_10:5555".into());
+    first.surface.commit();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &mut policy, &[&first]);
+    assert!(
+        !server.window(&first.id).unwrap().has_floating_override(),
+        "manual retile must not be undone by subsequent title changes"
+    );
+
+    // An explicit manual operation before the late title update also retires pending title matching.
+    let second = client.window_with(&mut server, (456, 964), |top| {
+        top.set_app_id("Emulator".into());
+        top.set_title("Emulator".into());
+    });
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &mut policy, &[&first, &second]);
+    command(
+        &mut policy,
+        &mut server,
+        &second,
+        afar_control::Action::Resize { dx: -80, dy: 0 },
+    );
+    settle(&mut client, &mut server, &mut policy, &[&first, &second]);
+    second
+        .top
+        .set_title("Android Emulator - Pixel_11:5556".into());
+    second.surface.commit();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &mut policy, &[&first, &second]);
+    assert!(
+        !server.window(&second.id).unwrap().has_floating_override(),
+        "manual layout/resize action must retire pending late-title rules"
+    );
+
+    // Hot-reloading a new title rule must not retroactively match windows mapped earlier.
+    let unrelated = client.window_with(&mut server, (320, 200), |top| {
+        top.set_app_id("org.example.Notes".into());
+        top.set_title("Scratchpad".into());
+    });
+    policy.reconcile_windows(&mut server, true);
+    settle(
+        &mut client,
+        &mut server,
+        &mut policy,
+        &[&first, &second, &unrelated],
+    );
+    assert!(
+        policy
+            .offer_configuration(
+                &mut server,
+                settings(
+                    r#"window-rules {
+        rule title="Retroactive*" { open-floating #true; }
+    }"#,
+                ),
+            )
+            .unwrap()
+    );
+    unrelated.top.set_title("Retroactive Float".into());
+    unrelated.surface.commit();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    settle(
+        &mut client,
+        &mut server,
+        &mut policy,
+        &[&first, &second, &unrelated],
+    );
+    assert!(
+        !server.window(&unrelated.id).unwrap().has_floating_override(),
+        "reloaded title rules must not apply retroactively to earlier mappings"
+    );
+}

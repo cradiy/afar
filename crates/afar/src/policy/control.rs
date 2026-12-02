@@ -444,6 +444,11 @@ impl DesktopPolicy {
             operation,
         );
         log::info!(target: "afar::layout", "Layout operation target={target:?} operation={operation:?} result={result:?}");
+        if let Ok(outcome) = result
+            && outcome != OperationOutcome::Unchanged
+        {
+            self.initial_rules.settle(server, target);
+        }
         result
     }
 
@@ -483,6 +488,7 @@ impl DesktopPolicy {
                 .set_floating(server, self.settings.borrow().layout, target, geometry);
         log::info!(target: "afar::layout", "Floating request target={target:?} enabled={enabled} user_size={user_size:?} natural_size={natural_size:?} geometry={geometry:?} result={result:?}");
         let outcome = result?;
+        self.initial_rules.settle(server, target);
         if outcome != OperationOutcome::Unchanged && !self.recovery.contains(target) {
             self.recovery.push(target.clone());
         }
@@ -500,11 +506,26 @@ impl DesktopPolicy {
                 .window(target)
                 .is_some_and(|window| window.tiled_geometry().is_some())
         {
-            return self
-                .layout
-                .resize_by(server, self.settings.borrow().layout, target, delta);
+            let outcome = self.layout.resize_by(
+                server,
+                self.settings.borrow().layout,
+                target,
+                delta,
+            )?;
+            if outcome != OperationOutcome::Unchanged {
+                self.initial_rules.settle(server, target);
+            }
+            return Ok(outcome);
         }
         let outcome = server.execute_window_operation(target, operation)?;
+        if outcome != OperationOutcome::Unchanged
+            && matches!(
+                operation,
+                WindowOperation::Resize(_) | WindowOperation::Move(_) | WindowOperation::SetMode(_)
+            )
+        {
+            self.initial_rules.settle(server, target);
+        }
         if outcome != OperationOutcome::Unchanged
             && matches!(
                 operation,
@@ -599,28 +620,21 @@ pub(super) fn floating_geometry(
     area: Rectangle<i32, Logical>,
     configured: Option<Size<i32, Logical>>,
 ) -> Rectangle<i32, Logical> {
-    let bounds = floating_fraction(area.size);
-    let natural = window
+    let natural = window.floating_natural_size().or_else(|| {
+        window
+            .location()
+            .is_none()
+            .then(|| window.geometry().map(|geometry| geometry.size))
+            .flatten()
+    });
+    let prefers_natural = window
         .floating_natural_size()
         .or_else(|| window.geometry().map(|geometry| geometry.size));
     let size = window
         .floating_user_size()
         .or(configured)
-        .or_else(|| window.prefers_floating().then_some(natural).flatten())
-        .or_else(|| {
-            window
-                .location()
-                .is_none()
-                .then(|| {
-                    natural.filter(|size| {
-                        size.w <= area.size.w
-                            && size.h <= area.size.h
-                            && (size.w <= bounds.w || size.h <= bounds.h)
-                    })
-                })
-                .flatten()
-        })
-        .unwrap_or_else(|| initial_floating_size(window.floating_natural_size(), area.size));
+        .or_else(|| window.prefers_floating().then_some(prefers_natural).flatten())
+        .unwrap_or_else(|| initial_floating_size(natural, area.size));
     let size = window
         .size_constraints()
         .constrain((size.w.min(area.size.w), size.h.min(area.size.h)).into());
@@ -652,7 +666,13 @@ fn initial_floating_size(
     area: Size<i32, Logical>,
 ) -> Size<i32, Logical> {
     let bounds = floating_fraction(area);
+    let max_area = i64::from(bounds.w) * i64::from(bounds.h);
     natural
-        .filter(|size| size.w <= bounds.w && size.h <= bounds.h)
+        .filter(|size| {
+            size.w <= area.w
+                && size.h <= area.h
+                && (size.w <= bounds.w || size.h <= bounds.h)
+                && i64::from(size.w) * i64::from(size.h) <= max_area
+        })
         .unwrap_or(bounds)
 }

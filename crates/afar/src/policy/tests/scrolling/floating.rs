@@ -590,4 +590,26 @@ fn portrait_natural_size_is_preserved_when_floated_unless_both_axes_exceed_fract
         Some((1183, 702).into())
     );
     client.commit(&mut server, &large.surface, (1183, 702));
+
+    // Toggling floating manually via Super+V on a previously tiled portrait window also preserves its portrait natural size.
+    let tiled_portrait = client.window_with(&mut server, (456, 964), |top| {
+        top.set_app_id("test.tiled_portrait".into());
+    });
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&tiled_portrait]);
+    assert!(
+        server
+            .window(&tiled_portrait.id)
+            .unwrap()
+            .tiled_geometry()
+            .is_some()
+    );
+    chord(&mut server, &mut policy, &[125, 47]);
+    commit_float(&mut client, &mut server, &tiled_portrait, (456, 964));
+    assert!(
+        server
+            .window(&tiled_portrait.id)
+            .unwrap()
+            .has_floating_override()
+    );
 }

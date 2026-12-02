@@ -202,6 +202,17 @@ pub(crate) struct WindowRule {
 }
 
 impl WindowRule {
+    pub(crate) fn has_initial_effect(&self) -> bool {
+        self.open_floating.is_some()
+            || self.column_width.is_some()
+            || self.focus_on_open.is_some()
+            || self.always_on_top.is_some()
+            || self.open_maximized.is_some()
+            || self.open_fullscreen.is_some()
+            || self.open_on_space.is_some()
+            || self.floating_size.is_some()
+    }
+
     fn merge(&mut self, later: Self) {
         if later.open_floating.is_some() {
             self.open_floating = later.open_floating;
@@ -236,21 +247,29 @@ impl WindowRule {
     }
 }
 
+pub(crate) fn matching_window_rule_in(
+    rules: &[WindowRuleEntry],
+    app_id: Option<&str>,
+    title: Option<&str>,
+) -> Option<WindowRule> {
+    let mut merged = WindowRule::default();
+    let mut matched = false;
+    for entry in rules {
+        if entry.matcher.matches(app_id, title) {
+            merged.merge(entry.rule);
+            matched = true;
+        }
+    }
+    matched.then_some(merged)
+}
+
 impl Settings {
     pub fn matching_window_rule(
         &self,
         app_id: Option<&str>,
         title: Option<&str>,
     ) -> Option<WindowRule> {
-        let mut merged = WindowRule::default();
-        let mut matched = false;
-        for entry in &self.window_rules {
-            if entry.matcher.matches(app_id, title) {
-                merged.merge(entry.rule);
-                matched = true;
-            }
-        }
-        matched.then_some(merged)
+        matching_window_rule_in(&self.window_rules, app_id, title)
     }
 }
 

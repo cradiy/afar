@@ -1,13 +1,19 @@
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
-use afar_core::wayland::{WaylandServer, Window, WindowMapping};
+use afar_core::wayland::{WaylandServer, Window, WindowId, WindowMapping};
 
-use crate::config::{Settings, WindowRule};
+use crate::config::{Settings, WindowRule, WindowRuleEntry, matching_window_rule_in};
+
+const LATE_TITLE_WINDOW: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(super) struct InitialRules {
     observed: u64,
     windows: HashMap<WindowMapping, Initial>,
+    pending_title: HashMap<WindowMapping, PendingTitle>,
 }
 
 struct Initial {
@@ -16,14 +22,26 @@ struct Initial {
     background: bool,
 }
 
+struct PendingTitle {
+    initial_title: Option<String>,
+    mapped_at: Instant,
+    rules: Vec<WindowRuleEntry>,
+}
+
 impl InitialRules {
     pub(super) fn observe(&mut self, server: &WaylandServer, settings: &Settings) {
+        let now = Instant::now();
         self.windows.retain(|mapping, _| {
             server
                 .window(mapping.id())
                 .and_then(Window::mapping)
                 .as_ref()
                 == Some(mapping)
+        });
+        self.pending_title.retain(|mapping, entry| {
+            server.window(mapping.id()).is_some_and(|window| {
+                window.mapping().as_ref() == Some(mapping) && window.parent().is_none()
+            }) && now.saturating_duration_since(entry.mapped_at) <= LATE_TITLE_WINDOW
         });
         for window in server.mapped_windows() {
             let sequence = window.mapping_order().unwrap();
@@ -34,13 +52,14 @@ impl InitialRules {
             if window.parent().is_some() {
                 continue;
             }
-            if let Some(rule) = settings.matching_window_rule(
-                window.app_id().as_deref(),
-                window.title().as_deref(),
-            ) {
+            let mapping = window.mapping().unwrap();
+            let app_id = window.app_id();
+            let title = window.title();
+            if let Some(rule) = settings.matching_window_rule(app_id.as_deref(), title.as_deref())
+            {
                 log::info!(target: "afar::rules", "Initial window rule target={:?} rule={rule:?}", window.id());
                 self.windows.insert(
-                    window.mapping().unwrap(),
+                    mapping.clone(),
                     Initial {
                         rule,
                         placed: false,
@@ -48,6 +67,56 @@ impl InitialRules {
                     },
                 );
             }
+            let has_unmatched_title_rule = settings.window_rules.iter().any(|entry| {
+                entry.matcher.title.is_some()
+                    && entry.rule.has_initial_effect()
+                    && !entry.matcher.matches(app_id.as_deref(), title.as_deref())
+            });
+            if has_unmatched_title_rule {
+                self.pending_title.insert(
+                    mapping,
+                    PendingTitle {
+                        initial_title: title,
+                        mapped_at: now,
+                        rules: settings.window_rules.clone(),
+                    },
+                );
+            }
+        }
+        let mut resolved = Vec::new();
+        for (mapping, entry) in &self.pending_title {
+            let window = server.window(mapping.id()).unwrap();
+            let title = window.title();
+            if !title.as_deref().is_some_and(|text| !text.is_empty()) || title == entry.initial_title
+            {
+                continue;
+            }
+            let app_id = window.app_id();
+            let matches_title_rule = entry.rules.iter().any(|rule_entry| {
+                rule_entry.matcher.title.is_some()
+                    && rule_entry.rule.has_initial_effect()
+                    && rule_entry
+                        .matcher
+                        .matches(app_id.as_deref(), title.as_deref())
+            });
+            if matches_title_rule
+                && let Some(rule) =
+                    matching_window_rule_in(&entry.rules, app_id.as_deref(), title.as_deref())
+            {
+                resolved.push((mapping.clone(), rule));
+            }
+        }
+        for (mapping, rule) in resolved {
+            self.pending_title.remove(&mapping);
+            log::info!(target: "afar::rules", "Late-title initial window rule target={:?} rule={rule:?}", mapping.id());
+            self.windows.insert(
+                mapping,
+                Initial {
+                    rule,
+                    placed: false,
+                    background: false,
+                },
+            );
         }
         if let Some(mapping) = server
             .keyboard_focus()
@@ -57,6 +126,12 @@ impl InitialRules {
         {
             // Once selected, this is an ordinary window for later focus recovery.
             initial.background = false;
+        }
+    }
+
+    pub(super) fn settle(&mut self, server: &WaylandServer, target: &WindowId) {
+        if let Some(mapping) = server.window(target).and_then(Window::mapping) {
+            self.pending_title.remove(&mapping);
         }
     }
 

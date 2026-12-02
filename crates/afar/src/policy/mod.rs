@@ -488,11 +488,15 @@ impl DesktopPolicy {
             let mut placements = Vec::new();
             let mut staged = HashMap::new();
             for window in view.windows().filter(|window| {
-                window.mapping_order().unwrap() > self.last_mapping || window.location().is_none()
+                window.mapping_order().unwrap() > self.last_mapping
+                    || window.location().is_none()
+                    || self.initial_rules.placement(window).is_some()
             }) {
                 let Some(bounds) = window_work_area(view, window) else {
                     continue;
                 };
+                let is_new = window.mapping_order().unwrap() > self.last_mapping
+                    || window.location().is_none();
                 next_mapping = next_mapping.max(window.mapping_order().unwrap());
                 let initial = self.initial_rules.placement(window);
                 if let Some(rule) = initial {
@@ -565,6 +569,12 @@ impl DesktopPolicy {
                         target: window.mapping().unwrap(),
                         geometry: Some(geometry),
                     });
+                } else if open_floating == Some(false) && !is_new && window.has_floating_override()
+                {
+                    placements.push(WindowPlacement::FloatingOverride {
+                        target: window.mapping().unwrap(),
+                        geometry: None,
+                    });
                 } else if window.location().is_none() {
                     let size = window.geometry().unwrap().size;
                     let requested = if let Some(loc) = window.x11_requested_location() {
@@ -599,7 +609,11 @@ impl DesktopPolicy {
                         size: None,
                     });
                 }
-                if active && !window.is_minimized() && self.initial_rules.allows_focus(window) {
+                if active
+                    && !window.is_minimized()
+                    && (is_new || initial.and_then(|rule| rule.focus_on_open) == Some(true))
+                    && self.initial_rules.allows_focus(window)
+                {
                     focus.push((
                         window.id().clone(),
                         self.initial_rules.explicit_focus_on_open(window),
