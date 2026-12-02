@@ -49,6 +49,7 @@ mod foreign_toplevel;
 mod gamma;
 mod output_management;
 mod toplevel_management;
+mod workspace;
 
 struct TestClient {
     connection: Connection,

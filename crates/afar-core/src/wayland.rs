@@ -128,6 +128,7 @@ mod transport;
 mod virtual_pointer;
 mod window;
 mod window_mode;
+mod workspace;
 mod xwayland;
 mod xwm;
 
@@ -261,6 +262,7 @@ impl WaylandServer {
     /// Afar AppMenu manager v1 associates xdg toplevels with session-bus menu addresses.
     /// Xdg-toplevel-icon v1 snapshots names and SHM pixels at assignment and applies them on commit.
     /// Xdg-system-bell v1 provides a short visual border pulse without changing focus.
+    /// Ext-workspace v1 exposes interactive desktop workspaces and output membership for unrestricted clients.
     pub fn new() -> Result<Self, InitError> {
         Self::with_keyboard(XkbConfig::default())
     }
@@ -401,6 +403,7 @@ impl WaylandServer {
             pointer_touchpads: Vec::new(),
             surfaces: HashMap::new(),
             spaces: space::Spaces::new(),
+            workspaces: workspace::Workspaces::new(&display.handle()),
             agent_spaces,
             windows: HashMap::new(),
             x11_override_redirect: HashMap::new(),
@@ -543,6 +546,7 @@ impl WaylandServer {
             self.retire_disconnected_clients()?;
             self.dispatch_virtual_pointers();
             self.drive_xwayland()?;
+            self.state.refresh_workspaces();
             self.state.refresh_session_lock();
             self.state.refresh_bell();
             self.state.refresh_layer_focus();
@@ -766,6 +770,7 @@ struct State {
     xwm_error: Option<String>,
     surfaces: HashMap<ObjectId, WlSurface>,
     spaces: space::Spaces,
+    workspaces: workspace::Workspaces,
     agent_spaces: agent_space::AgentSpaces,
     windows: HashMap<ObjectId, Window>,
     x11_override_redirect: HashMap<ObjectId, xwm::X11OverrideRedirect>,

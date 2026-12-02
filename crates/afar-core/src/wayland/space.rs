@@ -96,6 +96,15 @@ impl Spaces {
         self.spaces.iter_mut().find(|space| space.id == id)
     }
 
+    pub(super) fn next_unused_interactive_slot(&self) -> Option<u32> {
+        (1..=9).find(|slot| {
+            !self
+                .spaces
+                .iter()
+                .any(|space| space.kind == SpaceKind::Interactive && space.slot == Some(*slot))
+        })
+    }
+
     pub(super) fn ensure_interactive_slot(&mut self, slot: u32) -> Option<SpaceId> {
         if !(1..=9).contains(&slot) {
             return None;
@@ -245,18 +254,18 @@ impl WaylandServer {
     }
 
     pub fn remove_empty_space(&mut self, id: SpaceId) -> bool {
-        let has_windows = self
-            .state
-            .windows
-            .values()
-            .any(|window| window.mapped && window.space == id);
-        if has_windows || id == self.state.spaces.active() {
-            return false;
-        }
         if self.state.spaces.is_agent(id) {
+            let has_windows = self
+                .state
+                .windows
+                .values()
+                .any(|window| window.mapped && window.space == id);
+            if has_windows || id == self.state.spaces.active() {
+                return false;
+            }
             return self.destroy_agent_space(id);
         }
-        self.state.spaces.remove_empty(id, false)
+        self.state.remove_empty_interactive_space(id)
     }
 
     pub fn switch_space(&mut self, target: SpaceId) -> bool {
@@ -269,6 +278,34 @@ impl WaylandServer {
 }
 
 impl State {
+    pub(super) fn interactive_spaces(&self) -> Vec<SpaceInfo> {
+        let mut spaces: Vec<_> = self
+            .spaces
+            .spaces
+            .iter()
+            .filter(|space| space.kind == SpaceKind::Interactive)
+            .map(|space| self.space_info(space))
+            .collect();
+        spaces.sort_by_key(|space| (space.slot.unwrap_or(u32::MAX), space.id.raw()));
+        spaces
+    }
+
+    pub(super) fn remove_empty_interactive_space(&mut self, id: SpaceId) -> bool {
+        if self.spaces.kind(id) != Some(SpaceKind::Interactive) {
+            return false;
+        }
+        let has_windows = self
+            .windows
+            .values()
+            .any(|window| window.mapped && window.space == id);
+        if self.spaces.remove_empty(id, has_windows) {
+            self.placement_update = true;
+            true
+        } else {
+            false
+        }
+    }
+
     fn space_info(&self, space: &Space) -> SpaceInfo {
         let window_count = self
             .windows
