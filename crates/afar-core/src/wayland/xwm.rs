@@ -50,6 +50,7 @@ impl Runtime {
                     Some(&[
                         "_NET_SUPPORTING_WM_CHECK",
                         "_NET_WM_NAME",
+                        "_NET_WM_ICON",
                         "_NET_CLIENT_LIST",
                         "_NET_CLIENT_LIST_STACKING",
                         "_NET_ACTIVE_WINDOW",
@@ -607,6 +608,7 @@ impl XWaylandShellHandler for State {
         );
         // Either channel may arrive first. If this is the X11 notification after
         // the Wayland commit, the buffer is already effective.
+        self.refresh_x11_icon(&surface.id());
         let mapping_changed = self.commit_window(&surface);
         self.refresh_window_decoration(&surface.id(), false);
         self.refresh_x11_parents();
@@ -936,6 +938,15 @@ impl XwmHandler for State {
         if property == WmWindowProperty::TransientFor {
             self.update_x11_parent_intent(&window);
             self.refresh_x11_parents();
+        }
+        if property == WmWindowProperty::Icon
+            && let Some(surface) = self
+                .windows
+                .values()
+                .find(|record| record.x11() == Some(&window))
+                .map(|record| record.id.surface.clone())
+        {
+            self.refresh_x11_icon(&surface);
         }
         self.output_update = true;
     }

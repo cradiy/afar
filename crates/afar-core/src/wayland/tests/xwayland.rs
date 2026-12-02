@@ -859,6 +859,7 @@ fn installed_x11_windows_share_scene_and_retire_each_surface_association() {
         let mut expected: Vec<_> = [
             b"_NET_SUPPORTING_WM_CHECK".as_slice(),
             b"_NET_WM_NAME",
+            b"_NET_WM_ICON",
             b"_NET_CLIENT_LIST",
             b"_NET_CLIENT_LIST_STACKING",
             b"_NET_ACTIVE_WINDOW",
@@ -4335,6 +4336,313 @@ fn installed_xwayland_ewmh_minimize_modal_activation_and_attention_lifecycle() {
     cmd_tx.send(Cmd::ReadStates(Target::Sibling)).unwrap();
     let (_, flags) = wait_reply(&mut loop_);
     assert!(!flags.contains(&2));
+
+    cmd_tx.send(Cmd::Stop).unwrap();
+    worker.join().unwrap();
+    assert!(source.as_source_mut().server_mut().stop_xwayland().unwrap());
+    let exited = next_event(&mut loop_, &source, &mut Vec::new());
+    assert!(matches!(exited, XWaylandEvent::Exited { .. }));
+}
+
+#[test]
+#[ignore = "requires AFAR_XWAYLAND_EXECUTABLE; run with --test-threads=1"]
+fn installed_xwayland_net_wm_icon_lifecycle() {
+    use smithay::reexports::x11rb::{
+        connection::Connection as _,
+        protocol::xproto::{
+            AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, CreateWindowAux, PropMode,
+            WindowClass,
+        },
+        rust_connection::RustConnection,
+        wrapper::ConnectionExt as _,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = WaylandServer::new().unwrap();
+    server.enable_desktop_observations();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            refresh_millihertz: 60_000,
+            size: (1280, 720).into(),
+            scale: 1.0,
+            location: (0, 0).into(),
+        },
+    );
+    server
+        .start_xwayland(options(
+            &PathBuf::from(std::env::var_os("AFAR_XWAYLAND_EXECUTABLE").unwrap()),
+            directory.path(),
+            Duration::from_secs(5),
+        ))
+        .unwrap();
+    let (mut loop_, source) = attach(server);
+    let (display, xauthority) = match next_event(&mut loop_, &source, &mut Vec::new()) {
+        XWaylandEvent::Ready {
+            display,
+            xauthority,
+        } => (display, xauthority),
+        other => panic!("unexpected startup event: {other:?}"),
+    };
+    let authentication = cookie(&xauthority);
+
+    enum Cmd {
+        Repaint,
+        RewriteSame,
+        UpdateIcon,
+        DeleteIcon,
+        Stop,
+    }
+    let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let (xid_tx, xid_rx) = mpsc::channel::<(u32, bool)>();
+
+    let worker = std::thread::spawn(move || {
+        let socket = UnixStream::connect(format!(
+            "/tmp/.X11-unix/X{}",
+            display.trim_start_matches(':')
+        ))
+        .unwrap();
+        let stream = DefaultStream::from_unix_stream(socket).unwrap().0;
+        let connection = RustConnection::connect_to_stream_with_auth_info(
+            stream,
+            0,
+            b"MIT-MAGIC-COOKIE-1".to_vec(),
+            authentication,
+        )
+        .unwrap();
+        let screen = &connection.setup().roots[0];
+        let atom = |name: &[u8]| connection.intern_atom(false, name).unwrap().reply().unwrap().atom;
+        let net_supported = atom(b"_NET_SUPPORTED");
+        let net_wm_icon = atom(b"_NET_WM_ICON");
+
+        let supported = connection
+            .get_property(false, screen.root, net_supported, AtomEnum::ATOM, 0, 128)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .value32()
+            .map(|it| it.collect::<Vec<_>>())
+            .unwrap_or_default();
+        let has_net_wm_icon = supported.contains(&net_wm_icon);
+
+        let initial_icon: Vec<u32> = vec![
+            // Frame 1: 2x2 with translucent, transparent, and opaque pixels
+            2, 2, 0x80ff8040, 0x00ffffff, 0xff112233, 0xff445566,
+            // Frame 2: 4x2 non-square frame
+            4, 2, 0xff010101, 0xff020202, 0xff030303, 0xff040404, 0xff050505, 0xff060606,
+            0xff070707, 0xff080808,
+        ];
+        let updated_icon: Vec<u32> = vec![2, 2, 0xffaa1122, 0xffbb3344, 0xffcc5566, 0xffdd7788];
+
+        let win = connection.generate_id().unwrap();
+        connection
+            .create_window(
+                screen.root_depth,
+                win,
+                screen.root,
+                0,
+                0,
+                200,
+                140,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new().background_pixel(0x224466),
+            )
+            .unwrap();
+        connection
+            .change_property32(
+                PropMode::REPLACE,
+                win,
+                net_wm_icon,
+                AtomEnum::CARDINAL,
+                &initial_icon,
+            )
+            .unwrap();
+        connection.map_window(win).unwrap();
+        connection.flush().unwrap();
+        xid_tx.send((win, has_net_wm_icon)).unwrap();
+
+        for cmd in cmd_rx {
+            match cmd {
+                Cmd::Repaint => {
+                    connection
+                        .change_window_attributes(
+                            win,
+                            &ChangeWindowAttributesAux::new().background_pixel(0x335577),
+                        )
+                        .unwrap();
+                    connection.clear_area(false, win, 0, 0, 0, 0).unwrap();
+                    connection.flush().unwrap();
+                    done_tx.send(()).unwrap();
+                }
+                Cmd::RewriteSame => {
+                    connection
+                        .change_property32(
+                            PropMode::REPLACE,
+                            win,
+                            net_wm_icon,
+                            AtomEnum::CARDINAL,
+                            &initial_icon,
+                        )
+                        .unwrap();
+                    connection.flush().unwrap();
+                    done_tx.send(()).unwrap();
+                }
+                Cmd::UpdateIcon => {
+                    connection
+                        .change_property32(
+                            PropMode::REPLACE,
+                            win,
+                            net_wm_icon,
+                            AtomEnum::CARDINAL,
+                            &updated_icon,
+                        )
+                        .unwrap();
+                    connection.flush().unwrap();
+                    done_tx.send(()).unwrap();
+                }
+                Cmd::DeleteIcon => {
+                    connection.delete_property(win, net_wm_icon).unwrap();
+                    connection.flush().unwrap();
+                    done_tx.send(()).unwrap();
+                }
+                Cmd::Stop => break,
+            }
+        }
+    });
+
+    let wait_done = |loop_: &mut EventLoop<Vec<WaylandEvent>>| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match done_rx.try_recv() {
+                Ok(()) => return,
+                Err(mpsc::TryRecvError::Empty) => (),
+                Err(err) => panic!("worker channel error: {err}"),
+            }
+            assert!(Instant::now() < deadline);
+            loop_.dispatch(Duration::from_millis(5), &mut Vec::new()).unwrap();
+        }
+    };
+
+    let (xid, has_net_wm_icon) = xid_rx.recv().unwrap();
+    assert!(has_net_wm_icon, "_NET_SUPPORTED must include _NET_WM_ICON");
+
+    until(&mut loop_, &source, |server| {
+        server
+            .windows()
+            .any(|w| w.x11_window_id() == Some(xid) && w.is_mapped() && w.icon().is_some())
+    });
+
+    let (id, initial_icon_id) = {
+        let guard = source.as_source_ref();
+        let server = guard.server();
+        let window = server
+            .windows()
+            .find(|w| w.x11_window_id() == Some(xid))
+            .unwrap();
+        let icon = window.icon().expect("_NET_WM_ICON must populate window icon");
+        assert!(icon.name().is_none());
+        assert_eq!(icon.images().len(), 2);
+        assert_eq!((icon.images()[0].width(), icon.images()[0].height()), (2, 2));
+        assert_eq!(
+            icon.images()[0].pixels(),
+            &[0x80804020, 0x00000000, 0xff112233, 0xff445566]
+        );
+        assert_eq!((icon.images()[1].width(), icon.images()[1].height()), (4, 2));
+        let (rw, rh, bytes) = crate::wayland::desktop_icon::resolve_window_icon_argb(window, 32)
+            .expect("X11 pixel icon must resolve to titlebar/switcher ARGB");
+        assert_eq!((rw, rh), (32, 32));
+        assert_eq!(bytes.len(), 32 * 32 * 4);
+        (window.id().clone(), icon.id())
+    };
+
+    // Subsequent Wayland surface commits from X11 repaints must not clear the X11 icon.
+    cmd_tx.send(Cmd::Repaint).unwrap();
+    wait_done(&mut loop_);
+    for _ in 0..10 {
+        loop_.dispatch(Duration::from_millis(10), &mut Vec::new()).unwrap();
+    }
+    assert_eq!(
+        source
+            .as_source_ref()
+            .server()
+            .window(&id)
+            .unwrap()
+            .icon()
+            .map(|icon| icon.id()),
+        Some(initial_icon_id),
+        "Wayland surface commit on X11 window must preserve _NET_WM_ICON"
+    );
+
+    // Rewriting identical _NET_WM_ICON must keep the existing snapshot id.
+    source
+        .as_source_mut()
+        .server_mut()
+        .observe_desktop(|_, _| {});
+    cmd_tx.send(Cmd::RewriteSame).unwrap();
+    wait_done(&mut loop_);
+    for _ in 0..10 {
+        loop_.dispatch(Duration::from_millis(10), &mut Vec::new()).unwrap();
+    }
+    assert_eq!(
+        source
+            .as_source_ref()
+            .server()
+            .window(&id)
+            .unwrap()
+            .icon()
+            .map(|icon| icon.id()),
+        Some(initial_icon_id)
+    );
+
+    // Updating _NET_WM_ICON must replace pixels, advance id, and emit WindowChange::Full.
+    source
+        .as_source_mut()
+        .server_mut()
+        .observe_desktop(|_, _| {});
+    cmd_tx.send(Cmd::UpdateIcon).unwrap();
+    wait_done(&mut loop_);
+    until(&mut loop_, &source, |server| {
+        server
+            .window(&id)
+            .and_then(Window::icon)
+            .is_some_and(|icon| icon.id() != initial_icon_id)
+    });
+    let updated_icon = source
+        .as_source_ref()
+        .server()
+        .window(&id)
+        .unwrap()
+        .icon()
+        .unwrap()
+        .clone();
+    assert_eq!(updated_icon.images().len(), 1);
+    assert_eq!(
+        updated_icon.images()[0].pixels(),
+        &[0xffaa1122, 0xffbb3344, 0xffcc5566, 0xffdd7788]
+    );
+    source
+        .as_source_mut()
+        .server_mut()
+        .observe_desktop(|_, changes| {
+            assert!(matches!(changes.windows.get(&id), Some(WindowChange::Full)));
+        });
+
+    // Deleting _NET_WM_ICON must clear Window::icon() and emit WindowChange::Full.
+    cmd_tx.send(Cmd::DeleteIcon).unwrap();
+    wait_done(&mut loop_);
+    until(&mut loop_, &source, |server| {
+        server.window(&id).is_some_and(|w| w.icon().is_none())
+    });
+    source
+        .as_source_mut()
+        .server_mut()
+        .observe_desktop(|_, changes| {
+            assert!(matches!(changes.windows.get(&id), Some(WindowChange::Full)));
+        });
 
     cmd_tx.send(Cmd::Stop).unwrap();
     worker.join().unwrap();

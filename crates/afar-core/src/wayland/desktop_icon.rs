@@ -675,15 +675,15 @@ pub(super) fn resolve_window_icon_argb(window: &Window, phys_px: u32) -> Option<
             }
         })
     {
-        let side = image.size();
-        let mut premul_rgba = Vec::with_capacity((side * side * 4) as usize);
+        let (w, h) = (image.width(), image.height());
+        let mut premul_rgba = Vec::with_capacity((w * h * 4) as usize);
         for &argb in image.pixels() {
             premul_rgba.push(((argb >> 16) & 0xff) as u8);
             premul_rgba.push(((argb >> 8) & 0xff) as u8);
             premul_rgba.push((argb & 0xff) as u8);
             premul_rgba.push(((argb >> 24) & 0xff) as u8);
         }
-        let resampled = resample_premul_rgba_to_argb(&premul_rgba, side, side, phys_px);
+        let resampled = resample_premul_rgba_to_argb(&premul_rgba, w, h, phys_px);
         return Some((phys_px, phys_px, resampled));
     }
     let catalog = DesktopCatalog::global();
@@ -747,7 +747,7 @@ impl AppIconSlot {
         let density = scale.x.max(scale.y).clamp(0.5, 4.0);
         let phys_px = ((f64::from(logical_size.max(12)) * density).round() as i32).clamp(16, 256);
 
-        // 1. Prefer explicit `xdg-toplevel-icon-v1` pixel buffers when provided by the client.
+        // 1. Prefer explicit `xdg-toplevel-icon-v1` or X11 `_NET_WM_ICON` pixel buffers when provided by the client.
         if let Some(icon) = protocol_icon
             && let Some(image) = icon.images().iter().min_by_key(|img| {
                 let effective = (img.size() * img.scale()) as i32;
@@ -763,8 +763,8 @@ impl AppIconSlot {
                 phys_px,
             };
             if self.cached.as_ref().is_none_or(|(prev, _, _)| prev != &key) {
-                let side = image.size();
-                let mut premul_rgba = Vec::with_capacity((side * side * 4) as usize);
+                let (w, h) = (image.width(), image.height());
+                let mut premul_rgba = Vec::with_capacity((w * h * 4) as usize);
                 for &argb in image.pixels() {
                     premul_rgba.push(((argb >> 16) & 0xff) as u8);
                     premul_rgba.push(((argb >> 8) & 0xff) as u8);
@@ -772,7 +772,7 @@ impl AppIconSlot {
                     premul_rgba.push(((argb >> 24) & 0xff) as u8);
                 }
                 let resampled =
-                    resample_premul_rgba_to_argb(&premul_rgba, side, side, phys_px as u32);
+                    resample_premul_rgba_to_argb(&premul_rgba, w, h, phys_px as u32);
                 let buf = MemoryRenderBuffer::from_slice(
                     &resampled,
                     Fourcc::Argb8888,
