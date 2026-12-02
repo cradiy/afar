@@ -182,8 +182,12 @@ impl State {
     }
 }
 
-impl XdgSystemBellHandler for State {
-    fn ring(&mut self, surface: Option<WlSurface>) {
+impl State {
+    pub(super) fn ring_window(&mut self, surface: &WlSurface) {
+        self.ring_bell(Some(surface.clone()));
+    }
+
+    pub(super) fn ring_bell(&mut self, surface: Option<WlSurface>) {
         let window = match surface {
             Some(surface) => {
                 let Some(window) = self.windows.get(&surface.id()) else {
@@ -223,5 +227,11 @@ impl XdgSystemBellHandler for State {
             revision: CommitCounter::default(),
         });
         self.output_update = true;
+    }
+}
+
+impl XdgSystemBellHandler for State {
+    fn ring(&mut self, surface: Option<WlSurface>) {
+        self.ring_bell(surface);
     }
 }

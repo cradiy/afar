@@ -868,6 +868,9 @@ fn installed_x11_windows_share_scene_and_retire_each_surface_association() {
             b"_NET_WM_STATE_MAXIMIZED_HORZ",
             b"_NET_WM_STATE_FULLSCREEN",
             b"_NET_WM_STATE_ABOVE",
+            b"_NET_WM_STATE_HIDDEN",
+            b"_NET_WM_STATE_MODAL",
+            b"_NET_WM_STATE_DEMANDS_ATTENTION",
             b"_NET_WM_MOVERESIZE",
         ]
         .into_iter()
@@ -3931,6 +3934,407 @@ fn installed_xwayland_net_wm_moveresize_moves_and_resizes_floating_windows() {
             .location(),
         Some((180, 130).into())
     );
+
+    cmd_tx.send(Cmd::Stop).unwrap();
+    worker.join().unwrap();
+    assert!(source.as_source_mut().server_mut().stop_xwayland().unwrap());
+    let exited = next_event(&mut loop_, &source, &mut Vec::new());
+    assert!(matches!(exited, XWaylandEvent::Exited { .. }));
+}
+
+#[test]
+#[ignore = "requires AFAR_XWAYLAND_EXECUTABLE; run with --test-threads=1"]
+fn installed_xwayland_ewmh_minimize_modal_activation_and_attention_lifecycle() {
+    use smithay::reexports::x11rb::{
+        connection::Connection as _,
+        protocol::xproto::{
+            AtomEnum, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, PropMode,
+            WindowClass,
+        },
+        rust_connection::RustConnection,
+        wrapper::ConnectionExt as _,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            refresh_millihertz: 60_000,
+            size: (800, 600).into(),
+            scale: 1.0,
+            location: (0, 0).into(),
+        },
+    );
+    server
+        .start_xwayland(options(
+            &PathBuf::from(std::env::var_os("AFAR_XWAYLAND_EXECUTABLE").unwrap()),
+            directory.path(),
+            Duration::from_secs(5),
+        ))
+        .unwrap();
+    let (mut loop_, source) = attach(server);
+    let (display, xauthority) = match next_event(&mut loop_, &source, &mut Vec::new()) {
+        XWaylandEvent::Ready {
+            display,
+            xauthority,
+        } => (display, xauthority),
+        other => panic!("unexpected startup event: {other:?}"),
+    };
+    let authentication = cookie(&xauthority);
+
+    #[derive(Clone, Copy)]
+    enum Target {
+        Main,
+        Sibling,
+    }
+    enum Cmd {
+        MapModal,
+        SendWmChangeState(Target, u32),
+        SendActiveWindow(Target, Option<Target>),
+        UnmapModal,
+        ReadStates(Target),
+        Stop,
+    }
+    let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
+    let (reply_tx, reply_rx) = mpsc::channel::<(Option<u32>, Vec<u32>)>();
+    let (xids_tx, xids_rx) = mpsc::channel::<(u32, u32)>();
+
+    let worker = std::thread::spawn(move || {
+        let socket = UnixStream::connect(format!(
+            "/tmp/.X11-unix/X{}",
+            display.trim_start_matches(':')
+        ))
+        .unwrap();
+        let stream = DefaultStream::from_unix_stream(socket).unwrap().0;
+        let connection = RustConnection::connect_to_stream_with_auth_info(
+            stream,
+            0,
+            b"MIT-MAGIC-COOKIE-1".to_vec(),
+            authentication,
+        )
+        .unwrap();
+        let screen = &connection.setup().roots[0];
+        let atom = |name: &[u8]| connection.intern_atom(false, name).unwrap().reply().unwrap().atom;
+        let wm_change_state = atom(b"WM_CHANGE_STATE");
+        let wm_state_atom = atom(b"WM_STATE");
+        let net_wm_state = atom(b"_NET_WM_STATE");
+        let net_wm_state_hidden = atom(b"_NET_WM_STATE_HIDDEN");
+        let net_wm_state_modal = atom(b"_NET_WM_STATE_MODAL");
+        let net_wm_state_demands = atom(b"_NET_WM_STATE_DEMANDS_ATTENTION");
+        let net_active_window = atom(b"_NET_ACTIVE_WINDOW");
+
+        let main = connection.generate_id().unwrap();
+        connection
+            .create_window(
+                screen.root_depth,
+                main,
+                screen.root,
+                0,
+                0,
+                240,
+                160,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new().background_pixel(0x224466),
+            )
+            .unwrap();
+        connection.map_window(main).unwrap();
+
+        let sibling = connection.generate_id().unwrap();
+        connection
+            .create_window(
+                screen.root_depth,
+                sibling,
+                screen.root,
+                0,
+                0,
+                240,
+                160,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new().background_pixel(0x336644),
+            )
+            .unwrap();
+        connection.map_window(sibling).unwrap();
+
+        let modal = connection.generate_id().unwrap();
+        connection
+            .create_window(
+                screen.root_depth,
+                modal,
+                screen.root,
+                0,
+                0,
+                140,
+                100,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new().background_pixel(0x664422),
+            )
+            .unwrap();
+        connection
+            .change_property32(
+                PropMode::REPLACE,
+                modal,
+                AtomEnum::WM_TRANSIENT_FOR,
+                AtomEnum::WINDOW,
+                &[main],
+            )
+            .unwrap();
+        connection
+            .change_property32(
+                PropMode::REPLACE,
+                modal,
+                net_wm_state,
+                AtomEnum::ATOM,
+                &[net_wm_state_modal],
+            )
+            .unwrap();
+        connection.flush().unwrap();
+        xids_tx.send((main, sibling)).unwrap();
+        xids_tx.send((modal, 0)).unwrap();
+
+        let resolve = |target: Target| match target {
+            Target::Main => main,
+            Target::Sibling => sibling,
+        };
+        let send_root_client_message = |conn: &RustConnection, window: u32, type_: u32, data: [u32; 5]| {
+            let event = ClientMessageEvent::new(32, window, type_, data);
+            conn.send_event(
+                false,
+                screen.root,
+                EventMask::SUBSTRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT,
+                event,
+            )
+            .unwrap();
+            conn.flush().unwrap();
+        };
+
+        for cmd in cmd_rx {
+            match cmd {
+                Cmd::MapModal => {
+                    connection.map_window(modal).unwrap();
+                    connection.flush().unwrap();
+                    reply_tx.send((None, Vec::new())).unwrap();
+                }
+                Cmd::SendWmChangeState(target, state) => {
+                    send_root_client_message(
+                        &connection,
+                        resolve(target),
+                        wm_change_state,
+                        [state, 0, 0, 0, 0],
+                    );
+                    reply_tx.send((None, Vec::new())).unwrap();
+                }
+                Cmd::SendActiveWindow(target, current) => {
+                    let cur = current.map_or(0, resolve);
+                    send_root_client_message(
+                        &connection,
+                        resolve(target),
+                        net_active_window,
+                        [1, 0, cur, 0, 0],
+                    );
+                    reply_tx.send((None, Vec::new())).unwrap();
+                }
+                Cmd::UnmapModal => {
+                    connection.unmap_window(modal).unwrap();
+                    connection.flush().unwrap();
+                    reply_tx.send((None, Vec::new())).unwrap();
+                }
+                Cmd::ReadStates(target) => {
+                    let w = resolve(target);
+                    let wm = connection
+                        .get_property(false, w, wm_state_atom, wm_state_atom, 0, 2)
+                        .unwrap()
+                        .reply()
+                        .unwrap()
+                        .value32()
+                        .and_then(|mut it| it.next());
+                    let net = connection
+                        .get_property(false, w, net_wm_state, AtomEnum::ATOM, 0, 32)
+                        .unwrap()
+                        .reply()
+                        .unwrap()
+                        .value32()
+                        .map(|it| it.collect::<Vec<_>>())
+                        .unwrap_or_default();
+                    let mut flags = Vec::new();
+                    if net.contains(&net_wm_state_hidden) {
+                        flags.push(1);
+                    }
+                    if net.contains(&net_wm_state_demands) {
+                        flags.push(2);
+                    }
+                    if net.contains(&net_wm_state_modal) {
+                        flags.push(3);
+                    }
+                    reply_tx.send((wm, flags)).unwrap();
+                }
+                Cmd::Stop => break,
+            }
+        }
+    });
+
+    let wait_reply = |loop_: &mut EventLoop<Vec<WaylandEvent>>| -> (Option<u32>, Vec<u32>) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match reply_rx.try_recv() {
+                Ok(val) => return val,
+                Err(mpsc::TryRecvError::Empty) => (),
+                Err(err) => panic!("worker channel error: {err}"),
+            }
+            assert!(Instant::now() < deadline);
+            loop_.dispatch(Duration::from_millis(5), &mut Vec::new()).unwrap();
+        }
+    };
+
+    let (main_xid, sibling_xid) = xids_rx.recv().unwrap();
+    let (modal_xid, _) = xids_rx.recv().unwrap();
+    until(&mut loop_, &source, |server| {
+        server
+            .windows()
+            .any(|w| w.x11_window_id() == Some(main_xid) && w.is_mapped())
+            && server
+                .windows()
+                .any(|w| w.x11_window_id() == Some(sibling_xid) && w.is_mapped())
+    });
+
+    let (main_id, sibling_id) = {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        let main_id = server
+            .windows()
+            .find(|w| w.x11_window_id() == Some(main_xid))
+            .unwrap()
+            .id()
+            .clone();
+        let sibling_id = server
+            .windows()
+            .find(|w| w.x11_window_id() == Some(sibling_xid))
+            .unwrap()
+            .id()
+            .clone();
+        assert!(server.place_window(&main_id, (20, 20).into()));
+        assert!(server.place_window(&sibling_id, (320, 20).into()));
+        assert!(server.set_keyboard_focus(Some(&main_id)));
+        (main_id, sibling_id)
+    };
+
+    // 1. Client WM_CHANGE_STATE IconicState minimizes and sets _NET_WM_STATE_HIDDEN + WM_STATE=3.
+    cmd_tx.send(Cmd::SendWmChangeState(Target::Main, 3)).unwrap();
+    wait_reply(&mut loop_);
+    until(&mut loop_, &source, |server| {
+        server.window(&main_id).is_some_and(Window::is_minimized)
+    });
+    cmd_tx.send(Cmd::ReadStates(Target::Main)).unwrap();
+    let (wm_state, flags) = wait_reply(&mut loop_);
+    assert_eq!(wm_state, Some(3));
+    assert!(
+        flags.contains(&1),
+        "minimized window must advertise _NET_WM_STATE_HIDDEN"
+    );
+
+    // Restoring clears _NET_WM_STATE_HIDDEN and restores WM_STATE=1.
+    {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        assert!(server.set_window_minimized(&main_id, false));
+        server.flush().unwrap();
+    }
+    until(&mut loop_, &source, |server| {
+        server.window(&main_id).is_some_and(|w| !w.is_minimized())
+    });
+    cmd_tx.send(Cmd::ReadStates(Target::Main)).unwrap();
+    let (wm_state, flags) = wait_reply(&mut loop_);
+    assert_eq!(wm_state, Some(1));
+    assert!(!flags.contains(&1));
+
+    // 2. X11 modal child redirects focus from parent and restores parent focus when unmapped.
+    assert!(
+        source
+            .as_source_mut()
+            .server_mut()
+            .set_keyboard_focus(Some(&main_id))
+    );
+    cmd_tx.send(Cmd::MapModal).unwrap();
+    wait_reply(&mut loop_);
+    until(&mut loop_, &source, |server| {
+        server.windows().any(|w| {
+            w.x11_window_id() == Some(modal_xid) && w.is_mapped() && w.parent() == Some(&main_id)
+        })
+    });
+    let modal_id = {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        let modal_id = server
+            .windows()
+            .find(|w| w.x11_window_id() == Some(modal_xid))
+            .unwrap()
+            .id()
+            .clone();
+        assert!(server.window(&modal_id).unwrap().is_modal());
+        assert!(server.place_window(&modal_id, (60, 60).into()));
+        modal_id
+    };
+    until(&mut loop_, &source, |server| {
+        server.keyboard_focus() == Some(&modal_id)
+    });
+    assert_eq!(
+        source.as_source_ref().server().keyboard_focus_target(&main_id),
+        Some(modal_id.clone())
+    );
+    cmd_tx.send(Cmd::UnmapModal).unwrap();
+    wait_reply(&mut loop_);
+    until(&mut loop_, &source, |server| {
+        server.keyboard_focus() == Some(&main_id)
+    });
+
+    // 3. Same-client _NET_ACTIVE_WINDOW queues activation; unfocused _NET_ACTIVE_WINDOW sets DEMANDS_ATTENTION.
+    cmd_tx
+        .send(Cmd::SendActiveWindow(Target::Sibling, Some(Target::Main)))
+        .unwrap();
+    wait_reply(&mut loop_);
+    until(&mut loop_, &source, |server| {
+        server.state.activation.has_pending()
+    });
+    assert_eq!(
+        source.as_source_mut().server_mut().take_activation_request(),
+        Some(sibling_id.clone())
+    );
+
+    // Clear focus so an unsolicited _NET_ACTIVE_WINDOW is treated as background attention demand.
+    assert!(
+        source
+            .as_source_mut()
+            .server_mut()
+            .set_keyboard_focus(None)
+    );
+    cmd_tx.send(Cmd::SendActiveWindow(Target::Sibling, None)).unwrap();
+    wait_reply(&mut loop_);
+    until(&mut loop_, &source, |server| server.state.bell.active());
+    assert!(!source.as_source_ref().server().state.activation.has_pending());
+    cmd_tx.send(Cmd::ReadStates(Target::Sibling)).unwrap();
+    let (_, flags) = wait_reply(&mut loop_);
+    assert!(
+        flags.contains(&2),
+        "unfocused activation request must set _NET_WM_STATE_DEMANDS_ATTENTION"
+    );
+
+    // Focusing clears _NET_WM_STATE_DEMANDS_ATTENTION.
+    {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        assert!(server.set_keyboard_focus(Some(&sibling_id)));
+        server.flush().unwrap();
+    }
+    cmd_tx.send(Cmd::ReadStates(Target::Sibling)).unwrap();
+    let (_, flags) = wait_reply(&mut loop_);
+    assert!(!flags.contains(&2));
 
     cmd_tx.send(Cmd::Stop).unwrap();
     worker.join().unwrap();

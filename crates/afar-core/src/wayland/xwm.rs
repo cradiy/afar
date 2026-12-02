@@ -59,6 +59,9 @@ impl Runtime {
                         "_NET_WM_STATE_MAXIMIZED_HORZ",
                         "_NET_WM_STATE_FULLSCREEN",
                         "_NET_WM_STATE_ABOVE",
+                        "_NET_WM_STATE_HIDDEN",
+                        "_NET_WM_STATE_MODAL",
+                        "_NET_WM_STATE_DEMANDS_ATTENTION",
                         "_NET_WM_MOVERESIZE",
                     ]),
                     true,
@@ -293,6 +296,7 @@ impl State {
             let parent = parent.filter(|_| !cyclic);
             if self.windows[&id.surface].parent != parent {
                 self.placement_update = true;
+                self.dialog_focus_dirty = true;
                 self.windows.get_mut(&id.surface).unwrap().parent = parent;
                 self.inherit_parent_pin(&id);
                 self.raise_window_branch(&id.surface);
@@ -300,6 +304,77 @@ impl State {
                 self.refresh_managed_toplevel(&id.surface);
             }
         }
+    }
+    fn find_x11_window(&self, x11: &X11Surface) -> Option<WindowId> {
+        self.windows
+            .values()
+            .find(|record| record.x11() == Some(x11))
+            .map(|record| record.id.clone())
+    }
+    fn request_x11_minimized(&mut self, x11: &X11Surface, minimized: bool) {
+        if x11.is_override_redirect() {
+            return;
+        }
+        let Some(id) = self.find_x11_window(x11) else {
+            return;
+        };
+        self.set_window_minimized(&id, minimized);
+        let actual = self.windows.get(&id.surface).is_some_and(Window::is_minimized);
+        if x11.is_hidden() != actual {
+            let result = x11.set_hidden(actual);
+            self.xwm_result(result);
+        }
+    }
+    fn request_x11_modal(&mut self, x11: &X11Surface, modal: bool) {
+        if x11.is_override_redirect() {
+            return;
+        }
+        let result = x11.set_modal(modal);
+        self.xwm_result(result);
+        if self.find_x11_window(x11).is_some() {
+            self.dialog_focus_dirty = true;
+            self.placement_update = true;
+        }
+    }
+    fn request_x11_demands_attention(&mut self, x11: &X11Surface, demands: bool) {
+        if x11.is_override_redirect() {
+            return;
+        }
+        let target = self.find_x11_window(x11);
+        if demands && target.as_ref() == self.focused_window() {
+            let result = x11.set_demands_attention(false);
+            self.xwm_result(result);
+            return;
+        }
+        let result = x11.set_demands_attention(demands);
+        self.xwm_result(result);
+        if demands
+            && let Some(id) = target
+            && let Some(surface) = self
+                .windows
+                .get(&id.surface)
+                .filter(|window| window.mapped)
+                .map(|window| window.surface().clone())
+        {
+            self.ring_window(&surface);
+        }
+    }
+    fn x11_activation_authorized(
+        &self,
+        target_id: &WindowId,
+        target_x11: &X11Surface,
+        currently_active: Option<&X11Surface>,
+    ) -> bool {
+        let Some(focused_id) = self.focused_window() else {
+            return false;
+        };
+        let Some(focused_x11) = self.windows.get(&focused_id.surface).and_then(Window::x11) else {
+            return false;
+        };
+        currently_active.is_some_and(|active| active == focused_x11)
+            || (focused_x11.pid().is_some() && focused_x11.pid() == target_x11.pid())
+            || super::scene::window_in_branch(&self.windows, target_id, &focused_id.surface)
+            || super::scene::window_in_branch(&self.windows, focused_id, &target_id.surface)
     }
     fn request_x11_above(&mut self, x11: &X11Surface, above: bool) {
         if x11.is_override_redirect() {
@@ -575,6 +650,10 @@ impl XwmHandler for State {
         self.record_x11_window(&window);
     }
     fn map_window_request(&mut self, _: XwmId, window: X11Surface) {
+        if window.is_hidden() {
+            let result = window.set_hidden(false);
+            self.xwm_result(result);
+        }
         let mut geometry = window.last_configure();
         geometry.size = WindowSizeConstraints::x11(&window, self.xwayland_client_scale())
             .constrain_content(geometry.size);
@@ -872,11 +951,58 @@ impl XwmHandler for State {
     fn unfullscreen_request(&mut self, _: XwmId, window: X11Surface) {
         self.request_x11_mode(&window, None, Some(false));
     }
+    fn modal_request(&mut self, _: XwmId, window: X11Surface) {
+        self.request_x11_modal(&window, true);
+    }
+    fn unmodal_request(&mut self, _: XwmId, window: X11Surface) {
+        self.request_x11_modal(&window, false);
+    }
+    fn minimize_request(&mut self, _: XwmId, window: X11Surface) {
+        self.request_x11_minimized(&window, true);
+    }
+    fn unminimize_request(&mut self, _: XwmId, window: X11Surface) {
+        self.request_x11_minimized(&window, false);
+    }
     fn above_request(&mut self, _: XwmId, window: X11Surface) {
         self.request_x11_above(&window, true);
     }
     fn unabove_request(&mut self, _: XwmId, window: X11Surface) {
         self.request_x11_above(&window, false);
+    }
+    fn demands_attention_request(&mut self, _: XwmId, window: X11Surface) {
+        self.request_x11_demands_attention(&window, true);
+    }
+    fn undemands_attention_request(&mut self, _: XwmId, window: X11Surface) {
+        self.request_x11_demands_attention(&window, false);
+    }
+    fn active_window_request(
+        &mut self,
+        _: XwmId,
+        window: X11Surface,
+        _: u32,
+        currently_active_window: Option<X11Surface>,
+    ) {
+        if window.is_override_redirect() {
+            return;
+        }
+        let Some(id) = self.find_x11_window(&window) else {
+            return;
+        };
+        if !self.windows[&id.surface].mapped {
+            return;
+        }
+        if self.focused_window() == Some(&id) {
+            if window.demands_attention() {
+                let result = window.set_demands_attention(false);
+                self.xwm_result(result);
+            }
+            return;
+        }
+        if self.x11_activation_authorized(&id, &window, currently_active_window.as_ref()) {
+            self.queue_x11_activation(id);
+        } else {
+            self.request_x11_demands_attention(&window, true);
+        }
     }
     fn allow_selection_access(&mut self, xwm: XwmId, _: SelectionTarget) -> bool {
         !self.session_lock.active()

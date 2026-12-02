@@ -133,7 +133,7 @@ Afar 提供两个内置桌面门户后端：
 - **`GlobalShortcuts`**（`org.freedesktop.impl.portal.desktop.afar`，v1）：运行于 `afar` 主进程内，与 KDL 绑定和 `shortcuts.*` RPC 共享解析、冲突检测与优先级仲裁。
 - **`ScreenCast`**（`org.freedesktop.impl.portal.desktop.afar.screencast`，由 `afar-portal` 提供）：基于标准 Wayland 屏幕捕获协议将画面输出至 PipeWire 流，并支持通过 `--access-backend` 对接外部 Shell 提供的授权选择器界面。
 
-打包桌面会话时，将 `data/afar.portal` 与 `data/afar-screencast.portal` 安装至 `$datadir/xdg-desktop-portal/portals/`，将 `data/afar-portals.conf` 安装至 `$datadir/xdg-desktop-portal/`，并将 `data/org.freedesktop.impl.portal.desktop.afar.screencast.service` 安装至会话 D-Bus 服务目录。
+打包桌面会话时，将 `data/afar.portal` 与 `data/afar-screencast.portal` 安装至 `$datadir/xdg-desktop-portal/portals/`，将 `data/afar-portals.conf` 安装至 `$datadir/xdg-desktop-portal/`（其中将 `GlobalShortcuts` 路由至 `afar`、`ScreenCast` 路由至 `afar-screencast`，并将其余标准接口如 `Settings`、`FileChooser`、`OpenURI` 通过 `default=gtk` 回退至 GTK Portal），并将 `data/org.freedesktop.impl.portal.desktop.afar.screencast.service` 安装至会话 D-Bus 服务目录。
 
 ## 集成验证要点与重启重连
 

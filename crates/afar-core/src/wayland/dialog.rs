@@ -9,21 +9,24 @@ use smithay::wayland::{
 use super::{Resource, State, WaylandServer, Window, WindowId};
 
 impl Window {
-    /// A native modal hint relative to a parent. Unmapped, unplaced or minimized
-    /// windows do not redirect focus, even while this hint remains set.
+    /// A native or X11 modal hint relative to a parent. Unmapped, unplaced or
+    /// minimized windows do not redirect focus, even while this hint remains set.
     pub fn is_modal(&self) -> bool {
         self.parent.is_some()
-            && self.native().is_some()
-            && with_states(self.surface(), |states| {
-                states
-                    .data_map
-                    .get::<XdgToplevelSurfaceData>()
-                    .unwrap()
-                    .lock()
-                    .unwrap()
-                    .dialog_hint
-                    == ToplevelDialogHint::Modal
-            })
+            && if self.native().is_some() {
+                with_states(self.surface(), |states| {
+                    states
+                        .data_map
+                        .get::<XdgToplevelSurfaceData>()
+                        .unwrap()
+                        .lock()
+                        .unwrap()
+                        .dialog_hint
+                        == ToplevelDialogHint::Modal
+                })
+            } else {
+                self.x11().is_some_and(smithay::xwayland::X11Surface::is_modal)
+            }
     }
 }
 
@@ -110,7 +113,7 @@ impl State {
     }
 
     pub(super) fn focused_parent(&self, window: &Window) -> Option<WindowId> {
-        (self.focused_window() == Some(&window.id) && window.native().is_some())
+        (self.focused_window() == Some(&window.id))
             .then(|| window.parent.clone())
             .flatten()
     }

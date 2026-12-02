@@ -150,8 +150,16 @@ impl State {
         }
         self.refresh_input_popup();
         self.refresh_pointer(InputTime::now());
-        for (id, _) in changes {
+        for (id, hidden) in changes {
             self.refresh_window_suspension(&self.windows[&id.surface]);
+            if let Some(x11) = self.windows[&id.surface]
+                .x11()
+                .filter(|window| window.alive())
+                .cloned()
+            {
+                let result = x11.set_hidden(hidden);
+                self.xwm_result(result);
+            }
             let surface = self.windows[&id.surface].surface().clone();
             self.refresh_output_tree(&surface);
             self.refresh_managed_toplevel(&id.surface);

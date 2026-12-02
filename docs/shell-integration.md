@@ -438,7 +438,9 @@ Afar provides two `xdg-desktop-portal` backend implementations:
 
 Install `data/afar.portal` and `data/afar-screencast.portal` under
 `$datadir/xdg-desktop-portal/portals/`, `data/afar-portals.conf` under
-`$datadir/xdg-desktop-portal/`, and
+`$datadir/xdg-desktop-portal/` (routing `GlobalShortcuts` to `afar`, `ScreenCast`
+to `afar-screencast`, and falling back to `default=gtk` for standard portals not
+implemented by Afar such as `Settings`, `FileChooser`, and `OpenURI`), and
 `data/org.freedesktop.impl.portal.desktop.afar.screencast.service` under the
 D-Bus session services directory when packaging an Afar desktop session. Test
 nested instances with an independent D-Bus session to keep portal routing

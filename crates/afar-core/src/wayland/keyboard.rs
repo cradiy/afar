@@ -708,6 +708,10 @@ impl State {
     pub(super) fn set_window_activation(&mut self, id: &WindowId, active: bool) {
         let window = &self.windows[&id.surface];
         if let Some(x11) = window.x11().filter(|window| window.alive()).cloned() {
+            if active && x11.demands_attention() {
+                let result = x11.set_demands_attention(false);
+                self.xwm_result(result);
+            }
             self.xwm_result(x11.set_activated(active));
             return;
         }

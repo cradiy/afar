@@ -89,6 +89,20 @@ impl WaylandServer {
 }
 
 impl State {
+    pub(super) fn queue_x11_activation(&mut self, target: WindowId) {
+        if self.session_lock.active()
+            || self.input_activity != InputActivity::Enabled
+            || self.outputs.is_empty()
+        {
+            return;
+        }
+        self.activation.pending = Some(Pending {
+            target,
+            deadline: Instant::now() + INPUT_LIFETIME,
+        });
+        self.placement_update = true;
+    }
+
     fn layer_activation_input(
         &self,
         client: &ClientId,
