@@ -95,6 +95,7 @@ pub(super) struct Opening {
 enum OpeningKind {
     #[default]
     PopIn,
+    SpaceEnter,
     FromGeometry {
         geometry: Rectangle<f64, Logical>,
         opacity: f32,
@@ -108,6 +109,13 @@ enum OpeningKind {
 }
 
 impl Opening {
+    pub(super) fn space_enter() -> Self {
+        Self {
+            fade: Fade::default(),
+            kind: OpeningKind::SpaceEnter,
+        }
+    }
+
     pub(super) fn from_geometry(geometry: Rectangle<f64, Logical>, opacity: f32) -> Self {
         Self {
             fade: Fade::default(),
@@ -209,6 +217,7 @@ impl Opening {
             OpeningKind::FromGeometry { geometry, .. } => {
                 interpolate_rect(target, geometry, self.fade.rendered)
             }
+            OpeningKind::SpaceEnter => target,
             OpeningKind::PopIn => {
                 let inset = target.size.to_point().upscale(0.02 * self.fade.rendered);
                 Rectangle::new(
@@ -220,7 +229,7 @@ impl Opening {
     }
 
     pub(super) fn accepts_input(&self) -> bool {
-        matches!(self.kind, OpeningKind::PopIn) || self.opacity() > 0.
+        matches!(self.kind, OpeningKind::PopIn | OpeningKind::SpaceEnter) || self.opacity() > 0.
     }
 
     pub(super) fn opacity(&self) -> f32 {
@@ -229,6 +238,7 @@ impl Opening {
             OpeningKind::FromGeometry { opacity, .. } => {
                 1. - (1. - opacity) * self.fade.rendered as f32
             }
+            OpeningKind::SpaceEnter => 1. - 0.75 * self.fade.rendered as f32,
             OpeningKind::PopIn => 1. - self.fade.rendered as f32,
         }
     }
@@ -251,9 +261,59 @@ pub(super) fn interpolate_rect<K>(
     )
 }
 
+/// Critically-damped focus weight spring transitioning smoothly between 0.0 and 1.0.
+#[derive(Debug)]
+pub(super) struct FocusTransition {
+    value: f64,
+    target: f64,
+    velocity: f64,
+    sampled: Instant,
+}
+
+impl FocusTransition {
+    pub(super) fn new(from: f64, target: f64, now: Instant) -> Self {
+        Self {
+            value: from.clamp(0., 1.),
+            target: target.clamp(0., 1.),
+            velocity: 0.,
+            sampled: now,
+        }
+    }
+
+    pub(super) fn retarget(&mut self, target: f64, now: Instant, speed: f64) {
+        self.integrate(now, speed);
+        self.target = target.clamp(0., 1.);
+    }
+
+    pub(super) fn integrate(&mut self, now: Instant, speed: f64) {
+        if now <= self.sampled {
+            return;
+        }
+        let dt = now.duration_since(self.sampled).as_secs_f64();
+        self.sampled = now;
+        let omega = 36. * speed;
+        let delta = self.value - self.target;
+        let c = self.velocity + omega * delta;
+        let decay = (-omega * dt).exp();
+        self.value = self.target + (delta + c * dt) * decay;
+        self.velocity = (self.velocity - omega * c * dt) * decay;
+    }
+
+    pub(super) fn sample(&mut self, now: Instant, speed: f64) -> bool {
+        self.integrate(now, speed);
+        self.value = self.value.clamp(0., 1.);
+        (self.value - self.target).abs() >= 0.002 || self.velocity.abs() >= 0.02
+    }
+
+    pub(super) fn value(&self) -> f32 {
+        self.value.clamp(0., 1.) as f32
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Visual {
     pub opening: Option<Opening>,
+    pub focus: Option<FocusTransition>,
     frame: RefCell<Option<Box<dyn Any>>>,
     revision: Cell<CommitCounter>,
     texels: Cell<u64>,
@@ -272,6 +332,10 @@ impl fmt::Debug for Visual {
 impl Visual {
     pub fn opacity(&self) -> f32 {
         self.opening.as_ref().map_or(1., Opening::opacity)
+    }
+
+    pub(super) fn has_frame(&self) -> bool {
+        self.frame.borrow().is_some()
     }
 
     pub fn invalidate_frame(&self) {
@@ -345,7 +409,16 @@ pub(super) struct Closing {
     pub output: Option<smithay::output::WeakOutput>,
     visual: Visual,
     pub fade: Fade,
-    minimizing: Option<Minimizing>,
+    mode: ClosingMode,
+}
+
+enum ClosingMode {
+    PopOut,
+    Minimizing(Minimizing),
+    SpaceSlide {
+        space: super::SpaceId,
+        shift: Point<f64, Logical>,
+    },
 }
 
 pub(super) struct ClosingLayer {
@@ -708,15 +781,25 @@ impl<R: AppearanceRenderer> WindowImage<R> {
 
 impl Closing {
     pub(super) fn is_fullscreen(&self) -> bool {
-        self.minimizing.is_none() && self.visual.fullscreen.get()
+        matches!(self.mode, ClosingMode::PopOut) && self.visual.fullscreen.get()
     }
 
     pub(super) fn minimizing_surface(&self) -> Option<&ObjectId> {
-        self.minimizing.as_ref().map(|m| &m.surface)
+        match &self.mode {
+            ClosingMode::Minimizing(minimizing) => Some(&minimizing.surface),
+            _ => None,
+        }
+    }
+
+    pub(super) fn space_slide_source(&self) -> Option<super::SpaceId> {
+        match self.mode {
+            ClosingMode::SpaceSlide { space, .. } => Some(space),
+            _ => None,
+        }
     }
 
     pub(super) fn set_dock_style(&mut self, style: super::DockAnimation) {
-        if let Some(minimizing) = &mut self.minimizing
+        if let ClosingMode::Minimizing(minimizing) = &mut self.mode
             && minimizing.style != style
         {
             minimizing.style = style;
@@ -729,7 +812,7 @@ impl Closing {
         destination: Rectangle<f64, Logical>,
         edge: Option<dock::DockEdge>,
     ) {
-        if let Some(minimizing) = &mut self.minimizing
+        if let ClosingMode::Minimizing(minimizing) = &mut self.mode
             && (minimizing.destination != destination
                 || edge.is_some_and(|next| next != minimizing.edge))
         {
@@ -756,38 +839,63 @@ impl Closing {
         }) else {
             return Vec::new();
         };
-        image.set_effects_enabled(effects && self.minimizing.is_none());
+        image.set_effects_enabled(effects && matches!(self.mode, ClosingMode::PopOut));
         let radius_phys = f64::from(corner_radius) * scale.x.min(scale.y);
-        let dock_sample = self.minimizing.as_ref().map(|minimizing| {
-            let destination = minimizing.destination;
-            let dock = Rectangle::new(
-                (destination.loc - origin.to_f64()).to_physical(scale),
-                destination.size.to_physical(scale),
-            );
-            DockSample {
-                spec: dock::Spec::new(
-                    minimizing.style,
-                    minimizing.edge,
-                    image.bounds.to_f64(),
-                    dock,
-                    1. - self.fade.rendered,
-                    radius_phys,
-                ),
-                alpha: dock_opacity(self.fade.rendered),
-                revision: self.fade.revision,
+        let dock_sample = match &self.mode {
+            ClosingMode::Minimizing(minimizing) => {
+                let destination = minimizing.destination;
+                let dock = Rectangle::new(
+                    (destination.loc - origin.to_f64()).to_physical(scale),
+                    destination.size.to_physical(scale),
+                );
+                Some(DockSample {
+                    spec: dock::Spec::new(
+                        minimizing.style,
+                        minimizing.edge,
+                        image.bounds.to_f64(),
+                        dock,
+                        1. - self.fade.rendered,
+                        radius_phys,
+                    ),
+                    alpha: dock_opacity(self.fade.rendered),
+                    revision: self.fade.revision,
+                })
             }
-        });
+            _ => None,
+        };
         let alpha = dock_sample.map_or(self.fade.rendered as f32, |d| d.alpha);
+        let geometry = match &self.mode {
+            ClosingMode::Minimizing(_) => dock_sample.map(|d| d.spec.bounds_i32()),
+            ClosingMode::PopOut => {
+                let progress = (1. - self.fade.rendered).clamp(0., 1.);
+                (progress > 0. && !image.bounds.is_empty()).then(|| {
+                    let bw = f64::from(image.bounds.size.w);
+                    let bh = f64::from(image.bounds.size.h);
+                    let w = (bw * (1. - 0.04 * progress)).round().max(1.) as i32;
+                    let h = (bh * (1. - 0.04 * progress)).round().max(1.) as i32;
+                    let dx = (bw * 0.02 * progress).round() as i32;
+                    let dy = (bh * 0.02 * progress).round() as i32;
+                    Rectangle::new(image.bounds.loc + Point::from((dx, dy)), (w, h).into())
+                })
+            }
+            ClosingMode::SpaceSlide { shift, .. } => {
+                let offset = shift
+                    .upscale(1. - self.fade.rendered)
+                    .to_physical(scale)
+                    .to_i32_round();
+                Some(Rectangle::new(image.bounds.loc + offset, image.bounds.size))
+            }
+        };
         let sample = ClosingSample {
             alpha,
             revision: self.fade.revision,
-            geometry: dock_sample.map(|d| d.spec.bounds_i32()),
+            geometry,
         };
         image
             .closing_ids
             .get_or_init(|| (0..image.elements.len()).map(|_| Id::new()).collect());
-        // Only the group contributes pixels during the minimize animation.
-        let start = if dock_sample.is_some() {
+        // Only the composited group root contributes pixels while geometry is transformed.
+        let start = if dock_sample.is_some() || geometry.is_some() {
             image.elements.len().saturating_sub(1)
         } else {
             0
@@ -1082,7 +1190,7 @@ where
 impl State {
     pub(super) fn close_window_visual(&mut self, surface: &ObjectId) {
         self.cancel_minimize_visual(surface);
-        self.start_exit_visual(surface, None);
+        self.start_exit_visual(surface, ClosingMode::PopOut);
     }
 
     pub(super) fn minimize_window_visual(&mut self, surface: &ObjectId) {
@@ -1096,7 +1204,7 @@ impl State {
             let style = self.animations.dock();
             self.start_exit_visual(
                 surface,
-                Some(Minimizing {
+                ClosingMode::Minimizing(Minimizing {
                     surface: surface.clone(),
                     destination,
                     edge,
@@ -1118,7 +1226,7 @@ impl State {
         }
         let style = self.animations.dock();
         let opening = if let Some(closing) = previous
-            && let Some(minimizing) = closing.minimizing
+            && let ClosingMode::Minimizing(minimizing) = closing.mode
         {
             let progress = (1. - closing.fade.rendered).clamp(0., 1.);
             Some(Opening::dock_restore(
@@ -1145,21 +1253,28 @@ impl State {
     fn take_minimize_visual(&mut self, surface: &ObjectId) -> Option<Closing> {
         let index = self.closing.iter().position(|closing| {
             closing
-                .minimizing
-                .as_ref()
-                .is_some_and(|minimizing| &minimizing.surface == surface)
+                .minimizing_surface()
+                .is_some_and(|minimizing| minimizing == surface)
         })?;
         Some(self.closing.remove(index))
     }
 
-    fn start_exit_visual(&mut self, surface: &ObjectId, minimizing: Option<Minimizing>) {
-        let animate = self.animate_placements();
+    pub(super) fn start_space_slide_visual(
+        &mut self,
+        surface: &ObjectId,
+        space: super::SpaceId,
+        shift: Point<f64, Logical>,
+    ) {
+        self.push_window_exit_visual(surface, None, ClosingMode::SpaceSlide { space, shift });
+    }
+
+    fn start_exit_visual(&mut self, surface: &ObjectId, mode: ClosingMode) {
         let below = self
             .scene_windows(None)
             .skip_while(|window| &window.id.surface != surface)
             .nth(1)
             .map(|window| window.id.clone());
-        if minimizing.is_none() {
+        if matches!(mode, ClosingMode::PopOut) {
             for closing in &mut self.closing {
                 if closing
                     .below
@@ -1170,6 +1285,16 @@ impl State {
                 }
             }
         }
+        self.push_window_exit_visual(surface, below, mode);
+    }
+
+    fn push_window_exit_visual(
+        &mut self,
+        surface: &ObjectId,
+        below: Option<WindowId>,
+        mode: ClosingMode,
+    ) {
+        let animate = self.animate_placements();
         let Some(window) = self.windows.get_mut(surface) else {
             return;
         };
@@ -1178,11 +1303,15 @@ impl State {
         if !animate
             || is_agent
             || window.is_minimized()
-            || visual.frame.borrow().is_none()
+            || !visual.has_frame()
             || visual.texels.get() > MAX_TEXELS
         {
             return;
         }
+        let output = window
+            .output
+            .as_ref()
+            .map(smithay::output::Output::downgrade);
         while self.closing.len() >= MAX_CLOSING
             || self
                 .closing
@@ -1196,13 +1325,10 @@ impl State {
         }
         self.closing.push(Closing {
             below,
-            output: window
-                .output
-                .as_ref()
-                .map(smithay::output::Output::downgrade),
+            output,
             visual,
             fade: Fade::default(),
-            minimizing,
+            mode,
         });
         self.output_update = true;
     }

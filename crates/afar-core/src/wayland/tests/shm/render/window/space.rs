@@ -106,3 +106,99 @@ fn switching_spaces_hides_suspends_and_restores_focus_while_agent_space_stays_ac
     assert!(server.remove_empty_space(space2));
     assert!(server.space(space2).is_none());
 }
+
+#[test]
+fn switching_spaces_with_motion_slides_outgoing_and_incoming_and_reverses_cleanly() {
+    let mut canvas = Canvas::new((240, 120), (0, 0), 1.);
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            size: (240, 120).into(),
+            location: (0, 0).into(),
+            scale: 1.,
+            transform: Transform::Normal,
+            refresh_millihertz: 60_000,
+        },
+    );
+    server.enable_motion();
+    let output = server.output_identity().unwrap();
+    let space1 = server.active_space();
+    let space2 = server.ensure_interactive_space(2).unwrap();
+
+    let mut client = TestClient::connect(&mut server);
+    let w1 = Native::new(&client);
+    let red = solid(&client, (40, 40), 0xffff0000);
+    w1.map(&mut client, &mut server, &red);
+    let w1_id = w1.id(&server, &client);
+    server.place_window(&w1_id, (20, 20).into());
+
+    assert!(server.switch_space(space2));
+    let w2 = Native::new(&client);
+    let blue = solid(&client, (40, 40), 0xff0000ff);
+    w2.map(&mut client, &mut server, &blue);
+    let w2_id = w2.id(&server, &client);
+    server.place_window(&w2_id, (20, 20).into());
+
+    let settle = Instant::now();
+    server.advance_motion(settle);
+    assert!(!server.advance_motion(settle + Duration::from_secs(2)));
+    let (space2_pixels, _, _) = canvas.render_on(&server, Some(&output));
+    assert!(space2_pixels.contains(&0xff0000ff));
+
+    // Populate Space 1 cached visual and settle before timed switch test.
+    assert!(server.switch_space(space1));
+    let settle2 = Instant::now();
+    server.advance_motion(settle2);
+    assert!(!server.advance_motion(settle2 + Duration::from_secs(2)));
+    let (space1_pixels, _, _) = canvas.render_on(&server, Some(&output));
+    assert!(space1_pixels.contains(&0xffff0000));
+
+    // Switch 1 -> 2: outgoing red slides left while incoming blue slides in from right.
+    assert!(server.switch_space(space2));
+    assert_eq!(server.state.closing.len(), 1);
+    let start = Instant::now();
+    assert!(server.advance_motion(start));
+    assert!(server.advance_motion(start + Duration::from_millis(25)));
+
+    let w2_origin = server.window(&w2_id).unwrap().displayed_location().unwrap();
+    assert!(
+        w2_origin.x > 20.0,
+        "incoming space 2 window must slide in from the right, got x={}",
+        w2_origin.x
+    );
+    let (mid_pixels, changed, _) = canvas.render_on(&server, Some(&output));
+    assert!(changed);
+    let has_red_tint = mid_pixels.iter().any(|&p| ((p >> 16) & 0xff) > 0);
+    let has_blue_tint = mid_pixels.iter().any(|&p| (p & 0xff) > 0);
+    assert!(has_red_tint && has_blue_tint, "mid-transition must render both spaces");
+    assert!(
+        server.window_under((25., 35.).into()).is_none(),
+        "outgoing space snapshot must never capture input"
+    );
+    assert_eq!(
+        server
+            .window_under((w2_origin.x + 10., w2_origin.y + 10.).into())
+            .map(|hit| hit.window),
+        Some(w2_id.clone())
+    );
+
+    // Mid-flight reverse 2 -> 1 purges stale space 1 ghost and smoothly slides back.
+    assert!(server.switch_space(space1));
+    assert_eq!(server.state.closing.len(), 1);
+    assert_eq!(server.state.closing[0].space_slide_source(), Some(space2));
+    let w1_origin = server.window(&w1_id).unwrap().displayed_location().unwrap();
+    assert!(
+        w1_origin.x < 20.0,
+        "returning to space 1 must slide in from the left, got x={}",
+        w1_origin.x
+    );
+
+    let rev = Instant::now();
+    assert!(server.advance_motion(rev));
+    assert!(!server.advance_motion(rev + Duration::from_secs(2)));
+    assert!(server.state.closing.is_empty());
+    assert_eq!(server.window(&w1_id).unwrap().displayed_location(), Some((20., 20.).into()));
+    assert_eq!(canvas.render_on(&server, Some(&output)).0, space1_pixels);
+    assert!(!canvas.render_on(&server, Some(&output)).1);
+}

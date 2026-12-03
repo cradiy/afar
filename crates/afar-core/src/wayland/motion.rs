@@ -287,6 +287,29 @@ impl Window {
         self.displayed_location().expect("visual window is placed")
     }
 
+    pub(super) fn animate_offset(
+        &mut self,
+        delta: Point<f64, Logical>,
+        now: Instant,
+        speed: f64,
+    ) {
+        if self
+            .x11()
+            .is_some_and(|surface| surface.is_override_redirect())
+        {
+            return;
+        }
+        let motion = self.motion.get_or_insert_with(|| Motion::new(now, speed));
+        motion.retarget(delta, now);
+    }
+
+    pub(super) fn focus_weight(&self, is_focused: bool) -> f32 {
+        self.visual.focus.as_ref().map_or(
+            if is_focused { 1.0 } else { 0.0 },
+            super::transition::FocusTransition::value,
+        )
+    }
+
     pub(super) fn animate_from(&mut self, previous: Point<i32, Logical>, now: Instant, speed: f64) {
         if self
             .x11()
@@ -528,6 +551,9 @@ impl WaylandServer {
                     opening.set_dock_style(settings.dock);
                 }
             }
+            if let Some(focus) = &mut window.visual.focus {
+                focus.integrate(now, old_speed);
+            }
             if let Some(motion) = &mut window.motion {
                 motion.set_speed(settings.speed, now);
                 if !settings.enabled && !motion.held {
@@ -536,6 +562,7 @@ impl WaylandServer {
             }
             if !settings.enabled {
                 window.visual.opening = None;
+                window.visual.focus = None;
             }
         });
         if dock_changed {
@@ -630,6 +657,13 @@ impl WaylandServer {
                     window.visual.opening = None;
                 }
             }
+            if let Some(focus) = &mut window.visual.focus {
+                if visible && focus.sample(now, speed) {
+                    active = true;
+                } else {
+                    window.visual.focus = None;
+                }
+            }
             if let Some(motion) = &mut window.motion {
                 if visible && motion.held {
                     return;
@@ -655,7 +689,10 @@ impl State {
     pub(super) fn update_animated_windows(&mut self, mut update: impl FnMut(&mut Window)) {
         for index in 0..self.stacking.len() {
             let window = self.windows.get_mut(&self.stacking[index].surface).unwrap();
-            if window.motion.is_none() && window.visual.opening.is_none() {
+            if window.motion.is_none()
+                && window.visual.opening.is_none()
+                && window.visual.focus.is_none()
+            {
                 continue;
             }
             let previous = window.motion_geometry();
@@ -732,6 +769,7 @@ impl State {
         self.update_animated_windows(|window| {
             window.motion = None;
             window.visual.opening = None;
+            window.visual.focus = None;
         });
         self.finish_visuals();
     }

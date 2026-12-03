@@ -669,6 +669,46 @@ impl State {
             SceneOwner::Layer(id) => self.layer(id).unwrap().native.wl_surface().clone(),
         });
         self.keyboard_focus = target.clone();
+        let next = self.focused_window().cloned();
+        let animate_focus = self.animate_placements()
+            && ((!self.client_window_decorations
+                && self.appearance.focus_width > 0
+                && self.appearance.focus_color[3] > 0.)
+                || self.shadow.enabled);
+        if animate_focus && previous != next {
+            let now = std::time::Instant::now();
+            let speed = self.animations.speed();
+            let active_space = self.spaces.active();
+            if let Some(old_id) = &previous
+                && let Some(win) = self.windows.get_mut(&old_id.surface)
+                && win.mapped
+                && !win.is_minimized()
+                && win.space == active_space
+                && win.visual.has_frame()
+            {
+                if let Some(focus) = &mut win.visual.focus {
+                    focus.retarget(0.0, now, speed);
+                } else {
+                    win.visual.focus =
+                        Some(super::transition::FocusTransition::new(1.0, 0.0, now));
+                }
+            }
+            if let Some(new_id) = &next
+                && let Some(win) = self.windows.get_mut(&new_id.surface)
+                && win.mapped
+                && !win.is_minimized()
+                && win.space == active_space
+                && win.visual.opening.is_none()
+                && win.visual.has_frame()
+            {
+                if let Some(focus) = &mut win.visual.focus {
+                    focus.retarget(1.0, now, speed);
+                } else {
+                    win.visual.focus =
+                        Some(super::transition::FocusTransition::new(0.0, 1.0, now));
+                }
+            }
+        }
         if let Some(window) = target.as_ref().and_then(SceneOwner::window) {
             self.select_tab(window);
         }

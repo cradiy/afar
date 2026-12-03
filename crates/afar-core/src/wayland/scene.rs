@@ -957,14 +957,21 @@ impl WaylandServer {
                             )
                         });
                         let window_shape = Shape::new(rect, style.corner_radius, output_origin, scale);
+                        let is_focused = window.is_some() && window == focused_window.as_ref();
+                        let focus_weight = window
+                            .and_then(|id| self.window(id))
+                            .map_or(if is_focused { 1.0 } else { 0.0 }, |win| {
+                                win.focus_weight(is_focused)
+                            });
                         if window.is_some()
-                            && window == focused_window.as_ref()
+                            && focus_weight > 0.005
                             && window != shell_host
                             && focus_ring
                         {
                             let mut ring_style = style;
+                            let ring_alpha = opacity * focus_weight;
                             for channel in &mut ring_style.focus_color {
-                                *channel *= opacity;
+                                *channel *= ring_alpha;
                             }
                             let ring = with_states(surface, |states| {
                                 Ring::new(states, window_shape, ring_style)
@@ -990,23 +997,23 @@ impl WaylandServer {
                                     .content_geometry()
                                     .is_some_and(|g| g.loc.x > 0 || g.loc.y > 0);
                             if !has_csd_margin {
-                                let focused = window.is_some() && window == focused_window.as_ref();
-                                let (blur, mut color) = if focused {
-                                    (shadow_cfg.radius, shadow_cfg.color)
-                                } else {
-                                    (shadow_cfg.unfocused_radius, shadow_cfg.unfocused_color)
-                                };
-                                for channel in &mut color {
-                                    *channel *= opacity;
-                                }
+                                let blur = f64::from(shadow_cfg.unfocused_radius)
+                                    + (f64::from(shadow_cfg.radius)
+                                        - f64::from(shadow_cfg.unfocused_radius))
+                                        * f64::from(focus_weight);
+                                let color = std::array::from_fn(|i| {
+                                    let u = shadow_cfg.unfocused_color[i];
+                                    let f = shadow_cfg.color[i];
+                                    (u + (f - u) * focus_weight) * opacity
+                                });
                                 if color[3] > 0.
-                                    && (blur > 0
+                                    && (blur > 0.
                                         || shadow_cfg.spread > 0
                                         || shadow_cfg.offset_x != 0
                                         || shadow_cfg.offset_y != 0)
                                 {
                                     let spec = ShadowSpec {
-                                        blur: f64::from(blur),
+                                        blur,
                                         spread: f64::from(shadow_cfg.spread),
                                         offset_x: f64::from(shadow_cfg.offset_x),
                                         offset_y: f64::from(shadow_cfg.offset_y),

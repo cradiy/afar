@@ -386,6 +386,50 @@ impl State {
             return false;
         }
         let outgoing = self.spaces.active();
+        let animate_switch = self.animate_placements()
+            && self.spaces.kind(outgoing) == Some(SpaceKind::Interactive)
+            && self.spaces.kind(target) == Some(SpaceKind::Interactive);
+        let space_order = |id: SpaceId| {
+            self.spaces.get(id).map_or((u32::MAX, id.raw()), |space| {
+                (space.slot.unwrap_or(u32::MAX), space.id.raw())
+            })
+        };
+        let direction = if space_order(target) >= space_order(outgoing) {
+            1.0
+        } else {
+            -1.0
+        };
+        self.closing
+            .retain(|closing| closing.space_slide_source() != Some(target));
+        if animate_switch {
+            let outgoing_windows: Vec<_> = self
+                .scene_windows(None)
+                .filter(|window| {
+                    window.space == outgoing
+                        && window.mapped
+                        && !window.is_minimized()
+                        && window.location.is_some()
+                        && !self.tab_hidden(window)
+                        && !window
+                            .x11()
+                            .is_some_and(|surface| surface.is_override_redirect())
+                })
+                .map(|window| {
+                    let output_w = self
+                        .window_output(window)
+                        .map_or(1280., |output| output.configuration.bounds().size.w);
+                    (window.id.surface.clone(), output_w)
+                })
+                .collect();
+            for (surface, output_w) in outgoing_windows {
+                let shift_x = -direction * (output_w * 0.16).clamp(96., 240.);
+                if let Some(window) = self.windows.get_mut(&surface) {
+                    window.motion = None;
+                    window.visual.focus = None;
+                }
+                self.start_space_slide_visual(&surface, outgoing, (shift_x, 0.).into());
+            }
+        }
         let outgoing_focus = self
             .focused_window()
             .and_then(|id| self.windows.get(&id.surface))
@@ -395,6 +439,40 @@ impl State {
             space.last_focus = outgoing_focus;
         }
         self.spaces.active = target;
+        if animate_switch {
+            let now = std::time::Instant::now();
+            let speed = self.animations.speed();
+            let incoming_windows: Vec<_> = self
+                .windows
+                .values()
+                .filter(|window| {
+                    window.space == target
+                        && window.mapped
+                        && !window.is_minimized()
+                        && window.location.is_some()
+                        && !self.tab_hidden(window)
+                        && !window
+                            .x11()
+                            .is_some_and(|surface| surface.is_override_redirect())
+                })
+                .map(|window| {
+                    let output_w = self
+                        .window_output(window)
+                        .map_or(1280., |output| output.configuration.bounds().size.w);
+                    (window.id.surface.clone(), output_w)
+                })
+                .collect();
+            for (surface, output_w) in incoming_windows {
+                let shift_x = direction * (output_w * 0.16).clamp(96., 240.);
+                if let Some(window) = self.windows.get_mut(&surface) {
+                    window.animate_offset((shift_x, 0.).into(), now, speed);
+                    window.visual.focus = None;
+                    if window.visual.opening.is_none() {
+                        window.visual.opening = Some(super::transition::Opening::space_enter());
+                    }
+                }
+            }
+        }
         if self.agent_spaces.view.as_ref().is_some_and(|view| {
             matches!(
                 view.mode,

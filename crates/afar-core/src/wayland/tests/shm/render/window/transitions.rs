@@ -139,6 +139,10 @@ fn closed_picture_outlives_role_destruction_but_never_keeps_focus_input_or_buffe
     assert!(server.advance_motion(start));
     assert!(server.advance_motion(start + Duration::from_millis(80)));
     let pixels = canvas.draw(&server).0;
+    assert_eq!(
+        pixels[15 * 300 + 15], 0xff0000ff,
+        "closing shrink must expose the background at the outer corner before fade completes"
+    );
     let color = pixels[30 * 300 + 30];
     assert!(
         (color & 0xff0000) > 0 && (color & 255) > 0,
@@ -267,4 +271,108 @@ fn replacing_a_rendered_windows_buffer_releases_the_old_buffer_before_next_draw(
     native.surface.commit();
     client.sync(&mut server);
     assert_eq!(server.state.closing.len(), 1);
+}
+
+#[test]
+fn focus_ring_and_drop_shadow_crossfade_smoothly_when_motion_is_enabled() {
+    use crate::wayland::ShadowStyle;
+
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            size: (200, 120).into(),
+            scale: 1.,
+            refresh_millihertz: 60_000,
+            location: (0, 0).into(),
+        },
+    );
+    server.enable_motion();
+    server.set_appearance(Appearance {
+        corner_radius: 0,
+        focus_width: 2,
+        focus_color: [0., 1., 0., 1.],
+    });
+    server.set_shadow(ShadowStyle {
+        enabled: true,
+        radius: 12,
+        unfocused_radius: 4,
+        spread: 0,
+        offset_x: 0,
+        offset_y: 4,
+        color: [0., 0., 0., 0.8],
+        unfocused_color: [0., 0., 0., 0.2],
+        floating_only: true,
+    });
+    let mut client = TestClient::connect(&mut server);
+    let backdrop = Native::new(&client);
+    let a = Native::new(&client);
+    let b = Native::new(&client);
+    let white = solid(&client, (200, 120), 0xffffffff);
+    let red = solid(&client, (40, 24), 0xffff0000);
+    let blue = solid(&client, (40, 24), 0xff0000ff);
+    backdrop.map(&mut client, &mut server, &white);
+    a.map(&mut client, &mut server, &red);
+    b.map(&mut client, &mut server, &blue);
+    let backdrop_id = backdrop.id(&server, &client);
+    let aid = a.id(&server, &client);
+    let bid = b.id(&server, &client);
+    server.place_window(&backdrop_id, (0, 0).into());
+    server.place_window(&aid, (20, 20).into());
+    server.place_window(&bid, (120, 20).into());
+    server.raise_window(&aid);
+    server.raise_window(&bid);
+    server.set_keyboard_focus(Some(&aid));
+
+    let settle = Instant::now();
+    server.advance_motion(settle);
+    assert!(!server.advance_motion(settle + Duration::from_secs(2)));
+
+    let mut canvas = Canvas::new((200, 120), (0, 0), 1.);
+    let at = |pixels: &[u32], x: usize, y: usize| pixels[y * 200 + x];
+    let (focused_a_pixels, _) = canvas.draw(&server);
+    let a_ring_full = at(&focused_a_pixels, 19, 32);
+    assert_eq!(a_ring_full, 0xff00ff00);
+    let b_shadow_unfocused = at(&focused_a_pixels, 140, 46);
+    assert!(b_shadow_unfocused < 0xffffffff);
+
+    // Switching focus from A to B crossfades both focus rings and B's drop shadow.
+    server.set_keyboard_focus(Some(&bid));
+    let t0 = Instant::now();
+    assert!(server.advance_motion(t0));
+    assert!(server.advance_motion(t0 + Duration::from_millis(25)));
+    let (mid_pixels, changed) = canvas.draw(&server);
+    assert!(changed);
+    let a_ring_mid = at(&mid_pixels, 19, 32);
+    let b_ring_mid = at(&mid_pixels, 119, 32);
+    let b_shadow_mid = at(&mid_pixels, 140, 46);
+    assert!(
+        ((a_ring_mid >> 16) & 0xff) > 0 && ((a_ring_mid >> 16) & 0xff) < 255,
+        "outgoing focus ring must fade smoothly rather than disappearing immediately"
+    );
+    assert!(
+        ((b_ring_mid >> 16) & 0xff) > 0 && ((b_ring_mid >> 16) & 0xff) < 255,
+        "incoming focus ring must fade in smoothly rather than snapping on"
+    );
+    assert!(
+        (b_shadow_mid & 0xff) < (b_shadow_unfocused & 0xff),
+        "gaining focus must darken drop shadow smoothly"
+    );
+
+    assert!(!server.advance_motion(t0 + Duration::from_secs(2)));
+    let (settled_pixels, changed) = canvas.draw(&server);
+    assert!(changed);
+    let a_ring_settled = at(&settled_pixels, 19, 32);
+    assert_eq!(
+        (a_ring_settled >> 16) & 0xff,
+        (a_ring_settled >> 8) & 0xff,
+        "settled unfocused window must have zero green focus ring left (only neutral shadow)"
+    );
+    assert_eq!(at(&settled_pixels, 119, 32), 0xff00ff00);
+    assert!(
+        (at(&settled_pixels, 140, 46) & 0xff) < (b_shadow_mid & 0xff),
+        "settled focused shadow must finish darkening beyond mid-transition"
+    );
+    assert!(!canvas.draw(&server).1, "settled focus transition must stop scheduling damage");
 }
