@@ -822,6 +822,16 @@ impl Session {
     }
 
     fn update(&mut self, server: &mut WaylandServer, placement: bool, output: bool) -> Result<()> {
+        self.update_with_input(server, None, placement, output)
+    }
+
+    pub(super) fn update_with_input(
+        &mut self,
+        server: &mut WaylandServer,
+        input_state: Option<&mut afar_core::backend::SeatInputState>,
+        placement: bool,
+        output: bool,
+    ) -> Result<()> {
         if self.has_no_scanout() && server.output_configuration().is_none() {
             server.confirm_headless_session_lock();
         }
@@ -882,7 +892,10 @@ impl Session {
             self.redraw();
         }
         server.flush()?;
-        if let Some((input, _)) = &self.input {
+        if let Some(state) = input_state {
+            state.configuration = self.policy.input_configuration();
+            state.leds = server.keyboard_leds();
+        } else if let Some((input, _)) = &self.input {
             let mut input = input.as_source_mut();
             input.set_configuration(self.policy.input_configuration());
             input.set_led_state(server.keyboard_leds());

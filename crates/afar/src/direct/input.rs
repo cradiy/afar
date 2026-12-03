@@ -189,7 +189,7 @@ impl Session {
                     let source = self.wayland.clone();
                     let mut source = source.as_source_mut();
                     let server = source.server_mut();
-                    self.update(server, true, true)?;
+                    self.update_with_input(server, Some(state), true, true)?;
                 }
             }
             return Ok(());

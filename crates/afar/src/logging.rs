@@ -59,8 +59,36 @@ pub(crate) fn init(log_dir: Option<PathBuf>) -> Option<PathBuf> {
     };
     if log::set_boxed_logger(Box::new(logger)).is_ok() {
         log::set_max_level(max_level);
+        install_panic_hook();
     }
     active_path
+}
+
+fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log::error!(target: "afar::panic", "{}", format_panic_message(info));
+        log::logger().flush();
+        previous(info);
+    }));
+}
+
+fn format_panic_message(info: &std::panic::PanicHookInfo<'_>) -> String {
+    let thread = thread::current();
+    let name = thread.name().unwrap_or("<unnamed>");
+    let location = info.location().map_or_else(
+        || "<unknown>".to_owned(),
+        |loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()),
+    );
+    let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = info.payload().downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "Box<dyn Any>".to_owned()
+    };
+    let backtrace = std::backtrace::Backtrace::force_capture();
+    format!("thread '{name}' panicked at {location}:\n{payload}\nstack backtrace:\n{backtrace}")
 }
 
 struct AfarLogger {
