@@ -172,7 +172,8 @@ pub(super) fn run(
     let bindings = VtBindings::new(server.physical_keyboard_keymap())?;
     let repeat_fd = policy.repeat_fd().try_clone_to_owned()?;
     let edge_scroll_fd = policy.edge_scroll_fd().try_clone_to_owned()?;
-    let source = WaylandSource::bind_absolute(server, socket.clone())?;
+    let (source, socket) = socket.bind(server)?;
+    log::info!("Bound Wayland socket {}", socket.display());
     let mut launcher = crate::launch::Launcher::new(socket.clone(), control_path.clone())?;
     launcher.startup(startup, xwayland);
     let mut event_loop = EventLoop::<Session>::try_new()?;
@@ -272,6 +273,7 @@ pub(super) fn run(
     );
     observations.configuration_requested(configuration.as_source_ref().generation(), &policy, None);
     handle.register_dispatcher(configuration.clone())?;
+    let lid_closed = input::read_hardware_lid_closed().unwrap_or(false);
     let mut session = Session {
         launcher,
         handle: handle.clone(),
@@ -295,8 +297,8 @@ pub(super) fn run(
         bindings,
         pointer_initialized: false,
         active: false,
-        lid_closed: false,
-        lid_pending: false,
+        lid_closed,
+        lid_pending: lid_closed,
         closing: false,
         control_token: Some(control_token),
         observations,
@@ -313,15 +315,26 @@ pub(super) fn run(
                     if session.closing {
                         return calloop::timer::TimeoutAction::Drop;
                     }
+                    let lid_changed = session.lid_closed
+                        && session.seat.is_active()
+                        && session.sync_lid_state_flag();
                     let source = session.wayland.clone();
                     let mut source = source.as_source_mut();
                     let server = source.server_mut();
+                    if lid_changed
+                        && let Err(error) = session.update(server, true, true)
+                    {
+                        drop(source);
+                        session.fail(error);
+                        return calloop::timer::TimeoutAction::Drop;
+                    }
                     if server.has_idle_timeout_agent_spaces() {
                         let configuration = session.configuration.clone();
                         let configuration = configuration.as_source_ref();
                         if let Err(error) =
                             session.observations.sync(server, &session.policy, &configuration)
                         {
+                            drop(source);
                             session.fail(error.into());
                             return calloop::timer::TimeoutAction::Drop;
                         }

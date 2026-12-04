@@ -84,6 +84,7 @@ impl Session {
                     self.input = Some((input, token));
                 }
                 let source = self.wayland.clone();
+                self.sync_lid_state_flag();
                 let mut source = source.as_source_mut();
                 let server = source.server_mut();
                 self.activate_input(server);
@@ -194,6 +195,27 @@ impl Session {
             }
             return Ok(());
         }
+        if matches!(&event, InputEvent::DeviceAdded { .. })
+            && self.seat.is_active()
+            && self.sync_lid_state_flag()
+        {
+            let source = self.wayland.clone();
+            let mut source = source.as_source_mut();
+            let server = source.server_mut();
+            self.update_with_input(server, Some(state), true, true)?;
+        }
+        if !matches!(
+            &event,
+            InputEvent::DeviceAdded { .. } | InputEvent::DeviceRemoved { .. }
+        ) && self.lid_closed
+            && self.seat.is_active()
+            && self.sync_lid_state_flag()
+        {
+            let source = self.wayland.clone();
+            let mut source = source.as_source_mut();
+            let server = source.server_mut();
+            self.update_with_input(server, Some(state), true, true)?;
+        }
         if !self.active
             && !matches!(
                 &event,
@@ -260,5 +282,88 @@ impl Session {
         state.leds = server.keyboard_leds();
         state.configuration = self.policy.input_configuration();
         Ok(())
+    }
+
+    pub(super) fn sync_lid_state_flag(&mut self) -> bool {
+        let Some(closed) = read_hardware_lid_closed() else {
+            return false;
+        };
+        if closed == self.lid_closed {
+            return false;
+        }
+        log::info!(
+            "Laptop lid {} (synced from system state)",
+            if closed { "closed" } else { "opened" }
+        );
+        self.lid_closed = closed;
+        self.lid_pending = true;
+        true
+    }
+}
+
+pub(super) fn read_hardware_lid_closed() -> Option<bool> {
+    read_lid_state_from_dir(std::path::Path::new("/proc/acpi/button/lid"))
+}
+
+fn read_lid_state_from_dir(dir: &std::path::Path) -> Option<bool> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut saw_open = false;
+    let mut saw_closed = false;
+    for entry in entries.flatten() {
+        let Ok(content) = std::fs::read_to_string(entry.path().join("state")) else {
+            continue;
+        };
+        for line in content.lines() {
+            let Some((_, value)) = line.split_once(':') else {
+                continue;
+            };
+            let trimmed = value.trim();
+            if trimmed.eq_ignore_ascii_case("open") {
+                saw_open = true;
+            } else if trimmed.eq_ignore_ascii_case("closed") {
+                saw_closed = true;
+            }
+        }
+    }
+    if saw_open {
+        Some(false)
+    } else if saw_closed {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_lid_state_from_dir;
+
+    #[test]
+    fn reads_acpi_lid_state_directory() {
+        let missing = tempfile::tempdir().unwrap();
+        let nonexistent = missing.path().join("absent");
+        assert_eq!(read_lid_state_from_dir(&nonexistent), None);
+
+        let open_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(open_dir.path().join("LID0")).unwrap();
+        std::fs::write(open_dir.path().join("LID0/state"), "state:      open\n").unwrap();
+        assert_eq!(read_lid_state_from_dir(open_dir.path()), Some(false));
+
+        let closed_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(closed_dir.path().join("LID0")).unwrap();
+        std::fs::write(closed_dir.path().join("LID0/state"), "state:      closed\n").unwrap();
+        assert_eq!(read_lid_state_from_dir(closed_dir.path()), Some(true));
+
+        let mixed_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(mixed_dir.path().join("LID0")).unwrap();
+        std::fs::create_dir(mixed_dir.path().join("LID1")).unwrap();
+        std::fs::write(mixed_dir.path().join("LID0/state"), "state:      closed\n").unwrap();
+        std::fs::write(mixed_dir.path().join("LID1/state"), "state:      open\n").unwrap();
+        assert_eq!(read_lid_state_from_dir(mixed_dir.path()), Some(false));
+
+        let invalid_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(invalid_dir.path().join("LID0")).unwrap();
+        std::fs::write(invalid_dir.path().join("LID0/state"), "unsupported\n").unwrap();
+        assert_eq!(read_lid_state_from_dir(invalid_dir.path()), None);
     }
 }

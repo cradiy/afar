@@ -23,8 +23,36 @@ pub(crate) fn enable_window_sessions(
     }
 }
 
+pub(crate) enum SocketSelection {
+    Explicit(PathBuf),
+    Automatic {
+        directory: PathBuf,
+        prefix: &'static str,
+    },
+}
+
+impl SocketSelection {
+    pub(crate) fn bind(
+        self,
+        server: afar_core::wayland::WaylandServer,
+    ) -> crate::Result<(afar_core::wayland::WaylandSource, PathBuf)> {
+        match self {
+            Self::Explicit(path) => {
+                let source =
+                    afar_core::wayland::WaylandSource::bind_absolute(server, path.clone())?;
+                Ok((source, path))
+            }
+            Self::Automatic { directory, prefix } => {
+                Ok(afar_core::wayland::WaylandSource::bind_auto(
+                    server, &directory, prefix,
+                )?)
+            }
+        }
+    }
+}
+
 pub(crate) struct SessionOptions {
-    pub socket: PathBuf,
+    pub socket: SocketSelection,
     pub xwayland: bool,
     pub configuration: crate::config::Startup,
     pub control: crate::control::Startup,

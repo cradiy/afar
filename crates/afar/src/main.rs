@@ -125,11 +125,14 @@ fn run(arguments: Arguments, log_file: Option<&std::path::Path>) -> Result<()> {
     }
 }
 
-fn socket_path(explicit: Option<PathBuf>) -> Result<PathBuf> {
+fn socket_path(explicit: Option<PathBuf>) -> Result<startup::SocketSelection> {
     if let Some(path) = explicit {
-        return Ok(path);
+        return Ok(startup::SocketSelection::Explicit(path));
     }
     let directory = std::env::var_os("XDG_RUNTIME_DIR")
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "XDG_RUNTIME_DIR is not set"))?;
-    Ok(PathBuf::from(directory).join("afar-0"))
+    Ok(startup::SocketSelection::Automatic {
+        directory: PathBuf::from(directory),
+        prefix: "afar",
+    })
 }

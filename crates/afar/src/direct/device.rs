@@ -405,6 +405,12 @@ impl Session {
     }
 
     pub(super) fn outputs(&mut self, snapshot: &DrmOutputSnapshot) -> Result<()> {
+        if self.device.as_ref().is_some_and(|device| {
+            device.state == DeviceState::Connected && &device.probe == snapshot.probe()
+        }) && self.seat.is_active()
+        {
+            self.sync_lid_state_flag();
+        }
         let Some(selected) = self.device.as_mut() else {
             return Ok(());
         };

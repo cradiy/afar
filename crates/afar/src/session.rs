@@ -96,7 +96,8 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
     let policy = crate::policy::DesktopPolicy::new(&mut server, settings)?;
     let repeat_fd = policy.repeat_fd().try_clone_to_owned()?;
     let edge_scroll_fd = policy.edge_scroll_fd().try_clone_to_owned()?;
-    let mut source = WaylandSource::bind_absolute(server, socket.clone())?;
+    let (mut source, socket) = socket.bind(server)?;
+    log::info!("Bound Wayland socket {}", socket.display());
     let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP])?;
     let mut launcher = crate::launch::Launcher::new(socket.clone(), control_path.clone())?;
     launcher.startup(startup, xwayland);

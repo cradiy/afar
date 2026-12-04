@@ -1,4 +1,8 @@
-use std::{io::Read, os::unix::fs::symlink, path::Path};
+use std::{
+    io::Read,
+    os::unix::{fs::symlink, net::UnixListener},
+    path::Path,
+};
 
 use smithay::reexports::wayland_server::BindError;
 use wayland_client::backend::WaylandError;
@@ -205,6 +209,67 @@ fn occupied_endpoints_and_existing_files_are_preserved() {
         Err(BindError::AlreadyInUse)
     ));
     assert_eq!(fs::read_link(&path).unwrap(), target);
+}
+
+#[test]
+fn bind_auto_reclaims_stale_socket_and_preserves_live_endpoints_and_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+
+    let stale_path = dir.join("afar-0");
+    drop(UnixListener::bind(&stale_path).unwrap());
+    fs::write(dir.join("afar-0.lock"), b"").unwrap();
+    let (source0, path0) =
+        WaylandSource::bind_auto(WaylandServer::new().unwrap(), dir, "afar").unwrap();
+    assert_eq!(path0, stale_path);
+    let mut loop0 = EventLoop::<usize>::try_new().unwrap();
+    loop0
+        .handle()
+        .insert_source(source0, |_, _, calls| {
+            *calls += 1;
+            Ok(PostAction::Continue)
+        })
+        .unwrap();
+    let mut calls0 = 0;
+    let mut client0 = SocketClient::connect(&path0);
+    client0.sync(&mut loop0, &mut calls0);
+
+    let (source1, path1) =
+        WaylandSource::bind_auto(WaylandServer::new().unwrap(), dir, "afar").unwrap();
+    assert_eq!(path1, dir.join("afar-1"));
+    let mut loop1 = EventLoop::<usize>::try_new().unwrap();
+    loop1
+        .handle()
+        .insert_source(source1, |_, _, calls| {
+            *calls += 1;
+            Ok(PostAction::Continue)
+        })
+        .unwrap();
+    let mut calls1 = 0;
+    let mut client0_again = SocketClient::connect(&path0);
+    client0_again.sync(&mut loop0, &mut calls0);
+    let mut client1 = SocketClient::connect(&path1);
+    client1.sync(&mut loop1, &mut calls1);
+
+    let regular = dir.join("afar-2");
+    fs::write(&regular, b"existing file").unwrap();
+    let link_path = dir.join("afar-3");
+    let link_target = dir.join("missing");
+    symlink(&link_target, &link_path).unwrap();
+
+    let (_source4, path4) =
+        WaylandSource::bind_auto(WaylandServer::new().unwrap(), dir, "afar").unwrap();
+    assert_eq!(path4, dir.join("afar-4"));
+    assert_eq!(fs::read(&regular).unwrap(), b"existing file");
+    assert_eq!(fs::read_link(&link_path).unwrap(), link_target);
+
+    let plain_live_path = dir.join("afar-5");
+    let plain_live = UnixListener::bind(&plain_live_path).unwrap();
+    let (_source6, path6) =
+        WaylandSource::bind_auto(WaylandServer::new().unwrap(), dir, "afar").unwrap();
+    assert_eq!(path6, dir.join("afar-6"));
+    let _probe_stream = UnixStream::connect(&plain_live_path).unwrap();
+    let _accepted = plain_live.accept().unwrap();
 }
 
 #[test]

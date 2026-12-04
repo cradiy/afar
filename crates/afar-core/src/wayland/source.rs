@@ -1,9 +1,13 @@
 use std::{
     fs, io,
-    os::fd::{AsFd, OwnedFd},
-    path::PathBuf,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::{fs::FileTypeExt, net::UnixStream},
+    },
+    path::{Path, PathBuf},
 };
 
+use rustix::fs::{FlockOperation, flock};
 use smithay::reexports::{
     calloop::{
         self, EventSource, Interest, Mode, Poll, PostAction, Readiness, Token, TokenFactory,
@@ -78,6 +82,59 @@ impl WaylandSource {
             Mode::Level,
         ));
         Ok(source)
+    }
+
+    /// Binds an automatic `{directory}/{prefix}-{n}` endpoint for `n` in `0..=32`,
+    /// reclaiming only stale sockets while preserving live listeners and other files.
+    pub fn bind_auto(
+        server: WaylandServer,
+        directory: &Path,
+        prefix: &str,
+    ) -> Result<(Self, PathBuf), BindError> {
+        if !directory.is_absolute() {
+            return Err(BindError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Wayland socket directory must be absolute",
+            )));
+        }
+        if prefix.is_empty() || prefix.contains('/') || prefix.contains('\0') {
+            return Err(BindError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Wayland socket prefix must be a single path segment",
+            )));
+        }
+        if !server.accepting_clients {
+            return Err(BindError::Io(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Wayland server has shut down",
+            )));
+        }
+        for index in 0..=32usize {
+            let path = directory.join(format!("{prefix}-{index}"));
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) => {
+                    if !metadata.file_type().is_socket() || !is_stale_unix_socket(&path) {
+                        continue;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(BindError::Io(error)),
+            }
+            match ListeningSocket::bind_absolute(path.clone()) {
+                Ok(listener) => {
+                    let mut source = Self::new(server).map_err(BindError::Io)?;
+                    source.server.listener = Some(Generic::new(
+                        listener,
+                        Interest::READ,
+                        Mode::Level,
+                    ));
+                    return Ok((source, path));
+                }
+                Err(BindError::AlreadyInUse) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(BindError::AlreadyInUse)
     }
 
     pub fn server(&self) -> &WaylandServer {
@@ -207,4 +264,21 @@ impl EventSource for WaylandSource {
                 )
             }))
     }
+}
+
+fn is_stale_unix_socket(path: &Path) -> bool {
+    let lock_path = path.with_extension("lock");
+    if let Ok(lock_file) = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        && flock(&lock_file, FlockOperation::NonBlockingLockExclusive)
+            == Err(rustix::io::Errno::WOULDBLOCK)
+    {
+        return false;
+    }
+    matches!(
+        UnixStream::connect(path),
+        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused
+    )
 }
