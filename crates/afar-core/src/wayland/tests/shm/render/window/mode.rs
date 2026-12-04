@@ -800,3 +800,93 @@ fn continuous_output_replacement_preserves_modes_and_pending_configure_ownership
     );
     assert_eq!(server.keyboard_focus(), Some(&id));
 }
+
+#[test]
+fn fullscreen_transitions_morph_geometry_and_fade_backdrop_without_premature_occlusion() {
+    use std::time::{Duration, Instant};
+
+    let mut server = WaylandServer::new().unwrap();
+    output(&mut server, (140, 100), 1., (0, 0));
+    let mut client = TestClient::connect(&mut server);
+    let below = Native::new(&client);
+    let green = super::scene::solid(&client, (140, 100), 0xff00ff00);
+    below.map(&mut client, &mut server, &green);
+    let below_id = below.id(&server, &client);
+    assert!(server.place_window(&below_id, (0, 0).into()));
+
+    let native = Native::new(&client);
+    let initial = native.initial(&mut client, &mut server);
+    let _normal = commit(&native, &mut client, &mut server, initial, (46, 34));
+    let id = native.id(&server, &client);
+    assert!(server.place_window(&id, (32, 24).into()));
+    server.raise_window(&id);
+    server.enable_motion();
+
+    let settle_init = Instant::now();
+    server.advance_motion(settle_init);
+    assert!(!server.advance_motion(settle_init + Duration::from_secs(2)));
+
+    let visual = |server: &WaylandServer| {
+        let window = server.window(&id).unwrap();
+        Rectangle::new(
+            window.displayed_location().unwrap(),
+            window.displayed_size().unwrap(),
+        )
+    };
+    let mut canvas = super::scene::Canvas::new((140, 100), (0, 0), 1.);
+    let before = visual(&server);
+    let normal_pixels = canvas.draw(&server).0;
+    assert_eq!(normal_pixels[2 * 140 + 2], 0xff00ff00);
+
+    native.top.set_fullscreen(None);
+    client.sync(&mut server);
+    let serial = latest(&native).0;
+    let _fullscreen = commit(&native, &mut client, &mut server, serial, (100, 80));
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Fullscreen);
+    assert_eq!(visual(&server), before);
+
+    let start = Instant::now();
+    assert!(server.advance_motion(start));
+    assert!(server.advance_motion(start + Duration::from_millis(30)));
+    let midway = visual(&server);
+    assert!(midway.loc.x < before.loc.x && midway.loc.x > 20.);
+    assert!(midway.size.w > before.size.w && midway.size.w < 100.);
+
+    let (mid_pixels, changed) = canvas.draw(&server);
+    assert!(changed);
+    let edge_pixel = mid_pixels[2 * 140 + 2];
+    let green_ch = (edge_pixel >> 8) & 0xff;
+    assert!(
+        green_ch > 0 && green_ch < 255,
+        "fullscreen backdrop must fade over lower content without premature occlusion, got {edge_pixel:#010x}"
+    );
+    assert_eq!(edge_pixel & 0x00ff00ff, 0);
+
+    assert!(!server.advance_motion(start + Duration::from_secs(2)));
+    assert_eq!(
+        visual(&server),
+        Rectangle::new((20., 10.).into(), (100., 80.).into())
+    );
+    let settled_pixels = canvas.draw(&server).0;
+    assert_eq!(settled_pixels[2 * 140 + 2], 0xff000000);
+
+    native.top.unset_fullscreen();
+    client.sync(&mut server);
+    let (serial, size, _) = latest(&native);
+    assert_eq!(size, (46, 34));
+    let _restored = commit(&native, &mut client, &mut server, serial, size);
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Normal);
+    let exit_start = visual(&server);
+    assert_eq!(
+        exit_start,
+        Rectangle::new((20., 10.).into(), (100., 80.).into())
+    );
+    let restore = Instant::now();
+    assert!(server.advance_motion(restore));
+    assert!(server.advance_motion(restore + Duration::from_millis(30)));
+    let exit_mid = visual(&server);
+    assert!(exit_mid.size.w < 100. && exit_mid.size.w > 46.);
+    assert!(!server.advance_motion(restore + Duration::from_secs(2)));
+    assert_eq!(visual(&server), before);
+    assert_eq!(canvas.draw(&server).0, normal_pixels);
+}

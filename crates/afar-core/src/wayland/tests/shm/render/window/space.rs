@@ -202,3 +202,78 @@ fn switching_spaces_with_motion_slides_outgoing_and_incoming_and_reverses_cleanl
     assert_eq!(canvas.render_on(&server, Some(&output)).0, space1_pixels);
     assert!(!canvas.render_on(&server, Some(&output)).1);
 }
+
+#[test]
+fn moving_window_between_interactive_spaces_with_motion_slides_out_and_in() {
+    let mut canvas = Canvas::new((240, 120), (0, 0), 1.);
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            size: (240, 120).into(),
+            location: (0, 0).into(),
+            scale: 1.,
+            transform: Transform::Normal,
+            refresh_millihertz: 60_000,
+        },
+    );
+    server.enable_motion();
+    let output = server.output_identity().unwrap();
+    let space1 = server.active_space();
+    let space2 = server.ensure_interactive_space(2).unwrap();
+
+    let mut client = TestClient::connect(&mut server);
+    let w1 = Native::new(&client);
+    let red = solid(&client, (40, 40), 0xffff0000);
+    w1.map(&mut client, &mut server, &red);
+    let w1_id = w1.id(&server, &client);
+    server.place_window(&w1_id, (20, 20).into());
+
+    let settle = Instant::now();
+    server.advance_motion(settle);
+    assert!(!server.advance_motion(settle + Duration::from_secs(2)));
+    let (space1_pixels, _, _) = canvas.render_on(&server, Some(&output));
+    assert!(space1_pixels.contains(&0xffff0000));
+
+    // Sending w1 from active space 1 -> space 2 slides its snapshot right toward space 2.
+    assert!(server.move_window_to_space(&w1_id, space2));
+    assert_eq!(server.state.closing.len(), 1);
+    assert_eq!(server.state.closing[0].space_slide_source(), Some(space1));
+    let out_start = Instant::now();
+    assert!(server.advance_motion(out_start));
+    assert!(server.advance_motion(out_start + Duration::from_millis(25)));
+    let (mid_out, changed, _) = canvas.render_on(&server, Some(&output));
+    assert!(changed);
+    let max_red_x = mid_out
+        .iter()
+        .enumerate()
+        .filter(|(_, px)| (**px >> 16) & 0xff > 0)
+        .map(|(idx, _)| idx % 240)
+        .max()
+        .expect("outgoing closing visual must remain visible mid-slide");
+    assert!(
+        max_red_x >= 60,
+        "moving right to space 2 must shift closing visual past x=60, got max_red_x={max_red_x}"
+    );
+    assert!(!server.advance_motion(out_start + Duration::from_secs(2)));
+    assert!(server.state.closing.is_empty());
+    let (empty_pixels, _, _) = canvas.render_on(&server, Some(&output));
+    assert!(!empty_pixels.iter().any(|px| ((*px >> 16) & 0xff) > 0));
+
+    // Moving w1 back from space 2 -> active space 1 slides it in from the right.
+    assert!(server.move_window_to_space(&w1_id, space1));
+    let in_origin = server.window(&w1_id).unwrap().displayed_location().unwrap();
+    assert!(
+        in_origin.x > 20.0,
+        "returning from space 2 must enter from the right, got x={}",
+        in_origin.x
+    );
+    let in_start = Instant::now();
+    assert!(server.advance_motion(in_start));
+    assert!(!server.advance_motion(in_start + Duration::from_secs(2)));
+    assert_eq!(
+        server.window(&w1_id).unwrap().displayed_location(),
+        Some((20., 20.).into())
+    );
+    assert_eq!(canvas.render_on(&server, Some(&output)).0, space1_pixels);
+}

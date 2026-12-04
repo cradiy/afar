@@ -255,6 +255,7 @@ pub(super) enum SceneNode<'a> {
     Backdrop {
         buffer: &'a SolidColorBuffer,
         area: Rectangle<f64, Logical>,
+        alpha: f32,
         occludes_output: bool,
         fullscreen_boundary: bool,
         input: bool,
@@ -1037,22 +1038,26 @@ impl WaylandServer {
                 SceneNode::Backdrop {
                     buffer,
                     area,
+                    alpha,
                     occludes_output,
                     ..
                 } => {
-                    elements.push(
-                        SolidColorRenderElement::from_buffer(
-                            buffer,
-                            (area.loc - output_origin.to_f64())
-                                .to_physical(scale)
-                                .to_i32_round(),
-                            scale,
-                            1.0,
-                            Kind::Unspecified,
-                        )
-                        .into(),
-                    );
+                    if alpha > 0.0 {
+                        elements.push(
+                            SolidColorRenderElement::from_buffer(
+                                buffer,
+                                (area.loc - output_origin.to_f64())
+                                    .to_physical(scale)
+                                    .to_i32_round(),
+                                scale,
+                                alpha,
+                                Kind::Unspecified,
+                            )
+                            .into(),
+                        );
+                    }
                     if occludes_output
+                        && alpha >= 1.0
                         && target.is_some_and(|config| area.contains_rect(config.bounds()))
                     {
                         return ControlFlow::Break(Ok(()));
@@ -1476,6 +1481,7 @@ impl State {
             visit(SceneNode::Backdrop {
                 buffer: &preview.buffer,
                 area: preview.geometry.to_f64(),
+                alpha: 1.0,
                 occludes_output: false,
                 fullscreen_boundary: false,
                 input: false,
@@ -1646,10 +1652,14 @@ impl State {
                 let area = window
                     .fullscreen_area(output.configuration.bounds())
                     .unwrap();
+                let alpha = window.visual.opening.as_ref().map_or(1.0, |opening| {
+                    (1.0 - opening.fade.rendered as f32).clamp(0.0, 1.0)
+                });
                 visit(SceneNode::Backdrop {
                     buffer,
                     area,
-                    occludes_output: area.contains_rect(output.configuration.bounds()),
+                    alpha,
+                    occludes_output: alpha >= 1.0 && area.contains_rect(output.configuration.bounds()),
                     fullscreen_boundary: area.overlaps(output.configuration.bounds()),
                     input: true,
                 })?;

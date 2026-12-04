@@ -750,12 +750,7 @@ impl State {
             let to = transition.target.mode;
             if animate
                 && transition.restore_move.is_none()
-                && matches!(
-                    (from, to),
-                    (WindowMode::Normal, WindowMode::Maximized)
-                        | (WindowMode::Maximized, WindowMode::Normal)
-                        | (WindowMode::Maximized, WindowMode::Maximized)
-                )
+                && !(from == WindowMode::Normal && to == WindowMode::Normal)
                 && !window.is_minimized()
                 && let Some(previous_size) = previous_size
                 && let Some(geometry) = window.visual_geometry_before_commit(previous_size)

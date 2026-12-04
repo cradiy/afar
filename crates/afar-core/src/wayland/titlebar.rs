@@ -344,7 +344,7 @@ struct RenderKey {
     title: Option<String>,
     app_id: Option<String>,
     icon_id: Option<u64>,
-    focused: bool,
+    focus_step: u8,
     maximized: bool,
     hovered_button: Option<TitlebarButtonKind>,
     pressed_button: Option<TitlebarButtonKind>,
@@ -385,6 +385,10 @@ fn to_u8_rgba(c: [f32; 4]) -> [u8; 4] {
         (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
         (c[3].clamp(0.0, 1.0) * 255.0).round() as u8,
     ]
+}
+
+fn lerp_rgba(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
 }
 
 fn build_rounded_rect_path(rect: Rect, radius: f32) -> Option<Path> {
@@ -720,11 +724,12 @@ pub(super) fn rasterize_titlebar(
     corner_radius: u32,
     title: Option<&str>,
     icon_argb: Option<(u32, u32, &[u8])>,
-    focused: bool,
+    focus_weight: f32,
     maximized: bool,
     hovered_button: Option<TitlebarButtonKind>,
     pressed_button: Option<TitlebarButtonKind>,
 ) -> Vec<u8> {
+    let focus_weight = focus_weight.clamp(0.0, 1.0);
     let pw = phys_size.w.max(1) as u32;
     let ph = phys_size.h.max(1) as u32;
     let sx = f64::from(pw) / f64::from(logical_size.w.max(1));
@@ -732,11 +737,11 @@ pub(super) fn rasterize_titlebar(
     let density = scale.x.max(scale.y).max(0.5);
 
     let mut pixmap = Pixmap::new(pw, ph).expect("titlebar pixmap size is bounded");
-    let bg = if focused {
-        style.colors.background
-    } else {
-        style.colors.unfocused_background
-    };
+    let bg = lerp_rgba(
+        style.colors.unfocused_background,
+        style.colors.background,
+        focus_weight,
+    );
     pixmap.fill(to_skia_color(bg));
 
     // Bottom 1px hairline divider cleanly separating Afar chrome from client surface.
@@ -769,11 +774,11 @@ pub(super) fn rasterize_titlebar(
     if let Some(title_str) = title.map(str::trim).filter(|s| !s.is_empty())
         && layout.title_rect.size.w >= 16.0
     {
-        let title_rgba = to_u8_rgba(if focused {
-            style.colors.title
-        } else {
-            style.colors.unfocused_title
-        });
+        let title_rgba = to_u8_rgba(lerp_rgba(
+            style.colors.unfocused_title,
+            style.colors.title,
+            focus_weight,
+        ));
         let safe_w = layout.title_rect.size.w.floor() as i32;
         if let Some((_, tw, th, argb)) = rasterize_text_argb(
             title_str,
@@ -821,11 +826,11 @@ pub(super) fn rasterize_titlebar(
             TitlebarButtonKind::Close => &style.icons.close,
         };
 
-        let mut fg = if focused {
-            style.colors.button
-        } else {
-            style.colors.unfocused_button
-        };
+        let mut fg = lerp_rgba(
+            style.colors.unfocused_button,
+            style.colors.button,
+            focus_weight,
+        );
 
         match style.button_style {
             TitlebarButtonStyle::Symbols => {
@@ -862,11 +867,15 @@ pub(super) fn rasterize_titlebar(
                 }
             }
             TitlebarButtonStyle::TrafficLights => {
-                let dot = match (focused, kind) {
-                    (false, _) if !hovered && !pressed => rgba_hex(0x6b7280, 0.45),
-                    (_, TitlebarButtonKind::Close) => rgba_hex(0xff5f57, if pressed { 0.85 } else { 1.0 }),
-                    (_, TitlebarButtonKind::Minimize) => rgba_hex(0xfebc2e, if pressed { 0.85 } else { 1.0 }),
-                    (_, TitlebarButtonKind::Maximize) => rgba_hex(0x28c840, if pressed { 0.85 } else { 1.0 }),
+                let active_dot = match kind {
+                    TitlebarButtonKind::Close => rgba_hex(0xff5f57, if pressed { 0.85 } else { 1.0 }),
+                    TitlebarButtonKind::Minimize => rgba_hex(0xfebc2e, if pressed { 0.85 } else { 1.0 }),
+                    TitlebarButtonKind::Maximize => rgba_hex(0x28c840, if pressed { 0.85 } else { 1.0 }),
+                };
+                let dot = if hovered || pressed {
+                    active_dot
+                } else {
+                    lerp_rgba(rgba_hex(0x6b7280, 0.45), active_dot, focus_weight)
                 };
                 let dot_r = 6.0 * (sx.min(sy) as f32);
                 fill_circle(&mut pixmap, cx, cy, dot_r, dot);
@@ -1415,6 +1424,9 @@ impl State {
             0
         };
         let focused = self.focused_window() == Some(&window.id);
+        let focus_step = (window.focus_weight(focused) * 32.0)
+            .round()
+            .clamp(0.0, 32.0) as u8;
         let maximized = window.mode() == WindowMode::Maximized;
         let hovered_button = self
             .hovered_titlebar
@@ -1443,7 +1455,7 @@ impl State {
             title: title.clone(),
             app_id,
             icon_id,
-            focused,
+            focus_step,
             maximized,
             hovered_button,
             pressed_button,
@@ -1471,7 +1483,7 @@ impl State {
                 icon_data
                     .as_ref()
                     .map(|(iw, ih, bytes)| (*iw, *ih, bytes.as_slice())),
-                focused,
+                f32::from(focus_step) / 32.0,
                 maximized,
                 hovered_button,
                 pressed_button,
@@ -1590,7 +1602,7 @@ mod tests {
                 12,
                 Some("Afar Terminal"),
                 None,
-                true,
+                1.0,
                 false,
                 Some(TitlebarButtonKind::Close),
                 None,
@@ -1621,7 +1633,7 @@ mod tests {
                 0,
                 None,
                 None,
-                true,
+                1.0,
                 true,
                 None,
                 None,
@@ -1664,5 +1676,34 @@ mod tests {
                 "restore rear outline overlapped interior of front square at scale {scale}"
             );
         }
+    }
+
+    #[test]
+    fn rasterizer_interpolates_colors_smoothly_across_focus_weight() {
+        let style = TitlebarStyle::default();
+        let sample = |weight| {
+            let argb = rasterize_titlebar(
+                &style,
+                (200, 34).into(),
+                (200, 34).into(),
+                1.0.into(),
+                0,
+                None,
+                None,
+                weight,
+                false,
+                None,
+                None,
+            );
+            let idx = (17 * 200 + 100) * 4;
+            let px = u32::from_ne_bytes(argb[idx..idx + 4].try_into().unwrap());
+            ((px >> 16) & 0xff, (px >> 8) & 0xff, px & 0xff)
+        };
+        let unfocused = sample(0.0);
+        let half = sample(0.5);
+        let focused = sample(1.0);
+        assert!(unfocused.0 < half.0 && half.0 < focused.0);
+        assert!(unfocused.1 < half.1 && half.1 < focused.1);
+        assert!(unfocused.2 < half.2 && half.2 < focused.2);
     }
 }

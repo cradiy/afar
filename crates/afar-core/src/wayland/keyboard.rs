@@ -670,17 +670,17 @@ impl State {
         });
         self.keyboard_focus = target.clone();
         let next = self.focused_window().cloned();
-        let animate_focus = self.animate_placements()
-            && ((!self.client_window_decorations
-                && self.appearance.focus_width > 0
-                && self.appearance.focus_color[3] > 0.)
-                || self.shadow.enabled);
-        if animate_focus && previous != next {
+        let global_focus_effect = (!self.client_window_decorations
+            && self.appearance.focus_width > 0
+            && self.appearance.focus_color[3] > 0.)
+            || self.shadow.enabled;
+        if self.animate_placements() && previous != next {
             let now = std::time::Instant::now();
             let speed = self.animations.speed();
             let active_space = self.spaces.active();
             if let Some(old_id) = &previous
                 && let Some(win) = self.windows.get_mut(&old_id.surface)
+                && (global_focus_effect || win.titlebar_height > 0)
                 && win.mapped
                 && !win.is_minimized()
                 && win.space == active_space
@@ -695,6 +695,7 @@ impl State {
             }
             if let Some(new_id) = &next
                 && let Some(win) = self.windows.get_mut(&new_id.surface)
+                && (global_focus_effect || win.titlebar_height > 0)
                 && win.mapped
                 && !win.is_minimized()
                 && win.space == active_space
