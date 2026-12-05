@@ -62,7 +62,8 @@ Process restart policy belongs to the application or session manager.
 
 Started programs receive `WAYLAND_DISPLAY` for this session and
 `AFAR_CONTROL_SOCKET` for its control endpoint. `WAYLAND_SOCKET` is removed;
-stdin is `/dev/null`, and stdout and stderr use the compositor's stderr destination.
+they run in a new session detached from any controlling terminal with `stdin`,
+`stdout`, and `stderr` redirected to `/dev/null`.
 With XWayland ready, `DISPLAY` and `XAUTHORITY` identify its server. Native clients
 can also connect or reconnect independently using `WAYLAND_DISPLAY`.
 

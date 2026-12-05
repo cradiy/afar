@@ -1,10 +1,10 @@
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    ffi::{CString, OsString},
+    ffi::{CString, OsStr, OsString},
     io,
     os::{
         fd::{AsRawFd, OwnedFd},
-        unix::ffi::OsStringExt,
+        unix::ffi::{OsStrExt, OsStringExt},
     },
     path::PathBuf,
     sync::{
@@ -256,7 +256,28 @@ fn spawn(environment: &Environment, argv: &[String]) -> io::Result<Spawned> {
         variables.insert("DISPLAY".into(), display.into());
         variables.insert("XAUTHORITY".into(), authority.as_os_str().into());
     }
-    let variables: Vec<_> = variables
+    let variables = encode_environment(variables);
+    let argv: Vec<_> = argv
+        .iter()
+        .map(|value| CString::new(value.as_bytes()).expect("spawn arguments are validated"))
+        .collect();
+    let pid = spawn_detached(&argv, &variables)?;
+    match pidfd_open(pid, PidfdFlags::empty()) {
+        Ok(exit) => Ok(Spawned { pid, exit }),
+        Err(error) => {
+            // The new process cannot be handed to the session without its exit watch.
+            match kill_process_group(pid, Signal::KILL) {
+                Ok(()) | Err(rustix::io::Errno::SRCH) => (),
+                Err(error) => return Err(error.into()),
+            }
+            waitpid(Some(pid), WaitOptions::empty())?;
+            Err(error.into())
+        }
+    }
+}
+
+fn encode_environment(variables: BTreeMap<OsString, OsString>) -> Vec<CString> {
+    variables
         .into_iter()
         .map(|(name, value)| {
             let mut entry = name.into_vec();
@@ -264,11 +285,10 @@ fn spawn(environment: &Environment, argv: &[String]) -> io::Result<Spawned> {
             entry.extend(value.into_vec());
             CString::new(entry).expect("OS environment cannot contain NUL")
         })
-        .collect();
-    let argv: Vec<_> = argv
-        .iter()
-        .map(|value| CString::new(value.as_bytes()).expect("spawn arguments are validated"))
-        .collect();
+        .collect()
+}
+
+fn spawn_detached(argv: &[CString], variables: &[CString]) -> io::Result<Pid> {
     let mut attributes = PosixSpawnAttr::init()?;
     attributes.set_sigmask(&SigSet::empty())?;
     let mut defaults = SigSet::empty();
@@ -282,34 +302,46 @@ fn spawn(environment: &Environment, argv: &[String]) -> io::Result<Spawned> {
         defaults.add(signal);
     }
     attributes.set_sigdefault(&defaults)?;
-    attributes.set_pgroup(nix::unistd::Pid::from_raw(0))?;
+    // POSIX_SPAWN_SETSID starts both a new session and a new process group (SID = PGID = PID).
+    // Combining it with POSIX_SPAWN_SETPGROUP would fail with EPERM on the session leader.
     attributes.set_flags(
         PosixSpawnFlags::POSIX_SPAWN_SETSIGMASK
             | PosixSpawnFlags::POSIX_SPAWN_SETSIGDEF
-            | PosixSpawnFlags::POSIX_SPAWN_SETPGROUP,
+            | PosixSpawnFlags::from_bits_retain(nix::libc::POSIX_SPAWN_SETSID as _),
     )?;
-    let input = rustix::fs::open(
+    let stdin_null = rustix::fs::open(
         "/dev/null",
         rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC,
         rustix::fs::Mode::empty(),
     )?;
+    let output_null = rustix::fs::open(
+        "/dev/null",
+        rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?;
     let mut files = PosixSpawnFileActions::init()?;
-    files.add_dup2(input.as_raw_fd(), 0)?;
-    files.add_dup2(2, 1)?;
-    let pid = posix_spawnp(&argv[0], &files, &attributes, &argv, &variables)?;
-    let pid = Pid::from_raw(pid.as_raw()).expect("spawn returns a child PID");
-    match pidfd_open(pid, PidfdFlags::empty()) {
-        Ok(exit) => Ok(Spawned { pid, exit }),
-        Err(error) => {
-            // The new process cannot be handed to the session without its exit watch.
-            match kill_process_group(pid, Signal::KILL) {
-                Ok(()) | Err(rustix::io::Errno::SRCH) => (),
-                Err(error) => return Err(error.into()),
-            }
-            waitpid(Some(pid), WaitOptions::empty())?;
-            Err(error.into())
-        }
+    files.add_dup2(stdin_null.as_raw_fd(), 0)?;
+    files.add_dup2(output_null.as_raw_fd(), 1)?;
+    files.add_dup2(output_null.as_raw_fd(), 2)?;
+    let pid = posix_spawnp(&argv[0], &files, &attributes, argv, variables)?;
+    Ok(Pid::from_raw(pid.as_raw()).expect("spawn returns a child PID"))
+}
+
+/// Spawn `program` with the current environment in a new session detached from any TTY.
+pub(crate) fn spawn_detached_current_env(program: &OsStr, args: &[&OsStr]) -> io::Result<Pid> {
+    let mut argv = Vec::with_capacity(1 + args.len());
+    argv.push(
+        CString::new(program.as_bytes())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
+    );
+    for arg in args {
+        argv.push(
+            CString::new(arg.as_bytes())
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
+        );
     }
+    let variables = encode_environment(std::env::vars_os().collect());
+    spawn_detached(&argv, &variables)
 }
 
 pub(crate) fn complete<S: 'static>(

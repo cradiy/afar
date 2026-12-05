@@ -34,7 +34,7 @@ spawn-at-startup "input-method-executable"
 
 每条启动命令按字面参数数组执行，不经过 Shell 展开；命令在首个显示输出就绪后（若启用 `--xwayland` 则等待 XWayland 就绪后）仅执行一次，热重载与显示器热插拔不会重复拉起。
 
-由合成器启动的进程会收到 `WAYLAND_DISPLAY`（主会话套接字）与 `AFAR_CONTROL_SOCKET`（控制端点）；`WAYLAND_SOCKET` 会被清除，stdin 重定向至 `/dev/null`，stdout/stderr 继承合成器日志流；若启用 XWayland，同时附带 `DISPLAY` 与 `XAUTHORITY`。
+由合成器启动的进程会收到 `WAYLAND_DISPLAY`（主会话套接字）与 `AFAR_CONTROL_SOCKET`（控制端点）；`WAYLAND_SOCKET` 会被清除，并在脱离任何控制终端的独立新会话中运行，`stdin`、`stdout` 与 `stderr` 均重定向至 `/dev/null`；若启用 XWayland，同时附带 `DISPLAY` 与 `XAUTHORITY`。
 
 无论客户端由谁启动，输入法排他性、虚拟键盘归属、焦点仲裁与会话锁强制力均由核心统一实施，没有任何进程启动特权豁免。
 

@@ -333,3 +333,116 @@ fn isolated_agent_launch_sets_agent_wayland_display_and_scrubs_host_control_and_
     assert!(env["display"].is_null());
     assert!(env["authority"].is_null());
 }
+
+fn assert_detached_session_report(report: &std::path::Path, parent_sid: i32) {
+    let record: afar_control::Value =
+        afar_control::serde_json::from_str(&fs::read_to_string(report).unwrap()).unwrap();
+    let pid = record["pid"].as_i64().unwrap();
+    let pgid = record["pgid"].as_i64().unwrap();
+    let sid = record["sid"].as_i64().unwrap();
+    assert_eq!(pid, pgid);
+    assert_eq!(pid, sid);
+    assert_ne!(sid, i64::from(parent_sid));
+    assert_eq!(record["tty_nr"], 0);
+    assert_eq!(record["dev_tty_errno"], i64::from(nix::libc::ENXIO));
+    assert_eq!(
+        record["fds"],
+        afar_control::json!(["/dev/null", "/dev/null", "/dev/null"])
+    );
+}
+
+#[test]
+fn spawn_detaches_child_into_new_session_and_redirects_stdio_to_dev_null() {
+    let directory = tempfile::tempdir().unwrap();
+    let wayland = directory.path().join("wayland.sock");
+    let control = directory.path().join("control.sock");
+    let launcher_report = directory.path().join("launcher-detached.json");
+    let direct_report = directory.path().join("direct-detached.json");
+
+    let script = r#"import os,sys,json
+with open('/proc/self/stat') as f:
+    tty_nr = int(f.read().rsplit(')', 1)[1].split()[4])
+try:
+    fd = os.open('/dev/tty', os.O_RDWR)
+    os.close(fd)
+    dev_tty_errno = None
+except OSError as e:
+    dev_tty_errno = e.errno
+with open(sys.argv[1], 'w') as f:
+    json.dump({
+        'pid': os.getpid(),
+        'pgid': os.getpgrp(),
+        'sid': os.getsid(0),
+        'tty_nr': tty_nr,
+        'dev_tty_errno': dev_tty_errno,
+        'fds': [os.readlink(f'/proc/self/fd/{fd}') for fd in (0, 1, 2)],
+    }, f)
+"#;
+
+    let launcher = Launcher::new(wayland, control).unwrap();
+    let mut server = WaylandServer::new().unwrap();
+    let observations =
+        crate::control::Observations::new(&mut server, afar_control::Publisher::new().unwrap());
+    let mut loop_ = EventLoop::<Results>::try_new().unwrap();
+    let handle = loop_.handle();
+    let watcher = handle.clone();
+    let dispatcher = Dispatcher::new(launcher, move |event: Completion, _, state: &mut Results| {
+        state.count += 1;
+        if let Ok(process) = &event.result {
+            state.pid = Some(process.pid);
+            state.exit = Some(process.exit.try_clone()?);
+        }
+        complete(&watcher, event, &observations)
+    });
+    handle.register_dispatcher(dispatcher.clone()).unwrap();
+
+    let argv: Arc<[String]> = vec![
+        "/usr/bin/python3".into(),
+        "-c".into(),
+        script.into(),
+        launcher_report.to_str().unwrap().into(),
+    ]
+    .into();
+    dispatcher
+        .as_source_mut()
+        .request(argv, None)
+        .unwrap();
+
+    let mut state = Results {
+        count: 0,
+        failures: Vec::new(),
+        exit: None,
+        pid: None,
+    };
+    while state.count < 1 {
+        loop_.dispatch(Duration::from_secs(2), &mut state).unwrap();
+    }
+    let mut descriptors = [PollFd::new(state.exit.as_ref().unwrap(), PollFlags::IN)];
+    assert_eq!(
+        poll(
+            &mut descriptors,
+            Some(&Timespec {
+                tv_sec: 2,
+                tv_nsec: 0
+            })
+        )
+        .unwrap(),
+        1
+    );
+    loop_.dispatch(Duration::ZERO, &mut state).unwrap();
+
+    let parent_sid = nix::unistd::getsid(None).unwrap().as_raw();
+    assert_detached_session_report(&launcher_report, parent_sid);
+
+    let pid = spawn_detached_current_env(
+        OsStr::new("/usr/bin/python3"),
+        &[
+            OsStr::new("-c"),
+            OsStr::new(script),
+            direct_report.as_os_str(),
+        ],
+    )
+    .unwrap();
+    waitpid(Some(pid), WaitOptions::empty()).unwrap();
+    assert_detached_session_report(&direct_report, parent_sid);
+}

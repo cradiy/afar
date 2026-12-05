@@ -5,7 +5,7 @@ use std::{
     fs::{self, File},
     io::{self, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -410,18 +410,13 @@ async fn handle_notification_action(
 }
 
 fn spawn_xdg_open(target: &OsStr) {
-    match Command::new("xdg-open")
-        .arg(target)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(mut child) => {
+    match crate::launch::spawn_detached_current_env(OsStr::new("xdg-open"), &[target]) {
+        Ok(pid) => {
             let _ = std::thread::Builder::new()
                 .name("afar-xdg-open-reap".to_owned())
                 .spawn(move || {
-                    let _ = child.wait();
+                    let _ =
+                        rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty());
                 });
         }
         Err(error) => log::warn!("Failed to launch xdg-open: {error}"),
