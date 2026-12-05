@@ -56,6 +56,7 @@ struct Session {
     control_token: Option<RegistrationToken>,
     observations: crate::control::Observations,
     agent_screenshots: crate::control::AgentScreenshotQueue,
+    agent_waits: crate::control::AgentWaitQueue,
     agent_clipboards: crate::control::AgentClipboardQueue,
     host_focused: bool,
     host_cursor: Option<CursorImage>,
@@ -287,6 +288,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
                         session.fail(error.into());
                         return calloop::timer::TimeoutAction::Drop;
                     }
+                    session.pace_agent_spaces(server);
                     if server.take_output_update() {
                         drop(source);
                         session.redraw();
@@ -350,6 +352,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
         control_token: Some(control_token),
         observations,
         agent_screenshots: crate::control::AgentScreenshotQueue::default(),
+        agent_waits: crate::control::AgentWaitQueue::default(),
         agent_clipboards: crate::control::AgentClipboardQueue::default(),
         host_focused: false,
         host_cursor: None,
@@ -505,6 +508,20 @@ impl Session {
                 self.pace_agent_spaces(server);
                 Ok(())
             }
+            Ok(crate::control::Response::AgentWait(wait)) => {
+                let wayland = self.wayland.clone();
+                let mut wayland = wayland.as_source_mut();
+                let server = wayland.server_mut();
+                self.agent_waits.request(
+                    &self.handle,
+                    server,
+                    wait,
+                    responder,
+                    |session, id| session.finish_agent_wait_timeout(id),
+                )?;
+                self.pace_agent_spaces(server);
+                Ok(())
+            }
             Ok(crate::control::Response::AgentClipboardRead(clip)) => {
                 self.agent_clipboards.request(
                     &self.handle,
@@ -555,6 +572,19 @@ impl Session {
                 session.pace_agent_spaces(wayland.server_mut());
             },
         ) {
+            self.fail(error.into());
+            return;
+        }
+        if let Err(error) = self.agent_waits.poll(&self.handle, server) {
+            self.fail(error.into());
+        }
+    }
+
+    fn finish_agent_wait_timeout(&mut self, id: u64) {
+        if self.closing {
+            return;
+        }
+        if let Err(error) = self.agent_waits.complete_timeout(id) {
             self.fail(error.into());
         }
     }
@@ -630,6 +660,9 @@ impl Session {
             crate::control::Processed::AgentScreenshot(shot) => {
                 return Ok(crate::control::Response::AgentScreenshot(shot));
             }
+            crate::control::Processed::AgentWait(wait) => {
+                return Ok(crate::control::Response::AgentWait(wait));
+            }
             crate::control::Processed::AgentClipboardRead(clip) => {
                 return Ok(crate::control::Response::AgentClipboardRead(clip));
             }
@@ -699,6 +732,7 @@ impl Session {
     fn close(&mut self) {
         self.closing = true;
         self.agent_screenshots.close(&self.handle);
+        self.agent_waits.close(&self.handle);
         self.agent_clipboards.close(&self.handle);
         if let Some(timer) = self.capture_cursor_timer.take() {
             self.handle.remove(timer);

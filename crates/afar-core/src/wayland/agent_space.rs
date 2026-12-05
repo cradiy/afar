@@ -2286,6 +2286,52 @@ impl WaylandServer {
         })
     }
 
+    pub fn agent_space_pointer_location(&self, space: SpaceId) -> Option<Point<f64, Logical>> {
+        self.state
+            .agent_spaces
+            .runtimes
+            .get(&space)
+            .map(|runtime| runtime.pointer.current_location())
+    }
+
+    pub fn agent_space_popup_grab_active(&self, space: SpaceId) -> bool {
+        self.state
+            .agent_spaces
+            .runtimes
+            .get(&space)
+            .is_some_and(|runtime| runtime.popup_grab.is_some())
+    }
+
+    pub fn agent_space_popups(&self, space: SpaceId) -> Vec<(WindowId, Rectangle<i32, Logical>, bool)> {
+        if !self.state.agent_spaces.contains(space) {
+            return Vec::new();
+        }
+        let mut popups = Vec::new();
+        for id in self.state.stacking.iter().rev() {
+            let Some(window) = self
+                .state
+                .window(id)
+                .filter(|w| w.mapped && !w.is_minimized() && w.space == space)
+            else {
+                continue;
+            };
+            for (popup, _) in self.state.scene_popups(&window.id.surface) {
+                let Some(loc) = self.state.popup_location(popup.id()) else {
+                    continue;
+                };
+                let Some(geom) = popup.geometry().filter(|g| !g.size.is_empty()) else {
+                    continue;
+                };
+                popups.push((
+                    window.id.clone(),
+                    Rectangle::new(loc.to_i32_round(), geom.size),
+                    popup.is_mapped(),
+                ));
+            }
+        }
+        popups
+    }
+
     pub fn agent_space_keyboard_focus(&self, space: SpaceId) -> Option<&WindowId> {
         self.state
             .agent_spaces

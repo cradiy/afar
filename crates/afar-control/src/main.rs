@@ -91,6 +91,15 @@ enum AgentScrollSourceArg {
     Continuous,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+#[value(rename_all = "snake_case")]
+enum AgentWaitConditionArg {
+    WindowMapped,
+    WindowClosed,
+    WindowTitle,
+    FrameCommit,
+}
+
 #[derive(Subcommand)]
 enum AgentClipboardCommand {
     Get {
@@ -195,6 +204,8 @@ enum AgentCommand {
     Click {
         #[arg(long)]
         space: String,
+        #[arg(long)]
+        window: Option<String>,
         #[arg(long, allow_hyphen_values = true)]
         x: f64,
         #[arg(long, allow_hyphen_values = true)]
@@ -207,6 +218,8 @@ enum AgentCommand {
     Drag {
         #[arg(long)]
         space: String,
+        #[arg(long)]
+        window: Option<String>,
         #[arg(long, allow_hyphen_values = true)]
         from_x: f64,
         #[arg(long, allow_hyphen_values = true)]
@@ -223,6 +236,8 @@ enum AgentCommand {
     Motion {
         #[arg(long)]
         space: String,
+        #[arg(long)]
+        window: Option<String>,
         #[arg(long, allow_hyphen_values = true)]
         x: f64,
         #[arg(long, allow_hyphen_values = true)]
@@ -251,6 +266,8 @@ enum AgentCommand {
     Scroll {
         #[arg(long)]
         space: String,
+        #[arg(long, requires_all = ["x", "y"])]
+        window: Option<String>,
         #[arg(long, allow_hyphen_values = true, requires = "y")]
         x: Option<f64>,
         #[arg(long, allow_hyphen_values = true, requires = "x")]
@@ -261,6 +278,30 @@ enum AgentCommand {
         dy: f64,
         #[arg(long, value_enum, default_value_t = AgentScrollSourceArg::Wheel)]
         source: AgentScrollSourceArg,
+    },
+    Batch {
+        #[arg(long)]
+        space: String,
+        #[arg(long, required_unless_present = "stdin", conflicts_with = "stdin")]
+        events_json: Option<String>,
+        #[arg(long)]
+        stdin: bool,
+        #[arg(long)]
+        continue_on_error: bool,
+    },
+    Wait {
+        #[arg(long)]
+        space: String,
+        #[arg(long, value_enum)]
+        condition: AgentWaitConditionArg,
+        #[arg(long)]
+        window: Option<String>,
+        #[arg(long)]
+        app_id: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long, default_value_t = 5000)]
+        timeout_ms: u64,
     },
     Focus {
         #[arg(long)]
@@ -552,6 +593,7 @@ fn run_agent(
         }
         AgentCommand::Click {
             space,
+            window,
             x,
             y,
             button,
@@ -559,6 +601,9 @@ fn run_agent(
         } => {
             let mut event = serde_json::Map::new();
             event.insert("type".into(), afar_control::json!("pointer_click"));
+            if let Some(window) = window {
+                event.insert("window".into(), afar_control::json!(window));
+            }
             event.insert("x".into(), afar_control::json!(x));
             event.insert("y".into(), afar_control::json!(y));
             event.insert(
@@ -582,38 +627,56 @@ fn run_agent(
         }
         AgentCommand::Drag {
             space,
+            window,
             from_x,
             from_y,
             to_x,
             to_y,
             button,
             steps,
-        } => client.call(
-            "agent.input",
-            afar_control::json!({
-                "space": space,
-                "event": {
-                    "type": "pointer_drag",
-                    "from_x": from_x,
-                    "from_y": from_y,
-                    "to_x": to_x,
-                    "to_y": to_y,
-                    "button": match button {
-                        AgentButtonArg::Left => "left",
-                        AgentButtonArg::Right => "right",
-                        AgentButtonArg::Middle => "middle",
-                    },
-                    "steps": steps,
-                },
-            }),
-        )?,
-        AgentCommand::Motion { space, x, y } => client.call(
-            "agent.input",
-            afar_control::json!({
-                "space": space,
-                "event": { "type": "pointer_motion", "x": x, "y": y },
-            }),
-        )?,
+        } => {
+            let mut event = serde_json::Map::new();
+            event.insert("type".into(), afar_control::json!("pointer_drag"));
+            if let Some(window) = window {
+                event.insert("window".into(), afar_control::json!(window));
+            }
+            event.insert("from_x".into(), afar_control::json!(from_x));
+            event.insert("from_y".into(), afar_control::json!(from_y));
+            event.insert("to_x".into(), afar_control::json!(to_x));
+            event.insert("to_y".into(), afar_control::json!(to_y));
+            event.insert(
+                "button".into(),
+                afar_control::json!(match button {
+                    AgentButtonArg::Left => "left",
+                    AgentButtonArg::Right => "right",
+                    AgentButtonArg::Middle => "middle",
+                }),
+            );
+            event.insert("steps".into(), afar_control::json!(steps));
+            client.call(
+                "agent.input",
+                afar_control::json!({
+                    "space": space,
+                    "event": serde_json::Value::Object(event),
+                }),
+            )?
+        }
+        AgentCommand::Motion { space, window, x, y } => {
+            let mut event = serde_json::Map::new();
+            event.insert("type".into(), afar_control::json!("pointer_motion"));
+            if let Some(window) = window {
+                event.insert("window".into(), afar_control::json!(window));
+            }
+            event.insert("x".into(), afar_control::json!(x));
+            event.insert("y".into(), afar_control::json!(y));
+            client.call(
+                "agent.input",
+                afar_control::json!({
+                    "space": space,
+                    "event": serde_json::Value::Object(event),
+                }),
+            )?
+        }
         AgentCommand::Key {
             space,
             keycode,
@@ -651,6 +714,7 @@ fn run_agent(
         }
         AgentCommand::Scroll {
             space,
+            window,
             x,
             y,
             dx,
@@ -659,6 +723,9 @@ fn run_agent(
         } => {
             let mut event = serde_json::Map::new();
             event.insert("type".into(), afar_control::json!("pointer_scroll"));
+            if let Some(window) = window {
+                event.insert("window".into(), afar_control::json!(window));
+            }
             if let (Some(x), Some(y)) = (x, y) {
                 event.insert("x".into(), afar_control::json!(x));
                 event.insert("y".into(), afar_control::json!(y));
@@ -680,6 +747,63 @@ fn run_agent(
                     "event": serde_json::Value::Object(event),
                 }),
             )?
+        }
+        AgentCommand::Batch {
+            space,
+            events_json,
+            stdin,
+            continue_on_error,
+        } => {
+            let raw = if stdin {
+                let mut buf = String::new();
+                io::stdin().read_to_string(&mut buf)?;
+                buf
+            } else {
+                events_json.expect("clap requires --events-json or --stdin")
+            };
+            let events: serde_json::Value = serde_json::from_str(&raw)?;
+            client.call(
+                "agent.input",
+                afar_control::json!({
+                    "space": space,
+                    "event": {
+                        "type": "batch",
+                        "events": events,
+                        "stop_on_error": !continue_on_error,
+                    },
+                }),
+            )?
+        }
+        AgentCommand::Wait {
+            space,
+            condition,
+            window,
+            app_id,
+            title,
+            timeout_ms,
+        } => {
+            let mut params = serde_json::Map::new();
+            params.insert("space".into(), afar_control::json!(space));
+            params.insert(
+                "condition".into(),
+                afar_control::json!(match condition {
+                    AgentWaitConditionArg::WindowMapped => "window_mapped",
+                    AgentWaitConditionArg::WindowClosed => "window_closed",
+                    AgentWaitConditionArg::WindowTitle => "window_title",
+                    AgentWaitConditionArg::FrameCommit => "frame_commit",
+                }),
+            );
+            if let Some(window) = window {
+                params.insert("window".into(), afar_control::json!(window));
+            }
+            if let Some(app_id) = app_id {
+                params.insert("app_id".into(), afar_control::json!(app_id));
+            }
+            if let Some(title) = title {
+                params.insert("title".into(), afar_control::json!(title));
+            }
+            params.insert("timeout_ms".into(), afar_control::json!(timeout_ms));
+            client.call("agent.wait", serde_json::Value::Object(params))?
         }
         AgentCommand::Focus { space, window } => client.call(
             "agent.input",
@@ -989,5 +1113,74 @@ mod tests {
             ])
             .is_err()
         );
+        assert!(
+            Arguments::try_parse_from([
+                "afar-ctl", "agent", "scroll", "--space", "s2", "--window", "w1", "--dy", "1",
+            ])
+            .is_err()
+        );
+
+        let rel_click = Arguments::try_parse_from([
+            "afar-ctl", "agent", "click", "--space", "s2", "--window", "w1", "--x", "12", "--y",
+            "8",
+        ])
+        .unwrap();
+        assert!(matches!(
+            rel_click.command,
+            Command::Agent {
+                operation: AgentCommand::Click {
+                    window: Some(ref w),
+                    ..
+                }
+            } if w == "w1"
+        ));
+
+        let wait = Arguments::try_parse_from([
+            "afar-ctl",
+            "agent",
+            "wait",
+            "--space",
+            "s2",
+            "--condition",
+            "window_title",
+            "--title",
+            "*Ready*",
+            "--timeout-ms",
+            "2500",
+        ])
+        .unwrap();
+        assert!(matches!(
+            wait.command,
+            Command::Agent {
+                operation: AgentCommand::Wait {
+                    condition: AgentWaitConditionArg::WindowTitle,
+                    timeout_ms: 2500,
+                    ..
+                }
+            }
+        ));
+
+        let batch = Arguments::try_parse_from([
+            "afar-ctl",
+            "agent",
+            "batch",
+            "--space",
+            "s2",
+            "--events-json",
+            "[{\"type\":\"text\",\"text\":\"hi\"}]",
+            "--continue-on-error",
+        ])
+        .unwrap();
+        assert!(matches!(
+            batch.command,
+            Command::Agent {
+                operation: AgentCommand::Batch {
+                    events_json: Some(_),
+                    stdin: false,
+                    continue_on_error: true,
+                    ..
+                }
+            }
+        ));
     }
 }

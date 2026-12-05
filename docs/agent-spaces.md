@@ -242,7 +242,7 @@ Result (`agent_space_record`):
 #### `agent.state`
 
 - Request params: `{ "space": "<handle>" }`.
-- Result: `{ "space": <agent_space_record>, "focused_window": <handle|null>, "windows": [<window_record>, ...] }`.
+- Result: `{ "space": <agent_space_record>, "focused_window": <handle|null>, "windows": [<window_record>, ...], "pointer": { "x": <f64>, "y": <f64>, "popup_grab": <bool> }, "popups": [{ "parent_window": <handle>, "geometry": { "x": <i32>, "y": <i32>, "width": <i32>, "height": <i32> }, "mapped": <bool> }, ...] }`.
 
 #### `agent.destroy`
 
@@ -274,23 +274,23 @@ error code `takeover_active`.
 Supported `event.type` variants:
 
 1. **`pointer_motion`**:
-   `{ "type": "pointer_motion", "x": <f64>, "y": <f64> }`
-   Clamps logical `(x, y)` into the virtual output bounds and updates pointer
+   `{ "type": "pointer_motion", "x": <f64>, "y": <f64>, "window"?: <handle|null> }`
+   Clamps logical `(x, y)` (offset by `window`'s top-left corner when `"window"` is specified) into the virtual output bounds and updates pointer
    focus/motion.
 2. **`pointer_button`**:
    `{ "type": "pointer_button", "button": "left"|"right"|"middle"|<u32>, "state": "pressed"|"released" }`
 3. **`pointer_click`**:
-   `{ "type": "pointer_click", "x": <f64>, "y": <f64>, "button"?: "left"|"right"|"middle"|<u32>, "count"?: <1..=3> }`
-   Moves to `(x, y)`, focuses any mapped hit window on press, and emits `count`
+   `{ "type": "pointer_click", "x": <f64>, "y": <f64>, "button"?: "left"|"right"|"middle"|<u32>, "count"?: <1..=3>, "window"?: <handle|null> }`
+   Moves to `(x, y)` (window-relative when `"window"` is given), focuses any mapped hit window on press, and emits `count`
    (default `1`) press + release pairs for `button` (default `"left"`).
 4. **`pointer_drag`**:
-   `{ "type": "pointer_drag", "from_x": <f64>, "from_y": <f64>, "to_x": <f64>, "to_y": <f64>, "button"?: "left"|"right"|"middle"|<u32>, "steps"?: <1..=64> }`
-   Moves to `(from_x, from_y)`, presses `button` (default `"left"`), emits
+   `{ "type": "pointer_drag", "from_x": <f64>, "from_y": <f64>, "to_x": <f64>, "to_y": <f64>, "button"?: "left"|"right"|"middle"|<u32>, "steps"?: <1..=64>, "window"?: <handle|null> }`
+   Moves to `(from_x, from_y)` (window-relative when `"window"` is given), presses `button` (default `"left"`), emits
    `steps` (default `8`) linearly interpolated motion events to `(to_x, to_y)`,
    and releases `button`.
 5. **`pointer_scroll`**:
-   `{ "type": "pointer_scroll", "x"?: <f64>, "y"?: <f64>, "dx"?: <f64>, "dy"?: <f64>, "source"?: "wheel"|"finger"|"continuous" }`
-   - `x` and `y` must either both be present (finite `f64`) or both be omitted.
+   `{ "type": "pointer_scroll", "x"?: <f64>, "y"?: <f64>, "dx"?: <f64>, "dy"?: <f64>, "source"?: "wheel"|"finger"|"continuous", "window"?: <handle|null> }`
+   - `x` and `y` must either both be present (finite `f64`) or both be omitted (both are required when `"window"` is given).
    - `dx` and `dy` default to `0.0` (must be finite); at least one must be
      non-zero.
    - `source` defaults to `"wheel"`. When `"wheel"`, discrete `v120` values are
@@ -322,7 +322,7 @@ Supported `event.type` variants:
        the Agent Space seat, delivers the full UTF-8 string (including non-ASCII
        text) via `commit_string` + `done`.
      - Otherwise falls back to US-QWERTY keyboard events for printable ASCII
-       (`0x20..=0x7e`), `'\n'` (Enter), and `'\t'` (Tab). If any character
+       (`0x20..=0x7e`), `'\n'` (Enter, with `\r\n` / `\r` normalized), and `'\t'` (Tab). If any character
        cannot map to US-QWERTY without active `zwp_text_input_v3`, the request
        fails with `unsupported_operation` before emitting any partial
        keystrokes.
@@ -330,6 +330,13 @@ Supported `event.type` variants:
    `{ "type": "focus_window", "window": <handle|null> }`
    Updates window activation, keyboard focus, data-device/primary-selection
    focus, and `zwp_text_input_v3` enter/leave state on the Agent Space seat.
+10. **`batch`**:
+    `{ "type": "batch", "events": [<event_object>, ...], "stop_on_error"?: <bool> }`
+    Executes `1..=32` sequential `agent.input` events (excluding nested `batch`)
+    and includes `"completed": <usize>` alongside `"applied"` and
+    `"focused_window"` in the reply. When `stop_on_error` is `true` (default),
+    fails immediately on the first sub-event error; when `false`, continues
+    and reports `"applied": false` if any step failed.
 
 ### 6.4 Offscreen Capture (`agent.screenshot`)
 
@@ -416,7 +423,35 @@ Result:
 }
 ```
 
-### 6.8 Error Codes
+### 6.8 Event-Driven Wait (`agent.wait`)
+
+Request params:
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `space` | string | Yes | Agent Space handle |
+| `condition` | string | Yes | `"window_mapped"`, `"window_closed"`, `"window_title"`, or `"frame_commit"` |
+| `window` | string \| null | No | Filter target window handle (`"w<N>"`); disallowed for `"frame_commit"` |
+| `app_id` | string \| null | No | Glob filter (`*`) matched against `window.app_id()`; disallowed for `"frame_commit"` |
+| `title` | string \| null | For `"window_title"` | Glob filter (`*`) matched against `window.title()`; disallowed for `"frame_commit"` |
+| `timeout_ms` | integer | No | Timeout in `1..=30000` milliseconds (default `5000`) |
+
+Result when satisfied:
+
+```json
+{
+  "space": "<handle>",
+  "satisfied": true,
+  "elapsed_ms": 12,
+  "commit_generation": 4,
+  "window": { "...": "matched window_record (omitted for window_closed / frame_commit)" },
+  "windows": [{ "...": "window_record (omitted for frame_commit)" }]
+}
+```
+
+If `timeout_ms` expires before the condition holds, `agent.wait` fails with error code `timeout`. If the waited Agent Space is destroyed while pending, it fails with `not_found`.
+
+### 6.9 Error Codes
 
 Agent Space handlers report structured `afar-control` error codes:
 
@@ -425,6 +460,7 @@ Agent Space handlers report structured `afar-control` error codes:
   axes/pairing.
 - `not_found`: unknown/non-agent space handle or target window not mapped in
   the Agent Space.
+- `timeout`: `agent.wait` expired before its condition became true.
 - `takeover_active`: `agent.input` rejected while human exclusive takeover is
   active.
 - `no_focused_window`: `agent.input` (`type: "text"`) called with no live
@@ -433,7 +469,7 @@ Agent Space handlers report structured `afar-control` error codes:
   unmappable characters and the focused surface has no active `zwp_text_input_v3`.
 - `locked`: compositor session is locked (or `inactive` when the host desktop seat is inactive for desktop operations).
 - `launch_failed`: subprocess spawning failed for `agent.spawn`.
-- `resource_limit`: the application launch worker queue is full.
+- `resource_limit`: the application launch worker or pending-wait queue is full.
 - `internal_error`: socket bind failure or PNG encode/write failure.
 
 ---
@@ -448,13 +484,15 @@ Agent Space handlers report structured `afar-control` error codes:
 - `afar-ctl agent destroy --space <HANDLE>`
 - `afar-ctl agent spawn --space <HANDLE> -- <PROGRAM> [ARGS...]`
 - `afar-ctl agent screenshot --space <HANDLE> --output <PATH> [--advance-frame] [--window <WINDOW_HANDLE> | --region <X,Y,W,H>]`
-- `afar-ctl agent click --space <HANDLE> --x <X> --y <Y> [--button left|right|middle] [--count 1..=3]`
-- `afar-ctl agent drag --space <HANDLE> --from-x <X> --from-y <Y> --to-x <X> --to-y <Y> [--button left|right|middle] [--steps 8]`
-- `afar-ctl agent motion --space <HANDLE> --x <X> --y <Y>`
+- `afar-ctl agent click --space <HANDLE> [--window <WINDOW_HANDLE>] --x <X> --y <Y> [--button left|right|middle] [--count 1..=3]`
+- `afar-ctl agent drag --space <HANDLE> [--window <WINDOW_HANDLE>] --from-x <X> --from-y <Y> --to-x <X> --to-y <Y> [--button left|right|middle] [--steps 8]`
+- `afar-ctl agent motion --space <HANDLE> [--window <WINDOW_HANDLE>] --x <X> --y <Y>`
 - `afar-ctl agent key --space <HANDLE> --keycode <EVDEV> [--state pressed|released]`
 - `afar-ctl agent type --space <HANDLE> --text <STRING>`
 - `afar-ctl agent combo --space <HANDLE> --keys Ctrl+Shift+t`
-- `afar-ctl agent scroll --space <HANDLE> [--x <X> --y <Y>] [--dx <DX>] [--dy <DY>] [--source wheel|finger|continuous]`
+- `afar-ctl agent scroll --space <HANDLE> [--window <WINDOW_HANDLE> --x <X> --y <Y>] [--dx <DX>] [--dy <DY>] [--source wheel|finger|continuous]`
+- `afar-ctl agent batch --space <HANDLE> (--events-json <JSON_ARRAY> | --stdin) [--continue-on-error]`
+- `afar-ctl agent wait --space <HANDLE> --condition window_mapped|window_closed|window_title|frame_commit [--window <WINDOW_HANDLE>] [--app-id <GLOB>] [--title <GLOB>] [--timeout-ms 5000]`
 - `afar-ctl agent focus --space <HANDLE> [--window <WINDOW_HANDLE>]`
 - `afar-ctl agent clipboard get --space <HANDLE> [--mime <MIME>]`
 - `afar-ctl agent clipboard set --space <HANDLE> (--text <STRING> | --stdin) [--mime <MIME>]`

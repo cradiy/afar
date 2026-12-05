@@ -556,3 +556,195 @@ fn cli_executes_agent_click_count_drag_and_cropped_screenshot_commands() {
         ]
     );
 }
+
+#[test]
+fn cli_executes_agent_relative_window_batch_and_wait_commands() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let runtime = tempfile::tempdir().unwrap();
+    let endpoint = Endpoint::bind(Some(runtime.path()), None).unwrap();
+    let path = endpoint.path().to_owned();
+    let (ready, receive) = mpsc::channel();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = seen.clone();
+    let worker = thread::spawn(move || {
+        let mut loop_ = EventLoop::<()>::try_new().unwrap();
+        let signal = loop_.get_signal();
+        let (stop, source) = make_ping().unwrap();
+        loop_
+            .handle()
+            .insert_source(source, move |_, _, _| signal.stop())
+            .unwrap();
+        loop_
+            .handle()
+            .insert_source(Source::new(endpoint).unwrap(), move |incoming, _, _| {
+                recorded.lock().unwrap().push((
+                    incoming.request.method,
+                    serde_json::Value::Object(incoming.request.params),
+                ));
+                incoming.responder.respond(Ok(json!({ "ok": true })))
+            })
+            .unwrap();
+        ready.send(stop).unwrap();
+        loop_.run(None, &mut (), |_| {}).unwrap();
+    });
+    let stop = receive.recv().unwrap();
+
+    for args in [
+        vec![
+            "agent", "click", "--space", "s2", "--window", "w1", "--x", "15", "--y", "25",
+        ],
+        vec![
+            "agent", "motion", "--space", "s2", "--window", "w1", "--x", "20", "--y", "30",
+        ],
+        vec![
+            "agent", "drag", "--space", "s2", "--window", "w1", "--from-x", "5", "--from-y", "6",
+            "--to-x", "15", "--to-y", "16",
+        ],
+        vec![
+            "agent", "scroll", "--space", "s2", "--window", "w1", "--x", "10", "--y", "12",
+            "--dy", "-10",
+        ],
+        vec![
+            "agent",
+            "batch",
+            "--space",
+            "s2",
+            "--events-json",
+            "[{\"type\":\"text\",\"text\":\"hi\"}]",
+        ],
+        vec![
+            "agent",
+            "wait",
+            "--space",
+            "s2",
+            "--condition",
+            "window_title",
+            "--window",
+            "w1",
+            "--app-id",
+            "*term*",
+            "--title",
+            "*Ready*",
+            "--timeout-ms",
+            "1500",
+        ],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_afar-ctl"))
+            .arg("--socket")
+            .arg(&path)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_afar-ctl"))
+        .args([
+            "--socket",
+            path.to_str().unwrap(),
+            "agent",
+            "batch",
+            "--space",
+            "s2",
+            "--stdin",
+            "--continue-on-error",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"[{\"type\":\"key_combo\",\"keys\":[\"ctrl\",\"l\"]}]")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    stop.ping();
+    worker.join().unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            (
+                "agent.input".into(),
+                json!({
+                    "space": "s2",
+                    "event": { "type": "pointer_click", "window": "w1", "x": 15.0, "y": 25.0, "button": "left" }
+                })
+            ),
+            (
+                "agent.input".into(),
+                json!({
+                    "space": "s2",
+                    "event": { "type": "pointer_motion", "window": "w1", "x": 20.0, "y": 30.0 }
+                })
+            ),
+            (
+                "agent.input".into(),
+                json!({
+                    "space": "s2",
+                    "event": {
+                        "type": "pointer_drag",
+                        "window": "w1",
+                        "from_x": 5.0,
+                        "from_y": 6.0,
+                        "to_x": 15.0,
+                        "to_y": 16.0,
+                        "button": "left",
+                        "steps": 8
+                    }
+                })
+            ),
+            (
+                "agent.input".into(),
+                json!({
+                    "space": "s2",
+                    "event": { "type": "pointer_scroll", "window": "w1", "x": 10.0, "y": 12.0, "dx": 0.0, "dy": -10.0, "source": "wheel" }
+                })
+            ),
+            (
+                "agent.input".into(),
+                json!({
+                    "space": "s2",
+                    "event": {
+                        "type": "batch",
+                        "events": [{ "type": "text", "text": "hi" }],
+                        "stop_on_error": true
+                    }
+                })
+            ),
+            (
+                "agent.wait".into(),
+                json!({
+                    "space": "s2",
+                    "condition": "window_title",
+                    "window": "w1",
+                    "app_id": "*term*",
+                    "title": "*Ready*",
+                    "timeout_ms": 1500
+                })
+            ),
+            (
+                "agent.input".into(),
+                json!({
+                    "space": "s2",
+                    "event": {
+                        "type": "batch",
+                        "events": [{ "type": "key_combo", "keys": ["ctrl", "l"] }],
+                        "stop_on_error": false
+                    }
+                })
+            ),
+        ]
+    );
+}

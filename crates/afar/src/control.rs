@@ -100,9 +100,39 @@ pub(crate) enum Processed {
         argv: std::sync::Arc<[String]>,
     },
     AgentScreenshot(AgentScreenshotRequest),
+    AgentWait(AgentWaitRequest),
     AgentClipboardRead(AgentClipboardReadRequest),
     WindowScreenshot(WindowScreenshotRequest),
     Quit,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum AgentWaitCondition {
+    WindowMapped {
+        window: Option<u64>,
+        app_id: Option<String>,
+        title: Option<String>,
+    },
+    WindowClosed {
+        window: Option<u64>,
+        app_id: Option<String>,
+        title: Option<String>,
+    },
+    WindowTitle {
+        window: Option<u64>,
+        app_id: Option<String>,
+        title: String,
+    },
+    FrameCommit {
+        before_generation: u64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AgentWaitRequest {
+    pub space: SpaceId,
+    pub condition: AgentWaitCondition,
+    pub timeout: Duration,
 }
 
 pub(crate) struct AgentScreenshotRequest {
@@ -133,6 +163,7 @@ pub(crate) enum Response {
         argv: std::sync::Arc<[String]>,
     },
     AgentScreenshot(AgentScreenshotRequest),
+    AgentWait(AgentWaitRequest),
     AgentClipboardRead(AgentClipboardReadRequest),
     WindowScreenshot(WindowScreenshotRequest),
     Quit(Value),
@@ -413,6 +444,219 @@ impl AgentClipboardQueue {
         for entry in self.pending.drain(..) {
             handle.remove(entry.fd_token);
             handle.remove(entry.timer_token);
+        }
+    }
+}
+
+const MAX_PENDING_AGENT_WAITS: usize = 32;
+
+struct PendingAgentWait {
+    id: u64,
+    req: AgentWaitRequest,
+    started: Instant,
+    responder: Responder,
+    timer: RegistrationToken,
+}
+
+#[derive(Default)]
+pub(crate) struct AgentWaitQueue {
+    next_id: u64,
+    pending: Vec<PendingAgentWait>,
+}
+
+fn agent_wait_window_matches(
+    window: &Window,
+    mapping_filter: Option<u64>,
+    app_id_glob: Option<&str>,
+    title_glob: Option<&str>,
+) -> bool {
+    mapping_filter.is_none_or(|mapping| window.mapping_order() == Some(mapping))
+        && app_id_glob.is_none_or(|pat| {
+            window
+                .app_id()
+                .as_deref()
+                .is_some_and(|value| afar_core::wayland::glob_match(pat, value))
+        })
+        && title_glob.is_none_or(|pat| {
+            window
+                .title()
+                .as_deref()
+                .is_some_and(|value| afar_core::wayland::glob_match(pat, value))
+        })
+}
+
+pub(crate) fn evaluate_agent_wait(
+    server: &WaylandServer,
+    req: &AgentWaitRequest,
+    started: Instant,
+) -> Option<Reply> {
+    if server.agent_space_meta(req.space).is_none() {
+        return Some(Err(Failure::new(
+            "not_found",
+            "Agent space was destroyed while waiting",
+        )));
+    }
+    let commit_generation = server.agent_space_commit_generation(req.space).unwrap_or(0);
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let all_windows = || -> Vec<Value> {
+        server
+            .mapped_windows()
+            .filter(|window| window.space() == req.space)
+            .map(|window| window_record(server, window))
+            .collect()
+    };
+    match &req.condition {
+        AgentWaitCondition::WindowMapped {
+            window,
+            app_id,
+            title,
+        } => {
+            let matched = server.mapped_windows().find(|w| {
+                w.space() == req.space
+                    && w.location().is_some()
+                    && agent_wait_window_matches(w, *window, app_id.as_deref(), title.as_deref())
+            })?;
+            Some(Ok(json!({
+                "space": space_handle(req.space),
+                "satisfied": true,
+                "elapsed_ms": elapsed_ms,
+                "commit_generation": commit_generation,
+                "window": window_record(server, matched),
+                "windows": all_windows(),
+            })))
+        }
+        AgentWaitCondition::WindowClosed {
+            window,
+            app_id,
+            title,
+        } => {
+            let still_open = server.mapped_windows().any(|w| {
+                w.space() == req.space
+                    && agent_wait_window_matches(w, *window, app_id.as_deref(), title.as_deref())
+            });
+            if still_open {
+                return None;
+            }
+            Some(Ok(json!({
+                "space": space_handle(req.space),
+                "satisfied": true,
+                "elapsed_ms": elapsed_ms,
+                "commit_generation": commit_generation,
+                "windows": all_windows(),
+            })))
+        }
+        AgentWaitCondition::WindowTitle {
+            window,
+            app_id,
+            title,
+        } => {
+            let matched = server.mapped_windows().find(|w| {
+                w.space() == req.space
+                    && agent_wait_window_matches(w, *window, app_id.as_deref(), Some(title.as_str()))
+            })?;
+            Some(Ok(json!({
+                "space": space_handle(req.space),
+                "satisfied": true,
+                "elapsed_ms": elapsed_ms,
+                "commit_generation": commit_generation,
+                "window": window_record(server, matched),
+                "windows": all_windows(),
+            })))
+        }
+        AgentWaitCondition::FrameCommit { before_generation } => {
+            if commit_generation == *before_generation {
+                return None;
+            }
+            Some(Ok(json!({
+                "space": space_handle(req.space),
+                "satisfied": true,
+                "elapsed_ms": elapsed_ms,
+                "commit_generation": commit_generation,
+            })))
+        }
+    }
+}
+
+impl AgentWaitQueue {
+    pub(crate) fn request<S: 'static>(
+        &mut self,
+        handle: &LoopHandle<'static, S>,
+        server: &mut WaylandServer,
+        req: AgentWaitRequest,
+        responder: Responder,
+        on_timeout: impl Fn(&mut S, u64) + 'static,
+    ) -> io::Result<()> {
+        let started = Instant::now();
+        if let Some(reply) = evaluate_agent_wait(server, &req, started) {
+            return responder.respond(reply);
+        }
+        if self.pending.len() >= MAX_PENDING_AGENT_WAITS {
+            return responder.respond(Err(Failure::new(
+                "resource_limit",
+                "Too many pending agent wait requests",
+            )));
+        }
+        if matches!(req.condition, AgentWaitCondition::FrameCommit { .. }) {
+            server.send_agent_space_frame_callbacks(
+                req.space,
+                Duration::from_micros(InputTime::now().micros()),
+            );
+            let _ = server.flush();
+        }
+        self.next_id = self.next_id.wrapping_add(1);
+        let id = self.next_id;
+        let timer = handle
+            .insert_source(Timer::from_duration(req.timeout), move |_, _, state| {
+                on_timeout(state, id);
+                TimeoutAction::Drop
+            })
+            .map_err(|error| error.error)?;
+        self.pending.push(PendingAgentWait {
+            id,
+            req,
+            started,
+            responder,
+            timer,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn poll<S>(
+        &mut self,
+        handle: &LoopHandle<'static, S>,
+        server: &WaylandServer,
+    ) -> io::Result<()> {
+        let mut index = 0;
+        while index < self.pending.len() {
+            if let Some(reply) = evaluate_agent_wait(
+                server,
+                &self.pending[index].req,
+                self.pending[index].started,
+            ) {
+                let entry = self.pending.remove(index);
+                handle.remove(entry.timer);
+                entry.responder.respond(reply)?;
+            } else {
+                index += 1;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn complete_timeout(&mut self, id: u64) -> io::Result<()> {
+        let Some(index) = self.pending.iter().position(|entry| entry.id == id) else {
+            return Ok(());
+        };
+        let entry = self.pending.remove(index);
+        entry.responder.respond(Err(Failure::new(
+            "timeout",
+            "Timed out waiting for agent space condition",
+        )))
+    }
+
+    pub(crate) fn close<S>(&mut self, handle: &LoopHandle<'static, S>) {
+        for entry in self.pending.drain(..) {
+            handle.remove(entry.timer);
         }
     }
 }
@@ -1384,6 +1628,12 @@ fn handle_agent_request(
                 Err(error) => Processed::Agent(Err(error)),
             };
         }
+        "agent.wait" => {
+            return match agent_wait_params(server, &request) {
+                Ok(wait) => Processed::AgentWait(wait),
+                Err(error) => Processed::Agent(Err(error)),
+            };
+        }
         "agent.clipboard.set" => agent_clipboard_set(server, &request),
         "agent.clipboard.get" => match agent_clipboard_get(server, &request) {
             Ok(Ok(value)) => Ok(value),
@@ -1491,10 +1741,38 @@ fn agent_state(server: &WaylandServer, request: &Request) -> Reply {
         .filter(|window| window.space() == space)
         .map(|window| window_record(server, window))
         .collect();
+    let pointer_loc = server.agent_space_pointer_location(space).unwrap_or_default();
+    let popup_grab = server.agent_space_popup_grab_active(space);
+    let popups: Vec<_> = server
+        .agent_space_popups(space)
+        .into_iter()
+        .filter_map(|(parent_id, rect, mapped)| {
+            let parent_window = server
+                .window(&parent_id)
+                .filter(|w| w.is_mapped())
+                .map(handle)?;
+            Some(json!({
+                "parent_window": parent_window,
+                "geometry": {
+                    "x": rect.loc.x,
+                    "y": rect.loc.y,
+                    "width": rect.size.w,
+                    "height": rect.size.h,
+                },
+                "mapped": mapped,
+            }))
+        })
+        .collect();
     Ok(json!({
         "space": agent_space_record(&meta),
         "focused_window": focused_window,
         "windows": windows,
+        "pointer": {
+            "x": pointer_loc.x,
+            "y": pointer_loc.y,
+            "popup_grab": popup_grab,
+        },
+        "popups": popups,
     }))
 }
 
@@ -1535,36 +1813,51 @@ fn agent_spawn_params(
     Ok((socket, argv.into()))
 }
 
-fn agent_input(server: &mut WaylandServer, request: &Request) -> Reply {
+fn resolve_agent_window_origin(
+    server: &WaylandServer,
+    space: SpaceId,
+    event: &afar_control::serde_json::Map<String, Value>,
+) -> Result<Option<smithay::utils::Point<f64, smithay::utils::Logical>>, Failure> {
+    let invalid = |msg: &str| Failure::new("invalid_params", msg);
+    match event.get("window") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(id_str)) => {
+            let mapping =
+                parse_window_handle(id_str).ok_or_else(|| invalid("Invalid window handle"))?;
+            let origin = server
+                .mapped_windows()
+                .find(|w| w.space() == space && w.mapping_order() == Some(mapping))
+                .and_then(|w| w.location())
+                .map(|loc| loc.to_f64())
+                .ok_or_else(|| Failure::new("not_found", "Window not found in space"))?;
+            Ok(Some(origin))
+        }
+        Some(_) => Err(invalid("window must be a window handle or null")),
+    }
+}
+
+fn execute_agent_input_event(
+    server: &mut WaylandServer,
+    space: SpaceId,
+    event: &afar_control::serde_json::Map<String, Value>,
+    time: InputTime,
+    allow_batch: bool,
+) -> Result<(bool, Option<usize>), Failure> {
     use smithay::{
-        backend::input::{AxisSource, ButtonState, InputTime, KeyState},
+        backend::input::{AxisSource, ButtonState, KeyState},
         input::keyboard::Keycode,
     };
     let invalid = |msg: &str| Failure::new("invalid_params", msg);
-    if request.params.len() != 2 {
-        return Err(invalid("Expected only space and event"));
-    }
-    let space = parse_agent_space_param(server, request)?;
-    if server.agent_space_input_blocked(space) {
-        return Err(Failure::new(
-            "takeover_active",
-            "Human exclusive takeover is active on this agent space",
-        ));
-    }
-    let event = request
-        .params
-        .get("event")
-        .and_then(Value::as_object)
-        .ok_or_else(|| invalid("event must be an object"))?;
     let kind = event
         .get("type")
         .and_then(Value::as_str)
         .ok_or_else(|| invalid("event.type must be a string"))?;
-    let time = InputTime::now();
-    let applied = match kind {
+    let (applied, completed) = match kind {
         "pointer_motion" => {
-            if event.len() != 3 {
-                return Err(invalid("pointer_motion expects type, x, and y"));
+            for key in event.keys() {
+                if !matches!(key.as_str(), "type" | "x" | "y" | "window") {
+                    return Err(invalid("Unknown field in pointer_motion"));
+                }
             }
             let x = event
                 .get("x")
@@ -1576,7 +1869,11 @@ fn agent_input(server: &mut WaylandServer, request: &Request) -> Reply {
                 .and_then(Value::as_f64)
                 .filter(|v| v.is_finite())
                 .ok_or_else(|| invalid("y must be finite"))?;
-            server.agent_space_pointer_motion(space, (x, y).into(), time)
+            let origin = resolve_agent_window_origin(server, space, event)?.unwrap_or_default();
+            (
+                server.agent_space_pointer_motion(space, (origin.x + x, origin.y + y).into(), time),
+                None,
+            )
         }
         "pointer_button" => {
             if event.len() != 3 {
@@ -1591,11 +1888,14 @@ fn agent_input(server: &mut WaylandServer, request: &Request) -> Reply {
                 Some("released") => ButtonState::Released,
                 _ => return Err(invalid("state must be pressed or released")),
             };
-            server.agent_space_pointer_button(space, button, state, time)
+            (
+                server.agent_space_pointer_button(space, button, state, time),
+                None,
+            )
         }
         "pointer_click" => {
             for key in event.keys() {
-                if !matches!(key.as_str(), "type" | "x" | "y" | "button" | "count") {
+                if !matches!(key.as_str(), "type" | "x" | "y" | "button" | "count" | "window") {
                     return Err(invalid("Unknown field in pointer_click"));
                 }
             }
@@ -1621,7 +1921,9 @@ fn agent_input(server: &mut WaylandServer, request: &Request) -> Reply {
                     .filter(|c| (1..=3).contains(c))
                     .ok_or_else(|| invalid("count must be in 1..=3"))?,
             };
-            let mut applied = server.agent_space_pointer_motion(space, (x, y).into(), time);
+            let origin = resolve_agent_window_origin(server, space, event)?.unwrap_or_default();
+            let mut applied =
+                server.agent_space_pointer_motion(space, (origin.x + x, origin.y + y).into(), time);
             for click in 0..count {
                 let click_time = InputTime::from_micros(
                     time.micros().saturating_add(u64::from(click) * 10_000),
@@ -1639,13 +1941,13 @@ fn agent_input(server: &mut WaylandServer, request: &Request) -> Reply {
                     click_time,
                 );
             }
-            applied
+            (applied, None)
         }
         "pointer_drag" => {
             for key in event.keys() {
                 if !matches!(
                     key.as_str(),
-                    "type" | "from_x" | "from_y" | "to_x" | "to_y" | "button" | "steps"
+                    "type" | "from_x" | "from_y" | "to_x" | "to_y" | "button" | "steps" | "window"
                 ) {
                     return Err(invalid("Unknown field in pointer_drag"));
                 }
@@ -1673,13 +1975,17 @@ fn agent_input(server: &mut WaylandServer, request: &Request) -> Reply {
                     .filter(|s| (1..=64).contains(s))
                     .ok_or_else(|| invalid("steps must be in 1..=64"))?,
             };
-            server.agent_space_pointer_drag(
-                space,
-                (from_x, from_y).into(),
-                (to_x, to_y).into(),
-                button,
-                steps,
-                time,
+            let origin = resolve_agent_window_origin(server, space, event)?.unwrap_or_default();
+            (
+                server.agent_space_pointer_drag(
+                    space,
+                    (origin.x + from_x, origin.y + from_y).into(),
+                    (origin.x + to_x, origin.y + to_y).into(),
+                    button,
+                    steps,
+                    time,
+                ),
+                None,
             )
         }
         "key" => {
@@ -1697,7 +2003,10 @@ fn agent_input(server: &mut WaylandServer, request: &Request) -> Reply {
                 Some("released") => KeyState::Released,
                 _ => return Err(invalid("state must be pressed or released")),
             };
-            server.agent_space_keyboard_key(space, Keycode::new(keycode), state, time)
+            (
+                server.agent_space_keyboard_key(space, Keycode::new(keycode), state, time),
+                None,
+            )
         }
         "focus_window" => {
             if event.len() != 2 {
@@ -1717,7 +2026,7 @@ fn agent_input(server: &mut WaylandServer, request: &Request) -> Reply {
                 }
                 _ => return Err(invalid("window must be a handle or null")),
             };
-            server.agent_space_focus_window(space, target.as_ref())
+            (server.agent_space_focus_window(space, target.as_ref()), None)
         }
         "text" => {
             if event.len() != 2 {
@@ -1730,7 +2039,7 @@ fn agent_input(server: &mut WaylandServer, request: &Request) -> Reply {
                 .ok_or_else(|| {
                     invalid("text must be a non-empty string (<= 4096 bytes) without NUL")
                 })?;
-            match server.agent_space_commit_text(space, text, time) {
+            let applied = match server.agent_space_commit_text(space, text, time) {
                 Ok(applied) => applied,
                 Err(afar_core::wayland::OperationError::BlockedTarget) => {
                     return Err(Failure::new(
@@ -1760,7 +2069,8 @@ fn agent_input(server: &mut WaylandServer, request: &Request) -> Reply {
                 ) => {
                     return Err(Failure::new("internal_error", error.to_string()));
                 }
-            }
+            };
+            (applied, None)
         }
         "key_combo" => {
             if event.len() != 2 {
@@ -1782,16 +2092,27 @@ fn agent_input(server: &mut WaylandServer, request: &Request) -> Reply {
                 }
                 codes.push(code);
             }
-            server.agent_space_key_combo(space, &codes, time)
+            (server.agent_space_key_combo(space, &codes, time), None)
         }
         "pointer_scroll" => {
             for key in event.keys() {
-                if !matches!(key.as_str(), "type" | "x" | "y" | "dx" | "dy" | "source") {
+                if !matches!(
+                    key.as_str(),
+                    "type" | "x" | "y" | "dx" | "dy" | "source" | "window"
+                ) {
                     return Err(invalid("Unknown field in pointer_scroll"));
                 }
             }
+            let origin = resolve_agent_window_origin(server, space, event)?;
             let pos = match (event.get("x"), event.get("y")) {
-                (None, None) => None,
+                (None, None) => {
+                    if origin.is_some() {
+                        return Err(invalid(
+                            "x and y are required when window is specified in pointer_scroll",
+                        ));
+                    }
+                    None
+                }
                 (Some(vx), Some(vy)) => {
                     let x = vx
                         .as_f64()
@@ -1801,7 +2122,8 @@ fn agent_input(server: &mut WaylandServer, request: &Request) -> Reply {
                         .as_f64()
                         .filter(|v| v.is_finite())
                         .ok_or_else(|| invalid("y must be finite"))?;
-                    Some((x, y).into())
+                    let base = origin.unwrap_or_default();
+                    Some((base.x + x, base.y + y).into())
                 }
                 _ => return Err(invalid("x and y must both be present or both omitted")),
             };
@@ -1831,19 +2153,101 @@ fn agent_input(server: &mut WaylandServer, request: &Request) -> Reply {
                     _ => return Err(invalid("source must be wheel, finger, or continuous")),
                 },
             };
-            server.agent_space_pointer_scroll(space, pos, dx, dy, source, time)
+            (
+                server.agent_space_pointer_scroll(space, pos, dx, dy, source, time),
+                None,
+            )
+        }
+        "batch" => {
+            if !allow_batch {
+                return Err(invalid("Nested batch events are not supported"));
+            }
+            for key in event.keys() {
+                if !matches!(key.as_str(), "type" | "events" | "stop_on_error") {
+                    return Err(invalid("Unknown field in batch"));
+                }
+            }
+            let stop_on_error = match event.get("stop_on_error") {
+                None => true,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| invalid("stop_on_error must be boolean"))?,
+            };
+            let raw_events = event
+                .get("events")
+                .and_then(Value::as_array)
+                .filter(|events| !events.is_empty() && events.len() <= 32)
+                .ok_or_else(|| invalid("events must be an array of 1 to 32 event objects"))?;
+            let mut sub_events = Vec::with_capacity(raw_events.len());
+            for entry in raw_events {
+                let obj = entry
+                    .as_object()
+                    .ok_or_else(|| invalid("batch event entries must be objects"))?;
+                if obj.get("type").and_then(Value::as_str) == Some("batch") {
+                    return Err(invalid("Nested batch events are not supported"));
+                }
+                sub_events.push(obj);
+            }
+            let mut completed = 0usize;
+            let mut all_applied = true;
+            for (idx, sub_event) in sub_events.into_iter().enumerate() {
+                let step_time =
+                    InputTime::from_micros(time.micros().saturating_add(idx as u64 * 1_000));
+                match execute_agent_input_event(server, space, sub_event, step_time, false) {
+                    Ok((sub_applied, _)) => {
+                        completed += 1;
+                        all_applied &= sub_applied;
+                    }
+                    Err(error) => {
+                        if stop_on_error {
+                            return Err(error);
+                        }
+                        all_applied = false;
+                    }
+                }
+            }
+            (completed > 0 && all_applied, Some(completed))
         }
         _ => return Err(invalid("Unknown agent.input event.type")),
     };
+    Ok((applied, completed))
+}
+
+fn agent_input(server: &mut WaylandServer, request: &Request) -> Reply {
+    let invalid = |msg: &str| Failure::new("invalid_params", msg);
+    if request.params.len() != 2 {
+        return Err(invalid("Expected only space and event"));
+    }
+    let space = parse_agent_space_param(server, request)?;
+    if server.agent_space_input_blocked(space) {
+        return Err(Failure::new(
+            "takeover_active",
+            "Human exclusive takeover is active on this agent space",
+        ));
+    }
+    let event = request
+        .params
+        .get("event")
+        .and_then(Value::as_object)
+        .ok_or_else(|| invalid("event must be an object"))?;
+    let (applied, completed) =
+        execute_agent_input_event(server, space, event, InputTime::now(), true)?;
     let focused_window = server
         .agent_space_keyboard_focus(space)
         .and_then(|id| server.window(id))
         .filter(|window| window.is_mapped())
         .map(handle);
-    Ok(json!({
+    let mut reply = json!({
         "applied": applied,
         "focused_window": focused_window,
-    }))
+    });
+    if let Some(count) = completed {
+        reply
+            .as_object_mut()
+            .unwrap()
+            .insert("completed".into(), json!(count));
+    }
+    Ok(reply)
 }
 
 fn parse_named_evdev_key(raw: &str) -> Result<u32, Failure> {
@@ -2001,6 +2405,93 @@ fn agent_screenshot_params(
         path: PathBuf::from(path_str),
         advance_frame,
         clip,
+    })
+}
+
+fn agent_wait_params(server: &WaylandServer, request: &Request) -> Result<AgentWaitRequest, Failure> {
+    let invalid = |msg: &str| Failure::new("invalid_params", msg);
+    for key in request.params.keys() {
+        if !matches!(
+            key.as_str(),
+            "space" | "condition" | "window" | "app_id" | "title" | "timeout_ms"
+        ) {
+            return Err(invalid("Unknown parameter for agent.wait"));
+        }
+    }
+    let space = parse_agent_space_param(server, request)?;
+    let condition_name = request
+        .params
+        .get("condition")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("condition must be a string"))?;
+    let timeout_ms = match request.params.get("timeout_ms") {
+        None => 5000,
+        Some(v) => v
+            .as_u64()
+            .filter(|&ms| (1..=30_000).contains(&ms))
+            .ok_or_else(|| invalid("timeout_ms must be in 1..=30000"))?,
+    };
+    let window = match request.params.get("window") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => Some(
+            parse_window_handle(raw).ok_or_else(|| invalid("Invalid window handle"))?,
+        ),
+        Some(_) => return Err(invalid("window must be a window handle or null")),
+    };
+    let app_id = match request.params.get("app_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.is_empty() && s.len() <= 256 && !s.contains('\0') => {
+            Some(s.clone())
+        }
+        Some(_) => return Err(invalid("app_id must be a non-empty string (<= 256 bytes) without NUL")),
+    };
+    let title = match request.params.get("title") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.is_empty() && s.len() <= 512 && !s.contains('\0') => {
+            Some(s.clone())
+        }
+        Some(_) => return Err(invalid("title must be a non-empty string (<= 512 bytes) without NUL")),
+    };
+    let condition = match condition_name {
+        "window_mapped" => AgentWaitCondition::WindowMapped {
+            window,
+            app_id,
+            title,
+        },
+        "window_closed" => AgentWaitCondition::WindowClosed {
+            window,
+            app_id,
+            title,
+        },
+        "window_title" => {
+            let Some(title) = title else {
+                return Err(invalid("title is required when condition is window_title"));
+            };
+            AgentWaitCondition::WindowTitle {
+                window,
+                app_id,
+                title,
+            }
+        }
+        "frame_commit" => {
+            if window.is_some() || app_id.is_some() || title.is_some() {
+                return Err(invalid(
+                    "window, app_id, and title cannot be used with frame_commit",
+                ));
+            }
+            let before_generation = server.agent_space_commit_generation(space).unwrap_or(0);
+            AgentWaitCondition::FrameCommit { before_generation }
+        }
+        _ => {
+            return Err(invalid(
+                "condition must be window_mapped, window_closed, window_title, or frame_commit",
+            ));
+        }
+    };
+    Ok(AgentWaitRequest {
+        space,
+        condition,
+        timeout: Duration::from_millis(timeout_ms),
     })
 }
 
