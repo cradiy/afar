@@ -1,8 +1,14 @@
 use smithay::{
-    backend::input::InputTime, input::Seat, reexports::wayland_server::protocol::wl_seat::WlSeat,
+    backend::input::InputTime,
+    input::Seat,
+    reexports::wayland_server::protocol::wl_seat::WlSeat,
     utils::SERIAL_COUNTER,
+    wayland::selection::{
+        data_device::set_data_device_focus, primary_selection::set_primary_focus,
+    },
 };
 
+use super::super::SpaceId;
 use super::*;
 
 /// One seat's explicit popup chain. Surface trees, mapping and stacking remain
@@ -44,6 +50,10 @@ impl State {
                 );
                 return;
             }
+        }
+        if let Some(space) = self.scene_owner_agent_space(&owner) {
+            self.begin_agent_popup_grab(space, native, seat, serial, id, owner);
+            return;
         }
         if let Some(grab) = &self.popup_grab
             && grab.owner.surface().same_client_as(&id.surface)
@@ -251,5 +261,173 @@ impl State {
                     SceneOwner::Window(_) => true,
                 }
         })
+    }
+
+    fn begin_agent_popup_grab(
+        &mut self,
+        space: SpaceId,
+        native: PopupSurface,
+        seat: WlSeat,
+        serial: Serial,
+        id: PopupId,
+        owner: SceneOwner,
+    ) {
+        let popup = &self.popups[&id.surface];
+        if let Some(grab) = self
+            .agent_spaces
+            .runtimes
+            .get(&space)
+            .and_then(|runtime| runtime.popup_grab.as_ref())
+            && grab.owner.surface().same_client_as(&id.surface)
+            && popup.parent.as_ref().is_none_or(
+                |parent| !matches!(parent, Parent::Popup(parent) if *parent == grab.top),
+            )
+        {
+            native.client().xdg_wm_base().post_error(
+                xdg_wm_base::Error::NotTheTopmostPopup,
+                "a nested grab must extend the topmost grabbing popup",
+            );
+            return;
+        }
+        let valid = {
+            let Some(runtime) = self.agent_spaces.runtimes.get(&space) else {
+                self.dismiss_popup(&id);
+                return;
+            };
+            let seat_matches = Seat::<Self>::from_resource(&seat)
+                .is_some_and(|seat| seat == runtime.seat);
+            let trigger_matches = runtime.input_serials.delivered(serial, owner.surface()).is_some()
+                || (runtime.pointer.has_grab(serial)
+                    && runtime.pointer.grab_start_data().is_some_and(|start| {
+                        start.focus.as_ref().is_some_and(|(surface, _)| {
+                            self.surface_owner(surface).as_ref() == Some(&owner)
+                        })
+                    }))
+                || runtime.popup_grab.as_ref().is_some_and(|grab| {
+                    grab.owner == owner
+                        && self.popups[&grab.top.surface].grab_serial == Some(serial)
+                        && matches!(&popup.parent, Some(Parent::Popup(parent)) if *parent == grab.top)
+                });
+            seat_matches
+                && !self.session_lock.active()
+                && self.eligible_scene_owner(&owner)
+                && runtime
+                    .popup_grab
+                    .as_ref()
+                    .is_none_or(|grab| grab.owner == owner)
+                && trigger_matches
+        };
+        if !valid {
+            self.dismiss_popup(&id);
+            return;
+        }
+        let unset_pointer = {
+            let runtime = self.agent_spaces.runtimes.get_mut(&space).unwrap();
+            if let Some(grab) = &mut runtime.popup_grab {
+                grab.top = id.clone();
+                None
+            } else {
+                runtime.popup_grab = Some(PopupGrab {
+                    top: id.clone(),
+                    owner,
+                    restore: None,
+                });
+                Some(runtime.pointer.clone())
+            }
+        };
+        if let Some(pointer) = unset_pointer {
+            pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), InputTime::now());
+        }
+        self.popups.get_mut(&id.surface).unwrap().grab_serial = Some(serial);
+        self.sync_agent_popup_grab(space);
+    }
+
+    pub(in super::super) fn sync_agent_popup_grab(&mut self, space: SpaceId) {
+        let Some(mut grab) = self
+            .agent_spaces
+            .runtimes
+            .get_mut(&space)
+            .and_then(|runtime| runtime.popup_grab.take())
+        else {
+            return;
+        };
+        let mut top = Some(grab.top.clone());
+        while let Some(id) = &top {
+            let popup = &self.popups[&id.surface];
+            if !popup.dismissed
+                && popup.native.wl_surface().is_alive()
+                && popup.native.xdg_popup().is_alive()
+                && self.eligible_scene_owner(&grab.owner)
+            {
+                break;
+            }
+            top = match &popup.parent {
+                Some(Parent::Popup(parent))
+                    if self.popups[&parent.surface].grab_serial.is_some() =>
+                {
+                    Some(parent.clone())
+                }
+                _ => None,
+            };
+        }
+        let target = if let Some(top) = top {
+            grab.top = top.clone();
+            let mut id = top;
+            let surface = loop {
+                let popup = &self.popups[&id.surface];
+                if popup.mapped {
+                    break popup.native.wl_surface().clone();
+                }
+                match &popup.parent {
+                    Some(Parent::Popup(parent)) => id = parent.clone(),
+                    _ => break self.scene_owner_surface(&grab.owner).unwrap().clone(),
+                }
+            };
+            if let Some(runtime) = self.agent_spaces.runtimes.get_mut(&space) {
+                runtime.popup_grab = Some(grab);
+            }
+            Some(surface)
+        } else {
+            self.agent_spaces
+                .runtimes
+                .get(&space)
+                .and_then(|runtime| runtime.focused_window.as_ref())
+                .and_then(|id| self.window(id))
+                .filter(|w| w.mapped && w.space == space && w.surface().is_alive())
+                .map(|w| w.surface().clone())
+        };
+        let Some((seat, keyboard)) = self
+            .agent_spaces
+            .runtimes
+            .get(&space)
+            .map(|runtime| (runtime.seat.clone(), runtime.keyboard.clone()))
+        else {
+            return;
+        };
+        if keyboard.current_focus() != target {
+            let client = target.as_ref().and_then(Resource::client);
+            set_data_device_focus::<Self>(&self.data_device.display, &seat, client.clone());
+            set_primary_focus::<Self>(&self.data_device.display, &seat, client);
+            if let Some(runtime) = self.agent_spaces.runtimes.get_mut(&space) {
+                runtime.input_serials.focus(target.as_ref());
+            }
+            keyboard.set_focus(self, target, SERIAL_COUNTER.next_serial());
+        }
+    }
+
+    pub(in super::super) fn dismiss_agent_popup_grab(&mut self, space: SpaceId) {
+        let Some(mut root) = self
+            .agent_spaces
+            .runtimes
+            .get(&space)
+            .and_then(|runtime| runtime.popup_grab.as_ref())
+            .map(|grab| grab.top.clone())
+        else {
+            return;
+        };
+        while let Some(Parent::Popup(parent)) = &self.popups[&root.surface].parent {
+            root = parent.clone();
+        }
+        self.dismiss_popup(&root);
     }
 }

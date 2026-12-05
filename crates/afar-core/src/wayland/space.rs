@@ -356,7 +356,7 @@ impl State {
             .flatten();
         for (id, old_space, surface) in surfaces {
             if old_space != target && self.spaces.is_agent(old_space) {
-                self.agent_spaces.retire_window(old_space, &id, &surface);
+                self.retire_agent_window(old_space, &id, &surface);
             }
             if let Some(window) = self.windows.get_mut(&id.surface) {
                 window.space = target;

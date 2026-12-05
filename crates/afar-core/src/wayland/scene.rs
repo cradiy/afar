@@ -1764,8 +1764,19 @@ impl State {
             })
     }
 
+    pub(super) fn scene_owner_agent_space(&self, owner: &SceneOwner) -> Option<super::SpaceId> {
+        match owner {
+            SceneOwner::Window(id) => self
+                .windows
+                .get(&id.surface)
+                .filter(|window| window.id == *id && self.agent_spaces.contains(window.space))
+                .map(|window| window.space),
+            SceneOwner::Layer(_) => None,
+        }
+    }
+
     pub(super) fn eligible_scene_owner(&self, owner: &SceneOwner) -> bool {
-        if !self.outputs.is_empty() && self.scene_owner_output(owner).is_none() {
+        if !self.outputs.is_empty() && self.scene_owner_configuration(owner).is_none() {
             return false;
         }
         match owner {
@@ -1791,7 +1802,7 @@ impl State {
     }
 
     pub(super) fn scene_owner_origin(&self, owner: &SceneOwner) -> Option<Point<f64, Logical>> {
-        if !self.outputs.is_empty() && self.scene_owner_output(owner).is_none() {
+        if !self.outputs.is_empty() && self.scene_owner_configuration(owner).is_none() {
             return None;
         }
         match owner {

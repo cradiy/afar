@@ -455,7 +455,7 @@ impl State {
             self.forget_tracked_session_window(&owner);
             self.activation.forget_target(&owner);
             self.dismiss_root_popups(&owner.surface);
-            self.agent_spaces.retire_window(space, &owner, &surf);
+            self.retire_agent_window(space, &owner, &surf);
             if self
                 .agent_spaces
                 .view
@@ -597,6 +597,7 @@ impl State {
                 self.placement_update = true;
             }
         }
+        let mut retire_agent = None;
         window.mapped = mapped;
         if was_mapped != window.mapped {
             if let Some(changes) = &mut self.observations {
@@ -632,14 +633,18 @@ impl State {
                 window.output = None;
                 self.mapped_order.retain(|item| item != &id);
                 if self.spaces.is_agent(space) {
-                    self.agent_spaces.retire_window(space, &id, surface);
+                    retire_agent = Some((space, id));
                 }
             }
         }
+        let window_mapped = window.mapped;
+        if let Some((space, id)) = retire_agent {
+            self.retire_agent_window(space, &id, surface);
+        }
         // A null-buffer unmap is not the fresh initial commit of a remap.
         if !was_mapped
-            && !window.mapped
-            && let Some(native) = window.native().cloned()
+            && !window_mapped
+            && let Some(native) = self.windows[&surface_id].native().cloned()
             && !native.is_initial_configure_sent()
         {
             self.refresh_window_decoration(&surface_id, false);

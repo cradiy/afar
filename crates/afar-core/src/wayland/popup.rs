@@ -2,7 +2,10 @@ use smithay::{
     backend::renderer::utils::with_renderer_surface_state,
     reexports::wayland_protocols::xdg::shell::server::xdg_wm_base,
     utils::{Logical, Point, Rectangle, Serial},
-    wayland::shell::xdg::{PopupSurface, PositionerState},
+    wayland::{
+        compositor::{TraversalAction, with_surface_tree_downward},
+        shell::xdg::{PopupSurface, PositionerState},
+    },
 };
 
 use super::{
@@ -154,14 +157,20 @@ impl State {
                 .push(id.clone());
             self.refresh_surface_tree_preferences(self.popups[&id.surface].native.wl_surface());
         }
-        if self.outputs.is_empty()
-            || (self.popups[&id.surface].owner.is_none()
-                && self.popups[&id.surface]
-                    .native
-                    .get_parent_surface()
-                    .is_some())
-            || self.input_activity != InputActivity::Enabled
-        {
+        let agent_space = self.popups[&id.surface]
+            .owner
+            .as_ref()
+            .and_then(|owner| self.scene_owner_agent_space(owner));
+        let invalid_unparented = self.popups[&id.surface].owner.is_none()
+            && self.popups[&id.surface].native.get_parent_surface().is_some();
+        let blocked = if agent_space.is_some() {
+            self.session_lock.active() || invalid_unparented
+        } else {
+            self.outputs.is_empty()
+                || invalid_unparented
+                || self.input_activity != InputActivity::Enabled
+        };
+        if blocked {
             self.dismiss_popup(&id);
         }
     }
@@ -174,7 +183,6 @@ impl State {
     }
 
     pub(super) fn popup_location(&self, id: &PopupId) -> Option<Point<f64, Logical>> {
-        self.outputs.focused()?;
         let mut id = id;
         let mut location = Point::<f64, Logical>::from((0.0, 0.0));
         loop {
@@ -187,6 +195,9 @@ impl State {
                 .with_committed_state(|state| state.map(|state| state.geometry.loc.to_f64()))?;
             match popup.parent.as_ref()? {
                 Parent::Root(id) => {
+                    if self.outputs.focused().is_none() && self.scene_owner_agent_space(id).is_none() {
+                        return None;
+                    }
                     return self
                         .scene_owner_transform(id)
                         .map(|transform| transform.global(relative) + location);
@@ -244,23 +255,45 @@ impl State {
     }
 
     fn dismiss_one_popup(&mut self, id: &PopupId) {
-        let Some(popup) = self
+        let Some((agent_space, surface)) = self
             .popups
             .get_mut(&id.surface)
             .filter(|popup| popup.id == *id && !popup.dismissed)
+            .map(|popup| {
+                let owner = popup.owner.clone();
+                popup.dismissed = true;
+                popup.mapped = false;
+                popup.reposition = None;
+                if popup.native.xdg_popup().is_alive() {
+                    popup.native.send_popup_done();
+                }
+                (owner, popup.native.wl_surface().clone())
+            })
         else {
             return;
         };
-        popup.dismissed = true;
-        popup.mapped = false;
-        popup.reposition = None;
-        if popup.native.xdg_popup().is_alive() {
-            popup.native.send_popup_done();
-        }
+        let agent_space = agent_space
+            .as_ref()
+            .and_then(|owner| self.scene_owner_agent_space(owner));
         self.clear_output_tree(&id.surface);
         self.output_update = true;
-        self.sync_popup_grab();
-        self.refresh_surface_suspension(self.popups[&id.surface].native.wl_surface());
+        if let Some(space) = agent_space {
+            if let Some(runtime) = self.agent_spaces.runtimes.get(&space) {
+                let output = runtime.output.clone();
+                with_surface_tree_downward(
+                    &surface,
+                    (),
+                    |_, _, _| TraversalAction::DoChildren(()),
+                    |surf, _, _| output.leave(surf),
+                    |_, _, _| true,
+                );
+            }
+            self.sync_agent_popup_grab(space);
+            self.agent_spaces.touch(space);
+        } else {
+            self.sync_popup_grab();
+        }
+        self.refresh_surface_suspension(&surface);
     }
 
     pub(super) fn dismiss_popup(&mut self, id: &PopupId) {
@@ -369,8 +402,7 @@ impl State {
         let Some(configuration) = popup
             .owner
             .as_ref()
-            .and_then(|owner| self.scene_owner_output(owner))
-            .map(|output| output.configuration)
+            .and_then(|owner| self.scene_owner_configuration(owner))
         else {
             return false;
         };
@@ -465,7 +497,12 @@ impl State {
                 .owner
                 .as_ref()
                 .is_some_and(|owner| self.eligible_scene_owner(owner));
-            if !root_valid || self.outputs.is_empty() {
+            let is_agent = popup
+                .owner
+                .as_ref()
+                .and_then(|owner| self.scene_owner_agent_space(owner))
+                .is_some();
+            if !root_valid || (!is_agent && self.outputs.is_empty()) {
                 self.dismiss_popup(&id);
                 continue;
             }
@@ -526,7 +563,8 @@ impl State {
                     .unwrap_or(false);
             let id = popup.id.clone();
             let owner = popup.owner.clone();
-            if was_mapped && !popup.mapped {
+            let mapped = popup.mapped;
+            if was_mapped && !mapped {
                 self.dismiss_popup(&id);
                 return;
             }
@@ -536,10 +574,33 @@ impl State {
                 return;
             }
             self.send_popup_pending(&id);
+            let agent_space = owner
+                .as_ref()
+                .and_then(|owner| self.scene_owner_agent_space(owner));
+            if let Some(space) = agent_space {
+                if !was_mapped
+                    && mapped
+                    && let Some(runtime) = self.agent_spaces.runtimes.get(&space)
+                {
+                    let output = runtime.output.clone();
+                    with_surface_tree_downward(
+                        surface,
+                        (),
+                        |_, _, _| TraversalAction::DoChildren(()),
+                        |surf, _, _| output.enter(surf),
+                        |_, _, _| true,
+                    );
+                }
+                self.agent_spaces.touch(space);
+            }
             if let Some(owner) = owner {
                 self.refresh_root_popups(owner.surface());
             }
-            self.sync_popup_grab();
+            if let Some(space) = agent_space {
+                self.sync_agent_popup_grab(space);
+            } else {
+                self.sync_popup_grab();
+            }
         } else {
             self.refresh_popup_parents(surface);
         }

@@ -2104,3 +2104,434 @@ fn agent_space_pointer_drag_and_cropped_screenshots_work_accurately() {
         .unwrap_err();
     assert_eq!(oob.kind(), std::io::ErrorKind::InvalidInput);
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AgentPopupEvent {
+    SurfaceConfigure(u32),
+    PopupConfigure(i32, i32, i32, i32),
+    PopupDone,
+}
+
+#[derive(Clone, Default)]
+struct AgentPopupEvents(Arc<Mutex<Vec<AgentPopupEvent>>>);
+
+impl Dispatch<xdg_surface::XdgSurface, AgentPopupEvents> for Probe {
+    fn event(
+        _: &mut Self,
+        _: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        events: &AgentPopupEvents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            events
+                .0
+                .lock()
+                .unwrap()
+                .push(AgentPopupEvent::SurfaceConfigure(serial));
+        }
+    }
+}
+
+impl Dispatch<xdg_popup::XdgPopup, AgentPopupEvents> for Probe {
+    fn event(
+        _: &mut Self,
+        _: &xdg_popup::XdgPopup,
+        event: xdg_popup::Event,
+        events: &AgentPopupEvents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_popup::Event::Configure {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                events
+                    .0
+                    .lock()
+                    .unwrap()
+                    .push(AgentPopupEvent::PopupConfigure(x, y, width, height));
+            }
+            xdg_popup::Event::PopupDone => {
+                events.0.lock().unwrap().push(AgentPopupEvent::PopupDone);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn agent_space_popups_grab_render_in_screenshot_and_live_view_and_dismiss_on_outside_click() {
+    use crate::wayland::{AgentScreenshotClip, AgentViewMode};
+
+    let mut canvas = Canvas::new((160, 120), (0, 0), 1.0);
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            refresh_millihertz: 0,
+            size: (160, 120).into(),
+            scale: 1.0,
+            location: (0, 0).into(),
+        },
+    );
+    let desktop_output = server.output_identity().unwrap();
+    let agent = server.create_agent_space_with_output("agent-popups", (160, 120).into(), 1.0);
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("agent-popups.sock");
+    server.bind_agent_space_socket(agent, sock.clone()).unwrap();
+
+    let mut desktop = TestClient::connect(&mut server);
+    let (_, d_kbd_events) = keyboard::bind(&mut desktop, &mut server);
+    let desktop_win = Native::new(&desktop);
+    let d_buf = solid(&desktop, (40, 40), 0xff222222);
+    desktop_win.map(&mut desktop, &mut server, &d_buf);
+    let desktop_id = desktop_win.id(&server, &desktop);
+    assert!(server.place_window(&desktop_id, (10, 10).into()));
+    assert!(server.set_keyboard_focus(Some(&desktop_id)));
+    desktop.sync(&mut server);
+    let _ = keyboard::take(&d_kbd_events);
+
+    let mut agent_client = connect_agent_socket(&mut server, &sock);
+    let (_, agent_ptr_events) = pointer::bind(&mut agent_client, &mut server);
+    let (_, agent_kbd_events) = keyboard::bind(&mut agent_client, &mut server);
+
+    let parent = Native::new(&agent_client);
+    let blue_buf = solid(&agent_client, (80, 60), 0xff0000ff);
+    parent.map(&mut agent_client, &mut server, &blue_buf);
+    let parent_id = parent.id(&server, &agent_client);
+    assert!(server.place_window(&parent_id, (20, 20).into()));
+    assert!(server.agent_space_focus_window(agent, Some(&parent_id)));
+    agent_client.sync(&mut server);
+    let _ = pointer::take(&agent_ptr_events);
+    let _ = keyboard::take(&agent_kbd_events);
+
+    // Obtain a real input serial on the isolated agent seat before creating a grabbing popup.
+    assert!(server.agent_space_pointer_motion(agent, (40.0, 40.0).into(), InputTime::from_millis(10)));
+    assert!(server.agent_space_pointer_button(
+        agent,
+        0x110,
+        ButtonState::Pressed,
+        InputTime::from_millis(11)
+    ));
+    agent_client.sync(&mut server);
+    let press_serial = pointer::take(&agent_ptr_events)
+        .into_iter()
+        .find_map(|event| match event {
+            pointer::Event::Button(0x110, wl_pointer::ButtonState::Pressed, serial) => Some(serial),
+            _ => None,
+        })
+        .expect("agent click produced a press serial");
+    assert!(server.agent_space_pointer_button(
+        agent,
+        0x110,
+        ButtonState::Released,
+        InputTime::from_millis(12)
+    ));
+    agent_client.sync(&mut server);
+    let _ = pointer::take(&agent_ptr_events);
+
+    let positioner = agent_client
+        .probe
+        .xdg
+        .as_ref()
+        .unwrap()
+        .create_positioner(&agent_client.queue.handle(), ());
+    positioner.set_size(40, 30);
+    positioner.set_anchor_rect(10, 10, 10, 10);
+    positioner.set_anchor(xdg_positioner::Anchor::BottomRight);
+    positioner.set_gravity(xdg_positioner::Gravity::BottomRight);
+
+    let popup_events = AgentPopupEvents::default();
+    let popup_surface = agent_client.create_surface();
+    let popup_xdg = agent_client.probe.xdg.as_ref().unwrap().get_xdg_surface(
+        &popup_surface,
+        &agent_client.queue.handle(),
+        popup_events.clone(),
+    );
+    let popup_role = popup_xdg.get_popup(
+        Some(&parent.xdg),
+        &positioner,
+        &agent_client.queue.handle(),
+        popup_events.clone(),
+    );
+    popup_role.grab(agent_client.probe.seat.as_ref().unwrap(), press_serial);
+    popup_surface.commit();
+    agent_client.sync(&mut server);
+
+    let recorded = popup_events.0.lock().unwrap().clone();
+    assert!(!recorded.contains(&AgentPopupEvent::PopupDone));
+    let serial = recorded
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            AgentPopupEvent::SurfaceConfigure(s) => Some(*s),
+            _ => None,
+        })
+        .expect("popup received initial configure");
+
+    let yellow_buf = solid(&agent_client, (40, 30), 0xffffff00);
+    popup_xdg.ack_configure(serial);
+    yellow_buf.attach(&popup_surface);
+    popup_surface.commit();
+    agent_client.sync(&mut server);
+    desktop.sync(&mut server);
+
+    let popup_server_id = agent_client.server_surface(&server, &popup_surface).id();
+    let popup_id = server
+        .popups()
+        .find(|popup| popup.surface_id() == &popup_server_id && popup.is_mapped())
+        .expect("agent space popup must map without being dismissed")
+        .id()
+        .clone();
+    let popup_loc = server
+        .popup_location(&popup_id)
+        .expect("mapped agent popup has output location");
+
+    let agent_enters: Vec<_> = keyboard::take(&agent_kbd_events)
+        .into_iter()
+        .filter_map(|e| match e {
+            keyboard::Event::Enter(surface, _, _) => Some(surface),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(agent_enters.last().copied(), Some(popup_surface.id().protocol_id()));
+    assert!(
+        keyboard::take(&d_kbd_events).is_empty(),
+        "agent popup grab must never disturb desktop keyboard focus"
+    );
+
+    // Offscreen screenshot includes yellow popup pixels over the blue parent.
+    let shot_path = dir.path().join("popup.png");
+    server
+        .capture_agent_space_png(agent, &shot_path, false, &AgentScreenshotClip::Full)
+        .unwrap();
+    let decoder = png::Decoder::new(std::io::BufReader::new(File::open(&shot_path).unwrap()));
+    let mut reader = decoder.read_info().unwrap();
+    let mut shot_pixels = vec![0; reader.output_buffer_size().unwrap()];
+    reader.next_frame(&mut shot_pixels).unwrap();
+    let px_chunks = shot_pixels.as_chunks::<4>().0;
+    assert!(px_chunks.contains(&[255, 255, 0, 255]));
+    assert!(px_chunks.contains(&[0, 0, 255, 255]));
+
+    // Live Observe view renders both the popup and the agent cursor reticle.
+    server
+        .set_agent_view(Some(agent), AgentViewMode::Observe, false)
+        .unwrap();
+    let (obs_pixels, _, _) = canvas.render_on(&server, Some(&desktop_output));
+    assert!(
+        obs_pixels.contains(&0xffffff00),
+        "live view must composite agent space popups"
+    );
+    let layout = server.state.resolve_agent_view_layout(None, true).unwrap();
+    let reticle_center =
+        layout.content_rect.loc + smithay::utils::Point::from((40.0, 40.0)).upscale(layout.fit);
+    let reticle_px = obs_pixels[reticle_center.y.round() as usize * 160 + reticle_center.x.round() as usize];
+    assert_ne!(
+        reticle_px, 0xff0000ff,
+        "Preview/Observe must show the agent pointer indicator at the agent cursor position"
+    );
+
+    // Clicking inside the popup reaches the popup without dismissing it.
+    let _ = pointer::take(&agent_ptr_events);
+    assert!(server.agent_space_pointer_motion(
+        agent,
+        (popup_loc.x + 10.0, popup_loc.y + 10.0).into(),
+        InputTime::from_millis(20),
+    ));
+    assert!(server.agent_space_pointer_button(
+        agent,
+        0x110,
+        ButtonState::Pressed,
+        InputTime::from_millis(21)
+    ));
+    assert!(server.agent_space_pointer_button(
+        agent,
+        0x110,
+        ButtonState::Released,
+        InputTime::from_millis(22)
+    ));
+    agent_client.sync(&mut server);
+    assert!(!popup_events.0.lock().unwrap().contains(&AgentPopupEvent::PopupDone));
+    assert!(
+        pointer::take(&agent_ptr_events)
+            .iter()
+            .any(|e| matches!(e, pointer::Event::Button(0x110, _, _)))
+    );
+
+    // Clicking outside the popup dismisses it and restores focus to the parent window.
+    let _ = keyboard::take(&agent_kbd_events);
+    assert!(server.agent_space_pointer_motion(agent, (5.0, 5.0).into(), InputTime::from_millis(30)));
+    assert!(server.agent_space_pointer_button(
+        agent,
+        0x110,
+        ButtonState::Pressed,
+        InputTime::from_millis(31)
+    ));
+    agent_client.sync(&mut server);
+    assert!(popup_events.0.lock().unwrap().contains(&AgentPopupEvent::PopupDone));
+    assert!(!server.popups().any(|popup| popup.surface_id() == &popup_server_id && popup.is_mapped()));
+    let restored_enters: Vec<_> = keyboard::take(&agent_kbd_events)
+        .into_iter()
+        .filter_map(|e| match e {
+            keyboard::Event::Enter(surface, _, _) => Some(surface),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(restored_enters.last().copied(), Some(parent.surface.id().protocol_id()));
+    popup_role.destroy();
+    agent_client.sync(&mut server);
+    assert!(!server.popups().any(|popup| popup.surface_id() == &popup_server_id));
+}
+
+#[test]
+fn agent_space_focus_raises_overlapped_window_and_closing_focused_window_restores_focus() {
+    use crate::wayland::AgentScreenshotClip;
+
+    let mut server = setup_server();
+    let agent = server.create_agent_space_with_output("agent-stack", (120, 100).into(), 1.0);
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("agent-stack.sock");
+    server.bind_agent_space_socket(agent, sock.clone()).unwrap();
+
+    let mut client = connect_agent_socket(&mut server, &sock);
+    let w1 = Native::new(&client);
+    let red_buf = solid(&client, (60, 60), 0xffff0000);
+    w1.map(&mut client, &mut server, &red_buf);
+    let w1_id = w1.id(&server, &client);
+    assert!(server.place_window(&w1_id, (10, 10).into()));
+
+    let w2 = Native::new(&client);
+    let green_buf = solid(&client, (60, 60), 0xff00ff00);
+    w2.map(&mut client, &mut server, &green_buf);
+    let w2_id = w2.id(&server, &client);
+    assert!(server.place_window(&w2_id, (20, 20).into()));
+
+    assert!(server.agent_space_focus_window(agent, Some(&w2_id)));
+    assert_eq!(
+        server.agent_space_window_under(agent, (30.0, 30.0).into()).unwrap().window,
+        w2_id
+    );
+
+    // Clicking the exposed region of w1 focuses and raises w1 above w2.
+    assert!(server.agent_space_pointer_motion(agent, (15.0, 15.0).into(), InputTime::from_millis(10)));
+    assert!(server.agent_space_pointer_button(
+        agent,
+        0x110,
+        ButtonState::Pressed,
+        InputTime::from_millis(11)
+    ));
+    assert!(server.agent_space_pointer_button(
+        agent,
+        0x110,
+        ButtonState::Released,
+        InputTime::from_millis(12)
+    ));
+    assert_eq!(server.agent_space_keyboard_focus(agent), Some(&w1_id));
+    assert_eq!(
+        server.agent_space_window_under(agent, (30.0, 30.0).into()).unwrap().window,
+        w1_id
+    );
+
+    let shot_path = dir.path().join("raised.png");
+    server
+        .capture_agent_space_png(agent, &shot_path, false, &AgentScreenshotClip::Full)
+        .unwrap();
+    let decoder = png::Decoder::new(std::io::BufReader::new(File::open(&shot_path).unwrap()));
+    let mut reader = decoder.read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    reader.next_frame(&mut pixels).unwrap();
+    let overlap_px = pixels.as_chunks::<4>().0[30 * 120 + 30];
+    assert_eq!(overlap_px, [255, 0, 0, 255]);
+
+    // Closing the focused window automatically transfers focus back to w1.
+    assert!(server.agent_space_focus_window(agent, Some(&w2_id)));
+    w2.surface.attach(None, 0, 0);
+    w2.surface.commit();
+    client.sync(&mut server);
+    assert_eq!(server.agent_space_keyboard_focus(agent), Some(&w1_id));
+    assert_eq!(
+        server.agent_space_commit_text(agent, "ok", InputTime::from_millis(20)),
+        Ok(true)
+    );
+}
+
+#[test]
+fn agent_view_takeover_scroll_routes_without_prior_motion_and_empty_space_renders_hint() {
+    use smithay::input::pointer::AxisFrame;
+    use wayland_client::protocol::wl_pointer;
+    use crate::wayland::AgentViewMode;
+
+    let mut canvas = Canvas::new((320, 240), (0, 0), 1.0);
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            refresh_millihertz: 0,
+            size: (320, 240).into(),
+            scale: 1.0,
+            location: (0, 0).into(),
+        },
+    );
+    let desktop_output = server.output_identity().unwrap();
+    let agent = server.create_agent_space_with_output("agent-empty", (320, 240).into(), 1.0);
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("agent-empty.sock");
+    server.bind_agent_space_socket(agent, sock.clone()).unwrap();
+
+    // 1. Empty Agent Space renders centered "No windows" hint inside content_rect.
+    server
+        .set_agent_view(Some(agent), AgentViewMode::Observe, false)
+        .unwrap();
+    let (empty_pixels, _, _) = canvas.render_on(&server, Some(&desktop_output));
+    let layout = server.state.resolve_agent_view_layout(None, true).unwrap();
+    let cx0 = layout.content_rect.loc.x.ceil() as usize + 4;
+    let cy0 = layout.content_rect.loc.y.ceil() as usize + 4;
+    let cx1 = (layout.content_rect.loc.x + layout.content_rect.size.w).floor() as usize - 4;
+    let cy1 = (layout.content_rect.loc.y + layout.content_rect.size.h).floor() as usize - 4;
+    let corner_px = empty_pixels[cy0 * 320 + cx0];
+    let has_hint_text = (cy0..cy1).any(|y| (cx0..cx1).any(|x| empty_pixels[y * 320 + x] != corner_px));
+    assert!(has_hint_text, "empty agent space view must render empty-state hint");
+
+    // 2. Switching from Observe to Takeover without extra pointer_motion still routes wheel scroll.
+    let mut client = connect_agent_socket(&mut server, &sock);
+    let (_, ptr_events) = pointer::bind(&mut client, &mut server);
+    let win = Native::new(&client);
+    let buf = solid(&client, (320, 240), 0xff336699);
+    win.map(&mut client, &mut server, &buf);
+    let win_id = win.id(&server, &client);
+    assert!(server.place_window(&win_id, (0, 0).into()));
+    client.sync(&mut server);
+    let _ = pointer::take(&ptr_events);
+
+    server.pointer_motion((160.0, 120.0).into(), InputTime::from_millis(10));
+    server
+        .set_agent_view(Some(agent), AgentViewMode::Takeover, true)
+        .unwrap();
+    server.pointer_axis(
+        AxisFrame::new(InputTime::from_millis(20))
+            .source(AxisSource::Wheel)
+            .value(smithay::backend::input::Axis::Vertical, 15.0)
+            .v120(smithay::backend::input::Axis::Vertical, 120),
+    );
+    client.sync(&mut server);
+    let events = pointer::take(&ptr_events);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, pointer::Event::Enter(s, ..) if *s == win.surface.id().protocol_id())),
+        "takeover scroll without prior motion must sync pointer enter first: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, pointer::Event::Axis(wl_pointer::Axis::VerticalScroll, v) if (*v - 15.0).abs() < 0.01)),
+        "takeover scroll must reach agent surface: {events:?}"
+    );
+}

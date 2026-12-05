@@ -283,11 +283,12 @@ impl WaylandServer {
         if !self.session_locked()
             && !self.state.screenshot.is_active()
             && !self.state.pointer.is_grabbed()
-            && let Some((space, _)) = self
+            && let Some((space, mapped)) = self
                 .state
                 .agent_takeover_pointer_target(self.state.pointer.current_location(), false)
         {
             self.state.notify_activity();
+            self.agent_space_pointer_motion(space, mapped, frame.time);
             self.agent_space_pointer_axis(space, frame);
             return;
         }

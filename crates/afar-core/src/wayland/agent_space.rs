@@ -205,6 +205,7 @@ pub(super) struct AgentRuntime {
     pub(super) pointer: PointerHandle<State>,
     pub(super) keyboard: KeyboardHandle<State>,
     pub(super) focused_window: Option<WindowId>,
+    pub(super) popup_grab: Option<super::popup::PopupGrab>,
     pub(super) input_serials: InputSerials,
     clients: Vec<ClientId>,
     socket_token: Option<RegistrationToken>,
@@ -234,9 +235,12 @@ pub(super) struct AgentSpaces {
     view_header_id: Id,
     view_mode_btn_id: Id,
     view_close_btn_id: Id,
+    view_cursor_ring_id: Id,
+    view_cursor_dot_id: Id,
     header_label: RefCell<LabelCache>,
     mode_label: RefCell<LabelCache>,
     close_label: RefCell<LabelCache>,
+    empty_label: RefCell<LabelCache>,
 }
 
 impl AgentSpaces {
@@ -256,9 +260,12 @@ impl AgentSpaces {
             view_header_id: Id::new(),
             view_mode_btn_id: Id::new(),
             view_close_btn_id: Id::new(),
+            view_cursor_ring_id: Id::new(),
+            view_cursor_dot_id: Id::new(),
             header_label: RefCell::new(LabelCache::default()),
             mode_label: RefCell::new(LabelCache::default()),
             close_label: RefCell::new(LabelCache::default()),
+            empty_label: RefCell::new(LabelCache::default()),
         })
     }
 
@@ -340,19 +347,6 @@ impl AgentSpaces {
         }
     }
 
-    pub(super) fn retire_window(&mut self, space: SpaceId, id: &WindowId, surface: &WlSurface) {
-        if let Some(runtime) = self.runtimes.get(&space) {
-            with_surface_tree_downward(
-                surface,
-                (),
-                |_, _, _| TraversalAction::DoChildren(()),
-                |surf, _, _| runtime.output.leave(surf),
-                |_, _, _| true,
-            );
-        }
-        self.clear_focus_if(space, id);
-    }
-
     pub(super) fn create_runtime(
         &mut self,
         seats: &mut SeatState<State>,
@@ -417,6 +411,7 @@ impl AgentSpaces {
                 pointer,
                 keyboard,
                 focused_window: None,
+                popup_grab: None,
                 input_serials: InputSerials::default(),
                 clients: Vec::new(),
                 socket_token: None,
@@ -537,6 +532,126 @@ impl State {
         };
         if let Some(runtime) = self.agent_spaces.runtimes.get_mut(&space) {
             runtime.commit_generation = runtime.commit_generation.wrapping_add(1);
+        }
+    }
+
+    pub(super) fn set_agent_space_focus(
+        &mut self,
+        space: SpaceId,
+        target: Option<&WindowId>,
+        raise: bool,
+    ) -> bool {
+        if self.session_lock.active() {
+            return false;
+        }
+        let Some(runtime) = self.agent_spaces.runtimes.get(&space) else {
+            return false;
+        };
+        let previous = runtime.focused_window.clone();
+        let seat = runtime.seat.clone();
+        let keyboard = runtime.keyboard.clone();
+        let (target_id, surface) = match target {
+            Some(id) => {
+                let Some(window) = self
+                    .window(id)
+                    .filter(|w| w.mapped && w.space == space && w.surface().is_alive())
+                else {
+                    return false;
+                };
+                (Some(window.id.clone()), Some(window.surface().clone()))
+            }
+            None => (None, None),
+        };
+        let raised = if raise && let Some(next_id) = &target_id {
+            self.raise_window_branch(&next_id.surface)
+        } else {
+            false
+        };
+        if previous == target_id && keyboard.current_focus() == surface {
+            if raised {
+                self.agent_spaces.touch(space);
+                self.output_update = true;
+            }
+            return raised;
+        }
+        if let Some(prev_id) = &previous
+            && self.window(prev_id).is_some()
+        {
+            self.set_window_activation(prev_id, false);
+        }
+        if let Some(next_id) = &target_id {
+            self.set_window_activation(next_id, true);
+        }
+        let client = surface.as_ref().and_then(Resource::client);
+        let display = self.data_device.display.clone();
+        set_data_device_focus::<State>(&display, &seat, client.clone());
+        set_primary_focus::<State>(&display, &seat, client);
+        if let Some(runtime) = self.agent_spaces.runtimes.get_mut(&space) {
+            runtime.input_serials.focus(surface.as_ref());
+            runtime.focused_window = target_id;
+        }
+        keyboard.set_focus(self, surface.clone(), SERIAL_COUNTER.next_serial());
+        let text_input = seat.text_input();
+        text_input.leave();
+        text_input.set_focus(surface.clone());
+        if surface.is_some() {
+            text_input.enter();
+        }
+        self.agent_spaces.touch(space);
+        self.output_update = true;
+        true
+    }
+
+    pub(super) fn retire_agent_window(
+        &mut self,
+        space: SpaceId,
+        id: &WindowId,
+        surface: &WlSurface,
+    ) {
+        self.dismiss_root_popups(&id.surface);
+        if let Some(runtime) = self.agent_spaces.runtimes.get(&space) {
+            let output = runtime.output.clone();
+            with_surface_tree_downward(
+                surface,
+                (),
+                |_, _, _| TraversalAction::DoChildren(()),
+                |surf, _, _| output.leave(surf),
+                |_, _, _| true,
+            );
+        }
+        let was_focused = self.agent_spaces.runtimes.get(&space).is_some_and(|runtime| {
+            runtime.focused_window.as_ref() == Some(id)
+                || runtime
+                    .keyboard
+                    .current_focus()
+                    .as_ref()
+                    .is_some_and(|surf| surf.id() == id.surface)
+        });
+        if was_focused && self.agent_spaces.contains(space) {
+            let parent = self
+                .windows
+                .get(&id.surface)
+                .and_then(|window| window.parent.clone())
+                .filter(|parent_id| {
+                    parent_id != id
+                        && self
+                            .windows
+                            .get(&parent_id.surface)
+                            .is_some_and(|w| w.mapped && w.space == space && w.surface().is_alive())
+                });
+            let fallback = parent.or_else(|| {
+                self.stacking
+                    .iter()
+                    .rev()
+                    .filter_map(|candidate| self.windows.get(&candidate.surface))
+                    .find(|w| {
+                        w.id != *id && w.mapped && w.space == space && w.surface().is_alive()
+                    })
+                    .map(|w| w.id.clone())
+            });
+            self.set_agent_space_focus(space, fallback.as_ref(), false);
+        } else {
+            self.agent_spaces.clear_focus_if(space, id);
         }
     }
 }
@@ -1257,6 +1372,7 @@ impl WaylandServer {
                 backdrop.resize(backdrop_size);
             }
             self.state.configure_mode(&surface.id(), false, None);
+            self.state.refresh_root_popups(&surface.id());
         }
         self.state.agent_spaces.touch(space);
         if self
@@ -1631,6 +1747,17 @@ impl WaylandServer {
         let Some(mut runtime) = self.state.agent_spaces.runtimes.remove(&space) else {
             return false;
         };
+        runtime.popup_grab = None;
+        let popup_owners: Vec<_> = self
+            .state
+            .windows
+            .values()
+            .filter(|window| window.space == space)
+            .map(|window| window.surface().id())
+            .collect();
+        for owner in popup_owners {
+            self.state.dismiss_root_popups(&owner);
+        }
         if self.active_space() == space
             && let Some(interactive) = self.state.spaces.first_interactive()
         {
@@ -1740,57 +1867,7 @@ impl WaylandServer {
     }
 
     pub fn agent_space_focus_window(&mut self, space: SpaceId, target: Option<&WindowId>) -> bool {
-        if self.session_locked() {
-            return false;
-        }
-        let Some(runtime) = self.state.agent_spaces.runtimes.get(&space) else {
-            return false;
-        };
-        let previous = runtime.focused_window.clone();
-        let seat = runtime.seat.clone();
-        let keyboard = runtime.keyboard.clone();
-        let (target_id, surface) = match target {
-            Some(id) => {
-                let Some(window) = self
-                    .state
-                    .window(id)
-                    .filter(|w| w.mapped && w.space == space && w.surface().is_alive())
-                else {
-                    return false;
-                };
-                (Some(window.id.clone()), Some(window.surface().clone()))
-            }
-            None => (None, None),
-        };
-        if previous == target_id && keyboard.current_focus() == surface {
-            return false;
-        }
-        if let Some(prev_id) = &previous
-            && self.state.window(prev_id).is_some()
-        {
-            self.state.set_window_activation(prev_id, false);
-        }
-        if let Some(next_id) = &target_id {
-            self.state.set_window_activation(next_id, true);
-        }
-        let client = surface.as_ref().and_then(Resource::client);
-        let display = self.state.data_device.display.clone();
-        set_data_device_focus::<State>(&display, &seat, client.clone());
-        set_primary_focus::<State>(&display, &seat, client);
-        if let Some(runtime) = self.state.agent_spaces.runtimes.get_mut(&space) {
-            runtime.input_serials.focus(surface.as_ref());
-            runtime.focused_window = target_id;
-        }
-        keyboard.set_focus(&mut self.state, surface.clone(), SERIAL_COUNTER.next_serial());
-        let text_input = seat.text_input();
-        text_input.leave();
-        text_input.set_focus(surface.clone());
-        if surface.is_some() {
-            text_input.enter();
-        }
-        self.state.agent_spaces.touch(space);
-        self.state.output_update = true;
-        true
+        self.state.set_agent_space_focus(space, target, true)
     }
 
     pub fn agent_space_pointer_motion(
@@ -1807,9 +1884,18 @@ impl WaylandServer {
         };
         let clamped = runtime.configuration.clamp_input(point);
         let pointer = runtime.pointer.clone();
+        let grab_owner = runtime
+            .popup_grab
+            .as_ref()
+            .map(|grab| grab.owner().surface().clone());
         let focus = self
             .state
             .agent_surface_under(space, clamped)
+            .filter(|hit| {
+                grab_owner
+                    .as_ref()
+                    .is_none_or(|owner| hit.surface.id().same_client_as(owner))
+            })
             .map(|hit| (hit.surface, hit.origin));
         pointer.motion(
             &mut self.state,
@@ -1840,10 +1926,24 @@ impl WaylandServer {
         };
         let pointer = runtime.pointer.clone();
         let loc = pointer.current_location();
-        if state == ButtonState::Pressed
-            && let Some(hit) = self.agent_space_window_under(space, loc)
-        {
-            self.agent_space_focus_window(space, Some(&hit.window));
+        let grab_owner = runtime
+            .popup_grab
+            .as_ref()
+            .map(|grab| grab.owner().surface().clone());
+        if state == ButtonState::Pressed {
+            if let Some(grab_owner) = grab_owner {
+                let inside = self
+                    .state
+                    .agent_surface_under(space, loc)
+                    .is_some_and(|hit| hit.surface.id().same_client_as(&grab_owner));
+                if !inside {
+                    self.state.dismiss_agent_popup_grab(space);
+                    let _ = self.agent_space_pointer_motion(space, loc, time);
+                    return true;
+                }
+            } else if let Some(hit) = self.agent_space_window_under(space, loc) {
+                self.agent_space_focus_window(space, Some(&hit.window));
+            }
         }
         let serial = SERIAL_COUNTER.next_serial();
         if let Some(surface) = pointer.current_focus()
@@ -2422,6 +2522,35 @@ impl WaylandServer {
             frame_radius
         };
         let clip_shape = geometry.shape(layout.content_rect, content_radius);
+        if view.mode != AgentViewMode::Takeover
+            && let Some(runtime) = self
+                .state
+                .agent_spaces
+                .runtimes
+                .get(&view.space)
+                .filter(|runtime| runtime.last_input_at.is_some())
+            && layout.content_rect.size.w >= 48.0
+            && layout.content_rect.size.h >= 48.0
+        {
+            let ptr = runtime.pointer.current_location();
+            let center = layout.content_rect.loc + ptr.upscale(layout.fit);
+            if layout.content_rect.contains(center) {
+                let dot_rect = Rectangle::new((center.x - 2.0, center.y - 2.0).into(), (4.0, 4.0).into());
+                let ring_rect =
+                    Rectangle::new((center.x - 5.0, center.y - 5.0).into(), (10.0, 10.0).into());
+                elements.push(overlay.fill(
+                    &self.state.agent_spaces.view_cursor_dot_id,
+                    geometry.shape(dot_rect, 2),
+                    overlay_color([0.98, 0.99, 1.0, 0.96], 1.0),
+                ));
+                elements.push(overlay.fill(
+                    &self.state.agent_spaces.view_cursor_ring_id,
+                    geometry.shape(ring_rect, 5),
+                    overlay_color([0.16, 0.75, 0.70, 0.92], 1.0),
+                ));
+            }
+        }
+        let mut rendered_any_window = false;
         for id in self.state.stacking.iter().rev() {
             let Some(window) = self
                 .state
@@ -2436,6 +2565,42 @@ impl WaylandServer {
             let Some(geom) = window.geometry().filter(|g| !g.size.is_empty()) else {
                 continue;
             };
+            for (popup, _) in self.state.scene_popups(&window.id.surface) {
+                let Some(popup_loc) = self.state.popup_location(popup.id()) else {
+                    continue;
+                };
+                let Some(popup_geom) = popup.geometry().filter(|g| !g.size.is_empty()) else {
+                    continue;
+                };
+                let popup_dest_logical = Rectangle::new(
+                    layout.content_rect.loc + popup_loc.upscale(layout.fit),
+                    popup_geom.size.to_f64().upscale(layout.fit),
+                );
+                let popup_dest_phys = Rectangle::new(
+                    (popup_dest_logical.loc - geometry.origin.to_f64())
+                        .to_physical(geometry.scale)
+                        .to_i32_round(),
+                    popup_dest_logical
+                        .size
+                        .to_physical(geometry.scale)
+                        .to_i32_round(),
+                );
+                if popup_dest_phys.is_empty() {
+                    continue;
+                }
+                self.push_surface_preview(
+                    renderer,
+                    popup.native.wl_surface(),
+                    popup_geom,
+                    clip_shape,
+                    popup_dest_phys,
+                    geometry.scale,
+                    1.0,
+                    &overlay,
+                    2,
+                    &mut elements,
+                )?;
+            }
             let dest_logical = Rectangle::new(
                 layout.content_rect.loc + loc.to_f64().upscale(layout.fit),
                 geom.size.to_f64().upscale(layout.fit),
@@ -2460,6 +2625,32 @@ impl WaylandServer {
                 2,
                 &mut elements,
             )?;
+            rendered_any_window = true;
+        }
+        if !rendered_any_window
+            && layout.content_rect.size.w >= 140.0
+            && layout.content_rect.size.h >= 44.0
+        {
+            let phys_loc = |loc: Point<f64, Logical>| {
+                (loc - geometry.origin.to_f64()).to_physical(geometry.scale)
+            };
+            let max_w = (layout.content_rect.size.w - 24.0).round() as i32;
+            let mut cache = self.state.agent_spaces.empty_label.borrow_mut();
+            if let Some(label) = cache.render(
+                "No windows",
+                max_w,
+                28,
+                12.0,
+                geometry.scale,
+                [176, 184, 204, 210],
+            ) {
+                let lsz = label.logical_size();
+                let pos = Point::from((
+                    layout.content_rect.loc.x + (layout.content_rect.size.w - f64::from(lsz.w)) * 0.5,
+                    layout.content_rect.loc.y + (layout.content_rect.size.h - f64::from(lsz.h)) * 0.5,
+                ));
+                elements.push(label.element(renderer, phys_loc(pos), 1.0)?);
+            }
         }
 
         if view.chrome || layout.host_window.is_none() {
@@ -2585,16 +2776,25 @@ impl WaylandServer {
         next_delay
     }
 
-    fn agent_space_has_pending_frame_callbacks(&self, space: SpaceId) -> bool {
-        let pending = std::cell::Cell::new(false);
-        let surfaces: Vec<_> = self
+    fn agent_space_surfaces(&self, space: SpaceId) -> Vec<WlSurface> {
+        let mut surfaces = Vec::new();
+        for window in self
             .state
             .windows
             .values()
             .filter(|window| window.mapped && !window.is_minimized() && window.space == space)
-            .map(|window| window.surface().clone())
-            .collect();
-        for root in surfaces {
+        {
+            surfaces.push(window.surface().clone());
+            for (popup, _) in self.state.scene_popups(&window.id.surface) {
+                surfaces.push(popup.native.wl_surface().clone());
+            }
+        }
+        surfaces
+    }
+
+    fn agent_space_has_pending_frame_callbacks(&self, space: SpaceId) -> bool {
+        let pending = std::cell::Cell::new(false);
+        for root in self.agent_space_surfaces(space) {
             with_surface_tree_downward(
                 &root,
                 (),
@@ -2629,14 +2829,7 @@ impl WaylandServer {
     pub fn send_agent_space_frame_callbacks(&mut self, space: SpaceId, time: Duration) -> usize {
         let mut sent = 0;
         let millis = time.as_millis() as u32;
-        let surfaces: Vec<_> = self
-            .state
-            .windows
-            .values()
-            .filter(|window| window.mapped && !window.is_minimized() && window.space == space)
-            .map(|window| window.surface().clone())
-            .collect();
-        for root in surfaces {
+        for root in self.agent_space_surfaces(space) {
             with_surface_tree_downward(
                 &root,
                 (),

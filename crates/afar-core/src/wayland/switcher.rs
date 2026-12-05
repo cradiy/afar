@@ -1169,22 +1169,6 @@ impl WaylandServer {
             -f64::from(geometry.loc.y) + f64::from(window.titlebar_height()),
         ))
         .to_physical(scale);
-        let mut tree = Vec::new();
-        self.append_surface_tree_render_elements(
-            window.surface(),
-            renderer,
-            (offset, scale),
-            opacity,
-            &mut tree,
-            |states, element, _| {
-                let preview = states
-                    .data_map
-                    .get_or_insert_threadsafe(PreviewIds::default);
-                let (id, revision) =
-                    preview.sample(slot_plane, element.current_commit(), overlay.revision);
-                (id, revision, element)
-            },
-        )?;
         if window.titlebar_height() > 0
             && let Some(titlebar) = self.state.window_titlebar_element(
                 renderer,
@@ -1200,6 +1184,113 @@ impl WaylandServer {
         {
             elements.push(SceneElement::Decoration(titlebar));
         }
+        self.append_fitted_surface_preview(
+            renderer,
+            window.surface(),
+            offset,
+            corner,
+            fit,
+            dst_bounds,
+            content_shape,
+            scale,
+            opacity,
+            overlay,
+            slot_plane,
+            elements,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_surface_preview<R: AppearanceRenderer>(
+        &self,
+        renderer: &mut R,
+        surface: &super::WlSurface,
+        geometry: Rectangle<i32, Logical>,
+        content_shape: Shape,
+        bounds: Rectangle<i32, Physical>,
+        scale: Scale<f64>,
+        opacity: f32,
+        overlay: &Overlay<'_, R>,
+        slot_plane: usize,
+        elements: &mut Vec<SceneElement<R>>,
+    ) -> Result<(), R::Error>
+    where
+        R::TextureId: Send + Clone + 'static,
+    {
+        if geometry.size.is_empty() || bounds.is_empty() {
+            return Ok(());
+        }
+        let size = geometry.size.to_f64().to_physical(scale);
+        let fit = (f64::from(bounds.size.w) / size.w).min(f64::from(bounds.size.h) / size.h);
+        if fit <= 0.0 {
+            return Ok(());
+        }
+        let fitted = size.upscale(fit).to_i32_round();
+        if fitted.is_empty() {
+            return Ok(());
+        }
+        let corner = bounds.loc + ((bounds.size - fitted) / 2).to_point();
+        let Some(dst_bounds) =
+            Rectangle::new(corner, fitted).intersection(content_shape.rect.to_i32_round())
+        else {
+            return Ok(());
+        };
+        let offset = Point::<f64, Logical>::from((
+            -f64::from(geometry.loc.x),
+            -f64::from(geometry.loc.y),
+        ))
+        .to_physical(scale);
+        self.append_fitted_surface_preview(
+            renderer,
+            surface,
+            offset,
+            corner,
+            fit,
+            dst_bounds,
+            content_shape,
+            scale,
+            opacity,
+            overlay,
+            slot_plane,
+            elements,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_fitted_surface_preview<R: AppearanceRenderer>(
+        &self,
+        renderer: &mut R,
+        surface: &super::WlSurface,
+        offset: Point<f64, Physical>,
+        corner: Point<i32, Physical>,
+        fit: f64,
+        dst_bounds: Rectangle<i32, Physical>,
+        content_shape: Shape,
+        scale: Scale<f64>,
+        opacity: f32,
+        overlay: &Overlay<'_, R>,
+        slot_plane: usize,
+        elements: &mut Vec<SceneElement<R>>,
+    ) -> Result<(), R::Error>
+    where
+        R::TextureId: Send + Clone + 'static,
+    {
+        let mut tree = Vec::new();
+        self.append_surface_tree_render_elements(
+            surface,
+            renderer,
+            (offset, scale),
+            opacity,
+            &mut tree,
+            |states, element, _| {
+                let preview = states
+                    .data_map
+                    .get_or_insert_threadsafe(PreviewIds::default);
+                let (id, revision) =
+                    preview.sample(slot_plane, element.current_commit(), overlay.revision);
+                (id, revision, element)
+            },
+        )?;
         elements.extend(tree.into_iter().filter_map(|(id, revision, element)| {
             let scaled = RescaleRenderElement::from_element(&element, (0, 0).into(), fit);
             let placed = RelocateRenderElement::from_element(scaled, corner, Relocate::Relative);
