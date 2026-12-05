@@ -100,15 +100,55 @@ impl State {
         Some(target)
     }
 
+    pub(super) fn agent_keyboard_target(
+        &self,
+        space: super::SpaceId,
+        target: &WindowId,
+    ) -> Option<WindowId> {
+        let root = self.window(target)?;
+        if !root.mapped
+            || root.is_minimized()
+            || root.space != space
+            || !root.surface().is_alive()
+        {
+            return None;
+        }
+        let mut current = target.clone();
+        while let Some(dialog) = self.stacking.iter().rev().find_map(|id| {
+            let window = &self.windows[&id.surface];
+            (window.parent.as_ref() == Some(&current)
+                && window.mapped
+                && !window.is_minimized()
+                && window.space == space
+                && window.surface().is_alive()
+                && window.is_modal())
+            .then(|| id.clone())
+        }) {
+            current = dialog;
+        }
+        Some(current)
+    }
+
     pub(super) fn refresh_dialog_focus(&mut self) {
-        let Some(focused) = self.focused_window().cloned() else {
-            return;
-        };
-        if self
-            .keyboard_target(&focused)
-            .is_some_and(|target| target != focused)
+        if let Some(focused) = self.focused_window().cloned()
+            && self
+                .keyboard_target(&focused)
+                .is_some_and(|target| target != focused)
         {
             self.activate_window(&focused);
+        }
+        let agent_updates: Vec<_> = self
+            .agent_spaces
+            .runtimes
+            .iter()
+            .filter_map(|(&space, runtime)| {
+                let focused = runtime.focused_window.as_ref()?;
+                let resolved = self.agent_keyboard_target(space, focused)?;
+                (resolved != *focused).then(|| (space, focused.clone()))
+            })
+            .collect();
+        for (space, focused) in agent_updates {
+            self.set_agent_space_focus(space, Some(&focused), true);
         }
     }
 

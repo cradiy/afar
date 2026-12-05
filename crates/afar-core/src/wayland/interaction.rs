@@ -357,11 +357,19 @@ impl State {
         edge: Option<xdg_toplevel::ResizeEdge>,
     ) {
         log::info!(target: "afar::interaction", "Client operation request surface={:?} serial={serial:?} edge={edge:?}", native.wl_surface().id());
+        let Some(seat_handle) = Seat::<Self>::from_resource(&seat) else {
+            log::warn!(target: "afar::interaction", "Client operation rejected: unknown seat");
+            return;
+        };
+        if let Some(space) = self.agent_spaces.space_for_seat(&seat_handle) {
+            self.begin_agent_interaction(space, native, serial, edge);
+            return;
+        }
         if !self.interaction_allowed(edge) {
             log::warn!(target: "afar::interaction", "Client operation rejected: interaction, drag, popup, lock, seat activity or invalid resize edge");
             return;
         }
-        if Seat::<Self>::from_resource(&seat).as_ref() != Some(&self.seat) {
+        if seat_handle != self.seat {
             log::warn!(target: "afar::interaction", "Client operation rejected: foreign seat");
             return;
         }
@@ -1286,8 +1294,97 @@ impl State {
         }
     }
 
+    pub(super) fn begin_native_resize(
+        &mut self,
+        id: &WindowId,
+        initial: Rectangle<i32, Logical>,
+        edge: xdg_toplevel::ResizeEdge,
+    ) -> bool {
+        let Some(window) = self
+            .windows
+            .get_mut(&id.surface)
+            .filter(|window| window.id == *id)
+        else {
+            return false;
+        };
+        let Some(native) = window.native().cloned() else {
+            return false;
+        };
+        let outer = window.size_constraints().constrain(initial.size);
+        let content = super::Window::content_size_for_outer(outer, window.titlebar_height);
+        native.with_pending_state(|state| {
+            state.states.set(xdg_toplevel::State::Resizing);
+            state.size = Some(content);
+        });
+        let first = native.send_configure();
+        window.resize = Some(Resize {
+            anchor: initial,
+            edges: Edges(edge),
+            first,
+            in_flight: Some(first),
+            final_configure: None,
+        });
+        true
+    }
+
+    pub(super) fn update_native_resize(&mut self, id: &WindowId, size: Size<i32, Logical>) {
+        let Some(window) = self
+            .windows
+            .get_mut(&id.surface)
+            .filter(|window| window.id == *id)
+        else {
+            return;
+        };
+        let outer = window.size_constraints().constrain(size);
+        let content = super::Window::content_size_for_outer(outer, window.titlebar_height);
+        let Some(native) = window.native().cloned() else {
+            return;
+        };
+        native.with_pending_state(|state| state.size = Some(content));
+        if let Some(resize) = window.resize.as_mut()
+            && resize.in_flight.is_none()
+        {
+            resize.in_flight = native.send_pending_configure();
+        }
+    }
+
+    pub(super) fn finish_native_resize(&mut self, id: &WindowId) {
+        let Some(window) = self
+            .windows
+            .get_mut(&id.surface)
+            .filter(|window| window.id == *id)
+        else {
+            return;
+        };
+        let mapped = window.mapped;
+        let Some(native) = window.native().cloned() else {
+            window.resize = None;
+            return;
+        };
+        let Some(resize) = &mut window.resize else {
+            return;
+        };
+        if mapped && native.wl_surface().is_alive() && native.xdg_toplevel().is_alive() {
+            let size = native
+                .with_pending_state(|state| state.size)
+                .map(|size| WindowSizeConstraints::native(&native).constrain_content(size));
+            native.with_pending_state(|state| {
+                state.states.unset(xdg_toplevel::State::Resizing);
+                state.size = size;
+            });
+            resize.final_configure = Some(native.send_configure());
+        } else {
+            window.resize = None;
+        }
+    }
+
     pub(super) fn supersede_interaction(&mut self, id: &WindowId) {
         self.observe_window(id, super::WindowChange::Geometry);
+        if let Some(space) = self.window(id).map(|window| window.space)
+            && self.spaces.is_agent(space)
+        {
+            self.clear_agent_interaction_only(space, id);
+        }
         if self
             .move_drop
             .as_ref()

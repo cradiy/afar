@@ -53,6 +53,9 @@ impl WaylandServer {
         if repeat_changed {
             keyboard.change_repeat_info(rate, delay);
             state.seat.input_method().send_repeat_info(rate, delay);
+            for runtime in state.agent_spaces.runtimes.values() {
+                runtime.keyboard.change_repeat_info(rate, delay);
+            }
             state.keyboard_repeat = (rate, delay);
         }
         true

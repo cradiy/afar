@@ -10,7 +10,7 @@ use smithay::{
 };
 
 use super::{
-    ClientState, InputActivity, Resource, State, WaylandServer, WindowId, WlSurface,
+    ClientState, InputActivity, Resource, SpaceId, State, WaylandServer, WindowId, WlSurface,
     scene::SceneOwner,
 };
 
@@ -19,6 +19,7 @@ const MAX_TOKENS: usize = 128;
 
 struct Grant {
     deadline: Instant,
+    agent_space: Option<SpaceId>,
 }
 
 struct Pending {
@@ -86,6 +87,31 @@ impl WaylandServer {
         }
         Some(self.state.activation.pending.take().unwrap().target)
     }
+
+    /// Takes the latest authorized activation queued for a mapped, placed window
+    /// inside an Agent Space.
+    pub fn take_agent_activation_request(&mut self, space: SpaceId) -> Option<WindowId> {
+        let runtime = self.state.agent_spaces.runtimes.get(&space)?;
+        let (target, deadline) = runtime.pending_activation.clone()?;
+        let window = self.window(&target);
+        if deadline <= Instant::now()
+            || self.session_locked()
+            || window.is_none_or(|w| w.space() != space)
+        {
+            if let Some(runtime) = self.state.agent_spaces.runtimes.get_mut(&space) {
+                runtime.pending_activation = None;
+            }
+            return None;
+        }
+        let window = window.unwrap();
+        if !window.is_mapped() || window.location().is_none() || self.state.agent_window_geometry_busy(&target) {
+            return None;
+        }
+        if let Some(runtime) = self.state.agent_spaces.runtimes.get_mut(&space) {
+            runtime.pending_activation = None;
+        }
+        Some(target)
+    }
 }
 
 impl State {
@@ -134,33 +160,54 @@ impl XdgActivationHandler for State {
     }
 
     fn token_created(&mut self, _: XdgActivationToken, data: XdgActivationTokenData) -> bool {
-        if self.session_lock.active()
-            || self.input_activity != InputActivity::Enabled
-            || self.outputs.is_empty()
-        {
+        if self.session_lock.active() {
             return false;
         }
         let Some((serial, seat)) = &data.serial else {
             return false;
         };
-        if Seat::<Self>::from_resource(seat).as_ref() != Some(&self.seat) {
+        let Some(seat_handle) = Seat::<Self>::from_resource(seat) else {
             return false;
-        }
+        };
         let Some(client) = data.client_id.as_ref() else {
             return false;
         };
-        let focused_input = self.keyboard.current_focus().and_then(|focus| {
-            let focused = focus.client()?;
-            if focused.id() != *client || focused.get_data::<ClientState>().is_none() {
-                return None;
-            }
-            self.input_serials.delivered(*serial, &focus.id())
-        });
-        let Some(delivered) = focused_input
-            .or_else(|| self.layer_activation_input(client, *serial, data.surface.as_ref()))
-        else {
-            return false;
-        };
+        let (delivered, agent_space) =
+            if let Some(space) = self.agent_spaces.space_for_seat(&seat_handle) {
+                let Some(runtime) = self.agent_spaces.runtimes.get(&space) else {
+                    return false;
+                };
+                let Some(delivered) = runtime.keyboard.current_focus().and_then(|focus| {
+                    let focused = focus.client()?;
+                    if focused.id() != *client || ClientState::space(&focused) != Some(space) {
+                        return None;
+                    }
+                    runtime.input_serials.delivered(*serial, &focus.id())
+                }) else {
+                    return false;
+                };
+                (delivered, Some(space))
+            } else {
+                if self.input_activity != InputActivity::Enabled
+                    || self.outputs.is_empty()
+                    || seat_handle != self.seat
+                {
+                    return false;
+                }
+                let focused_input = self.keyboard.current_focus().and_then(|focus| {
+                    let focused = focus.client()?;
+                    if focused.id() != *client || focused.get_data::<ClientState>().is_none() {
+                        return None;
+                    }
+                    self.input_serials.delivered(*serial, &focus.id())
+                });
+                let Some(delivered) = focused_input
+                    .or_else(|| self.layer_activation_input(client, *serial, data.surface.as_ref()))
+                else {
+                    return false;
+                };
+                (delivered, None)
+            };
         let deadline = delivered + INPUT_LIFETIME;
         let now = Instant::now();
         if deadline <= now {
@@ -176,7 +223,10 @@ impl XdgActivationHandler for State {
         if self.activation.state.tokens().count() >= MAX_TOKENS {
             return false;
         }
-        data.user_data.insert_if_missing(|| Grant { deadline });
+        data.user_data.insert_if_missing(|| Grant {
+            deadline,
+            agent_space,
+        });
         true
     }
 
@@ -191,16 +241,34 @@ impl XdgActivationHandler for State {
             .user_data
             .get::<Grant>()
             .expect("accepted tokens carry input authority");
-        if grant.deadline <= Instant::now()
-            || self.input_activity != InputActivity::Enabled
-            || self.outputs.is_empty()
-        {
+        if grant.deadline <= Instant::now() || self.session_lock.active() {
+            return;
+        }
+        if let Some(space) = grant.agent_space {
+            let Some(window) = self
+                .windows
+                .get(&surface.id())
+                .filter(|window| window.native().is_some() && window.space == space)
+            else {
+                return;
+            };
+            let target = window.id().clone();
+            let ready = window.mapped && window.location.is_some();
+            if ready {
+                self.set_agent_space_focus(space, Some(&target), true);
+            } else if let Some(runtime) = self.agent_spaces.runtimes.get_mut(&space) {
+                runtime.pending_activation = Some((target, grant.deadline));
+                self.placement_update = true;
+            }
+            return;
+        }
+        if self.input_activity != InputActivity::Enabled || self.outputs.is_empty() {
             return;
         }
         let Some(window) = self
             .windows
             .get(&surface.id())
-            .filter(|window| window.native().is_some())
+            .filter(|window| window.native().is_some() && !self.spaces.is_agent(window.space))
         else {
             return;
         };

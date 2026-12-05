@@ -2535,3 +2535,364 @@ fn agent_view_takeover_scroll_routes_without_prior_motion_and_empty_space_render
         "takeover scroll must reach agent surface: {events:?}"
     );
 }
+
+#[test]
+fn agent_space_ssd_titlebar_renders_focus_and_handles_buttons_double_click_and_drag() {
+    use crate::wayland::{AgentScreenshotClip, TitlebarRule, WindowMode};
+
+    let mut server = setup_server();
+    server.set_client_window_decorations(true);
+    server.set_titlebar_overrides(vec![TitlebarRule {
+        app_id: None,
+        title: None,
+        enabled: true,
+    }]);
+    let agent = server.create_agent_space_with_output("agent-ssd", (320, 240).into(), 1.0);
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("agent-ssd.sock");
+    server.bind_agent_space_socket(agent, sock.clone()).unwrap();
+
+    let mut desktop = TestClient::connect(&mut server);
+    let desktop_win = Native::new(&desktop);
+    let desktop_buf = solid(&desktop, (60, 40), 0xff224466);
+    desktop_win.map(&mut desktop, &mut server, &desktop_buf);
+    let desktop_id = desktop_win.id(&server, &desktop);
+    assert!(server.place_window(&desktop_id, (0, 0).into()));
+    assert!(server.set_keyboard_focus(Some(&desktop_id)));
+
+    let mut client = connect_agent_socket(&mut server, &sock);
+    let w1 = Native::new(&client);
+    let buf1 = solid(&client, (180, 66), 0xff225588);
+    w1.map(&mut client, &mut server, &buf1);
+    let w1_id = w1.id(&server, &client);
+    assert!(server.place_window(&w1_id, (10, 10).into()));
+
+    let w2 = Native::new(&client);
+    let buf2 = solid(&client, (180, 66), 0xff448822);
+    w2.map(&mut client, &mut server, &buf2);
+    let w2_id = w2.id(&server, &client);
+    assert!(server.place_window(&w2_id, (10, 120).into()));
+
+    assert!(server.agent_space_focus_window(agent, Some(&w1_id)));
+    assert_eq!(server.window(&w1_id).unwrap().titlebar_height(), 34);
+    assert_eq!(server.window(&w2_id).unwrap().titlebar_height(), 34);
+
+    // 1. Focused window renders brighter SSD titlebar than unfocused window in offscreen capture.
+    let shot = dir.path().join("ssd-focus.png");
+    server
+        .capture_agent_space_png(agent, &shot, false, &AgentScreenshotClip::Full)
+        .unwrap();
+    let decoder = png::Decoder::new(std::io::BufReader::new(File::open(&shot).unwrap()));
+    let mut reader = decoder.read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    reader.next_frame(&mut pixels).unwrap();
+    let rgba = pixels.as_chunks::<4>().0;
+    let focused_px = rgba[27 * 320 + 60];
+    let unfocused_px = rgba[137 * 320 + 60];
+    assert!(
+        focused_px[0] > unfocused_px[0] && focused_px[2] > unfocused_px[2],
+        "focused titlebar ({focused_px:?}) must render brighter than unfocused ({unfocused_px:?})"
+    );
+
+    // 2. Drag blank titlebar of w1 (at x=60, y=27 -> +30, +20).
+    let before_loc = server.window(&w1_id).unwrap().location().unwrap();
+    assert!(server.agent_space_pointer_drag(
+        agent,
+        (60.0, 27.0).into(),
+        (90.0, 47.0).into(),
+        0x110,
+        4,
+        InputTime::from_millis(10),
+    ));
+    let moved_loc = server.window(&w1_id).unwrap().location().unwrap();
+    assert_eq!(moved_loc, before_loc + smithay::utils::Point::from((30, 20)));
+
+    // 3. Click Maximize button on moved w1 (left=40, width=180, right=220; close [184..212], max [152..180], y=27+20=47).
+    w1.events.lock().unwrap().states.clear();
+    assert!(server.agent_space_pointer_motion(agent, (166.0, 47.0).into(), InputTime::from_millis(20)));
+    assert!(server.agent_space_pointer_button(agent, 0x110, ButtonState::Pressed, InputTime::from_millis(21)));
+    assert!(server.agent_space_pointer_button(agent, 0x110, ButtonState::Released, InputTime::from_millis(22)));
+    client.sync(&mut server);
+    let max_states = w1.events.lock().unwrap().states.last().unwrap().clone();
+    assert!(
+        max_states
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|bytes| u32::from_ne_bytes(*bytes) == xdg_toplevel::State::Maximized as u32),
+        "maximize button click must configure Maximized state"
+    );
+    let max_serial = *w1.events.lock().unwrap().serials.last().unwrap();
+    let max_buf = solid(&client, (320, 206), 0xff225588);
+    w1.xdg.ack_configure(max_serial);
+    max_buf.attach(&w1.surface);
+    w1.surface.commit();
+    client.sync(&mut server);
+    assert_eq!(server.window(&w1_id).unwrap().mode(), WindowMode::Maximized);
+
+    // 4. Double-click blank titlebar toggles back to Normal.
+    w1.events.lock().unwrap().states.clear();
+    for (i, t) in [(0, 30), (1, 40)] {
+        let _ = i;
+        assert!(server.agent_space_pointer_motion(agent, (80.0, 17.0).into(), InputTime::from_millis(t)));
+        assert!(server.agent_space_pointer_button(agent, 0x110, ButtonState::Pressed, InputTime::from_millis(t + 1)));
+        assert!(server.agent_space_pointer_button(agent, 0x110, ButtonState::Released, InputTime::from_millis(t + 2)));
+    }
+    client.sync(&mut server);
+    let norm_states = w1.events.lock().unwrap().states.last().unwrap().clone();
+    assert!(
+        !norm_states
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|bytes| u32::from_ne_bytes(*bytes) == xdg_toplevel::State::Maximized as u32),
+        "double-clicking blank titlebar must restore Normal mode"
+    );
+    let norm_serial = *w1.events.lock().unwrap().serials.last().unwrap();
+    w1.xdg.ack_configure(norm_serial);
+    buf1.attach(&w1.surface);
+    w1.surface.commit();
+    client.sync(&mut server);
+    assert_eq!(server.window(&w1_id).unwrap().mode(), WindowMode::Normal);
+    assert_eq!(server.window(&w1_id).unwrap().location(), Some(moved_loc));
+
+    // 5. Click Close button on w1 sends xdg_toplevel.close and keeps desktop focus untouched.
+    let close_x = f64::from(moved_loc.x) + 180.0 - 22.0;
+    let close_y = f64::from(moved_loc.y) + 17.0;
+    assert!(server.agent_space_pointer_motion(agent, (close_x, close_y).into(), InputTime::from_millis(60)));
+    assert!(server.agent_space_pointer_button(agent, 0x110, ButtonState::Pressed, InputTime::from_millis(61)));
+    assert!(server.agent_space_pointer_button(agent, 0x110, ButtonState::Released, InputTime::from_millis(62)));
+    client.sync(&mut server);
+    assert_eq!(w1.events.lock().unwrap().closes, 1);
+    assert_eq!(server.keyboard_focus(), Some(&desktop_id));
+}
+
+#[test]
+fn agent_space_client_initiated_move_and_resize_work_on_agent_seat() {
+    let mut server = setup_server();
+    let agent = server.create_agent_space_with_output("agent-interact", (240, 200).into(), 1.0);
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("agent-interact.sock");
+    server.bind_agent_space_socket(agent, sock.clone()).unwrap();
+
+    let mut client = connect_agent_socket(&mut server, &sock);
+    let (_, ptr_events) = pointer::bind(&mut client, &mut server);
+    let win = Native::new(&client);
+    let buf = solid(&client, (80, 60), 0xff3366aa);
+    win.map(&mut client, &mut server, &buf);
+    let id = win.id(&server, &client);
+    assert!(server.place_window(&id, (20, 20).into()));
+    client.sync(&mut server);
+
+    // 1. Client-initiated xdg_toplevel.move on agent seat.
+    assert!(server.agent_space_pointer_motion(agent, (40.0, 40.0).into(), InputTime::from_millis(10)));
+    assert!(server.agent_space_pointer_button(agent, 0x110, ButtonState::Pressed, InputTime::from_millis(11)));
+    client.sync(&mut server);
+    let press_serial = pointer::take(&ptr_events)
+        .into_iter()
+        .rev()
+        .find_map(|event| match event {
+            pointer::Event::Button(0x110, wl_pointer::ButtonState::Pressed, serial) => Some(serial),
+            _ => None,
+        })
+        .unwrap();
+    win.top._move(client.probe.seat.as_ref().unwrap(), press_serial);
+    client.sync(&mut server);
+    assert!(server.agent_space_pointer_motion(agent, (70.0, 65.0).into(), InputTime::from_millis(15)));
+    assert_eq!(server.window(&id).unwrap().location(), Some((50, 45).into()));
+    assert!(server.agent_space_pointer_button(agent, 0x110, ButtonState::Released, InputTime::from_millis(16)));
+    client.sync(&mut server);
+
+    // 2. Client-initiated xdg_toplevel.resize on agent seat.
+    win.events.lock().unwrap().sizes.clear();
+    win.events.lock().unwrap().states.clear();
+    assert!(server.agent_space_pointer_motion(agent, (125.0, 100.0).into(), InputTime::from_millis(20)));
+    assert!(server.agent_space_pointer_button(agent, 0x110, ButtonState::Pressed, InputTime::from_millis(21)));
+    client.sync(&mut server);
+    let resize_serial = pointer::take(&ptr_events)
+        .into_iter()
+        .rev()
+        .find_map(|event| match event {
+            pointer::Event::Button(0x110, wl_pointer::ButtonState::Pressed, serial) => Some(serial),
+            _ => None,
+        })
+        .unwrap();
+    win.top.resize(
+        client.probe.seat.as_ref().unwrap(),
+        resize_serial,
+        wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge::BottomRight,
+    );
+    client.sync(&mut server);
+    let initial_resize_serial = *win.events.lock().unwrap().serials.last().unwrap();
+    win.xdg.ack_configure(initial_resize_serial);
+    client.sync(&mut server);
+    assert!(server.agent_space_pointer_motion(agent, (155.0, 120.0).into(), InputTime::from_millis(25)));
+    client.sync(&mut server);
+    {
+        let events = win.events.lock().unwrap();
+        let last_size = *events.sizes.last().unwrap();
+        assert_eq!(last_size, (110, 80));
+        let last_states = events.states.last().unwrap();
+        assert!(
+            last_states
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|bytes| u32::from_ne_bytes(*bytes) == xdg_toplevel::State::Resizing as u32)
+        );
+    }
+    let resized_serial = *win.events.lock().unwrap().serials.last().unwrap();
+    let larger_buf = solid(&client, (110, 80), 0xff3366aa);
+    win.xdg.ack_configure(resized_serial);
+    larger_buf.attach(&win.surface);
+    win.surface.commit();
+    client.sync(&mut server);
+
+    win.events.lock().unwrap().states.clear();
+    assert!(server.agent_space_pointer_button(agent, 0x110, ButtonState::Released, InputTime::from_millis(30)));
+    client.sync(&mut server);
+    let final_states = win.events.lock().unwrap().states.last().unwrap().clone();
+    assert!(
+        !final_states
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|bytes| u32::from_ne_bytes(*bytes) == xdg_toplevel::State::Resizing as u32)
+    );
+    let final_serial = *win.events.lock().unwrap().serials.last().unwrap();
+    win.xdg.ack_configure(final_serial);
+    larger_buf.attach(&win.surface);
+    win.surface.commit();
+    client.sync(&mut server);
+    assert!(!server.window(&id).unwrap().is_resizing());
+}
+
+#[test]
+fn agent_space_modal_focus_minimize_fallback_and_xdg_activation_stay_isolated() {
+    use wayland_protocols::xdg::activation::v1::client::{
+        xdg_activation_token_v1, xdg_activation_v1,
+    };
+
+    let mut server = setup_server();
+    let agent = server.create_agent_space_with_output("agent-modal", (240, 180).into(), 1.0);
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("agent-modal.sock");
+    server.bind_agent_space_socket(agent, sock.clone()).unwrap();
+
+    // Desktop window and desktop xdg_activation manager for cross-space isolation checks.
+    let mut desktop = TestClient::connect(&mut server);
+    let desktop_act = Arc::new(Mutex::new(None::<xdg_activation_v1::XdgActivationV1>));
+    desktop
+        .connection
+        .display()
+        .get_registry(&desktop.queue.handle(), desktop_act.clone());
+    desktop.sync(&mut server);
+    let desktop_act = desktop_act.lock().unwrap().take().unwrap();
+    let desktop_win = Native::new(&desktop);
+    let d_buf = solid(&desktop, (50, 50), 0xff444444);
+    desktop_win.map(&mut desktop, &mut server, &d_buf);
+    let desktop_id = desktop_win.id(&server, &desktop);
+    assert!(server.place_window(&desktop_id, (0, 0).into()));
+    assert!(server.set_keyboard_focus(Some(&desktop_id)));
+
+    // Agent client with activation manager, parent A, modal child B, and second top-level C.
+    let mut client = connect_agent_socket(&mut server, &sock);
+    let (_, agent_keys) = keyboard::bind(&mut client, &mut server);
+    let agent_act = Arc::new(Mutex::new(None::<xdg_activation_v1::XdgActivationV1>));
+    client
+        .connection
+        .display()
+        .get_registry(&client.queue.handle(), agent_act.clone());
+    client.sync(&mut server);
+    let agent_act = agent_act.lock().unwrap().take().unwrap();
+
+    let win_a = Native::new(&client);
+    let buf_a = solid(&client, (80, 60), 0xffaa0000);
+    win_a.map(&mut client, &mut server, &buf_a);
+    let id_a = win_a.id(&server, &client);
+    assert!(server.place_window(&id_a, (10, 10).into()));
+
+    let win_b = Native::new(&client);
+    let buf_b = solid(&client, (40, 30), 0xff00aa00);
+    win_b.map(&mut client, &mut server, &buf_b);
+    let id_b = win_b.id(&server, &client);
+    assert!(server.place_window(&id_b, (30, 25).into()));
+    win_b.top.set_parent(Some(&win_a.top));
+    let dialog_b = client
+        .probe
+        .dialogs
+        .as_ref()
+        .unwrap()
+        .get_xdg_dialog(&win_b.top, &client.queue.handle(), ());
+    dialog_b.set_modal();
+    client.sync(&mut server);
+
+    // 1. Focusing parent A redirects to modal child B; clicking exposed region of A keeps focus on B.
+    assert!(server.agent_space_focus_window(agent, Some(&id_a)));
+    assert_eq!(server.agent_space_keyboard_focus(agent), Some(&id_b));
+    assert!(server.agent_space_pointer_motion(agent, (12.0, 12.0).into(), InputTime::from_millis(10)));
+    assert!(server.agent_space_pointer_button(agent, 0x110, ButtonState::Pressed, InputTime::from_millis(11)));
+    assert!(server.agent_space_pointer_button(agent, 0x110, ButtonState::Released, InputTime::from_millis(12)));
+    assert_eq!(server.agent_space_keyboard_focus(agent), Some(&id_b));
+
+    // 2. Minimizing modal child B falls back focus to parent A cleanly.
+    assert!(server.set_window_minimized(&id_b, true));
+    assert_eq!(server.agent_space_keyboard_focus(agent), Some(&id_a));
+
+    // 3. xdg_activation_v1 with a valid input serial on agent seat activates C within Agent Space,
+    //    and never leaks onto desktop windows.
+    let win_c = Native::new(&client);
+    let buf_c = solid(&client, (60, 50), 0xff0000aa);
+    win_c.map(&mut client, &mut server, &buf_c);
+    let id_c = win_c.id(&server, &client);
+    assert!(server.place_window(&id_c, (120, 60).into()));
+
+    assert!(server.agent_space_focus_window(agent, Some(&id_a)));
+    assert!(server.agent_space_keyboard_key(
+        agent,
+        Keycode::new(30 + 8),
+        KeyState::Pressed,
+        InputTime::from_millis(20),
+    ));
+    assert!(server.agent_space_keyboard_key(
+        agent,
+        Keycode::new(30 + 8),
+        KeyState::Released,
+        InputTime::from_millis(21),
+    ));
+    client.sync(&mut server);
+    let input_serial = keyboard::take(&agent_keys)
+        .into_iter()
+        .rev()
+        .find_map(|event| match event {
+            keyboard::Event::Key(_, _, serial, _) => Some(serial),
+            _ => None,
+        })
+        .unwrap();
+
+    let token_slot = Arc::new(Mutex::new(None::<String>));
+    let token_obj: xdg_activation_token_v1::XdgActivationTokenV1 =
+        agent_act.get_activation_token(&client.queue.handle(), token_slot.clone());
+    token_obj.set_serial(input_serial, client.probe.seat.as_ref().unwrap());
+    token_obj.set_surface(&win_a.surface);
+    token_obj.commit();
+    client.sync(&mut server);
+    let token_str = token_slot.lock().unwrap().take().unwrap();
+    agent_act.activate(token_str, &win_c.surface);
+    client.sync(&mut server);
+    assert_eq!(server.agent_space_keyboard_focus(agent), Some(&id_c));
+
+    // Trying to use an agent token string (or desktop manager with desktop window) stays isolated.
+    let bad_token_slot = Arc::new(Mutex::new(None::<String>));
+    let bad_obj: xdg_activation_token_v1::XdgActivationTokenV1 =
+        agent_act.get_activation_token(&client.queue.handle(), bad_token_slot.clone());
+    bad_obj.set_serial(input_serial, client.probe.seat.as_ref().unwrap());
+    bad_obj.set_surface(&win_a.surface);
+    bad_obj.commit();
+    client.sync(&mut server);
+    let bad_token_str = bad_token_slot.lock().unwrap().take().unwrap();
+    desktop_act.activate(bad_token_str, &desktop_win.surface);
+    desktop.sync(&mut server);
+    assert!(server.take_activation_request().is_none());
+    assert_eq!(server.keyboard_focus(), Some(&desktop_id));
+}

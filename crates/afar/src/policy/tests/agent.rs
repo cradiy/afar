@@ -1257,3 +1257,156 @@ fn agent_control_click_count_drag_and_cropped_screenshots_validate_and_apply() {
 
     drop((top, xdg, surface, buf, file));
 }
+
+#[test]
+fn agent_space_child_window_centers_over_parent_and_takes_focus() {
+    let dir = tempfile::tempdir().unwrap();
+    let reload =
+        ReloadSource::new(FileSelection::resolve(Some(dir.path().join("config.kdl"))).unwrap())
+            .unwrap();
+    let mut server = WaylandServer::new().unwrap();
+    let mut observations = Observations::new(&mut server, Publisher::new().unwrap());
+    observations.set_agent_socket_dir(dir.path().to_path_buf());
+    let mut policy = DesktopPolicy::new(&mut server, floating_settings()).unwrap();
+    output(&mut server, (640, 480), 1.0);
+
+    let created = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.create",
+        json!({"name": "child-center", "width": 400, "height": 300}),
+    )
+    .unwrap();
+    let space_handle = created["id"].as_str().unwrap().to_owned();
+    let sock = created["socket"].as_str().unwrap();
+
+    let stream = UnixStream::connect(sock).unwrap();
+    server.dispatch().unwrap();
+    let conn = Connection::from_socket(stream).unwrap();
+    let mut queue: EventQueue<AgentClientProbe> = conn.new_event_queue();
+    let mut probe = AgentClientProbe::default();
+    conn.display().get_registry(&queue.handle(), ());
+    pump_agent_client(&conn, &mut queue, &mut probe, &mut server);
+
+    let map_toplevel = |conn: &Connection,
+                        queue: &mut EventQueue<AgentClientProbe>,
+                        probe: &mut AgentClientProbe,
+                        server: &mut WaylandServer,
+                        width: i32,
+                        height: i32,
+                        color: u32,
+                        parent: Option<&xdg_toplevel::XdgToplevel>| {
+        let surface = probe
+            .compositor
+            .as_ref()
+            .unwrap()
+            .create_surface(&queue.handle(), ());
+        let xdg = probe
+            .shell
+            .as_ref()
+            .unwrap()
+            .get_xdg_surface(&surface, &queue.handle(), ());
+        let top = xdg.get_toplevel(&queue.handle(), ());
+        if let Some(parent) = parent {
+            top.set_parent(Some(parent));
+        }
+        surface.commit();
+        pump_agent_client(conn, queue, probe, server);
+        let serial = *probe.serials.last().unwrap();
+        xdg.ack_configure(serial);
+
+        let byte_len = (width * height * 4) as u64;
+        let file = File::from(
+            rustix::fs::memfd_create(c"agent-child-buf", rustix::fs::MemfdFlags::CLOEXEC).unwrap(),
+        );
+        file.set_len(byte_len).unwrap();
+        let pixels_raw: Vec<u8> = std::iter::repeat_n(color, (width * height) as usize)
+            .flat_map(u32::to_ne_bytes)
+            .collect();
+        file.write_all_at(&pixels_raw, 0).unwrap();
+        let pool = probe
+            .shm
+            .as_ref()
+            .unwrap()
+            .create_pool(file.as_fd(), byte_len as i32, &queue.handle(), ());
+        let buf = pool.create_buffer(
+            0,
+            width,
+            height,
+            width * 4,
+            wayland_client::protocol::wl_shm::Format::Xrgb8888,
+            &queue.handle(),
+            (),
+        );
+        pool.destroy();
+        surface.attach(Some(&buf), 0, 0);
+        surface.damage_buffer(0, 0, width, height);
+        surface.commit();
+        pump_agent_client(conn, queue, probe, server);
+        (surface, xdg, top, buf, file)
+    };
+
+    let (p_surf, p_xdg, p_top, p_buf, p_file) =
+        map_toplevel(&conn, &mut queue, &mut probe, &mut server, 200, 160, 0xff204080, None);
+    policy.reconcile_windows(&mut server, true);
+
+    let before = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.state",
+        json!({"space": space_handle}),
+    )
+    .unwrap();
+    let parent_handle = before["windows"][0]["id"].as_str().unwrap().to_owned();
+    call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.window",
+        json!({"space": space_handle, "window": parent_handle, "action": "move", "x": 80, "y": 50}),
+    )
+    .unwrap();
+
+    let (c_surf, c_xdg, c_top, c_buf, c_file) = map_toplevel(
+        &conn,
+        &mut queue,
+        &mut probe,
+        &mut server,
+        80,
+        40,
+        0xffaa3333,
+        Some(&p_top),
+    );
+    policy.reconcile_windows(&mut server, true);
+
+    let after = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.state",
+        json!({"space": space_handle}),
+    )
+    .unwrap();
+    let child_win = after["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["parent"] == parent_handle)
+        .unwrap();
+    // Parent at (80, 50) size 200x160 -> child 80x40 centers at (80 + 60, 50 + 60) = (140, 110).
+    assert_eq!(child_win["geometry"]["x"], 140);
+    assert_eq!(child_win["geometry"]["y"], 110);
+    assert_eq!(after["focused_window"], child_win["id"]);
+
+    drop((c_top, c_xdg, c_surf, c_buf, c_file, p_top, p_xdg, p_surf, p_buf, p_file));
+}

@@ -136,6 +136,10 @@ impl State {
                 self.activation.forget_target(id);
                 self.supersede_interaction(id);
                 self.dismiss_root_popups(&id.surface);
+                let space = self.windows[&id.surface].space;
+                if self.spaces.is_agent(space) {
+                    self.clear_agent_window_interaction_state(space, id);
+                }
             }
         }
         if self.has_stacking_priority() {
@@ -147,6 +151,21 @@ impl State {
         {
             self.cancel_keyboard();
             self.restore_parent_focus(replacement);
+        }
+        let agent_minimized_focus: Vec<_> = self
+            .agent_spaces
+            .runtimes
+            .iter()
+            .filter_map(|(&space, runtime)| {
+                let focused = runtime.focused_window.as_ref()?;
+                self.window(focused)
+                    .is_some_and(Window::is_minimized)
+                    .then(|| (space, focused.clone()))
+            })
+            .collect();
+        for (space, minimized_id) in agent_minimized_focus {
+            let fallback = self.agent_focus_fallback(space, &minimized_id);
+            self.set_agent_space_focus(space, fallback.as_ref(), false);
         }
         self.refresh_input_popup();
         self.refresh_pointer(InputTime::now());

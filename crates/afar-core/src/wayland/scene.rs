@@ -1647,11 +1647,12 @@ impl State {
                 &mut visit,
             )?;
             if let Some(buffer) = &window.mode.backdrop
-                && let Some(output) = self.window_output(window)
+                && let Some(output_config) = self
+                    .window_output(window)
+                    .map(|output| output.configuration)
+                    .or_else(|| self.agent_spaces.configuration(window.space))
             {
-                let area = window
-                    .fullscreen_area(output.configuration.bounds())
-                    .unwrap();
+                let area = window.fullscreen_area(output_config.bounds()).unwrap();
                 let alpha = window.visual.opening.as_ref().map_or(1.0, |opening| {
                     (1.0 - opening.fade.rendered as f32).clamp(0.0, 1.0)
                 });
@@ -1659,8 +1660,8 @@ impl State {
                     buffer,
                     area,
                     alpha,
-                    occludes_output: alpha >= 1.0 && area.contains_rect(output.configuration.bounds()),
-                    fullscreen_boundary: area.overlaps(output.configuration.bounds()),
+                    occludes_output: alpha >= 1.0 && area.contains_rect(output_config.bounds()),
+                    fullscreen_boundary: area.overlaps(output_config.bounds()),
                     input: true,
                 })?;
             }

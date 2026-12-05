@@ -30,14 +30,15 @@ use smithay::{
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel, WeakOutput},
     reexports::{
         calloop::{EventLoop, Interest, Mode as PollMode, PostAction, RegistrationToken, generic::Generic},
+        wayland_protocols::xdg::shell::server::xdg_toplevel,
         wayland_server::{
             BindError, Client, DisplayHandle, ListeningSocket, Resource,
             backend::{ClientId, DisconnectReason},
         },
     },
-    utils::{Logical, Physical, Point, Rectangle, SERIAL_COUNTER, Size, Transform},
+    utils::{Logical, Physical, Point, Rectangle, SERIAL_COUNTER, Serial, Size, Transform},
     wayland::{
-        compositor::{SurfaceAttributes, TraversalAction, with_surface_tree_downward},
+        compositor::{SurfaceAttributes, TraversalAction, get_parent, with_surface_tree_downward},
         output::OutputGlobal,
         selection::{
             data_device::{
@@ -47,6 +48,7 @@ use smithay::{
             },
             primary_selection::set_primary_focus,
         },
+        shell::xdg::ToplevelSurface,
         text_input::TextInputSeat,
     },
 };
@@ -55,13 +57,14 @@ use crate::composition::{OutputCompositor, OutputGeometry};
 
 use super::{
     ClientState, OperationError, OutputConfiguration, SpaceId, State, WaylandServer, WindowId,
-    WlSurface,
-    appearance::AppearanceRenderer,
+    WindowMode, WindowModeAction, WlSurface,
+    appearance::{AppearanceRenderer, Ring, RingElement},
     data_device::SelectionPayload,
     input_activity::InputSerials,
     overlay::{CARD, CARD_HOVER, OUTLINE, Overlay, OverlayGeometry, PANEL, color as overlay_color},
     scene::{SceneElement, SceneHit, WindowHit},
     text::LabelCache,
+    titlebar::{TitlebarButtonKind, TitlebarPart, hit_test as titlebar_hit_test},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +199,67 @@ pub enum AgentClipboardRead {
     },
 }
 
+const TITLEBAR_DRAG_THRESHOLD: f64 = 4.0;
+const TITLEBAR_DOUBLE_CLICK_MICROS: u64 = 400_000;
+const TITLEBAR_DOUBLE_CLICK_DIST: f64 = 6.0;
+
+#[derive(Debug, Clone)]
+pub(super) enum AgentTitlebarPress {
+    Button {
+        window: WindowId,
+        button: u32,
+        kind: TitlebarButtonKind,
+        inside: bool,
+    },
+    DragPending {
+        window: WindowId,
+        button: u32,
+        start: Point<f64, Logical>,
+    },
+    Suppressed {
+        button: u32,
+    },
+}
+
+impl AgentTitlebarPress {
+    fn button(&self) -> u32 {
+        match *self {
+            Self::Button { button, .. }
+            | Self::DragPending { button, .. }
+            | Self::Suppressed { button } => button,
+        }
+    }
+
+    pub(super) fn pressed_button_for(&self, id: &WindowId) -> Option<TitlebarButtonKind> {
+        match self {
+            Self::Button {
+                window,
+                kind,
+                inside: true,
+                ..
+            } if window == id => Some(*kind),
+            _ => None,
+        }
+    }
+
+    fn matches_window(&self, id: &WindowId) -> bool {
+        match self {
+            Self::Button { window, .. } | Self::DragPending { window, .. } => window == id,
+            Self::Suppressed { .. } => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct AgentWindowInteraction {
+    pub(super) window: WindowId,
+    pub(super) button: u32,
+    pub(super) start: Point<f64, Logical>,
+    pub(super) initial: Rectangle<i32, Logical>,
+    pub(super) edges: Option<xdg_toplevel::ResizeEdge>,
+    pub(super) restoring_maximized: bool,
+}
+
 pub(super) struct AgentRuntime {
     pub(super) space: SpaceId,
     pub(super) output: Output,
@@ -206,6 +270,11 @@ pub(super) struct AgentRuntime {
     pub(super) keyboard: KeyboardHandle<State>,
     pub(super) focused_window: Option<WindowId>,
     pub(super) popup_grab: Option<super::popup::PopupGrab>,
+    pub(super) hovered_titlebar: Option<(WindowId, TitlebarPart)>,
+    pub(super) titlebar_press: Option<AgentTitlebarPress>,
+    pub(super) last_titlebar_click: Option<(WindowId, InputTime, Point<f64, Logical>)>,
+    pub(super) interaction: Option<AgentWindowInteraction>,
+    pub(super) pending_activation: Option<(WindowId, Instant)>,
     pub(super) input_serials: InputSerials,
     clients: Vec<ClientId>,
     socket_token: Option<RegistrationToken>,
@@ -232,6 +301,8 @@ pub(super) struct AgentSpaces {
     preview_bg_id: Id,
     preview_border_id: Id,
     view_backdrop_id: Id,
+    view_fullscreen_bg_id: Id,
+    view_focus_ring_id: Id,
     view_header_id: Id,
     view_mode_btn_id: Id,
     view_close_btn_id: Id,
@@ -257,6 +328,8 @@ impl AgentSpaces {
             preview_bg_id: Id::new(),
             preview_border_id: Id::new(),
             view_backdrop_id: Id::new(),
+            view_fullscreen_bg_id: Id::new(),
+            view_focus_ring_id: Id::new(),
             view_header_id: Id::new(),
             view_mode_btn_id: Id::new(),
             view_close_btn_id: Id::new(),
@@ -306,6 +379,13 @@ impl AgentSpaces {
 
     pub(super) fn contains(&self, space: SpaceId) -> bool {
         self.runtimes.contains_key(&space)
+    }
+
+    pub(super) fn space_for_seat(&self, seat: &Seat<State>) -> Option<SpaceId> {
+        self.runtimes
+            .values()
+            .find(|runtime| &runtime.seat == seat)
+            .map(|runtime| runtime.space)
     }
 
     pub(super) fn output(&self, space: SpaceId) -> Option<Output> {
@@ -412,6 +492,11 @@ impl AgentSpaces {
                 keyboard,
                 focused_window: None,
                 popup_grab: None,
+                hovered_titlebar: None,
+                titlebar_press: None,
+                last_titlebar_click: None,
+                interaction: None,
+                pending_activation: None,
                 input_serials: InputSerials::default(),
                 clients: Vec::new(),
                 socket_token: None,
@@ -472,20 +557,333 @@ impl State {
             || runtime.input_serials.delivered(serial, &focus.id()).is_some()
     }
 
-    fn agent_surface_under(
-        &self,
-        space: SpaceId,
-        point: Point<f64, Logical>,
-    ) -> Option<super::scene::SurfaceHit> {
+    fn agent_scene_hit(&self, space: SpaceId, point: Point<f64, Logical>) -> Option<SceneHit> {
         let runtime = self.agent_spaces.runtimes.get(&space)?;
         let identity = runtime.output.downgrade();
         let hit = self.visit_windows_in_space(space, Some(&identity), |node| {
             self.hit_test_tree(node, point, None, false, &mut None)
         });
-        match hit.break_value().flatten()? {
+        hit.break_value().flatten()
+    }
+
+    fn agent_surface_under(
+        &self,
+        space: SpaceId,
+        point: Point<f64, Logical>,
+    ) -> Option<super::scene::SurfaceHit> {
+        match self.agent_scene_hit(space, point)? {
             SceneHit::Surface(hit) => Some(hit),
             SceneHit::Tab(_) | SceneHit::Titlebar { .. } => None,
         }
+    }
+
+    fn clear_agent_titlebar_fields(runtime: &mut AgentRuntime, id: &WindowId) {
+        if runtime
+            .hovered_titlebar
+            .as_ref()
+            .is_some_and(|(win, _)| win == id)
+        {
+            runtime.hovered_titlebar = None;
+        }
+        if runtime
+            .titlebar_press
+            .as_ref()
+            .is_some_and(|press| press.matches_window(id))
+        {
+            runtime.titlebar_press = None;
+        }
+        if runtime
+            .last_titlebar_click
+            .as_ref()
+            .is_some_and(|(win, _, _)| win == id)
+        {
+            runtime.last_titlebar_click = None;
+        }
+        if runtime
+            .pending_activation
+            .as_ref()
+            .is_some_and(|(win, _)| win == id)
+        {
+            runtime.pending_activation = None;
+        }
+    }
+
+    pub(super) fn clear_agent_titlebar_state(&mut self, id: &WindowId) {
+        for runtime in self.agent_spaces.runtimes.values_mut() {
+            Self::clear_agent_titlebar_fields(runtime, id);
+        }
+    }
+
+    pub(super) fn clear_agent_interaction_only(&mut self, space: SpaceId, id: &WindowId) {
+        let should_clear = self
+            .agent_spaces
+            .runtimes
+            .get(&space)
+            .and_then(|runtime| runtime.interaction.as_ref())
+            .is_some_and(|interaction| &interaction.window == id);
+        if should_clear {
+            self.finish_agent_interaction(space);
+        }
+    }
+
+    pub(super) fn clear_agent_window_interaction_state(&mut self, space: SpaceId, id: &WindowId) {
+        self.clear_agent_interaction_only(space, id);
+        if let Some(runtime) = self.agent_spaces.runtimes.get_mut(&space) {
+            Self::clear_agent_titlebar_fields(runtime, id);
+        }
+    }
+
+    pub(super) fn agent_window_geometry_busy(&self, id: &WindowId) -> bool {
+        self.agent_spaces.runtimes.values().any(|runtime| {
+            runtime
+                .interaction
+                .as_ref()
+                .is_some_and(|interaction| &interaction.window == id)
+                || runtime
+                    .popup_grab
+                    .as_ref()
+                    .is_some_and(|grab| grab.owner().window() == Some(id))
+        })
+    }
+
+    fn clamp_agent_move_loc(
+        area: Size<i32, Logical>,
+        win_size: Size<i32, Logical>,
+        requested: Point<i32, Logical>,
+    ) -> Point<i32, Logical> {
+        let min_x = -(win_size.w - 48).max(0);
+        let max_x = (area.w - 48).max(min_x);
+        let max_y = (area.h - 24).max(0);
+        Point::from((
+            requested.x.clamp(min_x, max_x),
+            requested.y.clamp(0, max_y),
+        ))
+    }
+
+    pub(super) fn start_agent_window_interaction(
+        &mut self,
+        space: SpaceId,
+        target: &WindowId,
+        button: u32,
+        start: Point<f64, Logical>,
+        edge: Option<xdg_toplevel::ResizeEdge>,
+    ) -> bool {
+        if self.session_lock.active() || edge == Some(xdg_toplevel::ResizeEdge::None) {
+            return false;
+        }
+        let Some(runtime) = self.agent_spaces.runtimes.get(&space) else {
+            return false;
+        };
+        if runtime.popup_grab.is_some() || runtime.interaction.is_some() {
+            return false;
+        }
+        let Some(window) = self.window(target).filter(|window| {
+            window.space == space
+                && window.mapped
+                && !window.is_minimized()
+                && window.location.is_some()
+                && window.native().is_some()
+                && ((window.accepts_normal_operation() && edge.is_some())
+                    || window.accepts_floating_operation()
+                    || (edge.is_none()
+                        && (window.accepts_maximized_move() || window.accepts_normal_operation())))
+        }) else {
+            return false;
+        };
+        let initial = Rectangle::new(window.location.unwrap(), window.geometry().unwrap().size);
+        let restoring_maximized = edge.is_none() && window.accepts_maximized_move();
+        if let Some(edge) = edge
+            && !self.begin_native_resize(target, initial, edge)
+        {
+            return false;
+        }
+        if let Some(runtime) = self.agent_spaces.runtimes.get_mut(&space) {
+            runtime.hovered_titlebar = None;
+            runtime.titlebar_press = None;
+            runtime.interaction = Some(AgentWindowInteraction {
+                window: target.clone(),
+                button,
+                start,
+                initial,
+                edges: edge,
+                restoring_maximized,
+            });
+        }
+        self.output_update = true;
+        self.agent_spaces.touch(space);
+        true
+    }
+
+    pub(super) fn agent_interaction_motion(
+        &mut self,
+        space: SpaceId,
+        location: Point<f64, Logical>,
+    ) {
+        let Some(interaction) = self
+            .agent_spaces
+            .runtimes
+            .get(&space)
+            .and_then(|runtime| runtime.interaction.clone())
+        else {
+            return;
+        };
+        let Some(area) = self
+            .agent_spaces
+            .configuration(space)
+            .map(|config| config.bounds().size.to_i32_round())
+        else {
+            return;
+        };
+        let Some(window) = self.window(&interaction.window).filter(|window| {
+            window.space == space
+                && window.mapped
+                && !window.is_minimized()
+                && window.location.is_some()
+                && window.native().is_some()
+        }) else {
+            self.finish_agent_interaction(space);
+            return;
+        };
+        if let Some(edge) = interaction.edges {
+            let delta = location - interaction.start;
+            let raw = edge as u32;
+            let left = raw & 4 != 0;
+            let top = raw & 1 != 0;
+            let horiz = raw & 12 != 0;
+            let vert = raw & 3 != 0;
+            let mut size = interaction.initial.size;
+            if horiz {
+                size.w = (f64::from(size.w) + if left { -delta.x } else { delta.x }).round() as i32;
+            }
+            if vert {
+                size.h = (f64::from(size.h) + if top { -delta.y } else { delta.y }).round() as i32;
+            }
+            size = (size.w.max(1), size.h.max(1)).into();
+            self.update_native_resize(&interaction.window, size);
+            self.agent_spaces.touch(space);
+            return;
+        }
+        if interaction.restoring_maximized {
+            let delta = location - interaction.start;
+            if delta.x.abs().max(delta.y.abs()) < TITLEBAR_DRAG_THRESHOLD {
+                return;
+            }
+            let fraction_x = ((interaction.start.x - f64::from(interaction.initial.loc.x))
+                / f64::from(interaction.initial.size.w.max(1)))
+            .clamp(0.0, 1.0);
+            let grab_y = (interaction.start.y - f64::from(interaction.initial.loc.y)).max(0.0);
+            let native = window.native().unwrap().clone();
+            let normal_size = window
+                .mode
+                .normal_size
+                .or_else(|| window.geometry().map(|g| g.size))
+                .unwrap_or(interaction.initial.size);
+            self.request_mode(native, Some(false), None, false);
+            let requested = Point::from((
+                (location.x - fraction_x * f64::from(normal_size.w.max(1))).round() as i32,
+                (location.y - grab_y).round() as i32,
+            ));
+            let clamped_loc = Self::clamp_agent_move_loc(area, normal_size, requested);
+            if let Some(window) = self.windows.get_mut(&interaction.window.surface) {
+                window.place_mode(clamped_loc);
+            }
+            if let Some(runtime) = self.agent_spaces.runtimes.get_mut(&space)
+                && let Some(active) = &mut runtime.interaction
+            {
+                active.restoring_maximized = false;
+                active.initial.loc = clamped_loc;
+                active.initial.size = normal_size;
+                active.start = location;
+            }
+            let surface = interaction.window.surface.clone();
+            self.refresh_root_popups(&surface);
+            self.agent_spaces.touch(space);
+            self.output_update = true;
+            return;
+        }
+        let win_size = window.geometry().map_or(interaction.initial.size, |g| g.size);
+        let delta = location - interaction.start;
+        let requested = (interaction.initial.loc.to_f64() + delta).to_i32_round();
+        let clamped_loc = Self::clamp_agent_move_loc(area, win_size, requested);
+        if let Some(window) = self.windows.get_mut(&interaction.window.surface) {
+            window.place_mode(clamped_loc);
+        }
+        self.refresh_root_popups(&interaction.window.surface);
+        self.agent_spaces.touch(space);
+        self.output_update = true;
+    }
+
+    pub(super) fn finish_agent_interaction(&mut self, space: SpaceId) {
+        let Some(interaction) = self
+            .agent_spaces
+            .runtimes
+            .get_mut(&space)
+            .and_then(|runtime| runtime.interaction.take())
+        else {
+            return;
+        };
+        if interaction.edges.is_some() {
+            self.finish_native_resize(&interaction.window);
+        }
+        self.agent_spaces.touch(space);
+        self.output_update = true;
+    }
+
+    pub(super) fn begin_agent_interaction(
+        &mut self,
+        space: SpaceId,
+        native: ToplevelSurface,
+        serial: Serial,
+        edge: Option<xdg_toplevel::ResizeEdge>,
+    ) {
+        let Some(runtime) = self.agent_spaces.runtimes.get(&space) else {
+            return;
+        };
+        if runtime.interaction.is_some()
+            || runtime.popup_grab.is_some()
+            || self.session_lock.active()
+            || edge == Some(xdg_toplevel::ResizeEdge::None)
+        {
+            return;
+        }
+        let pointer = runtime.pointer.clone();
+        let Some(start) = pointer
+            .has_grab(serial)
+            .then(|| pointer.grab_start_data())
+            .flatten()
+            .filter(|start| pointer.is_button_pressed(start.button) && start.focus.is_some())
+        else {
+            log::warn!(target: "afar::interaction", "Agent client operation rejected: serial has no held pointer press");
+            return;
+        };
+        let location = pointer.current_location();
+        let mut root = start.focus.as_ref().unwrap().0.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        if root != *native.wl_surface() {
+            return;
+        }
+        let Some(id) = self
+            .windows
+            .get(&root.id())
+            .filter(|window| window.space == space && window.native() == Some(&native))
+            .map(|window| window.id.clone())
+        else {
+            return;
+        };
+        pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), InputTime::now());
+        pointer.motion(
+            self,
+            None,
+            &MotionEvent {
+                location,
+                serial: SERIAL_COUNTER.next_serial(),
+                time: InputTime::now(),
+            },
+        );
+        pointer.frame(self);
+        self.start_agent_window_interaction(space, &id, start.button, location, edge);
     }
 
     pub(super) fn forward_key_to_agent_space(
@@ -544,20 +942,32 @@ impl State {
         if self.session_lock.active() {
             return false;
         }
-        let Some(runtime) = self.agent_spaces.runtimes.get(&space) else {
+        if !self.agent_spaces.runtimes.contains_key(&space) {
             return false;
+        }
+        if let Some(id) = target
+            && self
+                .window(id)
+                .is_some_and(|w| w.mapped && w.space == space && w.surface().is_alive() && w.is_minimized())
+        {
+            self.set_window_minimized(id, false);
+        }
+        let resolved_target = match target {
+            Some(id) => {
+                let Some(resolved) = self.agent_keyboard_target(space, id) else {
+                    return false;
+                };
+                Some(resolved)
+            }
+            None => None,
         };
+        let runtime = self.agent_spaces.runtimes.get(&space).unwrap();
         let previous = runtime.focused_window.clone();
         let seat = runtime.seat.clone();
         let keyboard = runtime.keyboard.clone();
-        let (target_id, surface) = match target {
-            Some(id) => {
-                let Some(window) = self
-                    .window(id)
-                    .filter(|w| w.mapped && w.space == space && w.surface().is_alive())
-                else {
-                    return false;
-                };
+        let (target_id, surface) = match resolved_target {
+            Some(ref id) => {
+                let window = self.window(id).unwrap();
                 (Some(window.id.clone()), Some(window.surface().clone()))
             }
             None => (None, None),
@@ -602,12 +1012,44 @@ impl State {
         true
     }
 
+    pub(super) fn agent_focus_fallback(
+        &self,
+        space: SpaceId,
+        excluding: &WindowId,
+    ) -> Option<WindowId> {
+        let parent = self
+            .windows
+            .get(&excluding.surface)
+            .and_then(|window| window.parent.clone())
+            .filter(|parent_id| {
+                parent_id != excluding
+                    && self.windows.get(&parent_id.surface).is_some_and(|w| {
+                        w.mapped && !w.is_minimized() && w.space == space && w.surface().is_alive()
+                    })
+            });
+        parent.or_else(|| {
+            self.stacking
+                .iter()
+                .rev()
+                .filter_map(|candidate| self.windows.get(&candidate.surface))
+                .find(|w| {
+                    w.id != *excluding
+                        && w.mapped
+                        && !w.is_minimized()
+                        && w.space == space
+                        && w.surface().is_alive()
+                })
+                .map(|w| w.id.clone())
+        })
+    }
+
     pub(super) fn retire_agent_window(
         &mut self,
         space: SpaceId,
         id: &WindowId,
         surface: &WlSurface,
     ) {
+        self.clear_agent_window_interaction_state(space, id);
         self.dismiss_root_popups(&id.surface);
         if let Some(runtime) = self.agent_spaces.runtimes.get(&space) {
             let output = runtime.output.clone();
@@ -628,27 +1070,7 @@ impl State {
                     .is_some_and(|surf| surf.id() == id.surface)
         });
         if was_focused && self.agent_spaces.contains(space) {
-            let parent = self
-                .windows
-                .get(&id.surface)
-                .and_then(|window| window.parent.clone())
-                .filter(|parent_id| {
-                    parent_id != id
-                        && self
-                            .windows
-                            .get(&parent_id.surface)
-                            .is_some_and(|w| w.mapped && w.space == space && w.surface().is_alive())
-                });
-            let fallback = parent.or_else(|| {
-                self.stacking
-                    .iter()
-                    .rev()
-                    .filter_map(|candidate| self.windows.get(&candidate.surface))
-                    .find(|w| {
-                        w.id != *id && w.mapped && w.space == space && w.surface().is_alive()
-                    })
-                    .map(|w| w.id.clone())
-            });
+            let fallback = self.agent_focus_fallback(space, id);
             self.set_agent_space_focus(space, fallback.as_ref(), false);
         } else {
             self.agent_spaces.clear_focus_if(space, id);
@@ -1091,6 +1513,16 @@ impl State {
     }
 
     pub(super) fn release_agent_takeover_buttons(&mut self, time: InputTime) {
+        let mut active_spaces = Vec::new();
+        for runtime in self.agent_spaces.runtimes.values_mut() {
+            if runtime.interaction.is_some() || runtime.titlebar_press.is_some() {
+                runtime.titlebar_press = None;
+                active_spaces.push(runtime.space);
+            }
+        }
+        for space in active_spaces {
+            self.finish_agent_interaction(space);
+        }
         if self.agent_spaces.takeover_pressed_buttons.is_empty() {
             return;
         }
@@ -1104,16 +1536,18 @@ impl State {
             else {
                 continue;
             };
-            pointer.button(
-                self,
-                &ButtonEvent {
-                    serial: SERIAL_COUNTER.next_serial(),
-                    time,
-                    button,
-                    state: ButtonState::Released,
-                },
-            );
-            pointer.frame(self);
+            if pointer.is_button_pressed(button) {
+                pointer.button(
+                    self,
+                    &ButtonEvent {
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time,
+                        button,
+                        state: ButtonState::Released,
+                    },
+                );
+                pointer.frame(self);
+            }
             self.agent_spaces.note_input(space);
         }
     }
@@ -1884,19 +2318,120 @@ impl WaylandServer {
         };
         let clamped = runtime.configuration.clamp_input(point);
         let pointer = runtime.pointer.clone();
+        if runtime.interaction.is_some() {
+            self.state.agent_interaction_motion(space, clamped);
+            pointer.motion(
+                &mut self.state,
+                None,
+                &MotionEvent {
+                    location: clamped,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                },
+            );
+            pointer.frame(&mut self.state);
+            self.state.agent_spaces.note_input(space);
+            return true;
+        }
+        if let Some(press) = runtime.titlebar_press.clone() {
+            pointer.motion(
+                &mut self.state,
+                None,
+                &MotionEvent {
+                    location: clamped,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                },
+            );
+            pointer.frame(&mut self.state);
+            match press {
+                AgentTitlebarPress::Button { window, kind, .. } => {
+                    let inside = self
+                        .state
+                        .windows
+                        .get(&window.surface)
+                        .filter(|w| w.id == window && w.space == space)
+                        .and_then(|w| {
+                            let rect = w.titlebar_logical_rect()?;
+                            titlebar_hit_test(
+                                rect,
+                                &self.state.titlebar_style,
+                                w.mode() == WindowMode::Maximized,
+                                clamped,
+                            )
+                        })
+                        == Some(TitlebarPart::Button(kind));
+                    if let Some(runtime) = self.state.agent_spaces.runtimes.get_mut(&space) {
+                        if let Some(AgentTitlebarPress::Button { inside: slot, .. }) =
+                            &mut runtime.titlebar_press
+                            && *slot != inside
+                        {
+                            *slot = inside;
+                            self.state.output_update = true;
+                        }
+                        let next_hover = inside.then_some((window, TitlebarPart::Button(kind)));
+                        if runtime.hovered_titlebar != next_hover {
+                            runtime.hovered_titlebar = next_hover;
+                            self.state.output_update = true;
+                        }
+                    }
+                }
+                AgentTitlebarPress::DragPending {
+                    window,
+                    button,
+                    start,
+                } => {
+                    let delta = clamped - start;
+                    if delta.x.abs().max(delta.y.abs()) >= TITLEBAR_DRAG_THRESHOLD {
+                        if let Some(runtime) = self.state.agent_spaces.runtimes.get_mut(&space) {
+                            runtime.titlebar_press = None;
+                        }
+                        if self.state.start_agent_window_interaction(
+                            space,
+                            &window,
+                            button,
+                            start,
+                            None,
+                        ) {
+                            self.state.agent_interaction_motion(space, clamped);
+                        }
+                    }
+                }
+                AgentTitlebarPress::Suppressed { .. } => {}
+            }
+            self.state.agent_spaces.note_input(space);
+            return true;
+        }
         let grab_owner = runtime
             .popup_grab
             .as_ref()
             .map(|grab| grab.owner().surface().clone());
-        let focus = self
-            .state
-            .agent_surface_under(space, clamped)
-            .filter(|hit| {
-                grab_owner
+        let hit = self.state.agent_scene_hit(space, clamped);
+        let focus = if grab_owner.is_none()
+            && let Some(SceneHit::Titlebar { window, part }) = hit
+        {
+            if let Some(runtime) = self.state.agent_spaces.runtimes.get_mut(&space) {
+                let next_hover = Some((window, part));
+                if runtime.hovered_titlebar != next_hover {
+                    runtime.hovered_titlebar = next_hover;
+                    self.state.output_update = true;
+                }
+            }
+            None
+        } else {
+            if let Some(runtime) = self.state.agent_spaces.runtimes.get_mut(&space)
+                && runtime.hovered_titlebar.take().is_some()
+            {
+                self.state.output_update = true;
+            }
+            match hit {
+                Some(SceneHit::Surface(surface_hit)) => grab_owner
                     .as_ref()
-                    .is_none_or(|owner| hit.surface.id().same_client_as(owner))
-            })
-            .map(|hit| (hit.surface, hit.origin));
+                    .is_none_or(|owner| surface_hit.surface.id().same_client_as(owner))
+                    .then_some((surface_hit.surface, surface_hit.origin)),
+                Some(SceneHit::Tab(_) | SceneHit::Titlebar { .. }) | None => None,
+            }
+        };
         pointer.motion(
             &mut self.state,
             focus,
@@ -1930,6 +2465,63 @@ impl WaylandServer {
             .popup_grab
             .as_ref()
             .map(|grab| grab.owner().surface().clone());
+        if state == ButtonState::Released {
+            if runtime
+                .interaction
+                .as_ref()
+                .is_some_and(|interaction| interaction.button == button)
+            {
+                self.state.finish_agent_interaction(space);
+                if pointer.is_button_pressed(button) {
+                    pointer.button(
+                        &mut self.state,
+                        &ButtonEvent {
+                            serial: SERIAL_COUNTER.next_serial(),
+                            time,
+                            button,
+                            state: ButtonState::Released,
+                        },
+                    );
+                    pointer.frame(&mut self.state);
+                }
+                let _ = self.agent_space_pointer_motion(space, loc, time);
+                return true;
+            }
+            if runtime
+                .titlebar_press
+                .as_ref()
+                .is_some_and(|press| press.button() == button)
+            {
+                let press = self
+                    .state
+                    .agent_spaces
+                    .runtimes
+                    .get_mut(&space)
+                    .and_then(|runtime| runtime.titlebar_press.take());
+                if let Some(AgentTitlebarPress::Button {
+                    window,
+                    kind,
+                    inside: true,
+                    ..
+                }) = press
+                {
+                    match kind {
+                        TitlebarButtonKind::Close => {
+                            self.state.close_window(&window);
+                        }
+                        TitlebarButtonKind::Maximize => {
+                            let _ = self.change_window_mode(&window, WindowModeAction::ToggleMaximize);
+                        }
+                        TitlebarButtonKind::Minimize => {
+                            let _ = self.set_window_minimized(&window, true);
+                        }
+                    }
+                }
+                let _ = self.agent_space_pointer_motion(space, loc, time);
+                self.state.output_update = true;
+                return true;
+            }
+        }
         if state == ButtonState::Pressed {
             if let Some(grab_owner) = grab_owner {
                 let inside = self
@@ -1941,8 +2533,126 @@ impl WaylandServer {
                     let _ = self.agent_space_pointer_motion(space, loc, time);
                     return true;
                 }
-            } else if let Some(hit) = self.agent_space_window_under(space, loc) {
-                self.agent_space_focus_window(space, Some(&hit.window));
+            } else {
+                match self.state.agent_scene_hit(space, loc) {
+                    Some(SceneHit::Titlebar { window, part }) => {
+                        self.agent_space_focus_window(space, Some(&window));
+                        pointer.motion(
+                            &mut self.state,
+                            None,
+                            &MotionEvent {
+                                location: loc,
+                                serial: SERIAL_COUNTER.next_serial(),
+                                time,
+                            },
+                        );
+                        pointer.frame(&mut self.state);
+                        if button == 0x112 && part == TitlebarPart::Blank {
+                            if let Some(runtime) = self.state.agent_spaces.runtimes.get_mut(&space)
+                            {
+                                runtime.last_titlebar_click = None;
+                                runtime.titlebar_press =
+                                    Some(AgentTitlebarPress::Suppressed { button });
+                            }
+                            let _ = self.set_window_minimized(&window, true);
+                            self.state.agent_spaces.note_input(space);
+                            self.state.output_update = true;
+                            return true;
+                        }
+                        if button != 0x110 {
+                            if let Some(runtime) = self.state.agent_spaces.runtimes.get_mut(&space)
+                            {
+                                runtime.titlebar_press =
+                                    Some(AgentTitlebarPress::Suppressed { button });
+                            }
+                            self.state.agent_spaces.note_input(space);
+                            return true;
+                        }
+                        match part {
+                            TitlebarPart::Resize(edge) => {
+                                if let Some(runtime) =
+                                    self.state.agent_spaces.runtimes.get_mut(&space)
+                                {
+                                    runtime.last_titlebar_click = None;
+                                }
+                                if !self.state.start_agent_window_interaction(
+                                    space,
+                                    &window,
+                                    button,
+                                    loc,
+                                    Some(edge),
+                                ) && let Some(runtime) =
+                                    self.state.agent_spaces.runtimes.get_mut(&space)
+                                {
+                                    runtime.titlebar_press =
+                                        Some(AgentTitlebarPress::Suppressed { button });
+                                }
+                            }
+                            TitlebarPart::Button(kind) => {
+                                if let Some(runtime) =
+                                    self.state.agent_spaces.runtimes.get_mut(&space)
+                                {
+                                    runtime.last_titlebar_click = None;
+                                    runtime.titlebar_press = Some(AgentTitlebarPress::Button {
+                                        window: window.clone(),
+                                        button,
+                                        kind,
+                                        inside: true,
+                                    });
+                                    runtime.hovered_titlebar =
+                                        Some((window, TitlebarPart::Button(kind)));
+                                }
+                            }
+                            TitlebarPart::Blank => {
+                                let is_double = self
+                                    .state
+                                    .agent_spaces
+                                    .runtimes
+                                    .get(&space)
+                                    .and_then(|runtime| runtime.last_titlebar_click.as_ref())
+                                    .is_some_and(|(prev_win, prev_time, prev_pos)| {
+                                        *prev_win == window
+                                            && time.micros().saturating_sub(prev_time.micros())
+                                                <= TITLEBAR_DOUBLE_CLICK_MICROS
+                                            && (*prev_pos - loc).x.abs().max((*prev_pos - loc).y.abs())
+                                                <= TITLEBAR_DOUBLE_CLICK_DIST
+                                    });
+                                if is_double {
+                                    if let Some(runtime) =
+                                        self.state.agent_spaces.runtimes.get_mut(&space)
+                                    {
+                                        runtime.last_titlebar_click = None;
+                                        runtime.titlebar_press =
+                                            Some(AgentTitlebarPress::Suppressed { button });
+                                    }
+                                    let _ = self.change_window_mode(
+                                        &window,
+                                        WindowModeAction::ToggleMaximize,
+                                    );
+                                } else if let Some(runtime) =
+                                    self.state.agent_spaces.runtimes.get_mut(&space)
+                                {
+                                    runtime.last_titlebar_click = Some((window.clone(), time, loc));
+                                    runtime.titlebar_press =
+                                        Some(AgentTitlebarPress::DragPending {
+                                            window,
+                                            button,
+                                            start: loc,
+                                        });
+                                }
+                            }
+                        }
+                        self.state.agent_spaces.note_input(space);
+                        self.state.output_update = true;
+                        return true;
+                    }
+                    Some(SceneHit::Surface(surface_hit)) => {
+                        if let Some(window) = surface_hit.window {
+                            self.agent_space_focus_window(space, Some(&window));
+                        }
+                    }
+                    Some(SceneHit::Tab(_)) | None => {}
+                }
             }
         }
         let serial = SERIAL_COUNTER.next_serial();
@@ -2550,6 +3260,11 @@ impl WaylandServer {
                 ));
             }
         }
+        let focused_id = self.agent_space_keyboard_focus(view.space).cloned();
+        let style = self.state.appearance;
+        let focus_ring = !self.state.client_window_decorations
+            && style.focus_width > 0
+            && style.focus_color[3] > 0.0;
         let mut rendered_any_window = false;
         for id in self.state.stacking.iter().rev() {
             let Some(window) = self
@@ -2626,6 +3341,37 @@ impl WaylandServer {
                 &mut elements,
             )?;
             rendered_any_window = true;
+            if focus_ring
+                && focused_id.as_ref() == Some(&window.id)
+                && window.mode() != WindowMode::Fullscreen
+                && !dest_logical.size.is_empty()
+            {
+                let radius =
+                    (f64::from(style.corner_radius) * layout.fit).round().max(0.0) as u32;
+                let ring_shape = geometry.shape(dest_logical, radius);
+                let ring = Ring::overlay(
+                    self.state.agent_spaces.view_focus_ring_id.clone(),
+                    self.state.agent_spaces.view_revision,
+                    ring_shape,
+                    (f64::from(style.focus_width) * layout.fit).max(1.0),
+                    style.focus_color,
+                );
+                if let Some(ring_el) = RingElement::new(
+                    ring,
+                    programs.clone(),
+                    Some(clip_shape.rect),
+                ) {
+                    elements.push(SceneElement::Ring(ring_el));
+                }
+            }
+            if window.mode.backdrop.is_some() {
+                elements.push(overlay.fill(
+                    &self.state.agent_spaces.view_fullscreen_bg_id,
+                    clip_shape,
+                    overlay_color([0.0, 0.0, 0.0, 1.0], 1.0),
+                ));
+                break;
+            }
         }
         if !rendered_any_window
             && layout.content_rect.size.w >= 140.0
@@ -2889,8 +3635,17 @@ impl WaylandServer {
 
         // Validate every character up front so unsupported non-ASCII text produces no partial input.
         let mut keystrokes = Vec::with_capacity(text.len());
-        for ch in text.chars() {
-            let Some(pair) = ascii_to_evdev(ch) else {
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            let normalized = if ch == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                '\n'
+            } else {
+                ch
+            };
+            let Some(pair) = ascii_to_evdev(normalized) else {
                 return Err(OperationError::Unsupported);
             };
             keystrokes.push(pair);
@@ -2932,21 +3687,31 @@ impl WaylandServer {
         if !self.state.agent_spaces.contains(space) {
             return false;
         }
+        let mut pressed = Vec::with_capacity(evdev_codes.len());
         for &evdev in evdev_codes {
             let Some(xkb) = evdev.checked_add(8) else {
+                for &held in pressed.iter().rev() {
+                    let _ =
+                        self.agent_space_keyboard_key(space, Keycode::new(held), KeyState::Released, time);
+                }
                 return false;
             };
             if !self.agent_space_keyboard_key(space, Keycode::new(xkb), KeyState::Pressed, time) {
+                for &held in pressed.iter().rev() {
+                    let _ =
+                        self.agent_space_keyboard_key(space, Keycode::new(held), KeyState::Released, time);
+                }
                 return false;
             }
+            pressed.push(xkb);
         }
-        for &evdev in evdev_codes.iter().rev() {
-            let xkb = evdev + 8;
+        let mut all_ok = true;
+        for &xkb in pressed.iter().rev() {
             if !self.agent_space_keyboard_key(space, Keycode::new(xkb), KeyState::Released, time) {
-                return false;
+                all_ok = false;
             }
         }
-        true
+        all_ok
     }
 
     pub fn agent_space_pointer_scroll(

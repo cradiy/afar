@@ -1386,6 +1386,7 @@ impl State {
                 self.pending_titlebar_action = None;
             }
         }
+        self.clear_agent_titlebar_state(id);
     }
 
     pub(super) fn window_titlebar_element<R: AppearanceRenderer>(
@@ -1423,25 +1424,41 @@ impl State {
         } else {
             0
         };
-        let focused = self.focused_window() == Some(&window.id);
+        let (focused, hovered_button, pressed_button) = if self.spaces.is_agent(window.space) {
+            let runtime = self.agent_spaces.runtimes.get(&window.space);
+            let focused = runtime
+                .and_then(|runtime| runtime.focused_window.as_ref())
+                == Some(&window.id);
+            let hovered = runtime
+                .and_then(|runtime| runtime.hovered_titlebar.as_ref())
+                .filter(|(id, _)| *id == window.id)
+                .and_then(|(_, part)| part.hovered_button());
+            let pressed = runtime
+                .and_then(|runtime| runtime.titlebar_press.as_ref())
+                .and_then(|press| press.pressed_button_for(&window.id));
+            (focused, hovered, pressed)
+        } else {
+            let focused = self.focused_window() == Some(&window.id);
+            let hovered = self
+                .hovered_titlebar
+                .as_ref()
+                .filter(|(id, _)| *id == window.id)
+                .and_then(|(_, part)| part.hovered_button());
+            let pressed = match &self.titlebar_press {
+                Some(TitlebarPress::Button {
+                    window: id,
+                    kind,
+                    inside: true,
+                    ..
+                }) if *id == window.id => Some(*kind),
+                _ => None,
+            };
+            (focused, hovered, pressed)
+        };
         let focus_step = (window.focus_weight(focused) * 32.0)
             .round()
             .clamp(0.0, 32.0) as u8;
         let maximized = window.mode() == WindowMode::Maximized;
-        let hovered_button = self
-            .hovered_titlebar
-            .as_ref()
-            .filter(|(id, _)| *id == window.id)
-            .and_then(|(_, part)| part.hovered_button());
-        let pressed_button = match &self.titlebar_press {
-            Some(TitlebarPress::Button {
-                window: id,
-                kind,
-                inside: true,
-                ..
-            }) if *id == window.id => Some(*kind),
-            _ => None,
-        };
         let title = window.title();
         let app_id = window.app_id();
         let icon_id = window.icon().map(|icon| icon.id());

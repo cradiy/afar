@@ -226,5 +226,6 @@ impl State {
                     .is_some_and(|owner| owner.window() == Some(id)))
             || self.touch_window_grabbed(id)
             || self.drag_window_grabbed(id)
+            || self.agent_window_geometry_busy(id)
     }
 }

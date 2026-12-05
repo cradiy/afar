@@ -638,18 +638,41 @@ impl DesktopPolicy {
             .collect();
         for (id, space) in agent_unplaced {
             if let Some(config) = server.agent_space_configuration(space) {
-                let count = server
-                    .mapped_windows()
-                    .filter(|window| window.space() == space && window.location().is_some())
-                    .count() as i32;
-                let area = config.bounds().size;
-                let step = (count % 6) * 24;
-                let loc = Point::from((
-                    step.min(((area.w as i32) - 64).max(0)),
-                    step.min(((area.h as i32) - 64).max(0)),
-                ));
-                if server.place_window(&id, loc) && server.agent_space_keyboard_focus(space).is_none()
-                {
+                let area: Size<i32, Logical> = config.bounds().size.to_i32_round();
+                let win_size: Size<i32, Logical> = server
+                    .window(&id)
+                    .and_then(|w| w.geometry())
+                    .map_or(Size::from((64, 64)), |g| g.size);
+                let clamp_loc = |requested: Point<i32, Logical>| {
+                    Point::from((
+                        requested.x.clamp(0, (area.w - win_size.w).max(0)),
+                        requested.y.clamp(0, (area.h - win_size.h).max(0)),
+                    ))
+                };
+                let parent_centered = server
+                    .window(&id)
+                    .and_then(|w| w.parent().cloned())
+                    .and_then(|parent_id| server.window(&parent_id))
+                    .filter(|parent| parent.is_mapped() && parent.space() == space)
+                    .and_then(|parent| parent.location().zip(parent.geometry()))
+                    .map(|(p_loc, p_geom)| {
+                        clamp_loc(
+                            p_loc
+                                + Point::from((
+                                    (p_geom.size.w - win_size.w) / 2,
+                                    (p_geom.size.h - win_size.h) / 2,
+                                )),
+                        )
+                    });
+                let loc = parent_centered.unwrap_or_else(|| {
+                    let count = server
+                        .mapped_windows()
+                        .filter(|window| window.space() == space && window.location().is_some())
+                        .count() as i32;
+                    let step = (count % 6) * 24;
+                    clamp_loc(Point::from((step, step)))
+                });
+                if server.place_window(&id, loc) {
                     server.agent_space_focus_window(space, Some(&id));
                 }
             }
@@ -760,6 +783,11 @@ impl DesktopPolicy {
         }
         if active && let Some(target) = server.take_activation_request() {
             commands::execute(server, Command::Focus(target));
+        }
+        for meta in server.agent_spaces_meta() {
+            if let Some(target) = server.take_agent_activation_request(meta.id) {
+                server.agent_space_focus_window(meta.id, Some(&target));
+            }
         }
         self.reveal_focus(server);
         self.switching.refresh(server, &self.shortcuts);
