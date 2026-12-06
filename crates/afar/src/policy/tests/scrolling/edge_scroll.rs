@@ -230,3 +230,194 @@ fn output_removal_cancels_the_pan_timer_and_republishing_an_output_keeps_windows
     assert!(area.contains(window.location().unwrap()));
     assert!(!ready(&policy, Duration::from_millis(100)));
 }
+
+#[test]
+fn data_drag_edge_scroll_and_keyboard_step_reach_offscreen_columns_after_origin_unmaps() {
+    use wayland_client::protocol::wl_data_device_manager::DndAction;
+
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let _pointer = client
+        .probe
+        .seat
+        .as_ref()
+        .unwrap()
+        .get_pointer(&client.queue.handle(), ());
+    let manager = client.probe.data_device_manager.clone().unwrap();
+    let device = manager.get_data_device(
+        client.probe.seat.as_ref().unwrap(),
+        &client.queue.handle(),
+        (),
+    );
+
+    let a = client.window(&mut server, (100, 80));
+    let b = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&a, &b]);
+    assert!(
+        slot(&server, &a).loc.x < 0,
+        "column 1 must be offscreen to the left while column 2 is focused"
+    );
+
+    let b_slot = slot(&server, &b);
+    server.pointer_motion(
+        (f64::from(b_slot.loc.x + 100), 300.).into(),
+        InputTime::now(),
+    );
+    assert!(!pointer::press(&mut server, &policy, 0x110));
+    client.sync(&mut server);
+    let serial = client.probe.button_serial.unwrap();
+
+    let source = manager.create_data_source(&client.queue.handle(), ());
+    source.offer("text/plain".into());
+    source.set_actions(DndAction::Move);
+    let icon = client
+        .probe
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&client.queue.handle(), ());
+    client.commit(&mut server, &icon, (4, 4));
+    device.start_drag(Some(&source), &b.surface, Some(&icon), serial);
+    client.sync(&mut server);
+
+    // Unmap the single-tab source window (matching GPUI HideWhileNative): current page is blank.
+    b.surface.attach(None, 0, 0);
+    b.surface.commit();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    assert!(server.keyboard_focus().is_none());
+    assert!(server.pointer_data_drag().is_some());
+    assert_eq!(client.probe.dnd_source_cancelled, 0);
+
+    // Moving the drag_icon into the left edge band (within padded work area) scrolls offscreen column 1 under it.
+    server.pointer_motion((10., 300.).into(), InputTime::now());
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while slot(&server, &a).loc.x < 8 {
+        assert!(
+            Instant::now() < deadline,
+            "data-drag edge scroll never brought offscreen column 1 into view"
+        );
+        tick(&mut server, &mut policy);
+    }
+    client.sync(&mut server);
+    assert_eq!(slot(&server, &a).loc.x, 8);
+    assert_eq!(
+        client
+            .probe
+            .dnd_entered
+            .as_ref()
+            .map(|(_, surface, _)| surface),
+        Some(&a.surface)
+    );
+    assert!(!ready(&policy, Duration::from_millis(100)));
+
+    let (enter_serial, _, offer) = client.probe.dnd_entered.clone().unwrap();
+    let offer = offer.unwrap();
+    offer.accept(enter_serial, Some("text/plain".into()));
+    offer.set_actions(DndAction::Move, DndAction::Move);
+    client.sync(&mut server);
+    server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    client.sync(&mut server);
+    assert_eq!(client.probe.dnd_drops, 1);
+    assert_eq!(client.probe.dnd_source_dropped, 1);
+    assert_eq!(client.probe.dnd_source_cancelled, 0);
+}
+
+#[test]
+fn keyboard_column_step_during_data_drag_reaches_offscreen_columns_without_focus() {
+    use wayland_client::protocol::wl_data_device_manager::DndAction;
+
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let _pointer = client
+        .probe
+        .seat
+        .as_ref()
+        .unwrap()
+        .get_pointer(&client.queue.handle(), ());
+    let manager = client.probe.data_device_manager.clone().unwrap();
+    let device = manager.get_data_device(
+        client.probe.seat.as_ref().unwrap(),
+        &client.queue.handle(),
+        (),
+    );
+
+    let a = client.window(&mut server, (100, 80));
+    let b = client.window(&mut server, (100, 80));
+    let c = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&a, &b, &c]);
+    // Focus column 2 (b), so column 1 (a) is offscreen left and column 3 (c) is offscreen right.
+    chord(&mut server, &mut policy, &[125, 35]);
+    assert_eq!(server.keyboard_focus(), Some(&b.id));
+    assert!(slot(&server, &a).loc.x < 0);
+    assert!(slot(&server, &c).loc.x >= 1000);
+
+    let b_slot = slot(&server, &b);
+    server.pointer_motion(
+        (f64::from(b_slot.loc.x + 100), 300.).into(),
+        InputTime::now(),
+    );
+    assert!(!pointer::press(&mut server, &policy, 0x110));
+    client.sync(&mut server);
+    let serial = client.probe.button_serial.unwrap();
+
+    let source = manager.create_data_source(&client.queue.handle(), ());
+    source.offer("text/plain".into());
+    source.set_actions(DndAction::Move);
+    device.start_drag(Some(&source), &b.surface, None, serial);
+    client.sync(&mut server);
+
+    // Hide b (single-tab tear-off); now viewport is blank and keyboard_focus is None.
+    b.surface.attach(None, 0, 0);
+    b.surface.commit();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    assert!(server.keyboard_focus().is_none());
+    assert!(server.pointer_data_drag().is_some());
+
+    // Super+H scrolls left column `a` into the viewport and enters it under the pointer.
+    chord(&mut server, &mut policy, &[125, 35]);
+    client.sync(&mut server);
+    assert_eq!(slot(&server, &a).loc.x, 8);
+    assert_eq!(
+        client
+            .probe
+            .dnd_entered
+            .as_ref()
+            .map(|(_, surface, _)| surface),
+        Some(&a.surface)
+    );
+
+    // Super+L scrolls right to column `c` and enters it under the pointer.
+    chord(&mut server, &mut policy, &[125, 38]);
+    client.sync(&mut server);
+    assert_eq!(slot(&server, &c).loc.x, 8);
+    assert_eq!(
+        client
+            .probe
+            .dnd_entered
+            .as_ref()
+            .map(|(_, surface, _)| surface),
+        Some(&c.surface)
+    );
+
+    let (enter_serial, _, offer) = client.probe.dnd_entered.clone().unwrap();
+    let offer = offer.unwrap();
+    offer.accept(enter_serial, Some("text/plain".into()));
+    offer.set_actions(DndAction::Move, DndAction::Move);
+    client.sync(&mut server);
+    server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+    policy.dispatch_shortcuts(&mut server).unwrap();
+    client.sync(&mut server);
+    assert_eq!(client.probe.dnd_drops, 1);
+    assert_eq!(client.probe.dnd_source_dropped, 1);
+    assert_eq!(client.probe.dnd_source_cancelled, 0);
+}

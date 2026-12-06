@@ -163,6 +163,10 @@ pub(super) enum Invocation {
         target: WindowId,
         key: Keycode,
     },
+    Focus {
+        origin: Option<WindowId>,
+        direction: Direction,
+    },
     Cycle {
         origin: Option<WindowId>,
         previous: bool,
@@ -574,6 +578,10 @@ impl Shortcuts {
                     allow_when_locked: false,
                 },
                 Action::Quit => Invocation::Quit,
+                Action::Window(Shortcut::Focus(direction)) => Invocation::Focus {
+                    origin: target.cloned(),
+                    direction: *direction,
+                },
                 Action::Window(operation) => {
                     let Some(target) = target else {
                         return KeyboardAction::Forward;

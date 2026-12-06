@@ -1109,6 +1109,32 @@ impl DesktopPolicy {
                 commands::Invocation::Window {
                     operation, target, ..
                 } => (operation, target),
+                commands::Invocation::Focus { origin, direction } => {
+                    if server.pointer_data_drag().is_some()
+                        && self.settings.borrow().layout.selected
+                            == crate::config::LayoutKind::Scrolling
+                        && matches!(
+                            direction,
+                            commands::Direction::Left | commands::Direction::Right
+                        )
+                    {
+                        changed |= self.layout.step_scrolling_drag(
+                            server,
+                            self.settings.borrow().layout,
+                            direction,
+                        );
+                    } else if let Some(target) = origin.and_then(|origin| {
+                        self.layout.focus_target(
+                            server,
+                            self.settings.borrow().layout,
+                            &origin,
+                            direction,
+                        )
+                    }) {
+                        changed |= commands::execute(server, Command::Focus(target));
+                    }
+                    continue;
+                }
                 commands::Invocation::Switch {
                     origin, previous, ..
                 } => {
@@ -1393,7 +1419,7 @@ impl DesktopPolicy {
             self.settings.borrow().layout,
             &mut self.edge_scroll,
         )?;
-        self.layout_pending |= panned;
+        self.layout_pending |= panned && server.pointer_data_drag().is_none();
         changed |= panned;
         changed |= self
             .layout

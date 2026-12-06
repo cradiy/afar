@@ -458,13 +458,17 @@ impl State {
     }
 
     pub(super) fn switch_space(&mut self, target: SpaceId) -> bool {
+        let blocked_by_grab = (self.pointer.is_grabbed() && !self.pointer_drag_active())
+            || (self.touch_grabbed() && self.touch_drag_slot().is_none());
+        let drag_to_non_interactive = self.data_device.drag.is_some()
+            && self.spaces.kind(target) != Some(SpaceKind::Interactive);
         if self.session_lock.active()
             || self.input_activity != super::InputActivity::Enabled
             || !self.spaces.contains(target)
             || target == self.spaces.active()
             || self.interaction.is_some()
-            || self.pointer.is_grabbed()
-            || self.touch_grabbed()
+            || blocked_by_grab
+            || drag_to_non_interactive
         {
             return false;
         }
@@ -532,6 +536,9 @@ impl State {
         self.focus_keyboard_target(next_focus);
         self.refresh_window_suspensions();
         self.refresh_pointer(InputTime::now());
+        if self.touch_drag_slot().is_some() {
+            self.refresh_drag();
+        }
         self.output_update = true;
         self.placement_update = true;
         true

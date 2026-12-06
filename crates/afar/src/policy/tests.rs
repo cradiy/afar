@@ -22,10 +22,11 @@ use smithay::{
     reexports::wayland_server::{Client as ServerClient, Resource},
 };
 use wayland_client::{
-    Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop,
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop, event_created_child,
     protocol::{
-        wl_buffer, wl_callback, wl_compositor, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
+        wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager,
+        wl_data_offer, wl_data_source, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+        wl_surface,
     },
 };
 use wayland_protocols::{
@@ -103,6 +104,12 @@ struct Probe {
     configured_sizes: HashMap<u32, (i32, i32)>,
     resizes: usize,
     toplevel_states: HashMap<u32, Vec<u32>>,
+    data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
+    dnd_entered: Option<(u32, wl_surface::WlSurface, Option<wl_data_offer::WlDataOffer>)>,
+    dnd_drops: usize,
+    dnd_source_dropped: usize,
+    dnd_source_finished: usize,
+    dnd_source_cancelled: usize,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
@@ -140,6 +147,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                 }
                 "xdg_wm_dialog_v1" => probe.dialogs = Some(registry.bind(name, 1, queue, ())),
                 "wl_seat" => probe.seat = Some(registry.bind(name, version.min(9), queue, ())),
+                "wl_data_device_manager" => {
+                    probe.data_device_manager = Some(registry.bind(name, version.min(3), queue, ()))
+                }
                 "zwp_keyboard_shortcuts_inhibit_manager_v1" => {
                     probe.shortcuts = Some(registry.bind(name, 1, queue, ()))
                 }
@@ -215,6 +225,50 @@ delegate_noop!(Probe: wl_shm_pool::WlShmPool);
 delegate_noop!(Probe: ignore wl_buffer::WlBuffer);
 delegate_noop!(Probe: ignore wl_surface::WlSurface);
 delegate_noop!(Probe: ignore wl_seat::WlSeat);
+delegate_noop!(Probe: wl_data_device_manager::WlDataDeviceManager);
+delegate_noop!(Probe: ignore wl_data_offer::WlDataOffer);
+impl Dispatch<wl_data_device::WlDataDevice, ()> for Probe {
+    fn event(
+        probe: &mut Self,
+        _: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_device::Event::Enter {
+                serial,
+                surface,
+                id,
+                ..
+            } => probe.dnd_entered = Some((serial, surface, id)),
+            wl_data_device::Event::Leave => probe.dnd_entered = None,
+            wl_data_device::Event::Drop => probe.dnd_drops += 1,
+            _ => (),
+        }
+    }
+    event_created_child!(Probe, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ())
+    ]);
+}
+impl Dispatch<wl_data_source::WlDataSource, ()> for Probe {
+    fn event(
+        probe: &mut Self,
+        _: &wl_data_source::WlDataSource,
+        event: wl_data_source::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_source::Event::DndDropPerformed => probe.dnd_source_dropped += 1,
+            wl_data_source::Event::DndFinished => probe.dnd_source_finished += 1,
+            wl_data_source::Event::Cancelled => probe.dnd_source_cancelled += 1,
+            _ => (),
+        }
+    }
+}
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Probe {
     fn event(
         probe: &mut Self,

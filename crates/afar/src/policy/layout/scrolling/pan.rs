@@ -1,10 +1,10 @@
-use std::io;
+use std::{collections::BTreeMap, io};
 
 use afar_core::wayland::WindowMove;
 use smithay::utils::Serial;
 
 use super::*;
-use crate::policy::edge_scroll::EdgeScroll;
+use crate::policy::edge_scroll::{EdgeKey, EdgeScroll};
 
 pub(super) struct Pan {
     source: WindowMapping,
@@ -95,23 +95,17 @@ impl Scrolling {
             });
             self.centered = None;
         }
-        let Some(step) = timer.step(velocity.map(|velocity| (sample.serial, velocity)))? else {
+        let Some(next) =
+            self.step_edge_pan_target(timer, EdgeKey::Move(sample.serial), velocity, lower, upper)?
+        else {
             return Ok(false);
-        };
-        if step == 0 {
-            return Ok(false);
-        }
-        let next = if step < 0 {
-            (self.offset + i64::from(step)).max(lower)
-        } else {
-            (self.offset + i64::from(step)).min(upper)
         };
         let delta = i32::try_from(self.offset - next).unwrap();
         match server.pan_scrolling_move(&sample, delta) {
             Ok(outcome) => {
                 self.offset = next;
                 self.drop_preview = None;
-                if (step < 0 && next == lower) || (step > 0 && next == upper) {
+                if next == lower || next == upper {
                     timer.step(None)?;
                 }
                 Ok(outcome != OperationOutcome::Unchanged)
@@ -125,6 +119,169 @@ impl Scrolling {
             }
             Err(error) => panic!("Invalid scrolling pan proposal: {error}"),
         }
+    }
+
+    pub(in super::super) fn update_drag_edge_scroll(
+        &mut self,
+        server: &mut WaylandServer,
+        layout: Layout,
+        timer: &mut EdgeScroll,
+        location: Point<f64, Logical>,
+        generation: u64,
+    ) -> io::Result<bool> {
+        let Some(area) = self
+            .view(server)
+            .work_area()
+            .and_then(|area| layout.area(area))
+        else {
+            timer.step(None)?;
+            return Ok(false);
+        };
+        let Some((lower, upper)) = self.pan_limits(server, area) else {
+            timer.step(None)?;
+            return Ok(false);
+        };
+        let Some(output) = self.view(server).output_area().map(|area| area.to_f64()) else {
+            timer.step(None)?;
+            return Ok(false);
+        };
+        let velocity = horizontal_edge_velocity(output, area, location)
+            .filter(|velocity| self.can_pan(*velocity, lower, upper));
+        let Some(next) = self.step_edge_pan_target(
+            timer,
+            EdgeKey::Drag(generation, self.space),
+            velocity,
+            lower,
+            upper,
+        )?
+        else {
+            return Ok(false);
+        };
+        let delta = i32::try_from(self.offset - next).unwrap();
+        match server.pan_scrolling_drag(&self.output, delta, false) {
+            Ok(outcome) => {
+                self.offset = next;
+                self.centered = None;
+                if next == lower || next == upper {
+                    timer.step(None)?;
+                }
+                Ok(outcome != OperationOutcome::Unchanged)
+            }
+            Err(
+                LayoutError::Operation(OperationError::Busy | OperationError::Unsupported)
+                | LayoutError::ConstraintConflict,
+            ) => {
+                timer.step(None)?;
+                Ok(false)
+            }
+            Err(error) => panic!("Invalid scrolling drag pan proposal: {error}"),
+        }
+    }
+
+    pub(in super::super) fn step_drag(
+        &mut self,
+        server: &mut WaylandServer,
+        layout: Layout,
+        direction: crate::commands::Direction,
+    ) -> bool {
+        let Some(area) = self
+            .view(server)
+            .work_area()
+            .and_then(|area| layout.area(area))
+        else {
+            return false;
+        };
+        let Some((lower, upper)) = self.pan_limits(server, area) else {
+            return false;
+        };
+        let mut columns = BTreeMap::<i64, i64>::new();
+        for window in server.mapped_windows().filter(|window| {
+            self.owns(window) && !window.is_minimized() && window.scrolling_origin().is_some()
+        }) {
+            let slot = window.tiled_geometry().unwrap();
+            let extent = match window.mode() {
+                WindowMode::Normal => slot.size.w,
+                WindowMode::Maximized => self.view(server).work_area().unwrap().size.w,
+                WindowMode::Fullscreen => self.view(server).output_area().unwrap().size.w,
+            };
+            let left = self.offset + i64::from(slot.loc.x) - i64::from(area.loc.x);
+            let right = left + i64::from(extent);
+            columns
+                .entry(left)
+                .and_modify(|existing| *existing = (*existing).max(right))
+                .or_insert(right);
+        }
+        let target_offset = match direction {
+            crate::commands::Direction::Left => columns
+                .iter()
+                .rev()
+                .find(|&(&left, _)| left < self.offset)
+                .map(|(&left, _)| left.max(lower)),
+            crate::commands::Direction::Right => {
+                let view_right = self.offset + i64::from(area.size.w);
+                columns
+                    .iter()
+                    .find(|&(_, &right)| right > view_right)
+                    .map(|(&left, &right)| {
+                        let wanted = if right - left >= i64::from(area.size.w) {
+                            left
+                        } else {
+                            right - i64::from(area.size.w)
+                        };
+                        wanted.min(upper)
+                    })
+            }
+            crate::commands::Direction::Up | crate::commands::Direction::Down => None,
+        };
+        let Some(target_offset) = target_offset else {
+            return false;
+        };
+        let Ok(delta) = i32::try_from(self.offset - target_offset) else {
+            return false;
+        };
+        match server.pan_scrolling_drag(&self.output, delta, true) {
+            Ok(outcome) if outcome != OperationOutcome::Unchanged => {
+                self.offset = target_offset;
+                self.centered = None;
+                true
+            }
+            Ok(_)
+            | Err(
+                LayoutError::Operation(OperationError::Busy | OperationError::Unsupported)
+                | LayoutError::ConstraintConflict,
+            ) => false,
+            Err(error) => panic!("Invalid scrolling drag step proposal: {error}"),
+        }
+    }
+
+    fn can_pan(&self, velocity: f64, lower: i64, upper: i64) -> bool {
+        if velocity < 0. {
+            self.offset > lower
+        } else {
+            self.offset < upper
+        }
+    }
+
+    fn step_edge_pan_target(
+        &self,
+        timer: &mut EdgeScroll,
+        key: EdgeKey,
+        velocity: Option<f64>,
+        lower: i64,
+        upper: i64,
+    ) -> io::Result<Option<i64>> {
+        let Some(step) = timer.step(velocity.map(|velocity| (key, velocity)))? else {
+            return Ok(None);
+        };
+        if step == 0 {
+            return Ok(None);
+        }
+        let next = if step < 0 {
+            (self.offset + i64::from(step)).max(lower)
+        } else {
+            (self.offset + i64::from(step)).min(upper)
+        };
+        Ok(Some(next))
     }
 
     fn pan_limits(
@@ -164,21 +321,29 @@ impl Scrolling {
             return None;
         }
         let output = self.view(server).output_area()?.to_f64();
-        if !output.contains(sample.location)
-            || sample.location.y < f64::from(area.loc.y)
-            || sample.location.y >= f64::from(area.loc.y) + f64::from(area.size.h)
-        {
-            return None;
-        }
-        let band = (f64::from(area.size.w) / 2.).min(48.);
-        let left = f64::from(area.loc.x) + band;
-        let right = f64::from(area.loc.x) + f64::from(area.size.w) - band;
-        if sample.location.x < left {
-            Some(-900. * ((left - sample.location.x) / band).min(1.))
-        } else if sample.location.x > right {
-            Some(900. * ((sample.location.x - right) / band).min(1.))
-        } else {
-            None
-        }
+        horizontal_edge_velocity(output, area, sample.location)
+    }
+}
+
+fn horizontal_edge_velocity(
+    output: Rectangle<f64, Logical>,
+    area: Rectangle<i32, Logical>,
+    location: Point<f64, Logical>,
+) -> Option<f64> {
+    if !output.contains(location)
+        || location.y < f64::from(area.loc.y)
+        || location.y >= f64::from(area.loc.y) + f64::from(area.size.h)
+    {
+        return None;
+    }
+    let band = (f64::from(area.size.w) / 2.).min(48.);
+    let left = f64::from(area.loc.x) + band;
+    let right = f64::from(area.loc.x) + f64::from(area.size.w) - band;
+    if location.x < left {
+        Some(-900. * ((left - location.x) / band).min(1.))
+    } else if location.x > right {
+        Some(900. * ((location.x - right) / band).min(1.))
+    } else {
+        None
     }
 }

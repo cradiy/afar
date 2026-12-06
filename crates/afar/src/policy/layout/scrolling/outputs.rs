@@ -235,25 +235,71 @@ impl Scrollings {
         timer: &mut EdgeScroll,
     ) -> std::io::Result<bool> {
         self.synchronize(server);
-        let active = server
+        let active_move = server
             .window_pointer_move()
             .and_then(|sample| window_key(server, &sample.window));
+        let active_drag = if active_move.is_none() {
+            server.pointer_data_drag().and_then(|(location, generation)| {
+                let output = server
+                    .outputs()
+                    .find(|(_, config)| config.bounds().contains(location))
+                    .map(|(output, _)| output.downgrade())?;
+                let id = server.output_layout_id(&output)?;
+                Some(((server.active_space(), id), location, generation))
+            })
+        } else {
+            None
+        };
         let mut changed = false;
         for (key, state) in &mut self.outputs {
-            if Some(key) != active.as_ref() {
+            if Some(key) != active_move.as_ref() {
                 changed |= state.restore_pan();
             }
         }
-        if let Some(active) = active {
+        if let Some(active) = active_move {
             changed |= self
                 .outputs
                 .get_mut(&active)
                 .unwrap()
                 .update_edge_scroll(server, layout, timer)?;
+        } else if let Some((active, location, generation)) = active_drag {
+            changed |= self
+                .outputs
+                .get_mut(&active)
+                .unwrap()
+                .update_drag_edge_scroll(server, layout, timer, location, generation)?;
         } else {
             timer.step(None)?;
         }
         Ok(changed)
+    }
+
+    pub(in super::super) fn step_drag(
+        &mut self,
+        server: &mut WaylandServer,
+        layout: Layout,
+        direction: crate::commands::Direction,
+    ) -> bool {
+        let Some((location, _)) = server.pointer_data_drag() else {
+            return false;
+        };
+        self.synchronize(server);
+        let output = server
+            .outputs()
+            .find(|(_, config)| config.bounds().contains(location))
+            .map(|(output, _)| output.downgrade())
+            .or_else(|| {
+                server
+                    .outputs()
+                    .next()
+                    .map(|(output, _)| output.downgrade())
+            });
+        let Some(id) = output.as_ref().and_then(|out| server.output_layout_id(out)) else {
+            return false;
+        };
+        self.outputs
+            .get_mut(&(server.active_space(), id))
+            .is_some_and(|state| state.step_drag(server, layout, direction))
     }
 
     pub(in super::super) fn update_drop_preview(

@@ -46,6 +46,16 @@ fn take_buffer_delta(surface: &WlSurface) -> Option<Point<i32, Logical>> {
     })
 }
 
+impl super::super::WaylandServer {
+    /// Active pointer data-drag state when no window move/resize interaction is active:
+    /// current logical pointer position and drag generation.
+    pub fn pointer_data_drag(&self) -> Option<(Point<f64, Logical>, u64)> {
+        let drag = self.state.data_device.drag.as_ref()?;
+        (matches!(drag.input, Input::Pointer) && self.state.interaction.is_none())
+            .then_some((drag.position, drag.generation))
+    }
+}
+
 impl State {
     pub(in super::super) fn drag_window_grabbed(&self, id: &super::super::WindowId) -> bool {
         self.data_device

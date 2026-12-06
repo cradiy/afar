@@ -4,6 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use afar_core::wayland::SpaceId;
 use rustix::{
     io::read,
     time::{
@@ -16,13 +17,19 @@ use smithay::utils::Serial;
 const DWELL: Duration = Duration::from_millis(150);
 const INTERVAL: Duration = Duration::from_millis(16);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EdgeKey {
+    Move(Serial),
+    Drag(u64, SpaceId),
+}
+
 pub(super) struct EdgeScroll {
     timer: OwnedFd,
     active: Option<Tick>,
 }
 
 struct Tick {
-    serial: Serial,
+    key: EdgeKey,
     velocity: f64,
     last: Option<Instant>,
     remainder: f64,
@@ -55,8 +62,8 @@ impl EdgeScroll {
         Ok(())
     }
 
-    pub fn step(&mut self, next: Option<(Serial, f64)>) -> io::Result<Option<i32>> {
-        let Some((serial, velocity)) = next else {
+    pub fn step(&mut self, next: Option<(EdgeKey, f64)>) -> io::Result<Option<i32>> {
+        let Some((key, velocity)) = next else {
             if self.active.take().is_some() {
                 self.arm(Duration::ZERO)?;
                 self.drain()?;
@@ -66,12 +73,12 @@ impl EdgeScroll {
         if self
             .active
             .as_ref()
-            .is_none_or(|tick| tick.serial != serial || tick.velocity.signum() != velocity.signum())
+            .is_none_or(|tick| tick.key != key || tick.velocity.signum() != velocity.signum())
         {
             self.arm(Duration::ZERO)?;
             self.drain()?;
             self.active = Some(Tick {
-                serial,
+                key,
                 velocity,
                 last: None,
                 remainder: 0.,

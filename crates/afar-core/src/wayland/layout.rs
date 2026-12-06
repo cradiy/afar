@@ -93,6 +93,14 @@ impl<'a> LayoutView<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ArrangeMode<'a> {
+    Normal,
+    Resize(&'a WindowId),
+    MovePan(&'a WindowId),
+    DragPan { animate: bool },
+}
+
 pub enum WindowPlacement {
     RecoverFloating {
         target: WindowMapping,
@@ -595,7 +603,7 @@ impl WaylandServer {
         &mut self,
         propose: impl FnOnce(&LayoutView<'_>) -> Vec<WindowPlacement>,
     ) -> Result<OperationOutcome, LayoutError> {
-        self.arrange(None, propose, None, None)
+        self.arrange(None, propose, ArrangeMode::Normal)
     }
 
     /// Validate one output's complete proposal before applying any placement.
@@ -605,7 +613,7 @@ impl WaylandServer {
         output: &WeakOutput,
         propose: impl FnOnce(&LayoutView<'_>) -> Vec<WindowPlacement>,
     ) -> Result<OperationOutcome, LayoutError> {
-        self.arrange(Some(output), propose, None, None)
+        self.arrange(Some(output), propose, ArrangeMode::Normal)
     }
 
     /// Apply a tiled resize proposal only while its original validated grab owns
@@ -624,7 +632,11 @@ impl WaylandServer {
             .output
             .as_ref()
             .map(|output| output.downgrade());
-        self.arrange(output.as_ref(), propose, Some(resize.target.id()), None)
+        self.arrange(
+            output.as_ref(),
+            propose,
+            ArrangeMode::Resize(resize.target.id()),
+        )
     }
 
     /// Translate accepted scrolling slots during the original pointer grab.
@@ -650,6 +662,52 @@ impl WaylandServer {
         if delta == 0 {
             return Ok(OperationOutcome::Unchanged);
         }
+        let output = self.window(&movement.window).unwrap().output.clone();
+        let placements =
+            self.scrolling_pan_placements(output.as_ref(), delta, Some(&movement.window))?;
+        let output = output.as_ref().map(|output| output.downgrade());
+        self.arrange(
+            output.as_ref(),
+            |_| placements,
+            ArrangeMode::MovePan(&movement.window),
+        )
+    }
+
+    /// Translate accepted scrolling slots on `output` during an active pointer data drag.
+    /// Sizes, modes, and membership do not change; pointer drag focus refreshes automatically.
+    pub fn pan_scrolling_drag(
+        &mut self,
+        output: &WeakOutput,
+        delta: i32,
+        animate: bool,
+    ) -> Result<OperationOutcome, LayoutError> {
+        if self.session_locked() {
+            return Err(OperationError::Locked.into());
+        }
+        if self.pointer_data_drag().is_none() {
+            return Err(OperationError::Busy.into());
+        }
+        let Some(scene_output) = self.state.outputs.get(output) else {
+            return Err(OperationError::NoOutput.into());
+        };
+        if delta == 0 {
+            return Ok(OperationOutcome::Unchanged);
+        }
+        let output_obj = scene_output.output.clone();
+        let placements = self.scrolling_pan_placements(Some(&output_obj), delta, None)?;
+        self.arrange(
+            Some(output),
+            |_| placements,
+            ArrangeMode::DragPan { animate },
+        )
+    }
+
+    fn scrolling_pan_placements(
+        &self,
+        output: Option<&smithay::output::Output>,
+        delta: i32,
+        exclude_root: Option<&WindowId>,
+    ) -> Result<Vec<WindowPlacement>, LayoutError> {
         let shift = |point: Point<i32, Logical>| -> Result<Point<i32, Logical>, LayoutError> {
             Ok((
                 point
@@ -660,11 +718,11 @@ impl WaylandServer {
             )
                 .into())
         };
-        let output = self.window(&movement.window).unwrap().output.clone();
+        let active_space = self.state.spaces.active();
         let mut placements = Vec::new();
         for window in self
             .mapped_windows()
-            .filter(|window| window.output == output)
+            .filter(|window| window.space == active_space && window.output.as_ref() == output)
         {
             if let Some(tiled) = window.tiled.filter(|tile| tile.mode_origin.is_some()) {
                 if window.is_changing_mode() {
@@ -694,7 +752,7 @@ impl WaylandServer {
                 while let Some(parent) = root.parent() {
                     root = self.window(parent).unwrap();
                 }
-                if root.id() != &movement.window
+                if exclude_root != Some(root.id())
                     && root.scrolling_origin().is_some()
                     && let Some(location) = window.location()
                 {
@@ -706,22 +764,24 @@ impl WaylandServer {
                 }
             }
         }
-        let output = output.as_ref().map(|output| output.downgrade());
-        self.arrange(
-            output.as_ref(),
-            |_| placements,
-            None,
-            Some(&movement.window),
-        )
+        Ok(placements)
     }
 
     fn arrange(
         &mut self,
         output: Option<&WeakOutput>,
         propose: impl FnOnce(&LayoutView<'_>) -> Vec<WindowPlacement>,
-        resizing: Option<&WindowId>,
-        moving: Option<&WindowId>,
+        mode: ArrangeMode<'_>,
     ) -> Result<OperationOutcome, LayoutError> {
+        let resizing = match mode {
+            ArrangeMode::Resize(id) => Some(id),
+            _ => None,
+        };
+        let moving = match mode {
+            ArrangeMode::MovePan(id) => Some(id),
+            _ => None,
+        };
+        let is_pan = matches!(mode, ArrangeMode::MovePan(_) | ArrangeMode::DragPan { .. });
         if output.is_some_and(|identity| self.state.outputs.get(identity).is_none()) {
             return Err(OperationError::NoOutput.into());
         }
@@ -774,10 +834,20 @@ impl WaylandServer {
             {
                 return Err(OperationError::Unsupported.into());
             }
-            if self.state.window_geometry_busy(window.id())
-                && resizing != Some(window.id())
-                && moving != Some(window.id())
-            {
+            let busy = match mode {
+                ArrangeMode::DragPan { .. } => {
+                    window.resize.is_some()
+                        || self.state.interaction.is_some()
+                        || self.state.popup_grab.is_some()
+                        || self.state.agent_window_geometry_busy(window.id())
+                }
+                _ => {
+                    self.state.window_geometry_busy(window.id())
+                        && resizing != Some(window.id())
+                        && moving != Some(window.id())
+                }
+            };
+            if busy {
                 return Err(OperationError::Busy.into());
             }
             let constraint_floating = match placement {
@@ -908,7 +978,7 @@ impl WaylandServer {
             // Scrolling moves constrained content with its column while retaining
             // the normal restore size. Other layouts keep output-anchored modes.
             let size =
-                size.filter(|_| moving.is_none() && window.mode() == super::WindowMode::Normal);
+                size.filter(|_| !is_pan && window.mode() == super::WindowMode::Normal);
             let location = if window.mode() == super::WindowMode::Normal {
                 location
             } else {
@@ -953,7 +1023,12 @@ impl WaylandServer {
         let mut stacking_order_changed = false;
         let motion_enabled = self.state.animate_placements();
         let speed = self.state.animations.speed();
-        let animate = motion_enabled && moving.is_none() && resizing.is_none();
+        let animate = motion_enabled
+            && match mode {
+                ArrangeMode::Normal => true,
+                ArrangeMode::DragPan { animate } => animate,
+                ArrangeMode::Resize(_) | ArrangeMode::MovePan(_) => false,
+            };
         let now = std::time::Instant::now();
         for checked in &checked {
             let id = checked.target.id();

@@ -1267,3 +1267,63 @@ fn unmapped_origin_drag_still_cancels_when_output_is_removed() {
     assert!(server.state.data_device.drag.is_none());
     assert_eq!(log.lock().unwrap().cancelled, 1);
 }
+
+#[test]
+fn space_switch_during_data_drag_keeps_drag_alive_and_enters_target_on_new_space() {
+    use wl_data_device_manager::DndAction as Action;
+    let mut server = server();
+    let space1 = server.active_space();
+    let space2 = server.ensure_interactive_space(2).unwrap();
+    let agent = server.create_agent_space("agent-worker");
+
+    let mut a = App::new(&mut server, (0, 0));
+    assert!(server.switch_space(space2));
+    let mut b = App::new(&mut server, (0, 0));
+    assert!(server.switch_space(space1));
+
+    let (source, log) = a.source(&["text/plain"]);
+    source.set_actions(Action::Move);
+    let icon = a.client.create_surface();
+    let image = a.client.buffer(2, 2, wl_shm::Format::Xrgb8888);
+    write_pixels(&image.file, 0, &[0xff22cc88; 4]);
+    image.attach(&icon);
+    icon.commit();
+    a.client.sync(&mut server);
+
+    start(&mut a, &mut server, Some(&source), Some(&icon));
+    a.native.surface.attach(None, 0, 0);
+    a.native.surface.commit();
+    a.client.sync(&mut server);
+    assert!(server.state.data_device.drag.is_some());
+    assert_eq!(log.lock().unwrap().cancelled, 0);
+
+    assert!(
+        !server.switch_space(agent),
+        "dragging must not switch into non-interactive agent spaces"
+    );
+    assert!(
+        server.switch_space(space2),
+        "active data drag must allow switching to another interactive space"
+    );
+    b.client.sync(&mut server);
+    a.client.sync(&mut server);
+    assert!(server.state.data_device.drag.is_some());
+    assert_eq!(log.lock().unwrap().cancelled, 0);
+    assert!(
+        b.log.lock().unwrap().entered.is_some(),
+        "target window on the newly active space must receive wl_data_device.enter"
+    );
+
+    let (serial, offer) = dropped_offer(&b);
+    offer.accept(serial, Some("text/plain".into()));
+    offer.set_actions(Action::Move, Action::Move);
+    b.client.sync(&mut server);
+
+    release(&mut server);
+    b.client.sync(&mut server);
+    a.client.sync(&mut server);
+    assert!(server.state.data_device.drag.is_none());
+    assert_eq!(b.log.lock().unwrap().drops, 1);
+    assert_eq!(log.lock().unwrap().dropped, 1);
+    assert_eq!(log.lock().unwrap().cancelled, 0);
+}

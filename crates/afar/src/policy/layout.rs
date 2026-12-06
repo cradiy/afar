@@ -97,6 +97,19 @@ impl Arrangement {
         }
     }
 
+    pub(super) fn step_scrolling_drag(
+        &mut self,
+        server: &mut WaylandServer,
+        layout: Layout,
+        direction: crate::commands::Direction,
+    ) -> bool {
+        if layout.selected == LayoutKind::Scrolling {
+            self.scrolling.step_drag(server, layout, direction)
+        } else {
+            false
+        }
+    }
+
     pub(super) fn update_drop_preview(
         &mut self,
         server: &mut WaylandServer,
