@@ -598,9 +598,9 @@ fn drag_copy_move_and_ask_transfer_after_drop_and_finish_once_without_changing_k
 }
 
 #[test]
-fn drag_cancellation_retires_sources_origin_host_and_output_without_dropping() {
+fn drag_cancellation_retires_sources_host_and_output_without_dropping() {
     use wl_data_device_manager::DndAction as Action;
-    for reason in [0, 2, 3, 4, 5, 6] {
+    for reason in [0, 3, 4, 5, 6] {
         let mut server = server();
         let mut a = App::new(&mut server, (0, 0));
         let mut b = App::new(&mut server, (12, 0));
@@ -617,11 +617,6 @@ fn drag_cancellation_retires_sources_origin_host_and_output_without_dropping() {
         match reason {
             0 => {
                 source.destroy();
-                a.client.sync(&mut server);
-            }
-            2 => {
-                a.native.surface.attach(None, 0, 0);
-                a.native.surface.commit();
                 a.client.sync(&mut server);
             }
             3 => server.set_input_active(false),
@@ -1182,4 +1177,93 @@ fn compositor_owned_png_clipboard_serves_wl_data_device_and_data_control_without
     let mut ext_actual = Vec::new();
     ext_reader.read_to_end(&mut ext_actual).unwrap();
     assert_eq!(ext_actual, png_bytes);
+}
+
+#[test]
+fn drag_with_icon_survives_origin_unmap_renders_post_start_offset_and_drops_on_target() {
+    use wl_data_device_manager::DndAction as Action;
+    let mut server = server();
+    let mut a = App::new(&mut server, (0, 0));
+    let mut b = App::new(&mut server, (12, 0));
+    let (source, log) = a.source(&["text/plain"]);
+    source.set_actions(Action::Move);
+
+    // Match GPUI's single-tab tear-off sequence: commit icon buffer before start_drag,
+    // apply wl_surface.offset after start_drag, then unmap the origin window.
+    let icon = a.client.create_surface();
+    let image = a.client.buffer(2, 2, wl_shm::Format::Xrgb8888);
+    write_pixels(&image.file, 0, &[0xff22cc88; 4]);
+    image.attach(&icon);
+    icon.commit();
+    a.client.sync(&mut server);
+
+    start(&mut a, &mut server, Some(&source), Some(&icon));
+    assert!(a.log.lock().unwrap().entered.is_some());
+    assert_eq!(a.log.lock().unwrap().leaves, 0);
+
+    icon.offset(-1, -1);
+    icon.commit();
+    a.native.surface.attach(None, 0, 0);
+    a.native.surface.commit();
+    a.client.sync(&mut server);
+
+    assert!(
+        server.state.data_device.drag.is_some(),
+        "drag with active source must survive origin unmap"
+    );
+    assert_eq!(log.lock().unwrap().cancelled, 0);
+
+    motion(&mut server, (6.0, 4.0));
+    a.client.sync(&mut server);
+    assert_eq!(
+        a.log.lock().unwrap().leaves,
+        1,
+        "unmapped origin must receive wl_data_device.leave"
+    );
+    let mut canvas = scene::Canvas::new((32, 8), (0, 0), 1.0);
+    let actual = canvas.draw_frame(&mut server);
+    assert_eq!(actual[3 * 32 + 5], 0xff22cc88);
+    assert_eq!(actual[4 * 32 + 6], 0xff22cc88);
+
+    motion(&mut server, (12.5, 0.5));
+    b.client.sync(&mut server);
+    let (serial, offer) = dropped_offer(&b);
+    offer.accept(serial, Some("text/plain".into()));
+    offer.set_actions(Action::Move, Action::Move);
+    b.client.sync(&mut server);
+
+    release(&mut server);
+    b.client.sync(&mut server);
+    a.client.sync(&mut server);
+    assert!(server.state.data_device.drag.is_none());
+    assert_eq!(b.log.lock().unwrap().drops, 1);
+    assert_eq!(log.lock().unwrap().dropped, 1);
+    assert_eq!(log.lock().unwrap().cancelled, 0);
+}
+
+#[test]
+fn unmapped_origin_drag_still_cancels_when_output_is_removed() {
+    use wl_data_device_manager::DndAction as Action;
+    let mut server = server();
+    let mut a = App::new(&mut server, (0, 0));
+    let (source, log) = a.source(&["text/plain"]);
+    source.set_actions(Action::Move);
+    let icon = a.client.create_surface();
+    let image = a.client.buffer(2, 2, wl_shm::Format::Xrgb8888);
+    write_pixels(&image.file, 0, &[0xff22cc88; 4]);
+    image.attach(&icon);
+    icon.commit();
+    a.client.sync(&mut server);
+
+    start(&mut a, &mut server, Some(&source), Some(&icon));
+    a.native.surface.attach(None, 0, 0);
+    a.native.surface.commit();
+    a.client.sync(&mut server);
+    assert!(server.state.data_device.drag.is_some());
+    assert_eq!(log.lock().unwrap().cancelled, 0);
+
+    server.remove_output(&server.output_identity().unwrap());
+    a.client.sync(&mut server);
+    assert!(server.state.data_device.drag.is_none());
+    assert_eq!(log.lock().unwrap().cancelled, 1);
 }

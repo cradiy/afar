@@ -108,12 +108,19 @@ impl State {
         &self,
         identity: &smithay::output::WeakOutput,
     ) -> bool {
-        self.data_device
-            .drag
-            .as_ref()
-            .and_then(|drag| self.surface_owner(&drag.origin))
+        let Some(drag) = self.data_device.drag.as_ref() else {
+            return false;
+        };
+        let output = self
+            .surface_owner(&drag.origin)
             .and_then(|owner| self.scene_owner_output(&owner))
-            .is_some_and(|output| output.output == *identity)
+            .or_else(|| {
+                self.outputs
+                    .iter()
+                    .find(|output| output.configuration.bounds().contains(drag.position))
+                    .or_else(|| self.outputs.focused())
+            });
+        output.is_some_and(|output| output.output == *identity)
     }
 
     pub(in super::super) fn cancel_output_drag(&mut self, identity: &smithay::output::WeakOutput) {
@@ -147,10 +154,12 @@ impl State {
     }
 
     pub(in super::super) fn refresh_drag(&mut self) {
-        if self.data_device.drag.as_ref().is_some_and(|drag| {
-            !drag.source.alive()
-                || (drag.toplevel.is_none() && self.surface_origin(&drag.origin).is_none())
-        }) {
+        if self
+            .data_device
+            .drag
+            .as_ref()
+            .is_some_and(|drag| !drag.source.alive())
+        {
             self.cancel_drag();
         }
         self.refresh_toplevel_drag();

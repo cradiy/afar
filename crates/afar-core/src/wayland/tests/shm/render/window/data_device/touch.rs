@@ -240,7 +240,7 @@ fn stale_touch_origins_and_released_initiating_contacts_cannot_authorize_drag() 
 
 #[test]
 fn touch_drag_cancellation_retires_offers_without_releasing_an_unrelated_mouse_grab() {
-    for reason in [0, 2, 3, 4, 5, 6, 7, 8, 9] {
+    for reason in [0, 3, 4, 5, 6, 7, 8, 9] {
         let mut server = server();
         server.state.set_touch_available(true);
         if reason == 8 {
@@ -262,10 +262,6 @@ fn touch_drag_cancellation_retires_offers_without_releasing_an_unrelated_mouse_g
         b.client.sync(&mut server);
         match reason {
             0 => source.destroy(),
-            2 => {
-                a.native.surface.attach(None, 0, 0);
-                a.native.surface.commit();
-            }
             3 => server.set_input_active(false),
             4 => {
                 server.remove_output(&server.output_identity().unwrap());
@@ -318,4 +314,43 @@ fn touch_drag_cancellation_retires_offers_without_releasing_an_unrelated_mouse_g
             "cancelled offer remained readable, reason {reason}"
         );
     }
+}
+
+#[test]
+fn touch_drag_survives_origin_unmap_and_drops_on_target() {
+    let mut server = server();
+    server.state.set_touch_available(true);
+    let mut a = App::new(&mut server, (0, 0));
+    let mut b = App::new(&mut server, (12, 0));
+    let (source, log) = a.source(&["text/plain"]);
+    source.set_actions(Action::Move);
+    let icon = a.client.create_surface();
+    let image = a.client.buffer(2, 2, wl_shm::Format::Xrgb8888);
+    write_pixels(&image.file, 0, &[0xff22cc88; 4]);
+    image.attach(&icon);
+    icon.commit();
+    a.client.sync(&mut server);
+
+    let (_touch, _) = start_touch(&mut a, &mut server, Some(&source), Some(&icon));
+    a.native.surface.attach(None, 0, 0);
+    a.native.surface.commit();
+    a.client.sync(&mut server);
+    assert!(server.state.data_device.drag.is_some());
+    assert_eq!(log.lock().unwrap().cancelled, 0);
+
+    touch_motion(&mut server, 0, (12.5, 0.5));
+    b.client.sync(&mut server);
+    let (serial, offer) = dropped_offer(&b);
+    offer.accept(serial, Some("text/plain".into()));
+    offer.set_actions(Action::Move, Action::Move);
+    b.client.sync(&mut server);
+
+    input::up(&mut server, 0);
+    server.state.touch_frame();
+    b.client.sync(&mut server);
+    a.client.sync(&mut server);
+    assert!(server.state.data_device.drag.is_none());
+    assert_eq!(b.log.lock().unwrap().drops, 1);
+    assert_eq!(log.lock().unwrap().dropped, 1);
+    assert_eq!(log.lock().unwrap().cancelled, 0);
 }
