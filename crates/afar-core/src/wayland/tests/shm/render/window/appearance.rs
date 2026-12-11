@@ -390,4 +390,34 @@ fn inactive_focus_ring_inactive_dim_and_window_rule_opacity_render_and_invalidat
     let (restored, changed) = canvas.draw(&server);
     assert!(changed);
     assert_eq!(at(&restored, 110, 40), BLUE);
+
+    // Per-window focus-color rule overrides the focused ring color even when
+    // the global focus ring color is transparent, and tracks live title updates.
+    const GREEN: u32 = 0xff00ff00;
+    server.set_appearance(Appearance {
+        corner_radius: 0,
+        focus_width: 2,
+        focus_color: [0.0; 4],
+        inactive_focus_color: [0.0; 4],
+        inactive_dim: 0.0,
+    });
+    server.set_focus_color_rules(vec![crate::wayland::FocusColorRule {
+        app_id: Some("org.example.Beta".into()),
+        title: Some("*alert*".into()),
+        color: [0.0, 1.0, 0.0, 1.0],
+    }]);
+    let (before_title, _) = canvas.draw(&server);
+    assert_eq!(at(&before_title, 110, 19), WHITE);
+
+    b.top.set_title("ssh alert".into());
+    b.surface.commit();
+    client.sync(&mut server);
+    let (matched_title, changed) = canvas.draw(&server);
+    assert!(changed);
+    assert_eq!(at(&matched_title, 110, 19), GREEN);
+
+    server.set_focus_color_rules(Vec::new());
+    let (cleared_rule, changed) = canvas.draw(&server);
+    assert!(changed);
+    assert_eq!(at(&cleared_rule, 110, 19), WHITE);
 }

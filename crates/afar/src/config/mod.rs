@@ -240,6 +240,7 @@ pub(crate) struct WindowRule {
     pub open_on_space: Option<u32>,
     pub open_on_output: Option<std::sync::Arc<str>>,
     pub opacity: Option<f32>,
+    pub focus_color: Option<[f32; 4]>,
     pub floating_size: Option<Size<i32, Logical>>,
 }
 
@@ -300,6 +301,9 @@ impl WindowRule {
         }
         if later.opacity.is_some() {
             self.opacity = later.opacity;
+        }
+        if later.focus_color.is_some() {
+            self.focus_color = later.focus_color;
         }
         if later.floating_size.is_some() {
             self.floating_size = later.floating_size;
@@ -728,6 +732,9 @@ impl Settings {
                                             )
                                         })?;
                                     value.opacity = Some(opacity as f32);
+                                }
+                                "focus-color" => {
+                                    value.focus_color = Some(reader.color(parameter)?);
                                 }
                                 "column-width" => {
                                     value.column_width = Some(reader.column_ratio(parameter)?)

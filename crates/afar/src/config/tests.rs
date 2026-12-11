@@ -1231,6 +1231,7 @@ fn inactive_appearance_window_rule_opacity_open_on_output_and_output_bindings_pa
             rule app-id="foot" {
                 opacity 0.85
                 open-on-output "DP-2"
+                focus-color "#00ff00"
             }
         }
         bindings {
@@ -1250,6 +1251,10 @@ fn inactive_appearance_window_rule_opacity_open_on_output_and_output_bindings_pa
         Some("DP-2")
     );
     assert!((settings.window_rules[0].rule.opacity.unwrap() - 0.85).abs() < 1e-6);
+    assert_eq!(
+        settings.window_rules[0].rule.focus_color,
+        Some([0.0, 1.0, 0.0, 1.0])
+    );
     assert_eq!(
         settings.bindings[&Chord::parse("Super+Alt+Right").unwrap()].action,
         Action::FocusOutput(OutputTarget::Direction(Direction::Right))
@@ -1273,6 +1278,7 @@ fn inactive_appearance_window_rule_opacity_open_on_output_and_output_bindings_pa
         "appearance { focus-ring { inactive-color \"invalid\"; } }",
         "window-rules { rule app-id=\"foot\" { opacity 0.0; } }",
         "window-rules { rule app-id=\"foot\" { opacity 1.5; } }",
+        "window-rules { rule app-id=\"foot\" { focus-color \"red\"; } }",
         "window-rules { rule app-id=\"foot\" { open-on-output \"\"; } }",
         "bindings { bind \"Super+Alt+Right\" { focus.output; } }",
         "bindings { bind \"Super+Alt+Right\" { focus.output direction=\"right\" name=\"DP-1\"; } }",

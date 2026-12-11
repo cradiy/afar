@@ -55,6 +55,31 @@ impl OpacityRule {
     }
 }
 
+/// Per-window focus-ring color override matched against `app_id` and/or `title`
+/// glob patterns. Color is premultiplied RGBA.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FocusColorRule {
+    pub app_id: Option<String>,
+    pub title: Option<String>,
+    pub color: [f32; 4],
+}
+
+impl FocusColorRule {
+    pub(super) fn matches(&self, app_id: Option<&str>, title: Option<&str>) -> bool {
+        if let Some(pattern) = self.app_id.as_deref()
+            && !app_id.is_some_and(|value| super::glob_match(pattern, value))
+        {
+            return false;
+        }
+        if let Some(pattern) = self.title.as_deref()
+            && !title.is_some_and(|value| super::glob_match(pattern, value))
+        {
+            return false;
+        }
+        true
+    }
+}
+
 /// Compositor-owned drop shadow styling. Colors are premultiplied RGBA.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShadowStyle {
@@ -113,6 +138,14 @@ impl WaylandServer {
         self.state.opacity_rules = rules;
         self.state.output_update = true;
     }
+
+    pub fn set_focus_color_rules(&mut self, rules: Vec<FocusColorRule>) {
+        if self.state.focus_color_rules == rules {
+            return;
+        }
+        self.state.focus_color_rules = rules;
+        self.state.output_update = true;
+    }
 }
 
 impl super::State {
@@ -129,6 +162,22 @@ impl super::State {
         for rule in &self.opacity_rules {
             if rule.matches(app_id.as_deref(), title.as_deref()) {
                 resolved = rule.opacity.clamp(0.05, 1.0);
+            }
+        }
+        resolved
+    }
+
+    pub(super) fn window_rule_focus_color(&self, id: &super::WindowId) -> Option<[f32; 4]> {
+        if self.focus_color_rules.is_empty() {
+            return None;
+        }
+        let window = self.windows.get(&id.surface)?;
+        let app_id = window.app_id();
+        let title = window.title();
+        let mut resolved = None;
+        for rule in &self.focus_color_rules {
+            if rule.matches(app_id.as_deref(), title.as_deref()) {
+                resolved = Some(rule.color);
             }
         }
         resolved

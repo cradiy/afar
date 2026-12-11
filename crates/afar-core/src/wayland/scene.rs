@@ -577,7 +577,9 @@ impl WaylandServer {
         let style = self.state.appearance;
         let focus_ring = !self.state.client_window_decorations
             && style.focus_width > 0
-            && (style.focus_color[3] > 0. || style.inactive_focus_color[3] > 0.);
+            && (style.focus_color[3] > 0.
+                || style.inactive_focus_color[3] > 0.
+                || !self.state.focus_color_rules.is_empty());
         let has_dock = !self.state.closing.is_empty()
             || self.state.windows.values().any(Window::has_dock_opening);
         let programs = if style.corner_radius > 0
@@ -633,7 +635,9 @@ impl WaylandServer {
         let style = self.state.appearance;
         let focus_ring = !self.state.client_window_decorations
             && style.focus_width > 0
-            && (style.focus_color[3] > 0. || style.inactive_focus_color[3] > 0.);
+            && (style.focus_color[3] > 0.
+                || style.inactive_focus_color[3] > 0.
+                || !self.state.focus_color_rules.is_empty());
         let output_bounds = target.map(|config| {
             Rectangle::new(
                 (config.location - output_origin)
@@ -1084,9 +1088,12 @@ impl WaylandServer {
                             )
                         });
                         let window_shape = Shape::new(rect, style.corner_radius, output_origin, scale);
+                        let active_focus_color = window
+                            .and_then(|id| self.state.window_rule_focus_color(id))
+                            .unwrap_or(style.focus_color);
                         let ring_color = std::array::from_fn(|i| {
                             let u = style.inactive_focus_color[i];
-                            let f = style.focus_color[i];
+                            let f = active_focus_color[i];
                             (u + (f - u) * focus_weight) * opacity
                         });
                         if window.is_some()

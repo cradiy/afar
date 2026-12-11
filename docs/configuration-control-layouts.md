@@ -154,8 +154,9 @@ validator accepts these top-level sections:
     `#false` | `"<name>"`), `open-maximized`, `open-fullscreen`,
     `open-on-space` (`1..=9`, preserving the active space unless
     `focus-on-open #true` is set), `open-on-output` (`"<NAME>"`), `opacity`
-    (`0.05..=1.0`, live-reloaded per matching window), `column-width`, and
-    `floating-size`.
+    (`0.05..=1.0`, live-reloaded per matching window), `focus-color`
+    (`"#RRGGBB"` / `"#RRGGBBAA"`, live-reloaded per-window focus ring color
+    override), `column-width`, and `floating-size`.
     `open-maximized #true` and `open-fullscreen #true` cannot be combined on the
     same rule; `sticky #true` and `scratchpad` imply floating placement and
     cannot be combined with `open-floating #false` or `column-width`.

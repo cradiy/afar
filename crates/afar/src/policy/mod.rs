@@ -144,6 +144,7 @@ impl DesktopPolicy {
         server.set_titlebar_overrides(titlebar_overrides(&settings));
         server.set_block_out_rules(block_out_rules(&settings));
         server.set_opacity_rules(opacity_rules(&settings));
+        server.set_focus_color_rules(focus_color_rules(&settings));
         server.set_client_window_decorations(
             settings.layout.selected == crate::config::LayoutKind::Floating,
         );
@@ -391,6 +392,7 @@ impl DesktopPolicy {
         server.set_titlebar_overrides(titlebar_overrides(&settings));
         server.set_block_out_rules(block_out_rules(&settings));
         server.set_opacity_rules(opacity_rules(&settings));
+        server.set_focus_color_rules(focus_color_rules(&settings));
         server.set_client_window_decorations(
             settings.layout.selected == crate::config::LayoutKind::Floating,
         );
@@ -1895,6 +1897,23 @@ fn opacity_rules(settings: &Settings) -> Vec<afar_core::wayland::OpacityRule> {
                     app_id: entry.matcher.app_id.clone(),
                     title: entry.matcher.title.clone(),
                     opacity,
+                })
+        })
+        .collect()
+}
+
+fn focus_color_rules(settings: &Settings) -> Vec<afar_core::wayland::FocusColorRule> {
+    settings
+        .window_rules
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .rule
+                .focus_color
+                .map(|color| afar_core::wayland::FocusColorRule {
+                    app_id: entry.matcher.app_id.clone(),
+                    title: entry.matcher.title.clone(),
+                    color,
                 })
         })
         .collect()

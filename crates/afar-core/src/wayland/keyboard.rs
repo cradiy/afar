@@ -681,7 +681,8 @@ impl State {
         let global_focus_effect = (!self.client_window_decorations
             && self.appearance.focus_width > 0
             && (self.appearance.focus_color[3] > 0.
-                || self.appearance.inactive_focus_color[3] > 0.))
+                || self.appearance.inactive_focus_color[3] > 0.
+                || !self.focus_color_rules.is_empty()))
             || self.appearance.inactive_dim > 0.
             || self.shadow.enabled;
         if self.animate_placements() && previous != next {
