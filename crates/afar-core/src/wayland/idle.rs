@@ -34,6 +34,7 @@ pub(super) struct Idle {
     armed: Option<Instant>,
     inhibitors: HashMap<ObjectId, usize>,
     visibility: HashMap<smithay::output::WeakOutput, SceneVisibility>,
+    external_inhibited: bool,
     inhibited: bool,
     _inhibit: IdleInhibitManagerState,
 }
@@ -62,6 +63,7 @@ impl Idle {
             armed: None,
             inhibitors: HashMap::new(),
             visibility: HashMap::new(),
+            external_inhibited: false,
             inhibited: false,
             _inhibit: IdleInhibitManagerState::new::<State>(display),
         })
@@ -141,6 +143,22 @@ impl WaylandServer {
     /// such as a backend VT shortcut. Virtual replay must not call this method.
     pub fn notify_seat_activity(&mut self) {
         self.state.notify_activity();
+    }
+
+    /// Apply or release external (for example, D-Bus portal) idle inhibition.
+    /// Active inhibition suppresses non-input-only `ext_idle_notify_v1` timeouts
+    /// while the session is active, and rearms timers when released.
+    pub fn set_external_idle_inhibited(&mut self, inhibited: bool) {
+        if self.state.idle.external_inhibited == inhibited {
+            return;
+        }
+        self.state.idle.external_inhibited = inhibited;
+        self.refresh_idle_inhibition();
+        let _ = self.state.idle.refresh();
+    }
+
+    pub fn idle_inhibited(&self) -> bool {
+        self.state.idle.inhibited
     }
 }
 

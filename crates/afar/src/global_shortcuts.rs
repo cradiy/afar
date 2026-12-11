@@ -1,6 +1,9 @@
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
@@ -48,6 +51,19 @@ pub(crate) struct PortalAppearanceChannel {
     pub wake: async_channel::Sender<()>,
 }
 
+pub(crate) struct PortalSessionLockChannel {
+    pub locked: Arc<AtomicBool>,
+    pub wake: async_channel::Sender<()>,
+}
+
+impl PortalSessionLockChannel {
+    pub fn set_locked(&self, locked: bool) {
+        if self.locked.swap(locked, Ordering::AcqRel) != locked {
+            let _ = self.wake.try_send(());
+        }
+    }
+}
+
 pub(crate) struct Registry {
     entries: BTreeMap<BindingId, Binding>,
     chords: BTreeMap<Chord, BindingId>,
@@ -56,6 +72,7 @@ pub(crate) struct Registry {
     notices: Vec<Notice>,
     pub portal: Option<async_channel::Sender<Notice>>,
     pub portal_appearance: Option<PortalAppearanceChannel>,
+    pub portal_session_locked: Option<PortalSessionLockChannel>,
 }
 
 impl Default for Registry {
@@ -68,6 +85,7 @@ impl Default for Registry {
             notices: Vec::new(),
             portal: None,
             portal_appearance: None,
+            portal_session_locked: None,
         }
     }
 }

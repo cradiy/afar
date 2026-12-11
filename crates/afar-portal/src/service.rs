@@ -493,6 +493,12 @@ impl Backend {
     }
 }
 
+const SCREENSHOT_TARGET_SCREEN: u32 = 1;
+const SCREENSHOT_TARGET_WINDOW: u32 = 2;
+const SCREENSHOT_TARGET_AREA: u32 = 4;
+const SCREENSHOT_AVAILABLE_TARGETS: u32 =
+    SCREENSHOT_TARGET_SCREEN | SCREENSHOT_TARGET_WINDOW | SCREENSHOT_TARGET_AREA;
+
 struct ScreenshotBackend {
     path: PathBuf,
     access: Option<String>,
@@ -521,8 +527,25 @@ impl ScreenshotBackend {
         app_id: &str,
         parent_window: &str,
         interactive: bool,
+        requested_target: Option<u32>,
         cancelled: async_channel::Receiver<()>,
     ) -> Result<(u32, Dict)> {
+        if requested_target == Some(SCREENSHOT_TARGET_AREA) {
+            let Some(frame) = crate::picker::select_area(self.path.clone(), cancelled).await?
+            else {
+                return Ok((1, Dict::new()));
+            };
+            let (_file_path, uri) =
+                crate::screenshot::write_screenshot_png(frame.size, &frame.pixels)?;
+            return Ok((
+                0,
+                HashMap::from([(
+                    "uri".into(),
+                    OwnedValue::from(zbus::zvariant::Str::from(uri)),
+                )]),
+            ));
+        }
+
         let sources = future::or(
             async { Some(crate::discover(self.path.clone()).await) },
             async {
@@ -534,11 +557,25 @@ impl ScreenshotBackend {
         let Some(sources) = sources else {
             return Ok((1, Dict::new()));
         };
-        let sources = sources?;
+        let mut sources = sources?;
+        match requested_target {
+            Some(SCREENSHOT_TARGET_SCREEN) => {
+                sources.retain(|source| matches!(source.target, SourceTarget::Monitor(_)));
+            }
+            Some(SCREENSHOT_TARGET_WINDOW) => {
+                sources.retain(|source| matches!(source.target, SourceTarget::Window(_)));
+            }
+            _ => {}
+        }
         if sources.is_empty() {
             return Ok((2, Dict::new()));
         }
-        let target = if interactive {
+        let needs_selector = match requested_target {
+            Some(SCREENSHOT_TARGET_WINDOW) => true,
+            Some(SCREENSHOT_TARGET_SCREEN) => interactive,
+            _ => interactive,
+        };
+        let target = if needs_selector {
             let application = if app_id.is_empty() {
                 "An application"
             } else {
@@ -600,7 +637,12 @@ impl ScreenshotBackend {
 impl ScreenshotBackend {
     #[zbus(property, name = "version")]
     fn version(&self) -> u32 {
-        2
+        3
+    }
+
+    #[zbus(property, name = "AvailableTargets")]
+    fn available_targets(&self) -> u32 {
+        SCREENSHOT_AVAILABLE_TARGETS
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -620,6 +662,21 @@ impl ScreenshotBackend {
             .transpose()
             .map_err(|_| fdo::Error::InvalidArgs("interactive must be a boolean".into()))?
             .unwrap_or(false);
+        let requested_target = options
+            .get("target")
+            .map(u32::try_from)
+            .transpose()
+            .map_err(|_| fdo::Error::InvalidArgs("target must be a uint32".into()))?;
+        if let Some(target) = requested_target
+            && !matches!(
+                target,
+                SCREENSHOT_TARGET_SCREEN | SCREENSHOT_TARGET_WINDOW | SCREENSHOT_TARGET_AREA
+            )
+        {
+            return Err(fdo::Error::InvalidArgs(format!(
+                "Unsupported screenshot target {target}"
+            )));
+        }
         let cancelled = self
             .request(connection.object_server(), &handle, owner)
             .await?;
@@ -630,6 +687,7 @@ impl ScreenshotBackend {
                 &app_id,
                 &parent_window,
                 interactive,
+                requested_target,
                 cancelled,
             )
             .await;

@@ -24,12 +24,16 @@ use zbus::{
 
 use crate::{
     config::{Chord, EffectivePortalAppearance, Settings},
-    global_shortcuts::{Kind, Notice, Owner, PortalAppearanceChannel, Registry},
+    global_shortcuts::{
+        Kind, Notice, Owner, PortalAppearanceChannel, PortalSessionLockChannel, Registry,
+    },
 };
 
 mod backend;
+mod inhibit;
 mod settings;
 use backend::{Backend, BackendSignals, SessionObject};
+use inhibit::{InhibitBackend, InhibitState};
 use settings::SettingsBackend;
 
 const BUS: &str = "org.freedesktop.impl.portal.desktop.afar";
@@ -60,6 +64,7 @@ enum Action {
     List(u64, String),
     Close(u64, String),
     RemoveOwner(String),
+    SetIdleInhibited(bool),
     Stop,
 }
 enum Answer {
@@ -117,6 +122,7 @@ pub(crate) fn install<S: 'static>(
     handle: &LoopHandle<'static, S>,
     registry: Rc<RefCell<Registry>>,
     settings: Rc<RefCell<Settings>>,
+    mut on_idle_inhibit: impl FnMut(&mut S, bool) + 'static,
 ) -> io::Result<Service<S>> {
     let (ping, source) = make_ping()?;
     let (send, commands) = async_channel::bounded::<Message>(64);
@@ -124,6 +130,8 @@ pub(crate) fn install<S: 'static>(
     let initial_appearance = settings.borrow().effective_portal_appearance();
     let appearance = Arc::new(Mutex::new(initial_appearance));
     let (appearance_wake, appearance_changed) = async_channel::bounded(1);
+    let session_locked = Arc::new(AtomicBool::new(false));
+    let (lock_wake, lock_changed) = async_channel::bounded(1);
     {
         let mut guard = registry.borrow_mut();
         guard.portal = Some(events);
@@ -131,13 +139,17 @@ pub(crate) fn install<S: 'static>(
             current: appearance.clone(),
             wake: appearance_wake,
         });
+        guard.portal_session_locked = Some(PortalSessionLockChannel {
+            locked: session_locked.clone(),
+            wake: lock_wake,
+        });
     }
     let (stop, stopping) = async_channel::bounded(1);
     let mut sessions = BTreeMap::<u64, CoreSession>::new();
     let mut next = 0_u64;
     let wake = ping.clone();
     let token = handle
-        .insert_source(source, move |_, _, _| {
+        .insert_source(source, move |_, _, state| {
             for _ in 0..64 {
                 let Ok(message) = commands.try_recv() else {
                     break;
@@ -151,6 +163,7 @@ pub(crate) fn install<S: 'static>(
                         &settings.borrow(),
                         &mut sessions,
                         &mut next,
+                        |inhibited| on_idle_inhibit(state, inhibited),
                     )
                 };
                 // The portal may cancel and drop its request while the core applies it.
@@ -174,6 +187,8 @@ pub(crate) fn install<S: 'static>(
                 notifications,
                 appearance,
                 appearance_changed,
+                session_locked,
+                lock_changed,
                 stopping,
             )) && !shutdown.is_closed()
             {
@@ -195,6 +210,7 @@ fn process(
     settings: &Settings,
     sessions: &mut BTreeMap<u64, CoreSession>,
     next: &mut u64,
+    mut on_idle_inhibit: impl FnMut(bool),
 ) -> fdo::Result<Answer> {
     match action {
         Action::Create(owner) => {
@@ -227,6 +243,10 @@ fn process(
             }
             Ok(Answer::Done)
         }
+        Action::SetIdleInhibited(inhibited) => {
+            on_idle_inhibit(inhibited);
+            Ok(Answer::Done)
+        }
         Action::Stop => {
             for &id in sessions.keys() {
                 registry.remove_owner(Owner::Portal(id));
@@ -234,6 +254,8 @@ fn process(
             sessions.clear();
             registry.portal = None;
             registry.portal_appearance = None;
+            registry.portal_session_locked = None;
+            on_idle_inhibit(false);
             Ok(Answer::Done)
         }
         Action::Bind(id, owner, definitions) => {
@@ -346,11 +368,15 @@ async fn run(
     events: Receiver<Notice>,
     appearance: Arc<Mutex<EffectivePortalAppearance>>,
     appearance_changed: Receiver<()>,
+    session_locked: Arc<AtomicBool>,
+    lock_changed: Receiver<()>,
     stop: Receiver<()>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let metadata: Metadata = Arc::new(Mutex::new(HashMap::new()));
     let creation = Arc::new(async_lock::Mutex::new(()));
+    let inhibit_state = Arc::new(Mutex::new(InhibitState::default()));
     let mut last_appearance = *appearance.lock().unwrap();
+    let mut last_locked = session_locked.load(Ordering::Acquire);
     let connection = zbus::connection::Builder::session()?
         .name(BUS)?
         .max_queued(64)
@@ -368,6 +394,15 @@ async fn run(
                 appearance: appearance.clone(),
             },
         )?
+        .serve_at(
+            ROOT,
+            InhibitBackend {
+                core: core.clone(),
+                creation: creation.clone(),
+                state: inhibit_state.clone(),
+                session_locked: session_locked.clone(),
+            },
+        )?
         .build()
         .await?;
     let dbus = zbus::fdo::DBusProxy::new(&connection).await?;
@@ -375,6 +410,7 @@ async fn run(
     enum Next {
         Notice(Result<Notice, async_channel::RecvError>),
         Appearance(Result<(), async_channel::RecvError>),
+        SessionLock(Result<(), async_channel::RecvError>),
         Owner(Option<zbus::fdo::NameOwnerChanged>),
         Stop,
     }
@@ -384,7 +420,10 @@ async fn run(
                 future::or(async { Next::Notice(events.recv().await) }, async {
                     Next::Appearance(appearance_changed.recv().await)
                 }),
-                async { Next::Owner(owners.next().await) },
+                future::or(
+                    async { Next::SessionLock(lock_changed.recv().await) },
+                    async { Next::Owner(owners.next().await) },
+                ),
             ),
             async {
                 let _ = stop.recv().await;
@@ -393,7 +432,11 @@ async fn run(
         )
         .await;
         match next {
-            Next::Stop | Next::Notice(Err(_)) | Next::Appearance(Err(_)) | Next::Owner(None) => {
+            Next::Stop
+            | Next::Notice(Err(_))
+            | Next::Appearance(Err(_))
+            | Next::SessionLock(Err(_))
+            | Next::Owner(None) => {
                 break;
             }
             Next::Appearance(Ok(())) => {
@@ -404,12 +447,26 @@ async fn run(
                     last_appearance = current;
                 }
             }
+            Next::SessionLock(Ok(())) => {
+                let current = session_locked.load(Ordering::Acquire);
+                if current != last_locked {
+                    inhibit::emit_state_changed(
+                        &connection,
+                        &inhibit_state,
+                        current,
+                        inhibit::SESSION_RUNNING,
+                    )
+                    .await?;
+                    last_locked = current;
+                }
+            }
             Next::Owner(Some(event)) => {
                 let args = event.args()?;
                 if args.name().starts_with(':') && args.new_owner().is_none() {
                     let _creation = creation.lock().await;
                     let owner = args.name().to_string();
                     core.action(Action::RemoveOwner(owner.clone())).await?;
+                    inhibit::remove_owner(&connection, &core, &inhibit_state, &owner).await?;
                     let paths: Vec<_> = {
                         let mut metadata = metadata.lock().unwrap();
                         let paths = metadata

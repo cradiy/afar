@@ -46,6 +46,7 @@ impl Drop for Process {
 
 enum InputEvent {
     Click { x: f64, y: f64 },
+    Drag { x0: f64, y0: f64, x1: f64, y1: f64 },
     Escape,
 }
 
@@ -117,6 +118,13 @@ impl InteractiveServer {
                             let now = InputTime::now();
                             server.pointer_motion((x, y).into(), now);
                             server.pointer_button(0x110, ButtonState::Pressed, now);
+                            server.pointer_button(0x110, ButtonState::Released, now);
+                        }
+                        InputEvent::Drag { x0, y0, x1, y1 } => {
+                            let now = InputTime::now();
+                            server.pointer_motion((x0, y0).into(), now);
+                            server.pointer_button(0x110, ButtonState::Pressed, now);
+                            server.pointer_motion((x1, y1).into(), now);
                             server.pointer_button(0x110, ButtonState::Released, now);
                         }
                         InputEvent::Escape => {
@@ -254,7 +262,29 @@ fn screenshot_and_pick_color_portal_capture_png_sample_pixel_and_cancel() {
         )
         .await
         .unwrap();
-        assert_eq!(proxy.get_property::<u32>("version").await.unwrap(), 2);
+        assert_eq!(proxy.get_property::<u32>("version").await.unwrap(), 3);
+        assert_eq!(
+            proxy.get_property::<u32>("AvailableTargets").await.unwrap(),
+            7
+        );
+
+        // 0. Unsupported target values are rejected with InvalidArgs.
+        for bad_target in [0_u32, 3_u32, 8_u32] {
+            let handle = OwnedObjectPath::try_from(format!(
+                "/org/freedesktop/portal/desktop/request/bad_target_{bad_target}"
+            ))
+            .unwrap();
+            let mut opts = Dict::new();
+            opts.insert("target".into(), OwnedValue::from(bad_target));
+            let err = proxy
+                .call::<_, _, (u32, Dict)>("Screenshot", &(handle, "org.example.App", "", opts))
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("InvalidArgs"),
+                "expected InvalidArgs for target={bad_target}, got {err}"
+            );
+        }
 
         // 1. Non-interactive Screenshot -> PNG file URI with expected pixels.
         let handle =
@@ -325,6 +355,75 @@ fn screenshot_and_pick_color_portal_capture_png_sample_pixel_and_cancel() {
             .await
             .unwrap();
         esc_waiter.join().unwrap();
+        assert_eq!(response, 1);
+
+        // 4. Screenshot v3 Area (target=4) -> drag region and verify cropped PNG dimensions & pixels.
+        server.crosshair_ready.store(false, Ordering::Release);
+        let input_tx = server.input_tx.clone();
+        let drag_waiter = {
+            let ready = server.crosshair_ready.clone();
+            thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !ready.load(Ordering::Acquire) {
+                    assert!(Instant::now() < deadline, "area crosshair never became active");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                input_tx
+                    .send(InputEvent::Drag {
+                        x0: 2.0,
+                        y0: 3.0,
+                        x1: 10.0,
+                        y1: 9.0,
+                    })
+                    .unwrap();
+            })
+        };
+        let handle =
+            OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/area1").unwrap();
+        let mut area_opts = Dict::new();
+        area_opts.insert("target".into(), OwnedValue::from(4_u32));
+        let (response, results): (u32, Dict) = proxy
+            .call("Screenshot", &(handle, "org.example.App", "", area_opts))
+            .await
+            .unwrap();
+        drag_waiter.join().unwrap();
+        assert_eq!(response, 0);
+        let uri = <&str>::try_from(&results["uri"]).unwrap();
+        let file_path = PathBuf::from(uri.strip_prefix("file://").unwrap());
+        let bytes = fs::read(&file_path).unwrap();
+        let decoder = png::Decoder::new(std::io::Cursor::new(&bytes));
+        let mut reader = decoder.read_info().unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut pixels).unwrap();
+        assert_eq!((info.width, info.height), (8, 6));
+        assert!(pixels[0].abs_diff(0xe0) <= 2, "got R={}", pixels[0]);
+        assert!(pixels[1].abs_diff(0x40) <= 2, "got G={}", pixels[1]);
+        assert!(pixels[2].abs_diff(0x80) <= 2, "got B={}", pixels[2]);
+        assert_eq!(pixels[3], 0xff);
+
+        // 5. Screenshot v3 Area (target=4) cancelled by Escape returns code 1.
+        server.crosshair_ready.store(false, Ordering::Release);
+        let input_tx = server.input_tx.clone();
+        let area_esc_waiter = {
+            let ready = server.crosshair_ready.clone();
+            thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !ready.load(Ordering::Acquire) {
+                    assert!(Instant::now() < deadline, "area crosshair never became active for cancel");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                input_tx.send(InputEvent::Escape).unwrap();
+            })
+        };
+        let handle =
+            OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/area2").unwrap();
+        let mut area_opts = Dict::new();
+        area_opts.insert("target".into(), OwnedValue::from(4_u32));
+        let (response, _): (u32, Dict) = proxy
+            .call("Screenshot", &(handle, "org.example.App", "", area_opts))
+            .await
+            .unwrap();
+        area_esc_waiter.join().unwrap();
         assert_eq!(response, 1);
     });
 }

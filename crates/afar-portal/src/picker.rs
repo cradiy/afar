@@ -4,7 +4,7 @@ use std::{
     io::Write,
     os::{
         fd::{AsFd, BorrowedFd},
-        unix::net::UnixStream,
+        unix::{fs::FileExt, net::UnixStream},
     },
     path::{Path, PathBuf},
     sync::{
@@ -35,12 +35,26 @@ use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_l
 use crate::{
     Result, SourceTarget,
     capture::{Capture, CapturedFrame},
-    screenshot::{capture_one_frame_blocking, sample_argb8888_pixel},
+    screenshot::{
+        capture_one_frame_blocking, crop_argb8888, logical_drag_to_pixel_rect,
+        render_area_selection_overlay, sample_argb8888_pixel,
+    },
 };
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const KEY_ESC: u32 = 1;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PickerMode {
+    Color,
+    Area,
+}
+
+enum PickerOutcome {
+    Color((f64, f64, f64)),
+    Area(CapturedFrame),
+}
 
 /// Interactive screen pixel color picker built entirely on standard Wayland
 /// protocols (`ext_image_copy_capture_v1`, `zwlr_layer_shell_v1`, `wl_seat`,
@@ -51,13 +65,44 @@ pub async fn pick_color(
     path: PathBuf,
     cancelled: async_channel::Receiver<()>,
 ) -> Result<Option<(f64, f64, f64)>> {
+    match run_overlay(path, PickerMode::Color, cancelled).await? {
+        Some(PickerOutcome::Color(rgb)) => Ok(Some(rgb)),
+        Some(PickerOutcome::Area(_)) => unreachable!(),
+        None => Ok(None),
+    }
+}
+
+/// Interactive screen area screenshot selector built on standard Wayland
+/// protocols. Freezes all outputs, dims the backdrop while dragging a selection
+/// rectangle, and returns the cropped original pixels on release (`Ok(None)` on
+/// right-click, `Esc`, or cancellation).
+pub(crate) async fn select_area(
+    path: PathBuf,
+    cancelled: async_channel::Receiver<()>,
+) -> Result<Option<CapturedFrame>> {
+    match run_overlay(path, PickerMode::Area, cancelled).await? {
+        Some(PickerOutcome::Area(frame)) => Ok(Some(frame)),
+        Some(PickerOutcome::Color(_)) => unreachable!(),
+        None => Ok(None),
+    }
+}
+
+async fn run_overlay(
+    path: PathBuf,
+    mode: PickerMode,
+    cancelled: async_channel::Receiver<()>,
+) -> Result<Option<PickerOutcome>> {
     let (stop, control) = UnixStream::pair()?;
     let (send, receive) = async_channel::bounded(1);
+    let thread_name = match mode {
+        PickerMode::Color => "afar-color-picker",
+        PickerMode::Area => "afar-area-picker",
+    };
     thread::Builder::new()
-        .name("afar-color-picker".into())
+        .name(thread_name.into())
         .spawn(move || {
             let result =
-                pick_color_blocking(&path, control.as_fd()).map_err(|error| error.to_string());
+                run_overlay_blocking(&path, mode, control.as_fd()).map_err(|error| error.to_string());
             let _ = send.send_blocking(result);
         })?;
     let outcome = future::or(
@@ -71,7 +116,7 @@ pub async fn pick_color(
     drop(stop);
     match outcome {
         None => Ok(None),
-        Some(Ok(Ok(color))) => Ok(color),
+        Some(Ok(Ok(value))) => Ok(value),
         Some(Ok(Err(error))) => Err(error.into()),
         Some(Err(error)) => Err(error.into()),
     }
@@ -82,7 +127,11 @@ fn is_stopped(stop: BorrowedFd<'_>) -> bool {
     matches!(poll(&mut fds, Some(&Timespec::default())), Ok(n) if n > 0 && !fds[0].revents().is_empty())
 }
 
-fn pick_color_blocking(path: &Path, stop: BorrowedFd<'_>) -> Result<Option<(f64, f64, f64)>> {
+fn run_overlay_blocking(
+    path: &Path,
+    mode: PickerMode,
+    stop: BorrowedFd<'_>,
+) -> Result<Option<PickerOutcome>> {
     if is_stopped(stop) {
         return Ok(None);
     }
@@ -102,7 +151,7 @@ fn pick_color_blocking(path: &Path, stop: BorrowedFd<'_>) -> Result<Option<(f64,
         .collect();
     drop(capture);
     if monitors.is_empty() {
-        return Err("No outputs are available to pick a color from".into());
+        return Err("No outputs are available for interactive capture".into());
     }
     let mut frames = HashMap::new();
     for name in monitors {
@@ -114,7 +163,7 @@ fn pick_color_blocking(path: &Path, stop: BorrowedFd<'_>) -> Result<Option<(f64,
         }
     }
     if frames.is_empty() {
-        return Err("Could not capture any output for color picking".into());
+        return Err("Could not capture any output for interactive capture".into());
     }
 
     // Step 2: bind Wayland layer-shell + input globals and present frozen overlays.
@@ -123,6 +172,7 @@ fn pick_color_blocking(path: &Path, stop: BorrowedFd<'_>) -> Result<Option<(f64,
     let qh = queue.handle();
     connection.display().get_registry(&qh, ());
     let mut state = PickerState {
+        mode,
         frames,
         ..PickerState::default()
     };
@@ -137,12 +187,19 @@ fn pick_color_blocking(path: &Path, stop: BorrowedFd<'_>) -> Result<Option<(f64,
     let compositor = state.compositor.clone().unwrap();
     let layer_shell = state.layer_shell.clone().unwrap();
     let viewporter = state.viewporter.clone();
+    let namespace = match mode {
+        PickerMode::Color => "afar-color-picker",
+        PickerMode::Area => "afar-area-picker",
+    };
     let outputs: Vec<(String, wl_output::WlOutput)> = state
         .outputs
         .values()
         .filter_map(|output| {
             let name = output.name.clone()?;
-            state.frames.contains_key(&name).then(|| (name, output.object.clone()))
+            state
+                .frames
+                .contains_key(&name)
+                .then(|| (name, output.object.clone()))
         })
         .collect();
     if outputs.is_empty() {
@@ -159,7 +216,7 @@ fn pick_color_blocking(path: &Path, stop: BorrowedFd<'_>) -> Result<Option<(f64,
             &surface,
             Some(&output),
             zwlr_layer_shell_v1::Layer::Overlay,
-            "afar-color-picker".into(),
+            namespace.into(),
             &qh,
             surface_id.clone(),
         );
@@ -181,8 +238,10 @@ fn pick_color_blocking(path: &Path, stop: BorrowedFd<'_>) -> Result<Option<(f64,
                 surface,
                 layer_surface,
                 viewport,
-                buffer: None,
+                buffers: Vec::new(),
                 logical_size: (0, 0),
+                configured: false,
+                dirty: false,
                 closed: false,
             },
         );
@@ -199,6 +258,7 @@ fn pick_color_blocking(path: &Path, stop: BorrowedFd<'_>) -> Result<Option<(f64,
         if !state.overlays.is_empty() && state.overlays.values().all(|overlay| overlay.closed) {
             break Ok(None);
         }
+        state.redraw_dirty_overlays(&qh);
         connection.flush()?;
         let Some(read) = queue.prepare_read() else {
             continue;
@@ -252,12 +312,12 @@ fn roundtrip(
         ];
         let timeout = deadline
             .checked_duration_since(Instant::now())
-            .ok_or("Color picker Wayland handshake timed out")?;
+            .ok_or("Overlay Wayland handshake timed out")?;
         if poll(&mut fds, Some(&Timespec::try_from(timeout)?))? == 0 {
-            return Err("Color picker Wayland handshake timed out".into());
+            return Err("Overlay Wayland handshake timed out".into());
         }
         if !fds[1].revents().is_empty() {
-            return Err("Color picker request cancelled".into());
+            return Err("Overlay request cancelled".into());
         }
         read.read()?;
         queue.dispatch_pending(state)?;
@@ -272,7 +332,8 @@ struct OutputEntry {
 
 struct OverlayBuffer {
     buffer: wl_buffer::WlBuffer,
-    _file: File,
+    file: File,
+    released: Arc<AtomicBool>,
 }
 
 impl Drop for OverlayBuffer {
@@ -286,13 +347,82 @@ struct Overlay {
     surface: wl_surface::WlSurface,
     layer_surface: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
     viewport: Option<wp_viewport::WpViewport>,
-    buffer: Option<OverlayBuffer>,
+    buffers: Vec<OverlayBuffer>,
     logical_size: (u32, u32),
+    configured: bool,
+    dirty: bool,
     closed: bool,
 }
 
-#[derive(Default)]
+impl Overlay {
+    fn present(
+        &mut self,
+        shm: &wl_shm::WlShm,
+        qh: &QueueHandle<PickerState>,
+        size: (u32, u32),
+        pixels: &[u8],
+    ) {
+        let slot = if let Some(slot) = self
+            .buffers
+            .iter_mut()
+            .find(|slot| slot.released.load(Ordering::Acquire))
+        {
+            if slot.file.write_all_at(pixels, 0).is_err() {
+                return;
+            }
+            slot
+        } else {
+            let Ok(mut file) =
+                rustix::fs::memfd_create(c"afar-portal-overlay", rustix::fs::MemfdFlags::CLOEXEC)
+                    .map(File::from)
+            else {
+                return;
+            };
+            if file.write_all(pixels).is_err() {
+                return;
+            }
+            let released = Arc::new(AtomicBool::new(false));
+            let pool = shm.create_pool(file.as_fd(), pixels.len() as i32, qh, ());
+            let buffer = pool.create_buffer(
+                0,
+                size.0 as i32,
+                size.1 as i32,
+                (size.0 * 4) as i32,
+                wl_shm::Format::Argb8888,
+                qh,
+                released.clone(),
+            );
+            pool.destroy();
+            self.buffers.push(OverlayBuffer {
+                buffer,
+                file,
+                released,
+            });
+            self.buffers.last_mut().unwrap()
+        };
+        slot.released.store(false, Ordering::Release);
+        self.surface.attach(Some(&slot.buffer), 0, 0);
+        if let Some(viewport) = &self.viewport
+            && self.logical_size.0 > 0
+            && self.logical_size.1 > 0
+        {
+            viewport.set_destination(self.logical_size.0 as i32, self.logical_size.1 as i32);
+        }
+        self.surface
+            .damage_buffer(0, 0, size.0 as i32, size.1 as i32);
+        self.surface.commit();
+        self.dirty = false;
+    }
+}
+
+struct AreaDrag {
+    surface_id: ObjectId,
+    start: (f64, f64),
+    current: (f64, f64),
+}
+
 struct PickerState {
+    mode: PickerMode,
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
     layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
@@ -307,10 +437,75 @@ struct PickerState {
     overlays: HashMap<ObjectId, Overlay>,
     pointer_surface: Option<ObjectId>,
     pointer_pos: (f64, f64),
-    outcome: Option<Option<(f64, f64, f64)>>,
+    drag: Option<AreaDrag>,
+    outcome: Option<Option<PickerOutcome>>,
+}
+
+impl Default for PickerState {
+    fn default() -> Self {
+        Self {
+            mode: PickerMode::Color,
+            compositor: None,
+            shm: None,
+            layer_shell: None,
+            viewporter: None,
+            cursor_shape_manager: None,
+            cursor_shape_device: None,
+            seat: None,
+            pointer: None,
+            keyboard: None,
+            outputs: HashMap::new(),
+            frames: HashMap::new(),
+            overlays: HashMap::new(),
+            pointer_surface: None,
+            pointer_pos: (0.0, 0.0),
+            drag: None,
+            outcome: None,
+        }
+    }
 }
 
 impl PickerState {
+    fn redraw_dirty_overlays(&mut self, qh: &QueueHandle<PickerState>) {
+        let Some(shm) = self.shm.clone() else {
+            return;
+        };
+        let drag_snapshot = self
+            .drag
+            .as_ref()
+            .map(|drag| (drag.surface_id.clone(), drag.start, drag.current));
+        for (surface_id, overlay) in &mut self.overlays {
+            if !overlay.configured || !overlay.dirty {
+                continue;
+            }
+            let Some(frame) = self.frames.get(&overlay.output_name) else {
+                overlay.dirty = false;
+                continue;
+            };
+            match self.mode {
+                PickerMode::Color => {
+                    overlay.present(&shm, qh, frame.size, &frame.pixels);
+                }
+                PickerMode::Area => {
+                    let selection = drag_snapshot
+                        .as_ref()
+                        .filter(|(id, _, _)| id == surface_id)
+                        .and_then(|(_, start, current)| {
+                            logical_drag_to_pixel_rect(
+                                frame.size,
+                                overlay.logical_size,
+                                *start,
+                                *current,
+                            )
+                        });
+                    let rendered =
+                        render_area_selection_overlay(frame.size, &frame.pixels, selection);
+                    overlay.present(&shm, qh, frame.size, &rendered);
+                }
+            }
+        }
+    }
+
     fn teardown(&mut self) {
         if let Some(device) = self.cursor_shape_device.take() {
             device.destroy();
@@ -326,7 +521,7 @@ impl PickerState {
             if let Some(viewport) = overlay.viewport.take() {
                 viewport.destroy();
             }
-            overlay.buffer = None;
+            overlay.buffers.clear();
             overlay.surface.destroy();
         }
     }
@@ -466,6 +661,15 @@ impl Dispatch<wl_pointer::WlPointer, ()> for PickerState {
                 ..
             } => {
                 state.pointer_pos = (surface_x, surface_y);
+                if state.mode == PickerMode::Area
+                    && let Some(drag) = &mut state.drag
+                    && state.pointer_surface.as_ref() == Some(&drag.surface_id)
+                {
+                    drag.current = (surface_x, surface_y);
+                    if let Some(overlay) = state.overlays.get_mut(&drag.surface_id) {
+                        overlay.dirty = true;
+                    }
+                }
             }
             wl_pointer::Event::Button {
                 button,
@@ -475,18 +679,66 @@ impl Dispatch<wl_pointer::WlPointer, ()> for PickerState {
                 if button == BTN_RIGHT {
                     state.outcome = Some(None);
                 } else if button == BTN_LEFT
-                    && let Some(surface_id) = &state.pointer_surface
-                    && let Some(overlay) = state.overlays.get(surface_id)
-                    && let Some(frame) = state.frames.get(&overlay.output_name)
+                    && let Some(surface_id) = state.pointer_surface.clone()
                 {
-                    let (x, y) = state.pointer_pos;
-                    state.outcome = Some(sample_argb8888_pixel(
-                        frame.size,
-                        &frame.pixels,
-                        x,
-                        y,
-                        overlay.logical_size,
-                    ));
+                    match state.mode {
+                        PickerMode::Color => {
+                            if let Some(overlay) = state.overlays.get(&surface_id)
+                                && let Some(frame) = state.frames.get(&overlay.output_name)
+                            {
+                                let (x, y) = state.pointer_pos;
+                                state.outcome = Some(
+                                    sample_argb8888_pixel(
+                                        frame.size,
+                                        &frame.pixels,
+                                        x,
+                                        y,
+                                        overlay.logical_size,
+                                    )
+                                    .map(PickerOutcome::Color),
+                                );
+                            }
+                        }
+                        PickerMode::Area => {
+                            if let Some(previous) = state.drag.take()
+                                && let Some(overlay) = state.overlays.get_mut(&previous.surface_id)
+                            {
+                                overlay.dirty = true;
+                            }
+                            state.drag = Some(AreaDrag {
+                                surface_id: surface_id.clone(),
+                                start: state.pointer_pos,
+                                current: state.pointer_pos,
+                            });
+                            if let Some(overlay) = state.overlays.get_mut(&surface_id) {
+                                overlay.dirty = true;
+                            }
+                        }
+                    }
+                }
+            }
+            wl_pointer::Event::Button {
+                button: BTN_LEFT,
+                state: WEnum::Value(wl_pointer::ButtonState::Released),
+                ..
+            } if state.mode == PickerMode::Area => {
+                if let Some(drag) = state.drag.take() {
+                    let completed = state.overlays.get(&drag.surface_id).and_then(|overlay| {
+                        let frame = state.frames.get(&overlay.output_name)?;
+                        let rect = logical_drag_to_pixel_rect(
+                            frame.size,
+                            overlay.logical_size,
+                            drag.start,
+                            drag.current,
+                        )?;
+                        let (size, pixels) = crop_argb8888(frame.size, &frame.pixels, rect).ok()?;
+                        Some(CapturedFrame { size, pixels })
+                    });
+                    if let Some(frame) = completed {
+                        state.outcome = Some(Some(PickerOutcome::Area(frame)));
+                    } else if let Some(overlay) = state.overlays.get_mut(&drag.surface_id) {
+                        overlay.dirty = true;
+                    }
                 }
             }
             _ => {}
@@ -521,7 +773,7 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ObjectId> for PickerSta
         event: zwlr_layer_surface_v1::Event,
         surface_id: &ObjectId,
         _: &Connection,
-        qh: &QueueHandle<Self>,
+        _: &QueueHandle<Self>,
     ) {
         match event {
             zwlr_layer_surface_v1::Event::Configure {
@@ -530,51 +782,11 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ObjectId> for PickerSta
                 height,
             } => {
                 layer_surface.ack_configure(serial);
-                let Some(shm) = state.shm.as_ref() else {
-                    return;
-                };
-                let Some(overlay) = state.overlays.get_mut(surface_id) else {
-                    return;
-                };
-                let Some(frame) = state.frames.get(&overlay.output_name) else {
-                    return;
-                };
-                overlay.logical_size = (width, height);
-                if overlay.buffer.is_none()
-                    && let Ok(mut file) = rustix::fs::memfd_create(
-                        c"afar-color-picker",
-                        rustix::fs::MemfdFlags::CLOEXEC,
-                    )
-                    .map(File::from)
-                    && file.write_all(&frame.pixels).is_ok()
-                {
-                    let pool = shm.create_pool(file.as_fd(), frame.pixels.len() as i32, qh, ());
-                    let buffer = pool.create_buffer(
-                        0,
-                        frame.size.0 as i32,
-                        frame.size.1 as i32,
-                        (frame.size.0 * 4) as i32,
-                        wl_shm::Format::Argb8888,
-                        qh,
-                        (),
-                    );
-                    pool.destroy();
-                    overlay.surface.attach(Some(&buffer), 0, 0);
-                    overlay.buffer = Some(OverlayBuffer {
-                        buffer,
-                        _file: file,
-                    });
+                if let Some(overlay) = state.overlays.get_mut(surface_id) {
+                    overlay.logical_size = (width, height);
+                    overlay.configured = true;
+                    overlay.dirty = true;
                 }
-                if let Some(viewport) = &overlay.viewport
-                    && width > 0
-                    && height > 0
-                {
-                    viewport.set_destination(width as i32, height as i32);
-                }
-                overlay
-                    .surface
-                    .damage_buffer(0, 0, frame.size.0 as i32, frame.size.1 as i32);
-                overlay.surface.commit();
             }
             zwlr_layer_surface_v1::Event::Closed => {
                 if let Some(overlay) = state.overlays.get_mut(surface_id) {
@@ -582,6 +794,21 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ObjectId> for PickerSta
                 }
             }
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>> for PickerState {
+    fn event(
+        _: &mut Self,
+        _: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        released: &Arc<AtomicBool>,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_buffer::Event::Release) {
+            released.store(true, Ordering::Release);
         }
     }
 }
@@ -603,7 +830,6 @@ delegate_noop!(PickerState: ignore wl_compositor::WlCompositor);
 delegate_noop!(PickerState: ignore wl_surface::WlSurface);
 delegate_noop!(PickerState: ignore wl_shm::WlShm);
 delegate_noop!(PickerState: ignore wl_shm_pool::WlShmPool);
-delegate_noop!(PickerState: ignore wl_buffer::WlBuffer);
 delegate_noop!(PickerState: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
 delegate_noop!(PickerState: ignore wp_viewporter::WpViewporter);
 delegate_noop!(PickerState: ignore wp_viewport::WpViewport);

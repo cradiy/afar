@@ -442,6 +442,7 @@ fn portal_backend_shares_occupancy_with_ipc_pairs_signals_and_cleans_up_sessions
         &h.loop_.handle(),
         h.owner.policy.runtime_shortcuts(),
         h.owner.policy.shortcut_settings(),
+        |owner, inhibited| owner.server.set_external_idle_inhibited(inhibited),
     )
     .unwrap();
     let (send, phases) = mpsc::channel();
@@ -705,6 +706,7 @@ fn standard_portal_frontend_delivers_shortcuts_and_releases_client_sessions() {
         &h.loop_.handle(),
         h.owner.policy.runtime_shortcuts(),
         h.owner.policy.shortcut_settings(),
+        |owner, inhibited| owner.server.set_external_idle_inhibited(inhibited),
     )
     .unwrap();
     let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -913,6 +915,7 @@ fn settings_portal_reads_appearance_and_emits_setting_changed_on_live_reload() {
         &h.loop_.handle(),
         h.owner.policy.runtime_shortcuts(),
         h.owner.policy.shortcut_settings(),
+        |owner, inhibited| owner.server.set_external_idle_inhibited(inhibited),
     )
     .unwrap();
     let (phase_tx, phase_rx) = mpsc::channel();
@@ -1012,6 +1015,207 @@ fn settings_portal_reads_appearance_and_emits_setting_changed_on_live_reload() {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !worker.is_finished() {
         assert!(Instant::now() < deadline, "settings portal worker stalled");
+        h.turn();
+    }
+    worker.join().unwrap();
+    drop(service);
+}
+
+#[test]
+#[ignore = "requires dbus-run-session; uses an isolated bus"]
+fn inhibit_portal_suppresses_idle_releases_on_close_and_disconnect_and_monitors_lock() {
+    const TEST: &str = "policy::tests::global_shortcuts::inhibit_portal_suppresses_idle_releases_on_close_and_disconnect_and_monitors_lock";
+    if isolated_bus(TEST, "AFAR_PORTAL_INHIBIT_TEST_CHILD") {
+        return;
+    }
+
+    use std::collections::HashMap;
+    use zbus::{
+        blocking::{Connection as Bus, Proxy as BusProxy},
+        zvariant::{OwnedObjectPath, OwnedValue, Value as BusValue},
+    };
+    type Dict = HashMap<String, OwnedValue>;
+
+    let mut h = Harness::new();
+    let service = crate::portal::install(
+        &h.loop_.handle(),
+        h.owner.policy.runtime_shortcuts(),
+        h.owner.policy.shortcut_settings(),
+        |owner, inhibited| owner.server.set_external_idle_inhibited(inhibited),
+    )
+    .unwrap();
+    let (phase_tx, phase_rx) = mpsc::channel();
+    let (step_tx, step_rx) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let bus = Bus::session().unwrap();
+        let dbus = zbus::blocking::fdo::DBusProxy::new(&bus).unwrap();
+        let name =
+            zbus::names::BusName::try_from("org.freedesktop.impl.portal.desktop.afar").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !dbus.name_has_owner(name.clone()).unwrap() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        let proxy = BusProxy::new(
+            &bus,
+            "org.freedesktop.impl.portal.desktop.afar",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.impl.portal.Inhibit",
+        )
+        .unwrap();
+
+        // 1. Unsupported non-idle flags are rejected honestly.
+        assert!(
+            proxy
+                .call::<_, _, ()>(
+                    "Inhibit",
+                    &(
+                        OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/bad")
+                            .unwrap(),
+                        "org.example.App",
+                        "",
+                        1_u32,
+                        Dict::new(),
+                    ),
+                )
+                .is_err()
+        );
+
+        // 2. Idle inhibition activates external idle inhibition in WaylandServer.
+        let req1 =
+            OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/inhibit1").unwrap();
+        let mut opts = Dict::new();
+        opts.insert(
+            "reason".into(),
+            BusValue::from("Video playback").try_to_owned().unwrap(),
+        );
+        proxy
+            .call::<_, _, ()>("Inhibit", &(&req1, "org.example.Player", "", 8_u32, opts))
+            .unwrap();
+        phase_tx.send("inhibited").unwrap();
+        step_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // 3. Second connection adds overlapping inhibition; closing req1 keeps idle inhibited.
+        let bus2 = Bus::session().unwrap();
+        let proxy2 = BusProxy::new(
+            &bus2,
+            "org.freedesktop.impl.portal.desktop.afar",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.impl.portal.Inhibit",
+        )
+        .unwrap();
+        let req2 =
+            OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/inhibit2").unwrap();
+        proxy2
+            .call::<_, _, ()>("Inhibit", &(&req2, "org.example.Meet", "", 12_u32, Dict::new()))
+            .unwrap();
+
+        let req1_proxy = BusProxy::new(
+            &bus,
+            "org.freedesktop.impl.portal.desktop.afar",
+            req1.as_str(),
+            "org.freedesktop.impl.portal.Request",
+        )
+        .unwrap();
+        req1_proxy.call::<_, _, ()>("Close", &()).unwrap();
+        phase_tx.send("still_inhibited").unwrap();
+        step_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // 4. Dropping bus2 releases the remaining inhibitor automatically via NameOwnerChanged.
+        drop(proxy2);
+        drop(bus2);
+        phase_tx.send("released").unwrap();
+        step_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // 5. CreateMonitor emits initial unlocked state and then screensaver-active=true on lock.
+        let mut state_signals = proxy.receive_signal("StateChanged").unwrap();
+        let mon_req =
+            OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/mon1").unwrap();
+        let mon_sess =
+            OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/session/mon1").unwrap();
+        let code: u32 = proxy
+            .call("CreateMonitor", &(&mon_req, &mon_sess, "org.example.App", ""))
+            .unwrap();
+        assert_eq!(code, 0);
+        let first = state_signals.next().unwrap();
+        let (path, state): (OwnedObjectPath, Dict) = first.body().deserialize().unwrap();
+        assert_eq!(path, mon_sess);
+        assert_eq!(bool::try_from(&state["screensaver-active"]).unwrap(), false);
+        assert_eq!(u32::try_from(&state["session-state"]).unwrap(), 1);
+        proxy
+            .call::<_, _, ()>("QueryEndResponse", &(&mon_sess,))
+            .unwrap();
+
+        phase_tx.send("monitor_ready").unwrap();
+        step_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let locked_sig = state_signals.next().unwrap();
+        let (path, state): (OwnedObjectPath, Dict) = locked_sig.body().deserialize().unwrap();
+        assert_eq!(path, mon_sess);
+        assert_eq!(bool::try_from(&state["screensaver-active"]).unwrap(), true);
+        assert_eq!(u32::try_from(&state["session-state"]).unwrap(), 1);
+
+        let sess_proxy = BusProxy::new(
+            &bus,
+            "org.freedesktop.impl.portal.desktop.afar",
+            mon_sess.as_str(),
+            "org.freedesktop.impl.portal.Session",
+        )
+        .unwrap();
+        sess_proxy.call::<_, _, ()>("Close", &()).unwrap();
+    });
+
+    let wait_phase = |h: &mut Harness, expected: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(phase) = phase_rx.try_recv() {
+                assert_eq!(phase, expected);
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {expected}");
+            h.turn();
+        }
+    };
+
+    wait_phase(&mut h, "inhibited");
+    assert!(h.owner.server.idle_inhibited());
+    step_tx.send(()).unwrap();
+
+    wait_phase(&mut h, "still_inhibited");
+    assert!(h.owner.server.idle_inhibited());
+    step_tx.send(()).unwrap();
+
+    wait_phase(&mut h, "released");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.owner.server.idle_inhibited() {
+        assert!(Instant::now() < deadline, "disconnect did not clear idle inhibition");
+        h.turn();
+    }
+    step_tx.send(()).unwrap();
+
+    wait_phase(&mut h, "monitor_ready");
+    h.owner.server.enable_session_lock();
+    let mut apps = Client::new(&mut h.owner.server);
+    let global = super::spawn::LockGlobal::default();
+    let _registry = apps
+        .connection
+        .display()
+        .get_registry(&apps.queue.handle(), global.clone());
+    apps.sync(&mut h.owner.server);
+    let _lock = global
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .lock(&apps.queue.handle(), ());
+    apps.sync(&mut h.owner.server);
+    assert!(h.owner.server.session_locked());
+    h.owner.policy.reconcile_windows(&mut h.owner.server, true);
+    step_tx.send(()).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !worker.is_finished() {
+        assert!(Instant::now() < deadline, "inhibit portal worker stalled");
         h.turn();
     }
     worker.join().unwrap();

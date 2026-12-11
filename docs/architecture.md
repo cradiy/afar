@@ -67,8 +67,9 @@ The Cargo workspace contains five member crates:
 - `crates/afar`: Main compositor executable (`afar`), KDL 2 configuration loader
   and atomic hot-reload owner, built-in layout/navigation policy, `afar-control`
   v1 server, non-blocking application launch worker, and
-  `org.freedesktop.impl.portal.GlobalShortcuts` and
-  `org.freedesktop.impl.portal.Settings` backends.
+  `org.freedesktop.impl.portal.GlobalShortcuts`,
+  `org.freedesktop.impl.portal.Settings`, and
+  `org.freedesktop.impl.portal.Inhibit` backends.
 - `crates/afar-control`: Shared `afar-control` v1 protocol framing, action
   definitions, client implementation, and `afar-ctl` CLI binary.
 - `crates/afar-protocols`: Wayland protocol bindings generated via
@@ -248,13 +249,16 @@ reconnecting shell restores its projection atomically via `events.subscribe`.
 
 Desktop portal integration uses standard `xdg-desktop-portal` interfaces:
 
-- `org.freedesktop.impl.portal.GlobalShortcuts` and
-  `org.freedesktop.impl.portal.Settings` run in `afar`, sharing the shortcut
-  parser/precedence engine and live KDL appearance settings (`color-scheme`,
-  `accent-color`, `contrast`, `reduced-motion`).
+- `org.freedesktop.impl.portal.GlobalShortcuts`,
+  `org.freedesktop.impl.portal.Settings`, and
+  `org.freedesktop.impl.portal.Inhibit` run in `afar`, sharing the shortcut
+  parser/precedence engine, live KDL appearance settings (`color-scheme`,
+  `accent-color`, `contrast`, `reduced-motion`), compositor idle inhibition, and
+  `ext_session_lock_v1` lock monitoring.
 - `org.freedesktop.impl.portal.ScreenCast` and
-  `org.freedesktop.impl.portal.Screenshot` (including `PickColor`) run in
-  `afar-portal` over standard Wayland capture/layer-shell protocols and PipeWire.
+  `org.freedesktop.impl.portal.Screenshot` v3 (`Screen`, `Window`, `Area`, and
+  `PickColor`) run in `afar-portal` over standard Wayland capture/layer-shell
+  protocols and PipeWire.
 
 Notifications, audio/network/power UI, and lock-screen visual authentication
 surfaces are external to the compositor core; `ext_session_lock_v1` enforcement

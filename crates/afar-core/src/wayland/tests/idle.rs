@@ -285,3 +285,24 @@ fn notification_capacity_disconnects_only_the_offending_client_and_reclaims_its_
     assert_eq!(healthy.take(), [(1, Event::Resumed), (1, Event::Idle)]);
     no_readiness(&server);
 }
+
+#[test]
+fn external_idle_inhibition_blocks_only_normal_notifications_and_rearms_on_release() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut observer = Observer::new(&mut server);
+    server.set_external_idle_inhibited(true);
+    assert!(server.idle_inhibited());
+
+    let _normal = observer.watch(30, false, 1, 0);
+    let _input_only = observer.watch(30, true, 2, 0);
+    observer.sync(&mut server);
+    // Input-only notification still fires while externally inhibited; normal does not.
+    assert_eq!(observer.wait(&mut server, 1), [(2, Event::Idle)]);
+    no_readiness(&server);
+
+    // Releasing external inhibition rearms the normal notification timer and fires it.
+    server.set_external_idle_inhibited(false);
+    assert!(!server.idle_inhibited());
+    assert_eq!(observer.wait(&mut server, 1), [(1, Event::Idle)]);
+    no_readiness(&server);
+}

@@ -183,6 +183,13 @@ pub(super) fn run(
         &handle,
         policy.runtime_shortcuts(),
         policy.shortcut_settings(),
+        |session: &mut Session, inhibited| {
+            session
+                .wayland
+                .as_source_mut()
+                .server_mut()
+                .set_external_idle_inhibited(inhibited);
+        },
     )?;
     let launcher = Dispatcher::new(launcher, |event, _, session: &mut Session| {
         crate::launch::complete(&session.handle, event, &session.observations)

@@ -468,7 +468,14 @@ impl DesktopPolicy {
         self.shortcuts.repeat_fd()
     }
 
+    pub fn sync_portal_session_lock(&self, locked: bool) {
+        if let Some(channel) = &self.shortcuts.globals.borrow().portal_session_locked {
+            channel.set_locked(locked);
+        }
+    }
+
     pub fn reconcile_windows(&mut self, server: &mut WaylandServer, active: bool) {
+        self.sync_portal_session_lock(server.session_locked());
         self.switching.reconcile(server, &self.shortcuts);
         self.snap.refresh(
             server,
@@ -1107,6 +1114,7 @@ impl DesktopPolicy {
     }
 
     pub fn dispatch_shortcuts(&mut self, server: &mut WaylandServer) -> io::Result<bool> {
+        self.sync_portal_session_lock(server.session_locked());
         let mut changed = self.finish_pointer_move(server);
         self.sync_screenshot(server);
         changed |= self.snap.refresh(

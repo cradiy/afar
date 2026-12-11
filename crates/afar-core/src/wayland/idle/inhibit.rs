@@ -68,20 +68,21 @@ impl WaylandServer {
 
     pub(in super::super) fn refresh_idle_inhibition(&mut self) {
         let inhibited = self.state.input_activity == InputActivity::Enabled
-            && self.state.idle.visibility.values().any(|visibility| {
-                self.output_powered(&visibility.output)
-                    && self
-                        .state
-                        .outputs
-                        .get(&visibility.output)
-                        .is_some_and(|output| output.frame_generation == visibility.generation)
-                    && self.state.idle.inhibitors.keys().any(|id| {
-                        self.surface(id)
-                            .and_then(|surface| frame_owner(self, surface))
-                            .as_ref()
-                            .is_some_and(|owner| visibility.visible.get(id) == Some(owner))
-                    })
-            });
+            && (self.state.idle.external_inhibited
+                || self.state.idle.visibility.values().any(|visibility| {
+                    self.output_powered(&visibility.output)
+                        && self
+                            .state
+                            .outputs
+                            .get(&visibility.output)
+                            .is_some_and(|output| output.frame_generation == visibility.generation)
+                        && self.state.idle.inhibitors.keys().any(|id| {
+                            self.surface(id)
+                                .and_then(|surface| frame_owner(self, surface))
+                                .as_ref()
+                                .is_some_and(|owner| visibility.visible.get(id) == Some(owner))
+                        })
+                }));
         self.state.idle.set_inhibited(inhibited);
     }
 }
