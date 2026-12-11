@@ -104,18 +104,23 @@ validator accepts these top-level sections:
     `"light"`, optional; defaults from `titlebar.theme` and feeds
     `org.freedesktop.impl.portal.Settings`), `accent-color` (`"#RRGGBB"`,
     optional; defaults from `focus-ring.color`), `contrast` (`"normal"` |
-    `"high"`, default `"normal"`), `focus-ring` (`width`, `color`), `shadow`
-    (`enabled`, `radius`, `unfocused-radius`, `spread`, `offset-x`,
-    `offset-y`, `color`, `unfocused-color`, `floating-only`), `titlebar`
-    (`enabled`, `height`, `theme`, `buttons-side`, `buttons`, `button-style`,
-    `title-align`, `show-icon`).
+    `"high"`, default `"normal"`), `inactive-dim` (`0.0..=1.0`, optional dark
+    scrim over unfocused normal windows, default `0.0`), `focus-ring` (`width`,
+    `color`, optional `inactive-color`), `shadow` (`enabled`, `radius`,
+    `unfocused-radius`, `spread`, `offset-x`, `offset-y`, `color`,
+    `unfocused-color`, `floating-only`), `titlebar` (`enabled`, `height`,
+    `theme`, `buttons-side`, `buttons`, `button-style`, `title-align`,
+    `show-icon`).
   - `bindings`: `bind "<CHORD>" [allow-when-locked=#true] { <action> ...; }`
     and `unbind "<CHORD>"`. `allow-when-locked=#true` is restricted to
     `app.spawn` commands; KDL bindings also accept `session.quit` for graceful
     compositor shutdown when unlocked, `window.toggle_sticky` /
-    `window.set_sticky <bool>` for cross-space floating windows, and
+    `window.set_sticky <bool>` for cross-space floating windows,
     `scratchpad.toggle ["<name>"]` / `window.toggle_scratchpad ["<name>"]`
-    (defaulting to `"default"`) for overlay scratchpads.
+    (defaulting to `"default"`) for overlay scratchpads, and
+    `focus.output direction="left"|"right"|"up"|"down" | name="<OUTPUT>"` /
+    `window.move_to_output direction="..." | name="<OUTPUT>"` for multi-output
+    navigation.
   - `keyboard`: `xkb`, `repeat-delay`, `repeat-rate`, `operation` (`step`,
     `fine-step`, `fast-step`).
   - `cursor`: `theme` (Xcursor theme name; secondary cursor shapes fall back to
@@ -144,7 +149,9 @@ validator accepts these top-level sections:
     `focus-on-open`, `always-on-top`, `sticky`, `scratchpad` (`#true` |
     `#false` | `"<name>"`), `open-maximized`, `open-fullscreen`,
     `open-on-space` (`1..=9`, preserving the active space unless
-    `focus-on-open #true` is set), `column-width`, and `floating-size`.
+    `focus-on-open #true` is set), `open-on-output` (`"<NAME>"`), `opacity`
+    (`0.05..=1.0`, live-reloaded per matching window), `column-width`, and
+    `floating-size`.
     `open-maximized #true` and `open-fullscreen #true` cannot be combined on the
     same rule; `sticky #true` and `scratchpad` imply floating placement and
     cannot be combined with `open-floating #false` or `column-width`.

@@ -1213,3 +1213,75 @@ fn portal_appearance_defaults_and_overrides_parse_cleanly() {
         );
     }
 }
+
+#[test]
+fn inactive_appearance_window_rule_opacity_open_on_output_and_output_bindings_parse_and_validate() {
+    let settings = Settings::parse(
+        Path::new("multi-output-visuals.kdl"),
+        r##"
+        appearance {
+            inactive-dim 0.2
+            focus-ring {
+                width 2
+                color "#88c0d0"
+                inactive-color "#40404080"
+            }
+        }
+        window-rules {
+            rule app-id="foot" {
+                opacity 0.85
+                open-on-output "DP-2"
+            }
+        }
+        bindings {
+            bind "Super+Alt+Right" { focus.output direction="right"; }
+            bind "Super+Shift+Alt+Right" { window.move_to_output direction="right"; }
+            bind "Super+Alt+1" { focus.output name="DP-1"; }
+            bind "Super+Shift+Alt+1" { window.move_to_output name="DP-1"; }
+        }
+        "##,
+    )
+    .unwrap();
+    assert!((settings.appearance.inactive_dim - 0.2).abs() < 1e-6);
+    assert!(settings.appearance.inactive_focus_color[3] > 0.45);
+    assert_eq!(settings.window_rules.len(), 1);
+    assert_eq!(
+        settings.window_rules[0].rule.open_on_output.as_deref(),
+        Some("DP-2")
+    );
+    assert!((settings.window_rules[0].rule.opacity.unwrap() - 0.85).abs() < 1e-6);
+    assert_eq!(
+        settings.bindings[&Chord::parse("Super+Alt+Right").unwrap()].action,
+        Action::FocusOutput(OutputTarget::Direction(Direction::Right))
+    );
+    assert_eq!(
+        settings.bindings[&Chord::parse("Super+Shift+Alt+Right").unwrap()].action,
+        Action::WindowMoveToOutput(OutputTarget::Direction(Direction::Right))
+    );
+    assert_eq!(
+        settings.bindings[&Chord::parse("Super+Alt+1").unwrap()].action,
+        Action::FocusOutput(OutputTarget::Name("DP-1".into()))
+    );
+    assert_eq!(
+        settings.bindings[&Chord::parse("Super+Shift+Alt+1").unwrap()].action,
+        Action::WindowMoveToOutput(OutputTarget::Name("DP-1".into()))
+    );
+
+    for invalid in [
+        "appearance { inactive-dim -0.1; }",
+        "appearance { inactive-dim 1.1; }",
+        "appearance { focus-ring { inactive-color \"invalid\"; } }",
+        "window-rules { rule app-id=\"foot\" { opacity 0.0; } }",
+        "window-rules { rule app-id=\"foot\" { opacity 1.5; } }",
+        "window-rules { rule app-id=\"foot\" { open-on-output \"\"; } }",
+        "bindings { bind \"Super+Alt+Right\" { focus.output; } }",
+        "bindings { bind \"Super+Alt+Right\" { focus.output direction=\"right\" name=\"DP-1\"; } }",
+        "bindings { bind \"Super+Alt+Right\" { focus.output direction=\"diagonal\"; } }",
+        "bindings { bind \"Super+Alt+Right\" { window.move_to_output name=\"\"; } }",
+    ] {
+        assert!(
+            Settings::parse(Path::new("invalid-multi-output.kdl"), invalid).is_err(),
+            "expected failure for {invalid}"
+        );
+    }
+}

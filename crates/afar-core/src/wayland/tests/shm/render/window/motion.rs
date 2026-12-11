@@ -175,6 +175,7 @@ fn placement_motion_keeps_pixels_rounding_focus_ring_and_input_on_the_same_snaps
         corner_radius: 4,
         focus_width: 2,
         focus_color: [0., 1., 0., 1.],
+        ..Appearance::default()
     });
     let (_pointer, events) = pointer::bind(&mut client, &mut server);
     let mut canvas = Canvas::new((300, 120), (0, 0), 1.5);

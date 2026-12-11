@@ -577,11 +577,12 @@ impl WaylandServer {
         let style = self.state.appearance;
         let focus_ring = !self.state.client_window_decorations
             && style.focus_width > 0
-            && style.focus_color[3] > 0.;
+            && (style.focus_color[3] > 0. || style.inactive_focus_color[3] > 0.);
         let has_dock = !self.state.closing.is_empty()
             || self.state.windows.values().any(Window::has_dock_opening);
         let programs = if style.corner_radius > 0
             || focus_ring
+            || style.inactive_dim > 0.
             || self.state.shadow.enabled
             || self.state.bell.active()
             || overlays_visible
@@ -632,7 +633,7 @@ impl WaylandServer {
         let style = self.state.appearance;
         let focus_ring = !self.state.client_window_decorations
             && style.focus_width > 0
-            && style.focus_color[3] > 0.;
+            && (style.focus_color[3] > 0. || style.inactive_focus_color[3] > 0.);
         let output_bounds = target.map(|config| {
             Rectangle::new(
                 (config.location - output_origin)
@@ -778,15 +779,65 @@ impl WaylandServer {
                         1.
                     } else if decorate {
                         self.window(window.unwrap()).unwrap().visual.opacity()
+                            * self.state.window_rule_opacity(window.unwrap())
                     } else if let Some(ls) = animated_layer {
                         ls.visual_opacity()
                     } else {
                         1.
                     };
+                    let is_focused = window.is_some() && window == focused_window.as_ref();
+                    let focus_weight = window
+                        .and_then(|id| self.window(id))
+                        .map_or(if is_focused { 1.0 } else { 0.0 }, |win| {
+                            win.focus_weight(is_focused)
+                        });
                     let blocked = window
                         .is_some_and(|id| self.state.window_blocked_for_id(id, render_target));
                     if blocked && !decorate {
                         return ControlFlow::Continue(());
+                    }
+                    if !blocked
+                        && decorate
+                        && !dock_opening
+                        && style.inactive_dim > 0.
+                        && window != shell_host
+                        && let Some(dim_rect) = rect
+                        && let Some(win_id) = window
+                        && let Some(win) = self.window(win_id)
+                        && win.mode() == super::WindowMode::Normal
+                    {
+                        let dim_alpha = (style.inactive_dim * (1.0 - focus_weight) * opacity)
+                            .clamp(0.0, 1.0);
+                        if dim_alpha > 0.005 {
+                            let dim_shape =
+                                Shape::new(dim_rect, style.corner_radius, output_origin, scale);
+                            let (dim_id, dim_commit) = with_states(surface, |states| {
+                                super::appearance::dim_state(states, dim_shape, dim_alpha)
+                            });
+                            let dim_color = [0.0, 0.0, 0.0, dim_alpha];
+                            if let Some(programs) = programs.as_ref() {
+                                elements.push(SceneElement::Overlay(
+                                    super::overlay::OverlayQuad::new(
+                                        dim_id,
+                                        dim_shape,
+                                        dim_color,
+                                        dim_commit,
+                                        programs.clone(),
+                                    ),
+                                ));
+                            } else {
+                                elements.push(
+                                    SolidColorRenderElement::new(
+                                        dim_id,
+                                        dim_shape.rect.to_i32_up(),
+                                        dim_commit,
+                                        dim_color,
+                                        Kind::Unspecified,
+                                    )
+                                    .into(),
+                                );
+                            }
+                        }
                     }
                     let mut tree = Vec::new();
                     if blocked {
@@ -1033,22 +1084,18 @@ impl WaylandServer {
                             )
                         });
                         let window_shape = Shape::new(rect, style.corner_radius, output_origin, scale);
-                        let is_focused = window.is_some() && window == focused_window.as_ref();
-                        let focus_weight = window
-                            .and_then(|id| self.window(id))
-                            .map_or(if is_focused { 1.0 } else { 0.0 }, |win| {
-                                win.focus_weight(is_focused)
-                            });
+                        let ring_color = std::array::from_fn(|i| {
+                            let u = style.inactive_focus_color[i];
+                            let f = style.focus_color[i];
+                            (u + (f - u) * focus_weight) * opacity
+                        });
                         if window.is_some()
-                            && focus_weight > 0.005
+                            && ring_color[3] > 0.005
                             && window != shell_host
                             && focus_ring
                         {
                             let mut ring_style = style;
-                            let ring_alpha = opacity * focus_weight;
-                            for channel in &mut ring_style.focus_color {
-                                *channel *= ring_alpha;
-                            }
+                            ring_style.focus_color = ring_color;
                             let ring = with_states(surface, |states| {
                                 Ring::new(states, window_shape, ring_style)
                             });

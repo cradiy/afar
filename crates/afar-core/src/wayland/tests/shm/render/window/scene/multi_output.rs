@@ -177,6 +177,7 @@ fn per_output_appearance_and_closing_images_survive_rendering_another_head() {
         corner_radius: 4,
         focus_width: 2,
         focus_color: [1.; 4],
+        ..Appearance::default()
     });
     let mut client = TestClient::connect(&mut server);
     let left = Native::new(&client);
@@ -414,4 +415,67 @@ fn output_changes_preserve_other_head_visuals_and_replacement_does_not_adopt_orp
     assert_eq!(canvas.render_on(&server, Some(&current)).0, previous);
     assert!(!server.configure_output(&first, first_configuration));
     assert_eq!(canvas.render_on(&server, Some(&current)).0, previous);
+}
+
+#[test]
+fn focus_output_and_move_window_to_output_route_focus_geometry_and_rendering() {
+    let mut server = WaylandServer::new().unwrap();
+    let (first, second) = heads(&mut server);
+    assert_eq!(server.output_by_name("DP-1"), Some(second.clone()));
+    assert_eq!(server.output_by_name("HDMI-9"), None);
+
+    let mut client = TestClient::connect(&mut server);
+    let left = Native::new(&client);
+    let red = solid(&client, (20, 20), RED);
+    left.map(&mut client, &mut server, &red);
+    let left_id = left.id(&server, &client);
+    server.place_window(&left_id, (-50, 20).into());
+    server
+        .arrange_windows(|view| {
+            vec![crate::wayland::WindowPlacement::Tiled {
+                target: view.window(&left_id).unwrap().mapping().unwrap(),
+                geometry: Rectangle::new((-50, 20).into(), (20, 20).into()),
+            }]
+        })
+        .unwrap();
+
+    server.state.outputs.focus(&second);
+    let right = Native::new(&client);
+    let green = solid(&client, (20, 20), GREEN);
+    right.map(&mut client, &mut server, &green);
+    let right_id = right.id(&server, &client);
+    server.place_window(&right_id, (20, 20).into());
+
+    // Focusing each output selects it and focuses its topmost window.
+    assert!(server.focus_output(&first));
+    assert_eq!(server.output_identity(), Some(first.clone()));
+    assert_eq!(server.keyboard_focus(), Some(&left_id));
+
+    assert!(server.focus_output(&second));
+    assert_eq!(server.output_identity(), Some(second.clone()));
+    assert_eq!(server.keyboard_focus(), Some(&right_id));
+
+    // Moving the focused window from `first` onto `second` transfers its output, clears stale tile
+    // geometry, clamps its floating coordinates inside `second`'s work area, and selects `second`.
+    assert!(server.focus_output(&first));
+    assert!(server.move_window_to_output(&left_id, &second));
+    assert!(!server.move_window_to_output(&left_id, &second));
+    let moved = server.window(&left_id).unwrap();
+    assert_eq!(moved.output_name().as_deref(), Some("DP-1"));
+    assert!(moved.tiled_geometry().is_none());
+    let moved_loc = moved.location().unwrap();
+    assert!((10..=50).contains(&moved_loc.x));
+    assert!((10..=30).contains(&moved_loc.y));
+    assert_eq!(server.output_identity(), Some(second.clone()));
+
+    // Rendering reflects `left` on `second` and leaves `first` empty.
+    let mut left_canvas = Canvas::new((60, 40), (-60, 10), 1.);
+    let mut right_canvas = Canvas::new((120, 80), (10, 10), 2.);
+    assert_eq!(left_canvas.render_on(&server, Some(&first)).0, [BLACK; 2400]);
+    assert!(right_canvas.render_on(&server, Some(&second)).0.contains(&RED));
+
+    // Focusing the now-empty `first` output selects it and clears keyboard focus.
+    assert!(server.focus_output(&first));
+    assert_eq!(server.output_identity(), Some(first));
+    assert_eq!(server.keyboard_focus(), None);
 }

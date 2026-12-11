@@ -143,6 +143,7 @@ impl DesktopPolicy {
         server.set_titlebar_style(settings.titlebar.clone());
         server.set_titlebar_overrides(titlebar_overrides(&settings));
         server.set_block_out_rules(block_out_rules(&settings));
+        server.set_opacity_rules(opacity_rules(&settings));
         server.set_client_window_decorations(
             settings.layout.selected == crate::config::LayoutKind::Floating,
         );
@@ -389,6 +390,7 @@ impl DesktopPolicy {
         server.set_titlebar_style(settings.titlebar.clone());
         server.set_titlebar_overrides(titlebar_overrides(&settings));
         server.set_block_out_rules(block_out_rules(&settings));
+        server.set_opacity_rules(opacity_rules(&settings));
         server.set_client_window_decorations(
             settings.layout.selected == crate::config::LayoutKind::Floating,
         );
@@ -490,6 +492,7 @@ impl DesktopPolicy {
         let mut widths = Vec::new();
         let mut restored = Vec::new();
         let mut initial_spaces = Vec::new();
+        let mut initial_outputs = Vec::new();
         let mut initial_actions = Vec::new();
         let result = server.arrange_windows(|view| {
             let mut placements = Vec::new();
@@ -535,6 +538,13 @@ impl DesktopPolicy {
                     && let Some(slot) = initial.as_ref().and_then(|rule| rule.open_on_space)
                 {
                     initial_spaces.push((window.id().clone(), slot));
+                }
+                if restore.is_none()
+                    && let Some(output_name) = initial
+                        .as_ref()
+                        .and_then(|rule| rule.open_on_output.clone())
+                {
+                    initial_outputs.push((window.id().clone(), output_name));
                 }
                 let saved = restore.filter(|placement| {
                     window.parent().is_none()
@@ -702,6 +712,11 @@ impl DesktopPolicy {
                 && server.window(&id).is_some_and(|w| w.space() != dest)
             {
                 let _ = server.move_window_to_space(&id, dest);
+            }
+        }
+        for (id, output_name) in initial_outputs {
+            if let Some(target) = server.output_by_name(&output_name) {
+                let _ = server.move_window_to_output(&id, &target);
             }
         }
         self.initial_rules.placed(&initialized);
@@ -1268,6 +1283,26 @@ impl DesktopPolicy {
                     changed |= self.switch_to_space(server, target);
                     continue;
                 }
+                commands::Invocation::FocusOutput(target) => {
+                    if let Some(output) = resolve_output_target(server, None, &target) {
+                        changed |= server.focus_output(&output);
+                    }
+                    continue;
+                }
+                commands::Invocation::WindowMoveToOutput { target, output } => {
+                    let origin = server
+                        .window(&target)
+                        .and_then(|window| window.output_name())
+                        .and_then(|name| server.output_by_name(&name));
+                    if let Some(dest) = resolve_output_target(server, origin, &output)
+                        && server.move_window_to_output(&target, &dest)
+                    {
+                        changed = true;
+                        self.layout_pending = true;
+                        changed |= self.reconcile_layout(server);
+                    }
+                    continue;
+                }
                 commands::Invocation::ToggleScratchpad(name) => {
                     if self.overview.is_active() {
                         changed |= self.overview.close(server, &self.shortcuts);
@@ -1750,6 +1785,67 @@ fn block_out_rules(settings: &Settings) -> Vec<afar_core::wayland::BlockOutRule>
                 })
         })
         .collect()
+}
+
+fn opacity_rules(settings: &Settings) -> Vec<afar_core::wayland::OpacityRule> {
+    settings
+        .window_rules
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .rule
+                .opacity
+                .map(|opacity| afar_core::wayland::OpacityRule {
+                    app_id: entry.matcher.app_id.clone(),
+                    title: entry.matcher.title.clone(),
+                    opacity,
+                })
+        })
+        .collect()
+}
+
+fn resolve_output_target(
+    server: &WaylandServer,
+    origin: Option<smithay::output::WeakOutput>,
+    target: &crate::config::OutputTarget,
+) -> Option<smithay::output::WeakOutput> {
+    match target {
+        crate::config::OutputTarget::Name(name) => server.output_by_name(name),
+        crate::config::OutputTarget::Direction(direction) => {
+            let current = origin.or_else(|| server.output_identity())?;
+            let current_bounds = server.outputs().find_map(|(output, config)| {
+                (output.downgrade() == current).then(|| config.bounds())
+            })?;
+            let cx = current_bounds.loc.x + current_bounds.size.w * 0.5;
+            let cy = current_bounds.loc.y + current_bounds.size.h * 0.5;
+            server
+                .outputs()
+                .filter_map(|(output, config)| {
+                    let id = output.downgrade();
+                    if id == current {
+                        return None;
+                    }
+                    let bounds = config.bounds();
+                    let ox = bounds.loc.x + bounds.size.w * 0.5;
+                    let oy = bounds.loc.y + bounds.size.h * 0.5;
+                    let dx = ox - cx;
+                    let dy = oy - cy;
+                    let (primary, secondary) = match direction {
+                        commands::Direction::Left => (-dx, dy.abs()),
+                        commands::Direction::Right => (dx, dy.abs()),
+                        commands::Direction::Up => (-dy, dx.abs()),
+                        commands::Direction::Down => (dy, dx.abs()),
+                    };
+                    if primary <= 0.0 {
+                        return None;
+                    }
+                    let score = primary * primary + secondary * secondary * 4.0;
+                    Some((score, id))
+                })
+                .min_by(|(a, _), (b, _)| a.total_cmp(b))
+                .map(|(_, id)| id)
+        }
+    }
 }
 
 fn pointer_press(

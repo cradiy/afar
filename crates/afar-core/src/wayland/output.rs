@@ -15,7 +15,7 @@ use smithay::{
     },
 };
 
-use super::{CursorImage, ObjectId, Resource, State, WaylandServer, WlSurface};
+use super::{CursorImage, ObjectId, Resource, State, WaylandServer, WindowId, WlSurface};
 
 /// Policy ownership across continuous output-instance replacement.
 /// A removed output and a later output with the same name have distinct identities.
@@ -252,6 +252,125 @@ impl WaylandServer {
             return false;
         }
         self.state.observe_output();
+        true
+    }
+
+    /// Look up a live published output by its protocol name.
+    pub fn output_by_name(&self, name: &str) -> Option<WeakOutput> {
+        self.state
+            .outputs
+            .named(name)
+            .map(|output| output.output.downgrade())
+    }
+
+    /// Focus `identity` and activate its topmost visible desktop window in the
+    /// active space (if any).
+    pub fn focus_output(&mut self, identity: &WeakOutput) -> bool {
+        if self.session_locked() {
+            return false;
+        }
+        let Some(target) = self.state.outputs.get(identity).map(|o| o.output.clone()) else {
+            return false;
+        };
+        let output_changed = self.select_output(identity);
+        let top = self
+            .state
+            .stacking
+            .iter()
+            .rev()
+            .filter_map(|id| self.state.windows.get(&id.surface))
+            .find(|window| {
+                window.output.as_ref() == Some(&target)
+                    && !window.is_minimized()
+                    && self.state.window_space_visible(window, Some(identity))
+                    && self.state.keyboard_eligible(window)
+            })
+            .map(|window| window.id.clone());
+        let focus_changed = self.state.focus_keyboard_target(top);
+        output_changed || focus_changed
+    }
+
+    /// Move `id`'s window branch onto `target` output, keeping floating
+    /// coordinates reachable inside `target`'s work area, clearing stale tile
+    /// assignments for layout reconciliation, and reconfiguring maximized or
+    /// fullscreen geometry.
+    pub fn move_window_to_output(&mut self, id: &WindowId, target: &WeakOutput) -> bool {
+        if self.session_locked() {
+            return false;
+        }
+        let Some((target_output, target_area)) = self
+            .state
+            .outputs
+            .get(target)
+            .map(|output| (output.output.clone(), output.work_area))
+        else {
+            return false;
+        };
+        let Some(root_id) = self.state.windows.get(&id.surface).and_then(|window| {
+            (window.mapped && !self.state.spaces.is_agent(window.space))
+                .then(|| self.state.window_branch_root(window).id.clone())
+        }) else {
+            return false;
+        };
+        let current_output = self.state.windows[&root_id.surface].output.clone();
+        if current_output.as_ref() == Some(&target_output) {
+            return false;
+        }
+        let old_area = current_output
+            .as_ref()
+            .and_then(|output| self.state.outputs.get(&output.downgrade()))
+            .map(|output| output.work_area);
+        let branch: Vec<WindowId> = self
+            .state
+            .windows
+            .values()
+            .filter(|window| self.state.window_branch_root(window).id == root_id)
+            .map(|window| window.id.clone())
+            .collect();
+        let was_focused = self
+            .keyboard_focus()
+            .is_some_and(|focused| branch.iter().any(|member| member == focused));
+        for member in &branch {
+            let window = self.state.windows.get_mut(&member.surface).unwrap();
+            window.output = Some(target_output.clone());
+            window.tiled = None;
+            window.motion = None;
+            if let Some(loc) = window.location {
+                let size = window.geometry().map_or((0, 0).into(), |g| g.size);
+                let (rel_x, rel_y) = old_area.map_or(
+                    (
+                        (target_area.size.w - size.w).max(0) / 2,
+                        (target_area.size.h - size.h).max(0) / 2,
+                    ),
+                    |old| (loc.x - old.loc.x, loc.y - old.loc.y),
+                );
+                let max_x = target_area.loc.x + (target_area.size.w - size.w).max(0);
+                let max_y = target_area.loc.y + (target_area.size.h - size.h).max(0);
+                let next_loc = Point::from((
+                    (target_area.loc.x + rel_x).clamp(target_area.loc.x, max_x),
+                    (target_area.loc.y + rel_y).clamp(target_area.loc.y, max_y),
+                ));
+                window.location = Some(next_loc);
+            }
+        }
+        for member in &branch {
+            self.state.configure_mode(&member.surface, false, None);
+            let surface = self.state.windows[&member.surface].surface().clone();
+            self.state.refresh_output_tree(&surface);
+            self.state.refresh_surface_tree_preferences(&surface);
+            self.state.refresh_foreign_toplevel(&member.surface);
+            self.state
+                .observe_surface(&member.surface, super::WindowChange::Full);
+        }
+        if was_focused {
+            self.state.raise_window(&root_id);
+            self.select_output(target);
+        }
+        self.state.refresh_stacking_order();
+        self.state.refresh_window_suspensions();
+        self.state.refresh_dmabuf_scanout_feedback();
+        self.state.placement_update = true;
+        self.state.output_update = true;
         true
     }
 

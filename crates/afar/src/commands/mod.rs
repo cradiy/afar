@@ -17,7 +17,7 @@ use smithay::{
     utils::{Logical, Point},
 };
 
-use crate::config::{Action, Binding, Chord, Modifiers, Settings};
+use crate::config::{Action, Binding, Chord, Modifiers, OutputTarget, Settings};
 
 mod repeat;
 
@@ -183,6 +183,11 @@ pub(super) enum Invocation {
     SwitchSpace(u32),
     StepSpace {
         previous: bool,
+    },
+    FocusOutput(OutputTarget),
+    WindowMoveToOutput {
+        target: WindowId,
+        output: OutputTarget,
     },
     ToggleScratchpad(std::sync::Arc<str>),
     WindowToggleScratchpad {
@@ -614,6 +619,16 @@ impl Shortcuts {
                 Action::StepSpace { previous } => Invocation::StepSpace {
                     previous: *previous,
                 },
+                Action::FocusOutput(output) => Invocation::FocusOutput(output.clone()),
+                Action::WindowMoveToOutput(output) => {
+                    let Some(target) = target else {
+                        return KeyboardAction::Forward;
+                    };
+                    Invocation::WindowMoveToOutput {
+                        target: target.clone(),
+                        output: output.clone(),
+                    }
+                }
                 Action::ToggleScratchpad(name) => Invocation::ToggleScratchpad(name.clone()),
                 Action::WindowToggleScratchpad(name) => {
                     let Some(target) = target else {

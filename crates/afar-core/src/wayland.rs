@@ -171,7 +171,7 @@ pub use scene::{SceneElement, WindowHit};
 pub use screenshot::{CapturedScreenshot, ScreenshotTarget};
 pub use smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1::Type as ContentType;
 pub mod appearance;
-pub use appearance::{Appearance, AppearanceRenderer, ShadowStyle};
+pub use appearance::{Appearance, AppearanceRenderer, OpacityRule, ShadowStyle};
 pub(crate) use session_lock::LockFrame;
 pub use size_constraints::WindowSizeConstraints;
 pub use source::{WaylandEvent, WaylandSource};
@@ -314,6 +314,7 @@ impl WaylandServer {
             titlebar_style_revision: 1,
             titlebar_overrides: Vec::new(),
             block_out_rules: Vec::new(),
+            opacity_rules: Vec::new(),
             compositor: CompositorState::new_v6::<State>(&display.handle()),
             _fixes: FixesState::new::<State>(&display.handle()),
             shm: ShmState::new::<State>(&display.handle(), []),
@@ -738,6 +739,7 @@ struct State {
     titlebar_style_revision: u64,
     titlebar_overrides: Vec<decoration::TitlebarRule>,
     block_out_rules: Vec<capture::BlockOutRule>,
+    opacity_rules: Vec<appearance::OpacityRule>,
     compositor: CompositorState,
     shm: ShmState,
     _single_pixel: SinglePixelBufferState,

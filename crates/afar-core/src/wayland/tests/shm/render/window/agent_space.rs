@@ -1229,6 +1229,7 @@ fn agent_view_custom_viewport_layer_passthrough_and_host_window_lifecycle() {
         corner_radius: 0,
         focus_width: 3,
         focus_color: [1.0, 0.0, 1.0, 1.0],
+        ..Default::default()
     });
 
     let agent = server.create_agent_space_with_output("hosted", (320, 240).into(), 1.0);

@@ -10,6 +10,7 @@ fn rounded_pixels_input_and_focus_damage_agree_and_idle_frames_remain_clean() {
         corner_radius: 8,
         focus_width: 3,
         focus_color: [196. / 255., 155. / 255., 1., 1.],
+        ..Appearance::default()
     });
     let mut client = TestClient::connect(&mut server);
     let below = Native::new(&client);
@@ -139,6 +140,7 @@ fn drop_shadow_renders_behind_floating_windows_clears_on_move_and_skips_tiled_wi
         corner_radius: 6,
         focus_width: 0,
         focus_color: [0.; 4],
+        ..Appearance::default()
     });
     server.set_shadow(ShadowStyle {
         enabled: true,
@@ -275,4 +277,117 @@ fn drop_shadow_renders_behind_floating_windows_clears_on_move_and_skips_tiled_wi
     server.set_shadow(ShadowStyle::default());
     let (cleared_pixels, _) = canvas.draw(&server);
     assert_eq!(at(&cleared_pixels, 40, 86), 0xffffffff);
+}
+
+#[test]
+fn inactive_focus_ring_inactive_dim_and_window_rule_opacity_render_and_invalidate_damage() {
+    const WHITE: u32 = 0xffffffff;
+    const RED: u32 = 0xffff0000;
+    const BLUE: u32 = 0xff0000ff;
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            transform: Transform::Normal,
+            size: (160, 100).into(),
+            location: (0, 0).into(),
+            scale: 1.,
+            refresh_millihertz: 60_000,
+        },
+    );
+    server.set_appearance(Appearance {
+        corner_radius: 0,
+        focus_width: 2,
+        focus_color: [1.0, 0.0, 0.0, 1.0],
+        inactive_focus_color: [0.0, 0.0, 1.0, 1.0],
+        inactive_dim: 0.5,
+    });
+    let mut client = TestClient::connect(&mut server);
+
+    let backdrop = Native::new(&client);
+    let white = solid(&client, (160, 100), WHITE);
+    backdrop.map(&mut client, &mut server, &white);
+    let backdrop_id = backdrop.id(&server, &client);
+    server.place_window(&backdrop_id, (0, 0).into());
+
+    let a = Native::new(&client);
+    let a_buf = solid(&client, (40, 40), WHITE);
+    a.top.set_app_id("org.example.Alpha".into());
+    a.map(&mut client, &mut server, &a_buf);
+    let a_id = a.id(&server, &client);
+    server.place_window(&a_id, (20, 20).into());
+
+    let b = Native::new(&client);
+    let b_buf = solid(&client, (40, 40), BLUE);
+    b.top.set_app_id("org.example.Beta".into());
+    b.map(&mut client, &mut server, &b_buf);
+    let b_id = b.id(&server, &client);
+    server.place_window(&b_id, (90, 20).into());
+
+    server.raise_window(&a_id);
+    server.raise_window(&b_id);
+    server.set_keyboard_focus(Some(&a_id));
+
+    let mut canvas = Canvas::new((160, 100), (0, 0), 1.);
+    let at = |pixels: &[u32], x: usize, y: usize| pixels[y * 160 + x];
+
+    let (pixels, changed) = canvas.draw(&server);
+    assert!(changed);
+    // Focused window `a` gets red focus ring and undimmed interior.
+    assert_eq!(at(&pixels, 40, 19), RED);
+    assert_eq!(at(&pixels, 40, 40), WHITE);
+    // Unfocused window `b` gets blue inactive ring and ~50% darkened interior.
+    assert_eq!(at(&pixels, 110, 19), BLUE);
+    let b_dimmed = at(&pixels, 110, 40);
+    assert_eq!((b_dimmed >> 16) & 0xff, 0);
+    assert_eq!((b_dimmed >> 8) & 0xff, 0);
+    assert!(
+        (110..=145).contains(&(b_dimmed & 0xff)),
+        "expected ~50% dimmed blue interior, got 0x{b_dimmed:08x}"
+    );
+    // Idle frame schedules zero damage.
+    assert!(!canvas.draw(&server).1, "idle frame scheduled damage");
+
+    // Switching focus to `b` swaps ring colors and moves the dim scrim onto `a`.
+    server.set_keyboard_focus(Some(&b_id));
+    let (swapped, changed) = canvas.draw(&server);
+    assert!(changed);
+    assert_eq!(at(&swapped, 40, 19), BLUE);
+    let a_dimmed = at(&swapped, 40, 40);
+    assert!(
+        (110..=145).contains(&(a_dimmed & 0xff)),
+        "expected ~50% dimmed white interior on unfocused window, got 0x{a_dimmed:08x}"
+    );
+    assert_eq!(at(&swapped, 110, 19), RED);
+    assert_eq!(at(&swapped, 110, 40), BLUE);
+
+    // Clearing inactive_dim removes the dim scrim cleanly, and per-window opacity rule
+    // blends focused blue window `b` 50% over the now-undimmed white backdrop.
+    server.set_appearance(Appearance {
+        corner_radius: 0,
+        focus_width: 2,
+        focus_color: [1.0, 0.0, 0.0, 1.0],
+        inactive_focus_color: [0.0, 0.0, 1.0, 1.0],
+        inactive_dim: 0.0,
+    });
+    server.set_opacity_rules(vec![crate::wayland::OpacityRule {
+        app_id: Some("org.example.Beta".into()),
+        title: None,
+        opacity: 0.5,
+    }]);
+    let (translucent, changed) = canvas.draw(&server);
+    assert!(changed);
+    assert_eq!(at(&translucent, 40, 40), WHITE);
+    let b_blended = at(&translucent, 110, 40);
+    assert!(
+        (110..=145).contains(&((b_blended >> 16) & 0xff)),
+        "expected white backdrop to bleed through 50% opacity rule, got 0x{b_blended:08x}"
+    );
+    assert_eq!(b_blended & 0xff, 0xff);
+
+    // Clearing opacity rules restores full opaque blue with damage.
+    server.set_opacity_rules(Vec::new());
+    let (restored, changed) = canvas.draw(&server);
+    assert!(changed);
+    assert_eq!(at(&restored, 110, 40), BLUE);
 }

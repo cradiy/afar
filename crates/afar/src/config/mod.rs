@@ -40,6 +40,12 @@ pub const DEFAULT: &str = include_str!("default.kdl");
 const MAX_FILE_SIZE: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OutputTarget {
+    Direction(Direction),
+    Name(std::sync::Arc<str>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Action {
     Spawn(std::sync::Arc<[String]>),
     Window(Shortcut),
@@ -47,6 +53,8 @@ pub(crate) enum Action {
     Switch { previous: bool },
     SwitchSpace(u32),
     StepSpace { previous: bool },
+    FocusOutput(OutputTarget),
+    WindowMoveToOutput(OutputTarget),
     ToggleScratchpad(std::sync::Arc<str>),
     WindowToggleScratchpad(std::sync::Arc<str>),
     ToggleOverview,
@@ -229,6 +237,8 @@ pub(crate) struct WindowRule {
     pub open_maximized: Option<bool>,
     pub open_fullscreen: Option<bool>,
     pub open_on_space: Option<u32>,
+    pub open_on_output: Option<std::sync::Arc<str>>,
+    pub opacity: Option<f32>,
     pub floating_size: Option<Size<i32, Logical>>,
 }
 
@@ -243,6 +253,7 @@ impl WindowRule {
             || self.open_maximized.is_some()
             || self.open_fullscreen.is_some()
             || self.open_on_space.is_some()
+            || self.open_on_output.is_some()
             || self.floating_size.is_some()
     }
 
@@ -282,6 +293,12 @@ impl WindowRule {
         }
         if later.open_on_space.is_some() {
             self.open_on_space = later.open_on_space;
+        }
+        if later.open_on_output.is_some() {
+            self.open_on_output = later.open_on_output;
+        }
+        if later.opacity.is_some() {
+            self.opacity = later.opacity;
         }
         if later.floating_size.is_some() {
             self.floating_size = later.floating_size;
@@ -682,6 +699,33 @@ impl Settings {
                                             )
                                         })?;
                                     value.open_on_space = Some(slot);
+                                }
+                                "open-on-output" => {
+                                    let output_name = reader.string(parameter)?;
+                                    if output_name.is_empty() || output_name.contains('\0') {
+                                        return reader.fail(
+                                            parameter,
+                                            "open-on-output must be a nonempty output name without NUL",
+                                        );
+                                    }
+                                    value.open_on_output = Some(std::sync::Arc::from(output_name));
+                                }
+                                "opacity" => {
+                                    reader.shape(parameter, 1, &[], false)?;
+                                    let opacity = parameter
+                                        .get(0)
+                                        .and_then(|v| {
+                                            v.as_float()
+                                                .or_else(|| v.as_integer().map(|n| n as f64))
+                                        })
+                                        .filter(|v| v.is_finite() && (0.05..=1.0).contains(v))
+                                        .ok_or_else(|| {
+                                            reader.error(
+                                                parameter,
+                                                "opacity must be a number between 0.05 and 1.0",
+                                            )
+                                        })?;
+                                    value.opacity = Some(opacity as f32);
                                 }
                                 "column-width" => {
                                     value.column_width = Some(reader.column_ratio(parameter)?)
@@ -1366,6 +1410,19 @@ impl Reader<'_> {
                         }
                     };
                 }
+                "inactive-dim" => {
+                    self.shape(node, 1, &[], false)?;
+                    let dim = node
+                        .get(0)
+                        .and_then(|v| {
+                            v.as_float().or_else(|| v.as_integer().map(|n| n as f64))
+                        })
+                        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+                        .ok_or_else(|| {
+                            self.error(node, "inactive-dim must be a number between 0.0 and 1.0")
+                        })?;
+                    appearance.inactive_dim = dim as f32;
+                }
                 "focus-ring" => {
                     self.shape(node, 0, &[], true)?;
                     let children = self.children(node)?;
@@ -1374,6 +1431,7 @@ impl Reader<'_> {
                         match node.name().value() {
                             "width" => appearance.focus_width = self.nonnegative(node)? as u32,
                             "color" => appearance.focus_color = self.color(node)?,
+                            "inactive-color" => appearance.inactive_focus_color = self.color(node)?,
                             _ => return self.fail(node, "unknown focus-ring setting"),
                         }
                     }
@@ -1894,6 +1952,46 @@ impl Reader<'_> {
                     Shortcut::Reorder(direction)
                 } else {
                     Shortcut::Focus(direction)
+                })
+            }
+            "focus.output" | "window.move_to_output" => {
+                self.shape(node, 0, &["direction", "name"], false)?;
+                let target = match (node.get("direction"), node.get("name")) {
+                    (Some(dir), None) => {
+                        let direction = match dir.as_string() {
+                            Some("left") => Direction::Left,
+                            Some("down") => Direction::Down,
+                            Some("up") => Direction::Up,
+                            Some("right") => Direction::Right,
+                            _ => {
+                                return self.fail(
+                                    node,
+                                    "direction must be left, down, up, or right",
+                                );
+                            }
+                        };
+                        OutputTarget::Direction(direction)
+                    }
+                    (None, Some(name)) => {
+                        let Some(name) = name
+                            .as_string()
+                            .filter(|name| !name.is_empty() && !name.contains('\0'))
+                        else {
+                            return self.fail(node, "name must be a nonempty output name without NUL");
+                        };
+                        OutputTarget::Name(std::sync::Arc::from(name))
+                    }
+                    _ => {
+                        return self.fail(
+                            node,
+                            "expected exactly one of direction or name",
+                        );
+                    }
+                };
+                Ok(if node.name().value() == "focus.output" {
+                    Action::FocusOutput(target)
+                } else {
+                    Action::WindowMoveToOutput(target)
                 })
             }
             "focus.cycle" | "focus.switch" => {

@@ -813,3 +813,89 @@ window-rules {
     assert!(!server.window_scratchpad_hidden(&notes.id));
     assert_eq!(server.keyboard_focus(), Some(&notes.id));
 }
+
+#[test]
+fn open_on_output_and_directional_output_actions_place_and_move_windows_across_outputs() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(
+        &mut server,
+        settings(
+            r#"
+layout {
+    default "scrolling"
+}
+window-rules {
+    rule app-id="org.example.Right" {
+        open-on-output "DP-2"
+        opacity 0.8
+    }
+}
+bindings {
+    bind "Super+Alt+Left" { focus.output direction="left"; }
+    bind "Super+Alt+Right" { focus.output direction="right"; }
+    bind "Super+Shift+Alt+Left" { window.move_to_output direction="left"; }
+    bind "Super+Shift+Alt+Right" { window.move_to_output direction="right"; }
+}
+"#,
+        ),
+    )
+    .unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let left_output = server.output_identity().unwrap();
+    assert!(server.publish_output(
+        OutputDescription {
+            name: "DP-2".into(),
+            ..OutputDescription::nested()
+        },
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            size: (1000, 600).into(),
+            location: (1000, 0).into(),
+            scale: 1.,
+            refresh_millihertz: 60_000,
+        },
+    ));
+    let right_output = server.output_by_name("DP-2").unwrap();
+    server.select_output(&left_output);
+    let mut client = Client::new(&mut server);
+
+    let left_win = client.window_with(&mut server, (400, 300), |top| {
+        top.set_app_id("org.example.Left".into());
+    });
+    let right_win = client.window_with(&mut server, (400, 300), |top| {
+        top.set_app_id("org.example.Right".into());
+    });
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &mut policy, &[&left_win, &right_win]);
+
+    assert_eq!(
+        server.window(&left_win.id).unwrap().output_name().as_deref(),
+        Some("afar-nested-0")
+    );
+    assert_eq!(
+        server.window(&right_win.id).unwrap().output_name().as_deref(),
+        Some("DP-2")
+    );
+    assert!(
+        server.window(&right_win.id).unwrap().location().unwrap().x >= 1000,
+        "window opened via open-on-output must lay out inside DP-2 bounds"
+    );
+
+    // Super+Alt+Left focuses the left output and its window.
+    chord(&mut server, &mut policy, &[125, 56, 105]);
+    assert_eq!(server.output_identity(), Some(left_output.clone()));
+    assert_eq!(server.keyboard_focus(), Some(&left_win.id));
+
+    // Super+Shift+Alt+Right moves `left_win` to `DP-2` and re-lays it out there.
+    chord(&mut server, &mut policy, &[125, 42, 56, 106]);
+    settle(&mut client, &mut server, &mut policy, &[&left_win, &right_win]);
+    assert_eq!(
+        server.window(&left_win.id).unwrap().output_name().as_deref(),
+        Some("DP-2")
+    );
+    assert_eq!(server.output_identity(), Some(right_output));
+    assert!(
+        server.window(&left_win.id).unwrap().location().unwrap().x >= 1000,
+        "moved window must receive placement inside DP-2 bounds"
+    );
+}

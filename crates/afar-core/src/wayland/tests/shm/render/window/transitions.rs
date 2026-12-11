@@ -32,6 +32,7 @@ fn floating_desktop_opening_blends_client_and_subsurface_pixels_without_a_focus_
         corner_radius: 4,
         focus_width: 2,
         focus_color: [0., 0., 1., 1.],
+        ..Appearance::default()
     });
     let native = Native::new(&client);
     let red = solid(&client, (40, 40), 0xffff0000);
@@ -293,6 +294,7 @@ fn focus_ring_and_drop_shadow_crossfade_smoothly_when_motion_is_enabled() {
         corner_radius: 0,
         focus_width: 2,
         focus_color: [0., 1., 0., 1.],
+        ..Appearance::default()
     });
     server.set_shadow(ShadowStyle {
         enabled: true,

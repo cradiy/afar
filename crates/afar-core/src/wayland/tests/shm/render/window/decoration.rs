@@ -391,6 +391,7 @@ fn ssd_titlebar_renders_and_routes_drag_double_click_resize_and_buttons() {
         corner_radius: 10,
         focus_width: 0,
         focus_color: [0.0; 4],
+        ..Appearance::default()
     });
 
     let mut client = TestClient::connect(&mut server);

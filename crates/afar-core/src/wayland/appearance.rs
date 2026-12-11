@@ -27,6 +27,32 @@ pub struct Appearance {
     pub corner_radius: u32,
     pub focus_width: u32,
     pub focus_color: [f32; 4],
+    pub inactive_focus_color: [f32; 4],
+    pub inactive_dim: f32,
+}
+
+/// Per-window opacity rule matched against `app_id` and/or `title` glob patterns.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpacityRule {
+    pub app_id: Option<String>,
+    pub title: Option<String>,
+    pub opacity: f32,
+}
+
+impl OpacityRule {
+    pub(super) fn matches(&self, app_id: Option<&str>, title: Option<&str>) -> bool {
+        if let Some(pattern) = self.app_id.as_deref()
+            && !app_id.is_some_and(|value| super::glob_match(pattern, value))
+        {
+            return false;
+        }
+        if let Some(pattern) = self.title.as_deref()
+            && !title.is_some_and(|value| super::glob_match(pattern, value))
+        {
+            return false;
+        }
+        true
+    }
 }
 
 /// Compositor-owned drop shadow styling. Colors are premultiplied RGBA.
@@ -78,6 +104,34 @@ impl WaylandServer {
         self.state.shadow = shadow;
         self.state.output_update = true;
         true
+    }
+
+    pub fn set_opacity_rules(&mut self, rules: Vec<OpacityRule>) {
+        if self.state.opacity_rules == rules {
+            return;
+        }
+        self.state.opacity_rules = rules;
+        self.state.output_update = true;
+    }
+}
+
+impl super::State {
+    pub(super) fn window_rule_opacity(&self, id: &super::WindowId) -> f32 {
+        if self.opacity_rules.is_empty() {
+            return 1.0;
+        }
+        let Some(window) = self.windows.get(&id.surface) else {
+            return 1.0;
+        };
+        let app_id = window.app_id();
+        let title = window.title();
+        let mut resolved = 1.0_f32;
+        for rule in &self.opacity_rules {
+            if rule.matches(app_id.as_deref(), title.as_deref()) {
+                resolved = rule.opacity.clamp(0.05, 1.0);
+            }
+        }
+        resolved
     }
 }
 
@@ -233,6 +287,7 @@ pub trait AppearanceRenderer: Renderer + ImportAll + ImportMem + Sized + 'static
 struct SurfaceAppearance {
     ring_id: Id,
     shadow_id: Id,
+    dim_id: Id,
     original: Option<CommitCounter>,
     shape: Option<Shape>,
     resize: Option<Scale<f64>>,
@@ -242,6 +297,8 @@ struct SurfaceAppearance {
     ring_commit: CommitCounter,
     shadow_style: Option<(Shape, ShadowSpec)>,
     shadow_commit: CommitCounter,
+    dim_style: Option<(Shape, f32)>,
+    dim_commit: CommitCounter,
     damage: DamageBag<i32, Physical>,
 }
 
@@ -250,6 +307,7 @@ impl Default for SurfaceAppearance {
         Self {
             ring_id: Id::new(),
             shadow_id: Id::new(),
+            dim_id: Id::new(),
             original: None,
             shape: None,
             resize: None,
@@ -259,9 +317,27 @@ impl Default for SurfaceAppearance {
             ring_commit: Default::default(),
             shadow_style: None,
             shadow_commit: Default::default(),
+            dim_style: None,
+            dim_commit: Default::default(),
             damage: DamageBag::default(),
         }
     }
+}
+
+pub(super) fn dim_state(states: &SurfaceData, shape: Shape, alpha: f32) -> (Id, CommitCounter) {
+    states
+        .data_map
+        .insert_if_missing(|| RefCell::new(SurfaceAppearance::default()));
+    let mut cache = states
+        .data_map
+        .get::<RefCell<SurfaceAppearance>>()
+        .unwrap()
+        .borrow_mut();
+    if cache.dim_style != Some((shape, alpha)) {
+        cache.dim_style = Some((shape, alpha));
+        cache.dim_commit.increment();
+    }
+    (cache.dim_id.clone(), cache.dim_commit)
 }
 
 #[derive(Debug)]
