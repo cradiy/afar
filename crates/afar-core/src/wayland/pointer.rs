@@ -286,6 +286,31 @@ impl WaylandServer {
         }
     }
 
+    /// Programmatically move the logical cursor (for example, `warp-mouse-to-focus`)
+    /// without recording physical idle activity or disturbing active pointer grabs.
+    pub fn warp_pointer(&mut self, location: Point<f64, Logical>) -> bool {
+        if self.state.input_activity != InputActivity::Enabled
+            || !self.state.pointer_present
+            || self.session_locked()
+            || self.state.pointer_interacting()
+            || self.state.pointer.is_grabbed()
+            || self.state.pointer_drag_active()
+            || self.state.screenshot.is_active()
+        {
+            return false;
+        }
+        self.state.refresh_constraints(false);
+        let Some(location) = self.state.constrain_pointer(location) else {
+            self.state.refresh_constraints(true);
+            return false;
+        };
+        let moved = location != self.state.pointer.current_location();
+        self.state.sync_pointer(location, InputTime::now(), moved);
+        self.state.output_update |= moved;
+        self.state.refresh_constraints(true);
+        moved
+    }
+
     pub fn pointer_button(&mut self, button: u32, state: ButtonState, time: InputTime) {
         if self.state.input_activity != InputActivity::Enabled || !self.state.pointer_present {
             return;

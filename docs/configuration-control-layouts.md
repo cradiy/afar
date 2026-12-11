@@ -117,7 +117,8 @@ validator accepts these top-level sections:
     compositor shutdown when unlocked, `window.toggle_sticky` /
     `window.set_sticky <bool>` for cross-space floating windows,
     `scratchpad.toggle ["<name>"]` / `window.toggle_scratchpad ["<name>"]`
-    (defaulting to `"default"`) for overlay scratchpads, and
+    (defaulting to `"default"`) for overlay scratchpads, `window.center` to
+    center a floating normal window inside its output work area, and
     `focus.output direction="left"|"right"|"up"|"down" | name="<OUTPUT>"` /
     `window.move_to_output direction="..." | name="<OUTPUT>"` for multi-output
     navigation.
@@ -135,7 +136,10 @@ validator accepts these top-level sections:
     `"button-areas"` or `"clickfinger"`).
   - `pointer`: `move-modifier`, `resize-modifier`, `top-edge-maximize`,
     `edge-threshold`, `snap-distance`, `focus-follows-mouse` (hovering across
-    windows focuses without raising or fighting keyboard focus changes).
+    windows focuses without raising or fighting keyboard focus changes),
+    `warp-mouse-to-focus` (warping the pointer to the center of the newly
+    focused window or empty output after keyboard focus/output switches without
+    fighting pointer clicks or `focus-follows-mouse`).
   - `switcher`: `wrap`.
   - `gestures`: `enabled`, `fingers`, `threshold`, `natural`.
   - `layout`: `default` (`"scrolling"` | `"master-stack"` | `"floating"`),

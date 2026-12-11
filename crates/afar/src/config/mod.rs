@@ -104,6 +104,7 @@ pub(crate) struct Pointer {
     pub edge_threshold: i32,
     pub snap_distance: i32,
     pub focus_follows_mouse: bool,
+    pub warp_mouse_to_focus: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -468,6 +469,7 @@ impl Settings {
                     )
                     .unwrap(),
                 focus_follows_mouse: false,
+                warp_mouse_to_focus: false,
             },
             switcher: Switcher {
                 wrap: reader.boolean(switcher.get("wrap").unwrap()).unwrap(),
@@ -891,6 +893,9 @@ impl Settings {
                             }
                             "focus-follows-mouse" => {
                                 self.pointer.focus_follows_mouse = reader.boolean(node)?
+                            }
+                            "warp-mouse-to-focus" => {
+                                self.pointer.warp_mouse_to_focus = reader.boolean(node)?
                             }
                             _ => return reader.fail(node, "unknown pointer setting"),
                         }
@@ -1797,6 +1802,7 @@ impl Reader<'_> {
             "app.spawn" => Ok(Action::Spawn(self.spawn(node)?)),
             "window.close"
             | "window.minimize"
+            | "window.center"
             | "window.snap_picker"
             | "window.toggle_fullscreen"
             | "window.toggle_maximized"
@@ -1822,6 +1828,7 @@ impl Reader<'_> {
                 match node.name().value() {
                     "window.close" => window(Shortcut::Close),
                     "window.minimize" => window(Shortcut::Minimize),
+                    "window.center" => window(Shortcut::Center),
                     "window.snap_picker" => window(Shortcut::SnapPicker),
                     "layout.center_column" => window(Shortcut::CenterColumn),
                     "layout.cycle_width" => window(Shortcut::CycleWidth),

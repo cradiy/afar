@@ -297,3 +297,79 @@ fn focus_follows_mouse_focuses_hovered_window_without_raising_or_fighting_keyboa
     policy.pointer_motion(&mut server);
     assert_eq!(server.keyboard_focus(), Some(&back.id));
 }
+
+#[test]
+fn warp_mouse_to_focus_and_window_center_handle_keyboard_focus_empty_output_and_floating() {
+    let mut server = WaylandServer::new().unwrap();
+    let settings = Settings::parse(
+        std::path::Path::new("warp-center.kdl"),
+        r#"
+        layout { default "floating"; }
+        pointer {
+            focus-follows-mouse #true
+            warp-mouse-to-focus #true
+        }
+        bindings {
+            bind "Super+Tab" { focus.cycle; }
+            bind "Super+Alt+Right" { focus.output direction="right"; }
+            bind "Super+C" { window.center; }
+        }
+        "#,
+    )
+    .unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, settings).unwrap();
+    output(&mut server, (1000, 600), 1.0);
+    let left_output = server.output_identity().unwrap();
+    assert!(server.publish_output(
+        OutputDescription {
+            name: "DP-2".into(),
+            ..OutputDescription::nested()
+        },
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            size: (800, 600).into(),
+            location: (1000, 0).into(),
+            scale: 1.0,
+            refresh_millihertz: 60_000,
+        },
+    ));
+    server.select_output(&left_output);
+
+    let mut client = Client::new(&mut server);
+    let a = client.window(&mut server, (200, 100));
+    let b = client.window(&mut server, (200, 100));
+    policy.reconcile_windows(&mut server, true);
+    server.place_window(&a.id, (40, 40).into());
+    server.place_window(&b.id, (500, 300).into());
+    assert!(server.activate_window(&a.id));
+
+    // Place pointer inside `a` so pointer_present is true.
+    server.pointer_motion((60., 60.).into(), InputTime::now());
+    policy.pointer_motion(&mut server);
+    assert_eq!(server.keyboard_focus(), Some(&a.id));
+
+    // Keyboard cycle (Super+Tab -> evdev 125, 15) moves focus to `b` and warps cursor to `b`'s center.
+    chord(&mut server, &mut policy, &[125, 15]);
+    assert_eq!(server.keyboard_focus(), Some(&b.id));
+    assert_eq!(server.cursor_position(), Some((600., 350.).into()));
+    // Hover check does not bounce focus back away from `b`.
+    policy.pointer_motion(&mut server);
+    assert_eq!(server.keyboard_focus(), Some(&b.id));
+
+    // Keyboard output focus (Super+Alt+Right -> 125, 56, 106) onto empty DP-2 warps cursor to DP-2 center.
+    chord(&mut server, &mut policy, &[125, 56, 106]);
+    assert_eq!(server.keyboard_focus(), None);
+    assert_eq!(server.cursor_position(), Some((1400., 300.).into()));
+
+    // Hovering back onto `a` focuses `a` via focus-follows-mouse WITHOUT warping to `a`'s center.
+    server.pointer_motion((60., 60.).into(), InputTime::now());
+    policy.pointer_motion(&mut server);
+    assert_eq!(server.keyboard_focus(), Some(&a.id));
+    assert_eq!(server.cursor_position(), Some((60., 60.).into()));
+
+    // `window.center` (Super+C -> evdev 125, 46) centers floating window `a` in 1000x600 work area.
+    chord(&mut server, &mut policy, &[125, 46]);
+    assert_eq!(server.window(&a.id).unwrap().location(), Some((400, 250).into()));
+    // Centering does not unexpectedly yank the pointer.
+    assert_eq!(server.cursor_position(), Some((60., 60.).into()));
+}

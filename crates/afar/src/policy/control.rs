@@ -568,6 +568,35 @@ impl DesktopPolicy {
         self.request_window(server, target, WindowOperation::Move(position))
     }
 
+    pub(super) fn center_window(
+        &mut self,
+        server: &mut WaylandServer,
+        target: &WindowId,
+    ) -> Result<OperationOutcome, OperationError> {
+        let window = server
+            .window(target)
+            .filter(|window| window.is_mapped())
+            .ok_or(OperationError::StaleTarget)?;
+        if window.tiled_geometry().is_some()
+            || window.mode() != afar_core::wayland::WindowMode::Normal
+        {
+            return Err(OperationError::BlockedTarget);
+        }
+        let geometry = window.geometry().ok_or(OperationError::BlockedTarget)?;
+        let bounds =
+            window_work_area(&server.layout_view(), window).ok_or(OperationError::NoOutput)?;
+        let position = reachable_position(
+            bounds,
+            geometry.size,
+            (
+                i64::from(bounds.loc.x) + (i64::from(bounds.size.w) - i64::from(geometry.size.w)) / 2,
+                i64::from(bounds.loc.y) + (i64::from(bounds.size.h) - i64::from(geometry.size.h)) / 2,
+            )
+                .into(),
+        );
+        self.request_window(server, target, WindowOperation::Move(position))
+    }
+
     pub(super) fn cycle_focus(
         &mut self,
         server: &mut WaylandServer,

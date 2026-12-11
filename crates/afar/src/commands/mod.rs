@@ -114,6 +114,7 @@ pub(super) enum Shortcut {
     Resize(Point<i32, Logical>),
     Mode(WindowModeAction),
     Minimize,
+    Center,
     ToggleFloating,
     SetFloating(bool),
     SetAlwaysOnTop(Option<bool>),

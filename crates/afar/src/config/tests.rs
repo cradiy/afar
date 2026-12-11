@@ -1285,3 +1285,34 @@ fn inactive_appearance_window_rule_opacity_open_on_output_and_output_bindings_pa
         );
     }
 }
+
+#[test]
+fn warp_mouse_to_focus_and_window_center_parse_and_validate() {
+    assert!(!Settings::defaults().pointer.warp_mouse_to_focus);
+    let parsed = Settings::parse(
+        Path::new("warp-center.kdl"),
+        r#"
+        pointer {
+            warp-mouse-to-focus #true
+        }
+        bindings {
+            bind "Super+C" { window.center; }
+        }
+        "#,
+    )
+    .unwrap();
+    assert!(parsed.pointer.warp_mouse_to_focus);
+    assert_eq!(
+        parsed.bindings[&Chord::parse("Super+C").unwrap()].action,
+        Action::Window(Shortcut::Center)
+    );
+    for invalid in [
+        "pointer { warp-mouse-to-focus \"yes\"; }",
+        "bindings { bind \"Super+C\" { window.center 1; } }",
+    ] {
+        assert!(
+            Settings::parse(Path::new("invalid-warp-center.kdl"), invalid).is_err(),
+            "expected failure for {invalid}"
+        );
+    }
+}

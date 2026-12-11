@@ -1131,6 +1131,10 @@ impl DesktopPolicy {
         changed |= self.dispatch_gestures(server);
         changed |= self.update_layout_resize(server);
         changed |= self.apply_configuration(server)?;
+        let focus_before = server.keyboard_focus().cloned();
+        let output_before = server.output_identity();
+        let overlay_before = self.switching.is_active() || self.overview.is_active();
+        let mut shortcut_ran = false;
         while let Some(invocation) = self.shortcuts.next(server)? {
             let (operation, target) = match invocation {
                 commands::Invocation::Global { binding, key } => {
@@ -1140,6 +1144,10 @@ impl DesktopPolicy {
                         .activate(binding, key, server);
                     continue;
                 }
+                invocation => {
+                    shortcut_ran = true;
+                    match invocation {
+                        commands::Invocation::Global { .. } => unreachable!(),
                 commands::Invocation::Spawn {
                     argv,
                     allow_when_locked,
@@ -1349,6 +1357,8 @@ impl DesktopPolicy {
                         .is_ok_and(|view| view.is_none());
                     continue;
                 }
+                    }
+                }
             };
             match operation {
                 Shortcut::SnapPicker => {
@@ -1506,6 +1516,11 @@ impl DesktopPolicy {
                 Shortcut::Minimize => {
                     changed |= commands::execute(server, Command::SetMinimized(target, true))
                 }
+                Shortcut::Center => {
+                    changed |= self
+                        .center_window(server, &target)
+                        .is_ok_and(|outcome| outcome != OperationOutcome::Unchanged);
+                }
                 Shortcut::MoveToSpace(slot) => {
                     if let Some(space) = server.ensure_interactive_space(slot)
                         && server.move_window_to_space(&target, space)
@@ -1528,6 +1543,19 @@ impl DesktopPolicy {
         );
         changed |= self.apply_configuration(server)?;
         changed |= self.reveal_focus(server);
+        let overlay_after = self.switching.is_active()
+            || self.overview.is_active()
+            || self.snap.picker_active()
+            || self.snap.assist_active()
+            || server.screenshot_active();
+        if shortcut_ran
+            && !overlay_after
+            && (server.keyboard_focus() != focus_before.as_ref()
+                || server.output_identity() != output_before
+                || overlay_before)
+        {
+            changed |= self.warp_pointer_to_focus(server);
+        }
         let panned = self.layout.update_edge_scroll(
             server,
             self.settings.borrow().layout,
@@ -1545,6 +1573,66 @@ impl DesktopPolicy {
 impl DesktopPolicy {
     pub fn take_spawn(&mut self) -> Option<std::sync::Arc<[String]>> {
         self.spawns.pop_front()
+    }
+
+    fn warp_pointer_to_focus(&mut self, server: &mut WaylandServer) -> bool {
+        if !self.settings.borrow().pointer.warp_mouse_to_focus {
+            return false;
+        }
+        let cursor = server.cursor_position();
+        if let Some(id) = server.keyboard_focus().cloned()
+            && let Some(window) = server.window(&id)
+            && window.is_mapped()
+            && !window.is_minimized()
+            && !server.is_agent_space(window.space())
+            && let Some(loc) = window.location()
+            && let Some(geom) = window.geometry()
+        {
+            let rect = Rectangle::new(loc.to_f64(), geom.size.to_f64());
+            if cursor.is_some_and(|pos| rect.contains(pos)) {
+                self.last_hover_window = Some(id);
+                return false;
+            }
+            let mut target = Point::<f64, Logical>::from((
+                rect.loc.x + rect.size.w * 0.5,
+                rect.loc.y + rect.size.h * 0.5,
+            ));
+            if let Some(output_name) = window.output_name()
+                && let Some(bounds) = server.outputs().find_map(|(output, config)| {
+                    (output.name() == output_name).then(|| config.bounds())
+                })
+            {
+                let max_x = (bounds.loc.x + bounds.size.w - 1.0).max(bounds.loc.x);
+                let max_y = (bounds.loc.y + bounds.size.h - 1.0).max(bounds.loc.y);
+                target.x = target.x.clamp(bounds.loc.x, max_x);
+                target.y = target.y.clamp(bounds.loc.y, max_y);
+            }
+            let moved = server.warp_pointer(target);
+            if moved {
+                self.last_hover_window = Some(id);
+            }
+            return moved;
+        }
+        let Some(focused_output) = server.output_identity() else {
+            return false;
+        };
+        let Some(bounds) = server.outputs().find_map(|(output, config)| {
+            (output.downgrade() == focused_output).then(|| config.bounds())
+        }) else {
+            return false;
+        };
+        if cursor.is_some_and(|pos| bounds.contains(pos)) {
+            return false;
+        }
+        let center = Point::<f64, Logical>::from((
+            bounds.loc.x + bounds.size.w * 0.5,
+            bounds.loc.y + bounds.size.h * 0.5,
+        ));
+        let moved = server.warp_pointer(center);
+        if moved {
+            self.last_hover_window = None;
+        }
+        moved
     }
 
     fn switch_to_space(&mut self, server: &mut WaylandServer, target: Option<SpaceId>) -> bool {
