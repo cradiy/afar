@@ -26,16 +26,27 @@ pub struct ScenePresentation {
 
 impl ScenePresentation {
     /// Called only after the backend confirms that this frame was displayed.
-    pub fn presented(mut self, clock: ClockId, time: Duration, sequence: u64, flags: Kind) {
+    pub fn presented(self, clock: ClockId, time: Duration, sequence: u64, flags: Kind) {
+        self.presented_with_vrr(clock, time, sequence, flags, false);
+    }
+
+    /// Report confirmed display presentation, marking variable refresh outputs
+    /// with `Refresh::variable` per `wp_presentation_feedback` v2.
+    pub fn presented_with_vrr(
+        mut self,
+        clock: ClockId,
+        time: Duration,
+        sequence: u64,
+        flags: Kind,
+        variable_refresh: bool,
+    ) {
+        let refresh = if variable_refresh {
+            Refresh::variable(self.refresh)
+        } else {
+            Refresh::fixed(self.refresh)
+        };
         for mut feedback in self.callbacks.drain(..) {
-            feedback.presented(
-                &self.output,
-                clock as u32,
-                time,
-                Refresh::fixed(self.refresh),
-                sequence,
-                flags,
-            );
+            feedback.presented(&self.output, clock as u32, time, refresh, sequence, flags);
         }
     }
 }

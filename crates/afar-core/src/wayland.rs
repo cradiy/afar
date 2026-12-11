@@ -117,6 +117,7 @@ pub use snap_picker::{
 mod syncobj;
 mod tablet;
 mod tabs;
+mod tearing;
 mod text;
 mod titlebar;
 mod toplevel_icon;
@@ -158,7 +159,9 @@ pub use output::{OutputConfiguration, OutputDescription, OutputLayoutId, OutputM
 pub use output_management::OutputHardwareChange;
 pub use pointer_gestures::{CompositorGestureEvent, SwipeAxis, TouchpadGestureConfig};
 pub use space::{SpaceId, SpaceInfo, SpaceKind};
-pub use output_scale::{ConfiguredOutput, OutputModePreference, OutputScale, OutputScaleError};
+pub use output_scale::{
+    ConfiguredOutput, OutputModePreference, OutputScale, OutputScaleError, OutputVrr,
+};
 pub use overview::OverviewAction;
 pub(crate) use pointer::HardwareCursorCandidate;
 pub use pointer::CursorImage;
@@ -174,6 +177,7 @@ pub use size_constraints::WindowSizeConstraints;
 pub use source::{WaylandEvent, WaylandSource};
 pub use syncobj::ExplicitSyncCapabilities;
 pub use tabs::WindowTabGroup;
+pub use tearing::TearingHint;
 pub use titlebar::{
     TitlebarAlign, TitlebarButtonIcons, TitlebarButtonKind, TitlebarButtonSide,
     TitlebarButtonStyle, TitlebarColors, TitlebarIconSource, TitlebarStyle, TitlebarTheme,
@@ -438,6 +442,7 @@ impl WaylandServer {
             screencopy: None,
             commit_timing,
             fifo: fifo::Fifo::default(),
+            tearing_control: tearing::TearingControl::default(),
             dmabuf: dmabuf::DmabufIntegration::default(),
             syncobj,
             seat,
@@ -809,6 +814,7 @@ struct State {
     screencopy: Option<screencopy::Screencopy>,
     commit_timing: commit_timing::Timing,
     fifo: fifo::Fifo,
+    tearing_control: tearing::TearingControl,
     dmabuf: dmabuf::DmabufIntegration,
     syncobj: syncobj::SyncobjIntegration,
     seat: smithay::input::Seat<Self>,

@@ -94,10 +94,13 @@ Rendering supports Pixman software composition and GLES hardware rendering
 (including rounded corners, focus rings, drop shadows, server-side titlebars,
 grouped transitions, and half-resolution separable desktop background blur when
 supported by the GLES backend). Direct-display outputs also support DRM
-hardware cursor planes and single-surface fullscreen direct scanout validated
-via atomic `TEST_ONLY` (falling back to GLES composition automatically).
-Multi-GPU synchronization and color management remain outside current
-advertised guarantees until explicitly verified on target hardware.
+hardware cursor planes, single-surface fullscreen direct scanout validated via
+atomic `TEST_ONLY` (falling back to GLES composition automatically), per-output
+adaptive sync (VRR via `VRR_ENABLED` in always-on or fullscreen `on-demand`
+modes), and atomic asynchronous page flips (`DRM_MODE_PAGE_FLIP_ASYNC`) when
+requested by fullscreen clients through `wp_tearing_control_v1`. Multi-GPU
+synchronization and color management remain outside current advertised
+guarantees until explicitly verified on target hardware.
 
 ### Implemented Wayland and XWayland baseline
 
@@ -118,8 +121,9 @@ client connection:
 - **Session, idle, effects & presentation**: `ext_session_lock_v1`,
   `ext_idle_notify_v1`, `kde_idle`, `wp_security_context_v1`,
   `ext_background_effect_manager_v1`, `wp_viewporter`, `wp_fractional_scale_v1`,
-  `wp_presentation`, `wp_commit_timing_v1`, `wp_fifo_v1`, `zwp_linux_dmabuf_v1`,
-  `wp_linux_drm_syncobj_v1`.
+  `wp_presentation`, `wp_commit_timing_v1`, `wp_fifo_v1`,
+  `wp_tearing_control_manager_v1` (advertised on DRM devices reporting
+  `AtomicASyncPageFlip`), `zwp_linux_dmabuf_v1`, `wp_linux_drm_syncobj_v1`.
 - **Capture & output management**: `zwlr_screencopy_manager_v1`,
   `ext_image_copy_capture_manager_v1`, `zwlr_export_dmabuf_manager_v1`,
   `zwlr_output_management_v1`, `zwlr_output_power_management_v1`,

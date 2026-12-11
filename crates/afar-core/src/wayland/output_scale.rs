@@ -45,6 +45,15 @@ impl OutputModePreference {
     }
 }
 
+/// Variable refresh rate (Adaptive Sync) policy for a configured output.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum OutputVrr {
+    #[default]
+    Off,
+    On,
+    OnDemand,
+}
+
 /// Static configuration overrides for a named output head.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ConfiguredOutput {
@@ -52,6 +61,8 @@ pub struct ConfiguredOutput {
     pub mode: Option<OutputModePreference>,
     pub position: Option<Point<i32, Logical>>,
     pub transform: Option<Transform>,
+    pub vrr: Option<OutputVrr>,
+    pub allow_tearing: Option<bool>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -60,6 +71,8 @@ pub(super) struct OutputConfigState {
     pub position: Option<Point<i32, Logical>>,
     pub transform: Option<Transform>,
     pub pending_mode: Option<Mode>,
+    pub vrr: Option<OutputVrr>,
+    pub allow_tearing: Option<bool>,
 }
 
 pub(super) struct RuntimeOutputGeometry {
@@ -203,6 +216,7 @@ impl WaylandServer {
         self.validate_configured_outputs(outputs)?;
         let mut changed = false;
         let mut position_changed = false;
+        let mut presentation_policy_changed = false;
         let next: Vec<_> = self
             .state
             .outputs
@@ -240,6 +254,14 @@ impl WaylandServer {
                         .then_some(target)
                     });
                 }
+                if configured.vrr != output.config.vrr {
+                    output.config.vrr = configured.vrr;
+                    presentation_policy_changed = true;
+                }
+                if configured.allow_tearing != output.config.allow_tearing {
+                    output.config.allow_tearing = configured.allow_tearing;
+                    presentation_policy_changed = true;
+                }
                 (output.output.downgrade(), configuration)
             })
             .collect();
@@ -248,13 +270,13 @@ impl WaylandServer {
                 .state
                 .stage_output_configuration(&identity, configuration);
         }
-        if changed || position_changed {
+        if changed || position_changed || presentation_policy_changed {
             self.state.output_update = true;
         }
         if changed {
             self.state.refresh_output_configuration();
         }
-        Ok(changed || position_changed)
+        Ok(changed || position_changed || presentation_policy_changed)
     }
 
     pub fn has_pending_configured_output_modes(&self) -> bool {
@@ -511,6 +533,7 @@ mod tests {
                 scale: Some(OutputScale::new(1.5).unwrap()),
                 position: Some((100, 50).into()),
                 transform: Some(Transform::_90),
+                ..Default::default()
             },
         )]
         .into();

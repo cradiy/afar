@@ -389,15 +389,17 @@ impl GbmOutput {
         kms: &mut KmsDevice<GbmFrame>,
         frame: GbmFrame,
     ) -> Result<(), KmsSubmitError<GbmFrame>> {
-        self.submit_with_cursor(kms, frame, None)
+        self.submit_with_cursor_and_tearing(kms, frame, None, false)
+            .map(|_| ())
     }
 
-    pub(crate) fn submit_with_cursor(
+    pub(crate) fn submit_with_cursor_and_tearing(
         &mut self,
         kms: &mut KmsDevice<GbmFrame>,
         frame: GbmFrame,
         cursor: Option<Option<super::kms::CursorPlaneSlot>>,
-    ) -> Result<(), KmsSubmitError<GbmFrame>> {
+        allow_async: bool,
+    ) -> Result<bool, KmsSubmitError<GbmFrame>> {
         if !Rc::ptr_eq(&frame.pool, &self.pool) || frame.submitted.get() {
             return Err(KmsSubmitError {
                 error: KmsError::DeviceInstance,
@@ -411,12 +413,12 @@ impl GbmOutput {
             });
         }
         let sync = frame.sync.clone();
-        match kms.submit_output_with_cursor(&self.output, frame, &sync, cursor) {
-            Ok(frame) => {
+        match kms.submit_output_with_cursor(&self.output, frame, &sync, cursor, allow_async) {
+            Ok((frame, tearing)) => {
                 self.swapchain.submitted(&frame.slot);
                 frame.submitted.set(true);
                 self.pool.acquired.set(false);
-                Ok(())
+                Ok(tearing)
             }
             Err(error) => {
                 if !matches!(

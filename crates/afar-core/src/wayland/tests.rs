@@ -32,6 +32,7 @@ use wayland_protocols::{
         fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1},
         keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1 as shortcut_manager,
         single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1,
+        tearing_control::v1::client::{wp_tearing_control_manager_v1, wp_tearing_control_v1},
         viewporter::client::{wp_viewport, wp_viewporter},
     },
     xdg::{
@@ -71,6 +72,7 @@ struct Probe {
     content_type: Option<wp_content_type_manager_v1::WpContentTypeManagerV1>,
     commit_timing: Option<wp_commit_timing_manager_v1::WpCommitTimingManagerV1>,
     fifo: Option<wp_fifo_manager_v1::WpFifoManagerV1>,
+    tearing: Option<wp_tearing_control_manager_v1::WpTearingControlManagerV1>,
     formats: Vec<wl_shm::Format>,
     viewporter: Option<wp_viewporter::WpViewporter>,
     fractional_scale: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
@@ -291,6 +293,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                 "wp_fifo_manager_v1" => {
                     assert_eq!(version, 1);
                     state.fifo = Some(registry.bind(name, 1, qh, ()));
+                }
+                "wp_tearing_control_manager_v1" => {
+                    assert_eq!(version, 1);
+                    state.tearing = Some(registry.bind(name, 1, qh, ()));
                 }
                 "wp_viewporter" => {
                     assert_eq!(version, 1);
@@ -606,5 +612,7 @@ delegate_noop!(Probe: xdg_wm_dialog_v1::XdgWmDialogV1);
 delegate_noop!(Probe: xdg_dialog_v1::XdgDialogV1);
 delegate_noop!(Probe: wp_fifo_manager_v1::WpFifoManagerV1);
 delegate_noop!(Probe: wp_fifo_v1::WpFifoV1);
+delegate_noop!(Probe: wp_tearing_control_manager_v1::WpTearingControlManagerV1);
+delegate_noop!(Probe: wp_tearing_control_v1::WpTearingControlV1);
 delegate_noop!(Probe: wp_viewport::WpViewport);
 delegate_noop!(Probe: wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);

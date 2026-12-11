@@ -72,6 +72,9 @@ pub struct DirectFrame {
     target: Option<GbmFrame>,
     direct_scanout: Option<DirectScanoutFrame>,
     zero_copy: bool,
+    vrr_changed: bool,
+    vrr_active: bool,
+    allow_tearing: bool,
     elements: Vec<SceneElement<GlesRenderer>>,
     callbacks: Vec<FrameCallbacks>,
     presentation: Option<ScenePresentation>,
@@ -163,6 +166,8 @@ struct ReadyFrame {
     target: Option<GbmFrame>,
     direct_scanout: Option<DirectScanoutFrame>,
     zero_copy: bool,
+    vrr_active: bool,
+    allow_tearing: bool,
     cursor_plane: Option<Option<CursorPlaneSlot>>,
     callbacks: Vec<FrameCallbacks>,
     presentation: Option<ScenePresentation>,
@@ -179,6 +184,8 @@ enum Phase {
     Ready(ReadyFrame),
     Presenting {
         zero_copy: bool,
+        vrr_active: bool,
+        tearing: bool,
         callbacks: Vec<FrameCallbacks>,
         presentation: Option<ScenePresentation>,
         lock: Option<LockFrame>,
@@ -302,6 +309,16 @@ impl DirectOutput {
             }
         }
         let animating = server.advance_motion(std::time::Instant::now());
+        let (vrr_changed, vrr_active, allow_tearing) = if let Some(identity) = identity {
+            let vrr_policy = server.output_vrr_policy(identity);
+            let fullscreen = server.output_has_foreground_fullscreen(identity);
+            let vrr_changed = kms.sync_output_vrr(&self.id, vrr_policy, fullscreen);
+            let vrr_active = kms.output_vrr_enabled(&self.id);
+            let allow_tearing = server.output_wants_tearing(identity) && !vrr_active;
+            (vrr_changed, vrr_active, allow_tearing)
+        } else {
+            (false, false, false)
+        };
         let power_output = identity.cloned();
         let mut elements = match server.scene_render_elements(
             graphics.renderer(),
@@ -580,6 +597,9 @@ impl DirectOutput {
             target,
             direct_scanout,
             zero_copy,
+            vrr_changed,
+            vrr_active,
+            allow_tearing,
             elements,
             callbacks,
             presentation,
@@ -618,6 +638,9 @@ impl DirectOutput {
             target,
             direct_scanout,
             zero_copy,
+            vrr_changed,
+            vrr_active,
+            allow_tearing,
             elements,
             callbacks,
             presentation,
@@ -657,6 +680,7 @@ impl DirectOutput {
         }
         if !damaged
             && !cursor_changed
+            && !vrr_changed
             && !animating
             && callbacks.is_empty()
             && presentation.is_none()
@@ -671,6 +695,8 @@ impl DirectOutput {
             target: if damaged { target } else { None },
             direct_scanout: if damaged { direct_scanout } else { None },
             zero_copy,
+            vrr_active,
+            allow_tearing,
             cursor_plane,
             callbacks,
             presentation,
@@ -715,6 +741,8 @@ impl DirectOutput {
         }
         let Phase::Presenting {
             zero_copy,
+            vrr_active,
+            tearing,
             callbacks,
             presentation,
             lock,
@@ -753,7 +781,10 @@ impl DirectOutput {
                             .expect("DRM timestamps are nonnegative"),
                     ),
                 };
-                let mut flags = Kind::Vsync | Kind::HwCompletion;
+                let mut flags = Kind::HwCompletion;
+                if !tearing {
+                    flags |= Kind::Vsync;
+                }
                 if zero_copy {
                     flags |= Kind::ZeroCopy;
                 }
@@ -763,7 +794,13 @@ impl DirectOutput {
                 } else {
                     flags |= Kind::HwClock;
                 }
-                presentation.presented(clock, stamp, sequence.unwrap(), flags);
+                presentation.presented_with_vrr(
+                    clock,
+                    stamp,
+                    sequence.unwrap(),
+                    flags,
+                    vrr_active,
+                );
             }
             if let Some(capture) = capture {
                 match metadata.time {
@@ -881,8 +918,9 @@ impl DirectOutput {
         let Phase::Ready(mut frame) = std::mem::replace(&mut self.phase, Phase::Idle) else {
             unreachable!()
         };
+        let allow_async = frame.allow_tearing && !frame.vrr_active;
         let result = if let Some(direct) = frame.direct_scanout.take() {
-            kms.submit_direct_scanout(&self.id, direct, frame.cursor_plane.clone())
+            kms.submit_direct_scanout(&self.id, direct, frame.cursor_plane.clone(), allow_async)
                 .map_err(|error| {
                     frame.direct_scanout = Some(error.frame);
                     error.error
@@ -891,18 +929,27 @@ impl DirectOutput {
             match frame.target.take() {
                 Some(target) => self
                     .output
-                    .submit_with_cursor(kms, target, frame.cursor_plane.clone())
+                    .submit_with_cursor_and_tearing(
+                        kms,
+                        target,
+                        frame.cursor_plane.clone(),
+                        allow_async,
+                    )
                     .map_err(|error| {
                         frame.target = Some(error.frame);
                         error.error
                     }),
-                None => kms.pace_output_with_cursor(&self.id, frame.cursor_plane.clone()),
+                None => kms
+                    .pace_output_with_cursor(&self.id, frame.cursor_plane.clone())
+                    .map(|()| false),
             }
         };
         match result {
-            Ok(()) => {
+            Ok(tearing) => {
                 self.phase = Phase::Presenting {
                     zero_copy: frame.zero_copy,
+                    vrr_active: frame.vrr_active,
+                    tearing,
                     callbacks: frame.callbacks,
                     presentation: frame.presentation,
                     lock: frame.lock,

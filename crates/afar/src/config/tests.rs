@@ -268,6 +268,8 @@ output "DP-2" {
             }),
             position: Some((1920, 0).into()),
             transform: Some(smithay::utils::Transform::_90),
+            vrr: None,
+            allow_tearing: None,
         }
     );
     assert_eq!(
@@ -281,6 +283,8 @@ output "DP-2" {
             }),
             position: Some((-1920, -120).into()),
             transform: Some(smithay::utils::Transform::Flipped270),
+            vrr: None,
+            allow_tearing: None,
         }
     );
     assert_eq!(
@@ -294,6 +298,8 @@ output "DP-2" {
             }),
             position: None,
             transform: Some(smithay::utils::Transform::Normal),
+            vrr: None,
+            allow_tearing: None,
         }
     );
     for (name, expected) in [
@@ -374,12 +380,66 @@ output "DP-2" {
         "output-defaults { position x=0 y=0; }",
         "output-defaults { scale 0; }",
         "output-defaults { transform \"45\"; }",
+        "output-defaults { vrr \"always\"; }",
+        "output-defaults { allow-tearing \"yes\"; }",
+        "output \"a\" { vrr 1; }",
+        "output \"a\" { vrr \"auto\"; }",
+        "output \"a\" { allow-tearing 1; }",
     ] {
         assert!(
             Settings::parse(Path::new("outputs.kdl"), source).is_err(),
             "{source}"
         );
     }
+
+    let vrr_settings = Settings::parse(
+        Path::new("vrr.kdl"),
+        r#"
+output-defaults {
+    vrr "on-demand"
+    allow-tearing #false
+}
+output "DP-1" {
+    vrr #true
+    allow-tearing #true
+}
+output "HDMI-A-1" {
+    vrr #false
+}
+output "DP-2" {
+    vrr "off"
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        vrr_settings.configured_output("eDP-1").vrr,
+        Some(afar_core::wayland::OutputVrr::OnDemand)
+    );
+    assert_eq!(
+        vrr_settings.configured_output("eDP-1").allow_tearing,
+        Some(false)
+    );
+    assert_eq!(
+        vrr_settings.configured_output("DP-1").vrr,
+        Some(afar_core::wayland::OutputVrr::On)
+    );
+    assert_eq!(
+        vrr_settings.configured_output("DP-1").allow_tearing,
+        Some(true)
+    );
+    assert_eq!(
+        vrr_settings.configured_output("HDMI-A-1").vrr,
+        Some(afar_core::wayland::OutputVrr::Off)
+    );
+    assert_eq!(
+        vrr_settings.configured_output("HDMI-A-1").allow_tearing,
+        Some(false)
+    );
+    assert_eq!(
+        vrr_settings.configured_output("DP-2").vrr,
+        Some(afar_core::wayland::OutputVrr::Off)
+    );
 }
 
 #[test]

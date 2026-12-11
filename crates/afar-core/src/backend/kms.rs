@@ -11,19 +11,24 @@ use smithay::{
     backend::drm::{
         CreateDrmNodeError, DrmDevice, DrmDeviceFd, DrmDeviceNotifier, DrmError, DrmEvent,
         DrmEventMetadata, DrmNode, DrmSurface, NodeType, PlaneClaim, PlaneConfig, PlaneState,
-        gbm::GbmFramebuffer,
+        VrrSupport, gbm::GbmFramebuffer,
     },
     backend::renderer::{sync::SyncPoint, utils::Buffer as WaylandBuffer},
     reexports::{
         calloop::{self, EventSource, Poll, PostAction, Readiness, Token, TokenFactory},
-        drm::control::{
-            Device as _, Mode, connector, crtc, dumbbuffer::DumbBuffer, framebuffer, plane,
+        drm::{
+            Device as DrmBasicDevice, DriverCapability,
+            control::{
+                AtomicCommitFlags, Device as _, Mode, atomic::AtomicModeReq, connector, crtc,
+                dumbbuffer::DumbBuffer, framebuffer, plane, property,
+            },
         },
     },
     utils::{Buffer as BufferCoord, DeviceFd, Rectangle, Size, Transform},
 };
 
 use super::{CrtcPlan, DrmOutputSnapshot, DrmProbe};
+use crate::wayland::OutputVrr;
 
 mod cursor;
 mod description;
@@ -173,6 +178,9 @@ struct KmsOutput<F> {
     cursor_plane: Option<(plane::Handle, PlaneClaim, Size<u32, BufferCoord>)>,
     cursor_cache: Option<cursor::CursorUpload>,
     current_cursor: Option<CursorPlaneSlot>,
+    vrr_support: VrrSupport,
+    vrr_failed_target: Option<bool>,
+    primary_fb_id_prop: Option<property::Handle>,
 }
 
 #[derive(Debug)]
@@ -275,6 +283,7 @@ pub struct KmsDevice<F> {
     drm: DrmDevice,
     probe: DrmProbe,
     activation: u64,
+    atomic_async_flip: bool,
 }
 
 impl<F: KmsFramebuffer> KmsDevice<F> {
@@ -301,6 +310,68 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
     }
     pub fn is_active(&self) -> bool {
         self.drm.is_active()
+    }
+
+    pub fn supports_async_page_flip(&self) -> bool {
+        self.atomic_async_flip
+    }
+
+    pub fn output_vrr_support(&self, id: &KmsOutputId) -> Option<VrrSupport> {
+        self.outputs.get(id).map(|output| output.vrr_support)
+    }
+
+    pub fn output_vrr_enabled(&self, id: &KmsOutputId) -> bool {
+        self.outputs
+            .get(id)
+            .is_some_and(|output| output.surface.vrr_enabled())
+    }
+
+    /// Synchronize the CRTC's VRR state to `policy` and whether a foreground
+    /// fullscreen window currently occupies `id`. Returns `true` when the
+    /// hardware VRR state changed and needs a page flip or modeset commit.
+    pub(crate) fn sync_output_vrr(
+        &mut self,
+        id: &KmsOutputId,
+        policy: OutputVrr,
+        fullscreen: bool,
+    ) -> bool {
+        if !self.drm.is_active()
+            || self
+                .pending
+                .get(&id.0.crtc)
+                .is_some_and(Option::is_some)
+        {
+            return false;
+        }
+        let Some(output) = self.outputs.get_mut(id) else {
+            return false;
+        };
+        let target = match (output.vrr_support, policy) {
+            (VrrSupport::NotSupported, _) | (_, OutputVrr::Off) => false,
+            (_, OutputVrr::On) => true,
+            (_, OutputVrr::OnDemand) => fullscreen,
+        };
+        if output.surface.vrr_enabled() == target {
+            output.vrr_failed_target = None;
+            return false;
+        }
+        if output.vrr_failed_target == Some(target) {
+            return false;
+        }
+        match output.surface.use_vrr(target) {
+            Ok(()) => {
+                output.vrr_failed_target = None;
+                true
+            }
+            Err(error) => {
+                log::debug!(
+                    "Cannot set VRR={target} on connector {:?}: {error}",
+                    id.0.connector
+                );
+                output.vrr_failed_target = Some(target);
+                false
+            }
+        }
     }
 
     pub fn cursor_size(&self) -> Size<u32, BufferCoord> {
@@ -355,7 +426,8 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
         id: &KmsOutputId,
         frame: DirectScanoutFrame,
         cursor: Option<Option<CursorPlaneSlot>>,
-    ) -> Result<(), KmsSubmitError<DirectScanoutFrame>> {
+        allow_async: bool,
+    ) -> Result<bool, KmsSubmitError<DirectScanoutFrame>> {
         let result = (|| {
             self.active()?;
             let output = self.outputs.get(id).ok_or(KmsError::UnknownOutput)?;
@@ -365,6 +437,12 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
             let pending = self.pending.get(&id.0.crtc).unwrap();
             if pending.is_some() {
                 return Err(KmsError::FramePending);
+            }
+            if allow_async
+                && cursor_slot_unchanged(&output.current_cursor, &cursor)
+                && self.try_atomic_async_flip(output, frame.framebuffer())
+            {
+                return Ok(true);
             }
             let mut planes = Vec::with_capacity(2);
             planes.push(primary_plane(&output.surface, frame.framebuffer()));
@@ -380,11 +458,13 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
             } else {
                 output.surface.page_flip(planes, true)
             }
+            .map(|()| false)
             .map_err(KmsError::Drm)
         })();
-        if let Err(error) = result {
-            return Err(KmsSubmitError { error, frame });
-        }
+        let tearing = match result {
+            Ok(tearing) => tearing,
+            Err(error) => return Err(KmsSubmitError { error, frame }),
+        };
         let pending = self.pending.get_mut(&id.0.crtc).unwrap();
         *pending = Some(Submission {
             output: id.clone(),
@@ -393,7 +473,36 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
             cursor,
             presentable: true,
         });
-        Ok(())
+        Ok(tearing)
+    }
+
+    fn try_atomic_async_flip(&self, output: &KmsOutput<F>, fb: framebuffer::Handle) -> bool {
+        if !self.atomic_async_flip
+            || output.surface.is_legacy()
+            || output.surface.commit_pending()
+            || output.surface.vrr_enabled()
+            || output.current.is_none()
+        {
+            return false;
+        }
+        let Some(fb_prop) = output.primary_fb_id_prop else {
+            return false;
+        };
+        let mut req = AtomicModeReq::new();
+        req.add_property(
+            output.surface.plane(),
+            fb_prop,
+            property::Value::Framebuffer(Some(fb)),
+        );
+        self.drm
+            .device_fd()
+            .atomic_commit(
+                AtomicCommitFlags::PAGE_FLIP_EVENT
+                    | AtomicCommitFlags::NONBLOCK
+                    | AtomicCommitFlags::PAGE_FLIP_ASYNC,
+                req,
+            )
+            .is_ok()
     }
 
     /// Clock domain used by this device's DRM page-flip timestamps.
@@ -436,9 +545,14 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
         }
         // Successful reset disabled the old scanout. Keep the event records so
         // late completions cannot acknowledge a later frame on the same CRTC.
-        for output in self.outputs.values_mut() {
+        for (id, output) in &mut self.outputs {
             output.current = None;
             output.current_cursor = None;
+            output.vrr_failed_target = None;
+            output.vrr_support = output
+                .surface
+                .vrr_supported(id.0.connector)
+                .unwrap_or(VrrSupport::NotSupported);
         }
         for submission in self.pending.values_mut().flatten() {
             submission.frame = None;
@@ -507,6 +621,11 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
                 })
             })
             .flatten();
+        let vrr_support = surface
+            .vrr_supported(connector)
+            .unwrap_or(VrrSupport::NotSupported);
+        let primary_fb_id_prop =
+            lookup_plane_property(self.drm.device_fd(), surface.plane(), "FB_ID");
         let id = KmsOutputId(Rc::new(OutputIdentity {
             connector,
             crtc: assignment.crtc,
@@ -520,6 +639,9 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
                 cursor_plane,
                 cursor_cache: None,
                 current_cursor: None,
+                vrr_support,
+                vrr_failed_target: None,
+                primary_fb_id_prop,
             },
         );
         Ok(id)
@@ -681,7 +803,8 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
         frame: F,
         sync: &SyncPoint,
     ) -> Result<&F, KmsSubmitError<F>> {
-        self.submit_output_with_cursor(id, frame, sync, None)
+        self.submit_output_with_cursor(id, frame, sync, None, false)
+            .map(|(frame, _)| frame)
     }
 
     pub(crate) fn submit_output_with_cursor(
@@ -690,7 +813,8 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
         frame: F,
         sync: &SyncPoint,
         cursor: Option<Option<CursorPlaneSlot>>,
-    ) -> Result<&F, KmsSubmitError<F>> {
+        allow_async: bool,
+    ) -> Result<(&F, bool), KmsSubmitError<F>> {
         let result = (|| {
             self.active()?;
             let output = self.outputs.get(id).ok_or(KmsError::UnknownOutput)?;
@@ -703,6 +827,12 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
             }
             if !sync.is_reached() {
                 return Err(KmsError::RenderingPending);
+            }
+            if allow_async
+                && cursor_slot_unchanged(&output.current_cursor, &cursor)
+                && self.try_atomic_async_flip(output, *frame.as_ref())
+            {
+                return Ok(true);
             }
             let primary = primary_plane(&output.surface, *frame.as_ref());
             let mut planes = Vec::with_capacity(2);
@@ -719,11 +849,13 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
             } else {
                 output.surface.page_flip(planes, true)
             }
+            .map(|()| false)
             .map_err(KmsError::Drm)
         })();
-        if let Err(error) = result {
-            return Err(KmsSubmitError { error, frame });
-        }
+        let tearing = match result {
+            Ok(tearing) => tearing,
+            Err(error) => return Err(KmsSubmitError { error, frame }),
+        };
         let pending = self.pending.get_mut(&id.0.crtc).unwrap();
         *pending = Some(Submission {
             output: id.clone(),
@@ -732,7 +864,7 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
             cursor,
             presentable: true,
         });
-        Ok(pending.as_ref().unwrap().frame.as_ref().unwrap())
+        Ok((pending.as_ref().unwrap().frame.as_ref().unwrap(), tearing))
     }
 
     pub fn remove_output(&mut self, id: &KmsOutputId) -> Result<(), KmsError> {
@@ -807,10 +939,12 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
             };
             planes.push(cursor::cursor_plane_state(*handle, effective));
         }
-        output
-            .surface
-            .page_flip(planes, true)
-            .map_err(KmsError::Drm)?;
+        if output.surface.commit_pending() {
+            output.surface.commit(planes, true)
+        } else {
+            output.surface.page_flip(planes, true)
+        }
+        .map_err(KmsError::Drm)?;
         *pending = Some(Submission {
             output: id.clone(),
             frame: None,
@@ -860,6 +994,32 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
     }
 }
 
+fn lookup_plane_property(
+    fd: &DrmDeviceFd,
+    plane: plane::Handle,
+    name: &str,
+) -> Option<property::Handle> {
+    let props = fd.get_properties(plane).ok()?;
+    for (handle, _) in props {
+        let info = fd.get_property(handle).ok()?;
+        if info.name().to_str().ok() == Some(name) {
+            return Some(handle);
+        }
+    }
+    None
+}
+
+fn cursor_slot_unchanged(
+    current: &Option<CursorPlaneSlot>,
+    next: &Option<Option<CursorPlaneSlot>>,
+) -> bool {
+    match next {
+        None => true,
+        Some(None) => current.is_none(),
+        Some(Some(next)) => current.as_ref().is_some_and(|cur| cur.same_state(next)),
+    }
+}
+
 fn primary_plane(surface: &DrmSurface, fb: framebuffer::Handle) -> PlaneState<'static> {
     let (width, height) = surface.pending_mode().size();
     PlaneState {
@@ -906,6 +1066,10 @@ impl<F: KmsFramebuffer> KmsSource<F> {
         }
         let fd = DrmDeviceFd::new_master(fd).map_err(KmsError::Master)?;
         let (drm, notifier) = DrmDevice::new_atomic(fd, true).map_err(KmsError::Drm)?;
+        let atomic_async_flip = drm
+            .device_fd()
+            .get_driver_capability(DriverCapability::AtomicASyncPageFlip)
+            .is_ok_and(|value| value != 0);
         Ok(Self {
             device: KmsDevice {
                 outputs: HashMap::new(),
@@ -915,6 +1079,7 @@ impl<F: KmsFramebuffer> KmsSource<F> {
                 drm,
                 probe,
                 activation: 0,
+                atomic_async_flip,
             },
             notifier,
         })

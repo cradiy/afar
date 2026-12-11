@@ -125,6 +125,16 @@ impl DirectDevice {
         Ok(())
     }
 
+    /// Advertise `wp_tearing_control_manager_v1` only when the active DRM
+    /// device supports atomic asynchronous page flips.
+    pub fn sync_tearing_control(&self, server: &mut WaylandServer) {
+        if self.kms.supports_async_page_flip() {
+            server.enable_tearing_control();
+        } else {
+            server.disable_tearing_control();
+        }
+    }
+
     pub fn dmabuf_capabilities(&mut self) -> io::Result<crate::wayland::DmabufCapabilities> {
         self.graphics.dmabuf_capabilities()
     }

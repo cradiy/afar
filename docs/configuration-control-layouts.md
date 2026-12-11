@@ -76,20 +76,26 @@ pointer/touchpad behavior, window appearance, and switcher settings. The KDL
 validator accepts these top-level sections:
 
 - **Repeatable entries**:
-  - `output "<NAME>" { mode "<W>x<H>[@<Hz>]"; position x=<i32> y=<i32>; transform "<name>"; scale <f64>; }`:
+  - `output "<NAME>" { mode "<W>x<H>[@<Hz>]"; position x=<i32> y=<i32>; transform "<name>"; scale <f64>; vrr #false|#true|"on-demand"; allow-tearing #true|#false; }`:
     Per-output display configuration (any unique subset of `mode`, `position`,
-    `transform`, and `scale`, with at least one setting; transforms: `normal`,
-    `90`, `180`, `270`, `flipped`, `flipped-90`, `flipped-180`, `flipped-270`).
-    `config.get --source runtime` exports per-output scales and preserves
-    `output-defaults`, `mode`, `position`, and `transform`.
+    `transform`, `scale`, `vrr`, and `allow-tearing`, with at least one setting;
+    transforms: `normal`, `90`, `180`, `270`, `flipped`, `flipped-90`,
+    `flipped-180`, `flipped-270`; `vrr` accepts `#false`/`"off"`, `#true`/`"on"`,
+    or `"on-demand"` to enable adaptive sync only while a foreground fullscreen
+    window occupies that output; `allow-tearing` defaults to `#true` so clients
+    explicitly opting in via `wp_tearing_control_v1` can use asynchronous page
+    flips when VRR is inactive). `config.get --source runtime` exports
+    per-output scales and preserves `output-defaults`, `mode`, `position`,
+    `transform`, `vrr`, and `allow-tearing`.
   - `spawn-at-startup "<EXECUTABLE>" ["<ARG>"...]`: Literal startup argument
     vectors launched once after session output readiness.
 - **Singleton sections**:
-  - `output-defaults { scale <f64>; transform "<name>"; }`: At least one of
-    `scale` and `transform`. Each desktop output, including newly attached
-    outputs, inherits these settings unless its named `output` entry specifies
-    that field. A change to an output's effective configured scale replaces
-    its temporary runtime scale. An unchanged effective scale preserves it.
+  - `output-defaults { scale <f64>; transform "<name>"; vrr #false|#true|"on-demand"; allow-tearing #true|#false; }`:
+    At least one of `scale`, `transform`, `vrr`, and `allow-tearing`. Each
+    desktop output, including newly attached outputs, inherits these settings
+    unless its named `output` entry specifies that field. A change to an
+    output's effective configured scale replaces its temporary runtime scale. An
+    unchanged effective scale preserves it.
   - `animations`: `enabled` (`bool`), `speed` (`f64`), `dock` (`"genie"` |
     `"scale"` | `"card"` | `"suck"` | `"fold"` | `"vortex"`, default `"genie"`,
     shared by Dock launch, minimize, and restore animations with automatic

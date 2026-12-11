@@ -8,8 +8,8 @@ use std::{
 
 use afar_core::wayland::{
     Animations, Appearance, BlockOutFrom, ConfiguredOutput, DockAnimation,
-    KeyboardWindowOperation, OutputModePreference, OutputScale, ShadowStyle, TitlebarAlign,
-    TitlebarButtonKind, TitlebarButtonSide, TitlebarButtonStyle, TitlebarColors,
+    KeyboardWindowOperation, OutputModePreference, OutputScale, OutputVrr, ShadowStyle,
+    TitlebarAlign, TitlebarButtonKind, TitlebarButtonSide, TitlebarButtonStyle, TitlebarColors,
     TitlebarIconSource, TitlebarStyle, TitlebarTheme, TouchpadGestureConfig, WaylandServer,
     WindowModeAction,
 };
@@ -132,6 +132,8 @@ pub(crate) struct Padding {
 struct OutputDefaults {
     scale: Option<OutputScale>,
     transform: Option<Transform>,
+    vrr: Option<OutputVrr>,
+    allow_tearing: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -461,6 +463,8 @@ impl Settings {
         ConfiguredOutput {
             scale: named.scale.or(self.output_defaults.scale),
             transform: named.transform.or(self.output_defaults.transform),
+            vrr: named.vrr.or(self.output_defaults.vrr),
+            allow_tearing: named.allow_tearing.or(self.output_defaults.allow_tearing),
             ..named
         }
     }
@@ -1028,6 +1032,8 @@ impl Reader<'_> {
                 "mode" => configured.mode = Some(self.output_mode(child)?),
                 "position" => configured.position = Some(self.output_position(child)?),
                 "transform" => configured.transform = Some(self.output_transform(child)?),
+                "vrr" => configured.vrr = Some(self.output_vrr(child)?),
+                "allow-tearing" => configured.allow_tearing = Some(self.boolean(child)?),
                 _ => return self.fail(child, "unknown output setting"),
             }
         }
@@ -1045,10 +1051,34 @@ impl Reader<'_> {
             match child.name().value() {
                 "scale" => defaults.scale = Some(self.output_scale(child)?),
                 "transform" => defaults.transform = Some(self.output_transform(child)?),
-                _ => return self.fail(child, "expected scale or transform in output-defaults"),
+                "vrr" => defaults.vrr = Some(self.output_vrr(child)?),
+                "allow-tearing" => defaults.allow_tearing = Some(self.boolean(child)?),
+                _ => {
+                    return self.fail(
+                        child,
+                        "expected scale, transform, vrr, or allow-tearing in output-defaults",
+                    );
+                }
             }
         }
         Ok(defaults)
+    }
+
+    fn output_vrr(&self, node: &KdlNode) -> Result<OutputVrr, Error> {
+        self.shape(node, 1, &[], false)?;
+        let value = node.get(0);
+        if let Some(flag) = value.and_then(KdlValue::as_bool) {
+            return Ok(if flag { OutputVrr::On } else { OutputVrr::Off });
+        }
+        match value.and_then(KdlValue::as_string) {
+            Some("off") => Ok(OutputVrr::Off),
+            Some("on") => Ok(OutputVrr::On),
+            Some("on-demand") => Ok(OutputVrr::OnDemand),
+            _ => self.fail(
+                node,
+                "vrr must be #true, #false, \"on\", \"off\", or \"on-demand\"",
+            ),
+        }
     }
 
     fn output_scale(&self, node: &KdlNode) -> Result<OutputScale, Error> {

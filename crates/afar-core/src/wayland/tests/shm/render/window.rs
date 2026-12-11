@@ -49,6 +49,7 @@ mod shortcut_inhibit;
 mod space;
 mod suspension;
 mod tablet;
+mod tearing;
 mod toplevel_icon;
 mod toplevel_management;
 mod toplevel_tag;

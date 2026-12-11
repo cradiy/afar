@@ -215,6 +215,7 @@ impl Session {
             server.enable_presentation(clock);
             self.presentation_clock = Some(clock);
         }
+        graphics.device().sync_tearing_control(server);
         match graphics.device_mut().enable_output_capture(server) {
             Ok(()) => (),
             Err(error) if error.kind() == io::ErrorKind::Unsupported => {
