@@ -65,6 +65,7 @@ mod desktop_icon;
 mod dialog;
 mod dmabuf;
 mod dock_targets;
+mod drm_lease;
 mod export_dmabuf;
 mod fifo;
 mod foreign_toplevel;
@@ -146,6 +147,7 @@ pub use capture::{BlockOutFrom, BlockOutRule, CaptureDmabufCapabilities, WindowC
 pub use decoration::{EffectiveDecoration, TitlebarRule, glob_match};
 pub use dmabuf::DmabufCapabilities;
 pub use dock_targets::{DockAppTarget, DockTargetError, DockWindowTarget};
+pub use drm_lease::{DrmLeaseConnectorInfo, PendingDrmLeaseRequest};
 pub(crate) use fifo::SceneFifo;
 pub use frame::FrameCallbacks;
 pub use idle::SceneVisibility;
@@ -437,6 +439,7 @@ impl WaylandServer {
             idle,
             icons,
             gamma: gamma::Gamma::default(),
+            drm_lease: drm_lease::DrmLease::new(&display.handle()),
             capture: None,
             output_capture_damage: capture::damage::OutputDamage::default(),
             capture_dmabuf: None,
@@ -811,6 +814,7 @@ struct State {
     idle: idle::Idle,
     icons: toplevel_icon::Icons,
     gamma: gamma::Gamma,
+    drm_lease: drm_lease::DrmLease,
     capture: Option<capture::Capture>,
     output_capture_damage: capture::damage::OutputDamage,
     capture_dmabuf: Option<capture::CaptureDmabufCapabilities>,

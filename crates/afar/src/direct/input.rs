@@ -42,6 +42,18 @@ impl Session {
                     .as_ref()
                     .filter(|device| device.state == DeviceState::Connected)
                 {
+                    let revoked = device
+                        .graphics
+                        .as_source_mut()
+                        .device_mut()
+                        .revoke_all_drm_leases();
+                    let mut source = self.wayland.as_source_mut();
+                    let server = source.server_mut();
+                    for id in revoked {
+                        server.finish_drm_lease(id);
+                    }
+                    server.set_drm_lease_suspended(true);
+                    drop(source);
                     device
                         .graphics
                         .as_source_mut()

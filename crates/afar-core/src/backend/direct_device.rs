@@ -170,6 +170,33 @@ impl DirectDevice {
         &self.kms
     }
 
+    pub fn leased_crtcs(&self) -> Vec<smithay::reexports::drm::control::crtc::Handle> {
+        self.kms.leased_crtcs()
+    }
+
+    pub fn create_drm_lease(
+        &mut self,
+        request_id: u64,
+        snapshot: &DrmOutputSnapshot,
+        connectors: &[connector::Handle],
+    ) -> Result<std::os::fd::OwnedFd, DirectDeviceError> {
+        self.kms
+            .create_drm_lease(request_id, snapshot, connectors)
+            .map_err(DirectDeviceError::Kms)
+    }
+
+    pub fn revoke_drm_lease(&mut self, request_id: u64) -> bool {
+        self.kms.revoke_drm_lease(request_id)
+    }
+
+    pub fn revoke_drm_leases_for_connector(&mut self, connector: connector::Handle) -> Vec<u64> {
+        self.kms.revoke_drm_leases_for_connector(connector)
+    }
+
+    pub fn revoke_all_drm_leases(&mut self) -> Vec<u64> {
+        self.kms.revoke_all_drm_leases()
+    }
+
     pub fn configure_output(
         &mut self,
         snapshot: &DrmOutputSnapshot,

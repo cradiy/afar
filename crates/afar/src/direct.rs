@@ -902,6 +902,7 @@ impl Session {
             changed |= self.apply_configured_output_enabled(device, server)?;
             changed |= self.apply_configured_output_modes(device, server)?;
             changed |= self.apply_lid_outputs(device, server)?;
+            self.sync_drm_leases(device, server);
             if self.apply_output_power(device, server) {
                 self.queue_render();
             }
@@ -957,6 +958,51 @@ impl Session {
             input.set_led_state(server.keyboard_leds());
         }
         Ok(())
+    }
+
+    fn sync_drm_leases(
+        &mut self,
+        device: &mut afar_core::backend::DirectDevice,
+        server: &mut WaylandServer,
+    ) {
+        for id in server.take_ended_drm_leases() {
+            let _ = device.revoke_drm_lease(id);
+            server.notify_drm_lease_revoked(id);
+        }
+        let suspend =
+            !self.seat.is_active() || !device.kms().is_active() || server.session_locked();
+        if suspend {
+            for id in device.revoke_all_drm_leases() {
+                server.finish_drm_lease(id);
+            }
+            server.set_drm_lease_suspended(true);
+            for request in server.take_drm_lease_requests() {
+                server.complete_drm_lease_request(request.id, Err(()));
+            }
+            return;
+        }
+        server.set_drm_lease_suspended(false);
+        let snapshot = self
+            .device
+            .as_ref()
+            .and_then(|selected| selected.snapshot.as_ref());
+        for request in server.take_drm_lease_requests() {
+            let Some(snapshot) = snapshot else {
+                server.complete_drm_lease_request(request.id, Err(()));
+                continue;
+            };
+            match device.create_drm_lease(request.id, snapshot, &request.connectors) {
+                Ok(fd) => {
+                    if !server.complete_drm_lease_request(request.id, Ok(fd)) {
+                        let _ = device.revoke_drm_lease(request.id);
+                    }
+                }
+                Err(error) => {
+                    log::debug!("Denied DRM lease request {}: {error}", request.id);
+                    server.complete_drm_lease_request(request.id, Err(()));
+                }
+            }
+        }
     }
 
     pub(super) fn process_screenshots(&mut self, server: &mut WaylandServer) -> bool {

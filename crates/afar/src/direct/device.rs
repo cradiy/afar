@@ -48,7 +48,11 @@ impl ConnectorSelection {
 
     fn select<'a>(&mut self, snapshot: &'a DrmOutputSnapshot) -> io::Result<Vec<&'a DrmConnector>> {
         match self {
-            Self::Automatic => Ok(snapshot.connectors().iter().collect()),
+            Self::Automatic => Ok(snapshot
+                .connectors()
+                .iter()
+                .filter(|connector| !connector.non_desktop)
+                .collect()),
             Self::Requested(names) => {
                 let mut selected = Vec::with_capacity(names.len());
                 for name in names.iter() {
@@ -217,6 +221,21 @@ impl Session {
             self.presentation_clock = Some(clock);
         }
         graphics.device().sync_tearing_control(server);
+        if let Some(primary_path) = probe.node().dev_path_with_type(NodeType::Primary) {
+            match afar_core::backend::open_non_master_drm_fd(&primary_path) {
+                Ok(_) => {
+                    server.enable_drm_lease(move || {
+                        afar_core::backend::open_non_master_drm_fd(&primary_path)
+                    });
+                }
+                Err(error) => {
+                    log::warn!(
+                        "DRM lease unavailable on {}: {error}",
+                        primary_path.display()
+                    );
+                }
+            }
+        }
         match graphics.device_mut().enable_output_capture(server) {
             Ok(()) => (),
             Err(error) if error.kind() == io::ErrorKind::Unsupported => {
@@ -323,9 +342,15 @@ impl Session {
             .retire(&device.probe);
         self.handle.remove(device.discovery_token);
         self.handle.remove(device.graphics_token);
+        device
+            .graphics
+            .as_source_mut()
+            .device_mut()
+            .revoke_all_drm_leases();
         device.graphics.as_source_mut().device_mut().unplug();
         let mut source = self.wayland.as_source_mut();
         let server = source.server_mut();
+        server.disable_drm_lease();
         server.set_input_active(false);
         self.bindings.reset(server.physical_keyboard_modifiers());
         self.policy.set_keyboard_owner_busy(false);
@@ -436,7 +461,37 @@ impl Session {
                     .is_some_and(|output| output.binding.is_some())
             });
         }
-        let plan = snapshot.plan_crtcs(&priority, selected.plan.as_ref())?;
+        let graphics = selected.graphics.clone();
+        let mut graphics = graphics.as_source_mut();
+        let device = graphics.device_mut();
+        let source = self.wayland.clone();
+        let mut source = source.as_source_mut();
+        let server = source.server_mut();
+        for ended in server.take_ended_drm_leases() {
+            let _ = device.revoke_drm_lease(ended);
+            server.notify_drm_lease_revoked(ended);
+        }
+        let lease_connectors: Vec<afar_core::wayland::DrmLeaseConnectorInfo> = snapshot
+            .connectors()
+            .iter()
+            .filter(|connector| {
+                connector.non_desktop
+                    && connector.state
+                        == smithay::reexports::drm::control::connector::State::Connected
+                    && !requested.contains(&connector.handle)
+            })
+            .map(|connector| afar_core::wayland::DrmLeaseConnectorInfo {
+                handle: connector.handle,
+                name: connector.name.clone(),
+                description: format!("Afar DRM connector {}", connector.name),
+            })
+            .collect();
+        for finished in server.sync_drm_lease_connectors(lease_connectors) {
+            let _ = device.revoke_drm_lease(finished);
+        }
+        let leased_crtcs = device.leased_crtcs();
+        let plan =
+            snapshot.plan_crtcs_excluding(&priority, selected.plan.as_ref(), &leased_crtcs)?;
         for unavailable in plan.unavailable() {
             if matches!(
                 unavailable.reason,
@@ -448,12 +503,6 @@ impl Session {
                 );
             }
         }
-        let graphics = selected.graphics.clone();
-        let mut graphics = graphics.as_source_mut();
-        let device = graphics.device_mut();
-        let source = self.wayland.clone();
-        let mut source = source.as_source_mut();
-        let server = source.server_mut();
         let mut previous = HashMap::new();
         let mut added = Vec::new();
         // Retire every invalid mapping before admitting replacements: a single

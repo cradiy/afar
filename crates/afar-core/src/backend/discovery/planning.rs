@@ -79,6 +79,17 @@ impl DrmOutputSnapshot {
         requested: &[connector::Handle],
         previous: Option<&CrtcPlan>,
     ) -> Result<CrtcPlan, CrtcPlanError> {
+        self.plan_crtcs_excluding(requested, previous, &[])
+    }
+
+    /// Plan CRTC assignments while keeping `excluded_crtcs` (for example CRTCs
+    /// currently held by active DRM leases) unavailable to desktop outputs.
+    pub fn plan_crtcs_excluding(
+        &self,
+        requested: &[connector::Handle],
+        previous: Option<&CrtcPlan>,
+        excluded_crtcs: &[crtc::Handle],
+    ) -> Result<CrtcPlan, CrtcPlanError> {
         if previous.is_some_and(|plan| plan.probe != self.probe) {
             return Err(CrtcPlanError::PreviousDevice);
         }
@@ -86,6 +97,7 @@ impl DrmOutputSnapshot {
             &self.connectors,
             requested,
             previous.map_or(&[], |plan| plan.assignments.as_slice()),
+            excluded_crtcs,
         )?;
         Ok(CrtcPlan {
             probe: self.probe.clone(),
@@ -99,6 +111,7 @@ fn plan(
     connectors: &[DrmConnector],
     requested: &[connector::Handle],
     previous: &[CrtcAssignment],
+    excluded_crtcs: &[crtc::Handle],
 ) -> Result<(Vec<CrtcAssignment>, Vec<CrtcUnavailable>), CrtcPlanError> {
     let mut eligible = Vec::new();
     let mut reasons = vec![None; requested.len()];
@@ -121,7 +134,7 @@ fn plan(
         }
     }
     let candidates: Vec<_> = eligible.iter().map(|(_, connector)| *connector).collect();
-    let matched = allocate(&candidates, previous);
+    let matched = allocate(&candidates, previous, excluded_crtcs);
     let mut assignments = Vec::new();
     for ((index, connector), assigned) in eligible.iter().zip(matched) {
         match assigned {
@@ -145,10 +158,15 @@ fn plan(
     Ok((assignments, unavailable))
 }
 
-fn allocate(eligible: &[&DrmConnector], previous: &[CrtcAssignment]) -> Vec<Option<crtc::Handle>> {
+fn allocate(
+    eligible: &[&DrmConnector],
+    previous: &[CrtcAssignment],
+    excluded_crtcs: &[crtc::Handle],
+) -> Vec<Option<crtc::Handle>> {
     let mut crtcs: Vec<_> = eligible
         .iter()
         .flat_map(|connector| connector.possible_crtcs.iter().copied())
+        .filter(|crtc| !excluded_crtcs.contains(crtc))
         .collect();
     crtcs.sort_unstable_by_key(|handle| u32::from(*handle));
     crtcs.dedup();

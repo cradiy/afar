@@ -63,6 +63,7 @@ pub struct DrmConnector {
     pub name: String,
     pub interface: connector::Interface,
     pub state: connector::State,
+    pub non_desktop: bool,
     pub physical_size: Option<(u32, u32)>,
     pub subpixel: connector::SubPixel,
     pub modes: Vec<control::Mode>,
@@ -152,11 +153,13 @@ fn scan(device: &QueryDevice, kind: DrmProbeKind) -> Result<Vec<DrmConnector>, D
             })
             .transpose()?
             .flatten();
+        let non_desktop = connector_non_desktop(device, *handle);
         scanned.push(DrmConnector {
             handle: *handle,
             name: info.to_string(),
             interface: info.interface(),
             state: info.state(),
+            non_desktop,
             physical_size: info.size(),
             subpixel: info.subpixel(),
             modes: info.modes().to_vec(),
@@ -166,6 +169,19 @@ fn scan(device: &QueryDevice, kind: DrmProbeKind) -> Result<Vec<DrmConnector>, D
     }
     scanned.sort_unstable_by_key(|connector| u32::from(connector.handle));
     Ok(scanned)
+}
+
+fn connector_non_desktop(device: &QueryDevice, handle: connector::Handle) -> bool {
+    let Ok(props) = device.get_properties(handle) else {
+        return false;
+    };
+    props.into_iter().any(|(prop, value)| {
+        value != 0
+            && device
+                .get_property(prop)
+                .ok()
+                .is_some_and(|info| info.name().to_str() == Ok("non-desktop"))
+    })
 }
 
 fn replace(

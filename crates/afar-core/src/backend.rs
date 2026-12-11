@@ -49,7 +49,7 @@ pub use gamma::GammaDevice;
 pub use gbm::{GbmFrame, GbmOutput, GbmOutputError, GbmRendered};
 pub use kms::{
     HardwareCursorBitmap, KmsDevice, KmsError, KmsEvent, KmsFramebuffer, KmsOutputId,
-    KmsOutputInfo, KmsSource, KmsSubmitError,
+    KmsOutputInfo, KmsSource, KmsSubmitError, open_non_master_drm_fd,
 };
 pub use scheduling::OutputSchedule;
 pub use seat::{SeatError, SeatSession, SeatSource};

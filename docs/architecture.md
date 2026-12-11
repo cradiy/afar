@@ -137,7 +137,9 @@ client connection:
   `ext_image_copy_capture_manager_v1`, `zwlr_export_dmabuf_manager_v1`,
   `zwlr_output_management_v1` (v4, including `make`/`model`/`serial_number`,
   `release`, and `adaptive_sync`), `zwlr_output_power_management_v1`,
-  `zwlr_gamma_control_manager_v1`.
+  `zwlr_gamma_control_manager_v1`, `wp_drm_lease_device_v1` (direct primary
+  DRM devices, exposing connected `non-desktop` connectors to unrestricted
+  clients while excluding leased CRTCs from desktop planning).
 - **Selection & Bell**: `wl_data_device`, `zwp_primary_selection_v1`,
   `xdg_system_bell_v1`.
 

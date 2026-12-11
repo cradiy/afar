@@ -13,6 +13,7 @@ fn connector(id: u32, crtcs: &[u32], current: Option<u32>) -> DrmConnector {
         name: format!("DP-{id}"),
         interface: connector::Interface::DisplayPort,
         state: connector::State::Connected,
+        non_desktop: false,
         physical_size: None,
         subpixel: connector::SubPixel::Unknown,
         modes: Vec::new(),
@@ -36,15 +37,15 @@ fn augmenting_paths_admit_requested_outputs_in_priority_order() {
     let second = connector(2, &[10], None);
     let third = connector(3, &[20], None);
     assert_eq!(
-        allocate(&[&first, &second], &[]),
+        allocate(&[&first, &second], &[], &[]),
         handles(&[Some(20), Some(10)])
     );
     assert_eq!(
-        allocate(&[&first, &second, &third], &[]),
+        allocate(&[&first, &second, &third], &[], &[]),
         handles(&[Some(20), Some(10), None])
     );
     assert_eq!(
-        allocate(&[&third, &second, &first], &[]),
+        allocate(&[&third, &second, &first], &[], &[]),
         handles(&[Some(20), Some(10), None])
     );
 }
@@ -64,16 +65,16 @@ fn applied_assignments_override_kernel_preferences_and_expire_with_capabilities(
         },
     ];
     assert_eq!(
-        allocate(&[&first, &second], &[]),
+        allocate(&[&first, &second], &[], &[]),
         handles(&[Some(20), Some(10)])
     );
     assert_eq!(
-        allocate(&[&first, &second], &previous),
+        allocate(&[&first, &second], &previous, &[]),
         handles(&[Some(10), Some(20)])
     );
     first.possible_crtcs = vec![control::from_u32(20).unwrap()];
     assert_eq!(
-        allocate(&[&first], &previous),
+        allocate(&[&first], &previous, &[]),
         handles(&[Some(20)]),
         "a stale mapping must not reserve an incompatible CRTC or one belonging to a removed output"
     );
@@ -96,9 +97,21 @@ fn resource_contention_moves_the_fewest_existing_outputs() {
         },
     ];
     assert_eq!(
-        allocate(&[&first, &second, &third, &fourth], &previous),
+        allocate(&[&first, &second, &third, &fourth], &previous, &[]),
         handles(&[Some(30), Some(20), Some(40), Some(10)]),
         "a longer augmenting path may preserve more already applied assignments"
+    );
+}
+
+#[test]
+fn leased_crtcs_are_excluded_from_desktop_crtc_planning() {
+    let first = connector(1, &[10, 20], Some(10));
+    let second = connector(2, &[10], Some(10));
+    let leased = [control::from_u32(10).unwrap()];
+    assert_eq!(
+        allocate(&[&first, &second], &[], &leased),
+        handles(&[Some(20), None]),
+        "desktop planning must never assign a CRTC reserved by an active DRM lease"
     );
 }
 
@@ -109,7 +122,8 @@ fn unavailable_outputs_are_reported_without_fabricating_modes_or_resources() {
     let waiting_edid = connector(2, &[10], None);
     let unknown = control::from_u32(99).unwrap();
     let requested = [disconnected.handle, unknown, waiting_edid.handle];
-    let (assigned, unavailable) = plan(&[disconnected, waiting_edid], &requested, &[]).unwrap();
+    let (assigned, unavailable) =
+        plan(&[disconnected, waiting_edid], &requested, &[], &[]).unwrap();
     assert!(assigned.is_empty());
     assert_eq!(
         unavailable,
@@ -129,7 +143,7 @@ fn unavailable_outputs_are_reported_without_fabricating_modes_or_resources() {
         ]
     );
     assert!(
-        matches!(plan(&[], &[unknown, unknown], &[]), Err(CrtcPlanError::DuplicateConnector(id)) if id == unknown)
+        matches!(plan(&[], &[unknown, unknown], &[], &[]), Err(CrtcPlanError::DuplicateConnector(id)) if id == unknown)
     );
 }
 

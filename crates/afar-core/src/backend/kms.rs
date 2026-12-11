@@ -3,6 +3,9 @@ use std::{
     fmt,
     hash::{Hash, Hasher},
     io,
+    num::NonZeroU32,
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
+    path::Path,
     rc::Rc,
 };
 
@@ -23,8 +26,8 @@ use smithay::{
         drm::{
             Device as DrmBasicDevice, DriverCapability,
             control::{
-                AtomicCommitFlags, Device as _, Mode, atomic::AtomicModeReq, connector, crtc,
-                dumbbuffer::DumbBuffer, framebuffer, plane, property,
+                AtomicCommitFlags, Device as _, Mode, RawResourceHandle, atomic::AtomicModeReq,
+                connector, crtc, dumbbuffer::DumbBuffer, framebuffer, plane, property,
             },
         },
     },
@@ -61,6 +64,8 @@ pub enum KmsError {
     NoCurrentFrame,
     OutputMetadata(&'static str),
     ModeBuffer(io::Error),
+    LeaseUnavailable(&'static str),
+    LeaseIo(io::Error),
 }
 
 impl fmt::Display for KmsError {
@@ -89,6 +94,8 @@ impl fmt::Display for KmsError {
             Self::NoCurrentFrame => f.write_str("output has no current framebuffer to pace"),
             Self::OutputMetadata(reason) => write!(f, "invalid output metadata: {reason}"),
             Self::ModeBuffer(error) => write!(f, "could not allocate modeset framebuffer: {error}"),
+            Self::LeaseUnavailable(reason) => write!(f, "DRM lease unavailable: {reason}"),
+            Self::LeaseIo(error) => write!(f, "DRM lease ioctl failed: {error}"),
         }
     }
 }
@@ -99,7 +106,7 @@ impl std::error::Error for KmsError {
             Self::Node(error) => Some(error),
             Self::Master(error) => Some(error),
             Self::Drm(error) => Some(error),
-            Self::ModeBuffer(error) => Some(error),
+            Self::ModeBuffer(error) | Self::LeaseIo(error) => Some(error),
             _ => None,
         }
     }
@@ -374,8 +381,56 @@ struct Submission<F> {
 /// `F` owns the framebuffer and retains its underlying buffer or swapchain slot.
 /// It must not permit that buffer to be reused while this owner holds the frame.
 #[derive(Debug)]
+struct ActiveDrmLease {
+    drm: DrmDeviceFd,
+    lease_id: NonZeroU32,
+    connectors: Vec<connector::Handle>,
+    crtcs: Vec<crtc::Handle>,
+    _planes: Vec<PlaneClaim>,
+}
+
+impl Drop for ActiveDrmLease {
+    fn drop(&mut self) {
+        if let Err(error) = self.drm.revoke_lease(self.lease_id) {
+            log::debug!("Revoking DRM lease {} returned {error}", self.lease_id);
+        }
+    }
+}
+
+struct NonMasterDrmFd(OwnedFd);
+
+impl AsFd for NonMasterDrmFd {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+impl DrmBasicDevice for NonMasterDrmFd {}
+
+/// Opens a fresh non-master file descriptor for a primary DRM node, suitable
+/// for advertising via `wp_drm_lease_device_v1::drm_fd`.
+pub fn open_non_master_drm_fd(path: &Path) -> io::Result<OwnedFd> {
+    let fd = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDWR | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let device = NonMasterDrmFd(fd);
+    match device.release_master_lock() {
+        Ok(()) => {}
+        Err(error)
+            if error.kind() == io::ErrorKind::InvalidInput
+                || error.kind() == io::ErrorKind::PermissionDenied => {}
+        Err(error) => return Err(error),
+    }
+    Ok(device.0)
+}
+
+#[derive(Debug)]
 pub struct KmsDevice<F> {
     outputs: HashMap<KmsOutputId, KmsOutput<F>>,
+    leases: HashMap<u64, ActiveDrmLease>,
     // A cancelled submission keeps its CRTC occupied until its event is read.
     // Smithay events carry a CRTC, not a submission cookie.
     pending: HashMap<crtc::Handle, Option<Submission<F>>>,
@@ -412,6 +467,153 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
     }
     pub fn is_active(&self) -> bool {
         self.drm.is_active()
+    }
+
+    /// CRTC handles currently held by active DRM leases (must stay excluded
+    /// from desktop CRTC planning).
+    pub fn leased_crtcs(&self) -> Vec<crtc::Handle> {
+        self.leases
+            .values()
+            .flat_map(|lease| lease.crtcs.iter().copied())
+            .collect()
+    }
+
+    /// Creates a DRM lease granting exclusive ownership of `connectors` (each
+    /// with an unused compatible CRTC and its primary plane) to a Wayland
+    /// `wp_drm_lease_v1` client.
+    pub fn create_drm_lease(
+        &mut self,
+        request_id: u64,
+        snapshot: &DrmOutputSnapshot,
+        connectors: &[connector::Handle],
+    ) -> Result<OwnedFd, KmsError> {
+        self.active()?;
+        if snapshot.probe() != &self.probe {
+            return Err(KmsError::DeviceInstance);
+        }
+        if connectors.is_empty() {
+            return Err(KmsError::LeaseUnavailable("empty lease request"));
+        }
+        let mut infos = Vec::with_capacity(connectors.len());
+        for (index, &handle) in connectors.iter().enumerate() {
+            if connectors[..index].contains(&handle) {
+                return Err(KmsError::LeaseUnavailable("duplicate connector in lease"));
+            }
+            let info = snapshot
+                .connectors()
+                .iter()
+                .find(|info| info.handle == handle)
+                .ok_or(KmsError::LeaseUnavailable("connector not found"))?;
+            if info.state != connector::State::Connected || !info.non_desktop {
+                return Err(KmsError::LeaseUnavailable(
+                    "connector is not a connected non-desktop display",
+                ));
+            }
+            if self.outputs.keys().any(|id| id.0.connector == handle)
+                || self
+                    .leases
+                    .values()
+                    .any(|lease| lease.connectors.contains(&handle))
+            {
+                return Err(KmsError::LeaseUnavailable("connector is already in use"));
+            }
+            infos.push(info);
+        }
+
+        let mut excluded_crtcs: Vec<crtc::Handle> = self
+            .outputs
+            .keys()
+            .map(|id| id.0.crtc)
+            .chain(
+                self.leases
+                    .values()
+                    .flat_map(|lease| lease.crtcs.iter().copied()),
+            )
+            .collect();
+        let possible: Vec<&[crtc::Handle]> = infos
+            .iter()
+            .map(|info| info.possible_crtcs.as_slice())
+            .collect();
+
+        let (crtcs, plane_handles, plane_claims) = loop {
+            let Some(candidate_crtcs) = pick_lease_crtcs(&possible, &excluded_crtcs) else {
+                return Err(KmsError::LeaseUnavailable("no free CRTC available"));
+            };
+            let mut plane_handles = Vec::with_capacity(candidate_crtcs.len());
+            let mut plane_claims = Vec::with_capacity(candidate_crtcs.len());
+            let mut blocked_crtc = None;
+            for &crtc in &candidate_crtcs {
+                let claimed = self.drm.planes(&crtc).ok().and_then(|planes| {
+                    planes.primary.into_iter().find_map(|plane| {
+                        self.drm
+                            .claim_plane(plane.handle, crtc)
+                            .map(|claim| (plane.handle, claim))
+                    })
+                });
+                match claimed {
+                    Some((handle, claim)) => {
+                        plane_handles.push(handle);
+                        plane_claims.push(claim);
+                    }
+                    None => {
+                        blocked_crtc = Some(crtc);
+                        break;
+                    }
+                }
+            }
+            if let Some(crtc) = blocked_crtc {
+                drop(plane_claims);
+                excluded_crtcs.push(crtc);
+                continue;
+            }
+            break (candidate_crtcs, plane_handles, plane_claims);
+        };
+
+        let objects: Vec<RawResourceHandle> = connectors
+            .iter()
+            .copied()
+            .map(Into::into)
+            .chain(crtcs.iter().copied().map(Into::into))
+            .chain(plane_handles.into_iter().map(Into::into))
+            .collect();
+        let (lease_id, fd) = self
+            .drm
+            .device_fd()
+            .create_lease(&objects, rustix::fs::OFlags::CLOEXEC.bits())
+            .map_err(KmsError::LeaseIo)?;
+        self.leases.insert(
+            request_id,
+            ActiveDrmLease {
+                drm: self.drm.device_fd().clone(),
+                lease_id,
+                connectors: connectors.to_vec(),
+                crtcs,
+                _planes: plane_claims,
+            },
+        );
+        Ok(fd)
+    }
+
+    pub fn revoke_drm_lease(&mut self, request_id: u64) -> bool {
+        self.leases.remove(&request_id).is_some()
+    }
+
+    pub fn revoke_drm_leases_for_connector(&mut self, connector: connector::Handle) -> Vec<u64> {
+        let doomed: Vec<u64> = self
+            .leases
+            .iter()
+            .filter_map(|(&id, lease)| lease.connectors.contains(&connector).then_some(id))
+            .collect();
+        for &id in &doomed {
+            self.leases.remove(&id);
+        }
+        doomed
+    }
+
+    pub fn revoke_all_drm_leases(&mut self) -> Vec<u64> {
+        let doomed: Vec<u64> = self.leases.keys().copied().collect();
+        self.leases.clear();
+        doomed
     }
 
     pub fn supports_async_page_flip(&self) -> bool {
@@ -831,6 +1033,9 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
             .outputs
             .keys()
             .any(|id| id.0.connector == connector || id.0.crtc == assignment.crtc)
+            || self.leases.values().any(|lease| {
+                lease.connectors.contains(&connector) || lease.crtcs.contains(&assignment.crtc)
+            })
         {
             return Err(KmsError::OutputInUse {
                 connector,
@@ -1466,6 +1671,7 @@ impl<F: KmsFramebuffer> KmsSource<F> {
         Ok(Self {
             device: KmsDevice {
                 outputs: HashMap::new(),
+                leases: HashMap::new(),
                 pending: HashMap::new(),
                 retired: Vec::new(),
                 retired_cursors: Vec::new(),
@@ -1556,4 +1762,53 @@ mod tests {
         };
         assert_eq!(partial.value_for(ContentType::Game), Some(0));
     }
+
+    #[test]
+    fn lease_crtc_selection_avoids_desktop_and_leased_crtcs_across_multi_connector_requests() {
+        let c1 = crtc::Handle::from(NonZeroU32::new(10).unwrap());
+        let c2 = crtc::Handle::from(NonZeroU32::new(20).unwrap());
+        let c3 = crtc::Handle::from(NonZeroU32::new(30).unwrap());
+
+        // Single connector skips desktop-occupied CRTC c1 and selects free c2.
+        assert_eq!(pick_lease_crtcs(&[&[c1, c2]], &[c1]), Some(vec![c2]));
+
+        // Multi-connector headset needs backtracking: connector 0 can use c2 or c3,
+        // connector 1 can only use c2 -> connector 0 must take c3 so connector 1 gets c2.
+        assert_eq!(
+            pick_lease_crtcs(&[&[c1, c2, c3], &[c1, c2]], &[c1]),
+            Some(vec![c3, c2])
+        );
+
+        // When no distinct free CRTCs remain, selection fails cleanly.
+        assert_eq!(pick_lease_crtcs(&[&[c1, c2], &[c2]], &[c1]), None);
+    }
+}
+
+fn pick_lease_crtcs(
+    possible_per_connector: &[&[crtc::Handle]],
+    excluded_crtcs: &[crtc::Handle],
+) -> Option<Vec<crtc::Handle>> {
+    fn search(
+        possible_per_connector: &[&[crtc::Handle]],
+        excluded_crtcs: &[crtc::Handle],
+        chosen: &mut Vec<crtc::Handle>,
+    ) -> bool {
+        let index = chosen.len();
+        if index == possible_per_connector.len() {
+            return true;
+        }
+        for &crtc in possible_per_connector[index] {
+            if excluded_crtcs.contains(&crtc) || chosen.contains(&crtc) {
+                continue;
+            }
+            chosen.push(crtc);
+            if search(possible_per_connector, excluded_crtcs, chosen) {
+                return true;
+            }
+            chosen.pop();
+        }
+        false
+    }
+    let mut chosen = Vec::with_capacity(possible_per_connector.len());
+    search(possible_per_connector, excluded_crtcs, &mut chosen).then_some(chosen)
 }

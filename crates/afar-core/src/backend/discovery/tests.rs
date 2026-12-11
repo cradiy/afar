@@ -47,6 +47,7 @@ fn connector(id: u32) -> DrmConnector {
         name: format!("DP-{id}"),
         interface: connector::Interface::DisplayPort,
         state: connector::State::Connected,
+        non_desktop: false,
         physical_size: Some((600, 340)),
         subpixel: connector::SubPixel::Unknown,
         modes: Vec::new(),

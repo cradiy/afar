@@ -18,6 +18,7 @@ mod data_device;
 mod decoration;
 mod dialog;
 mod dmabuf_scanout;
+mod drm_lease;
 mod export_dmabuf;
 mod fifo;
 mod foreign_toplevel;
