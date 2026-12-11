@@ -128,6 +128,10 @@ impl DeviceAllocator {
     pub(super) fn device(&self) -> &DeviceFd {
         &self.device
     }
+
+    pub(super) fn gbm(&self) -> &smithay::reexports::gbm::Device<DeviceFd> {
+        self.allocator.as_ref()
+    }
 }
 
 pub(super) fn dmabuf_capabilities(

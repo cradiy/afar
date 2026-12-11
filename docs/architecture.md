@@ -93,9 +93,11 @@ No X11 compositor host backend is supported.
 Rendering supports Pixman software composition and GLES hardware rendering
 (including rounded corners, focus rings, drop shadows, server-side titlebars,
 grouped transitions, and half-resolution separable desktop background blur when
-supported by the GLES backend). Multi-GPU synchronization, color management,
-and direct scanout remain outside current advertised guarantees until explicitly
-verified on target hardware.
+supported by the GLES backend). Direct-display outputs also support DRM
+hardware cursor planes and single-surface fullscreen direct scanout validated
+via atomic `TEST_ONLY` (falling back to GLES composition automatically).
+Multi-GPU synchronization and color management remain outside current
+advertised guarantees until explicitly verified on target hardware.
 
 ### Implemented Wayland and XWayland baseline
 

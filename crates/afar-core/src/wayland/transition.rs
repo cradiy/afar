@@ -1186,6 +1186,21 @@ where
             cache,
         )
     }
+
+    fn underlying_storage(
+        &self,
+        renderer: &mut R,
+    ) -> Option<smithay::backend::renderer::element::UnderlyingStorage<'_>> {
+        if !self.grouped()
+            && self.closing.is_none()
+            && self.dock.is_none()
+            && self.opacity() == 1.0
+            && let WindowLayer::Surface(surface) = self.surface()
+        {
+            return surface.underlying_storage(renderer);
+        }
+        None
+    }
 }
 
 impl State {

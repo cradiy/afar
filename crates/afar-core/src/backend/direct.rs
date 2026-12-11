@@ -2,9 +2,10 @@ use std::{fmt, io, rc::Rc, time::Duration};
 
 use smithay::backend::renderer::{
     Color32F,
-    element::{Element as _, Kind, memory::MemoryRenderBufferRenderElement},
+    element::{Element as _, Id, Kind, memory::MemoryRenderBufferRenderElement},
     gles::{GlesError, GlesRenderer},
     sync::SyncPoint,
+    utils::CommitCounter,
 };
 
 use super::capture::{CursorScene, OutputCapture};
@@ -12,7 +13,7 @@ use super::capture::{CursorScene, OutputCapture};
 use super::{
     DeviceRenderer, FrameCompletion, GbmFrame, GbmOutput, GbmOutputError, HardwareCursorBitmap,
     KmsDevice, KmsError, KmsEvent, KmsOutputId, OutputSchedule, UnexportableFrame,
-    kms::CursorPlaneSlot,
+    kms::{CursorPlaneSlot, DirectScanoutFrame},
 };
 use crate::{
     composition::OutputGeometry,
@@ -21,6 +22,8 @@ use crate::{
         ScenePresentation, SceneVisibility, WaylandServer,
     },
 };
+
+mod scanout;
 
 /// Named software cursors (and optional hardware cursor plane bitmap) prepared
 /// for one direct-display frame.
@@ -66,7 +69,9 @@ impl std::error::Error for DirectOutputError {
 /// One admitted scene. Its target retires before the input elements on teardown,
 /// so a known GPU fence is drained before any sampled client buffer is released.
 pub struct DirectFrame {
-    target: GbmFrame,
+    target: Option<GbmFrame>,
+    direct_scanout: Option<DirectScanoutFrame>,
+    zero_copy: bool,
     elements: Vec<SceneElement<GlesRenderer>>,
     callbacks: Vec<FrameCallbacks>,
     presentation: Option<ScenePresentation>,
@@ -113,7 +118,14 @@ impl DirectFrame {
 
     /// Read-only inspection after GPU completion and before KMS submission.
     pub fn target(&self) -> &GbmFrame {
-        &self.target
+        self.target
+            .as_ref()
+            .expect("composed direct frame has a GBM target")
+    }
+
+    /// Whether this frame bypasses GPU composition via fullscreen direct scanout.
+    pub fn is_direct_scanout(&self) -> bool {
+        self.zero_copy
     }
 }
 
@@ -149,6 +161,8 @@ pub struct DirectProgress {
 
 struct ReadyFrame {
     target: Option<GbmFrame>,
+    direct_scanout: Option<DirectScanoutFrame>,
+    zero_copy: bool,
     cursor_plane: Option<Option<CursorPlaneSlot>>,
     callbacks: Vec<FrameCallbacks>,
     presentation: Option<ScenePresentation>,
@@ -164,6 +178,7 @@ enum Phase {
     Rendering,
     Ready(ReadyFrame),
     Presenting {
+        zero_copy: bool,
         callbacks: Vec<FrameCallbacks>,
         presentation: Option<ScenePresentation>,
         lock: Option<LockFrame>,
@@ -187,6 +202,7 @@ pub struct DirectOutput {
     sequence: Option<u64>,
     enabled: bool,
     power_epoch: u64,
+    last_direct_scanout: Option<(Id, CommitCounter)>,
 }
 
 impl DirectOutput {
@@ -206,6 +222,7 @@ impl DirectOutput {
             sequence: None,
             enabled: true,
             power_epoch: 0,
+            last_direct_scanout: None,
         })
     }
 
@@ -231,6 +248,7 @@ impl DirectOutput {
     pub(super) fn install_mode(&mut self, output: GbmOutput, geometry: OutputGeometry) {
         self.output = output;
         self.geometry = geometry;
+        self.last_direct_scanout = None;
         let _ = self.schedule.request_update();
     }
 
@@ -283,14 +301,6 @@ impl DirectOutput {
                 self.output.configure_composition(self.geometry);
             }
         }
-        let mut target = match self.output.acquire(kms) {
-            Ok(target) => target,
-            Err(error) => {
-                self.schedule.close();
-                self.finish();
-                return Err(DirectOutputError::Output(error));
-            }
-        };
         let animating = server.advance_motion(std::time::Instant::now());
         let power_output = identity.cloned();
         let mut elements = match server.scene_render_elements(
@@ -331,28 +341,6 @@ impl DirectOutput {
         } else {
             HardwareCursorCandidate::SoftwareFallback
         };
-        let test_primary_fb = kms
-            .current_framebuffer(&self.id)
-            .unwrap_or(*target.as_ref());
-        let prepared_cursor = match &hardware_candidate {
-            HardwareCursorCandidate::Hidden => {
-                kms.prepare_hardware_cursor(&self.id, None, test_primary_fb)
-            }
-            HardwareCursorCandidate::Hardware(bitmap) => {
-                kms.prepare_hardware_cursor(&self.id, Some(bitmap), test_primary_fb)
-            }
-            HardwareCursorCandidate::SoftwareFallback => None,
-        };
-        let (use_hardware_cursor, cursor_plane, cursor_changed) = match prepared_cursor {
-            Some(prepared) => (true, Some(prepared.slot), prepared.changed),
-            None => {
-                if kms.has_active_cursor_plane(&self.id) {
-                    (false, Some(None), true)
-                } else {
-                    (false, None, false)
-                }
-            }
-        };
         elements.splice(0..0, cursor.tablets.into_iter().map(SceneElement::Cursor));
         if let Some(cursor) = cursor.pointer {
             elements.insert(0, SceneElement::Cursor(cursor));
@@ -378,17 +366,147 @@ impl DirectOutput {
         }
         let window_captures = identity
             .map(|identity| server.sample_window_captures(identity, graphics.renderer(), pointer));
-        let render_result = if use_hardware_cursor {
-            let primary_elements: Vec<_> = elements
-                .iter()
-                .filter(|element| element.kind() != Kind::Cursor)
-                .collect();
-            self.output
-                .render(graphics, &mut target, &primary_elements, clear)
+
+        let current_fb = kms.current_framebuffer(&self.id);
+        let prepared_cursor = current_fb.and_then(|test_primary_fb| match &hardware_candidate {
+            HardwareCursorCandidate::Hidden => {
+                kms.prepare_hardware_cursor(&self.id, None, test_primary_fb)
+            }
+            HardwareCursorCandidate::Hardware(bitmap) => {
+                kms.prepare_hardware_cursor(&self.id, Some(bitmap), test_primary_fb)
+            }
+            HardwareCursorCandidate::SoftwareFallback => None,
+        });
+        let capture_pending = identity.is_some_and(|id| server.output_capture_pending(id));
+        let direct_attempt = if current_fb.is_some()
+            && identity.is_some()
+            && !server.session_locked()
+            && !animating
+            && !capture_pending
+        {
+            let use_hw_cursor = prepared_cursor.is_some();
+            let primary_elements: Vec<&SceneElement<GlesRenderer>> = if use_hw_cursor {
+                elements
+                    .iter()
+                    .filter(|element| element.kind() != Kind::Cursor)
+                    .collect()
+            } else {
+                elements.iter().collect()
+            };
+            let cursor_slot = prepared_cursor
+                .as_ref()
+                .and_then(|prepared| prepared.slot.as_ref());
+            scanout::try_prepare_direct_scanout(
+                kms,
+                &self.id,
+                graphics,
+                &primary_elements,
+                self.geometry.size,
+                self.geometry.scale,
+                self.geometry.transform,
+                cursor_slot,
+                self.last_direct_scanout.as_ref(),
+            )
         } else {
-            self.output.render(graphics, &mut target, &elements, clear)
+            None
         };
-        let (rendered, mut sync, callbacks, presentation, visibility, fifo) = match render_result {
+
+        let (
+            mut target,
+            direct_scanout,
+            zero_copy,
+            cursor_plane,
+            cursor_changed,
+            rendered,
+            mut sync,
+            callbacks,
+            presentation,
+            visibility,
+            fifo,
+        ) = if let Some(outcome) = direct_attempt {
+            let (cursor_plane, cursor_changed) = match prepared_cursor {
+                Some(prepared) => (Some(prepared.slot), prepared.changed),
+                None => {
+                    if kms.has_active_cursor_plane(&self.id) {
+                        (Some(None), true)
+                    } else {
+                        (None, false)
+                    }
+                }
+            };
+            let (damaged, direct_frame, states) = match outcome {
+                scanout::DirectScanoutOutcome::Unchanged { states } => (false, None, states),
+                scanout::DirectScanoutOutcome::Prepared { frame, key, states } => {
+                    self.output.invalidate();
+                    self.last_direct_scanout = Some(key);
+                    (true, Some(frame), states)
+                }
+            };
+            (
+                None,
+                direct_frame,
+                true,
+                cursor_plane,
+                cursor_changed,
+                Ok(damaged),
+                Some(SyncPoint::signaled()),
+                server.capture_scene_frame_callbacks(power_output.as_ref(), &states),
+                power_output
+                    .as_ref()
+                    .and_then(|identity| server.capture_scene_presentation(identity, &states)),
+                power_output
+                    .as_ref()
+                    .and_then(|identity| server.capture_scene_visibility(identity, &states)),
+                power_output
+                    .as_ref()
+                    .and_then(|identity| server.capture_scene_fifo(identity)),
+            )
+        } else {
+            self.last_direct_scanout = None;
+            let mut gbm_target = match self.output.acquire(kms) {
+                Ok(target) => target,
+                Err(error) => {
+                    self.schedule.close();
+                    self.finish();
+                    return Err(DirectOutputError::Output(error));
+                }
+            };
+            let prepared_cursor = if current_fb.is_some() {
+                prepared_cursor
+            } else {
+                let test_primary_fb = *gbm_target.as_ref();
+                match &hardware_candidate {
+                    HardwareCursorCandidate::Hidden => {
+                        kms.prepare_hardware_cursor(&self.id, None, test_primary_fb)
+                    }
+                    HardwareCursorCandidate::Hardware(bitmap) => {
+                        kms.prepare_hardware_cursor(&self.id, Some(bitmap), test_primary_fb)
+                    }
+                    HardwareCursorCandidate::SoftwareFallback => None,
+                }
+            };
+            let (use_hardware_cursor, cursor_plane, cursor_changed) = match prepared_cursor {
+                Some(prepared) => (true, Some(prepared.slot), prepared.changed),
+                None => {
+                    if kms.has_active_cursor_plane(&self.id) {
+                        (false, Some(None), true)
+                    } else {
+                        (false, None, false)
+                    }
+                }
+            };
+            let render_result = if use_hardware_cursor {
+                let primary_elements: Vec<_> = elements
+                    .iter()
+                    .filter(|element| element.kind() != Kind::Cursor)
+                    .collect();
+                self.output
+                    .render(graphics, &mut gbm_target, &primary_elements, clear)
+            } else {
+                self.output
+                    .render(graphics, &mut gbm_target, &elements, clear)
+            };
+            let (rendered, sync, callbacks, presentation, visibility, fifo) = match render_result {
                 Ok(rendered) => (
                     Ok(rendered.damaged),
                     Some(rendered.sync),
@@ -408,6 +526,20 @@ impl DirectOutput {
                     (Err(error), sync, Vec::new(), None, None, None)
                 }
             };
+            (
+                Some(gbm_target),
+                None,
+                false,
+                cursor_plane,
+                cursor_changed,
+                rendered,
+                sync,
+                callbacks,
+                presentation,
+                visibility,
+                fifo,
+            )
+        };
         let capture = if rendered.is_ok()
             && let Some(identity) = identity
             && let Some(sync) = &mut sync
@@ -428,8 +560,10 @@ impl DirectOutput {
         } else {
             None
         };
-        if capture.is_some() {
-            target.retain_until(
+        if capture.is_some()
+            && let Some(gbm_target) = target.as_mut()
+        {
+            gbm_target.retain_until(
                 sync.as_ref()
                     .expect("capture follows a fenced scene")
                     .clone(),
@@ -444,6 +578,8 @@ impl DirectOutput {
             .and_then(|identity| server.capture_lock_frame(identity));
         Ok(Some(DirectFrame {
             target,
+            direct_scanout,
+            zero_copy,
             elements,
             callbacks,
             presentation,
@@ -480,6 +616,8 @@ impl DirectOutput {
         );
         let DirectFrame {
             target,
+            direct_scanout,
+            zero_copy,
             elements,
             callbacks,
             presentation,
@@ -513,6 +651,7 @@ impl DirectOutput {
         }
         if activation != kms.activation() || power_epoch != self.power_epoch {
             self.output.invalidate();
+            self.last_direct_scanout = None;
             let _ = self.schedule.request_update();
             return Ok(self.finish());
         }
@@ -529,7 +668,9 @@ impl DirectOutput {
             return Ok(self.finish());
         }
         self.phase = Phase::Ready(ReadyFrame {
-            target: damaged.then_some(target),
+            target: if damaged { target } else { None },
+            direct_scanout: if damaged { direct_scanout } else { None },
+            zero_copy,
             cursor_plane,
             callbacks,
             presentation,
@@ -573,6 +714,7 @@ impl DirectOutput {
             return Ok(DirectProgress::default());
         }
         let Phase::Presenting {
+            zero_copy,
             callbacks,
             presentation,
             lock,
@@ -612,6 +754,9 @@ impl DirectOutput {
                     ),
                 };
                 let mut flags = Kind::Vsync | Kind::HwCompletion;
+                if zero_copy {
+                    flags |= Kind::ZeroCopy;
+                }
                 if stamp.is_zero() {
                     let now = clock_gettime(clock);
                     stamp = Duration::new(now.tv_sec as u64, now.tv_nsec as u32);
@@ -645,6 +790,7 @@ impl DirectOutput {
             }
         } else {
             self.output.invalidate();
+            self.last_direct_scanout = None;
             let _ = self.schedule.request_update();
         }
         let mut progress = self.finish();
@@ -654,6 +800,7 @@ impl DirectOutput {
     }
 
     pub fn suspend(&mut self) {
+        self.last_direct_scanout = None;
         self.schedule.suspend();
         self.cancel_ready();
     }
@@ -677,10 +824,12 @@ impl DirectOutput {
         if enabled {
             self.enabled = true;
             self.output.invalidate();
+            self.last_direct_scanout = None;
             Ok(kms.is_active() && self.schedule.resume())
         } else {
             kms.clear_output(&self.id)?;
             self.enabled = false;
+            self.last_direct_scanout = None;
             self.power_epoch = self
                 .power_epoch
                 .checked_add(1)
@@ -705,6 +854,7 @@ impl DirectOutput {
     }
 
     pub fn close(&mut self) {
+        self.last_direct_scanout = None;
         self.schedule.close();
         self.cancel_ready();
     }
@@ -731,19 +881,28 @@ impl DirectOutput {
         let Phase::Ready(mut frame) = std::mem::replace(&mut self.phase, Phase::Idle) else {
             unreachable!()
         };
-        let result = match frame.target.take() {
-            Some(target) => self
-                .output
-                .submit_with_cursor(kms, target, frame.cursor_plane.clone())
+        let result = if let Some(direct) = frame.direct_scanout.take() {
+            kms.submit_direct_scanout(&self.id, direct, frame.cursor_plane.clone())
                 .map_err(|error| {
-                    frame.target = Some(error.frame);
+                    frame.direct_scanout = Some(error.frame);
                     error.error
-                }),
-            None => kms.pace_output_with_cursor(&self.id, frame.cursor_plane.clone()),
+                })
+        } else {
+            match frame.target.take() {
+                Some(target) => self
+                    .output
+                    .submit_with_cursor(kms, target, frame.cursor_plane.clone())
+                    .map_err(|error| {
+                        frame.target = Some(error.frame);
+                        error.error
+                    }),
+                None => kms.pace_output_with_cursor(&self.id, frame.cursor_plane.clone()),
+            }
         };
         match result {
             Ok(()) => {
                 self.phase = Phase::Presenting {
+                    zero_copy: frame.zero_copy,
                     callbacks: frame.callbacks,
                     presentation: frame.presentation,
                     lock: frame.lock,
@@ -760,6 +919,7 @@ impl DirectOutput {
             }
             Err(KmsError::StaleFrame) => {
                 self.output.invalidate();
+                self.last_direct_scanout = None;
                 let _ = self.schedule.request_update();
                 Ok(self.finish())
             }

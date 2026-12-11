@@ -7,12 +7,13 @@ use std::{
 };
 
 use smithay::{
-    backend::allocator::{Fourcc, Modifier},
+    backend::allocator::{Format, Fourcc, Modifier},
     backend::drm::{
         CreateDrmNodeError, DrmDevice, DrmDeviceFd, DrmDeviceNotifier, DrmError, DrmEvent,
         DrmEventMetadata, DrmNode, DrmSurface, NodeType, PlaneClaim, PlaneConfig, PlaneState,
+        gbm::GbmFramebuffer,
     },
-    backend::renderer::sync::SyncPoint,
+    backend::renderer::{sync::SyncPoint, utils::Buffer as WaylandBuffer},
     reexports::{
         calloop::{self, EventSource, Poll, PostAction, Readiness, Token, TokenFactory},
         drm::control::{
@@ -175,8 +176,30 @@ struct KmsOutput<F> {
 }
 
 #[derive(Debug)]
+pub(crate) struct DirectScanoutFrame {
+    fb: GbmFramebuffer,
+    _buffer: WaylandBuffer,
+    probe: DrmProbe,
+}
+
+impl DirectScanoutFrame {
+    pub(crate) fn new(fb: GbmFramebuffer, buffer: WaylandBuffer, probe: DrmProbe) -> Self {
+        Self {
+            fb,
+            _buffer: buffer,
+            probe,
+        }
+    }
+
+    pub(crate) fn framebuffer(&self) -> framebuffer::Handle {
+        *self.fb.as_ref()
+    }
+}
+
+#[derive(Debug)]
 enum Scanout<F> {
     Rendered(F),
+    DirectScanout(DirectScanoutFrame),
     Modeset(ModeBuffer),
 }
 
@@ -184,6 +207,7 @@ impl<F: KmsFramebuffer> Scanout<F> {
     fn framebuffer(&self) -> framebuffer::Handle {
         match self {
             Self::Rendered(frame) => *frame.as_ref(),
+            Self::DirectScanout(frame) => frame.framebuffer(),
             Self::Modeset(frame) => frame.framebuffer,
         }
     }
@@ -230,6 +254,7 @@ impl Drop for ModeBuffer {
 struct Submission<F> {
     output: KmsOutputId,
     frame: Option<F>,
+    direct_scanout: Option<DirectScanoutFrame>,
     cursor: Option<Option<CursorPlaneSlot>>,
     presentable: bool,
 }
@@ -300,6 +325,77 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
             .and_then(|output| output.current.as_ref().map(Scanout::framebuffer))
     }
 
+    pub(crate) fn primary_plane_supports_format(&self, id: &KmsOutputId, format: Format) -> bool {
+        self.outputs
+            .get(id)
+            .is_some_and(|output| output.surface.plane_info().formats.contains(&format))
+    }
+
+    pub(crate) fn test_direct_scanout(
+        &self,
+        id: &KmsOutputId,
+        fb: framebuffer::Handle,
+        cursor: Option<&CursorPlaneSlot>,
+    ) -> Result<(), KmsError> {
+        self.active()?;
+        let output = self.outputs.get(id).ok_or(KmsError::UnknownOutput)?;
+        let mut planes = Vec::with_capacity(2);
+        planes.push(primary_plane(&output.surface, fb));
+        if let Some((handle, _, _)) = &output.cursor_plane {
+            planes.push(cursor::cursor_plane_state(*handle, cursor));
+        }
+        output
+            .surface
+            .test_state(planes, false)
+            .map_err(KmsError::Drm)
+    }
+
+    pub(crate) fn submit_direct_scanout(
+        &mut self,
+        id: &KmsOutputId,
+        frame: DirectScanoutFrame,
+        cursor: Option<Option<CursorPlaneSlot>>,
+    ) -> Result<(), KmsSubmitError<DirectScanoutFrame>> {
+        let result = (|| {
+            self.active()?;
+            let output = self.outputs.get(id).ok_or(KmsError::UnknownOutput)?;
+            if frame.probe != self.probe {
+                return Err(KmsError::DeviceInstance);
+            }
+            let pending = self.pending.get(&id.0.crtc).unwrap();
+            if pending.is_some() {
+                return Err(KmsError::FramePending);
+            }
+            let mut planes = Vec::with_capacity(2);
+            planes.push(primary_plane(&output.surface, frame.framebuffer()));
+            if let Some((handle, _, _)) = &output.cursor_plane {
+                let effective = match &cursor {
+                    Some(slot) => slot.as_ref(),
+                    None => output.current_cursor.as_ref(),
+                };
+                planes.push(cursor::cursor_plane_state(*handle, effective));
+            }
+            if output.surface.commit_pending() {
+                output.surface.commit(planes, true)
+            } else {
+                output.surface.page_flip(planes, true)
+            }
+            .map_err(KmsError::Drm)
+        })();
+        if let Err(error) = result {
+            return Err(KmsSubmitError { error, frame });
+        }
+        let pending = self.pending.get_mut(&id.0.crtc).unwrap();
+        *pending = Some(Submission {
+            output: id.clone(),
+            frame: None,
+            direct_scanout: Some(frame),
+            cursor,
+            presentable: true,
+        });
+        Ok(())
+    }
+
     /// Clock domain used by this device's DRM page-flip timestamps.
     pub fn presentation_clock(&self) -> io::Result<rustix::time::ClockId> {
         use smithay::reexports::drm::{Device, DriverCapability};
@@ -346,6 +442,7 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
         }
         for submission in self.pending.values_mut().flatten() {
             submission.frame = None;
+            submission.direct_scanout = None;
             submission.cursor = None;
         }
         self.retired.clear();
@@ -631,6 +728,7 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
         *pending = Some(Submission {
             output: id.clone(),
             frame: Some(frame),
+            direct_scanout: None,
             cursor,
             presentable: true,
         });
@@ -644,17 +742,23 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
         }
         let output = self.outputs.remove(id).unwrap();
         let pending = self.pending.get_mut(&id.0.crtc).unwrap();
-        let (frame, pending_cursor) = pending
+        let (frame, direct_scanout, pending_cursor) = pending
             .as_mut()
             .map(|submission| {
                 submission.presentable = false;
-                (submission.frame.take(), submission.cursor.take().flatten())
+                (
+                    submission.frame.take(),
+                    submission.direct_scanout.take(),
+                    submission.cursor.take().flatten(),
+                )
             })
-            .unwrap_or((None, None));
+            .unwrap_or((None, None, None));
         if !self.drm.is_active() {
             // Pausing releases master but does not prove scanout has stopped.
             self.retired.extend(output.current);
             self.retired.extend(frame.map(Scanout::Rendered));
+            self.retired
+                .extend(direct_scanout.map(Scanout::DirectScanout));
             self.retired_cursors.extend(output.current_cursor);
             self.retired_cursors.extend(pending_cursor);
         }
@@ -710,6 +814,7 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
         *pending = Some(Submission {
             output: id.clone(),
             frame: None,
+            direct_scanout: None,
             cursor,
             presentable: true,
         });
@@ -725,6 +830,9 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
             // always belongs to a live output, even while the device is paused.
             self.outputs.get_mut(&submission.output).unwrap().current =
                 Some(Scanout::Rendered(frame));
+        } else if let Some(direct) = submission.direct_scanout {
+            self.outputs.get_mut(&submission.output).unwrap().current =
+                Some(Scanout::DirectScanout(direct));
         }
         if let Some(cursor) = submission.cursor
             && let Some(output) = self.outputs.get_mut(&submission.output)
