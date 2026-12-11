@@ -30,8 +30,13 @@ fn named_cursor_uses_the_render_target_geometry_and_only_wakes_outputs_it_inters
         .into_iter()
         .map(|color| {
             let pixels: Vec<_> = [color; 64].into_iter().flat_map(u32::to_ne_bytes).collect();
-            let memory = MemoryBuffer::from_slice(&pixels, Fourcc::Argb8888, (8, 8));
+            let argb: Arc<[u8]> = Arc::from(pixels.as_slice());
+            let memory = MemoryBuffer::from_slice(&argb, Fourcc::Argb8888, (8, 8));
             Frame {
+                key: NEXT_CURSOR_KEY.fetch_add(1, Ordering::Relaxed),
+                width: 8,
+                height: 8,
+                argb,
                 buffer: MemoryRenderBuffer::from_memory(memory.clone(), 1, Transform::Normal, None),
                 memory,
                 hotspot: (2., 2.),

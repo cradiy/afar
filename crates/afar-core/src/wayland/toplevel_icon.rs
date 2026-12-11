@@ -233,6 +233,28 @@ impl Icons {
         Ok(Some(icon))
     }
 
+    pub(super) fn read_shm_argb8888(
+        &mut self,
+        buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
+        width: i32,
+        height: i32,
+    ) -> Option<Vec<u8>> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let texture = self.renderer.import_shm_buffer(buffer, None, &[]).ok()?;
+        let mapping = self
+            .renderer
+            .copy_texture(
+                &texture,
+                Rectangle::from_size((width, height).into()),
+                Fourcc::Argb8888,
+            )
+            .ok()?;
+        let pixels = self.renderer.map_texture(&mapping).ok()?;
+        Some(pixels.to_vec())
+    }
+
     pub(super) fn snapshot_x11(
         &mut self,
         data: &[u32],

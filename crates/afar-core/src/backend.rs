@@ -48,8 +48,8 @@ pub use discovery::{
 pub use gamma::GammaDevice;
 pub use gbm::{GbmFrame, GbmOutput, GbmOutputError, GbmRendered};
 pub use kms::{
-    KmsDevice, KmsError, KmsEvent, KmsFramebuffer, KmsOutputId, KmsOutputInfo, KmsSource,
-    KmsSubmitError,
+    HardwareCursorBitmap, KmsDevice, KmsError, KmsEvent, KmsFramebuffer, KmsOutputId,
+    KmsOutputInfo, KmsSource, KmsSubmitError,
 };
 pub use scheduling::OutputSchedule;
 pub use seat::{SeatError, SeatSession, SeatSource};

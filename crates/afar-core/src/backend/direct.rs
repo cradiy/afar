@@ -2,7 +2,7 @@ use std::{fmt, io, rc::Rc, time::Duration};
 
 use smithay::backend::renderer::{
     Color32F,
-    element::memory::MemoryRenderBufferRenderElement,
+    element::{Element as _, Kind, memory::MemoryRenderBufferRenderElement},
     gles::{GlesError, GlesRenderer},
     sync::SyncPoint,
 };
@@ -10,21 +10,24 @@ use smithay::backend::renderer::{
 use super::capture::{CursorScene, OutputCapture};
 
 use super::{
-    DeviceRenderer, FrameCompletion, GbmFrame, GbmOutput, GbmOutputError, KmsDevice, KmsError,
-    KmsEvent, KmsOutputId, OutputSchedule, UnexportableFrame,
+    DeviceRenderer, FrameCompletion, GbmFrame, GbmOutput, GbmOutputError, HardwareCursorBitmap,
+    KmsDevice, KmsError, KmsEvent, KmsOutputId, OutputSchedule, UnexportableFrame,
+    kms::CursorPlaneSlot,
 };
 use crate::{
     composition::OutputGeometry,
     wayland::{
-        FrameCallbacks, LockFrame, SceneElement, SceneFifo, ScenePresentation, SceneVisibility,
-        WaylandServer,
+        CursorImage, FrameCallbacks, HardwareCursorCandidate, LockFrame, SceneElement, SceneFifo,
+        ScenePresentation, SceneVisibility, WaylandServer,
     },
 };
 
-/// Named software cursors prepared for one direct-display frame.
+/// Named software cursors (and optional hardware cursor plane bitmap) prepared
+/// for one direct-display frame.
 #[derive(Default)]
 pub struct CursorElements {
     pub pointer: Option<MemoryRenderBufferRenderElement<GlesRenderer>>,
+    pub hardware_pointer: Option<HardwareCursorBitmap>,
     pub tablets: Vec<MemoryRenderBufferRenderElement<GlesRenderer>>,
 }
 
@@ -73,6 +76,8 @@ pub struct DirectFrame {
     capture: Option<OutputCapture>,
     fifo: Option<SceneFifo>,
     rendered: Result<bool, GbmOutputError>,
+    cursor_plane: Option<Option<CursorPlaneSlot>>,
+    cursor_changed: bool,
     animating: bool,
     sync: Option<SyncPoint>,
     owner: Rc<()>,
@@ -144,6 +149,7 @@ pub struct DirectProgress {
 
 struct ReadyFrame {
     target: Option<GbmFrame>,
+    cursor_plane: Option<Option<CursorPlaneSlot>>,
     callbacks: Vec<FrameCallbacks>,
     presentation: Option<ScenePresentation>,
     lock: Option<LockFrame>,
@@ -233,7 +239,7 @@ impl DirectOutput {
     /// None admits outputless scenes before any desktop output has been published.
     pub fn render(
         &mut self,
-        kms: &KmsDevice<GbmFrame>,
+        kms: &mut KmsDevice<GbmFrame>,
         graphics: &mut DeviceRenderer,
         identity: Option<&smithay::output::WeakOutput>,
         server: &mut WaylandServer,
@@ -302,6 +308,51 @@ impl DirectOutput {
         };
         let has_pointer = cursor.pointer.is_some();
         let tablet_count = cursor.tablets.len();
+        let hardware_candidate = if kms.has_cursor_plane(&self.id)
+            && self.geometry.transform == smithay::utils::Transform::Normal
+            && tablet_count == 0
+            && let Some(configuration) = configuration
+        {
+            match (server.cursor_image(), server.cursor_position()) {
+                (CursorImage::Hidden, _) | (_, None) => HardwareCursorCandidate::Hidden,
+                (CursorImage::Named(_), Some(_)) => {
+                    if !has_pointer {
+                        HardwareCursorCandidate::Hidden
+                    } else if let Some(bitmap) = cursor.hardware_pointer {
+                        HardwareCursorCandidate::Hardware(bitmap)
+                    } else {
+                        HardwareCursorCandidate::SoftwareFallback
+                    }
+                }
+                (CursorImage::Surface { .. }, Some(_)) => {
+                    server.hardware_cursor_surface_candidate(configuration)
+                }
+            }
+        } else {
+            HardwareCursorCandidate::SoftwareFallback
+        };
+        let test_primary_fb = kms
+            .current_framebuffer(&self.id)
+            .unwrap_or(*target.as_ref());
+        let prepared_cursor = match &hardware_candidate {
+            HardwareCursorCandidate::Hidden => {
+                kms.prepare_hardware_cursor(&self.id, None, test_primary_fb)
+            }
+            HardwareCursorCandidate::Hardware(bitmap) => {
+                kms.prepare_hardware_cursor(&self.id, Some(bitmap), test_primary_fb)
+            }
+            HardwareCursorCandidate::SoftwareFallback => None,
+        };
+        let (use_hardware_cursor, cursor_plane, cursor_changed) = match prepared_cursor {
+            Some(prepared) => (true, Some(prepared.slot), prepared.changed),
+            None => {
+                if kms.has_active_cursor_plane(&self.id) {
+                    (false, Some(None), true)
+                } else {
+                    (false, None, false)
+                }
+            }
+        };
         elements.splice(0..0, cursor.tablets.into_iter().map(SceneElement::Cursor));
         if let Some(cursor) = cursor.pointer {
             elements.insert(0, SceneElement::Cursor(cursor));
@@ -327,8 +378,17 @@ impl DirectOutput {
         }
         let window_captures = identity
             .map(|identity| server.sample_window_captures(identity, graphics.renderer(), pointer));
-        let (rendered, mut sync, callbacks, presentation, visibility, fifo) =
-            match self.output.render(graphics, &mut target, &elements, clear) {
+        let render_result = if use_hardware_cursor {
+            let primary_elements: Vec<_> = elements
+                .iter()
+                .filter(|element| element.kind() != Kind::Cursor)
+                .collect();
+            self.output
+                .render(graphics, &mut target, &primary_elements, clear)
+        } else {
+            self.output.render(graphics, &mut target, &elements, clear)
+        };
+        let (rendered, mut sync, callbacks, presentation, visibility, fifo) = match render_result {
                 Ok(rendered) => (
                     Ok(rendered.damaged),
                     Some(rendered.sync),
@@ -393,6 +453,8 @@ impl DirectOutput {
             capture,
             fifo,
             rendered,
+            cursor_plane,
+            cursor_changed,
             animating,
             sync,
             owner: self.owner.clone(),
@@ -427,6 +489,8 @@ impl DirectOutput {
             mut capture,
             fifo,
             rendered,
+            cursor_plane,
+            cursor_changed,
             animating,
             activation,
             power_epoch,
@@ -453,6 +517,7 @@ impl DirectOutput {
             return Ok(self.finish());
         }
         if !damaged
+            && !cursor_changed
             && !animating
             && callbacks.is_empty()
             && presentation.is_none()
@@ -465,6 +530,7 @@ impl DirectOutput {
         }
         self.phase = Phase::Ready(ReadyFrame {
             target: damaged.then_some(target),
+            cursor_plane,
             callbacks,
             presentation,
             lock,
@@ -666,11 +732,14 @@ impl DirectOutput {
             unreachable!()
         };
         let result = match frame.target.take() {
-            Some(target) => self.output.submit(kms, target).map_err(|error| {
-                frame.target = Some(error.frame);
-                error.error
-            }),
-            None => kms.pace_output(&self.id),
+            Some(target) => self
+                .output
+                .submit_with_cursor(kms, target, frame.cursor_plane.clone())
+                .map_err(|error| {
+                    frame.target = Some(error.frame);
+                    error.error
+                }),
+            None => kms.pace_output_with_cursor(&self.id, frame.cursor_plane.clone()),
         };
         match result {
             Ok(()) => {

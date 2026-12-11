@@ -323,7 +323,7 @@ impl DirectDevice {
             .ok_or(DirectDeviceError::Kms(KmsError::UnknownOutput))?;
         output
             .render(
-                &self.kms,
+                &mut self.kms,
                 &mut self.graphics,
                 identity,
                 server,

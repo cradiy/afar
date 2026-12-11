@@ -32,6 +32,13 @@ pub enum CursorImage {
     },
 }
 
+/// Classification of the active pointer cursor for DRM hardware cursor plane selection.
+pub(crate) enum HardwareCursorCandidate {
+    Hidden,
+    Hardware(crate::backend::HardwareCursorBitmap),
+    SoftwareFallback,
+}
+
 impl WaylandServer {
     /// Publish zwp_relative_pointer_manager_v1 v1 when the backend supplies
     /// accelerated and unaccelerated deltas independently of cursor clipping.
@@ -94,6 +101,132 @@ impl WaylandServer {
         self.state
             .pointer_present
             .then(|| self.state.pointer.current_location())
+    }
+
+    /// Inspects a client-supplied cursor surface (`CursorImage::Surface`) to determine whether
+    /// it is off-output (`Hidden`), uploadable to a DRM cursor plane (`Hardware`), or requires
+    /// software compositing (`SoftwareFallback`).
+    pub(crate) fn hardware_cursor_surface_candidate(
+        &mut self,
+        configuration: super::OutputConfiguration,
+    ) -> HardwareCursorCandidate {
+        let Some(position) = self.cursor_position() else {
+            return HardwareCursorCandidate::Hidden;
+        };
+        let CursorImage::Surface { surface, hotspot } = self.cursor_image().clone() else {
+            return HardwareCursorCandidate::Hidden;
+        };
+        let Some(wl_surface) = self.state.surfaces.get(&surface).cloned() else {
+            return HardwareCursorCandidate::Hidden;
+        };
+        let mut surface_count = 0usize;
+        smithay::wayland::compositor::with_surface_tree_downward(
+            &wl_surface,
+            (),
+            |_, _, _| smithay::wayland::compositor::TraversalAction::DoChildren(()),
+            |_, _, _| surface_count += 1,
+            |_, _, _| true,
+        );
+        if surface_count != 1 {
+            return HardwareCursorCandidate::SoftwareFallback;
+        }
+        let origin_logical = position - hotspot - configuration.location.to_f64();
+        let output_phys = smithay::utils::Rectangle::from_size(configuration.oriented_size());
+        enum Extracted {
+            Hidden,
+            Fallback,
+            Shm {
+                buffer: smithay::backend::renderer::utils::Buffer,
+                width: i32,
+                height: i32,
+                phys_loc: Point<i32, Physical>,
+                scale: f64,
+            },
+        }
+        let extracted = with_renderer_surface_state(&wl_surface, |state| {
+            let size = state.surface_size()?;
+            let phys_loc = origin_logical
+                .to_physical(configuration.scale)
+                .to_i32_round();
+            let phys_size = size
+                .to_f64()
+                .to_physical(configuration.scale)
+                .to_i32_round();
+            if !output_phys.overlaps(smithay::utils::Rectangle::new(phys_loc, phys_size)) {
+                return Some(Extracted::Hidden);
+            }
+            if state.buffer_transform() != smithay::utils::Transform::Normal {
+                return Some(Extracted::Fallback);
+            }
+            let buf_scale = state.buffer_scale();
+            if buf_scale <= 0 {
+                return Some(Extracted::Fallback);
+            }
+            let buf_size = state.buffer_size()?;
+            let expected_logical = smithay::utils::Size::<f64, Logical>::from((
+                f64::from(buf_size.w) / f64::from(buf_scale),
+                f64::from(buf_size.h) / f64::from(buf_scale),
+            ));
+            let view = state.view()?;
+            if (view.dst.w as f64 - expected_logical.w).abs() > 0.5
+                || (view.dst.h as f64 - expected_logical.h).abs() > 0.5
+                || view.src.loc.x.abs() > 0.5
+                || view.src.loc.y.abs() > 0.5
+                || (view.src.size.w - expected_logical.w).abs() > 0.5
+                || (view.src.size.h - expected_logical.h).abs() > 0.5
+            {
+                return Some(Extracted::Fallback);
+            }
+            let buffer = state.buffer()?;
+            let is_supported_shm = smithay::wayland::shm::with_buffer_contents(buffer, |_, _, spec| {
+                matches!(
+                    spec.format,
+                    smithay::reexports::wayland_server::protocol::wl_shm::Format::Argb8888
+                        | smithay::reexports::wayland_server::protocol::wl_shm::Format::Xrgb8888
+                )
+            })
+            .unwrap_or(false);
+            if !is_supported_shm {
+                return Some(Extracted::Fallback);
+            }
+            Some(Extracted::Shm {
+                buffer: buffer.clone(),
+                width: buf_size.w,
+                height: buf_size.h,
+                phys_loc,
+                scale: configuration.scale / f64::from(buf_scale),
+            })
+        })
+        .flatten();
+        match extracted {
+            None | Some(Extracted::Hidden) => HardwareCursorCandidate::Hidden,
+            Some(Extracted::Fallback) => HardwareCursorCandidate::SoftwareFallback,
+            Some(Extracted::Shm {
+                buffer,
+                width,
+                height,
+                phys_loc,
+                scale,
+            }) => {
+                let Some(pixels) = self.state.icons.read_shm_argb8888(&buffer, width, height) else {
+                    return HardwareCursorCandidate::SoftwareFallback;
+                };
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                surface.hash(&mut hasher);
+                width.hash(&mut hasher);
+                height.hash(&mut hasher);
+                pixels.hash(&mut hasher);
+                HardwareCursorCandidate::Hardware(crate::backend::HardwareCursorBitmap {
+                    key: hasher.finish(),
+                    width: width as u32,
+                    height: height as u32,
+                    argb: std::sync::Arc::from(pixels),
+                    location: phys_loc,
+                    scale,
+                })
+            }
+        }
     }
 
     pub fn pointer_focus(&self) -> Option<ObjectId> {

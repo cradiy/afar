@@ -1,11 +1,15 @@
 use std::{
     collections::HashMap,
     io,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use afar_core::{
-    backend::CursorElements,
+    backend::{CursorElements, HardwareCursorBitmap},
     wayland::{CursorImage, WaylandServer},
 };
 use smithay::{
@@ -30,7 +34,13 @@ use crate::Result;
 #[path = "cursor/tests.rs"]
 mod tests;
 
+static NEXT_CURSOR_KEY: AtomicU64 = AtomicU64::new(1);
+
 struct Frame {
+    key: u64,
+    width: u32,
+    height: u32,
+    argb: Arc<[u8]>,
     memory: MemoryBuffer,
     buffer: MemoryRenderBuffer,
     hotspot: (f64, f64),
@@ -156,9 +166,13 @@ impl NativeCursor {
                     io::Error::other(format!("invalid cursor frame {}", path.display())).into(),
                 );
             }
-            let memory =
-                MemoryBuffer::from_slice(&image.pixels_rgba, Fourcc::Argb8888, (width, height));
+            let argb: Arc<[u8]> = Arc::from(image.pixels_rgba.as_slice());
+            let memory = MemoryBuffer::from_slice(&argb, Fourcc::Argb8888, (width, height));
             frames.push(Frame {
+                key: NEXT_CURSOR_KEY.fetch_add(1, Ordering::Relaxed),
+                width: image.width,
+                height: image.height,
+                argb,
                 buffer: MemoryRenderBuffer::from_memory(
                     memory.clone(),
                     1,
@@ -191,7 +205,7 @@ impl NativeCursor {
         if let (CursorImage::Named(icon), Some(position)) =
             (server.cursor_image(), server.cursor_position())
         {
-            let (element, wake) = Self::prepare_shape(
+            let (element, hardware, wake) = Self::prepare_shape(
                 &self.shapes,
                 &mut self.current,
                 *icon,
@@ -203,6 +217,7 @@ impl NativeCursor {
                 .overlaps(element.geometry(configuration.scale.into()))
             {
                 elements.pointer = Some(element);
+                elements.hardware_pointer = Some(hardware);
                 next = wake;
             }
         } else {
@@ -215,7 +230,7 @@ impl NativeCursor {
         });
         for (descriptor, icon, position) in server.tablet_cursors() {
             let current = self.tablets.entry(descriptor.clone()).or_default();
-            let (element, wake) = Self::prepare_shape(
+            let (element, _, wake) = Self::prepare_shape(
                 &self.shapes,
                 current,
                 icon,
@@ -244,6 +259,7 @@ impl NativeCursor {
         renderer: &mut GlesRenderer,
     ) -> Result<(
         MemoryRenderBufferRenderElement<GlesRenderer>,
+        HardwareCursorBitmap,
         Option<Duration>,
     )> {
         let now = Instant::now();
@@ -282,6 +298,14 @@ impl NativeCursor {
             position.y - frame.hotspot.1 - f64::from(configuration.location.y),
         ))
         .to_physical(scale);
+        let hardware = HardwareCursorBitmap {
+            key: frame.key,
+            width: frame.width,
+            height: frame.height,
+            argb: Arc::clone(&frame.argb),
+            location: location.to_i32_round(),
+            scale,
+        };
         Ok((
             MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
@@ -292,6 +316,7 @@ impl NativeCursor {
                 None,
                 Kind::Cursor,
             )?,
+            hardware,
             next,
         ))
     }

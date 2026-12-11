@@ -160,6 +160,7 @@ pub use pointer_gestures::{CompositorGestureEvent, SwipeAxis, TouchpadGestureCon
 pub use space::{SpaceId, SpaceInfo, SpaceKind};
 pub use output_scale::{ConfiguredOutput, OutputModePreference, OutputScale, OutputScaleError};
 pub use overview::OverviewAction;
+pub(crate) use pointer::HardwareCursorCandidate;
 pub use pointer::CursorImage;
 pub use popup::{Popup, PopupId};
 pub use presentation::ScenePresentation;

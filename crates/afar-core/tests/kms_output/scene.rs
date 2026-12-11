@@ -258,7 +258,7 @@ fn draw(
     let identity = wayland.as_source_ref().server().output_identity();
     output
         .render(
-            kms.as_source_ref().device(),
+            kms.as_source_mut().device_mut(),
             graphics,
             identity.as_ref(),
             wayland.as_source_mut().server_mut(),

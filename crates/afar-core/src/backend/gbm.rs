@@ -389,6 +389,15 @@ impl GbmOutput {
         kms: &mut KmsDevice<GbmFrame>,
         frame: GbmFrame,
     ) -> Result<(), KmsSubmitError<GbmFrame>> {
+        self.submit_with_cursor(kms, frame, None)
+    }
+
+    pub(crate) fn submit_with_cursor(
+        &mut self,
+        kms: &mut KmsDevice<GbmFrame>,
+        frame: GbmFrame,
+        cursor: Option<Option<super::kms::CursorPlaneSlot>>,
+    ) -> Result<(), KmsSubmitError<GbmFrame>> {
         if !Rc::ptr_eq(&frame.pool, &self.pool) || frame.submitted.get() {
             return Err(KmsSubmitError {
                 error: KmsError::DeviceInstance,
@@ -402,7 +411,7 @@ impl GbmOutput {
             });
         }
         let sync = frame.sync.clone();
-        match kms.submit_output(&self.output, frame, &sync) {
+        match kms.submit_output_with_cursor(&self.output, frame, &sync, cursor) {
             Ok(frame) => {
                 self.swapchain.submitted(&frame.slot);
                 frame.submitted.set(true);

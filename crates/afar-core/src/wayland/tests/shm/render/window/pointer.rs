@@ -659,3 +659,89 @@ fn retiring_the_grabbed_output_releases_input_before_another_output_can_receive_
         [(0x110, wl_pointer::ButtonState::Pressed)]
     );
 }
+
+#[test]
+fn hardware_cursor_surface_candidate_extracts_shm_detects_off_output_and_falls_back_for_subsurfaces()
+{
+    use crate::wayland::HardwareCursorCandidate;
+
+    let mut server = WaylandServer::new().unwrap();
+    let cfg = OutputConfiguration {
+        transform: smithay::utils::Transform::Normal,
+        size: (100, 100).into(),
+        location: (10, 20).into(),
+        scale: 2.0,
+        refresh_millihertz: 60_000,
+    };
+    server.publish_output(OutputDescription::nested(), cfg);
+    let mut client = TestClient::connect(&mut server);
+    let win = Native::new(&client);
+    let win_buf = scene::solid(&client, (40, 40), 0xff112233);
+    win.map(&mut client, &mut server, &win_buf);
+    let wid = win.id(&server, &client);
+    assert!(server.place_window(&wid, (10, 20).into()));
+    let (wl_pointer, events) = bind(&mut client, &mut server);
+
+    motion(&mut server, 25.0, 35.0);
+    client.sync(&mut server);
+    let enter_serial = take(&events)
+        .into_iter()
+        .find_map(|ev| match ev {
+            Event::Enter(_, _, _, serial) => Some(serial),
+            _ => None,
+        })
+        .unwrap();
+
+    let cursor_surface = client.create_surface();
+    let cursor_buf = client.buffer(4, 4, wl_shm::Format::Argb8888);
+    write_pixels(&cursor_buf.file, 0, &[0x80ff0080; 16]);
+    cursor_buf.attach(&cursor_surface);
+    cursor_surface.commit();
+    wl_pointer.set_cursor(enter_serial, Some(&cursor_surface), 2, 1);
+    client.sync(&mut server);
+
+    // On-output SHM cursor extracts premultiplied ARGB8888 bytes and physical location with hotspot.
+    let first_key = match server.hardware_cursor_surface_candidate(cfg) {
+        HardwareCursorCandidate::Hardware(bm) => {
+            assert_eq!((bm.width, bm.height), (4, 4));
+            assert_eq!(bm.scale, 2.0);
+            // (25 - 2 - 10, 35 - 1 - 20) * 2.0 = (26, 28)
+            assert_eq!(bm.location, (26, 28).into());
+            assert_eq!(bm.argb.len(), 64);
+            assert_eq!(&bm.argb[0..4], &0x80ff0080u32.to_ne_bytes());
+            bm.key
+        }
+        _ => panic!("expected Hardware cursor candidate"),
+    };
+
+    // Moving the pointer keeps the exact same cache key while updating physical location.
+    motion(&mut server, 30.0, 40.0);
+    client.sync(&mut server);
+    match server.hardware_cursor_surface_candidate(cfg) {
+        HardwareCursorCandidate::Hardware(bm) => {
+            assert_eq!(bm.key, first_key);
+            assert_eq!(bm.location, (36, 38).into());
+        }
+        _ => panic!("expected Hardware cursor candidate after motion"),
+    }
+
+    // Querying an output far away classifies the cursor as Hidden (not SoftwareFallback).
+    let remote_cfg = OutputConfiguration {
+        location: (500, 500).into(),
+        ..cfg
+    };
+    assert!(matches!(
+        server.hardware_cursor_surface_candidate(remote_cfg),
+        HardwareCursorCandidate::Hidden
+    ));
+
+    // Adding a subsurface to the cursor surface triggers clean SoftwareFallback.
+    let sub = client.create_surface();
+    let _sub_role = client.subsurface(&sub, &cursor_surface);
+    cursor_surface.commit();
+    client.sync(&mut server);
+    assert!(matches!(
+        server.hardware_cursor_surface_candidate(cfg),
+        HardwareCursorCandidate::SoftwareFallback
+    ));
+}

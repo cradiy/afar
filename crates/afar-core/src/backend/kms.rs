@@ -7,22 +7,28 @@ use std::{
 };
 
 use smithay::{
-    backend::allocator::Fourcc,
+    backend::allocator::{Fourcc, Modifier},
     backend::drm::{
         CreateDrmNodeError, DrmDevice, DrmDeviceFd, DrmDeviceNotifier, DrmError, DrmEvent,
-        DrmEventMetadata, DrmNode, DrmSurface, NodeType, PlaneConfig, PlaneState,
+        DrmEventMetadata, DrmNode, DrmSurface, NodeType, PlaneClaim, PlaneConfig, PlaneState,
     },
     backend::renderer::sync::SyncPoint,
     reexports::{
         calloop::{self, EventSource, Poll, PostAction, Readiness, Token, TokenFactory},
-        drm::control::{Device as _, Mode, connector, crtc, dumbbuffer::DumbBuffer, framebuffer},
+        drm::control::{
+            Device as _, Mode, connector, crtc, dumbbuffer::DumbBuffer, framebuffer, plane,
+        },
     },
-    utils::{DeviceFd, Rectangle, Transform},
+    utils::{Buffer as BufferCoord, DeviceFd, Rectangle, Size, Transform},
 };
 
 use super::{CrtcPlan, DrmOutputSnapshot, DrmProbe};
 
+mod cursor;
 mod description;
+
+pub use cursor::HardwareCursorBitmap;
+pub(crate) use cursor::{CursorPlaneSlot, PreparedCursor};
 
 #[derive(Debug)]
 pub enum KmsError {
@@ -163,6 +169,9 @@ struct KmsOutput<F> {
     // Clear scanout before releasing the displayed buffer.
     surface: DrmSurface,
     current: Option<Scanout<F>>,
+    cursor_plane: Option<(plane::Handle, PlaneClaim, Size<u32, BufferCoord>)>,
+    cursor_cache: Option<cursor::CursorUpload>,
+    current_cursor: Option<CursorPlaneSlot>,
 }
 
 #[derive(Debug)]
@@ -221,6 +230,7 @@ impl Drop for ModeBuffer {
 struct Submission<F> {
     output: KmsOutputId,
     frame: Option<F>,
+    cursor: Option<Option<CursorPlaneSlot>>,
     presentable: bool,
 }
 
@@ -236,6 +246,7 @@ pub struct KmsDevice<F> {
     // Smithay events carry a CRTC, not a submission cookie.
     pending: HashMap<crtc::Handle, Option<Submission<F>>>,
     retired: Vec<Scanout<F>>,
+    retired_cursors: Vec<CursorPlaneSlot>,
     drm: DrmDevice,
     probe: DrmProbe,
     activation: u64,
@@ -265,6 +276,28 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
     }
     pub fn is_active(&self) -> bool {
         self.drm.is_active()
+    }
+
+    pub fn cursor_size(&self) -> Size<u32, BufferCoord> {
+        self.drm.cursor_size()
+    }
+
+    pub fn has_cursor_plane(&self, id: &KmsOutputId) -> bool {
+        self.outputs
+            .get(id)
+            .is_some_and(|output| output.cursor_plane.is_some())
+    }
+
+    pub(crate) fn has_active_cursor_plane(&self, id: &KmsOutputId) -> bool {
+        self.outputs
+            .get(id)
+            .is_some_and(|output| output.current_cursor.is_some())
+    }
+
+    pub(crate) fn current_framebuffer(&self, id: &KmsOutputId) -> Option<framebuffer::Handle> {
+        self.outputs
+            .get(id)
+            .and_then(|output| output.current.as_ref().map(Scanout::framebuffer))
     }
 
     /// Clock domain used by this device's DRM page-flip timestamps.
@@ -309,11 +342,14 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
         // late completions cannot acknowledge a later frame on the same CRTC.
         for output in self.outputs.values_mut() {
             output.current = None;
+            output.current_cursor = None;
         }
         for submission in self.pending.values_mut().flatten() {
             submission.frame = None;
+            submission.cursor = None;
         }
         self.retired.clear();
+        self.retired_cursors.clear();
         self.activation = self
             .activation
             .checked_add(1)
@@ -360,6 +396,20 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
             .drm
             .create_surface(assignment.crtc, mode, &[connector])
             .map_err(KmsError::Drm)?;
+        let cursor_size = self.drm.cursor_size();
+        let cursor_plane = (cursor_size.w > 0 && cursor_size.h > 0)
+            .then(|| {
+                surface.planes().cursor.iter().find_map(|plane| {
+                    let supports_argb = plane.formats.iter().any(|fmt| {
+                        fmt.code == Fourcc::Argb8888
+                            && matches!(fmt.modifier, Modifier::Linear | Modifier::Invalid)
+                    });
+                    supports_argb
+                        .then(|| surface.claim_plane(plane.handle).map(|claim| (plane.handle, claim, cursor_size)))
+                        .flatten()
+                })
+            })
+            .flatten();
         let id = KmsOutputId(Rc::new(OutputIdentity {
             connector,
             crtc: assignment.crtc,
@@ -370,6 +420,9 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
             KmsOutput {
                 surface,
                 current: None,
+                cursor_plane,
+                cursor_cache: None,
+                current_cursor: None,
             },
         );
         Ok(id)
@@ -447,6 +500,80 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
         self.outputs[id].surface.use_mode(previous)
     }
 
+    /// Validate and prepare a hardware cursor plane update for `id`.
+    /// Returns `None` when the output has no cursor plane, the bitmap does not fit,
+    /// allocation fails, or atomic `TEST_ONLY` rejects the plane configuration.
+    pub(crate) fn prepare_hardware_cursor(
+        &mut self,
+        id: &KmsOutputId,
+        bitmap: Option<&HardwareCursorBitmap>,
+        test_primary_fb: framebuffer::Handle,
+    ) -> Option<PreparedCursor> {
+        if !self.drm.is_active() {
+            return None;
+        }
+        let device_fd = self.drm.device_fd().clone();
+        let output = self.outputs.get_mut(id)?;
+        let (handle, _, cursor_size) = output.cursor_plane.as_ref()?;
+        let handle = *handle;
+        let cursor_size = *cursor_size;
+
+        let next_slot = match bitmap {
+            None => None,
+            Some(bitmap) => {
+                let scale_bits = bitmap.scale.to_bits();
+                let fb = if let Some(cached) = output
+                    .cursor_cache
+                    .as_ref()
+                    .filter(|cached| cached.key == bitmap.key && cached.scale_bits == scale_bits)
+                {
+                    Rc::clone(&cached.fb)
+                } else {
+                    let pixels = cursor::rasterize_cursor_argb(
+                        &bitmap.argb,
+                        bitmap.width,
+                        bitmap.height,
+                        bitmap.scale,
+                        cursor_size.w,
+                        cursor_size.h,
+                    )?;
+                    let fb = Rc::new(
+                        cursor::CursorFramebuffer::from_pixels(&device_fd, cursor_size, &pixels)
+                            .ok()?,
+                    );
+                    output.cursor_cache = Some(cursor::CursorUpload {
+                        fb: Rc::clone(&fb),
+                        key: bitmap.key,
+                        scale_bits,
+                    });
+                    fb
+                };
+                Some(CursorPlaneSlot {
+                    fb,
+                    position: bitmap.location,
+                })
+            }
+        };
+
+        let planes = [
+            primary_plane(&output.surface, test_primary_fb),
+            cursor::cursor_plane_state(handle, next_slot.as_ref()),
+        ];
+        if output.surface.test_state(planes, false).is_err() {
+            return None;
+        }
+
+        let changed = match (&output.current_cursor, &next_slot) {
+            (None, None) => false,
+            (Some(cur), Some(next)) => !cur.same_state(next),
+            _ => true,
+        };
+        Some(PreparedCursor {
+            slot: next_slot,
+            changed,
+        })
+    }
+
     /// Submit one completed frame. This never waits for rendering: an unfinished
     /// sync point returns RenderingPending with ownership intact. Use
     /// FrameCompletion to retry after GPU completion. Successful submission retains the frame
@@ -456,6 +583,16 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
         id: &KmsOutputId,
         frame: F,
         sync: &SyncPoint,
+    ) -> Result<&F, KmsSubmitError<F>> {
+        self.submit_output_with_cursor(id, frame, sync, None)
+    }
+
+    pub(crate) fn submit_output_with_cursor(
+        &mut self,
+        id: &KmsOutputId,
+        frame: F,
+        sync: &SyncPoint,
+        cursor: Option<Option<CursorPlaneSlot>>,
     ) -> Result<&F, KmsSubmitError<F>> {
         let result = (|| {
             self.active()?;
@@ -470,11 +607,20 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
             if !sync.is_reached() {
                 return Err(KmsError::RenderingPending);
             }
-            let plane = primary_plane(&output.surface, *frame.as_ref());
+            let primary = primary_plane(&output.surface, *frame.as_ref());
+            let mut planes = Vec::with_capacity(2);
+            planes.push(primary);
+            if let Some((handle, _, _)) = &output.cursor_plane {
+                let effective = match &cursor {
+                    Some(slot) => slot.as_ref(),
+                    None => output.current_cursor.as_ref(),
+                };
+                planes.push(cursor::cursor_plane_state(*handle, effective));
+            }
             if output.surface.commit_pending() {
-                output.surface.commit([plane], true)
+                output.surface.commit(planes, true)
             } else {
-                output.surface.page_flip([plane], true)
+                output.surface.page_flip(planes, true)
             }
             .map_err(KmsError::Drm)
         })();
@@ -485,6 +631,7 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
         *pending = Some(Submission {
             output: id.clone(),
             frame: Some(frame),
+            cursor,
             presentable: true,
         });
         Ok(pending.as_ref().unwrap().frame.as_ref().unwrap())
@@ -497,14 +644,19 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
         }
         let output = self.outputs.remove(id).unwrap();
         let pending = self.pending.get_mut(&id.0.crtc).unwrap();
-        let frame = pending.as_mut().and_then(|submission| {
-            submission.presentable = false;
-            submission.frame.take()
-        });
+        let (frame, pending_cursor) = pending
+            .as_mut()
+            .map(|submission| {
+                submission.presentable = false;
+                (submission.frame.take(), submission.cursor.take().flatten())
+            })
+            .unwrap_or((None, None));
         if !self.drm.is_active() {
             // Pausing releases master but does not prove scanout has stopped.
             self.retired.extend(output.current);
             self.retired.extend(frame.map(Scanout::Rendered));
+            self.retired_cursors.extend(output.current_cursor);
+            self.retired_cursors.extend(pending_cursor);
         }
         Ok(())
     }
@@ -520,12 +672,21 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
         }
         output.surface.clear().map_err(KmsError::Drm)?;
         output.current = None;
+        output.current_cursor = None;
         Ok(())
     }
 
     /// Request a completion event for unchanged content without advancing a
     /// swapchain's buffer age. The current framebuffer stays owned throughout.
     pub fn pace_output(&mut self, id: &KmsOutputId) -> Result<(), KmsError> {
+        self.pace_output_with_cursor(id, None)
+    }
+
+    pub(crate) fn pace_output_with_cursor(
+        &mut self,
+        id: &KmsOutputId,
+        cursor: Option<Option<CursorPlaneSlot>>,
+    ) -> Result<(), KmsError> {
         self.active()?;
         let output = self.outputs.get(id).ok_or(KmsError::UnknownOutput)?;
         let pending = self.pending.get_mut(&id.0.crtc).unwrap();
@@ -533,13 +694,23 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
             return Err(KmsError::FramePending);
         }
         let frame = output.current.as_ref().ok_or(KmsError::NoCurrentFrame)?;
+        let mut planes = Vec::with_capacity(2);
+        planes.push(primary_plane(&output.surface, frame.framebuffer()));
+        if let Some((handle, _, _)) = &output.cursor_plane {
+            let effective = match &cursor {
+                Some(slot) => slot.as_ref(),
+                None => output.current_cursor.as_ref(),
+            };
+            planes.push(cursor::cursor_plane_state(*handle, effective));
+        }
         output
             .surface
-            .page_flip([primary_plane(&output.surface, frame.framebuffer())], true)
+            .page_flip(planes, true)
             .map_err(KmsError::Drm)?;
         *pending = Some(Submission {
             output: id.clone(),
             frame: None,
+            cursor,
             presentable: true,
         });
         Ok(())
@@ -554,6 +725,11 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
             // always belongs to a live output, even while the device is paused.
             self.outputs.get_mut(&submission.output).unwrap().current =
                 Some(Scanout::Rendered(frame));
+        }
+        if let Some(cursor) = submission.cursor
+            && let Some(output) = self.outputs.get_mut(&submission.output)
+        {
+            output.current_cursor = cursor;
         }
         if submission.presentable && self.drm.is_active() {
             KmsEvent::Presented {
@@ -627,6 +803,7 @@ impl<F: KmsFramebuffer> KmsSource<F> {
                 outputs: HashMap::new(),
                 pending: HashMap::new(),
                 retired: Vec::new(),
+                retired_cursors: Vec::new(),
                 drm,
                 probe,
                 activation: 0,
