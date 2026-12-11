@@ -2,7 +2,10 @@ use std::{fmt, io, rc::Rc, time::Duration};
 
 use smithay::backend::renderer::{
     Color32F,
-    element::{Element as _, Id, Kind, memory::MemoryRenderBufferRenderElement},
+    element::{
+        Element as _, Id, Kind, RenderElementPresentationState, RenderElementState,
+        memory::MemoryRenderBufferRenderElement,
+    },
     gles::{GlesError, GlesRenderer},
     sync::SyncPoint,
     utils::CommitCounter,
@@ -13,7 +16,7 @@ use super::capture::{CursorScene, OutputCapture};
 use super::{
     DeviceRenderer, FrameCompletion, GbmFrame, GbmOutput, GbmOutputError, HardwareCursorBitmap,
     KmsDevice, KmsError, KmsEvent, KmsOutputId, OutputSchedule, UnexportableFrame,
-    kms::{CursorPlaneSlot, DirectScanoutFrame},
+    kms::{CursorPlaneSlot, DirectScanoutFrame, OverlayPlaneSlot},
 };
 use crate::{
     composition::OutputGeometry,
@@ -86,6 +89,8 @@ pub struct DirectFrame {
     rendered: Result<bool, GbmOutputError>,
     cursor_plane: Option<Option<CursorPlaneSlot>>,
     cursor_changed: bool,
+    overlay_plane: Option<Option<OverlayPlaneSlot>>,
+    overlay_changed: bool,
     animating: bool,
     sync: Option<SyncPoint>,
     owner: Rc<()>,
@@ -169,6 +174,7 @@ struct ReadyFrame {
     vrr_active: bool,
     allow_tearing: bool,
     cursor_plane: Option<Option<CursorPlaneSlot>>,
+    overlay_plane: Option<Option<OverlayPlaneSlot>>,
     callbacks: Vec<FrameCallbacks>,
     presentation: Option<ScenePresentation>,
     lock: Option<LockFrame>,
@@ -435,6 +441,8 @@ impl DirectOutput {
             zero_copy,
             cursor_plane,
             cursor_changed,
+            overlay_plane,
+            overlay_changed,
             rendered,
             mut sync,
             callbacks,
@@ -452,6 +460,11 @@ impl DirectOutput {
                     }
                 }
             };
+            let (overlay_plane, overlay_changed) = if kms.has_active_overlay_plane(&self.id) {
+                (Some(None), true)
+            } else {
+                (None, false)
+            };
             let (damaged, direct_frame, states) = match outcome {
                 scanout::DirectScanoutOutcome::Unchanged { states } => (false, None, states),
                 scanout::DirectScanoutOutcome::Prepared { frame, key, states } => {
@@ -466,6 +479,8 @@ impl DirectOutput {
                 true,
                 cursor_plane,
                 cursor_changed,
+                overlay_plane,
+                overlay_changed,
                 Ok(damaged),
                 Some(SyncPoint::signaled()),
                 server.capture_scene_frame_callbacks(power_output.as_ref(), &states),
@@ -513,32 +528,95 @@ impl DirectOutput {
                     }
                 }
             };
-            let render_result = if use_hardware_cursor {
-                let primary_elements: Vec<_> = elements
+            let base_elements: Vec<&SceneElement<GlesRenderer>> = if use_hardware_cursor {
+                elements
                     .iter()
                     .filter(|element| element.kind() != Kind::Cursor)
+                    .collect()
+            } else {
+                elements.iter().collect()
+            };
+            let cursor_slot = cursor_plane.as_ref().and_then(Option::as_ref);
+            let prepared_overlay = if kms.has_overlay_plane(&self.id)
+                && identity.is_some()
+                && !server.session_locked()
+                && !animating
+                && !capture_pending
+            {
+                scanout::try_prepare_overlay_plane(
+                    kms,
+                    &self.id,
+                    graphics,
+                    &base_elements,
+                    self.geometry.size,
+                    self.geometry.scale,
+                    self.geometry.transform,
+                    *gbm_target.as_ref(),
+                    cursor_slot,
+                )
+            } else {
+                None
+            };
+            let (overlay_plane, overlay_changed, overlay_meta) = match prepared_overlay {
+                Some(prepared) => (
+                    Some(Some(prepared.slot)),
+                    prepared.changed,
+                    Some((prepared.index, prepared.elem_id, prepared.dst)),
+                ),
+                None => {
+                    if kms.has_active_overlay_plane(&self.id) {
+                        (Some(None), true, None)
+                    } else {
+                        (None, false, None)
+                    }
+                }
+            };
+            let render_result = if let Some((overlay_index, _, _)) = &overlay_meta {
+                let primary_elements: Vec<&SceneElement<GlesRenderer>> = base_elements
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, element)| (idx != *overlay_index).then_some(*element))
                     .collect();
                 self.output
                     .render(graphics, &mut gbm_target, &primary_elements, clear)
             } else {
                 self.output
-                    .render(graphics, &mut gbm_target, &elements, clear)
+                    .render(graphics, &mut gbm_target, &base_elements, clear)
             };
             let (rendered, sync, callbacks, presentation, visibility, fifo) = match render_result {
-                Ok(rendered) => (
-                    Ok(rendered.damaged),
-                    Some(rendered.sync),
-                    server.capture_scene_frame_callbacks(power_output.as_ref(), &rendered.states),
-                    power_output.as_ref().and_then(|identity| {
-                        server.capture_scene_presentation(identity, &rendered.states)
-                    }),
-                    power_output.as_ref().and_then(|identity| {
-                        server.capture_scene_visibility(identity, &rendered.states)
-                    }),
-                    power_output
-                        .as_ref()
-                        .and_then(|identity| server.capture_scene_fifo(identity)),
-                ),
+                Ok(mut rendered) => {
+                    if let Some((_, elem_id, dst)) = overlay_meta {
+                        let visible_area = usize::try_from(dst.size.w)
+                            .ok()
+                            .and_then(|w| usize::try_from(dst.size.h).ok()?.checked_mul(w))
+                            .unwrap_or(0);
+                        rendered.states.states.insert(
+                            elem_id,
+                            RenderElementState {
+                                visible_area,
+                                presentation_state: RenderElementPresentationState::ZeroCopy,
+                                needs_capture: false,
+                            },
+                        );
+                    }
+                    (
+                        Ok(rendered.damaged),
+                        Some(rendered.sync),
+                        server.capture_scene_frame_callbacks(
+                            power_output.as_ref(),
+                            &rendered.states,
+                        ),
+                        power_output.as_ref().and_then(|identity| {
+                            server.capture_scene_presentation(identity, &rendered.states)
+                        }),
+                        power_output.as_ref().and_then(|identity| {
+                            server.capture_scene_visibility(identity, &rendered.states)
+                        }),
+                        power_output
+                            .as_ref()
+                            .and_then(|identity| server.capture_scene_fifo(identity)),
+                    )
+                }
                 Err(error) => {
                     let sync = error.completion_sync();
                     (Err(error), sync, Vec::new(), None, None, None)
@@ -550,6 +628,8 @@ impl DirectOutput {
                 false,
                 cursor_plane,
                 cursor_changed,
+                overlay_plane,
+                overlay_changed,
                 rendered,
                 sync,
                 callbacks,
@@ -612,6 +692,8 @@ impl DirectOutput {
             rendered,
             cursor_plane,
             cursor_changed,
+            overlay_plane,
+            overlay_changed,
             animating,
             sync,
             owner: self.owner.clone(),
@@ -653,6 +735,8 @@ impl DirectOutput {
             rendered,
             cursor_plane,
             cursor_changed,
+            overlay_plane,
+            overlay_changed,
             animating,
             activation,
             power_epoch,
@@ -681,6 +765,7 @@ impl DirectOutput {
         }
         if !damaged
             && !cursor_changed
+            && !overlay_changed
             && !vrr_changed
             && !animating
             && callbacks.is_empty()
@@ -699,6 +784,7 @@ impl DirectOutput {
             vrr_active,
             allow_tearing,
             cursor_plane,
+            overlay_plane,
             callbacks,
             presentation,
             lock,
@@ -921,19 +1007,26 @@ impl DirectOutput {
         };
         let allow_async = frame.allow_tearing && !frame.vrr_active;
         let result = if let Some(direct) = frame.direct_scanout.take() {
-            kms.submit_direct_scanout(&self.id, direct, frame.cursor_plane.clone(), allow_async)
-                .map_err(|error| {
-                    frame.direct_scanout = Some(error.frame);
-                    error.error
-                })
+            kms.submit_direct_scanout(
+                &self.id,
+                direct,
+                frame.cursor_plane.clone(),
+                frame.overlay_plane.clone(),
+                allow_async,
+            )
+            .map_err(|error| {
+                frame.direct_scanout = Some(error.frame);
+                error.error
+            })
         } else {
             match frame.target.take() {
                 Some(target) => self
                     .output
-                    .submit_with_cursor_and_tearing(
+                    .submit_with_planes(
                         kms,
                         target,
                         frame.cursor_plane.clone(),
+                        frame.overlay_plane.clone(),
                         allow_async,
                     )
                     .map_err(|error| {
@@ -941,7 +1034,11 @@ impl DirectOutput {
                         error.error
                     }),
                 None => kms
-                    .pace_output_with_cursor(&self.id, frame.cursor_plane.clone())
+                    .pace_output_with_planes(
+                        &self.id,
+                        frame.cursor_plane.clone(),
+                        frame.overlay_plane.clone(),
+                    )
                     .map(|()| false),
             }
         };

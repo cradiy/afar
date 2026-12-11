@@ -13,7 +13,11 @@ use smithay::{
         DrmEventMetadata, DrmNode, DrmSurface, NodeType, PlaneClaim, PlaneConfig, PlaneState,
         VrrSupport, gbm::GbmFramebuffer,
     },
-    backend::renderer::{sync::SyncPoint, utils::Buffer as WaylandBuffer},
+    backend::renderer::{
+        element::Id,
+        sync::SyncPoint,
+        utils::{Buffer as WaylandBuffer, CommitCounter},
+    },
     reexports::{
         calloop::{self, EventSource, Poll, PostAction, Readiness, Token, TokenFactory},
         drm::{
@@ -24,7 +28,7 @@ use smithay::{
             },
         },
     },
-    utils::{Buffer as BufferCoord, DeviceFd, Rectangle, Size, Transform},
+    utils::{Buffer as BufferCoord, DeviceFd, Physical, Rectangle, Size, Transform},
 };
 
 use super::{CrtcPlan, DrmOutputSnapshot, DrmProbe};
@@ -178,12 +182,83 @@ struct KmsOutput<F> {
     cursor_plane: Option<(plane::Handle, PlaneClaim, Size<u32, BufferCoord>)>,
     cursor_cache: Option<cursor::CursorUpload>,
     current_cursor: Option<CursorPlaneSlot>,
+    overlay_plane: Option<(plane::Handle, PlaneClaim, FormatSet)>,
+    current_overlay: Option<OverlayPlaneSlot>,
     vrr_support: VrrSupport,
     vrr_failed_target: Option<bool>,
     content_type_prop: Option<ContentTypeProperty>,
     current_content_type: Option<u64>,
     failed_content_type: Option<u64>,
     primary_fb_id_prop: Option<property::Handle>,
+}
+
+#[derive(Debug)]
+struct OverlayPlaneInner {
+    fb: GbmFramebuffer,
+    _buffer: WaylandBuffer,
+    probe: DrmProbe,
+    src: Rectangle<f64, BufferCoord>,
+    dst: Rectangle<i32, Physical>,
+    transform: Transform,
+    alpha: f32,
+    key: (Id, CommitCounter),
+}
+
+/// Retained DRM overlay-plane framebuffer and buffer lease for one promoted
+/// foreground surface. Cloning shares ownership across active and pending
+/// submissions until the replacement flip retires it.
+#[derive(Debug, Clone)]
+pub(crate) struct OverlayPlaneSlot(Rc<OverlayPlaneInner>);
+
+impl OverlayPlaneSlot {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        fb: GbmFramebuffer,
+        buffer: WaylandBuffer,
+        probe: DrmProbe,
+        src: Rectangle<f64, BufferCoord>,
+        dst: Rectangle<i32, Physical>,
+        transform: Transform,
+        alpha: f32,
+        key: (Id, CommitCounter),
+    ) -> Self {
+        Self(Rc::new(OverlayPlaneInner {
+            fb,
+            _buffer: buffer,
+            probe,
+            src,
+            dst,
+            transform,
+            alpha,
+            key,
+        }))
+    }
+
+    pub(crate) fn matches_params(
+        &self,
+        key: &(Id, CommitCounter),
+        src: Rectangle<f64, BufferCoord>,
+        dst: Rectangle<i32, Physical>,
+        transform: Transform,
+        alpha: f32,
+    ) -> bool {
+        &self.0.key == key
+            && self.0.src == src
+            && self.0.dst == dst
+            && self.0.transform == transform
+            && self.0.alpha.to_bits() == alpha.to_bits()
+    }
+
+    pub(crate) fn same_state(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+            || self.matches_params(
+                &other.0.key,
+                other.0.src,
+                other.0.dst,
+                other.0.transform,
+                other.0.alpha,
+            )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,6 +364,7 @@ struct Submission<F> {
     frame: Option<F>,
     direct_scanout: Option<DirectScanoutFrame>,
     cursor: Option<Option<CursorPlaneSlot>>,
+    overlay: Option<Option<OverlayPlaneSlot>>,
     presentable: bool,
 }
 
@@ -305,6 +381,7 @@ pub struct KmsDevice<F> {
     pending: HashMap<crtc::Handle, Option<Submission<F>>>,
     retired: Vec<Scanout<F>>,
     retired_cursors: Vec<CursorPlaneSlot>,
+    retired_overlays: Vec<OverlayPlaneSlot>,
     drm: DrmDevice,
     probe: DrmProbe,
     activation: u64,
@@ -463,6 +540,58 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
             .is_some_and(|output| output.current_cursor.is_some())
     }
 
+    pub fn has_overlay_plane(&self, id: &KmsOutputId) -> bool {
+        self.outputs
+            .get(id)
+            .is_some_and(|output| output.overlay_plane.is_some())
+    }
+
+    pub(crate) fn has_active_overlay_plane(&self, id: &KmsOutputId) -> bool {
+        self.outputs
+            .get(id)
+            .is_some_and(|output| output.current_overlay.is_some())
+    }
+
+    pub(crate) fn current_overlay_slot(&self, id: &KmsOutputId) -> Option<&OverlayPlaneSlot> {
+        self.outputs
+            .get(id)
+            .and_then(|output| output.current_overlay.as_ref())
+    }
+
+    pub(crate) fn overlay_plane_supports_format(&self, id: &KmsOutputId, format: Format) -> bool {
+        self.outputs.get(id).is_some_and(|output| {
+            output
+                .overlay_plane
+                .as_ref()
+                .is_some_and(|(_, _, formats)| formats.contains(&format))
+        })
+    }
+
+    pub(crate) fn test_overlay_plane(
+        &self,
+        id: &KmsOutputId,
+        primary_fb: framebuffer::Handle,
+        overlay: &OverlayPlaneSlot,
+        cursor: Option<&CursorPlaneSlot>,
+    ) -> Result<(), KmsError> {
+        self.active()?;
+        let output = self.outputs.get(id).ok_or(KmsError::UnknownOutput)?;
+        let (overlay_handle, _, _) = output
+            .overlay_plane
+            .as_ref()
+            .ok_or(KmsError::UnknownOutput)?;
+        let mut planes = Vec::with_capacity(3);
+        planes.push(primary_plane(&output.surface, primary_fb));
+        planes.push(overlay_plane_state(*overlay_handle, Some(overlay)));
+        if let Some((handle, _, _)) = &output.cursor_plane {
+            planes.push(cursor::cursor_plane_state(*handle, cursor));
+        }
+        output
+            .surface
+            .test_state(planes, false)
+            .map_err(KmsError::Drm)
+    }
+
     pub(crate) fn current_framebuffer(&self, id: &KmsOutputId) -> Option<framebuffer::Handle> {
         self.outputs
             .get(id)
@@ -489,8 +618,11 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
     ) -> Result<(), KmsError> {
         self.active()?;
         let output = self.outputs.get(id).ok_or(KmsError::UnknownOutput)?;
-        let mut planes = Vec::with_capacity(2);
+        let mut planes = Vec::with_capacity(3);
         planes.push(primary_plane(&output.surface, fb));
+        if let Some((handle, _, _)) = &output.overlay_plane {
+            planes.push(overlay_plane_state(*handle, None));
+        }
         if let Some((handle, _, _)) = &output.cursor_plane {
             planes.push(cursor::cursor_plane_state(*handle, cursor));
         }
@@ -505,6 +637,7 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
         id: &KmsOutputId,
         frame: DirectScanoutFrame,
         cursor: Option<Option<CursorPlaneSlot>>,
+        overlay: Option<Option<OverlayPlaneSlot>>,
         allow_async: bool,
     ) -> Result<bool, KmsSubmitError<DirectScanoutFrame>> {
         let result = (|| {
@@ -513,18 +646,32 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
             if frame.probe != self.probe {
                 return Err(KmsError::DeviceInstance);
             }
+            if let Some(Some(slot)) = &overlay
+                && slot.0.probe != self.probe
+            {
+                return Err(KmsError::DeviceInstance);
+            }
             let pending = self.pending.get(&id.0.crtc).unwrap();
             if pending.is_some() {
                 return Err(KmsError::FramePending);
             }
             if allow_async
                 && cursor_slot_unchanged(&output.current_cursor, &cursor)
+                && overlay_slot_unchanged(&output.current_overlay, &overlay)
+                && output.current_overlay.is_none()
                 && self.try_atomic_async_flip(output, frame.framebuffer())
             {
                 return Ok(true);
             }
-            let mut planes = Vec::with_capacity(2);
+            let mut planes = Vec::with_capacity(3);
             planes.push(primary_plane(&output.surface, frame.framebuffer()));
+            if let Some((handle, _, _)) = &output.overlay_plane {
+                let effective = match &overlay {
+                    Some(slot) => slot.as_ref(),
+                    None => output.current_overlay.as_ref(),
+                };
+                planes.push(overlay_plane_state(*handle, effective));
+            }
             if let Some((handle, _, _)) = &output.cursor_plane {
                 let effective = match &cursor {
                     Some(slot) => slot.as_ref(),
@@ -550,6 +697,7 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
             frame: None,
             direct_scanout: Some(frame),
             cursor,
+            overlay,
             presentable: true,
         });
         Ok(tearing)
@@ -627,6 +775,7 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
         for (id, output) in &mut self.outputs {
             output.current = None;
             output.current_cursor = None;
+            output.current_overlay = None;
             output.vrr_failed_target = None;
             output.vrr_support = output
                 .surface
@@ -641,9 +790,11 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
             submission.frame = None;
             submission.direct_scanout = None;
             submission.cursor = None;
+            submission.overlay = None;
         }
         self.retired.clear();
         self.retired_cursors.clear();
+        self.retired_overlays.clear();
         self.activation = self
             .activation
             .checked_add(1)
@@ -704,6 +855,38 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
                 })
             })
             .flatten();
+        let primary_zpos = surface.plane_info().zpos;
+        let cursor_zpos = cursor_plane.as_ref().and_then(|(handle, _, _)| {
+            surface
+                .planes()
+                .cursor
+                .iter()
+                .find(|plane| plane.handle == *handle)
+                .and_then(|plane| plane.zpos)
+        });
+        let mut overlay_candidates: Vec<_> = surface
+            .planes()
+            .overlay
+            .iter()
+            .filter(|plane| {
+                plane.formats.iter().next().is_some()
+                    && primary_zpos.zip(plane.zpos).is_none_or(|(p, o)| o > p)
+                    && cursor_zpos.zip(plane.zpos).is_none_or(|(c, o)| o < c)
+            })
+            .cloned()
+            .collect();
+        overlay_candidates.sort_by_key(|plane| {
+            let has_yuv = plane
+                .formats
+                .iter()
+                .any(|fmt| matches!(fmt.code, Fourcc::Nv12 | Fourcc::Yuyv | Fourcc::P010));
+            std::cmp::Reverse((has_yuv, plane.formats.iter().count()))
+        });
+        let overlay_plane = overlay_candidates.into_iter().find_map(|plane| {
+            surface
+                .claim_plane(plane.handle)
+                .map(|claim| (plane.handle, claim, plane.formats))
+        });
         let vrr_support = surface
             .vrr_supported(connector)
             .unwrap_or(VrrSupport::NotSupported);
@@ -723,6 +906,8 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
                 cursor_plane,
                 cursor_cache: None,
                 current_cursor: None,
+                overlay_plane,
+                current_overlay: None,
                 vrr_support,
                 vrr_failed_target: None,
                 content_type_prop,
@@ -772,28 +957,40 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
     ) -> Result<(), KmsError> {
         let output = self.outputs.get_mut(id).unwrap();
         if same_size && let Some(current) = &output.current {
-            let plane = primary_plane(&output.surface, current.framebuffer());
-            return if test_only {
-                output.surface.test_state([plane], true)
-            } else {
-                output.surface.commit([plane], false)
+            let mut planes = Vec::with_capacity(2);
+            planes.push(primary_plane(&output.surface, current.framebuffer()));
+            if let Some((handle, _, _)) = &output.overlay_plane {
+                planes.push(overlay_plane_state(*handle, None));
             }
-            .map_err(KmsError::Drm);
+            if test_only {
+                return output
+                    .surface
+                    .test_state(planes, true)
+                    .map_err(KmsError::Drm);
+            }
+            output.surface.commit(planes, false).map_err(KmsError::Drm)?;
+            output.current_overlay = None;
+            return Ok(());
         }
         let mode = output.surface.pending_mode();
         let frame = ModeBuffer::black(self.drm.device_fd(), mode).map_err(KmsError::ModeBuffer)?;
-        let plane = primary_plane(&output.surface, frame.framebuffer);
+        let mut planes = Vec::with_capacity(2);
+        planes.push(primary_plane(&output.surface, frame.framebuffer));
+        if let Some((handle, _, _)) = &output.overlay_plane {
+            planes.push(overlay_plane_state(*handle, None));
+        }
         if test_only {
             output
                 .surface
-                .test_state([plane], true)
+                .test_state(planes, true)
                 .map_err(KmsError::Drm)
         } else {
             output
                 .surface
-                .commit([plane], false)
+                .commit(planes, false)
                 .map_err(KmsError::Drm)?;
             output.current = Some(Scanout::Modeset(frame));
+            output.current_overlay = None;
             Ok(())
         }
     }
@@ -890,22 +1087,28 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
         frame: F,
         sync: &SyncPoint,
     ) -> Result<&F, KmsSubmitError<F>> {
-        self.submit_output_with_cursor(id, frame, sync, None, false)
+        self.submit_output_with_planes(id, frame, sync, None, None, false)
             .map(|(frame, _)| frame)
     }
 
-    pub(crate) fn submit_output_with_cursor(
+    pub(crate) fn submit_output_with_planes(
         &mut self,
         id: &KmsOutputId,
         frame: F,
         sync: &SyncPoint,
         cursor: Option<Option<CursorPlaneSlot>>,
+        overlay: Option<Option<OverlayPlaneSlot>>,
         allow_async: bool,
     ) -> Result<(&F, bool), KmsSubmitError<F>> {
         let result = (|| {
             self.active()?;
             let output = self.outputs.get(id).ok_or(KmsError::UnknownOutput)?;
             if frame.probe() != &self.probe {
+                return Err(KmsError::DeviceInstance);
+            }
+            if let Some(Some(slot)) = &overlay
+                && slot.0.probe != self.probe
+            {
                 return Err(KmsError::DeviceInstance);
             }
             let pending = self.pending.get(&id.0.crtc).unwrap();
@@ -917,13 +1120,22 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
             }
             if allow_async
                 && cursor_slot_unchanged(&output.current_cursor, &cursor)
+                && overlay_slot_unchanged(&output.current_overlay, &overlay)
+                && output.current_overlay.is_none()
                 && self.try_atomic_async_flip(output, *frame.as_ref())
             {
                 return Ok(true);
             }
             let primary = primary_plane(&output.surface, *frame.as_ref());
-            let mut planes = Vec::with_capacity(2);
+            let mut planes = Vec::with_capacity(3);
             planes.push(primary);
+            if let Some((handle, _, _)) = &output.overlay_plane {
+                let effective = match &overlay {
+                    Some(slot) => slot.as_ref(),
+                    None => output.current_overlay.as_ref(),
+                };
+                planes.push(overlay_plane_state(*handle, effective));
+            }
             if let Some((handle, _, _)) = &output.cursor_plane {
                 let effective = match &cursor {
                     Some(slot) => slot.as_ref(),
@@ -949,6 +1161,7 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
             frame: Some(frame),
             direct_scanout: None,
             cursor,
+            overlay,
             presentable: true,
         });
         Ok((pending.as_ref().unwrap().frame.as_ref().unwrap(), tearing))
@@ -961,7 +1174,7 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
         }
         let output = self.outputs.remove(id).unwrap();
         let pending = self.pending.get_mut(&id.0.crtc).unwrap();
-        let (frame, direct_scanout, pending_cursor) = pending
+        let (frame, direct_scanout, pending_cursor, pending_overlay) = pending
             .as_mut()
             .map(|submission| {
                 submission.presentable = false;
@@ -969,9 +1182,10 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
                     submission.frame.take(),
                     submission.direct_scanout.take(),
                     submission.cursor.take().flatten(),
+                    submission.overlay.take().flatten(),
                 )
             })
-            .unwrap_or((None, None, None));
+            .unwrap_or((None, None, None, None));
         if !self.drm.is_active() {
             // Pausing releases master but does not prove scanout has stopped.
             self.retired.extend(output.current);
@@ -980,6 +1194,8 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
                 .extend(direct_scanout.map(Scanout::DirectScanout));
             self.retired_cursors.extend(output.current_cursor);
             self.retired_cursors.extend(pending_cursor);
+            self.retired_overlays.extend(output.current_overlay);
+            self.retired_overlays.extend(pending_overlay);
         }
         Ok(())
     }
@@ -996,29 +1212,43 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
         output.surface.clear().map_err(KmsError::Drm)?;
         output.current = None;
         output.current_cursor = None;
+        output.current_overlay = None;
         Ok(())
     }
 
     /// Request a completion event for unchanged content without advancing a
     /// swapchain's buffer age. The current framebuffer stays owned throughout.
     pub fn pace_output(&mut self, id: &KmsOutputId) -> Result<(), KmsError> {
-        self.pace_output_with_cursor(id, None)
+        self.pace_output_with_planes(id, None, None)
     }
 
-    pub(crate) fn pace_output_with_cursor(
+    pub(crate) fn pace_output_with_planes(
         &mut self,
         id: &KmsOutputId,
         cursor: Option<Option<CursorPlaneSlot>>,
+        overlay: Option<Option<OverlayPlaneSlot>>,
     ) -> Result<(), KmsError> {
         self.active()?;
         let output = self.outputs.get(id).ok_or(KmsError::UnknownOutput)?;
+        if let Some(Some(slot)) = &overlay
+            && slot.0.probe != self.probe
+        {
+            return Err(KmsError::DeviceInstance);
+        }
         let pending = self.pending.get_mut(&id.0.crtc).unwrap();
         if pending.is_some() {
             return Err(KmsError::FramePending);
         }
         let frame = output.current.as_ref().ok_or(KmsError::NoCurrentFrame)?;
-        let mut planes = Vec::with_capacity(2);
+        let mut planes = Vec::with_capacity(3);
         planes.push(primary_plane(&output.surface, frame.framebuffer()));
+        if let Some((handle, _, _)) = &output.overlay_plane {
+            let effective = match &overlay {
+                Some(slot) => slot.as_ref(),
+                None => output.current_overlay.as_ref(),
+            };
+            planes.push(overlay_plane_state(*handle, effective));
+        }
         if let Some((handle, _, _)) = &output.cursor_plane {
             let effective = match &cursor {
                 Some(slot) => slot.as_ref(),
@@ -1037,6 +1267,7 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
             frame: None,
             direct_scanout: None,
             cursor,
+            overlay,
             presentable: true,
         });
         Ok(())
@@ -1059,6 +1290,11 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
             && let Some(output) = self.outputs.get_mut(&submission.output)
         {
             output.current_cursor = cursor;
+        }
+        if let Some(overlay) = submission.overlay
+            && let Some(output) = self.outputs.get_mut(&submission.output)
+        {
+            output.current_overlay = overlay;
         }
         if submission.presentable && self.drm.is_active() {
             KmsEvent::Presented {
@@ -1148,6 +1384,35 @@ fn cursor_slot_unchanged(
     }
 }
 
+fn overlay_slot_unchanged(
+    current: &Option<OverlayPlaneSlot>,
+    next: &Option<Option<OverlayPlaneSlot>>,
+) -> bool {
+    match next {
+        None => true,
+        Some(None) => current.is_none(),
+        Some(Some(next)) => current.as_ref().is_some_and(|cur| cur.same_state(next)),
+    }
+}
+
+fn overlay_plane_state(
+    handle: plane::Handle,
+    slot: Option<&OverlayPlaneSlot>,
+) -> PlaneState<'static> {
+    PlaneState {
+        handle,
+        config: slot.map(|slot| PlaneConfig {
+            src: slot.0.src,
+            dst: slot.0.dst,
+            transform: slot.0.transform,
+            alpha: slot.0.alpha,
+            damage_clips: None,
+            fb: *slot.0.fb.as_ref(),
+            fence: None,
+        }),
+    }
+}
+
 fn primary_plane(surface: &DrmSurface, fb: framebuffer::Handle) -> PlaneState<'static> {
     let (width, height) = surface.pending_mode().size();
     PlaneState {
@@ -1204,6 +1469,7 @@ impl<F: KmsFramebuffer> KmsSource<F> {
                 pending: HashMap::new(),
                 retired: Vec::new(),
                 retired_cursors: Vec::new(),
+                retired_overlays: Vec::new(),
                 drm,
                 probe,
                 activation: 0,

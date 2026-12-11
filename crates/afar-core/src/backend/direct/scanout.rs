@@ -19,9 +19,10 @@ use smithay::{
 
 use super::super::{
     DeviceRenderer, GbmFrame, KmsDevice, KmsOutputId,
-    kms::{CursorPlaneSlot, DirectScanoutFrame},
+    kms::{CursorPlaneSlot, DirectScanoutFrame, OverlayPlaneSlot},
 };
 use crate::wayland::SceneElement;
+use smithay::utils::Buffer as BufferCoord;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DirectScanoutDecision {
@@ -179,6 +180,175 @@ pub(super) fn try_prepare_direct_scanout(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct OverlayCandidate {
+    pub(super) index: usize,
+    pub(super) src: Rectangle<f64, BufferCoord>,
+    pub(super) dst: Rectangle<i32, Physical>,
+    pub(super) transform: Transform,
+    pub(super) alpha: f32,
+    pub(super) use_opaque: bool,
+}
+
+/// Evaluates whether `elements[index]` fits inside the CRTC bounds without
+/// framebuffer effects or occlusion by front elements, making it safe to
+/// promote to a hardware overlay plane above the composited primary plane.
+pub(super) fn classify_overlay_candidate_at<E: Element>(
+    elements: &[E],
+    index: usize,
+    output_size: Size<i32, Physical>,
+    scale: Scale<f64>,
+    output_transform: Transform,
+) -> Option<OverlayCandidate> {
+    if output_transform != Transform::Normal || output_size.w <= 0 || output_size.h <= 0 {
+        return None;
+    }
+    let element = elements.get(index)?;
+    if element.transform() != Transform::Normal
+        || element.alpha() < 1.0
+        || element.is_framebuffer_effect()
+    {
+        return None;
+    }
+    let output_bounds = Rectangle::from_size(output_size);
+    let dst = element.geometry(scale);
+    if dst.size.w <= 0 || dst.size.h <= 0 || !output_bounds.contains_rect(dst) {
+        return None;
+    }
+    let src = element.src();
+    if src.size.w <= 0.0 || src.size.h <= 0.0 || src.loc.x < 0.0 || src.loc.y < 0.0 {
+        return None;
+    }
+    let occluded_by_front = elements[..index]
+        .iter()
+        .any(|above| above.geometry(scale).intersection(dst).is_some());
+    if occluded_by_front {
+        return None;
+    }
+    let use_opaque = element
+        .opaque_regions(scale)
+        .iter()
+        .any(|rect| rect.contains_rect(dst));
+    Some(OverlayCandidate {
+        index,
+        src,
+        dst,
+        transform: Transform::Normal,
+        alpha: 1.0,
+        use_opaque,
+    })
+}
+
+pub(super) struct PreparedOverlay {
+    pub(super) index: usize,
+    pub(super) elem_id: Id,
+    pub(super) dst: Rectangle<i32, Physical>,
+    pub(super) slot: OverlayPlaneSlot,
+    pub(super) changed: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_prepare_overlay_plane(
+    kms: &KmsDevice<GbmFrame>,
+    id: &KmsOutputId,
+    graphics: &mut DeviceRenderer,
+    elements: &[&SceneElement<GlesRenderer>],
+    output_size: Size<i32, Physical>,
+    scale: Scale<f64>,
+    output_transform: Transform,
+    primary_fb: smithay::reexports::drm::control::framebuffer::Handle,
+    cursor_plane: Option<&CursorPlaneSlot>,
+) -> Option<PreparedOverlay> {
+    if !kms.has_overlay_plane(id) {
+        return None;
+    }
+    for (index, element) in elements.iter().enumerate() {
+        let Some(candidate) =
+            classify_overlay_candidate_at(elements, index, output_size, scale, output_transform)
+        else {
+            continue;
+        };
+        let buffer = match element.underlying_storage(graphics.renderer()) {
+            Some(UnderlyingStorage::Wayland(buffer)) => buffer.clone(),
+            _ => continue,
+        };
+        let Ok(dmabuf) = get_dmabuf(&buffer) else {
+            continue;
+        };
+        let format = dmabuf.format();
+        if format.modifier == Modifier::Invalid {
+            continue;
+        }
+        let buf_size = dmabuf.size();
+        if candidate.src.loc.x + candidate.src.size.w > f64::from(buf_size.w) + 1e-3
+            || candidate.src.loc.y + candidate.src.size.h > f64::from(buf_size.h) + 1e-3
+        {
+            continue;
+        }
+        if !kms.overlay_plane_supports_format(id, format) {
+            continue;
+        }
+        let elem_id = element.id().clone();
+        let key = (elem_id.clone(), element.current_commit());
+        if let Some(current) = kms.current_overlay_slot(id)
+            && current.matches_params(
+                &key,
+                candidate.src,
+                candidate.dst,
+                candidate.transform,
+                candidate.alpha,
+            )
+        {
+            if kms
+                .test_overlay_plane(id, primary_fb, current, cursor_plane)
+                .is_err()
+            {
+                continue;
+            }
+            return Some(PreparedOverlay {
+                index: candidate.index,
+                elem_id,
+                dst: candidate.dst,
+                slot: current.clone(),
+                changed: false,
+            });
+        }
+        let Ok(fb) = framebuffer_from_dmabuf(
+            kms.device_fd(),
+            graphics.allocator().gbm(),
+            dmabuf,
+            candidate.use_opaque,
+            false,
+        ) else {
+            continue;
+        };
+        let slot = OverlayPlaneSlot::new(
+            fb,
+            buffer,
+            kms.probe().clone(),
+            candidate.src,
+            candidate.dst,
+            candidate.transform,
+            candidate.alpha,
+            key,
+        );
+        if kms
+            .test_overlay_plane(id, primary_fb, &slot, cursor_plane)
+            .is_err()
+        {
+            continue;
+        }
+        return Some(PreparedOverlay {
+            index: candidate.index,
+            elem_id,
+            dst: candidate.dst,
+            slot,
+            changed: true,
+        });
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use smithay::{
@@ -190,8 +360,19 @@ mod tests {
     };
 
     use super::{
-        DirectScanoutDecision, classify_direct_scanout_candidate, synthesize_zero_copy_states,
+        DirectScanoutDecision, OverlayCandidate, classify_direct_scanout_candidate,
+        classify_overlay_candidate_at, synthesize_zero_copy_states,
     };
+
+    fn first_overlay_candidate<E: Element>(
+        elements: &[E],
+        mode: Size<i32, Physical>,
+        scale: Scale<f64>,
+        transform: Transform,
+    ) -> Option<OverlayCandidate> {
+        (0..elements.len())
+            .find_map(|index| classify_overlay_candidate_at(elements, index, mode, scale, transform))
+    }
 
     struct StubElement {
         id: Id,
@@ -294,5 +475,66 @@ mod tests {
         let st = states.element_render_state(opaque_fs.id).unwrap();
         assert_eq!(st.presentation_state, RenderElementPresentationState::ZeroCopy);
         assert_eq!(st.visible_area, 1920 * 1080);
+    }
+
+    #[test]
+    fn overlay_candidate_promotes_unobstructed_subregion_and_skips_occluded_or_clipped_elements() {
+        let mode: Size<i32, Physical> = (1920, 1080).into();
+        let scale = Scale::from(1.0);
+
+        let mut panel = fullscreen_stub((1920, 32), true);
+        panel.dst = Rectangle::new((0, 0).into(), (1920, 32).into());
+
+        let mut video = fullscreen_stub((1280, 720), true);
+        video.dst = Rectangle::new((100, 100).into(), (1280, 720).into());
+
+        let mut popup = fullscreen_stub((300, 200), true);
+        popup.dst = Rectangle::new((200, 150).into(), (300, 200).into());
+
+        // Non-overlapping top panel does not block promoting the unobstructed video below it
+        // when panel itself is skipped (e.g. SHM) or if video is checked after non-overlapping front.
+        assert_eq!(
+            first_overlay_candidate(&[&panel, &video], mode, scale, Transform::Normal),
+            Some(OverlayCandidate {
+                index: 0,
+                src: panel.src,
+                dst: panel.dst,
+                transform: Transform::Normal,
+                alpha: 1.0,
+                use_opaque: true,
+            })
+        );
+
+        // When front element is semi-transparent (ineligible) and overlaps `video`, `video`
+        // MUST NOT be promoted above it.
+        let mut translucent_popup = popup;
+        translucent_popup.alpha = 0.8;
+        assert_eq!(
+            first_overlay_candidate(&[&translucent_popup, &video], mode, scale, Transform::Normal),
+            None
+        );
+
+        // When front ineligible element does NOT overlap `video`, `video` IS eligible!
+        let mut translucent_panel = panel;
+        translucent_panel.alpha = 0.9;
+        assert_eq!(
+            first_overlay_candidate(&[&translucent_panel, &video], mode, scale, Transform::Normal),
+            Some(OverlayCandidate {
+                index: 1,
+                src: video.src,
+                dst: video.dst,
+                transform: Transform::Normal,
+                alpha: 1.0,
+                use_opaque: true,
+            })
+        );
+
+        // Partially offscreen element is rejected for overlay promotion.
+        let mut clipped = video;
+        clipped.dst = Rectangle::new((1000, 500).into(), (1280, 720).into());
+        assert_eq!(
+            first_overlay_candidate(&[&clipped], mode, scale, Transform::Normal),
+            None
+        );
     }
 }

@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use rustix::time::ClockId;
 use smithay::{
-    backend::renderer::element::{Id, RenderElementStates},
+    backend::renderer::element::{Id, RenderElementPresentationState, RenderElementStates},
     desktop::utils::SurfacePresentationFeedback,
     output::{Output, WeakOutput},
     reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind,
@@ -86,11 +86,23 @@ impl WaylandServer {
                 (),
                 |_, _, _| TraversalAction::DoChildren(()),
                 |surface, states, _| {
-                    if visibility.element_was_presented(Id::from_wayland_resource(surface))
-                        && let Some(feedback) =
-                            SurfacePresentationFeedback::from_states(states, Kind::empty())
+                    let surface_id = Id::from_wayland_resource(surface);
+                    if let Some(render_state) = visibility.element_render_state(surface_id)
+                        && render_state.presentation_state
+                            != RenderElementPresentationState::Skipped
                     {
-                        callbacks.push(feedback);
+                        let per_surface_flags = if render_state.presentation_state
+                            == RenderElementPresentationState::ZeroCopy
+                        {
+                            Kind::ZeroCopy
+                        } else {
+                            Kind::empty()
+                        };
+                        if let Some(feedback) =
+                            SurfacePresentationFeedback::from_states(states, per_surface_flags)
+                        {
+                            callbacks.push(feedback);
+                        }
                     }
                 },
                 |_, _, _| true,
