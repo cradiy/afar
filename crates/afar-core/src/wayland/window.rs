@@ -84,6 +84,7 @@ pub struct Window {
     pub(super) native_app_menu: Option<Box<super::app_menu::NativeMenu>>,
     pub(super) always_on_top_control: Option<Box<super::always_on_top::AlwaysOnTopControl>>,
     pub(super) pending_always_on_top: bool,
+    pub(super) block_out_id: smithay::backend::renderer::element::Id,
 }
 
 impl Window {
@@ -766,6 +767,7 @@ impl XdgShellHandler for State {
                 native_app_menu: None,
                 always_on_top_control: None,
                 pending_always_on_top: false,
+                block_out_id: smithay::backend::renderer::element::Id::new(),
             },
         );
         if self.kde_surface_decorations.contains_key(&surface_id) {

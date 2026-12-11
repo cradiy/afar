@@ -584,8 +584,28 @@ impl Canvas {
         bool,
         smithay::backend::renderer::element::RenderElementStates,
     ) {
+        self.render_on_target(server, output, crate::wayland::RenderTarget::Display)
+    }
+
+    pub(super) fn render_on_target(
+        &mut self,
+        server: &WaylandServer,
+        output: Option<&smithay::output::WeakOutput>,
+        target_kind: crate::wayland::RenderTarget,
+    ) -> (
+        Vec<u32>,
+        bool,
+        smithay::backend::renderer::element::RenderElementStates,
+    ) {
         let elements = server
-            .scene_render_elements(&mut self.renderer, output, self.origin, self.scale)
+            .scene_render_elements_for_target(
+                &mut self.renderer,
+                output,
+                self.origin,
+                self.scale,
+                true,
+                target_kind,
+            )
             .unwrap();
         let mut target = self.renderer.bind(&mut self.image).unwrap();
         let result = self

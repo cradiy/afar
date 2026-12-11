@@ -604,6 +604,7 @@ impl XWaylandShellHandler for State {
                 native_app_menu: None,
                 always_on_top_control: None,
                 pending_always_on_top: initial_above,
+                block_out_id: smithay::backend::renderer::element::Id::new(),
             },
         );
         // Either channel may arrive first. If this is the X11 notification after

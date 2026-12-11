@@ -7,10 +7,11 @@ use std::{
 };
 
 use afar_core::wayland::{
-    Animations, Appearance, ConfiguredOutput, DockAnimation, KeyboardWindowOperation,
-    OutputModePreference, OutputScale, ShadowStyle, TitlebarAlign, TitlebarButtonKind,
-    TitlebarButtonSide, TitlebarButtonStyle, TitlebarColors, TitlebarIconSource, TitlebarStyle,
-    TitlebarTheme, TouchpadGestureConfig, WaylandServer, WindowModeAction,
+    Animations, Appearance, BlockOutFrom, ConfiguredOutput, DockAnimation,
+    KeyboardWindowOperation, OutputModePreference, OutputScale, ShadowStyle, TitlebarAlign,
+    TitlebarButtonKind, TitlebarButtonSide, TitlebarButtonStyle, TitlebarColors,
+    TitlebarIconSource, TitlebarStyle, TitlebarTheme, TouchpadGestureConfig, WaylandServer,
+    WindowModeAction,
 };
 use kdl::{KdlDocument, KdlNode, KdlValue};
 use smithay::{
@@ -192,6 +193,7 @@ pub(crate) struct WindowRule {
     pub open_floating: Option<bool>,
     pub tabbed: Option<bool>,
     pub titlebar: Option<bool>,
+    pub block_out_from: Option<BlockOutFrom>,
     pub column_width: Option<f64>,
     pub focus_on_open: Option<bool>,
     pub always_on_top: Option<bool>,
@@ -222,6 +224,9 @@ impl WindowRule {
         }
         if later.titlebar.is_some() {
             self.titlebar = later.titlebar;
+        }
+        if later.block_out_from.is_some() {
+            self.block_out_from = later.block_out_from;
         }
         if later.column_width.is_some() {
             self.column_width = later.column_width;
@@ -547,6 +552,19 @@ impl Settings {
                                 }
                                 "tabbed" => value.tabbed = Some(reader.boolean(parameter)?),
                                 "titlebar" => value.titlebar = Some(reader.boolean(parameter)?),
+                                "block-out-from" => {
+                                    value.block_out_from = Some(match reader.string(parameter)? {
+                                        "none" => BlockOutFrom::None,
+                                        "screencast" => BlockOutFrom::Screencast,
+                                        "screen-capture" => BlockOutFrom::ScreenCapture,
+                                        _ => {
+                                            return reader.fail(
+                                                parameter,
+                                                "block-out-from must be none, screencast, or screen-capture",
+                                            );
+                                        }
+                                    })
+                                }
                                 "focus-on-open" => {
                                     value.focus_on_open = Some(reader.boolean(parameter)?)
                                 }

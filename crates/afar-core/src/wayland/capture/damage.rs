@@ -102,6 +102,26 @@ impl<K: Eq + Hash> DamageHistory<K> {
         self.scopes.get(scope).map_or(0, |damage| damage.revision)
     }
 
+    pub(in crate::wayland) fn mark_all_damaged(&mut self) {
+        if self.scopes.is_empty() {
+            return;
+        }
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .expect("capture damage revision exhausted");
+        for damage in self.scopes.values_mut() {
+            damage.revision = self.revision;
+            damage.floor = self.revision;
+            damage.history.clear();
+            damage.tracker = OutputDamageTracker::new(
+                damage.configuration.size,
+                damage.configuration.scale,
+                Transform::Normal,
+            );
+        }
+    }
+
     pub(super) fn observe<E: Element>(
         &mut self,
         scope: K,

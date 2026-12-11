@@ -9,7 +9,7 @@ use smithay::{
 };
 
 use super::{
-    Appearance, SceneElement,
+    Appearance, RenderTarget, SceneElement,
     appearance::{AppearanceRenderer, Draw, Ring, RingElement, Shape},
     background::OverlayBlur,
     transition::Fade,
@@ -53,6 +53,7 @@ pub(super) struct OverlayGeometry {
     pub origin: Point<i32, Logical>,
     pub scale: Scale<f64>,
     pub output: Option<Rectangle<i32, Physical>>,
+    pub target: RenderTarget,
 }
 
 impl OverlayGeometry {
@@ -66,6 +67,7 @@ pub(super) struct Overlay<'a, R: AppearanceRenderer> {
     pub blur: Option<&'a R::BlurPrograms>,
     pub output: Option<Rectangle<i32, Physical>>,
     pub revision: CommitCounter,
+    pub target: RenderTarget,
 }
 
 impl<R: AppearanceRenderer> Overlay<'_, R> {
@@ -111,6 +113,24 @@ pub struct OverlayQuad<R: AppearanceRenderer> {
     color: [f32; 4],
     revision: CommitCounter,
     programs: R::Programs,
+}
+
+impl<R: AppearanceRenderer> OverlayQuad<R> {
+    pub(super) fn new(
+        id: Id,
+        shape: Shape,
+        color: [f32; 4],
+        revision: CommitCounter,
+        programs: R::Programs,
+    ) -> Self {
+        Self {
+            id,
+            shape,
+            color,
+            revision,
+            programs,
+        }
+    }
 }
 
 impl<R: AppearanceRenderer> Element for OverlayQuad<R> {

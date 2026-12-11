@@ -142,6 +142,7 @@ impl DesktopPolicy {
         server.set_input_configuration(settings.input.clone());
         server.set_titlebar_style(settings.titlebar.clone());
         server.set_titlebar_overrides(titlebar_overrides(&settings));
+        server.set_block_out_rules(block_out_rules(&settings));
         server.set_client_window_decorations(
             settings.layout.selected == crate::config::LayoutKind::Floating,
         );
@@ -387,6 +388,7 @@ impl DesktopPolicy {
         server.set_input_configuration(settings.input.clone());
         server.set_titlebar_style(settings.titlebar.clone());
         server.set_titlebar_overrides(titlebar_overrides(&settings));
+        server.set_block_out_rules(block_out_rules(&settings));
         server.set_client_window_decorations(
             settings.layout.selected == crate::config::LayoutKind::Floating,
         );
@@ -1660,6 +1662,23 @@ fn titlebar_overrides(settings: &Settings) -> Vec<afar_core::wayland::TitlebarRu
                 title: entry.matcher.title.clone(),
                 enabled,
             })
+        })
+        .collect()
+}
+
+fn block_out_rules(settings: &Settings) -> Vec<afar_core::wayland::BlockOutRule> {
+    settings
+        .window_rules
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .rule
+                .block_out_from
+                .map(|target| afar_core::wayland::BlockOutRule {
+                    app_id: entry.matcher.app_id.clone(),
+                    title: entry.matcher.title.clone(),
+                    target,
+                })
         })
         .collect()
 }

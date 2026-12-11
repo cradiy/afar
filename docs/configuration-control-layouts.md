@@ -127,6 +127,7 @@ validator accepts these top-level sections:
   - `window-rules`: `rule` matching by `app-id="<GLOB>"` and/or `title="<GLOB>"`
     (supporting `*` wildcards; multiple matching rules merge in declaration
     order), with settings `open-floating`, `tabbed`, `titlebar`,
+    `block-out-from` (`"none"` | `"screencast"` | `"screen-capture"`),
     `focus-on-open`, `always-on-top`, `open-maximized`, `open-fullscreen`,
     `open-on-space` (`1..=9`, preserving the active space unless
     `focus-on-open #true` is set), `column-width`, and `floating-size`.

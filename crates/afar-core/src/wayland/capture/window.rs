@@ -144,6 +144,25 @@ impl WaylandServer {
     ) -> Result<WindowCaptureScene, GlesError> {
         let target = request.target.as_ref().expect("window sample has a target");
         let configuration = request.configuration;
+        if let Some(window) = self.window(target.id())
+            && self
+                .state
+                .window_blocked_for(window, super::RenderTarget::Screencast)
+        {
+            return Ok(WindowCaptureScene {
+                elements: vec![
+                    smithay::backend::renderer::element::solid::SolidColorRenderElement::new(
+                        window.block_out_id.clone(),
+                        smithay::utils::Rectangle::from_size(configuration.size),
+                        smithay::backend::renderer::utils::CommitCounter::default(),
+                        [0.0, 0.0, 0.0, 1.0],
+                        smithay::backend::renderer::element::Kind::Unspecified,
+                    )
+                    .into(),
+                ],
+                named_cursor_offset: None,
+            });
+        }
         let mut elements = Vec::new();
         let mut named_cursor_offset = None;
         if request.paint_cursor

@@ -432,6 +432,29 @@ impl WaylandServer {
         R: AppearanceRenderer,
         R::TextureId: Send + Clone + 'static,
     {
+        self.scene_render_elements_for_target(
+            renderer,
+            output,
+            output_origin,
+            scale,
+            cursor,
+            super::RenderTarget::Display,
+        )
+    }
+
+    pub(crate) fn scene_render_elements_for_target<R>(
+        &self,
+        renderer: &mut R,
+        output: Option<&WeakOutput>,
+        output_origin: Point<i32, Logical>,
+        scale: Scale<f64>,
+        cursor: bool,
+        render_target: super::RenderTarget,
+    ) -> Result<Vec<SceneElement<R>>, R::Error>
+    where
+        R: AppearanceRenderer,
+        R::TextureId: Send + Clone + 'static,
+    {
         let target = output.map(|identity| {
             self.state
                 .outputs
@@ -466,6 +489,7 @@ impl WaylandServer {
             origin: output_origin,
             scale,
             output: output_bounds,
+            target: render_target,
         };
         let agent_view = if !self.session_locked() {
             self.agent_view_elements(
@@ -479,7 +503,9 @@ impl WaylandServer {
         } else {
             Vec::new()
         };
-        let screenshot_overlay = if !self.session_locked() {
+        let screenshot_overlay = if !self.session_locked()
+            && render_target == super::RenderTarget::Display
+        {
             self.screenshot_overlay_elements(
                 renderer,
                 target,
@@ -492,6 +518,7 @@ impl WaylandServer {
             Vec::new()
         };
         if !self.session_locked()
+            && render_target == super::RenderTarget::Display
             && self.state.screenshot.is_active()
             && let Some(frozen) =
                 self.frozen_screenshot_elements(renderer, output, output_origin, scale)?
@@ -529,6 +556,7 @@ impl WaylandServer {
             output_origin,
             scale,
             self.keyboard_focus().cloned(),
+            render_target,
             programs,
             blur_programs,
             elements,
@@ -587,6 +615,7 @@ impl WaylandServer {
         output_origin: Point<i32, Logical>,
         scale: Scale<f64>,
         focused_window: Option<WindowId>,
+        render_target: super::RenderTarget,
         programs: Option<R::Programs>,
         blur_programs: Option<R::BlurPrograms>,
         mut elements: Vec<SceneElement<R>>,
@@ -624,6 +653,7 @@ impl WaylandServer {
             origin: output_origin,
             scale,
             output: output_bounds,
+            target: render_target,
         };
         let mut visit = |node: SceneNode<'_>| -> ControlFlow<Result<(), R::Error>> {
             if !matches!(node, SceneNode::Tree { cursor: true, .. }) {
@@ -652,18 +682,20 @@ impl WaylandServer {
                     }
                 }
                 SceneNode::Closing(closing) => {
-                    elements.extend(
-                        closing
-                            .elements::<R>(
-                                renderer,
-                                output_origin,
-                                scale,
-                                blur_programs.is_some(),
-                                style.corner_radius,
-                            )
-                            .into_iter()
-                            .map(SceneElement::Window),
-                    );
+                    if !closing.block_out.blocks(render_target) {
+                        elements.extend(
+                            closing
+                                .elements::<R>(
+                                    renderer,
+                                    output_origin,
+                                    scale,
+                                    blur_programs.is_some(),
+                                    style.corner_radius,
+                                )
+                                .into_iter()
+                                .map(SceneElement::Window),
+                        );
+                    }
                 }
                 SceneNode::ClosingLayer(closing) => {
                     elements.extend(
@@ -751,7 +783,47 @@ impl WaylandServer {
                     } else {
                         1.
                     };
+                    let blocked = window
+                        .is_some_and(|id| self.state.window_blocked_for_id(id, render_target));
+                    if blocked && !decorate {
+                        return ControlFlow::Continue(());
+                    }
                     let mut tree = Vec::new();
+                    if blocked {
+                        let win = self.window(window.unwrap()).unwrap();
+                        if let Some(block_rect) = rect.or_else(|| {
+                            win.displayed_size()
+                                .map(|size| Rectangle::new(win.visual_location(), size))
+                        }) {
+                            let block_shape =
+                                Shape::new(block_rect, style.corner_radius, output_origin, scale);
+                            let block_color = [0.0, 0.0, 0.0, opacity];
+                            if block_shape.radius > 0.
+                                && let Some(programs) = programs.as_ref()
+                            {
+                                elements.push(SceneElement::Overlay(
+                                    super::overlay::OverlayQuad::new(
+                                        win.block_out_id.clone(),
+                                        block_shape,
+                                        block_color,
+                                        CommitCounter::default(),
+                                        programs.clone(),
+                                    ),
+                                ));
+                            } else {
+                                elements.push(
+                                    SolidColorRenderElement::new(
+                                        win.block_out_id.clone(),
+                                        block_shape.rect.to_i32_up(),
+                                        CommitCounter::default(),
+                                        block_color,
+                                        Kind::Unspecified,
+                                    )
+                                    .into(),
+                                );
+                            }
+                        }
+                    } else {
                     if decorate
                         && let Some(win) = window.and_then(|id| self.window(id))
                         && win.titlebar_height > 0
@@ -853,12 +925,14 @@ impl WaylandServer {
                         elements.append(&mut agent_view);
                     }
                     if ((decorate
+                        && render_target == super::RenderTarget::Display
                         && {
                             let win = self.window(window.unwrap()).unwrap();
                             !self.state.spaces.is_agent(win.space) && win.accepts_tab_collection()
                         }
                         && self.state.animate_placements())
-                        || animated_layer.is_some())
+                        || (animated_layer.is_some()
+                            && render_target == super::RenderTarget::Display))
                         && !tree.is_empty()
                     {
                         let surfaces = tree
@@ -948,6 +1022,7 @@ impl WaylandServer {
                                 elements.push(SceneElement::Blur(blur));
                             }
                         }
+                    }
                     }
                     if let Some(rect) = rect {
                         let output_phys = tree_config.map(|config| {

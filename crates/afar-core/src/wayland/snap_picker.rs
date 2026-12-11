@@ -1155,6 +1155,7 @@ impl WaylandServer {
             blur: blur_programs,
             output: geometry.output,
             revision: state.revision,
+            target: geometry.target,
         };
         let theme_accent = overlay::accent_from(self.state.appearance);
         let mut elements = Vec::new();

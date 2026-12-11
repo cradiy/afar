@@ -726,12 +726,13 @@ impl WaylandServer {
         let result = (|| -> io::Result<()> {
             for (identity, config, size) in outputs {
                 let elements = self
-                    .scene_render_elements_with_cursor(
+                    .scene_render_elements_for_target(
                         renderer,
                         Some(&identity),
                         config.location,
                         config.scale.into(),
                         false,
+                        super::RenderTarget::Screenshot,
                     )
                     .map_err(io::Error::other)?;
                 let argb = render_scene_argb::<R, T>(
@@ -852,39 +853,54 @@ impl WaylandServer {
                         io::Error::new(io::ErrorKind::InvalidInput, "Screenshot dimensions overflow")
                     })?;
                 let mut elements = Vec::new();
-                if plan.titlebar_height > 0 {
-                    let window = self.window(id).ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::NotFound, "Target window is no longer mapped")
-                    })?;
-                    if let Some(titlebar) = self
-                        .state
-                        .window_titlebar_element(
-                            renderer,
-                            window,
-                            super::titlebar::TitlebarRenderParams {
-                                location: (0.0, 0.0).into(),
-                                resize: Scale::from(1.0),
-                                scale: Scale::from(plan.scale),
-                                opacity: 1.0,
-                                corner_radius: self.state.appearance.corner_radius,
-                            },
+                let window = self.window(id).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "Target window is no longer mapped")
+                })?;
+                if self
+                    .state
+                    .window_blocked_for(window, super::RenderTarget::Screenshot)
+                {
+                    elements.push(
+                        smithay::backend::renderer::element::solid::SolidColorRenderElement::new(
+                            window.block_out_id.clone(),
+                            Rectangle::from_size(plan.size),
+                            CommitCounter::default(),
+                            [0.0, 0.0, 0.0, 1.0],
+                            Kind::Unspecified,
                         )
-                        .map_err(io::Error::other)?
+                        .into(),
+                    );
+                } else {
+                    if plan.titlebar_height > 0
+                        && let Some(titlebar) = self
+                            .state
+                            .window_titlebar_element(
+                                renderer,
+                                window,
+                                super::titlebar::TitlebarRenderParams {
+                                    location: (0.0, 0.0).into(),
+                                    resize: Scale::from(1.0),
+                                    scale: Scale::from(plan.scale),
+                                    opacity: 1.0,
+                                    corner_radius: self.state.appearance.corner_radius,
+                                },
+                            )
+                            .map_err(io::Error::other)?
                     {
                         elements.push(SceneElement::Decoration(titlebar));
                     }
+                    elements.extend(
+                        self.surface_tree_render_elements(
+                            &plan.surface,
+                            renderer,
+                            plan.surface_location,
+                            plan.scale.into(),
+                        )
+                        .map_err(io::Error::other)?
+                        .into_iter()
+                        .map(SceneElement::Surface),
+                    );
                 }
-                elements.extend(
-                    self.surface_tree_render_elements(
-                        &plan.surface,
-                        renderer,
-                        plan.surface_location,
-                        plan.scale.into(),
-                    )
-                    .map_err(io::Error::other)?
-                    .into_iter()
-                    .map(SceneElement::Surface),
-                );
                 (plan.size, plan.scale, Color32F::TRANSPARENT, elements)
             }
             ScreenshotTarget::Output(_) | ScreenshotTarget::Region(_) => {
@@ -942,12 +958,13 @@ impl WaylandServer {
                 } else {
                     let paused_selection = self.state.screenshot.active.take();
                     let paused_frozen = self.state.screenshot.frozen.take();
-                    let elements_result = self.scene_render_elements_with_cursor(
+                    let elements_result = self.scene_render_elements_for_target(
                         renderer,
                         capture.output.as_ref(),
                         capture.origin,
                         capture.scale.into(),
                         false,
+                        super::RenderTarget::Screenshot,
                     );
                     self.state.screenshot.frozen = paused_frozen;
                     self.state.screenshot.active = paused_selection;
@@ -1140,6 +1157,7 @@ impl WaylandServer {
             blur,
             output: geometry.output,
             revision: ss.revision,
+            target: geometry.target,
         };
         let scrim_color = overlay::color([0.025, 0.032, 0.055, 1.0], 0.48);
         let panel_fill = if overlay.has_blur() {

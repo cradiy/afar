@@ -407,6 +407,7 @@ impl Visual {
 pub(super) struct Closing {
     pub below: Option<WindowId>,
     pub output: Option<smithay::output::WeakOutput>,
+    pub block_out: super::BlockOutFrom,
     visual: Visual,
     pub fade: Fade,
     mode: ClosingMode,
@@ -1295,6 +1296,13 @@ impl State {
         mode: ClosingMode,
     ) {
         let animate = self.animate_placements();
+        let Some(block_out) = self
+            .windows
+            .get(surface)
+            .map(|window| self.window_block_out(window))
+        else {
+            return;
+        };
         let Some(window) = self.windows.get_mut(surface) else {
             return;
         };
@@ -1326,6 +1334,7 @@ impl State {
         self.closing.push(Closing {
             below,
             output,
+            block_out,
             visual,
             fade: Fade::default(),
             mode,

@@ -654,10 +654,15 @@ window-rules {
     rule app-id="org.example.*" {
         titlebar #true
         tabbed #true
+        block-out-from "screencast"
     }
     rule app-id="org.example.*" title="*Preferences*" {
         titlebar #false
         tabbed #false
+        block-out-from "none"
+    }
+    rule app-id="org.keepassxc.KeePassXC" {
+        block-out-from "screen-capture"
     }
 }
 "#,
@@ -668,11 +673,26 @@ window-rules {
         .unwrap();
     assert_eq!(editor.titlebar, Some(true));
     assert_eq!(editor.tabbed, Some(true));
+    assert_eq!(
+        editor.block_out_from,
+        Some(afar_core::wayland::BlockOutFrom::Screencast)
+    );
     let prefs = pattern_rules
         .matching_window_rule(Some("org.example.Editor"), Some("App Preferences"))
         .unwrap();
     assert_eq!(prefs.titlebar, Some(false));
     assert_eq!(prefs.tabbed, Some(false));
+    assert_eq!(
+        prefs.block_out_from,
+        Some(afar_core::wayland::BlockOutFrom::None)
+    );
+    let vault = pattern_rules
+        .matching_window_rule(Some("org.keepassxc.KeePassXC"), Some("db.kdbx"))
+        .unwrap();
+    assert_eq!(
+        vault.block_out_from,
+        Some(afar_core::wayland::BlockOutFrom::ScreenCapture)
+    );
 
     for invalid in [
         "appearance { titlebar { height 19; } }",
@@ -690,6 +710,8 @@ window-rules {
         "appearance { titlebar { icons { unknown \"default\"; } } }",
         "appearance { titlebar { enabled #true; enabled #false; } }",
         "window-rules { rule app-id=\"a\" { titlebar \"yes\"; } }",
+        "window-rules { rule app-id=\"a\" { block-out-from \"everything\"; } }",
+        "window-rules { rule app-id=\"a\" { block-out-from #true; } }",
     ] {
         assert!(
             Settings::parse(Path::new("invalid-titlebar.kdl"), invalid).is_err(),

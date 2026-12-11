@@ -3135,6 +3135,7 @@ impl WaylandServer {
             blur: blur_programs,
             output: geometry.output,
             revision: self.state.agent_spaces.view_revision,
+            target: geometry.target,
         };
         let mut elements = Vec::new();
         let frame_radius = u32::try_from(layout.radius.max(0)).unwrap_or(0);
@@ -3326,41 +3327,43 @@ impl WaylandServer {
             let Some(geom) = window.geometry().filter(|g| !g.size.is_empty()) else {
                 continue;
             };
-            for (popup, _) in self.state.scene_popups(&window.id.surface) {
-                let Some(popup_loc) = self.state.popup_location(popup.id()) else {
-                    continue;
-                };
-                let Some(popup_geom) = popup.geometry().filter(|g| !g.size.is_empty()) else {
-                    continue;
-                };
-                let popup_dest_logical = Rectangle::new(
-                    layout.content_rect.loc + popup_loc.upscale(layout.fit),
-                    popup_geom.size.to_f64().upscale(layout.fit),
-                );
-                let popup_dest_phys = Rectangle::new(
-                    (popup_dest_logical.loc - geometry.origin.to_f64())
-                        .to_physical(geometry.scale)
-                        .to_i32_round(),
-                    popup_dest_logical
-                        .size
-                        .to_physical(geometry.scale)
-                        .to_i32_round(),
-                );
-                if popup_dest_phys.is_empty() {
-                    continue;
+            if !self.state.window_blocked_for(window, geometry.target) {
+                for (popup, _) in self.state.scene_popups(&window.id.surface) {
+                    let Some(popup_loc) = self.state.popup_location(popup.id()) else {
+                        continue;
+                    };
+                    let Some(popup_geom) = popup.geometry().filter(|g| !g.size.is_empty()) else {
+                        continue;
+                    };
+                    let popup_dest_logical = Rectangle::new(
+                        layout.content_rect.loc + popup_loc.upscale(layout.fit),
+                        popup_geom.size.to_f64().upscale(layout.fit),
+                    );
+                    let popup_dest_phys = Rectangle::new(
+                        (popup_dest_logical.loc - geometry.origin.to_f64())
+                            .to_physical(geometry.scale)
+                            .to_i32_round(),
+                        popup_dest_logical
+                            .size
+                            .to_physical(geometry.scale)
+                            .to_i32_round(),
+                    );
+                    if popup_dest_phys.is_empty() {
+                        continue;
+                    }
+                    self.push_surface_preview(
+                        renderer,
+                        popup.native.wl_surface(),
+                        popup_geom,
+                        clip_shape,
+                        popup_dest_phys,
+                        geometry.scale,
+                        1.0,
+                        &overlay,
+                        2,
+                        &mut elements,
+                    )?;
                 }
-                self.push_surface_preview(
-                    renderer,
-                    popup.native.wl_surface(),
-                    popup_geom,
-                    clip_shape,
-                    popup_dest_phys,
-                    geometry.scale,
-                    1.0,
-                    &overlay,
-                    2,
-                    &mut elements,
-                )?;
             }
             let dest_logical = Rectangle::new(
                 layout.content_rect.loc + loc.to_f64().upscale(layout.fit),
@@ -3488,6 +3491,7 @@ impl WaylandServer {
             config.location,
             config.scale.into(),
             focused,
+            super::RenderTarget::Display,
             programs,
             blur_programs,
             Vec::new(),

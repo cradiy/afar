@@ -598,6 +598,7 @@ impl WaylandServer {
             blur: blur_programs,
             output: geometry.output,
             revision: view.revision,
+            target: geometry.target,
         };
         let scale = geometry.scale;
         let shade = |color| overlay::color(color, opacity);

@@ -447,3 +447,197 @@ fn region_screenshot_freezes_display_and_captures_original_frame_despite_live_ch
     let (_, _, live_pixels) = decode_png_rgba(&captured.png);
     assert_eq!(live_pixels[85 * 240 + 100], [0, 0, 255, 255]);
 }
+
+#[test]
+fn block_out_from_redacts_screencast_screenshot_popups_dialogs_and_previews() {
+    use crate::wayland::{BlockOutFrom, BlockOutRule, RenderTarget};
+
+    let mut server = WaylandServer::new().unwrap();
+    assert!(server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            refresh_millihertz: 60_000,
+            size: (240, 180).into(),
+            scale: 1.0,
+            location: (0, 0).into(),
+        },
+    ));
+    let out = server.output_identity().unwrap();
+
+    let mut client = TestClient::connect(&mut server);
+    let secret = Native::new(&client);
+    secret.top.set_app_id("org.keepassxc.KeePassXC".into());
+    secret.top.set_title("Vault".into());
+    let public_win = Native::new(&client);
+    public_win.top.set_app_id("org.example.Public".into());
+
+    let red = solid_buffer(&client, 60, 50, 0xffff0000);
+    let green = solid_buffer(&client, 60, 50, 0xff00ff00);
+    let cyan = solid_buffer(&client, 30, 24, 0xff00ffff);
+    secret.map(&mut client, &mut server, &red);
+    public_win.map(&mut client, &mut server, &green);
+
+    let dialog = Native::new(&client);
+    dialog.top.set_parent(Some(&secret.top));
+    dialog.top.set_app_id("org.example.Dialog".into());
+    dialog.map(&mut client, &mut server, &cyan);
+
+    let secret_id = secret.id(&server, &client);
+    let public_id = public_win.id(&server, &client);
+    let dialog_id = dialog.id(&server, &client);
+    assert!(server.place_window(&secret_id, (10, 10).into()));
+    assert!(server.place_window(&public_id, (120, 10).into()));
+    assert!(server.place_window(&dialog_id, (10, 80).into()));
+
+    // Attach an xdg popup owned by `secret` extending into (69..89, 15..35) over empty desktop.
+    let positioner = client
+        .probe
+        .xdg
+        .as_ref()
+        .unwrap()
+        .create_positioner(&client.queue.handle(), ());
+    positioner.set_size(20, 20);
+    positioner.set_anchor_rect(59, 5, 1, 1);
+    positioner.set_anchor(xdg_positioner::Anchor::TopLeft);
+    positioner.set_gravity(xdg_positioner::Gravity::BottomRight);
+    let popup_log: popup::Log = Default::default();
+    let popup_surface = client.create_surface();
+    let popup_xdg = client.probe.xdg.as_ref().unwrap().get_xdg_surface(
+        &popup_surface,
+        &client.queue.handle(),
+        popup_log.clone(),
+    );
+    let _popup_role = popup_xdg.get_popup(
+        Some(&secret.xdg),
+        &positioner,
+        &client.queue.handle(),
+        popup_log.clone(),
+    );
+    popup_surface.commit();
+    client.sync(&mut server);
+    let popup_serial = popup_log
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            popup::Event::Surface(id, serial) if *id == popup_xdg.id().protocol_id() => {
+                Some(*serial)
+            }
+            _ => None,
+        })
+        .unwrap();
+    popup_xdg.ack_configure(popup_serial);
+    let yellow = solid_buffer(&client, 20, 20, 0xffffff00);
+    yellow.attach(&popup_surface);
+    popup_surface.commit();
+    client.sync(&mut server);
+
+    server.set_block_out_rules(vec![BlockOutRule {
+        app_id: Some("org.keepassxc.*".into()),
+        title: None,
+        target: BlockOutFrom::Screencast,
+    }]);
+
+    // Display output still renders secret window, inherited child dialog, popup, and public window.
+    let mut display_canvas = scene::Canvas::new((240, 180), (0, 0), 1.0);
+    let (display_px, _, _) =
+        display_canvas.render_on_target(&server, Some(&out), RenderTarget::Display);
+    assert_eq!(display_px[30 * 240 + 30], 0xffff0000);
+    assert_eq!(display_px[90 * 240 + 20], 0xff00ffff);
+    assert_eq!(display_px[22 * 240 + 78], 0xffffff00);
+    assert_eq!(display_px[30 * 240 + 140], 0xff00ff00);
+
+    // Screencast redacts secret window + inherited child dialog to black, hides popup, keeps public green.
+    let mut cast_canvas = scene::Canvas::new((240, 180), (0, 0), 1.0);
+    let (cast_px, _, _) =
+        cast_canvas.render_on_target(&server, Some(&out), RenderTarget::Screencast);
+    assert_eq!(cast_px[30 * 240 + 30], 0xff000000);
+    assert_eq!(cast_px[90 * 240 + 20], 0xff000000);
+    assert_eq!(cast_px[22 * 240 + 78], 0xff000000);
+    assert_eq!(cast_px[30 * 240 + 140], 0xff00ff00);
+
+    // Screencast-only block still permits user's own built-in output and window screenshots.
+    let out_shot = server
+        .capture_screenshot_png(&ScreenshotTarget::Output(out.clone()))
+        .unwrap();
+    let (_, _, out_rgba) = decode_png_rgba(&out_shot.png);
+    assert_eq!(out_rgba[30 * 240 + 30], [255, 0, 0, 255]);
+    assert_eq!(out_rgba[30 * 240 + 140], [0, 255, 0, 255]);
+    let win_shot = server
+        .capture_screenshot_png(&ScreenshotTarget::Window(secret_id.clone()))
+        .unwrap();
+    let (_, _, win_rgba) = decode_png_rgba(&win_shot.png);
+    assert!(win_rgba.iter().all(|px| *px == [255, 0, 0, 255]));
+
+    // Interactive freeze while screencasting must NOT leak a screencast-blocked window via frozen frame.
+    assert!(server.begin_screenshot_selection());
+    server.freeze_screenshot().unwrap();
+    let (cast_during_freeze, _, _) =
+        cast_canvas.render_on_target(&server, Some(&out), RenderTarget::Screencast);
+    assert_eq!(cast_during_freeze[30 * 240 + 30], 0xff000000);
+    assert_eq!(cast_during_freeze[30 * 240 + 140], 0xff00ff00);
+    assert!(server.cancel_screenshot_selection());
+
+    // Overview thumbnails must also redact blocked windows in screencast renders.
+    let secret_mapping = server.window(&secret_id).unwrap().mapping().unwrap();
+    let public_mapping = server.window(&public_id).unwrap().mapping().unwrap();
+    server.show_window_overview(&out, &[secret_mapping, public_mapping], 0, "");
+    let (overview_display, _, _) =
+        display_canvas.render_on_target(&server, Some(&out), RenderTarget::Display);
+    let (overview_cast, _, _) =
+        cast_canvas.render_on_target(&server, Some(&out), RenderTarget::Screencast);
+    assert!(
+        overview_display.contains(&0xffff0000),
+        "overview display should contain red thumbnail of secret window"
+    );
+    assert!(
+        !overview_cast.contains(&0xffff0000),
+        "overview screencast must not leak red pixels of blocked secret window"
+    );
+    assert!(
+        overview_cast.contains(&0xff00ff00),
+        "overview screencast should still show unblocked public window thumbnail"
+    );
+    server.clear_window_overview();
+
+    // Escalating to ScreenCapture blocks built-in output, frozen, and window screenshots too.
+    server.set_block_out_rules(vec![
+        BlockOutRule {
+            app_id: Some("org.keepassxc.*".into()),
+            title: None,
+            target: BlockOutFrom::ScreenCapture,
+        },
+        BlockOutRule {
+            app_id: Some("org.example.*".into()),
+            title: None,
+            target: BlockOutFrom::Screencast,
+        },
+        BlockOutRule {
+            app_id: Some("org.example.Public".into()),
+            title: None,
+            target: BlockOutFrom::None,
+        },
+    ]);
+
+    let out_shot2 = server
+        .capture_screenshot_png(&ScreenshotTarget::Output(out.clone()))
+        .unwrap();
+    let (_, _, out_rgba2) = decode_png_rgba(&out_shot2.png);
+    assert_eq!(out_rgba2[30 * 240 + 30], [0, 0, 0, 255]);
+    assert_eq!(out_rgba2[90 * 240 + 20], [0, 0, 0, 255]);
+    assert_eq!(out_rgba2[30 * 240 + 140], [0, 255, 0, 255]);
+
+    let win_shot2 = server
+        .capture_screenshot_png(&ScreenshotTarget::Window(secret_id))
+        .unwrap();
+    let (_, _, win_rgba2) = decode_png_rgba(&win_shot2.png);
+    assert!(win_rgba2.iter().all(|px| *px == [0, 0, 0, 255]));
+
+    // Display remains completely visible even under ScreenCapture block.
+    let (display_after, _, _) =
+        display_canvas.render_on_target(&server, Some(&out), RenderTarget::Display);
+    assert_eq!(display_after[30 * 240 + 30], 0xffff0000);
+    assert_eq!(display_after[30 * 240 + 140], 0xff00ff00);
+}

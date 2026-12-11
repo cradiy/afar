@@ -273,12 +273,13 @@ impl OutputCapture {
             window.elements
         } else {
             server
-                .scene_render_elements_with_cursor(
+                .scene_render_elements_for_target(
                     renderer,
                     Some(&self.output),
                     configuration.location,
                     configuration.scale.into(),
                     paint_cursor,
+                    crate::wayland::RenderTarget::Screencast,
                 )
                 .map_err(|error| error.to_string())?
         };

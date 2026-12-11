@@ -919,6 +919,7 @@ impl Group {
             blur: blur_programs,
             output: geometry.output,
             revision,
+            target: geometry.target,
         };
         let accent = accent_from(state.appearance);
 

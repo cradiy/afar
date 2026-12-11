@@ -22,7 +22,128 @@ use smithay::{
     },
 };
 
-use super::{ClientState, OutputConfiguration, State, WaylandServer, WindowMapping};
+use super::{ClientState, OutputConfiguration, State, WaylandServer, Window, WindowId, WindowMapping};
+
+/// Controls which screen-capture paths redact a matching window to opaque black.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BlockOutFrom {
+    /// Window renders normally in all capture paths.
+    #[default]
+    None,
+    /// Redact from external screen-capture protocols (screencast / screencopy / dmabuf export),
+    /// while still allowing built-in user screenshots.
+    Screencast,
+    /// Redact from both external screen-capture protocols and built-in screenshots.
+    ScreenCapture,
+}
+
+/// Render destination used to decide whether capture-privacy rules redact a window.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RenderTarget {
+    #[default]
+    Display,
+    Screencast,
+    Screenshot,
+}
+
+impl BlockOutFrom {
+    pub(crate) fn blocks(self, target: RenderTarget) -> bool {
+        match (self, target) {
+            (Self::None, _) | (_, RenderTarget::Display) => false,
+            (Self::Screencast, RenderTarget::Screencast) => true,
+            (Self::Screencast, RenderTarget::Screenshot) => false,
+            (Self::ScreenCapture, RenderTarget::Screencast | RenderTarget::Screenshot) => true,
+        }
+    }
+}
+
+/// Ordered rule controlling whether matching windows are redacted in screen captures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockOutRule {
+    pub app_id: Option<String>,
+    pub title: Option<String>,
+    pub target: BlockOutFrom,
+}
+
+impl BlockOutRule {
+    pub fn matches(&self, app_id: Option<&str>, title: Option<&str>) -> bool {
+        if let Some(pattern) = self.app_id.as_deref()
+            && !app_id.is_some_and(|value| super::glob_match(pattern, value))
+        {
+            return false;
+        }
+        if let Some(pattern) = self.title.as_deref()
+            && !title.is_some_and(|value| super::glob_match(pattern, value))
+        {
+            return false;
+        }
+        true
+    }
+}
+
+impl WaylandServer {
+    /// Set ordered rules controlling capture privacy (`block-out-from`); later rules win.
+    pub fn set_block_out_rules(&mut self, rules: Vec<BlockOutRule>) {
+        if self.state.block_out_rules == rules {
+            return;
+        }
+        self.state.block_out_rules = rules;
+        self.state.output_capture_damage.mark_all_damaged();
+        if let Some(capture) = &mut self.state.capture {
+            capture.window_damage.mark_all_damaged();
+        }
+        self.state.output_update = true;
+    }
+}
+
+impl State {
+    fn own_window_block_out(&self, window: &Window) -> BlockOutFrom {
+        if self.block_out_rules.is_empty() {
+            return BlockOutFrom::None;
+        }
+        let app_id = window.app_id();
+        let title = window.title();
+        self.block_out_rules
+            .iter()
+            .rev()
+            .find(|rule| rule.matches(app_id.as_deref(), title.as_deref()))
+            .map_or(BlockOutFrom::None, |rule| rule.target)
+    }
+
+    pub(super) fn window_block_out(&self, window: &Window) -> BlockOutFrom {
+        if self.block_out_rules.is_empty() {
+            return BlockOutFrom::None;
+        }
+        let mut effective = self.own_window_block_out(window);
+        let mut current = window.parent.as_ref();
+        for _ in 0..16 {
+            let Some(parent_id) = current else {
+                break;
+            };
+            let Some(parent) = self.windows.get(&parent_id.surface) else {
+                break;
+            };
+            effective = effective.max(self.own_window_block_out(parent));
+            if effective == BlockOutFrom::ScreenCapture {
+                break;
+            }
+            current = parent.parent.as_ref();
+        }
+        effective
+    }
+
+    pub(super) fn window_blocked_for(&self, window: &Window, target: RenderTarget) -> bool {
+        target != RenderTarget::Display && self.window_block_out(window).blocks(target)
+    }
+
+    pub(super) fn window_blocked_for_id(&self, id: &WindowId, target: RenderTarget) -> bool {
+        target != RenderTarget::Display
+            && self
+                .windows
+                .get(&id.surface)
+                .is_some_and(|window| self.window_block_out(window).blocks(target))
+    }
+}
 
 mod cursor;
 pub(super) mod damage;

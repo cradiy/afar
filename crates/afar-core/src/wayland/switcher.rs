@@ -807,6 +807,7 @@ impl WaylandServer {
             blur: blur_programs,
             output: geometry.output,
             revision: view.revision,
+            target: geometry.target,
         };
         let scale = geometry.scale;
         let shade = |color| overlay::color(color, view.opacity);
@@ -1164,6 +1165,23 @@ impl WaylandServer {
         }
         let corner = bounds.loc + ((bounds.size - fitted) / 2).to_point();
         let dst_bounds = Rectangle::new(corner, fitted);
+        if self.state.window_blocked_for(window, overlay.target) {
+            if let Some(clipped) = dst_bounds.intersection(content_shape.rect.to_i32_round()) {
+                let mut blocked = content_shape;
+                blocked.rect = clipped.to_f64();
+                blocked.radius = blocked.radius.min(
+                    (blocked.rect.size.w / blocked.scale.x)
+                        .min(blocked.rect.size.h / blocked.scale.y)
+                        / 2.,
+                );
+                elements.push(overlay.fill(
+                    &window.block_out_id,
+                    blocked,
+                    overlay::color([0.0, 0.0, 0.0, 1.0], opacity),
+                ));
+            }
+            return Ok(());
+        }
         let offset = Point::<f64, Logical>::from((
             -f64::from(geometry.loc.x),
             -f64::from(geometry.loc.y) + f64::from(window.titlebar_height()),
