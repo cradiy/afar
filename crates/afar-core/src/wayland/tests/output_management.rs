@@ -20,10 +20,14 @@ struct Events {
 #[derive(Default)]
 struct HeadEvents {
     name: String,
+    make: Option<String>,
+    model: Option<String>,
+    serial_number: Option<String>,
     enabled: bool,
     scale: f64,
     position: (i32, i32),
     mode: Option<mode::ZwlrOutputModeV1>,
+    adaptive_sync: Option<head::AdaptiveSyncState>,
     finished: bool,
 }
 type HeadLog = Arc<Mutex<HeadEvents>>;
@@ -45,8 +49,8 @@ impl Dispatch<wl_registry::WlRegistry, Log> for Probe {
         } = event
             && interface == "zwlr_output_manager_v1"
         {
-            assert_eq!(version, 1);
-            let manager: manager::ZwlrOutputManagerV1 = registry.bind(name, 1, qh, log.clone());
+            assert_eq!(version, 4);
+            let manager: manager::ZwlrOutputManagerV1 = registry.bind(name, 4, qh, log.clone());
             log.lock().unwrap().manager = Some(manager.downgrade());
         }
     }
@@ -97,18 +101,21 @@ impl Dispatch<head::ZwlrOutputHeadV1, HeadLog> for Probe {
         assert!(!log.finished);
         match event {
             head::Event::Name { name } => log.name = name,
+            head::Event::Make { make } => log.make = Some(make),
+            head::Event::Model { model } => log.model = Some(model),
+            head::Event::SerialNumber { serial_number } => log.serial_number = Some(serial_number),
             head::Event::Enabled { enabled } => log.enabled = enabled != 0,
             head::Event::CurrentMode { mode } => log.mode = Some(mode),
             head::Event::Scale { scale } => log.scale = scale,
             head::Event::Position { x, y } => log.position = (x, y),
+            head::Event::AdaptiveSync { state } => {
+                if let wayland_client::WEnum::Value(state) = state {
+                    log.adaptive_sync = Some(state);
+                }
+            }
             head::Event::Finished => {
                 log.finished = true;
-                object
-                    .backend()
-                    .upgrade()
-                    .unwrap()
-                    .destroy_object(&object.id())
-                    .unwrap();
+                object.release();
             }
             _ => (),
         }
@@ -357,5 +364,134 @@ fn output_removal_cancels_transactions_and_retires_heads_without_losing_subscrip
         .unwrap();
     watcher.client.sync(&mut server);
     assert_eq!(watcher.log.lock().unwrap().done, done);
+    watcher.client.disconnect(&mut server);
+}
+
+#[test]
+fn output_management_v4_advertises_identity_metadata_and_controls_adaptive_sync() {
+    use smithay::output::PhysicalProperties;
+    use std::collections::BTreeMap;
+
+    let mut server = WaylandServer::new().unwrap();
+    server.enable_output_management();
+    server.publish_output(
+        OutputDescription {
+            name: "DP-1".into(),
+            description: "Test VRR Monitor".into(),
+            physical: PhysicalProperties {
+                size: (600, 340).into(),
+                subpixel: smithay::output::Subpixel::Unknown,
+                make: "Acme".into(),
+                model: "ProDisplay".into(),
+                serial_number: "SN-42".into(),
+            },
+            modes: OutputModeSet::Dynamic,
+        },
+        OutputConfiguration {
+            transform: Transform::Normal,
+            size: (1920, 1080).into(),
+            refresh_millihertz: 144_000,
+            scale: 1.,
+            location: (0, 0).into(),
+        },
+    );
+    let identity = server.output_identity().unwrap();
+    let mut watcher = Watcher::new(&mut server);
+
+    // Version 2 metadata and version 4 default disabled adaptive_sync.
+    {
+        let head = watcher.head();
+        let data = head.data::<HeadLog>().unwrap().lock().unwrap();
+        assert_eq!(data.make.as_deref(), Some("Acme"));
+        assert_eq!(data.model.as_deref(), Some("ProDisplay"));
+        assert_eq!(data.serial_number.as_deref(), Some("SN-42"));
+        assert_eq!(data.adaptive_sync, Some(head::AdaptiveSyncState::Disabled));
+    }
+
+    // Requesting adaptive_sync=enabled on a non-VRR connector fails cleanly.
+    let (config, results) = watcher.transaction();
+    watcher
+        .enabled(&config)
+        .set_adaptive_sync(head::AdaptiveSyncState::Enabled);
+    config.apply();
+    watcher.client.sync(&mut server);
+    assert_eq!(*results.lock().unwrap(), ["failed"]);
+    assert_eq!(server.output_vrr_policy(&identity), OutputVrr::Off);
+    config.destroy();
+
+    // Mark connector VRR-capable -> test succeeds without mutating, apply enables VRR.
+    server.set_output_vrr_supported(&identity, true);
+    watcher.client.sync(&mut server);
+
+    let (config, results) = watcher.transaction();
+    watcher
+        .enabled(&config)
+        .set_adaptive_sync(head::AdaptiveSyncState::Enabled);
+    config.test();
+    watcher.client.sync(&mut server);
+    assert_eq!(*results.lock().unwrap(), ["succeeded"]);
+    assert_eq!(server.output_vrr_policy(&identity), OutputVrr::Off);
+    config.destroy();
+
+    let (config, results) = watcher.transaction();
+    watcher
+        .enabled(&config)
+        .set_adaptive_sync(head::AdaptiveSyncState::Enabled);
+    config.apply();
+    watcher.client.sync(&mut server);
+    assert_eq!(*results.lock().unwrap(), ["succeeded"]);
+    assert_eq!(server.output_vrr_policy(&identity), OutputVrr::On);
+    assert_eq!(
+        watcher
+            .head()
+            .data::<HeadLog>()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .adaptive_sync,
+        Some(head::AdaptiveSyncState::Enabled)
+    );
+    config.destroy();
+
+    // KDL config change to vrr=Off clears runtime override and notifies v4 clients.
+    server
+        .configure_outputs(&BTreeMap::from([(
+            "DP-1".into(),
+            ConfiguredOutput {
+                vrr: Some(OutputVrr::Off),
+                ..ConfiguredOutput::default()
+            },
+        )]))
+        .unwrap();
+    watcher.client.sync(&mut server);
+    assert_eq!(server.output_vrr_policy(&identity), OutputVrr::Off);
+    assert_eq!(
+        watcher
+            .head()
+            .data::<HeadLog>()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .adaptive_sync,
+        Some(head::AdaptiveSyncState::Disabled)
+    );
+
+    // Duplicate set_adaptive_sync on the same head disconnects the offending client.
+    let offending = Watcher::new(&mut server);
+    let (config, _) = offending.transaction();
+    let head = offending.enabled(&config);
+    head.set_adaptive_sync(head::AdaptiveSyncState::Enabled);
+    head.set_adaptive_sync(head::AdaptiveSyncState::Disabled);
+    offending.client.connection.flush().unwrap();
+    server.dispatch().unwrap();
+    assert!(offending.client.data.upgrade().is_none());
+
+    // Version 3 head/mode release requests succeed cleanly.
+    let head = watcher.head();
+    if let Some(mode) = head.data::<HeadLog>().unwrap().lock().unwrap().mode.take() {
+        mode.release();
+    }
+    head.release();
+    watcher.client.sync(&mut server);
     watcher.client.disconnect(&mut server);
 }

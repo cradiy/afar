@@ -135,8 +135,9 @@ impl DirectDevice {
         }
     }
 
-    /// Register this output's primary-plane scanout formats with `server` so
-    /// eligible fullscreen surfaces receive a `SCANOUT` DMA-BUF feedback tranche.
+    /// Register this output's primary-plane scanout formats and VRR hardware
+    /// capability with `server` for DMA-BUF `SCANOUT` feedback and
+    /// `zwlr_output_management_v1` v4 `adaptive_sync`.
     pub fn sync_output_scanout_feedback(
         &self,
         id: &KmsOutputId,
@@ -146,6 +147,11 @@ impl DirectDevice {
         if let Some((node, formats)) = self.kms.output_primary_plane_formats(id) {
             server.set_output_scanout_formats(identity, node, formats);
         }
+        let vrr_supported = self
+            .kms
+            .output_vrr_support(id)
+            .is_some_and(|support| !matches!(support, smithay::backend::drm::VrrSupport::NotSupported));
+        server.set_output_vrr_supported(identity, vrr_supported);
     }
 
     pub fn dmabuf_capabilities(&mut self) -> io::Result<crate::wayland::DmabufCapabilities> {

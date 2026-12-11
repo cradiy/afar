@@ -1,6 +1,6 @@
 use super::{
-    ClientState, ObjectId, OutputConfiguration, OutputDescription, OutputScale, Resource, State,
-    WaylandServer,
+    ClientState, ObjectId, OutputConfiguration, OutputDescription, OutputScale, OutputVrr,
+    Resource, State, WaylandServer,
     output_power::OutputPower,
     output_scale::{RuntimeOutputGeometry, Scaling},
 };
@@ -36,15 +36,21 @@ struct Snapshot {
     enabled: bool,
     name: String,
     description: String,
+    make: String,
+    model: String,
+    serial_number: String,
     physical: (i32, i32),
     modes: Vec<Mode>,
     preferred: Option<Mode>,
     configuration: OutputConfiguration,
+    vrr_supported: bool,
+    adaptive_sync: bool,
 }
 impl Snapshot {
     fn read(output: &super::output::SceneOutput) -> Self {
-        let physical = output.output.physical_properties().size;
+        let props = output.output.physical_properties();
         let backend = output.output.downgrade();
+        let effective_vrr = output.runtime_vrr.or(output.config.vrr).unwrap_or_default();
         Self {
             identity: output
                 .management_head
@@ -54,10 +60,15 @@ impl Snapshot {
             enabled: true,
             name: output.output.name(),
             description: output.output.description(),
-            physical: (physical.w, physical.h),
+            make: props.make,
+            model: props.model,
+            serial_number: props.serial_number,
+            physical: (props.size.w, props.size.h),
             modes: output.output.modes(),
             preferred: output.output.preferred_mode(),
             configuration: output.configuration,
+            vrr_supported: output.vrr_supported,
+            adaptive_sync: output.vrr_supported && effective_vrr != OutputVrr::Off,
         }
     }
 }
@@ -86,6 +97,8 @@ pub(super) struct Management {
 struct ParkedOutput {
     head: Snapshot,
     scaling: Scaling,
+    vrr_supported: bool,
+    runtime_vrr: Option<OutputVrr>,
 }
 
 #[derive(Clone, Copy)]
@@ -140,6 +153,7 @@ struct Properties {
     position: Option<(i32, i32)>,
     transform: Option<wl_output::Transform>,
     scale: Option<f64>,
+    adaptive_sync: Option<head::AdaptiveSyncState>,
 }
 enum ModeRequest {
     Advertised(Mode),
@@ -159,19 +173,29 @@ fn destroy<R: Resource>(resource: &R) {
 }
 impl AdvertisedHead {
     fn finish(self) {
-        // Version 1 has no release requests. Keep finished objects inert until
-        // disconnect instead of reusing IDs before the client dispatches finished.
+        // Keep finished objects inert until client release (v3+) or disconnect
+        // instead of reusing IDs before the client dispatches finished.
         for (_, _, mode) in self.modes {
             mode.data::<OutputMode>()
                 .unwrap()
                 .active
                 .store(false, Ordering::Relaxed);
-            mode.finished();
+            if mode.is_alive() {
+                mode.finished();
+            }
         }
-        self.resource.finished();
+        if self.resource.is_alive() {
+            self.resource.finished();
+        }
     }
     fn update(&mut self, current: &Snapshot, previous: Option<&Snapshot>, display: &DisplayHandle) {
+        if !self.resource.is_alive() {
+            return;
+        }
         self.modes.retain(|(value, preferred, resource)| {
+            if !resource.is_alive() {
+                return false;
+            }
             if current.modes.contains(value) && *preferred == (current.preferred == Some(*value)) {
                 true
             } else {
@@ -187,13 +211,14 @@ impl AdvertisedHead {
         let Some(client) = self.resource.client() else {
             return;
         };
+        let mode_version = self.resource.version().min(3);
         for value in &current.modes {
             if self.modes.iter().any(|(mode, _, _)| mode == value) {
                 continue;
             }
             let Ok(resource) = client.create_resource::<mode::ZwlrOutputModeV1, _, State>(
                 display,
-                1,
+                mode_version,
                 OutputMode {
                     identity: self.identity.clone(),
                     value: *value,
@@ -249,6 +274,15 @@ impl AdvertisedHead {
         if previous.is_none_or(|old| old.configuration.scale != current.configuration.scale) {
             self.resource.scale(current.configuration.scale);
         }
+        if self.resource.version() >= 4
+            && previous.is_none_or(|old| old.adaptive_sync != current.adaptive_sync)
+        {
+            self.resource.adaptive_sync(if current.adaptive_sync {
+                head::AdaptiveSyncState::Enabled
+            } else {
+                head::AdaptiveSyncState::Disabled
+            });
+        }
     }
 }
 impl Peer {
@@ -276,9 +310,10 @@ impl Peer {
                 let Some(client) = self.manager.client() else {
                     return;
                 };
+                let head_version = self.manager.version();
                 let Ok(resource) = client.create_resource::<head::ZwlrOutputHeadV1, _, State>(
                     display,
-                    1,
+                    head_version,
                     Head {
                         identity: current.identity.clone(),
                     },
@@ -288,6 +323,17 @@ impl Peer {
                 self.manager.head(&resource);
                 resource.name(current.name.clone());
                 resource.description(current.description.clone());
+                if head_version >= 2 {
+                    if !current.make.is_empty() {
+                        resource.make(current.make.clone());
+                    }
+                    if !current.model.is_empty() {
+                        resource.model(current.model.clone());
+                    }
+                    if !current.serial_number.is_empty() {
+                        resource.serial_number(current.serial_number.clone());
+                    }
+                }
                 if current.physical.0 > 0 && current.physical.1 > 0 {
                     resource.physical_size(current.physical.0, current.physical.1);
                 }
@@ -316,12 +362,13 @@ impl Peer {
 }
 
 impl WaylandServer {
-    /// Standard output-management v1 exposes published heads and manages scale.
+    /// Standard output-management v4 exposes published heads, scale, positioning,
+    /// modes, metadata (`make`/`model`/`serial_number`), and `adaptive_sync`.
     pub fn enable_output_management(&mut self) {
         assert!(self.state.output_management.is_none());
         let display = self.display.handle();
         self.state.output_management = Some(Management {
-            _global: display.create_global::<State, manager::ZwlrOutputManagerV1, _>(1, Manager),
+            _global: display.create_global::<State, manager::ZwlrOutputManagerV1, _>(4, Manager),
             display,
             serial: SERIAL_COUNTER.next_serial().into(),
             current: Vec::new(),
@@ -378,13 +425,20 @@ impl WaylandServer {
         let mut head = Snapshot::read(output);
         head.enabled = false;
         let scaling = output.scaling;
+        let vrr_supported = output.vrr_supported;
+        let runtime_vrr = output.runtime_vrr;
         if let Some(management) = self.state.output_management.as_mut()
             && !management
                 .parked
                 .iter()
                 .any(|parked| &parked.head.backend == target)
         {
-            management.parked.push(ParkedOutput { head, scaling });
+            management.parked.push(ParkedOutput {
+                head,
+                scaling,
+                vrr_supported,
+                runtime_vrr,
+            });
         }
         self.remove_output(target);
         self.confirm_removed_output_lock(target);
@@ -409,11 +463,10 @@ impl WaylandServer {
             OutputPower::new(self.state.output_power.available()),
         );
         let identity = output.downgrade();
-        self.state
-            .outputs
-            .get_mut(&identity)
-            .unwrap()
-            .management_head = Some(parked.head.identity);
+        let inserted = self.state.outputs.get_mut(&identity).unwrap();
+        inserted.management_head = Some(parked.head.identity);
+        inserted.vrr_supported = parked.vrr_supported;
+        inserted.runtime_vrr = parked.runtime_vrr;
         if headless {
             self.restore_headless_output(&output);
         }
@@ -654,11 +707,14 @@ impl Dispatch2<head::ZwlrOutputHeadV1, State> for Head {
         _: &mut State,
         _: &Client,
         _: &head::ZwlrOutputHeadV1,
-        _: head::Request,
+        request: head::Request,
         _: &DisplayHandle,
         _: &mut DataInit<'_, State>,
     ) {
-        unreachable!("head v1 has no requests")
+        match request {
+            head::Request::Release => {}
+            _ => unreachable!(),
+        }
     }
 }
 impl Dispatch2<mode::ZwlrOutputModeV1, State> for OutputMode {
@@ -667,11 +723,14 @@ impl Dispatch2<mode::ZwlrOutputModeV1, State> for OutputMode {
         _: &mut State,
         _: &Client,
         _: &mode::ZwlrOutputModeV1,
-        _: mode::Request,
+        request: mode::Request,
         _: &DisplayHandle,
         _: &mut DataInit<'_, State>,
     ) {
-        unreachable!("mode v1 has no requests")
+        match request {
+            mode::Request::Release => {}
+            _ => unreachable!(),
+        }
     }
 }
 impl Dispatch2<config::ZwlrOutputConfigurationV1, State> for Configuration {
@@ -901,11 +960,36 @@ impl Dispatch2<config::ZwlrOutputConfigurationV1, State> for Configuration {
                         resource.failed();
                         return;
                     }
-                    if scale.is_some() || configuration != output.configuration {
+                    let vrr_override = match properties.adaptive_sync {
+                        Some(head::AdaptiveSyncState::Enabled) => {
+                            if !output.vrr_supported || !desktop_active {
+                                resource.failed();
+                                return;
+                            }
+                            Some(OutputVrr::On)
+                        }
+                        Some(head::AdaptiveSyncState::Disabled) => {
+                            if output.adaptive_sync && !desktop_active {
+                                resource.failed();
+                                return;
+                            }
+                            Some(OutputVrr::Off)
+                        }
+                        Some(_) => {
+                            resource.failed();
+                            return;
+                        }
+                        None => None,
+                    };
+                    if scale.is_some()
+                        || vrr_override.is_some()
+                        || configuration != output.configuration
+                    {
                         changes.push(RuntimeOutputGeometry {
                             output: output.backend.clone(),
                             configuration,
                             scale_override: scale,
+                            vrr_override,
                         });
                     }
                 }
@@ -971,6 +1055,7 @@ impl Dispatch2<head_config::ZwlrOutputConfigurationHeadV1, State> for Configurat
             head_config::Request::SetPosition { .. } => properties.position.is_some(),
             head_config::Request::SetTransform { .. } => properties.transform.is_some(),
             head_config::Request::SetScale { .. } => properties.scale.is_some(),
+            head_config::Request::SetAdaptiveSync { .. } => properties.adaptive_sync.is_some(),
             _ => unreachable!(),
         };
         if already_set {
@@ -1021,6 +1106,16 @@ impl Dispatch2<head_config::ZwlrOutputConfigurationHeadV1, State> for Configurat
                     return;
                 }
                 properties.scale = Some(scale);
+            }
+            head_config::Request::SetAdaptiveSync { state } => {
+                let WEnum::Value(state) = state else {
+                    resource.post_error(
+                        head_config::Error::InvalidAdaptiveSyncState,
+                        "invalid adaptive sync state",
+                    );
+                    return;
+                };
+                properties.adaptive_sync = Some(state);
             }
             _ => unreachable!(),
         }

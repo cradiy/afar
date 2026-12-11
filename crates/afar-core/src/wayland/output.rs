@@ -153,6 +153,8 @@ pub(super) struct SceneOutput {
     pub(super) dynamic_mode: bool,
     pub(super) scaling: super::output_scale::Scaling,
     pub(super) config: super::output_scale::OutputConfigState,
+    pub(super) vrr_supported: bool,
+    pub(super) runtime_vrr: Option<super::OutputVrr>,
     pub(super) power: super::output_power::OutputPower,
     pub(super) scanout: Option<super::dmabuf::OutputScanout>,
     pub(super) work_area: Rectangle<i32, Logical>,
@@ -372,6 +374,8 @@ impl WaylandServer {
             dynamic_mode,
             scaling,
             config: Default::default(),
+            vrr_supported: false,
+            runtime_vrr: None,
             power,
             scanout: None,
             work_area: Rectangle::new(
@@ -445,6 +449,12 @@ impl WaylandServer {
         let inserted = self.state.outputs.get_mut(&identity).unwrap();
         inserted.layout_id = previous.layout_id;
         inserted.config = previous_config;
+        inserted.vrr_supported = same_name && previous.vrr_supported;
+        inserted.runtime_vrr = if same_name {
+            previous.runtime_vrr
+        } else {
+            None
+        };
         inserted.scanout = if same_name { previous.scanout } else { None };
         for surface in &mut self.state.layers.surfaces {
             if surface.output.as_ref() == Some(&retired) {

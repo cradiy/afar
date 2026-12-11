@@ -216,12 +216,13 @@ impl WaylandServer {
         }
     }
 
-    /// Configured variable refresh rate policy for `identity`.
+    /// Effective variable refresh rate policy for `identity` (runtime
+    /// `zwlr_output_management_v1` override takes precedence over KDL config).
     pub fn output_vrr_policy(&self, identity: &WeakOutput) -> OutputVrr {
         self.state
             .outputs
             .get(identity)
-            .and_then(|output| output.config.vrr)
+            .and_then(|output| output.runtime_vrr.or(output.config.vrr))
             .unwrap_or_default()
     }
 

@@ -79,6 +79,7 @@ pub(super) struct RuntimeOutputGeometry {
     pub output: WeakOutput,
     pub configuration: OutputConfiguration,
     pub scale_override: Option<OutputScale>,
+    pub vrr_override: Option<OutputVrr>,
 }
 
 /// A scale representable by the fractional-scale protocol, in 1/120 units.
@@ -256,6 +257,7 @@ impl WaylandServer {
                 }
                 if configured.vrr != output.config.vrr {
                     output.config.vrr = configured.vrr;
+                    output.runtime_vrr = None;
                     presentation_policy_changed = true;
                 }
                 if configured.allow_tearing != output.config.allow_tearing {
@@ -275,8 +277,27 @@ impl WaylandServer {
         }
         if changed {
             self.state.refresh_output_configuration();
+        } else if presentation_policy_changed {
+            self.state.refresh_output_management();
         }
         Ok(changed || position_changed || presentation_policy_changed)
+    }
+
+    /// Report whether `identity`'s hardware connector supports variable refresh
+    /// rate so `zwlr_output_management_v1` v4 can validate `adaptive_sync`
+    /// requests accurately.
+    pub fn set_output_vrr_supported(&mut self, identity: &WeakOutput, supported: bool) {
+        let Some(output) = self.state.outputs.get_mut(identity) else {
+            return;
+        };
+        if output.vrr_supported == supported {
+            return;
+        }
+        output.vrr_supported = supported;
+        if !supported {
+            output.runtime_vrr = None;
+        }
+        self.state.refresh_output_management();
     }
 
     pub fn has_pending_configured_output_modes(&self) -> bool {
@@ -340,6 +361,7 @@ impl State {
                 ..output.configuration
             },
             scale_override: Some(scale),
+            vrr_override: None,
         }]) {
             self.refresh_output_configuration();
         }
@@ -352,6 +374,7 @@ impl State {
         geometry: &[RuntimeOutputGeometry],
     ) -> bool {
         let mut changed = false;
+        let mut vrr_changed = false;
         for change in geometry {
             if let Some(scale) = change.scale_override {
                 self.outputs
@@ -360,9 +383,19 @@ impl State {
                     .scaling
                     .runtime = Some(scale);
             }
+            if let Some(vrr) = change.vrr_override {
+                let output = self.outputs.get_mut(&change.output).unwrap();
+                if output.runtime_vrr != Some(vrr) {
+                    output.runtime_vrr = Some(vrr);
+                    vrr_changed = true;
+                }
+            }
             changed |= self.stage_output_configuration(&change.output, change.configuration);
         }
-        changed
+        if vrr_changed {
+            self.output_update = true;
+        }
+        changed || vrr_changed
     }
 }
 
