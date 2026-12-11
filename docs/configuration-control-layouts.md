@@ -76,6 +76,11 @@ pointer/touchpad behavior, window appearance, and switcher settings. The KDL
 validator accepts these top-level sections:
 
 - **Repeatable entries**:
+  - `include "<PATH>" [optional=#true]`: Modular configuration inclusion.
+    Relative paths resolve from the including file's directory; nested includes
+    are bounded (depth 16, 64 files) with cycle detection and exact file/line
+    error reporting. Included files (including missing `optional=#true` targets)
+    are automatically watched for atomic hot reload.
   - `output "<NAME>" { mode "<W>x<H>[@<Hz>]"; position x=<i32> y=<i32>; transform "<name>"; scale <f64>; vrr #false|#true|"on-demand"; allow-tearing #true|#false; }`:
     Per-output display configuration (any unique subset of `mode`, `position`,
     `transform`, `scale`, `vrr`, and `allow-tearing`, with at least one setting;

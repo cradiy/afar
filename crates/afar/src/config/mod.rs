@@ -38,6 +38,8 @@ pub(crate) struct Startup {
 
 pub const DEFAULT: &str = include_str!("default.kdl");
 const MAX_FILE_SIZE: u64 = 1024 * 1024;
+const MAX_INCLUDE_DEPTH: usize = 16;
+const MAX_INCLUDED_FILES: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OutputTarget {
@@ -501,10 +503,19 @@ impl Settings {
     }
 
     pub fn parse(path: &Path, source: &str) -> Result<Self, Error> {
+        Self::parse_with_watched(path, source).0
+    }
+
+    pub(super) fn parse_with_watched(path: &Path, source: &str) -> (Result<Self, Error>, Vec<PathBuf>) {
         let mut settings = Self::defaults();
-        settings.apply(path, source)?;
-        settings.source = source.into();
-        Ok(settings)
+        let mut ctx = IncludeContext::new(path);
+        let result = settings.apply_file(path, source, &mut ctx).map(|()| {
+            settings.startup = ctx.startup.into();
+            settings.outputs = ctx.outputs;
+            settings.source = source.into();
+            settings
+        });
+        (result, ctx.watched)
     }
 
     pub fn effective_portal_appearance(&self) -> EffectivePortalAppearance {
@@ -559,7 +570,12 @@ impl Settings {
             .collect()
     }
 
-    fn apply(&mut self, path: &Path, source: &str) -> Result<(), Error> {
+    fn apply_file(
+        &mut self,
+        path: &Path,
+        source: &str,
+        ctx: &mut IncludeContext,
+    ) -> Result<(), Error> {
         let document = source.parse::<KdlDocument>().map_err(|err| {
             let diagnostic = &err.diagnostics[0];
             error(
@@ -570,10 +586,56 @@ impl Settings {
             )
         })?;
         let reader = Reader { path, source };
-        let mut startup = Vec::new();
-        let mut outputs = BTreeMap::new();
+        let mut file_outputs = HashSet::new();
         let mut sections = HashSet::new();
         for node in document.nodes() {
+            if node.name().value() == "include" {
+                reader.shape(node, 1, &["optional"], false)?;
+                let raw = node
+                    .get(0)
+                    .and_then(KdlValue::as_string)
+                    .filter(|text| !text.is_empty() && !text.contains('\0'))
+                    .ok_or_else(|| {
+                        reader.error(
+                            node,
+                            "include path must be a nonempty string without NUL",
+                        )
+                    })?;
+                let optional = match node.get("optional") {
+                    None => false,
+                    Some(_) => reader.property_bool(node, "optional")?,
+                };
+                if ctx.stack.len() > MAX_INCLUDE_DEPTH {
+                    return reader.fail(node, "include nesting depth exceeds maximum of 16");
+                }
+                if ctx.included_count >= MAX_INCLUDED_FILES {
+                    return reader.fail(node, "included file count exceeds maximum of 64");
+                }
+                let target = resolve_include_path(path, raw);
+                ctx.record_watch(&target);
+                if ctx.is_active(&target) {
+                    return reader.fail(
+                        node,
+                        format!("cyclic include detected: {}", target.display()),
+                    );
+                }
+                let included_source = match read_regular_file(&target) {
+                    Ok(text) => text,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound && optional => continue,
+                    Err(err) => {
+                        return reader.fail(
+                            node,
+                            format!("cannot read include {}: {err}", target.display()),
+                        );
+                    }
+                };
+                ctx.included_count += 1;
+                ctx.push(&target);
+                let result = self.apply_file(&target, &included_source, ctx);
+                ctx.pop();
+                result?;
+                continue;
+            }
             if node.name().value() == "output" {
                 reader.shape(node, 1, &[], true)?;
                 let name = node
@@ -584,13 +646,14 @@ impl Settings {
                         reader.error(node, "expected a nonempty output name without NUL")
                     })?;
                 let configured = reader.output(node)?;
-                if outputs.insert(name.to_owned(), configured).is_some() {
+                if !file_outputs.insert(name.to_owned()) {
                     return reader.fail(node, "duplicate output name");
                 }
+                ctx.outputs.insert(name.to_owned(), configured);
                 continue;
             }
             if node.name().value() == "spawn-at-startup" {
-                startup.push(reader.spawn(node)?);
+                ctx.startup.push(reader.spawn(node)?);
                 continue;
             }
             if !sections.insert(node.name().value()) {
@@ -603,7 +666,7 @@ impl Settings {
             reader.shape(node, 0, &[], true)?;
             let children = reader.children(node)?;
             match node.name().value() {
-                "output-defaults" => self.output_defaults = reader.output_defaults(node)?,
+                "output-defaults" => reader.merge_output_defaults(node, &mut self.output_defaults)?,
                 "window-rules" => {
                     for rule in children.nodes() {
                         if rule.name().value() != "rule" {
@@ -972,8 +1035,6 @@ impl Settings {
                 _ => return reader.fail(node, "unknown configuration section"),
             }
         }
-        self.startup = startup.into();
-        self.outputs = outputs;
         Ok(())
     }
 
@@ -1153,13 +1214,16 @@ impl Reader<'_> {
         Ok(configured)
     }
 
-    fn output_defaults(&self, node: &KdlNode) -> Result<OutputDefaults, Error> {
+    fn merge_output_defaults(
+        &self,
+        node: &KdlNode,
+        defaults: &mut OutputDefaults,
+    ) -> Result<(), Error> {
         let children = self.children(node)?;
         if children.nodes().is_empty() {
             return self.fail(node, "output-defaults requires at least one setting");
         }
         self.unique(children)?;
-        let mut defaults = OutputDefaults::default();
         for child in children.nodes() {
             match child.name().value() {
                 "scale" => defaults.scale = Some(self.output_scale(child)?),
@@ -1174,7 +1238,7 @@ impl Reader<'_> {
                 }
             }
         }
-        Ok(defaults)
+        Ok(())
     }
 
     fn output_vrr(&self, node: &KdlNode) -> Result<OutputVrr, Error> {
@@ -2078,35 +2142,128 @@ impl FileSelection {
     }
     pub fn load_required(&self) -> Result<Settings, Error> {
         self.load_file(true)
+            .0
             .map(|settings| settings.expect("successful required load has settings"))
     }
+    pub(super) fn load_required_with_watched(&self) -> (Result<Settings, Error>, Vec<PathBuf>) {
+        let (result, watched) = self.load_file(true);
+        (
+            result.map(|settings| settings.expect("successful required load has settings")),
+            watched,
+        )
+    }
     pub fn load(&self) -> Result<Option<Settings>, Error> {
+        self.load_file(self.explicit).0
+    }
+    pub(super) fn load_with_watched(&self) -> (Result<Option<Settings>, Error>, Vec<PathBuf>) {
         self.load_file(self.explicit)
     }
     pub(super) fn read_source(&self) -> io::Result<String> {
-        use rustix::fs::{Mode, OFlags, open};
-
-        // A FIFO replacement must not block before its file type can be checked.
-        let file = File::from(open(
-            &self.path,
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
-            Mode::empty(),
-        )?);
-        if !file.metadata()?.is_file() {
-            return Err(io::Error::other("configuration must be a regular file"));
-        }
-        let mut contents = String::new();
-        file.take(MAX_FILE_SIZE + 1).read_to_string(&mut contents)?;
-        if contents.len() as u64 > MAX_FILE_SIZE {
-            return Err(io::Error::other("configuration exceeds 1 MiB"));
-        }
-        Ok(contents)
+        read_regular_file(&self.path)
     }
-    fn load_file(&self, required: bool) -> Result<Option<Settings>, Error> {
+    fn load_file(&self, required: bool) -> (Result<Option<Settings>, Error>, Vec<PathBuf>) {
         match self.read_source() {
-            Ok(source) => Settings::parse(&self.path, &source).map(Some),
-            Err(err) if err.kind() == io::ErrorKind::NotFound && !required => Ok(None),
-            Err(err) => Err(error(&self.path, "", 0, err.to_string())),
+            Ok(source) => {
+                let (result, watched) = Settings::parse_with_watched(&self.path, &source);
+                (result.map(Some), watched)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound && !required => (Ok(None), Vec::new()),
+            Err(err) => (Err(error(&self.path, "", 0, err.to_string())), Vec::new()),
         }
     }
+}
+
+struct IncludeContext {
+    stack: Vec<(PathBuf, Option<PathBuf>)>,
+    watched: Vec<PathBuf>,
+    included_count: usize,
+    startup: Vec<std::sync::Arc<[String]>>,
+    outputs: BTreeMap<String, ConfiguredOutput>,
+}
+
+impl IncludeContext {
+    fn new(root: &Path) -> Self {
+        let cleaned = clean_path(root);
+        let canonical = std::fs::canonicalize(&cleaned).ok();
+        Self {
+            stack: vec![(cleaned, canonical)],
+            watched: Vec::new(),
+            included_count: 0,
+            startup: Vec::new(),
+            outputs: BTreeMap::new(),
+        }
+    }
+
+    fn record_watch(&mut self, path: &Path) {
+        if !self.watched.iter().any(|existing| existing == path) {
+            self.watched.push(path.to_path_buf());
+        }
+    }
+
+    fn is_active(&self, path: &Path) -> bool {
+        let canonical = std::fs::canonicalize(path).ok();
+        self.stack.iter().any(|(lex, canon)| {
+            lex == path || (canonical.is_some() && canon.as_ref() == canonical.as_ref())
+        })
+    }
+
+    fn push(&mut self, path: &Path) {
+        let canonical = std::fs::canonicalize(path).ok();
+        self.stack.push((path.to_path_buf(), canonical));
+    }
+
+    fn pop(&mut self) {
+        self.stack.pop();
+    }
+}
+
+fn resolve_include_path(base_file: &Path, raw: &str) -> PathBuf {
+    let candidate = Path::new(raw);
+    if candidate.is_absolute() {
+        clean_path(candidate)
+    } else {
+        let parent = base_file.parent().unwrap_or_else(|| Path::new("."));
+        clean_path(&parent.join(candidate))
+    }
+}
+
+fn clean_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir) => {}
+                _ => out.push(component.as_os_str()),
+            },
+            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {
+                out.push(component.as_os_str());
+            }
+        }
+    }
+    out
+}
+
+fn read_regular_file(path: &Path) -> io::Result<String> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    // A FIFO replacement must not block before its file type can be checked.
+    let file = File::from(open(
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?);
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("configuration must be a regular file"));
+    }
+    let mut contents = String::new();
+    file.take(MAX_FILE_SIZE + 1).read_to_string(&mut contents)?;
+    if contents.len() as u64 > MAX_FILE_SIZE {
+        return Err(io::Error::other("configuration exceeds 1 MiB"));
+    }
+    Ok(contents)
 }

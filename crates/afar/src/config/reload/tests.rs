@@ -405,3 +405,44 @@ fn superseded_control_work_releases_capacity_and_cannot_overwrite_a_newer_watche
     assert_eq!(state.accepted, [2, 4, 4]);
     drop(writer);
 }
+
+#[test]
+fn included_files_and_optional_overrides_trigger_atomic_hot_reload() {
+    let directory = tempfile::tempdir().unwrap();
+    let sub = directory.path().join("conf.d");
+    fs::create_dir(&sub).unwrap();
+    let included = sub.join("steps.kdl");
+    let optional = directory.path().join("local.kdl");
+    let root = directory.path().join("config.kdl");
+
+    fs::write(&included, configuration(3)).unwrap();
+    fs::write(
+        &root,
+        r#"
+        include "conf.d/steps.kdl"
+        include "local.kdl" optional=#true
+        "#,
+    )
+    .unwrap();
+
+    let (mut loop_, _source, mut state) = install(root, true);
+    until(&mut loop_, &mut state, |state| state.active.steps.fine == 3);
+
+    // Editing an included file in a subdirectory triggers hot reload automatically.
+    fs::write(&included, configuration(6)).unwrap();
+    until(&mut loop_, &mut state, |state| state.active.steps.fine == 6);
+
+    // An invalid edit in the included file keeps the last valid configuration intact.
+    let errors_before = state.errors;
+    fs::write(&included, "pointer { edge-threshold -1; }").unwrap();
+    until(&mut loop_, &mut state, |state| state.errors > errors_before);
+    assert_eq!(state.active.steps.fine, 6);
+
+    // Fixing the included file recovers cleanly.
+    fs::write(&included, configuration(8)).unwrap();
+    until(&mut loop_, &mut state, |state| state.active.steps.fine == 8);
+
+    // Creating a previously missing `optional=#true` file triggers reload and overrides cleanly.
+    fs::write(&optional, configuration(11)).unwrap();
+    until(&mut loop_, &mut state, |state| state.active.steps.fine == 11);
+}

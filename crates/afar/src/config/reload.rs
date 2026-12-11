@@ -1,10 +1,10 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ffi::OsString,
     io,
     mem::MaybeUninit,
     os::{fd::OwnedFd, unix::ffi::OsStrExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
     thread::{self, JoinHandle},
 };
@@ -34,11 +34,11 @@ enum Work {
 
 type RuntimeDocument = (Settings, Vec<(String, f64)>);
 enum Prepared {
-    Reload(u64, Preparation),
-    ControlReload(u64, Result<Settings, Error>),
+    Reload(u64, Preparation, Vec<PathBuf>),
+    ControlReload(u64, Result<Settings, Error>, Vec<PathBuf>),
     Retired(u64),
     Checked(u64, Result<(), Error>),
-    Apply(u64, Result<Settings, Error>, bool),
+    Apply(u64, Result<Settings, Error>, Vec<PathBuf>, bool),
     Saved(u64, Result<Option<Settings>, Error>),
     Verified(u64, Preparation),
     Read(u64, Result<String, Error>),
@@ -66,22 +66,28 @@ struct Request {
 
 struct DirectoryWatch {
     source: Generic<OwnedFd>,
-    descriptor: i32,
-    directory: PathBuf,
-    name: OsString,
+    watches: HashMap<i32, HashSet<OsString>>,
+    by_directory: HashMap<PathBuf, i32>,
 }
 
 impl DirectoryWatch {
     fn open(selection: &FileSelection) -> io::Result<Option<Self>> {
         let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
-        let (directory, name) = watch_target(selection)?;
+        let (directory, name) = watch_target_for(&selection.path)?;
         match add_watch(&fd, &directory) {
-            Ok(descriptor) => Ok(Some(Self {
-                source: Generic::new(fd, Interest::READ, Mode::Level),
-                descriptor,
-                directory,
-                name,
-            })),
+            Ok(descriptor) => {
+                let mut names = HashSet::new();
+                names.insert(name);
+                let mut watches = HashMap::new();
+                watches.insert(descriptor, names);
+                let mut by_directory = HashMap::new();
+                by_directory.insert(directory, descriptor);
+                Ok(Some(Self {
+                    source: Generic::new(fd, Interest::READ, Mode::Level),
+                    watches,
+                    by_directory,
+                }))
+            }
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                 log::warn!(
                     "Cannot watch configuration directory {}: {error}; explicit reload remains available",
@@ -91,6 +97,107 @@ impl DirectoryWatch {
             }
             Err(error) => Err(error),
         }
+    }
+
+    fn sync(
+        &mut self,
+        root: &Path,
+        extra: &[PathBuf],
+        force_rearm: bool,
+        invalidated: &HashSet<i32>,
+    ) -> io::Result<()> {
+        let mut desired: BTreeMap<PathBuf, (HashSet<OsString>, bool)> = BTreeMap::new();
+        let (root_dir, root_name) = watch_target_for(root)?;
+        desired
+            .entry(root_dir)
+            .or_insert_with(|| (HashSet::new(), true))
+            .0
+            .insert(root_name);
+        for path in extra {
+            match watch_target_for(path) {
+                Ok((dir, name)) => {
+                    desired
+                        .entry(dir)
+                        .or_insert_with(|| (HashSet::new(), false))
+                        .0
+                        .insert(name);
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Cannot resolve watch target for included configuration {}: {error}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        let fd = self.source.get_ref();
+        let stale: Vec<(PathBuf, i32)> = self
+            .by_directory
+            .iter()
+            .filter(|(dir, _)| !desired.contains_key(*dir))
+            .map(|(dir, &wd)| (dir.clone(), wd))
+            .collect();
+        for (dir, wd) in stale {
+            self.by_directory.remove(&dir);
+            self.watches.remove(&wd);
+            if !invalidated.contains(&wd) {
+                let _ = inotify::remove_watch(fd, wd);
+            }
+        }
+        for (dir, (names, is_root)) in desired {
+            if let Some(&wd) = self.by_directory.get(&dir) {
+                if force_rearm || invalidated.contains(&wd) {
+                    self.watches.remove(&wd);
+                    self.by_directory.remove(&dir);
+                    if !invalidated.contains(&wd) {
+                        let _ = inotify::remove_watch(fd, wd);
+                    }
+                    match add_watch(fd, &dir) {
+                        Ok(next_wd) => {
+                            self.by_directory.insert(dir, next_wd);
+                            self.watches.insert(next_wd, names);
+                        }
+                        Err(error)
+                            if !is_root && error.kind() == io::ErrorKind::PermissionDenied =>
+                        {
+                            log::warn!(
+                                "Cannot watch included configuration directory {}: {error}",
+                                dir.display()
+                            );
+                        }
+                        Err(error) => return Err(error),
+                    }
+                } else if let Some(entry) = self.watches.get_mut(&wd) {
+                    *entry = names;
+                }
+            } else {
+                match add_watch(fd, &dir) {
+                    Ok(wd) => {
+                        self.by_directory.insert(dir, wd);
+                        self.watches.insert(wd, names);
+                    }
+                    Err(error) if !is_root && error.kind() == io::ErrorKind::PermissionDenied => {
+                        log::warn!(
+                            "Cannot watch included configuration directory {}: {error}",
+                            dir.display()
+                        );
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn suspend_all(&mut self) -> io::Result<()> {
+        let fd = self.source.get_ref();
+        let wds: Vec<i32> = self.watches.keys().copied().collect();
+        self.watches.clear();
+        self.by_directory.clear();
+        for wd in wds {
+            inotify::remove_watch(fd, wd)?;
+        }
+        Ok(())
     }
 }
 
@@ -104,6 +211,7 @@ pub(crate) struct ReloadSource {
     reads: HashMap<u64, (Responder, u64)>,
     suspended: Option<u64>,
     reloading: HashSet<u64>,
+    included_paths: Vec<PathBuf>,
     request: Arc<(Mutex<Request>, Condvar)>,
     worker: Option<JoinHandle<()>>,
     selection: FileSelection,
@@ -152,21 +260,25 @@ impl ReloadSource {
                         job
                     };
                     let result = match job {
-                        Work::Watch(generation) => Prepared::Reload(generation, file.load()),
+                        Work::Watch(generation) => {
+                            let (settings, watched) = file.load_with_watched();
+                            Prepared::Reload(generation, settings, watched)
+                        }
                         Work::Reload(generation) => {
                             let current = work.0.lock().unwrap().generation;
                             if current != generation {
                                 Prepared::Retired(generation)
                             } else {
-                                Prepared::ControlReload(generation, file.load_required())
+                                let (settings, watched) = file.load_required_with_watched();
+                                Prepared::ControlReload(generation, settings, watched)
                             }
                         }
                         Work::Check(id) => Prepared::Checked(id, file.check()),
-                        Work::Apply(generation, source, persist) => Prepared::Apply(
-                            generation,
-                            Settings::parse(&file.path, &source),
-                            persist,
-                        ),
+                        Work::Apply(generation, source, persist) => {
+                            let (settings, watched) =
+                                Settings::parse_with_watched(&file.path, &source);
+                            Prepared::Apply(generation, settings, watched, persist)
+                        }
                         Work::Save(generation, settings) => {
                             let result = if work.0.lock().unwrap().generation != generation {
                                 Ok(None)
@@ -211,6 +323,7 @@ impl ReloadSource {
             reads: HashMap::new(),
             suspended: None,
             reloading: HashSet::new(),
+            included_paths: Vec::new(),
             request,
             worker: Some(worker),
             selection,
@@ -370,23 +483,30 @@ impl ReloadSource {
         Ok(())
     }
 
-    fn rearm(&mut self, changed_watch: bool, invalidated: bool) -> io::Result<()> {
-        let (directory, name) = watch_target(&self.selection)?;
+    fn rearm(&mut self, force_rearm: bool, invalidated: &HashSet<i32>) -> io::Result<()> {
         let watcher = self.watcher.as_mut().expect("active configuration watch");
-        if directory != watcher.directory || changed_watch {
-            if !invalidated {
-                inotify::remove_watch(watcher.source.get_ref(), watcher.descriptor)?;
-            }
-            watcher.descriptor = add_watch(watcher.source.get_ref(), &directory)?;
-            watcher.directory = directory;
+        watcher.sync(
+            &self.selection.path,
+            &self.included_paths,
+            force_rearm,
+            invalidated,
+        )
+    }
+
+    fn update_included_paths(&mut self, watched: Vec<PathBuf>) -> io::Result<()> {
+        if self.included_paths == watched {
+            return Ok(());
         }
-        watcher.name = name;
+        self.included_paths = watched;
+        if self.watching && self.suspended.is_none() && self.watcher.is_some() {
+            self.rearm(false, &HashSet::new())?;
+        }
         Ok(())
     }
 }
 
-fn watch_target(selection: &FileSelection) -> io::Result<(PathBuf, OsString)> {
-    let mut target = selection.path.clone();
+fn watch_target_for(path: &Path) -> io::Result<(PathBuf, OsString)> {
+    let mut target = path.to_path_buf();
     loop {
         let parent = target
             .parent()
@@ -436,14 +556,12 @@ impl EventSource for ReloadSource {
         F: FnMut(Event, &mut Self::Metadata) -> io::Result<()>,
     {
         let mut changed = false;
-        let mut invalidated = false;
+        let mut invalidated = HashSet::new();
         let mut changed_watch = false;
         let mut watch_error = None;
         if self.watching
             && let Some(watcher) = &self.watcher
         {
-            let name = &watcher.name;
-            let watch = watcher.descriptor;
             // Observe queued file changes before admitting a ready worker result,
             // regardless of which of the source's descriptors woke this turn.
             {
@@ -463,20 +581,26 @@ impl EventSource for ReloadSource {
                     {
                         changed = true;
                     }
-                    if event.wd() == watch && self.suspended.is_none() {
+                    if self.suspended.is_none()
+                        && let Some(entry) = watcher.watches.get(&event.wd())
+                    {
                         if event.events().intersects(
                             ReadFlags::DELETE_SELF | ReadFlags::MOVE_SELF | ReadFlags::IGNORED,
                         ) {
                             changed = true;
                             changed_watch = true;
-                            invalidated |= event
+                            if event
                                 .events()
-                                .intersects(ReadFlags::DELETE_SELF | ReadFlags::IGNORED);
+                                .intersects(ReadFlags::DELETE_SELF | ReadFlags::IGNORED)
+                            {
+                                invalidated.insert(event.wd());
+                            }
                         }
-                        if event
-                            .file_name()
-                            .is_some_and(|entry| entry.to_bytes() == name.as_bytes())
-                        {
+                        if event.file_name().is_some_and(|file_name| {
+                            entry
+                                .iter()
+                                .any(|name| file_name.to_bytes() == name.as_bytes())
+                        }) {
                             // A new file is not a completed save until CLOSE_WRITE.
                             // A new ancestor directory must rearm the watch now.
                             changed |= !event.events().contains(ReadFlags::CREATE)
@@ -493,7 +617,7 @@ impl EventSource for ReloadSource {
         if changed {
             let generation = self.reload();
             callback(Event::Requested(generation), &mut None)?;
-            if let Err(error) = self.rearm(changed_watch, invalidated) {
+            if let Err(error) = self.rearm(changed_watch, &invalidated) {
                 watch_error = Some(error);
             }
         }
@@ -512,8 +636,13 @@ impl EventSource for ReloadSource {
         let mut closed = false;
         for event in ready {
             match event {
-                channel::Event::Msg(Prepared::Reload(generation, settings)) => {
+                channel::Event::Msg(Prepared::Reload(generation, settings, watched)) => {
                     if generation == self.generation {
+                        if let Err(error) = self.update_included_paths(watched) {
+                            self.watching = false;
+                            callback(Event::WatchFailed(error), &mut None)?;
+                            action = PostAction::Reregister;
+                        }
                         self.preparing = false;
                         callback(
                             Event::Prepared {
@@ -525,10 +654,17 @@ impl EventSource for ReloadSource {
                         )?;
                     }
                 }
-                channel::Event::Msg(Prepared::ControlReload(generation, settings)) => {
+                channel::Event::Msg(Prepared::ControlReload(generation, settings, watched)) => {
+                    if generation == self.generation
+                        && let Err(error) = self.update_included_paths(watched)
+                    {
+                        self.watching = false;
+                        callback(Event::WatchFailed(error), &mut None)?;
+                        action = PostAction::Reregister;
+                    }
                     self.complete(generation, settings.map(Some), &mut callback)?;
                 }
-                channel::Event::Msg(Prepared::Apply(generation, settings, persist)) => {
+                channel::Event::Msg(Prepared::Apply(generation, settings, watched, persist)) => {
                     if generation != self.generation {
                         assert!(self.reloading.remove(&generation));
                         continue;
@@ -549,15 +685,13 @@ impl EventSource for ReloadSource {
                                     &mut callback,
                                 )?;
                             } else {
-                                let detach = match self.watcher.as_ref().filter(|_| self.watching) {
-                                    Some(watcher) => inotify::remove_watch(
-                                        watcher.source.get_ref(),
-                                        watcher.descriptor,
-                                    ),
+                                let detach = match self.watcher.as_mut().filter(|_| self.watching) {
+                                    Some(watcher) => watcher.suspend_all(),
                                     None => Ok(()),
                                 };
                                 match detach {
                                     Ok(()) => {
+                                        self.included_paths = watched;
                                         self.suspended = Some(generation);
                                         self.enqueue(Work::Save(generation, settings));
                                     }
@@ -574,13 +708,20 @@ impl EventSource for ReloadSource {
                                 }
                             }
                         }
-                        result => self.complete(generation, result.map(Some), &mut callback)?,
+                        result => {
+                            if let Err(error) = self.update_included_paths(watched) {
+                                self.watching = false;
+                                callback(Event::WatchFailed(error), &mut None)?;
+                                action = PostAction::Reregister;
+                            }
+                            self.complete(generation, result.map(Some), &mut callback)?;
+                        }
                     }
                 }
                 channel::Event::Msg(Prepared::Saved(generation, result)) => {
                     assert_eq!(self.suspended.take(), Some(generation));
                     if self.watching
-                        && let Err(error) = self.rearm(true, true)
+                        && let Err(error) = self.rearm(true, &HashSet::new())
                     {
                         self.watching = false;
                         callback(Event::WatchFailed(error), &mut None)?;

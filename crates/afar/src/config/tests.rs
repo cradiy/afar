@@ -1322,3 +1322,79 @@ fn warp_mouse_to_focus_and_window_center_parse_and_validate() {
         );
     }
 }
+
+#[test]
+fn include_merges_nested_files_handles_optional_and_rejects_cycles_or_errors_with_file_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("conf.d");
+    std::fs::create_dir(&sub).unwrap();
+    let outputs_file = sub.join("outputs.kdl");
+    let rules_file = sub.join("rules.kdl");
+    let root_file = dir.path().join("config.kdl");
+
+    std::fs::write(
+        &outputs_file,
+        r#"
+        output-defaults { scale 1.5; }
+        output "DP-1" { vrr "on-demand"; }
+        include "rules.kdl"
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        &rules_file,
+        r#"
+        window-rules {
+            rule app-id="foot" { opacity 0.9; }
+        }
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        &root_file,
+        r#"
+        include "conf.d/outputs.kdl"
+        include "local.kdl" optional=#true
+        keyboard { operation { fine-step 7; } }
+        "#,
+    )
+    .unwrap();
+
+    let selection = FileSelection {
+        path: root_file.clone(),
+        watch: false,
+        explicit: true,
+    };
+    let (loaded, watched) = selection.load_required_with_watched();
+    let settings = loaded.unwrap();
+    assert_eq!(settings.steps.fine, 7);
+    assert_eq!(
+        settings.configured_output("DP-1").scale,
+        Some(afar_core::wayland::OutputScale::new(1.5).unwrap())
+    );
+    assert_eq!(settings.window_rules.len(), 1);
+    assert!(watched.contains(&outputs_file));
+    assert!(watched.contains(&rules_file));
+    assert!(watched.contains(&dir.path().join("local.kdl")));
+
+    // Missing required include fails with clear error.
+    let missing_err = Settings::parse(&root_file, r#"include "missing.kdl""#).unwrap_err();
+    assert!(missing_err.message.contains("cannot read include"));
+
+    // Error inside an included file reports the included file's own path and line.
+    std::fs::write(&rules_file, "\npointer { edge-threshold -5; }\n").unwrap();
+    let inner_err = selection.load_required().unwrap_err();
+    assert_eq!(inner_err.path, rules_file);
+    assert_eq!(inner_err.line, 2);
+
+    // Cyclic includes (a -> b -> a) are rejected cleanly.
+    let a = dir.path().join("a.kdl");
+    let b = dir.path().join("b.kdl");
+    std::fs::write(&a, r#"include "b.kdl""#).unwrap();
+    std::fs::write(&b, r#"include "a.kdl""#).unwrap();
+    let cycle_err = Settings::parse(&a, r#"include "b.kdl""#).unwrap_err();
+    assert!(
+        cycle_err.message.contains("cyclic include"),
+        "unexpected error: {cycle_err}"
+    );
+}
