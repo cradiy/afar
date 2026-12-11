@@ -501,15 +501,19 @@ impl DesktopPolicy {
                     || window.location().is_none();
                 next_mapping = next_mapping.max(window.mapping_order().unwrap());
                 let initial = self.initial_rules.placement(window);
-                if let Some(rule) = initial {
+                if let Some(rule) = initial.as_ref() {
                     initialized.push(window.mapping().unwrap());
                     if rule.always_on_top.is_some()
+                        || rule.sticky.is_some()
+                        || rule.scratchpad.as_ref().is_some_and(Option::is_some)
                         || rule.open_maximized == Some(true)
                         || rule.open_fullscreen == Some(true)
                     {
                         initial_actions.push((
                             window.id().clone(),
                             rule.always_on_top,
+                            rule.sticky,
+                            rule.scratchpad.clone().flatten(),
                             rule.open_maximized,
                             rule.open_fullscreen,
                         ));
@@ -523,7 +527,7 @@ impl DesktopPolicy {
                 }
                 let restore = view.session_window_placement(window.id());
                 if restore.is_none()
-                    && let Some(slot) = initial.and_then(|rule| rule.open_on_space)
+                    && let Some(slot) = initial.as_ref().and_then(|rule| rule.open_on_space)
                 {
                     initial_spaces.push((window.id().clone(), slot));
                 }
@@ -533,7 +537,15 @@ impl DesktopPolicy {
                             || self.settings.borrow().layout.selected
                                 == crate::config::LayoutKind::Floating)
                 });
-                let open_floating = initial.and_then(|rule| rule.open_floating);
+                let open_floating = initial.as_ref().and_then(|rule| {
+                    if rule.sticky == Some(true)
+                        || rule.scratchpad.as_ref().is_some_and(Option::is_some)
+                    {
+                        Some(true)
+                    } else {
+                        rule.open_floating
+                    }
+                });
                 let auto_float = window.location().is_none()
                     && window.parent().is_none()
                     && open_floating != Some(false)
@@ -561,7 +573,7 @@ impl DesktopPolicy {
                     let geometry = control::floating_geometry(
                         window,
                         bounds,
-                        initial.and_then(|rule| rule.floating_size),
+                        initial.as_ref().and_then(|rule| rule.floating_size),
                     );
                     staged.insert(
                         window.id(),
@@ -613,7 +625,8 @@ impl DesktopPolicy {
                 }
                 if active
                     && !window.is_minimized()
-                    && (is_new || initial.and_then(|rule| rule.focus_on_open) == Some(true))
+                    && (is_new
+                        || initial.as_ref().and_then(|rule| rule.focus_on_open) == Some(true))
                     && self.initial_rules.allows_focus(window)
                 {
                     focus.push((
@@ -692,10 +705,19 @@ impl DesktopPolicy {
             return;
         }
         self.last_mapping = next_mapping;
-        for (id, always_on_top, open_maximized, open_fullscreen) in initial_actions {
+        for (id, always_on_top, sticky, scratchpad, open_maximized, open_fullscreen) in
+            initial_actions
+        {
             if let Some(enabled) = always_on_top {
                 let _ = server
                     .execute_window_operation(&id, WindowOperation::SetAlwaysOnTop(Some(enabled)));
+            }
+            if let Some(enabled) = sticky {
+                let _ =
+                    server.execute_window_operation(&id, WindowOperation::SetSticky(Some(enabled)));
+            }
+            if let Some(name) = scratchpad {
+                let _ = server.set_window_scratchpad(&id, Some(&name));
             }
             if server
                 .window(&id)
@@ -715,9 +737,9 @@ impl DesktopPolicy {
             }
         }
         for (id, explicit_focus) in focus {
-            let same_space = server
-                .window(&id)
-                .is_some_and(|window| window.space() == active_space);
+            let same_space = server.window(&id).is_some_and(|window| {
+                window.space() == active_space && !server.window_scratchpad_hidden(&id)
+            });
             if same_space || explicit_focus == Some(true) {
                 commands::execute(server, Command::Focus(id));
             }
@@ -772,6 +794,7 @@ impl DesktopPolicy {
                 .filter(|window| {
                     window.space() == active_space
                         && !window.is_minimized()
+                        && !server.window_scratchpad_hidden(window.id())
                         && self.initial_rules.allows_focus(window)
                 })
                 .map(|window| window.id().clone())
@@ -1240,6 +1263,38 @@ impl DesktopPolicy {
                     changed |= self.switch_to_space(server, target);
                     continue;
                 }
+                commands::Invocation::ToggleScratchpad(name) => {
+                    if self.overview.is_active() {
+                        changed |= self.overview.close(server, &self.shortcuts);
+                    }
+                    if self.switching.is_active() {
+                        changed |= self.switching.cancel(server, &self.shortcuts);
+                    }
+                    if self.snap.picker_active() || self.snap.assist_active() {
+                        changed |= self.snap.cancel_overlays(server, &self.shortcuts);
+                    }
+                    if server.toggle_scratchpad(&name) {
+                        changed = true;
+                        self.layout_pending = true;
+                        changed |= self.reconcile_layout(server);
+                    }
+                    continue;
+                }
+                commands::Invocation::WindowToggleScratchpad { target, name } => {
+                    let already = server.window_scratchpad(&target) == Some(name.as_ref());
+                    if !already {
+                        let _ = self.request_floating(server, &target, Some(true));
+                    }
+                    if server
+                        .toggle_window_scratchpad(&target, &name)
+                        .is_ok_and(|outcome| outcome != OperationOutcome::Unchanged)
+                    {
+                        changed = true;
+                        self.layout_pending = true;
+                        changed |= self.reconcile_layout(server);
+                    }
+                    continue;
+                }
                 commands::Invocation::DetachAgentView => {
                     changed |= server
                         .set_agent_view(None, afar_core::wayland::AgentViewMode::Detached, false)
@@ -1383,6 +1438,15 @@ impl DesktopPolicy {
                 Shortcut::SetAlwaysOnTop(enabled) => {
                     changed |= self
                         .request_window(server, &target, WindowOperation::SetAlwaysOnTop(enabled))
+                        .is_ok_and(|outcome| outcome != OperationOutcome::Unchanged);
+                }
+                Shortcut::SetSticky(enabled) => {
+                    let next = enabled.unwrap_or(!server.window_sticky(&target));
+                    if next {
+                        let _ = self.request_floating(server, &target, Some(true));
+                    }
+                    changed |= self
+                        .request_window(server, &target, WindowOperation::SetSticky(Some(next)))
                         .is_ok_and(|outcome| outcome != OperationOutcome::Unchanged);
                 }
                 Shortcut::Move(delta) => {

@@ -58,12 +58,13 @@ impl InitialRules {
             if let Some(rule) = settings.matching_window_rule(app_id.as_deref(), title.as_deref())
             {
                 log::info!(target: "afar::rules", "Initial window rule target={:?} rule={rule:?}", window.id());
+                let background = rule.focus_on_open == Some(false);
                 self.windows.insert(
                     mapping.clone(),
                     Initial {
                         rule,
                         placed: false,
-                        background: rule.focus_on_open == Some(false),
+                        background,
                     },
                 );
             }
@@ -143,7 +144,7 @@ impl InitialRules {
                 self.windows
                     .get(&window.mapping().unwrap())
                     .filter(|initial| !initial.placed)
-                    .map(|initial| initial.rule)
+                    .map(|initial| initial.rule.clone())
             })
             .flatten()
     }

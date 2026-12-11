@@ -485,7 +485,8 @@ impl State {
             self.stacking.retain(|id| id != &window.id);
             self.reparent_children(&window.id, window.parent);
             let was_pinned = self.pinned_windows.remove(&window.id);
-            if was_pinned || self.has_stacking_priority() {
+            let was_special = self.cleanup_sticky_and_scratchpad(&window.id);
+            if was_pinned || was_special || self.has_stacking_priority() {
                 self.refresh_stacking_order();
             }
         }
@@ -694,7 +695,8 @@ impl State {
             self.stacking.retain(|entry| entry != &id);
             self.reparent_children(&id, parent);
             let was_pinned = self.pinned_windows.remove(&id);
-            if was_pinned || self.has_stacking_priority() {
+            let was_special = self.cleanup_sticky_and_scratchpad(&id);
+            if was_pinned || was_special || self.has_stacking_priority() {
                 self.refresh_stacking_order();
             }
             self.sync_always_on_top_window(&id.surface, false);
@@ -820,7 +822,11 @@ impl XdgShellHandler for State {
         let window = self.windows.get_mut(&native.wl_surface().id()).unwrap();
         let id = window.id.clone();
         if window.parent != parent {
+            let has_parent = parent.is_some();
             window.parent = parent;
+            if has_parent {
+                let _ = self.cleanup_sticky_and_scratchpad(&id);
+            }
             self.inherit_parent_pin(&id);
         }
         if let Some(space) = parent_space {

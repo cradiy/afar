@@ -16,6 +16,7 @@ pub enum WindowOperation {
     SetMode(WindowModeAction),
     SetMinimized(bool),
     SetAlwaysOnTop(Option<bool>),
+    SetSticky(Option<bool>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +107,9 @@ impl WaylandServer {
             Operation::Close => unreachable!(),
             Operation::SetAlwaysOnTop(enabled) => {
                 return self.state.set_always_on_top(id, enabled);
+            }
+            Operation::SetSticky(enabled) => {
+                return self.state.set_window_sticky(id, enabled);
             }
             Operation::Focus => {
                 if self.state.exclusive_layer().is_some() || window.location.is_none() {

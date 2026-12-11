@@ -1181,7 +1181,8 @@ impl State {
         let output = output.and_then(|identity| self.outputs.get(identity));
         let allow_promotion =
             output.is_none_or(|output| !self.foreground_fullscreen(&output.output));
-        let promote_pinned = allow_promotion && !self.pinned_windows.is_empty();
+        let promote_pinned =
+            allow_promotion && (!self.pinned_windows.is_empty() || self.active_scratchpad.is_some());
         let promote_floating = allow_promotion && self.floating_above_tiled;
         let output_allows = move |window: &Window| {
             window.output.as_ref().is_some_and(|owner| match output {
@@ -1703,6 +1704,7 @@ impl State {
             }
             if window.is_minimized()
                 || window.space != space
+                || self.window_scratchpad_hidden(window)
                 || self.tab_hidden(window)
                 || (window.output.is_none() && !self.outputs.is_empty())
                 || output.is_some_and(|identity| {

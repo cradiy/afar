@@ -61,6 +61,9 @@ bindings {
     bind "Super+Shift+F" { window.toggle_fullscreen; }
     bind "Super+M" { window.toggle_maximized; }
     bind "Super+V" { window.toggle_floating; }
+    bind "Super+S" { window.toggle_sticky; }
+    bind "Super+grave" { scratchpad.toggle; }
+    bind "Super+Shift+grave" { window.toggle_scratchpad; }
     bind "Super+Z" { window.snap_picker; }
     bind "Super+N" { window.minimize; }
     bind "Alt+Tab" { focus.switch; }

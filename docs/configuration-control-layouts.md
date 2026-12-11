@@ -102,7 +102,10 @@ validator accepts these top-level sections:
   - `bindings`: `bind "<CHORD>" [allow-when-locked=#true] { <action> ...; }`
     and `unbind "<CHORD>"`. `allow-when-locked=#true` is restricted to
     `app.spawn` commands; KDL bindings also accept `session.quit` for graceful
-    compositor shutdown when unlocked.
+    compositor shutdown when unlocked, `window.toggle_sticky` /
+    `window.set_sticky <bool>` for cross-space floating windows, and
+    `scratchpad.toggle ["<name>"]` / `window.toggle_scratchpad ["<name>"]`
+    (defaulting to `"default"`) for overlay scratchpads.
   - `keyboard`: `xkb`, `repeat-delay`, `repeat-rate`, `operation` (`step`,
     `fine-step`, `fast-step`).
   - `cursor`: `theme` (Xcursor theme name; secondary cursor shapes fall back to
@@ -128,11 +131,13 @@ validator accepts these top-level sections:
     (supporting `*` wildcards; multiple matching rules merge in declaration
     order), with settings `open-floating`, `tabbed`, `titlebar`,
     `block-out-from` (`"none"` | `"screencast"` | `"screen-capture"`),
-    `focus-on-open`, `always-on-top`, `open-maximized`, `open-fullscreen`,
+    `focus-on-open`, `always-on-top`, `sticky`, `scratchpad` (`#true` |
+    `#false` | `"<name>"`), `open-maximized`, `open-fullscreen`,
     `open-on-space` (`1..=9`, preserving the active space unless
     `focus-on-open #true` is set), `column-width`, and `floating-size`.
     `open-maximized #true` and `open-fullscreen #true` cannot be combined on the
-    same rule.
+    same rule; `sticky #true` and `scratchpad` imply floating placement and
+    cannot be combined with `open-floating #false` or `column-width`.
 
 ```kdl
 bindings {

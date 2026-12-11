@@ -47,6 +47,8 @@ pub(crate) enum Action {
     Switch { previous: bool },
     SwitchSpace(u32),
     StepSpace { previous: bool },
+    ToggleScratchpad(std::sync::Arc<str>),
+    WindowToggleScratchpad(std::sync::Arc<str>),
     ToggleOverview,
     ScreenshotRegion,
     ScreenshotScreen,
@@ -188,7 +190,7 @@ pub(crate) struct WindowRuleEntry {
     pub rule: WindowRule,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct WindowRule {
     pub open_floating: Option<bool>,
     pub tabbed: Option<bool>,
@@ -197,6 +199,8 @@ pub(crate) struct WindowRule {
     pub column_width: Option<f64>,
     pub focus_on_open: Option<bool>,
     pub always_on_top: Option<bool>,
+    pub sticky: Option<bool>,
+    pub scratchpad: Option<Option<std::sync::Arc<str>>>,
     pub open_maximized: Option<bool>,
     pub open_fullscreen: Option<bool>,
     pub open_on_space: Option<u32>,
@@ -209,6 +213,8 @@ impl WindowRule {
             || self.column_width.is_some()
             || self.focus_on_open.is_some()
             || self.always_on_top.is_some()
+            || self.sticky.is_some()
+            || self.scratchpad.is_some()
             || self.open_maximized.is_some()
             || self.open_fullscreen.is_some()
             || self.open_on_space.is_some()
@@ -237,6 +243,12 @@ impl WindowRule {
         if later.always_on_top.is_some() {
             self.always_on_top = later.always_on_top;
         }
+        if later.sticky.is_some() {
+            self.sticky = later.sticky;
+        }
+        if later.scratchpad.is_some() {
+            self.scratchpad = later.scratchpad;
+        }
         if later.open_maximized.is_some() {
             self.open_maximized = later.open_maximized;
         }
@@ -261,7 +273,7 @@ pub(crate) fn matching_window_rule_in(
     let mut matched = false;
     for entry in rules {
         if entry.matcher.matches(app_id, title) {
-            merged.merge(entry.rule);
+            merged.merge(entry.rule.clone());
             matched = true;
         }
     }
@@ -571,6 +583,25 @@ impl Settings {
                                 "always-on-top" => {
                                     value.always_on_top = Some(reader.boolean(parameter)?)
                                 }
+                                "sticky" => value.sticky = Some(reader.boolean(parameter)?),
+                                "scratchpad" => {
+                                    reader.shape(parameter, 1, &[], false)?;
+                                    let entry = parameter.get(0);
+                                    if let Some(enabled) = entry.and_then(KdlValue::as_bool) {
+                                        value.scratchpad =
+                                            Some(enabled.then(|| std::sync::Arc::from("default")));
+                                    } else if let Some(name) = entry
+                                        .and_then(KdlValue::as_string)
+                                        .filter(|text| !text.is_empty())
+                                    {
+                                        value.scratchpad = Some(Some(std::sync::Arc::from(name)));
+                                    } else {
+                                        return reader.fail(
+                                            parameter,
+                                            "scratchpad must be #true, #false, or a nonempty scratchpad name",
+                                        );
+                                    }
+                                }
                                 "open-maximized" => {
                                     value.open_maximized = Some(reader.boolean(parameter)?)
                                 }
@@ -620,6 +651,26 @@ impl Settings {
                             return reader.fail(
                                 rule,
                                 "column-width cannot be combined with open-floating true",
+                            );
+                        }
+                        if value.sticky == Some(true)
+                            && (value.open_floating == Some(false) || value.column_width.is_some())
+                        {
+                            return reader.fail(
+                                rule,
+                                "sticky true requires floating placement and cannot be combined with open-floating false or column-width",
+                            );
+                        }
+                        let has_scratchpad = value.scratchpad.as_ref().is_some_and(Option::is_some);
+                        if has_scratchpad
+                            && (value.open_floating == Some(false)
+                                || value.column_width.is_some()
+                                || value.open_on_space.is_some()
+                                || value.sticky == Some(true))
+                        {
+                            return reader.fail(
+                                rule,
+                                "scratchpad cannot be combined with open-floating false, column-width, open-on-space, or sticky true",
                             );
                         }
                         if value.open_maximized == Some(true)
@@ -1564,6 +1615,7 @@ impl Reader<'_> {
             | "window.toggle_maximized"
             | "window.toggle_floating"
             | "window.toggle_always_on_top"
+            | "window.toggle_sticky"
             | "window.begin_move"
             | "window.begin_resize"
             | "layout.center_column"
@@ -1590,6 +1642,7 @@ impl Reader<'_> {
                     "layout.toggle_tabbed" => window(Shortcut::Tabbed(None)),
                     "window.toggle_floating" => window(Shortcut::ToggleFloating),
                     "window.toggle_always_on_top" => window(Shortcut::SetAlwaysOnTop(None)),
+                    "window.toggle_sticky" => window(Shortcut::SetSticky(None)),
                     "window.toggle_fullscreen" => {
                         window(Shortcut::Mode(WindowModeAction::ToggleFullscreen))
                     }
@@ -1634,13 +1687,43 @@ impl Reader<'_> {
                 self.shape(node, 0, &["floating"], false)?;
                 window(Shortcut::SetFloating(self.property_bool(node, "floating")?))
             }
-            "window.set_always_on_top" => {
+            "window.set_always_on_top" | "window.set_sticky" => {
                 self.shape(node, 1, &[], false)?;
                 let enabled = node
                     .get(0)
                     .and_then(KdlValue::as_bool)
                     .ok_or_else(|| self.error(node, "expected a boolean argument"))?;
-                window(Shortcut::SetAlwaysOnTop(Some(enabled)))
+                if node.name().value() == "window.set_always_on_top" {
+                    window(Shortcut::SetAlwaysOnTop(Some(enabled)))
+                } else {
+                    window(Shortcut::SetSticky(Some(enabled)))
+                }
+            }
+            "scratchpad.toggle" | "window.toggle_scratchpad" => {
+                let positional = node
+                    .entries()
+                    .iter()
+                    .filter(|entry| entry.name().is_none())
+                    .count();
+                let name = match positional {
+                    0 => {
+                        self.shape(node, 0, &[], false)?;
+                        std::sync::Arc::from("default")
+                    }
+                    1 => {
+                        let name = self.string(node)?;
+                        if name.is_empty() {
+                            return self.fail(node, "scratchpad name must be nonempty");
+                        }
+                        std::sync::Arc::from(name)
+                    }
+                    _ => return self.fail(node, "expected at most one scratchpad name"),
+                };
+                Ok(if node.name().value() == "scratchpad.toggle" {
+                    Action::ToggleScratchpad(name)
+                } else {
+                    Action::WindowToggleScratchpad(name)
+                })
             }
             "window.set_mode" => {
                 self.shape(node, 0, &["mode"], false)?;

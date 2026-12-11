@@ -712,12 +712,65 @@ window-rules {
         "window-rules { rule app-id=\"a\" { titlebar \"yes\"; } }",
         "window-rules { rule app-id=\"a\" { block-out-from \"everything\"; } }",
         "window-rules { rule app-id=\"a\" { block-out-from #true; } }",
+        "window-rules { rule app-id=\"a\" { sticky #true; open-floating #false; } }",
+        "window-rules { rule app-id=\"a\" { sticky #true; column-width 0.5; } }",
+        "window-rules { rule app-id=\"a\" { scratchpad \"\"; } }",
+        "window-rules { rule app-id=\"a\" { scratchpad #true; open-on-space 2; } }",
+        "window-rules { rule app-id=\"a\" { scratchpad \"notes\"; sticky #true; } }",
+        "bindings { bind \"Super+grave\" { scratchpad.toggle \"\"; } }",
+        "bindings { bind \"Super+grave\" { window.toggle_scratchpad \"a\" \"b\"; } }",
+        "bindings { bind \"Super+S\" { window.set_sticky \"yes\"; } }",
     ] {
         assert!(
             Settings::parse(Path::new("invalid-titlebar.kdl"), invalid).is_err(),
             "expected failure for {invalid}"
         );
     }
+
+    let special = Settings::parse(
+        Path::new("sticky-scratchpad.kdl"),
+        r#"
+window-rules {
+    rule app-id="firefox" title="Picture-in-Picture" {
+        sticky #true
+        always-on-top #true
+    }
+    rule app-id="org.example.Notes" {
+        scratchpad "notes"
+    }
+    rule app-id="org.example.QuickTerm" {
+        scratchpad #true
+    }
+}
+bindings {
+    bind "Super+Alt+S" { window.set_sticky #true; }
+    bind "Super+Alt+N" { scratchpad.toggle "notes"; }
+    bind "Super+Shift+N" { window.toggle_scratchpad "notes"; }
+}
+"#,
+    )
+    .unwrap();
+    let pip = special
+        .matching_window_rule(Some("firefox"), Some("Picture-in-Picture"))
+        .unwrap();
+    assert_eq!(pip.sticky, Some(true));
+    assert_eq!(pip.always_on_top, Some(true));
+    let notes = special
+        .matching_window_rule(Some("org.example.Notes"), None)
+        .unwrap();
+    assert_eq!(notes.scratchpad.as_ref().and_then(Option::as_deref), Some("notes"));
+    let term = special
+        .matching_window_rule(Some("org.example.QuickTerm"), None)
+        .unwrap();
+    assert_eq!(term.scratchpad.as_ref().and_then(Option::as_deref), Some("default"));
+    assert_eq!(
+        special.bindings.get(&Chord::parse("Super+Alt+N").unwrap()).map(|b| &b.action),
+        Some(&Action::ToggleScratchpad(std::sync::Arc::from("notes")))
+    );
+    assert_eq!(
+        special.bindings.get(&Chord::parse("Super+Shift+N").unwrap()).map(|b| &b.action),
+        Some(&Action::WindowToggleScratchpad(std::sync::Arc::from("notes")))
+    );
 }
 
 #[test]

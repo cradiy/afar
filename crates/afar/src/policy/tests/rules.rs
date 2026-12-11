@@ -764,3 +764,52 @@ fn late_title_update_applies_initial_title_rule_once_and_respects_manual_overrid
         "reloaded title rules must not apply retroactively to earlier mappings"
     );
 }
+
+#[test]
+fn sticky_and_scratchpad_window_rules_float_and_respect_focus_and_visibility() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(
+        &mut server,
+        settings(
+            r#"
+layout {
+    default "scrolling"
+}
+window-rules {
+    rule app-id="org.example.PiP" {
+        sticky #true
+    }
+    rule app-id="org.example.Notes" {
+        scratchpad "notes"
+    }
+}
+"#,
+        ),
+    )
+    .unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+    let main = client.window_with(&mut server, (400, 300), |top| {
+        top.set_app_id("org.example.Main".into());
+    });
+    let pip = client.window_with(&mut server, (320, 180), |top| {
+        top.set_app_id("org.example.PiP".into());
+    });
+    let notes = client.window_with(&mut server, (500, 350), |top| {
+        top.set_app_id("org.example.Notes".into());
+    });
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &mut policy, &[&main, &pip, &notes]);
+
+    assert!(server.window(&pip.id).unwrap().has_floating_override());
+    assert!(server.window_sticky(&pip.id));
+    assert!(server.window(&notes.id).unwrap().has_floating_override());
+    assert_eq!(server.window_scratchpad(&notes.id), Some("notes"));
+    assert!(server.window_scratchpad_hidden(&notes.id));
+    assert_ne!(server.keyboard_focus(), Some(&notes.id));
+
+    // Toggling the named scratchpad reveals and focuses `notes`.
+    assert!(server.toggle_scratchpad("notes"));
+    assert!(!server.window_scratchpad_hidden(&notes.id));
+    assert_eq!(server.keyboard_focus(), Some(&notes.id));
+}

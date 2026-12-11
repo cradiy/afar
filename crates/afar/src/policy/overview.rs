@@ -33,7 +33,9 @@ fn admitted(server: &WaylandServer) -> bool {
 fn candidate(server: &WaylandServer, id: &WindowId) -> Option<WindowMapping> {
     server
         .window_switcher_target(id)
-        .filter(|window| window.space() == server.active_space())?
+        .filter(|window| {
+            window.space() == server.active_space() && !server.window_scratchpad_hidden(window.id())
+        })?
         .mapping()
 }
 

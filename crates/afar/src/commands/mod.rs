@@ -117,6 +117,7 @@ pub(super) enum Shortcut {
     ToggleFloating,
     SetFloating(bool),
     SetAlwaysOnTop(Option<bool>),
+    SetSticky(Option<bool>),
     Focus(Direction),
     Reorder(Direction),
     Join(afar_control::HorizontalDirection),
@@ -182,6 +183,11 @@ pub(super) enum Invocation {
     SwitchSpace(u32),
     StepSpace {
         previous: bool,
+    },
+    ToggleScratchpad(std::sync::Arc<str>),
+    WindowToggleScratchpad {
+        target: WindowId,
+        name: std::sync::Arc<str>,
     },
     DetachAgentView,
     ToggleOverview,
@@ -608,6 +614,16 @@ impl Shortcuts {
                 Action::StepSpace { previous } => Invocation::StepSpace {
                     previous: *previous,
                 },
+                Action::ToggleScratchpad(name) => Invocation::ToggleScratchpad(name.clone()),
+                Action::WindowToggleScratchpad(name) => {
+                    let Some(target) = target else {
+                        return KeyboardAction::Forward;
+                    };
+                    Invocation::WindowToggleScratchpad {
+                        target: target.clone(),
+                        name: name.clone(),
+                    }
+                }
                 Action::ToggleOverview => Invocation::ToggleOverview,
                 Action::ScreenshotRegion => Invocation::ScreenshotRegion,
                 Action::ScreenshotScreen => Invocation::ScreenshotScreen,

@@ -243,7 +243,8 @@ impl State {
 
     pub(super) fn pinned_priority(&self, window: &Window) -> bool {
         let root = self.window_branch_root(window);
-        self.pinned_windows.contains(&root.id) && floating_normal(root)
+        (self.pinned_windows.contains(&root.id) || self.window_in_active_scratchpad(root))
+            && floating_normal(root)
     }
 
     pub(super) fn floating_priority(&self, window: &Window) -> bool {
@@ -251,7 +252,9 @@ impl State {
     }
 
     pub(super) fn has_stacking_priority(&self) -> bool {
-        self.floating_above_tiled || !self.pinned_windows.is_empty()
+        self.floating_above_tiled
+            || !self.pinned_windows.is_empty()
+            || self.active_scratchpad.is_some()
     }
 }
 

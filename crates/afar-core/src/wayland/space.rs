@@ -4,7 +4,10 @@ use smithay::{
     utils::{Physical, Size},
 };
 
-use super::{ObjectId, State, WaylandServer, Window, WindowId, WindowMapping, scene::window_in_branch};
+use super::{
+    ObjectId, OperationError, OperationOutcome, State, WaylandServer, Window, WindowId,
+    WindowMapping, scene::window_in_branch,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SpaceId(u64);
@@ -281,6 +284,63 @@ impl WaylandServer {
     pub fn move_window_to_space(&mut self, id: &WindowId, target: SpaceId) -> bool {
         self.state.move_window_to_space(id, target)
     }
+
+    pub fn window_sticky(&self, id: &WindowId) -> bool {
+        !self.state.sticky_windows.is_empty()
+            && self.window(id).is_some_and(|window| {
+                self.state
+                    .sticky_windows
+                    .contains(&self.state.window_branch_root(window).id)
+            })
+    }
+
+    pub fn set_window_sticky(
+        &mut self,
+        id: &WindowId,
+        enabled: Option<bool>,
+    ) -> Result<OperationOutcome, OperationError> {
+        self.state.set_window_sticky(id, enabled)
+    }
+
+    pub fn window_scratchpad(&self, id: &WindowId) -> Option<&str> {
+        self.window(id)
+            .and_then(|window| self.state.window_scratchpad_name(window))
+    }
+
+    pub fn window_scratchpad_hidden(&self, id: &WindowId) -> bool {
+        self.window(id)
+            .is_some_and(|window| self.state.window_scratchpad_hidden(window))
+    }
+
+    pub fn active_scratchpad(&self) -> Option<&str> {
+        self.state.active_scratchpad.as_deref()
+    }
+
+    pub fn set_window_scratchpad(
+        &mut self,
+        id: &WindowId,
+        name: Option<&str>,
+    ) -> Result<OperationOutcome, OperationError> {
+        self.state.set_window_scratchpad(id, name)
+    }
+
+    pub fn toggle_window_scratchpad(
+        &mut self,
+        id: &WindowId,
+        name: &str,
+    ) -> Result<OperationOutcome, OperationError> {
+        let already = self.window_scratchpad(id) == Some(name);
+        self.state
+            .set_window_scratchpad(id, (!already).then_some(name))
+    }
+
+    pub fn toggle_scratchpad(&mut self, name: &str) -> bool {
+        self.state.toggle_scratchpad(name)
+    }
+
+    pub fn hide_scratchpad(&mut self) -> bool {
+        self.state.hide_scratchpad()
+    }
 }
 
 impl State {
@@ -300,11 +360,23 @@ impl State {
         if self.spaces.kind(id) != Some(SpaceKind::Interactive) {
             return false;
         }
-        let has_windows = self
-            .windows
-            .values()
-            .any(|window| window.mapped && window.space == id);
-        if self.spaces.remove_empty(id, has_windows) {
+        let has_windows = self.windows.values().any(|window| {
+            window.mapped && window.space == id && !self.window_scratchpad_hidden(window)
+        });
+        if has_windows {
+            return false;
+        }
+        if self.spaces.remove_empty(id, false) {
+            let active = self.spaces.active();
+            let orphaned_roots: Vec<_> = self
+                .windows
+                .values()
+                .filter(|window| window.parent.is_none() && window.space == id)
+                .map(|window| window.id.surface.clone())
+                .collect();
+            for root in orphaned_roots {
+                self.set_branch_space(&root, active);
+            }
             self.placement_update = true;
             true
         } else {
@@ -316,7 +388,9 @@ impl State {
         let window_count = self
             .windows
             .values()
-            .filter(|window| window.mapped && window.space == space.id)
+            .filter(|window| {
+                window.mapped && window.space == space.id && !self.window_scratchpad_hidden(window)
+            })
             .count();
         SpaceInfo {
             id: space.id,
@@ -328,16 +402,352 @@ impl State {
         }
     }
 
+    pub(super) fn window_is_sticky(&self, surface: &ObjectId) -> bool {
+        !self.sticky_windows.is_empty()
+            && self.windows.get(surface).is_some_and(|window| {
+                self.sticky_windows
+                    .contains(&self.window_branch_root(window).id)
+            })
+    }
+
+    pub(super) fn window_scratchpad_name(&self, window: &Window) -> Option<&str> {
+        if self.scratchpad_windows.is_empty() {
+            return None;
+        }
+        self.scratchpad_windows
+            .get(&self.window_branch_root(window).id)
+            .map(String::as_str)
+    }
+
+    pub(super) fn window_in_active_scratchpad(&self, window: &Window) -> bool {
+        let Some(active) = self.active_scratchpad.as_deref() else {
+            return false;
+        };
+        self.window_scratchpad_name(window) == Some(active)
+    }
+
+    pub(super) fn window_scratchpad_hidden(&self, window: &Window) -> bool {
+        let Some(pad) = self.window_scratchpad_name(window) else {
+            return false;
+        };
+        self.active_scratchpad.as_deref() != Some(pad)
+    }
+
+    fn window_follows_interactive_space(&self, window: &Window) -> bool {
+        self.window_is_sticky(&window.id.surface) || self.window_in_active_scratchpad(window)
+    }
+
+    pub(super) fn cleanup_sticky_and_scratchpad(&mut self, id: &WindowId) -> bool {
+        let was_sticky = self.sticky_windows.remove(id);
+        let removed_pad = self.scratchpad_windows.remove(id);
+        let was_scratchpad = removed_pad.is_some();
+        if let Some(pad) = removed_pad
+            && self.active_scratchpad.as_deref() == Some(pad.as_str())
+            && !self.has_mapped_scratchpad_windows(&pad)
+        {
+            self.active_scratchpad = None;
+        }
+        was_sticky || was_scratchpad
+    }
+
+    fn has_mapped_scratchpad_windows(&self, name: &str) -> bool {
+        self.scratchpad_windows.iter().any(|(id, pad)| {
+            pad == name
+                && self
+                    .windows
+                    .get(&id.surface)
+                    .is_some_and(|window| window.mapped)
+        })
+    }
+
+    fn dismiss_branch_popups(&mut self, root: &ObjectId) {
+        let surfaces: Vec<_> = self
+            .windows
+            .values()
+            .filter(|window| window_in_branch(&self.windows, &window.id, root))
+            .map(|window| window.id.surface.clone())
+            .collect();
+        for surface in surfaces {
+            self.dismiss_root_popups(&surface);
+        }
+    }
+
+    pub(super) fn set_window_sticky(
+        &mut self,
+        target: &WindowId,
+        requested: Option<bool>,
+    ) -> Result<OperationOutcome, OperationError> {
+        if self.session_lock.active() {
+            return Err(OperationError::Locked);
+        }
+        if self.input_activity != super::InputActivity::Enabled {
+            return Err(OperationError::Inactive);
+        }
+        let Some(window) = self.window(target).filter(|window| window.mapped) else {
+            return Err(OperationError::StaleTarget);
+        };
+        let root = self.window_branch_root(window);
+        if self.spaces.is_agent(root.space)
+            || [window, root]
+                .into_iter()
+                .any(|w| w.x11().is_some_and(|x11| x11.is_override_redirect()))
+        {
+            return Err(OperationError::Unsupported);
+        }
+        let root_id = root.id.clone();
+        let previous = self.sticky_windows.contains(&root_id);
+        let next = requested.unwrap_or(!previous);
+        if next == previous {
+            return Ok(OperationOutcome::Unchanged);
+        }
+        if next {
+            if let Some(pad) = self.scratchpad_windows.remove(&root_id)
+                && self.active_scratchpad.as_deref() == Some(pad.as_str())
+                && !self.has_mapped_scratchpad_windows(&pad)
+            {
+                self.active_scratchpad = None;
+            }
+            self.sticky_windows.insert(root_id.clone());
+            let active = self.spaces.active();
+            if self.spaces.kind(active) == Some(SpaceKind::Interactive)
+                && self.windows[&root_id.surface].space != active
+            {
+                self.set_branch_space(&root_id.surface, active);
+            }
+        } else {
+            self.sticky_windows.remove(&root_id);
+        }
+        self.refresh_window_suspensions();
+        self.refresh_stacking_order();
+        self.refresh_pointer(InputTime::now());
+        self.output_update = true;
+        self.placement_update = true;
+        Ok(OperationOutcome::Applied)
+    }
+
+    pub(super) fn set_window_scratchpad(
+        &mut self,
+        target: &WindowId,
+        name: Option<&str>,
+    ) -> Result<OperationOutcome, OperationError> {
+        if self.session_lock.active() {
+            return Err(OperationError::Locked);
+        }
+        if self.input_activity != super::InputActivity::Enabled {
+            return Err(OperationError::Inactive);
+        }
+        if name.is_some_and(str::is_empty) {
+            return Err(OperationError::Unsupported);
+        }
+        let Some(window) = self.window(target).filter(|window| window.mapped) else {
+            return Err(OperationError::StaleTarget);
+        };
+        let root = self.window_branch_root(window);
+        if self.spaces.is_agent(root.space)
+            || [window, root]
+                .into_iter()
+                .any(|w| w.x11().is_some_and(|x11| x11.is_override_redirect()))
+        {
+            return Err(OperationError::Unsupported);
+        }
+        let root_id = root.id.clone();
+        if self
+            .interaction
+            .as_ref()
+            .is_some_and(|interaction| window_in_branch(&self.windows, &interaction.window, &root_id.surface))
+        {
+            return Err(OperationError::Busy);
+        }
+        let current = self.scratchpad_windows.get(&root_id).map(String::as_str);
+        if current == name {
+            return Ok(OperationOutcome::Unchanged);
+        }
+        let previous = self.scratchpad_windows.remove(&root_id);
+        if let Some(pad) = name {
+            self.sticky_windows.remove(&root_id);
+            self.scratchpad_windows.insert(root_id.clone(), pad.to_owned());
+            if self.active_scratchpad.as_deref() == Some(pad) {
+                let active = self.spaces.active();
+                if self.spaces.kind(active) == Some(SpaceKind::Interactive)
+                    && self.windows[&root_id.surface].space != active
+                {
+                    self.set_branch_space(&root_id.surface, active);
+                }
+            } else {
+                self.dismiss_branch_popups(&root_id.surface);
+                let focused_in_branch = self
+                    .focused_window()
+                    .is_some_and(|focused| window_in_branch(&self.windows, focused, &root_id.surface));
+                if focused_in_branch {
+                    let replacement = self.fallback_active_space_focus();
+                    self.focus_keyboard_target(replacement);
+                }
+            }
+        } else {
+            let active = self.spaces.active();
+            if self.spaces.kind(active) == Some(SpaceKind::Interactive)
+                && self.windows[&root_id.surface].space != active
+            {
+                self.set_branch_space(&root_id.surface, active);
+            }
+        }
+        if let Some(old_pad) = previous
+            && self.active_scratchpad.as_deref() == Some(old_pad.as_str())
+            && !self.has_mapped_scratchpad_windows(&old_pad)
+        {
+            self.active_scratchpad = None;
+        }
+        self.refresh_window_suspensions();
+        self.refresh_stacking_order();
+        self.refresh_pointer(InputTime::now());
+        self.release_agent_takeover_for_hidden_host();
+        self.output_update = true;
+        self.placement_update = true;
+        Ok(OperationOutcome::Applied)
+    }
+
+    pub(super) fn show_scratchpad_named(&mut self, name: &str) -> bool {
+        if !self.has_mapped_scratchpad_windows(name) {
+            return false;
+        }
+        let active = self.spaces.active();
+        if self.spaces.kind(active) != Some(SpaceKind::Interactive) {
+            return false;
+        }
+        let prev = self.active_scratchpad.replace(name.to_owned());
+        if let Some(old_pad) = prev.as_deref().filter(|old| *old != name) {
+            let old_roots: Vec<_> = self
+                .scratchpad_windows
+                .iter()
+                .filter_map(|(id, pad)| (pad == old_pad).then(|| id.surface.clone()))
+                .collect();
+            for root in old_roots {
+                self.dismiss_branch_popups(&root);
+            }
+        }
+        let roots: Vec<_> = self
+            .scratchpad_windows
+            .iter()
+            .filter_map(|(id, pad)| {
+                (pad == name
+                    && self
+                        .windows
+                        .get(&id.surface)
+                        .is_some_and(|window| window.mapped))
+                .then(|| id.surface.clone())
+            })
+            .collect();
+        for root in roots {
+            if self
+                .windows
+                .get(&root)
+                .is_some_and(|window| window.space != active)
+            {
+                self.set_branch_space(&root, active);
+            }
+            self.raise_window_branch(&root);
+        }
+        self.refresh_window_suspensions();
+        self.refresh_stacking_order();
+        self.refresh_pointer(InputTime::now());
+        self.output_update = true;
+        self.placement_update = true;
+        true
+    }
+
+    pub(super) fn hide_scratchpad(&mut self) -> bool {
+        let Some(prev) = self.active_scratchpad.take() else {
+            return false;
+        };
+        let roots: Vec<_> = self
+            .scratchpad_windows
+            .iter()
+            .filter_map(|(id, pad)| (pad == &prev).then(|| id.surface.clone()))
+            .collect();
+        let focused_in_pad = self.focused_window().is_some_and(|focused| {
+            roots
+                .iter()
+                .any(|root| window_in_branch(&self.windows, focused, root))
+        });
+        for root in &roots {
+            self.dismiss_branch_popups(root);
+        }
+        if focused_in_pad {
+            let replacement = self.fallback_active_space_focus();
+            self.focus_keyboard_target(replacement);
+        }
+        self.refresh_window_suspensions();
+        self.refresh_stacking_order();
+        self.refresh_pointer(InputTime::now());
+        self.output_update = true;
+        self.placement_update = true;
+        true
+    }
+
+    pub(super) fn toggle_scratchpad(&mut self, name: &str) -> bool {
+        if self.session_lock.active()
+            || self.input_activity != super::InputActivity::Enabled
+            || self.interaction.is_some()
+            || self.pointer.is_grabbed()
+            || self.touch_grabbed()
+            || name.is_empty()
+            || self.spaces.kind(self.spaces.active()) != Some(SpaceKind::Interactive)
+        {
+            return false;
+        }
+        if self.active_scratchpad.as_deref() == Some(name) {
+            return self.hide_scratchpad();
+        }
+        if !self.show_scratchpad_named(name) {
+            return false;
+        }
+        let target = self
+            .stacking
+            .iter()
+            .rev()
+            .filter_map(|id| self.windows.get(&id.surface))
+            .find(|window| {
+                self.window_scratchpad_name(window) == Some(name) && self.keyboard_eligible(window)
+            })
+            .map(|window| window.id.clone());
+        if let Some(target) = target {
+            self.focus_keyboard_target(Some(target));
+        }
+        true
+    }
+
+    fn fallback_active_space_focus(&self) -> Option<WindowId> {
+        let active = self.spaces.active();
+        self.stacking
+            .iter()
+            .rev()
+            .filter_map(|id| self.windows.get(&id.surface))
+            .find(|window| {
+                window.space == active
+                    && !self.window_follows_interactive_space(window)
+                    && self.keyboard_eligible(window)
+            })
+            .or_else(|| {
+                self.stacking
+                    .iter()
+                    .rev()
+                    .filter_map(|id| self.windows.get(&id.surface))
+                    .find(|window| window.space == active && self.keyboard_eligible(window))
+            })
+            .map(|window| window.id.clone())
+    }
+
     pub(super) fn window_in_active_space(&self, window: &Window) -> bool {
-        window.space == self.spaces.active()
+        window.space == self.spaces.active() && !self.window_scratchpad_hidden(window)
     }
 
     pub(super) fn window_space_visible(&self, window: &Window, _output: Option<&WeakOutput>) -> bool {
-        window.space == self.spaces.active()
+        window.space == self.spaces.active() && !self.window_scratchpad_hidden(window)
     }
 
     pub(super) fn window_space_rendered(&self, window: &Window) -> bool {
-        window.space == self.spaces.active() || self.spaces.is_agent(window.space)
+        (window.space == self.spaces.active() || self.spaces.is_agent(window.space))
+            && !self.window_scratchpad_hidden(window)
     }
 
     pub(super) fn set_branch_space(&mut self, root: &super::ObjectId, target: SpaceId) {
@@ -362,11 +772,11 @@ impl State {
                 window.space = target;
                 window.motion = None;
                 if window.mapped {
-                    window.output = if target_is_agent {
-                        agent_output.clone()
-                    } else {
-                        desktop_output.clone()
-                    };
+                    if target_is_agent {
+                        window.output = agent_output.clone();
+                    } else if self.spaces.is_agent(old_space) || window.output.is_none() {
+                        window.output = desktop_output.clone();
+                    }
                 }
             }
             if let Some(out) = agent_output.as_ref().filter(|_| target_is_agent) {
@@ -391,6 +801,8 @@ impl State {
             .filter(|window| {
                 branch_root.is_none_or(|root| window_in_branch(&self.windows, &window.id, root))
                     && window.space == space
+                    && !self.window_follows_interactive_space(window)
+                    && !self.window_scratchpad_hidden(window)
                     && window.mapped
                     && !window.is_minimized()
                     && window.location.is_some()
@@ -430,6 +842,8 @@ impl State {
             .filter(|window| {
                 branch_root.is_none_or(|root| window_in_branch(&self.windows, &window.id, root))
                     && window.space == space
+                    && !self.window_follows_interactive_space(window)
+                    && !self.window_scratchpad_hidden(window)
                     && window.mapped
                     && !window.is_minimized()
                     && window.location.is_some()
@@ -489,12 +903,32 @@ impl State {
         let outgoing_focus = self
             .focused_window()
             .and_then(|id| self.windows.get(&id.surface))
-            .filter(|window| window.space == outgoing)
+            .filter(|window| {
+                window.space == outgoing && !self.window_follows_interactive_space(window)
+            })
             .and_then(Window::mapping);
-        if let Some(space) = self.spaces.get_mut(outgoing) {
+        if let Some(space) = self.spaces.get_mut(outgoing)
+            && outgoing_focus.is_some()
+        {
             space.last_focus = outgoing_focus;
         }
         self.spaces.active = target;
+        if self.spaces.kind(target) == Some(SpaceKind::Interactive) {
+            let following_roots: Vec<_> = self
+                .windows
+                .values()
+                .filter(|window| {
+                    window.mapped
+                        && window.parent.is_none()
+                        && window.space != target
+                        && self.window_follows_interactive_space(window)
+                })
+                .map(|window| window.id.surface.clone())
+                .collect();
+            for root in following_roots {
+                self.set_branch_space(&root, target);
+            }
+        }
         if animate_switch {
             self.slide_space_windows_in(target, None, direction);
         }
@@ -520,6 +954,18 @@ impl State {
                     .filter(|window| {
                         window.space == target
                             && window.matches_mapping(mapping)
+                            && self.keyboard_eligible(window)
+                    })
+                    .map(|window| window.id.clone())
+            })
+            .or_else(|| {
+                self.stacking
+                    .iter()
+                    .rev()
+                    .filter_map(|id| self.windows.get(&id.surface))
+                    .find(|window| {
+                        window.space == target
+                            && !self.window_follows_interactive_space(window)
                             && self.keyboard_eligible(window)
                     })
                     .map(|window| window.id.clone())
@@ -577,6 +1023,7 @@ impl State {
             .cloned();
 
         let old_space = self.windows[&root.surface].space;
+        let _ = self.cleanup_sticky_and_scratchpad(&root);
         let active = self.spaces.active();
         let animate_move = self.animate_placements()
             && self.spaces.kind(old_space) == Some(SpaceKind::Interactive)

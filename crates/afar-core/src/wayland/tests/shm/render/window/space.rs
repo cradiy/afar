@@ -277,3 +277,210 @@ fn moving_window_between_interactive_spaces_with_motion_slides_out_and_in() {
     );
     assert_eq!(canvas.render_on(&server, Some(&output)).0, space1_pixels);
 }
+
+#[test]
+fn sticky_windows_follow_interactive_spaces_without_sliding_and_clear_on_explicit_move() {
+    use std::time::{Duration, Instant};
+
+    let mut canvas = Canvas::new((200, 120), (0, 0), 1.);
+    let mut server = WaylandServer::new().unwrap();
+    server.enable_motion();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            size: (200, 120).into(),
+            location: (0, 0).into(),
+            scale: 1.,
+            transform: Transform::Normal,
+            refresh_millihertz: 60_000,
+        },
+    );
+    let output = server.output_identity().unwrap();
+    let space1 = server.active_space();
+    let space2 = server.ensure_interactive_space(2).unwrap();
+    let agent = server.create_agent_space("agent-worker");
+
+    let mut client = TestClient::connect(&mut server);
+    let w1 = Native::new(&client);
+    let pip = Native::new(&client);
+    let w2 = Native::new(&client);
+    let red = solid(&client, (50, 40), 0xffff0000);
+    let green = solid(&client, (30, 20), 0xff00ff00);
+    let blue = solid(&client, (50, 40), 0xff0000ff);
+    w1.map(&mut client, &mut server, &red);
+    pip.map(&mut client, &mut server, &green);
+    w2.map(&mut client, &mut server, &blue);
+    let w1_id = w1.id(&server, &client);
+    let pip_id = pip.id(&server, &client);
+    let w2_id = w2.id(&server, &client);
+    assert!(server.place_window(&w1_id, (10, 10).into()));
+    assert!(server.place_window(&pip_id, (150, 80).into()));
+    assert!(server.place_window(&w2_id, (10, 10).into()));
+    assert!(server.move_window_to_space(&w2_id, space2));
+
+    assert!(server.set_keyboard_focus(Some(&w1_id)));
+    assert_eq!(
+        server.set_window_sticky(&pip_id, Some(true)),
+        Ok(OperationOutcome::Applied)
+    );
+    assert!(server.window_sticky(&pip_id));
+    let settle = Instant::now();
+    server.advance_motion(settle);
+    assert!(!server.advance_motion(settle + Duration::from_secs(2)));
+    let _ = canvas.render_on(&server, Some(&output));
+
+    // Switch to space 2: pip follows without sliding, stays un-suspended, and w2 gets focus.
+    assert!(server.switch_space(space2));
+    client.sync(&mut server);
+    assert_eq!(server.window(&pip_id).unwrap().space(), space2);
+    assert_eq!(
+        server.window(&pip_id).unwrap().displayed_location(),
+        Some((150., 80.).into()),
+        "sticky window must stay anchored without sliding during space switch"
+    );
+    assert_eq!(xdg_suspended(&pip.events.lock().unwrap()), Some(false));
+    assert_eq!(xdg_suspended(&w1.events.lock().unwrap()), Some(true));
+    assert_eq!(server.keyboard_focus(), Some(&w2_id));
+    let (space2_px, _, _) = canvas.render_on(&server, Some(&output));
+    assert_eq!(space2_px[90 * 200 + 160], 0xff00ff00);
+    assert_eq!(server.window_under((160., 90.).into()).unwrap().window, pip_id);
+
+    // Explicit move to space 1 clears sticky so switching back to space 2 leaves pip behind.
+    assert!(server.move_window_to_space(&pip_id, space1));
+    assert!(!server.window_sticky(&pip_id));
+    assert_eq!(server.window(&pip_id).unwrap().space(), space1);
+
+    // Agent Space windows cannot become sticky.
+    let agent_win = Native::new(&client);
+    let yellow = solid(&client, (20, 20), 0xffffff00);
+    agent_win.map(&mut client, &mut server, &yellow);
+    let agent_id = agent_win.id(&server, &client);
+    assert!(server.place_window(&agent_id, (5, 5).into()));
+    assert!(server.move_window_to_space(&agent_id, agent));
+    assert_eq!(
+        server.set_window_sticky(&agent_id, Some(true)),
+        Err(OperationError::Unsupported)
+    );
+}
+
+#[test]
+fn named_scratchpads_toggle_overlay_suspend_focus_stack_above_and_cleanup_cleanly() {
+    let mut canvas = Canvas::new((160, 120), (0, 0), 1.);
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            size: (160, 120).into(),
+            location: (0, 0).into(),
+            scale: 1.,
+            transform: Transform::Normal,
+            refresh_millihertz: 60_000,
+        },
+    );
+    let output = server.output_identity().unwrap();
+    let space1 = server.active_space();
+    let space2 = server.ensure_interactive_space(2).unwrap();
+
+    let mut client = TestClient::connect(&mut server);
+    let main_win = Native::new(&client);
+    let pad_default = Native::new(&client);
+    let pad_notes = Native::new(&client);
+    let space2_win = Native::new(&client);
+    let red = solid(&client, (100, 80), 0xffff0000);
+    let green = solid(&client, (60, 40), 0xff00ff00);
+    let cyan = solid(&client, (60, 40), 0xff00ffff);
+    let blue = solid(&client, (100, 80), 0xff0000ff);
+    main_win.map(&mut client, &mut server, &red);
+    pad_default.map(&mut client, &mut server, &green);
+    pad_notes.map(&mut client, &mut server, &cyan);
+    space2_win.map(&mut client, &mut server, &blue);
+
+    let main_id = main_win.id(&server, &client);
+    let pad_default_id = pad_default.id(&server, &client);
+    let pad_notes_id = pad_notes.id(&server, &client);
+    let space2_id = space2_win.id(&server, &client);
+    assert!(server.place_window(&main_id, (20, 20).into()));
+    assert!(server.place_window(&pad_default_id, (40, 30).into()));
+    assert!(server.place_window(&pad_notes_id, (40, 30).into()));
+    assert!(server.place_window(&space2_id, (20, 20).into()));
+    assert!(server.move_window_to_space(&space2_id, space2));
+
+    // Empty scratchpad toggle is a clean no-op.
+    assert!(!server.toggle_scratchpad("default"));
+    assert_eq!(server.active_scratchpad(), None);
+
+    // Send pad_default and pad_notes to named scratchpads: both hide, suspend, and restore main focus.
+    assert!(server.set_keyboard_focus(Some(&pad_default_id)));
+    assert_eq!(
+        server.toggle_window_scratchpad(&pad_default_id, "default"),
+        Ok(OperationOutcome::Applied)
+    );
+    assert_eq!(
+        server.toggle_window_scratchpad(&pad_notes_id, "notes"),
+        Ok(OperationOutcome::Applied)
+    );
+    client.sync(&mut server);
+    assert!(server.window_scratchpad_hidden(&pad_default_id));
+    assert!(server.window_scratchpad_hidden(&pad_notes_id));
+    assert_eq!(server.keyboard_focus(), Some(&main_id));
+    assert_eq!(xdg_suspended(&pad_default.events.lock().unwrap()), Some(true));
+    assert_eq!(xdg_suspended(&pad_notes.events.lock().unwrap()), Some(true));
+    let (hidden_px, _, _) = canvas.render_on(&server, Some(&output));
+    assert_eq!(hidden_px[50 * 160 + 60], 0xffff0000);
+    assert_eq!(server.window_under((60., 50.).into()).unwrap().window, main_id);
+
+    // Summon "default": renders ON TOP OF main_win, un-suspends, receives focus, and follows to space 2.
+    assert!(server.toggle_scratchpad("default"));
+    client.sync(&mut server);
+    assert_eq!(server.active_scratchpad(), Some("default"));
+    assert!(!server.window_scratchpad_hidden(&pad_default_id));
+    assert_eq!(server.keyboard_focus(), Some(&pad_default_id));
+    assert_eq!(xdg_suspended(&pad_default.events.lock().unwrap()), Some(false));
+    let (shown_px, _, _) = canvas.render_on(&server, Some(&output));
+    assert_eq!(shown_px[50 * 160 + 60], 0xff00ff00);
+    assert_eq!(shown_px[25 * 160 + 25], 0xffff0000);
+    assert_eq!(
+        server.window_under((60., 50.).into()).unwrap().window,
+        pad_default_id
+    );
+
+    assert!(server.switch_space(space2));
+    client.sync(&mut server);
+    let (space2_with_pad, _, _) = canvas.render_on(&server, Some(&output));
+    assert_eq!(space2_with_pad[50 * 160 + 60], 0xff00ff00);
+    assert_eq!(space2_with_pad[25 * 160 + 25], 0xff0000ff);
+
+    // Switching to "notes" hides "default" and reveals "notes" on top of space 2.
+    assert!(server.toggle_scratchpad("notes"));
+    client.sync(&mut server);
+    assert_eq!(server.active_scratchpad(), Some("notes"));
+    assert!(server.window_scratchpad_hidden(&pad_default_id));
+    assert_eq!(xdg_suspended(&pad_default.events.lock().unwrap()), Some(true));
+    assert_eq!(xdg_suspended(&pad_notes.events.lock().unwrap()), Some(false));
+    assert_eq!(server.keyboard_focus(), Some(&pad_notes_id));
+    let (notes_px, _, _) = canvas.render_on(&server, Some(&output));
+    assert_eq!(notes_px[50 * 160 + 60], 0xff00ffff);
+
+    // Toggling "notes" again hides it and restores focus to space 2's window.
+    assert!(server.toggle_scratchpad("notes"));
+    client.sync(&mut server);
+    assert_eq!(server.active_scratchpad(), None);
+    assert_eq!(server.keyboard_focus(), Some(&space2_id));
+    let (space2_clean, _, _) = canvas.render_on(&server, Some(&output));
+    assert_eq!(space2_clean[50 * 160 + 60], 0xff0000ff);
+
+    // Explicitly activating a hidden scratchpad window reveals its scratchpad automatically.
+    assert!(server.activate_window(&pad_default_id));
+    assert_eq!(server.active_scratchpad(), Some("default"));
+    assert_eq!(server.keyboard_focus(), Some(&pad_default_id));
+
+    // Promoting the sole window out of "default" clears active_scratchpad and returns it to normal space.
+    assert_eq!(
+        server.toggle_window_scratchpad(&pad_default_id, "default"),
+        Ok(OperationOutcome::Applied)
+    );
+    assert_eq!(server.window_scratchpad(&pad_default_id), None);
+    assert_eq!(server.active_scratchpad(), None);
+    assert!(server.switch_space(space1));
+    assert_eq!(server.window(&pad_default_id).unwrap().space(), space2);
+}

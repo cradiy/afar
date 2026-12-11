@@ -265,6 +265,14 @@ impl State {
         {
             return false;
         }
+        if let Some(scratchpad) = self
+            .window(target)
+            .filter(|window| window.mapped && window.location.is_some())
+            .and_then(|window| self.window_scratchpad_name(window).map(str::to_owned))
+            && self.active_scratchpad.as_deref() != Some(scratchpad.as_str())
+        {
+            self.show_scratchpad_named(&scratchpad);
+        }
         if let Some(window) = self
             .window(target)
             .filter(|window| window.mapped && window.location.is_some())
