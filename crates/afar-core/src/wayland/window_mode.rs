@@ -838,6 +838,7 @@ impl State {
             if self.has_stacking_priority() {
                 self.refresh_stacking_order();
             }
+            self.refresh_dmabuf_scanout_feedback();
         }
     }
 

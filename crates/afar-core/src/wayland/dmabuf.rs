@@ -3,14 +3,19 @@ use std::{collections::HashMap, io};
 use smithay::{
     backend::{
         allocator::{
-            Buffer as _,
+            Buffer as _, Format, Modifier,
             dmabuf::{Dmabuf, WeakDmabuf},
             format::FormatSet,
         },
         drm::DrmNode,
         renderer::{ErasedContextId, ImportDma, utils::RendererSurfaceStateUserData},
     },
-    reexports::wayland_server::{Client, DisplayHandle},
+    output::WeakOutput,
+    reexports::{
+        wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags,
+        wayland_server::{Client, DisplayHandle},
+    },
+    utils::Transform,
     wayland::{
         compositor::{
             Barrier, BufferAssignment, SurfaceAttributes, SurfaceData, add_blocker, with_states,
@@ -22,7 +27,45 @@ use smithay::{
     },
 };
 
-use super::{State, WaylandServer, WlSurface};
+use super::{Resource, State, WaylandServer, WindowMode, WlSurface};
+
+pub(super) struct OutputScanout {
+    pub(super) device: DrmNode,
+    pub(super) formats: FormatSet,
+    pub(super) feedback: Option<DmabufFeedback>,
+}
+
+fn same_format_set(a: &FormatSet, b: &FormatSet) -> bool {
+    a.iter().count() == b.iter().count() && a.iter().all(|format| b.contains(format))
+}
+
+fn build_scanout_feedback(
+    capabilities: &DmabufCapabilities,
+    scanout_device: DrmNode,
+    scanout_formats: &FormatSet,
+) -> io::Result<Option<DmabufFeedback>> {
+    // Only advertise formats that are BOTH directly scannable on this CRTC's
+    // primary plane AND importable by the GLES compositor for seamless fallback.
+    let usable: Vec<Format> = scanout_formats
+        .iter()
+        .copied()
+        .filter(|format| {
+            format.modifier != Modifier::Invalid && capabilities.formats.contains(format)
+        })
+        .collect();
+    if usable.is_empty() {
+        return Ok(None);
+    }
+    DmabufFeedbackBuilder::new(capabilities.node.dev_id(), capabilities.formats.clone())
+        .add_preference_tranche(
+            scanout_device.dev_id(),
+            TrancheFlags::Scanout,
+            usable,
+            4..=u32::MAX,
+        )
+        .build()
+        .map(Some)
+}
 
 /// Import capabilities of one live renderer. Feedback advertises sampling only.
 pub struct DmabufCapabilities {
@@ -50,6 +93,19 @@ impl DmabufCapabilities {
         }
         Ok(Self {
             context: renderer.context_id().erased(),
+            node,
+            feedback: DmabufFeedbackBuilder::new(node.dev_id(), formats.clone()).build()?,
+            formats,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(node: DrmNode, formats: FormatSet) -> io::Result<Self> {
+        Ok(Self {
+            context: smithay::backend::renderer::ContextId::<
+                smithay::backend::renderer::pixman::PixmanTexture,
+            >::new()
+            .erased(),
             node,
             feedback: DmabufFeedbackBuilder::new(node.dev_id(), formats.clone()).build()?,
             formats,
@@ -170,7 +226,58 @@ impl WaylandServer {
             revalidate: true,
             has_unavailable: false,
         });
+        self.state.rebuild_output_scanout_feedback();
+        self.state.refresh_dmabuf_scanout_feedback();
         true
+    }
+
+    /// Registers an output's DRM primary-plane scanout device and supported
+    /// formats so eligible foreground fullscreen surfaces receive a `SCANOUT`
+    /// preference tranche in `zwp_linux_dmabuf_feedback_v1`.
+    pub fn set_output_scanout_formats(
+        &mut self,
+        identity: &WeakOutput,
+        device: DrmNode,
+        formats: FormatSet,
+    ) {
+        let Some(output) = self.state.outputs.get_mut(identity) else {
+            return;
+        };
+        if output.scanout.as_ref().is_some_and(|existing| {
+            existing.device == device && same_format_set(&existing.formats, &formats)
+        }) {
+            return;
+        }
+        let feedback = self
+            .state
+            .dmabuf
+            .backend
+            .as_ref()
+            .and_then(|backend| {
+                build_scanout_feedback(&backend.capabilities, device, &formats)
+                    .inspect_err(|error| {
+                        log::warn!("Cannot build DMA-BUF scanout feedback: {error}");
+                    })
+                    .ok()
+                    .flatten()
+            });
+        output.scanout = Some(OutputScanout {
+            device,
+            formats,
+            feedback,
+        });
+        self.state.refresh_dmabuf_scanout_feedback();
+    }
+
+    /// Clears direct-scanout feedback metadata for `identity` and reverts
+    /// surfaces on that output to the default sampling feedback.
+    pub fn clear_output_scanout_formats(&mut self, identity: &WeakOutput) {
+        let Some(output) = self.state.outputs.get_mut(identity) else {
+            return;
+        };
+        if output.scanout.take().is_some() {
+            self.state.refresh_dmabuf_scanout_feedback();
+        }
     }
 
     /// Stops imports while retaining the protocol entry point and last verified
@@ -179,6 +286,11 @@ impl WaylandServer {
     pub fn disable_dmabuf(&mut self) -> bool {
         if self.state.dmabuf.backend.take().is_none() {
             return false;
+        }
+        for output in self.state.outputs.iter_mut() {
+            if let Some(scanout) = &mut output.scanout {
+                scanout.feedback = None;
+            }
         }
         self.suspend_explicit_sync();
         for (_, pending) in self.state.dmabuf.pending.drain() {
@@ -276,9 +388,89 @@ impl WaylandServer {
     }
 }
 
+impl State {
+    pub(super) fn rebuild_output_scanout_feedback(&mut self) {
+        let Some(backend) = &self.dmabuf.backend else {
+            return;
+        };
+        for output in self.outputs.iter_mut() {
+            if let Some(scanout) = &mut output.scanout {
+                scanout.feedback = build_scanout_feedback(
+                    &backend.capabilities,
+                    scanout.device,
+                    &scanout.formats,
+                )
+                .inspect_err(|error| {
+                    log::warn!("Cannot rebuild DMA-BUF scanout feedback: {error}");
+                })
+                .ok()
+                .flatten();
+            }
+        }
+    }
+
+    fn scanout_feedback_for_surface(&self, surface: &WlSurface) -> Option<&DmabufFeedback> {
+        if self.session_lock.active() {
+            return None;
+        }
+        let window = self.windows.get(&surface.id())?;
+        if window.mode() != WindowMode::Fullscreen || window.is_minimized() {
+            return None;
+        }
+        let output_handle = window.output.as_ref()?;
+        let identity = output_handle.downgrade();
+        let output = self.outputs.get(&identity)?;
+        if output.configuration.transform != Transform::Normal {
+            return None;
+        }
+        let scanout_feedback = output.scanout.as_ref()?.feedback.as_ref()?;
+        let topmost = self
+            .stacking
+            .iter()
+            .rev()
+            .map(|id| &self.windows[&id.surface])
+            .find(|candidate| {
+                candidate.output.as_ref() == Some(output_handle)
+                    && !candidate.is_minimized()
+                    && self.window_space_visible(candidate, Some(&identity))
+            })?;
+        (topmost.id == window.id).then_some(scanout_feedback)
+    }
+
+    /// Updates per-surface `zwp_linux_dmabuf_feedback_v1` so eligible
+    /// foreground fullscreen surfaces receive their output's `SCANOUT` tranche
+    /// and all other surfaces receive the default sampling feedback.
+    pub(super) fn refresh_dmabuf_scanout_feedback(&self) {
+        let Some(backend) = &self.dmabuf.backend else {
+            return;
+        };
+        let default = &backend.capabilities.feedback;
+        for surface in self.surfaces.values() {
+            let target = self
+                .scanout_feedback_for_surface(surface)
+                .unwrap_or(default);
+            with_states(surface, |states| {
+                if let Some(feedback) = SurfaceDmabufFeedbackState::from_states(states) {
+                    feedback.set_feedback(target);
+                }
+            });
+        }
+    }
+}
+
 impl DmabufHandler for State {
     fn dmabuf_state(&mut self) -> &mut DmabufState {
         &mut self.dmabuf.state
+    }
+    fn new_surface_feedback(
+        &mut self,
+        surface: &WlSurface,
+        global: &DmabufGlobal,
+    ) -> Option<DmabufFeedback> {
+        if Some(*global) != self.dmabuf.global {
+            return None;
+        }
+        self.scanout_feedback_for_surface(surface).cloned()
     }
     fn dmabuf_imported(&mut self, global: &DmabufGlobal, buffer: Dmabuf, notifier: ImportNotifier) {
         // Bound unverified FD retention when the backend has not serviced a batch.

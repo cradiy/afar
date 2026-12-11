@@ -213,6 +213,7 @@ impl State {
     pub(super) fn refresh_stacking_order(&mut self) {
         self.observe_order();
         self.sync_x11_stacking();
+        self.refresh_dmabuf_scanout_feedback();
         self.output_update = true;
     }
 

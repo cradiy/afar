@@ -97,7 +97,8 @@ Rendering supports Pixman software composition and GLES hardware rendering
 grouped transitions, and half-resolution separable desktop background blur when
 supported by the GLES backend). Direct-display outputs also support DRM
 hardware cursor planes, single-surface fullscreen direct scanout validated via
-atomic `TEST_ONLY` (falling back to GLES composition automatically), per-output
+atomic `TEST_ONLY` (paired with per-surface `zwp_linux_dmabuf_feedback_v1`
+`SCANOUT` preference tranches and automatic GLES fallback), per-output
 adaptive sync (VRR via `VRR_ENABLED` in always-on or fullscreen `on-demand`
 modes), and atomic asynchronous page flips (`DRM_MODE_PAGE_FLIP_ASYNC`) when
 requested by fullscreen clients through `wp_tearing_control_v1`. Multi-GPU

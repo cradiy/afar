@@ -653,9 +653,11 @@ impl Session {
             if let Some(binding) = &output.binding
                 && binding.desktop_enabled
                 && let Some(id) = &binding.kms
-                && let Err(error) = device.enable_gamma_control(id, server)
             {
-                log::warn!("Output gamma control unavailable: {error}");
+                device.sync_output_scanout_feedback(id, &binding.identity, server);
+                if let Err(error) = device.enable_gamma_control(id, server) {
+                    log::warn!("Output gamma control unavailable: {error}");
+                }
             }
         }
         selected.order = requested;

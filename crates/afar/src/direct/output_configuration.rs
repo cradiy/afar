@@ -151,6 +151,7 @@ impl Session {
         }
         if let Some(identity) = server.finish_output_change(&binding.description) {
             binding.identity = identity;
+            device.sync_output_scanout_feedback(id, &binding.identity, server);
             if let Err(error) = device.enable_gamma_control(id, server) {
                 log::warn!("Output gamma control unavailable: {error}");
             }
@@ -224,6 +225,7 @@ impl Session {
                             binding.identity = identity;
                             binding.desktop_enabled = true;
                             binding.lid_disabled = false;
+                            device.sync_output_scanout_feedback(id, &binding.identity, server);
                             if let Err(error) = device.enable_gamma_control(id, server) {
                                 log::warn!("Output gamma control unavailable: {error}");
                             }

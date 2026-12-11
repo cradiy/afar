@@ -7,7 +7,7 @@ use std::{
 };
 
 use smithay::{
-    backend::allocator::{Format, Fourcc, Modifier},
+    backend::allocator::{Format, Fourcc, Modifier, format::FormatSet},
     backend::drm::{
         CreateDrmNodeError, DrmDevice, DrmDeviceFd, DrmDeviceNotifier, DrmError, DrmEvent,
         DrmEventMetadata, DrmNode, DrmSurface, NodeType, PlaneClaim, PlaneConfig, PlaneState,
@@ -400,6 +400,12 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
         self.outputs
             .get(id)
             .is_some_and(|output| output.surface.plane_info().formats.contains(&format))
+    }
+
+    pub fn output_primary_plane_formats(&self, id: &KmsOutputId) -> Option<(DrmNode, FormatSet)> {
+        self.outputs
+            .get(id)
+            .map(|output| (self.probe.node(), output.surface.plane_info().formats.clone()))
     }
 
     pub(crate) fn test_direct_scanout(

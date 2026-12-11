@@ -42,6 +42,7 @@ impl State {
         for window in self.windows.values() {
             self.refresh_window_suspension(window);
         }
+        self.refresh_dmabuf_scanout_feedback();
     }
 
     pub(super) fn refresh_window_suspension(&self, window: &Window) {

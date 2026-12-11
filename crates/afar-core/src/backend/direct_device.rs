@@ -135,6 +135,19 @@ impl DirectDevice {
         }
     }
 
+    /// Register this output's primary-plane scanout formats with `server` so
+    /// eligible fullscreen surfaces receive a `SCANOUT` DMA-BUF feedback tranche.
+    pub fn sync_output_scanout_feedback(
+        &self,
+        id: &KmsOutputId,
+        identity: &smithay::output::WeakOutput,
+        server: &mut WaylandServer,
+    ) {
+        if let Some((node, formats)) = self.kms.output_primary_plane_formats(id) {
+            server.set_output_scanout_formats(identity, node, formats);
+        }
+    }
+
     pub fn dmabuf_capabilities(&mut self) -> io::Result<crate::wayland::DmabufCapabilities> {
         self.graphics.dmabuf_capabilities()
     }

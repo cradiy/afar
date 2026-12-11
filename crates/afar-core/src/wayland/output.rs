@@ -154,6 +154,7 @@ pub(super) struct SceneOutput {
     pub(super) scaling: super::output_scale::Scaling,
     pub(super) config: super::output_scale::OutputConfigState,
     pub(super) power: super::output_power::OutputPower,
+    pub(super) scanout: Option<super::dmabuf::OutputScanout>,
     pub(super) work_area: Rectangle<i32, Logical>,
 }
 
@@ -372,6 +373,7 @@ impl WaylandServer {
             scaling,
             config: Default::default(),
             power,
+            scanout: None,
             work_area: Rectangle::new(
                 configuration.location,
                 configuration.bounds().size.to_i32_round(),
@@ -443,6 +445,7 @@ impl WaylandServer {
         let inserted = self.state.outputs.get_mut(&identity).unwrap();
         inserted.layout_id = previous.layout_id;
         inserted.config = previous_config;
+        inserted.scanout = if same_name { previous.scanout } else { None };
         for surface in &mut self.state.layers.surfaces {
             if surface.output.as_ref() == Some(&retired) {
                 surface.output = Some(identity.clone());
@@ -984,6 +987,7 @@ impl State {
         self.refresh_output_preferences();
         self.sync_xwayland_scale();
         self.reconfigure_window_modes();
+        self.refresh_dmabuf_scanout_feedback();
         self.refresh_all_popups();
         self.refresh_input_popup();
         // Reconfiguration affects every tree; ordinary input only revisits its affected tree.
