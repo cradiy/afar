@@ -893,3 +893,127 @@ fn an_owner_cannot_exceed_its_runtime_binding_budget_or_displace_accepted_shortc
     let client = h.check(client, "Ctrl+Super+F30", false);
     let _ = h.check(client, "Ctrl+Alt+F1", true);
 }
+
+#[test]
+#[ignore = "requires dbus-run-session; uses an isolated bus"]
+fn settings_portal_reads_appearance_and_emits_setting_changed_on_live_reload() {
+    const TEST: &str = "policy::tests::global_shortcuts::settings_portal_reads_appearance_and_emits_setting_changed_on_live_reload";
+    if isolated_bus(TEST, "AFAR_PORTAL_SETTINGS_TEST_CHILD") {
+        return;
+    }
+
+    use std::collections::HashMap;
+    use zbus::{
+        blocking::{Connection as Bus, Proxy as BusProxy},
+        zvariant::OwnedValue,
+    };
+
+    let mut h = Harness::new();
+    let service = crate::portal::install(
+        &h.loop_.handle(),
+        h.owner.policy.runtime_shortcuts(),
+        h.owner.policy.shortcut_settings(),
+    )
+    .unwrap();
+    let (phase_tx, phase_rx) = mpsc::channel();
+    let (reload_tx, reload_rx) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let bus = Bus::session().unwrap();
+        let dbus = zbus::blocking::fdo::DBusProxy::new(&bus).unwrap();
+        let name =
+            zbus::names::BusName::try_from("org.freedesktop.impl.portal.desktop.afar").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !dbus.name_has_owner(name.clone()).unwrap() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        let proxy = BusProxy::new(
+            &bus,
+            "org.freedesktop.impl.portal.desktop.afar",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.impl.portal.Settings",
+        )
+        .unwrap();
+        assert_eq!(proxy.get_property::<u32>("version").unwrap(), 1);
+        let mut changed = proxy.receive_signal("SettingChanged").unwrap();
+
+        let all: HashMap<String, HashMap<String, OwnedValue>> = proxy
+            .call("ReadAll", &(vec!["org.freedesktop.*"],))
+            .unwrap();
+        let appearance = &all["org.freedesktop.appearance"];
+        assert_eq!(u32::try_from(&appearance["color-scheme"]).unwrap(), 1);
+        assert_eq!(u32::try_from(&appearance["contrast"]).unwrap(), 0);
+        assert_eq!(u32::try_from(&appearance["reduced-motion"]).unwrap(), 0);
+
+        let err = proxy
+            .call::<_, _, OwnedValue>("Read", &("org.freedesktop.appearance", "missing"))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("org.freedesktop.portal.Error.NotFound"),
+            "unexpected error: {err}"
+        );
+
+        phase_tx.send("ready").unwrap();
+        reload_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let mut seen = HashMap::new();
+        while seen.len() < 4 {
+            let signal = changed.next().unwrap();
+            let (ns, key, value): (String, String, OwnedValue) =
+                signal.body().deserialize().unwrap();
+            assert_eq!(ns, "org.freedesktop.appearance");
+            seen.insert(key, value);
+        }
+        assert_eq!(u32::try_from(&seen["color-scheme"]).unwrap(), 2);
+        assert_eq!(u32::try_from(&seen["contrast"]).unwrap(), 1);
+        assert_eq!(u32::try_from(&seen["reduced-motion"]).unwrap(), 1);
+        let (r, g, b): (f64, f64, f64) = seen["accent-color"].try_clone().unwrap().try_into().unwrap();
+        assert!((r - (0x22 as f64 / 255.0)).abs() < 1e-6);
+        assert!((g - (0x88 as f64 / 255.0)).abs() < 1e-6);
+        assert!((b - (0xee as f64 / 255.0)).abs() < 1e-6);
+
+        let updated: OwnedValue = proxy
+            .call("Read", &("org.freedesktop.appearance", "color-scheme"))
+            .unwrap();
+        assert_eq!(u32::try_from(&updated).unwrap(), 2);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if phase_rx.try_recv().is_ok() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "settings portal readiness stalled");
+        h.turn();
+    }
+
+    let next = Settings::parse(
+        std::path::Path::new("settings-portal.kdl"),
+        r##"
+        animations {
+            enabled #false
+        }
+        appearance {
+            color-scheme "light"
+            accent-color "#2288ee"
+            contrast "high"
+        }
+        "##,
+    )
+    .unwrap();
+    assert!(
+        h.owner
+            .policy
+            .offer_configuration(&mut h.owner.server, next)
+            .unwrap()
+    );
+    reload_tx.send(()).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !worker.is_finished() {
+        assert!(Instant::now() < deadline, "settings portal worker stalled");
+        h.turn();
+    }
+    worker.join().unwrap();
+    drop(service);
+}

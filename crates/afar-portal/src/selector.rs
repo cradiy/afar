@@ -12,6 +12,14 @@ use zbus::{
 type Dict = HashMap<String, OwnedValue>;
 type Choices = Vec<(String, String, Vec<(String, String)>, String)>;
 
+pub(crate) struct Prompt<'a> {
+    pub(crate) title: &'a str,
+    pub(crate) subtitle: &'a str,
+    pub(crate) body: &'a str,
+    pub(crate) choice_label: &'a str,
+    pub(crate) grant_label: &'a str,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn select(
     connection: &Connection,
@@ -21,6 +29,44 @@ pub(crate) async fn select(
     parent: &str,
     multiple: bool,
     sources: &[Source],
+    cancelled: impl std::future::Future<Output = ()>,
+) -> Result<Option<Vec<usize>>> {
+    let application = if app_id.is_empty() {
+        "An application"
+    } else {
+        app_id
+    };
+    let subtitle = format!("{application} wants to share screen content");
+    select_with_prompt(
+        connection,
+        backend,
+        handle,
+        app_id,
+        parent,
+        multiple,
+        sources,
+        Prompt {
+            title: "Share your screen",
+            subtitle: &subtitle,
+            body: "Choose what this application may see.",
+            choice_label: "Share",
+            grant_label: "Share",
+        },
+        cancelled,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn select_with_prompt(
+    connection: &Connection,
+    backend: Option<&str>,
+    handle: &OwnedObjectPath,
+    app_id: &str,
+    parent: &str,
+    multiple: bool,
+    sources: &[Source],
+    prompt: Prompt<'_>,
     cancelled: impl std::future::Future<Output = ()>,
 ) -> Result<Option<Vec<usize>>> {
     let destination = if let Some(backend) = backend {
@@ -58,24 +104,24 @@ pub(crate) async fn select(
             .map(|(id, label)| (id.clone(), label.clone(), Vec::new(), "false".into()))
             .collect()
     } else {
-        vec![("source".into(), "Share".into(), labels, "0".into())]
+        vec![(
+            "source".into(),
+            prompt.choice_label.into(),
+            labels,
+            "0".into(),
+        )]
     };
     let options: Dict = HashMap::from([
         ("choices".into(), Value::new(choices).try_to_owned()?),
         (
             "grant_label".into(),
-            OwnedValue::from(zbus::zvariant::Str::from("Share")),
+            OwnedValue::from(zbus::zvariant::Str::from(prompt.grant_label)),
         ),
         (
             "deny_label".into(),
             OwnedValue::from(zbus::zvariant::Str::from("Cancel")),
         ),
     ]);
-    let application = if app_id.is_empty() {
-        "An application"
-    } else {
-        app_id
-    };
     enum Outcome {
         Reply(zbus::Result<(u32, Dict)>),
         Cancelled,
@@ -90,9 +136,9 @@ pub(crate) async fn select(
                             handle,
                             app_id,
                             parent,
-                            "Share your screen",
-                            format!("{application} wants to share screen content"),
-                            "Choose what this application may see.",
+                            prompt.title,
+                            prompt.subtitle,
+                            prompt.body,
                             options,
                         ),
                     )

@@ -136,6 +136,28 @@ struct OutputDefaults {
     allow_tearing: Option<bool>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColorScheme {
+    Default,
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub(crate) struct PortalAppearance {
+    pub color_scheme: Option<ColorScheme>,
+    pub accent_color: Option<[f64; 3]>,
+    pub high_contrast: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct EffectivePortalAppearance {
+    pub color_scheme: u32,
+    pub accent_color: [f64; 3],
+    pub contrast: u32,
+    pub reduced_motion: u32,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Settings {
     source: std::sync::Arc<str>,
@@ -145,6 +167,7 @@ pub(crate) struct Settings {
     outputs: BTreeMap<String, ConfiguredOutput>,
     pub animations: Animations,
     pub appearance: Appearance,
+    pub portal_appearance: PortalAppearance,
     pub shadow: ShadowStyle,
     pub titlebar: TitlebarStyle,
     pub bindings: BTreeMap<Chord, Binding>,
@@ -352,12 +375,14 @@ impl Settings {
             .padding(layout.get("padding").unwrap(), &mut padding)
             .unwrap();
         let mut appearance = Appearance::default();
+        let mut portal_appearance = PortalAppearance::default();
         let mut shadow = ShadowStyle::default();
         let mut titlebar = TitlebarStyle::default();
         reader
             .appearance(
                 document.get("appearance").unwrap(),
                 &mut appearance,
+                &mut portal_appearance,
                 &mut shadow,
                 &mut titlebar,
             )
@@ -380,6 +405,7 @@ impl Settings {
                 .width_presets(scrolling.get("width-presets").unwrap())
                 .unwrap(),
             appearance,
+            portal_appearance,
             shadow,
             titlebar,
             bindings: BTreeMap::new(),
@@ -456,6 +482,36 @@ impl Settings {
         settings.apply(path, source)?;
         settings.source = source.into();
         Ok(settings)
+    }
+
+    pub fn effective_portal_appearance(&self) -> EffectivePortalAppearance {
+        let color_scheme = match self.portal_appearance.color_scheme {
+            Some(ColorScheme::Default) => 0,
+            Some(ColorScheme::Dark) => 1,
+            Some(ColorScheme::Light) => 2,
+            None => match self.titlebar.theme {
+                TitlebarTheme::Dark => 1,
+                TitlebarTheme::Light => 2,
+            },
+        };
+        let accent_color = self.portal_appearance.accent_color.unwrap_or_else(|| {
+            let [r, g, b, a] = self.appearance.focus_color;
+            if a > 0.0 {
+                [
+                    (f64::from(r) / f64::from(a)).clamp(0.0, 1.0),
+                    (f64::from(g) / f64::from(a)).clamp(0.0, 1.0),
+                    (f64::from(b) / f64::from(a)).clamp(0.0, 1.0),
+                ]
+            } else {
+                [0.0, 0.0, 0.0]
+            }
+        });
+        EffectivePortalAppearance {
+            color_scheme,
+            accent_color,
+            contrast: u32::from(self.portal_appearance.high_contrast),
+            reduced_motion: u32::from(!self.animations.enabled()),
+        }
     }
 
     pub fn configured_output(&self, name: &str) -> ConfiguredOutput {
@@ -695,6 +751,7 @@ impl Settings {
                 "appearance" => reader.appearance(
                     node,
                     &mut self.appearance,
+                    &mut self.portal_appearance,
                     &mut self.shadow,
                     &mut self.titlebar,
                 )?,
@@ -1274,6 +1331,7 @@ impl Reader<'_> {
         &self,
         node: &KdlNode,
         appearance: &mut Appearance,
+        portal_appearance: &mut PortalAppearance,
         shadow: &mut ShadowStyle,
         titlebar: &mut TitlebarStyle,
     ) -> Result<(), Error> {
@@ -1283,6 +1341,31 @@ impl Reader<'_> {
         for node in children.nodes() {
             match node.name().value() {
                 "corner-radius" => appearance.corner_radius = self.nonnegative(node)? as u32,
+                "color-scheme" => {
+                    portal_appearance.color_scheme = Some(match self.string(node)? {
+                        "default" => ColorScheme::Default,
+                        "dark" => ColorScheme::Dark,
+                        "light" => ColorScheme::Light,
+                        _ => {
+                            return self.fail(
+                                node,
+                                "color-scheme must be \"default\", \"dark\", or \"light\"",
+                            );
+                        }
+                    });
+                }
+                "accent-color" => {
+                    portal_appearance.accent_color = Some(self.rgb_color(node)?);
+                }
+                "contrast" => {
+                    portal_appearance.high_contrast = match self.string(node)? {
+                        "normal" => false,
+                        "high" => true,
+                        _ => {
+                            return self.fail(node, "contrast must be \"normal\" or \"high\"");
+                        }
+                    };
+                }
                 "focus-ring" => {
                     self.shape(node, 0, &[], true)?;
                     let children = self.children(node)?;
@@ -1301,6 +1384,22 @@ impl Reader<'_> {
             }
         }
         Ok(())
+    }
+
+    fn rgb_color(&self, node: &KdlNode) -> Result<[f64; 3], Error> {
+        let value = self.string(node)?;
+        let Some(hex) = value
+            .strip_prefix('#')
+            .filter(|hex| hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        else {
+            return self.fail(node, "accent-color must be #RRGGBB");
+        };
+        let mut color = [0.0; 3];
+        for (index, channel) in color.iter_mut().enumerate() {
+            *channel =
+                f64::from(u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).unwrap()) / 255.0;
+        }
+        Ok(color)
     }
 
     fn int_range(&self, node: &KdlNode, min: i32, max: i32, message: &str) -> Result<i32, Error> {

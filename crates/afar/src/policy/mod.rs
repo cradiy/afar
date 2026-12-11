@@ -395,7 +395,12 @@ impl DesktopPolicy {
         server.set_floating_above_tiled(
             settings.layout.selected != crate::config::LayoutKind::Floating,
         );
+        let portal_appearance = settings.effective_portal_appearance();
         *self.settings.borrow_mut() = settings;
+        if let Some(channel) = &self.shortcuts.globals.borrow().portal_appearance {
+            *channel.current.lock().unwrap() = portal_appearance;
+            let _ = channel.wake.try_send(());
+        }
         if tabbed != previous_tabbed {
             self.layout.set_tabbed_rules(tabbed);
             self.reconcile_layout(server);

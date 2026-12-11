@@ -23,12 +23,14 @@ use zbus::{
 };
 
 use crate::{
-    config::{Chord, Settings},
-    global_shortcuts::{Kind, Notice, Owner, Registry},
+    config::{Chord, EffectivePortalAppearance, Settings},
+    global_shortcuts::{Kind, Notice, Owner, PortalAppearanceChannel, Registry},
 };
 
 mod backend;
+mod settings;
 use backend::{Backend, BackendSignals, SessionObject};
+use settings::SettingsBackend;
 
 const BUS: &str = "org.freedesktop.impl.portal.desktop.afar";
 const ROOT: &str = "/org/freedesktop/portal/desktop";
@@ -119,7 +121,17 @@ pub(crate) fn install<S: 'static>(
     let (ping, source) = make_ping()?;
     let (send, commands) = async_channel::bounded::<Message>(64);
     let (events, notifications) = async_channel::bounded(256);
-    registry.borrow_mut().portal = Some(events);
+    let initial_appearance = settings.borrow().effective_portal_appearance();
+    let appearance = Arc::new(Mutex::new(initial_appearance));
+    let (appearance_wake, appearance_changed) = async_channel::bounded(1);
+    {
+        let mut guard = registry.borrow_mut();
+        guard.portal = Some(events);
+        guard.portal_appearance = Some(PortalAppearanceChannel {
+            current: appearance.clone(),
+            wake: appearance_wake,
+        });
+    }
     let (stop, stopping) = async_channel::bounded(1);
     let mut sessions = BTreeMap::<u64, CoreSession>::new();
     let mut next = 0_u64;
@@ -154,13 +166,18 @@ pub(crate) fn install<S: 'static>(
         ping,
     };
     thread::Builder::new()
-        .name("afar-global-shortcuts".into())
+        .name("afar-portal".into())
         .spawn(move || {
             let shutdown = stopping.clone();
-            if let Err(error) = future::block_on(run(core.clone(), notifications, stopping))
-                && !shutdown.is_closed()
+            if let Err(error) = future::block_on(run(
+                core.clone(),
+                notifications,
+                appearance,
+                appearance_changed,
+                stopping,
+            )) && !shutdown.is_closed()
             {
-                log::warn!("GlobalShortcuts portal backend: {error}");
+                log::warn!("Afar portal backend: {error}");
             }
             let _ = future::block_on(core.action(Action::Stop));
         })?;
@@ -216,6 +233,7 @@ fn process(
             }
             sessions.clear();
             registry.portal = None;
+            registry.portal_appearance = None;
             Ok(Answer::Done)
         }
         Action::Bind(id, owner, definitions) => {
@@ -326,10 +344,13 @@ fn sender(header: &Header<'_>) -> fdo::Result<String> {
 async fn run(
     core: Core,
     events: Receiver<Notice>,
+    appearance: Arc<Mutex<EffectivePortalAppearance>>,
+    appearance_changed: Receiver<()>,
     stop: Receiver<()>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let metadata: Metadata = Arc::new(Mutex::new(HashMap::new()));
     let creation = Arc::new(async_lock::Mutex::new(()));
+    let mut last_appearance = *appearance.lock().unwrap();
     let connection = zbus::connection::Builder::session()?
         .name(BUS)?
         .max_queued(64)
@@ -341,20 +362,30 @@ async fn run(
                 metadata: metadata.clone(),
             },
         )?
+        .serve_at(
+            ROOT,
+            SettingsBackend {
+                appearance: appearance.clone(),
+            },
+        )?
         .build()
         .await?;
     let dbus = zbus::fdo::DBusProxy::new(&connection).await?;
     let mut owners = dbus.receive_name_owner_changed().await?;
     enum Next {
         Notice(Result<Notice, async_channel::RecvError>),
+        Appearance(Result<(), async_channel::RecvError>),
         Owner(Option<zbus::fdo::NameOwnerChanged>),
         Stop,
     }
     loop {
         let next = future::or(
-            future::or(async { Next::Notice(events.recv().await) }, async {
-                Next::Owner(owners.next().await)
-            }),
+            future::or(
+                future::or(async { Next::Notice(events.recv().await) }, async {
+                    Next::Appearance(appearance_changed.recv().await)
+                }),
+                async { Next::Owner(owners.next().await) },
+            ),
             async {
                 let _ = stop.recv().await;
                 Next::Stop
@@ -362,7 +393,17 @@ async fn run(
         )
         .await;
         match next {
-            Next::Stop | Next::Notice(Err(_)) | Next::Owner(None) => break,
+            Next::Stop | Next::Notice(Err(_)) | Next::Appearance(Err(_)) | Next::Owner(None) => {
+                break;
+            }
+            Next::Appearance(Ok(())) => {
+                let current = *appearance.lock().unwrap();
+                if current != last_appearance {
+                    let emitter = SignalEmitter::new(&connection, ROOT)?;
+                    settings::emit_changes(&emitter, last_appearance, current).await?;
+                    last_appearance = current;
+                }
+            }
             Next::Owner(Some(event)) => {
                 let args = event.args()?;
                 if args.name().starts_with(':') && args.new_owner().is_none() {

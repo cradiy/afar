@@ -11,6 +11,7 @@ impl PartialEq for Settings {
             && self.outputs == other.outputs
             && self.animations == other.animations
             && self.appearance == other.appearance
+            && self.portal_appearance == other.portal_appearance
             && self.shadow == other.shadow
             && self.titlebar == other.titlebar
             && self.bindings == other.bindings

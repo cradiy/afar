@@ -67,14 +67,16 @@ The Cargo workspace contains five member crates:
 - `crates/afar`: Main compositor executable (`afar`), KDL 2 configuration loader
   and atomic hot-reload owner, built-in layout/navigation policy, `afar-control`
   v1 server, non-blocking application launch worker, and
-  `org.freedesktop.impl.portal.GlobalShortcuts` backend.
+  `org.freedesktop.impl.portal.GlobalShortcuts` and
+  `org.freedesktop.impl.portal.Settings` backends.
 - `crates/afar-control`: Shared `afar-control` v1 protocol framing, action
   definitions, client implementation, and `afar-ctl` CLI binary.
 - `crates/afar-protocols`: Wayland protocol bindings generated via
   `wayland-scanner` (`appmenu`, `afar-appmenu-v1`, `afar-always-on-top-v1`,
   `xdg-session-management-v1`).
-- `crates/afar-portal`: Standalone `org.freedesktop.impl.portal.ScreenCast`
-  service capturing outputs/windows over standard Wayland protocols into PipeWire.
+- `crates/afar-portal`: Standalone `org.freedesktop.impl.portal.ScreenCast` and
+  `org.freedesktop.impl.portal.Screenshot` (including `PickColor`) service over
+  standard Wayland protocols and PipeWire.
 
 ### Backend modes and rendering
 
@@ -244,10 +246,13 @@ reconnecting shell restores its projection atomically via `events.subscribe`.
 
 Desktop portal integration uses standard `xdg-desktop-portal` interfaces:
 
-- `org.freedesktop.impl.portal.GlobalShortcuts` runs in `afar` using the same
-  shortcut parser and precedence engine as KDL bindings and `shortcuts.*` RPCs.
-- `org.freedesktop.impl.portal.ScreenCast` runs in `afar-portal` over standard
-  Wayland screencopy/image-copy capture and PipeWire.
+- `org.freedesktop.impl.portal.GlobalShortcuts` and
+  `org.freedesktop.impl.portal.Settings` run in `afar`, sharing the shortcut
+  parser/precedence engine and live KDL appearance settings (`color-scheme`,
+  `accent-color`, `contrast`, `reduced-motion`).
+- `org.freedesktop.impl.portal.ScreenCast` and
+  `org.freedesktop.impl.portal.Screenshot` (including `PickColor`) run in
+  `afar-portal` over standard Wayland capture/layer-shell protocols and PipeWire.
 
 Notifications, audio/network/power UI, and lock-screen visual authentication
 surfaces are external to the compositor core; `ext_session_lock_v1` enforcement

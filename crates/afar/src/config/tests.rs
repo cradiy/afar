@@ -1159,3 +1159,57 @@ fn screenshot_actions_have_defaults_and_parse_custom_bindings() {
         );
     }
 }
+
+#[test]
+fn portal_appearance_defaults_and_overrides_parse_cleanly() {
+    let defaults = Settings::defaults();
+    let effective = defaults.effective_portal_appearance();
+    // default.kdl sets titlebar theme "dark", focus-ring "#c49bff", animations enabled #true.
+    assert_eq!(effective.color_scheme, 1);
+    assert_eq!(effective.contrast, 0);
+    assert_eq!(effective.reduced_motion, 0);
+    assert!((effective.accent_color[0] - (0xc4 as f64 / 255.0)).abs() < 1e-4);
+    assert!((effective.accent_color[1] - (0x9b as f64 / 255.0)).abs() < 1e-4);
+    assert!((effective.accent_color[2] - 1.0).abs() < 1e-4);
+
+    let custom = Settings::parse(
+        Path::new("portal-appearance.kdl"),
+        r##"
+        animations {
+            enabled #false
+        }
+        appearance {
+            color-scheme "light"
+            accent-color "#336699"
+            contrast "high"
+        }
+        "##,
+    )
+    .unwrap();
+    let effective = custom.effective_portal_appearance();
+    assert_eq!(effective.color_scheme, 2);
+    assert_eq!(effective.contrast, 1);
+    assert_eq!(effective.reduced_motion, 1);
+    assert!((effective.accent_color[0] - (0x33 as f64 / 255.0)).abs() < 1e-9);
+    assert!((effective.accent_color[1] - (0x66 as f64 / 255.0)).abs() < 1e-9);
+    assert!((effective.accent_color[2] - (0x99 as f64 / 255.0)).abs() < 1e-9);
+
+    let no_pref = Settings::parse(
+        Path::new("portal-default.kdl"),
+        "appearance { color-scheme \"default\"; }",
+    )
+    .unwrap();
+    assert_eq!(no_pref.effective_portal_appearance().color_scheme, 0);
+
+    for invalid in [
+        "appearance { color-scheme \"auto\"; }",
+        "appearance { accent-color \"#336699ff\"; }",
+        "appearance { accent-color \"blue\"; }",
+        "appearance { contrast \"ultra\"; }",
+    ] {
+        assert!(
+            Settings::parse(Path::new("invalid-portal-appearance.kdl"), invalid).is_err(),
+            "expected failure for {invalid}"
+        );
+    }
+}

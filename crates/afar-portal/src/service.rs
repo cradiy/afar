@@ -493,6 +493,197 @@ impl Backend {
     }
 }
 
+struct ScreenshotBackend {
+    path: PathBuf,
+    access: Option<String>,
+}
+
+impl ScreenshotBackend {
+    async fn request(
+        &self,
+        server: &ObjectServer,
+        path: &OwnedObjectPath,
+        owner: String,
+    ) -> fdo::Result<async_channel::Receiver<()>> {
+        let (cancel, cancelled) = async_channel::bounded(1);
+        if !server.at(path, Request { owner, cancel }).await? {
+            return Err(fdo::Error::InvalidArgs(
+                "Request path is already in use".into(),
+            ));
+        }
+        Ok(cancelled)
+    }
+
+    async fn run_screenshot(
+        &self,
+        connection: &Connection,
+        handle: &OwnedObjectPath,
+        app_id: &str,
+        parent_window: &str,
+        interactive: bool,
+        cancelled: async_channel::Receiver<()>,
+    ) -> Result<(u32, Dict)> {
+        let sources = future::or(
+            async { Some(crate::discover(self.path.clone()).await) },
+            async {
+                let _ = cancelled.recv().await;
+                None
+            },
+        )
+        .await;
+        let Some(sources) = sources else {
+            return Ok((1, Dict::new()));
+        };
+        let sources = sources?;
+        if sources.is_empty() {
+            return Ok((2, Dict::new()));
+        }
+        let target = if interactive {
+            let application = if app_id.is_empty() {
+                "An application"
+            } else {
+                app_id
+            };
+            let subtitle = format!("{application} wants to take a screenshot");
+            let selected = crate::selector::select_with_prompt(
+                connection,
+                self.access.as_deref(),
+                handle,
+                app_id,
+                parent_window,
+                false,
+                &sources,
+                crate::selector::Prompt {
+                    title: "Take a screenshot",
+                    subtitle: &subtitle,
+                    body: "Choose what this application may capture.",
+                    choice_label: "Capture",
+                    grant_label: "Capture",
+                },
+                async {
+                    let _ = cancelled.recv().await;
+                },
+            )
+            .await?;
+            let Some(indices) = selected else {
+                return Ok((1, Dict::new()));
+            };
+            sources[indices[0]].target.clone()
+        } else {
+            let Some(monitor) = sources
+                .iter()
+                .find(|source| matches!(source.target, SourceTarget::Monitor(_)))
+            else {
+                return Ok((2, Dict::new()));
+            };
+            monitor.target.clone()
+        };
+        let Some(frame) =
+            crate::screenshot::capture_one_frame(self.path.clone(), target, false, cancelled)
+                .await?
+        else {
+            return Ok((1, Dict::new()));
+        };
+        let (_file_path, uri) =
+            crate::screenshot::write_screenshot_png(frame.size, &frame.pixels)?;
+        Ok((
+            0,
+            HashMap::from([(
+                "uri".into(),
+                OwnedValue::from(zbus::zvariant::Str::from(uri)),
+            )]),
+        ))
+    }
+}
+
+#[zbus::interface(name = "org.freedesktop.impl.portal.Screenshot")]
+impl ScreenshotBackend {
+    #[zbus(property, name = "version")]
+    fn version(&self) -> u32 {
+        2
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn screenshot(
+        &self,
+        handle: OwnedObjectPath,
+        app_id: String,
+        parent_window: String,
+        options: Dict,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> fdo::Result<(u32, Dict)> {
+        let owner = frontend(connection, &header).await?;
+        let interactive = options
+            .get("interactive")
+            .map(bool::try_from)
+            .transpose()
+            .map_err(|_| fdo::Error::InvalidArgs("interactive must be a boolean".into()))?
+            .unwrap_or(false);
+        let cancelled = self
+            .request(connection.object_server(), &handle, owner)
+            .await?;
+        let outcome = self
+            .run_screenshot(
+                connection,
+                &handle,
+                &app_id,
+                &parent_window,
+                interactive,
+                cancelled,
+            )
+            .await;
+        connection
+            .object_server()
+            .remove::<Request, _>(&handle)
+            .await?;
+        match outcome {
+            Ok(reply) => Ok(reply),
+            Err(error) => {
+                log::warn!("Screenshot failed: {error}");
+                Ok((2, Dict::new()))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn pick_color(
+        &self,
+        handle: OwnedObjectPath,
+        _app_id: String,
+        _parent_window: String,
+        _options: Dict,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> fdo::Result<(u32, Dict)> {
+        let owner = frontend(connection, &header).await?;
+        let cancelled = self
+            .request(connection.object_server(), &handle, owner)
+            .await?;
+        let outcome = crate::picker::pick_color(self.path.clone(), cancelled).await;
+        connection
+            .object_server()
+            .remove::<Request, _>(&handle)
+            .await?;
+        match outcome {
+            Ok(Some((r, g, b))) => Ok((
+                0,
+                HashMap::from([(
+                    "color".into(),
+                    Value::from((r, g, b))
+                        .try_to_owned()
+                        .map_err(|error| fdo::Error::Failed(error.to_string()))?,
+                )]),
+            )),
+            Ok(None) => Ok((1, Dict::new())),
+            Err(error) => {
+                log::warn!("PickColor failed: {error}");
+                Ok((2, Dict::new()))
+            }
+        }
+    }
+}
+
 pub async fn serve(path: PathBuf, access: Option<String>) -> Result<()> {
     if let Some(name) = &access {
         let _: zbus::names::WellKnownName<'_> = name.as_str().try_into()?;
@@ -503,12 +694,13 @@ pub async fn serve(path: PathBuf, access: Option<String>) -> Result<()> {
         .serve_at(
             ROOT,
             Backend {
-                path,
-                access,
+                path: path.clone(),
+                access: access.clone(),
                 sessions: sessions.clone(),
                 streams: Arc::new(Semaphore::new(4)),
             },
         )?
+        .serve_at(ROOT, ScreenshotBackend { path, access })?
         .build()
         .await?;
     let dbus = zbus::fdo::DBusProxy::new(&connection).await?;

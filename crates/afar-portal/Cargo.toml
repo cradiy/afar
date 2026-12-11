@@ -13,9 +13,11 @@ env_logger.workspace = true
 futures-lite.workspace = true
 log.workspace = true
 pipewire.workspace = true
+png.workspace = true
 rustix.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true
+wayland-protocols-wlr.workspace = true
 zbus.workspace = true
 
 [dev-dependencies]

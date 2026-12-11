@@ -1,7 +1,7 @@
 use clap::Parser;
 
 #[derive(Parser)]
-#[command(about = "ScreenCast portal backend using standard Wayland capture and PipeWire")]
+#[command(about = "ScreenCast and Screenshot portal backend using standard Wayland protocols")]
 struct Options {
     /// Override the session's WAYLAND_DISPLAY socket.
     #[arg(long)]

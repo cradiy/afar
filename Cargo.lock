@@ -99,11 +99,13 @@ dependencies = [
  "futures-lite",
  "log",
  "pipewire",
+ "png",
  "rustix 1.1.6",
  "smithay",
  "tempfile",
  "wayland-client",
  "wayland-protocols",
+ "wayland-protocols-wlr",
  "zbus",
 ]
 

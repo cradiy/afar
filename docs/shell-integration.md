@@ -423,25 +423,39 @@ the connection and releases its binding. The Rust client exposes
 `next_shortcut_event`; clients combining shortcut and desktop notifications on one
 connection can use `next_notification`.
 
-### Standard XDG portals (`GlobalShortcuts` and `ScreenCast`)
+### Standard XDG portals (`GlobalShortcuts`, `Settings`, `ScreenCast`, and `Screenshot`)
 
-Afar provides two `xdg-desktop-portal` backend implementations:
+Afar provides two `xdg-desktop-portal` backend services covering four standard
+interfaces:
 
-- **`GlobalShortcuts`** (`org.freedesktop.impl.portal.desktop.afar`, v1): Runs
-  in `afar`, sharing shortcut trigger validation, occupancy, core input routing,
-  and configuration precedence with KDL bindings and `shortcuts.*` RPCs. The
-  backend accepts supported `preferred_trigger` values in XDG shortcut syntax
-  (e.g. `LOGO+space`) and does not advertise version 2 `ConfigureShortcuts`.
-- **`ScreenCast`** (`org.freedesktop.impl.portal.desktop.afar.screencast`,
-  provided by `afar-portal`): Bridges standard Wayland screen capture to
-  PipeWire streams, supporting an optional `--access-backend` D-Bus selector for
-  shell-provided capture prompts.
+- **`GlobalShortcuts` & `Settings`** (`org.freedesktop.impl.portal.desktop.afar`):
+  Runs inside `afar`.
+  - `GlobalShortcuts` (v1) shares shortcut trigger validation, occupancy, core
+    input routing, and configuration precedence with KDL bindings and
+    `shortcuts.*` RPCs. The backend accepts supported `preferred_trigger` values
+    in XDG shortcut syntax (e.g. `LOGO+space`) and does not advertise version 2
+    `ConfigureShortcuts`.
+  - `Settings` (v1) publishes `org.freedesktop.appearance` (`color-scheme`,
+    `accent-color`, `contrast`, and `reduced-motion` derived from
+    `animations.enabled`) with live `SettingChanged` signals on KDL reload.
+- **`ScreenCast` & `Screenshot`**
+  (`org.freedesktop.impl.portal.desktop.afar.screencast`, provided by
+  `afar-portal`):
+  - `ScreenCast` (v3) bridges standard Wayland screen capture to PipeWire
+    streams, supporting an optional `--access-backend` D-Bus selector for
+    shell-provided capture prompts.
+  - `Screenshot` (v2) implements `Screenshot` (one-shot PNG capture via
+    `ext_image_copy_capture_v1`, optionally prompting through `Access` when
+    `interactive` is set) and `PickColor` (frozen fullscreen
+    `zwlr_layer_shell_v1` overlay with `wp_cursor_shape_v1` crosshair cursor and
+    pixel RGB sampling).
 
 Install `data/afar.portal` and `data/afar-screencast.portal` under
 `$datadir/xdg-desktop-portal/portals/`, `data/afar-portals.conf` under
-`$datadir/xdg-desktop-portal/` (routing `GlobalShortcuts` to `afar`, `ScreenCast`
-to `afar-screencast`, and falling back to `default=gtk` for standard portals not
-implemented by Afar such as `Settings`, `FileChooser`, and `OpenURI`), and
+`$datadir/xdg-desktop-portal/` (routing `GlobalShortcuts` and `Settings` to
+`afar`, `ScreenCast` and `Screenshot` to `afar-screencast`, and falling back to
+`default=gtk` for standard portals not implemented by Afar such as `FileChooser`
+and `OpenURI`), and
 `data/org.freedesktop.impl.portal.desktop.afar.screencast.service` under the
 D-Bus session services directory when packaging an Afar desktop session. Test
 nested instances with an independent D-Bus session to keep portal routing

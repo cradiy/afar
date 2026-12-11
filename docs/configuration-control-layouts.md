@@ -100,7 +100,11 @@ validator accepts these top-level sections:
     `"scale"` | `"card"` | `"suck"` | `"fold"` | `"vortex"`, default `"genie"`,
     shared by Dock launch, minimize, and restore animations with automatic
     `Bottom` / `Top` / `Left` / `Right` dock edge adaptation).
-  - `appearance`: `corner-radius`, `focus-ring` (`width`, `color`), `shadow`
+  - `appearance`: `corner-radius`, `color-scheme` (`"default"` | `"dark"` |
+    `"light"`, optional; defaults from `titlebar.theme` and feeds
+    `org.freedesktop.impl.portal.Settings`), `accent-color` (`"#RRGGBB"`,
+    optional; defaults from `focus-ring.color`), `contrast` (`"normal"` |
+    `"high"`, default `"normal"`), `focus-ring` (`width`, `color`), `shadow`
     (`enabled`, `radius`, `unfocused-radius`, `spread`, `offset-x`,
     `offset-y`, `color`, `unfocused-color`, `floating-only`), `titlebar`
     (`enabled`, `height`, `theme`, `buttons-side`, `buttons`, `button-style`,

@@ -1,10 +1,14 @@
-use std::{collections::BTreeMap, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
 use afar_control::{Failure, Publisher, Reply, Request, Responder, json};
 use afar_core::wayland::WaylandServer;
 use smithay::input::keyboard::Keycode;
 
-use crate::config::{Chord, Settings};
+use crate::config::{Chord, EffectivePortalAppearance, Settings};
 
 pub(crate) const BINDING_LIMIT: usize = 256;
 const OWNER_LIMIT: usize = 64;
@@ -39,6 +43,11 @@ pub(crate) struct Notice {
     pub timestamp: u64,
 }
 
+pub(crate) struct PortalAppearanceChannel {
+    pub current: Arc<Mutex<EffectivePortalAppearance>>,
+    pub wake: async_channel::Sender<()>,
+}
+
 pub(crate) struct Registry {
     entries: BTreeMap<BindingId, Binding>,
     chords: BTreeMap<Chord, BindingId>,
@@ -46,6 +55,7 @@ pub(crate) struct Registry {
     epoch: Instant,
     notices: Vec<Notice>,
     pub portal: Option<async_channel::Sender<Notice>>,
+    pub portal_appearance: Option<PortalAppearanceChannel>,
 }
 
 impl Default for Registry {
@@ -57,6 +67,7 @@ impl Default for Registry {
             epoch: Instant::now(),
             notices: Vec::new(),
             portal: None,
+            portal_appearance: None,
         }
     }
 }
