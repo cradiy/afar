@@ -1285,7 +1285,9 @@ fn set_output_scale(server: &mut WaylandServer, request: Request) -> Reply {
                 NotFound => "not_found",
                 Locked => "locked",
                 Inactive => "inactive",
-                Invalid | TooLarge | UnsupportedMode | DynamicMode => "invalid_params",
+                Invalid | TooLarge | UnsupportedMode | DynamicMode | DynamicDisable => {
+                    "invalid_params"
+                }
             },
             error.to_string(),
         )

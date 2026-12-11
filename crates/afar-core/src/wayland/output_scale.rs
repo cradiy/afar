@@ -57,6 +57,7 @@ pub enum OutputVrr {
 /// Static configuration overrides for a named output head.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ConfiguredOutput {
+    pub enabled: Option<bool>,
     pub scale: Option<OutputScale>,
     pub mode: Option<OutputModePreference>,
     pub position: Option<Point<i32, Logical>>,
@@ -118,6 +119,7 @@ pub enum OutputScaleError {
     TooLarge,
     UnsupportedMode,
     DynamicMode,
+    DynamicDisable,
     NotFound,
     Locked,
     Inactive,
@@ -133,6 +135,7 @@ impl fmt::Display for OutputScaleError {
             }
             Self::UnsupportedMode => "Output does not advertise the requested mode",
             Self::DynamicMode => "Output mode cannot be configured on a dynamic output",
+            Self::DynamicDisable => "Output cannot be disabled on a dynamic output",
             Self::NotFound => "Output does not exist",
             Self::Locked => "Output scale cannot change while the session is locked",
             Self::Inactive => "Output scale cannot change while input is inactive",
@@ -189,6 +192,9 @@ impl WaylandServer {
                 .get(&output.output.name())
                 .copied()
                 .unwrap_or_default();
+            if output.dynamic_mode && configured.enabled == Some(false) {
+                return Err(OutputScaleError::DynamicDisable);
+            }
             let target_size = if let Some(preference) = configured.mode {
                 if output.dynamic_mode {
                     return Err(OutputScaleError::DynamicMode);
@@ -595,6 +601,30 @@ mod tests {
                 .1
                 .scale,
             2.
+        );
+
+        // Fixed KMS outputs accept enabled=false; dynamic outputs reject it.
+        let disable_fixed = [(
+            "DP-1".into(),
+            ConfiguredOutput {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )]
+        .into();
+        assert!(server.validate_configured_outputs(&disable_fixed).is_ok());
+
+        let disable_dynamic = [(
+            "afar-nested-0".into(),
+            ConfiguredOutput {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )]
+        .into();
+        assert_eq!(
+            server.validate_configured_outputs(&disable_dynamic),
+            Err(OutputScaleError::DynamicDisable)
         );
     }
 }

@@ -132,6 +132,7 @@ impl Session {
                     || redraw
                     || session.lid_pending
                     || server.pending_output_change().is_some()
+                    || session.has_pending_configured_output_enabled()
                 {
                     session.queue_render();
                 }
@@ -600,18 +601,40 @@ impl Session {
                         (output.name() == description.name).then(|| output.downgrade())
                     })
                     .expect("configured output is published");
-                if replacement.is_none() {
+                let configured_enabled = self.policy.configured_output(&description.name).enabled;
+                let mut desktop_enabled = true;
+                let mut applied_configured_enabled = configured_enabled;
+                if configured_enabled == Some(false) {
+                    match device.set_output_enabled(&id, false) {
+                        Ok(_) => {
+                            if server.park_output(&identity) {
+                                desktop_enabled = false;
+                            } else {
+                                applied_configured_enabled = None;
+                            }
+                        }
+                        Err(error) => {
+                            log::warn!(
+                                "Cannot disable configured output {} on attach: {error}",
+                                description.name
+                            );
+                            applied_configured_enabled = None;
+                        }
+                    }
+                }
+                if replacement.is_none() && desktop_enabled {
                     added.push(identity.clone());
                 }
                 output.binding = Some(OutputBinding {
                     kms: Some(id),
                     description,
                     identity,
-                    desktop_enabled: true,
+                    desktop_enabled,
                     internal: connector.is_internal(),
                     lid_disabled: false,
+                    configured_enabled: applied_configured_enabled,
                 });
-                if self.lid_closed && connector.is_internal() {
+                if self.lid_closed && connector.is_internal() && desktop_enabled {
                     self.lid_pending = true;
                 }
             } else if let Some(binding) = &mut output.binding {

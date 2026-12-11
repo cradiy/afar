@@ -13,11 +13,136 @@ impl Session {
         let server = source.server_mut();
         if server.pending_output_change().is_some()
             || server.has_pending_configured_output_modes()
+            || self.has_pending_configured_output_enabled()
             || self.lid_pending
         {
             self.update(server, false, false)?;
         }
         Ok(())
+    }
+
+    pub(super) fn has_pending_configured_output_enabled(&self) -> bool {
+        let Some(selected) = self
+            .device
+            .as_ref()
+            .filter(|device| device.state == DeviceState::Connected)
+        else {
+            return false;
+        };
+        selected.outputs.values().any(|output| {
+            output.binding.as_ref().is_some_and(|binding| {
+                binding.kms.is_some()
+                    && self
+                        .policy
+                        .configured_output(&binding.description.name)
+                        .enabled
+                        != binding.configured_enabled
+            })
+        })
+    }
+
+    pub(super) fn apply_configured_output_enabled(
+        &mut self,
+        device: &mut DirectDevice,
+        server: &mut WaylandServer,
+    ) -> Result<bool> {
+        if !self.seat.is_active() || !device.kms().is_active() || server.session_locked() {
+            return Ok(false);
+        }
+        let Some(selected) = self
+            .device
+            .as_mut()
+            .filter(|device| device.state == DeviceState::Connected)
+        else {
+            return Ok(false);
+        };
+        let mut changed = false;
+        let mut redraw = false;
+        let mut reenabled = false;
+        for output in selected.outputs.values_mut() {
+            let Some(binding) = output.binding.as_mut() else {
+                continue;
+            };
+            let Some(id) = binding.kms.as_ref() else {
+                continue;
+            };
+            let desired = self
+                .policy
+                .configured_output(&binding.description.name)
+                .enabled;
+            if desired == binding.configured_enabled {
+                continue;
+            }
+            let want_enabled = desired.unwrap_or(true);
+            if !want_enabled {
+                if binding.desktop_enabled {
+                    match device.set_output_enabled(id, false) {
+                        Ok(_) => {
+                            if let Some(token) = output.cursor_timer.take() {
+                                self.handle.remove(token);
+                            }
+                            if server.park_output(&binding.identity) {
+                                binding.desktop_enabled = false;
+                                binding.lid_disabled = false;
+                                binding.configured_enabled = desired;
+                                changed = true;
+                            }
+                        }
+                        Err(DirectDeviceError::Kms(KmsError::FramePending)) => {}
+                        Err(error) => {
+                            log::warn!(
+                                "Cannot disable configured output {}: {error}",
+                                binding.description.name
+                            );
+                            binding.configured_enabled = desired;
+                        }
+                    }
+                } else {
+                    binding.lid_disabled = false;
+                    binding.configured_enabled = desired;
+                }
+            } else if binding.internal && self.lid_closed {
+                binding.configured_enabled = desired;
+                binding.lid_disabled = !binding.desktop_enabled;
+            } else if !binding.desktop_enabled {
+                match device.set_output_enabled(id, true) {
+                    Ok(needs_redraw) => {
+                        if let Some(identity) =
+                            server.unpark_output(&binding.identity, &binding.description)
+                        {
+                            binding.identity = identity;
+                            binding.desktop_enabled = true;
+                            binding.lid_disabled = false;
+                            binding.configured_enabled = desired;
+                            device.sync_output_scanout_feedback(id, &binding.identity, server);
+                            if let Err(error) = device.enable_gamma_control(id, server) {
+                                log::warn!("Output gamma control unavailable: {error}");
+                            }
+                            changed = true;
+                            reenabled = true;
+                            redraw |= needs_redraw;
+                        }
+                    }
+                    Err(DirectDeviceError::Kms(KmsError::FramePending)) => {}
+                    Err(error) => {
+                        log::warn!(
+                            "Cannot re-enable configured output {}: {error}",
+                            binding.description.name
+                        );
+                        binding.configured_enabled = desired;
+                    }
+                }
+            } else {
+                binding.configured_enabled = desired;
+            }
+        }
+        if reenabled {
+            self.policy.configure_outputs_on_attach(server)?;
+        }
+        if redraw {
+            self.queue_render();
+        }
+        Ok(changed)
     }
 
     pub(super) fn apply_configured_output_modes(
@@ -216,7 +341,11 @@ impl Session {
                         );
                     }
                 }
-            } else if !self.lid_closed && binding.lid_disabled && !binding.desktop_enabled {
+            } else if !self.lid_closed
+                && binding.lid_disabled
+                && !binding.desktop_enabled
+                && binding.configured_enabled != Some(false)
+            {
                 match device.set_output_enabled(id, true) {
                     Ok(needs_redraw) => {
                         if let Some(identity) =

@@ -81,17 +81,19 @@ validator accepts these top-level sections:
     are bounded (depth 16, 64 files) with cycle detection and exact file/line
     error reporting. Included files (including missing `optional=#true` targets)
     are automatically watched for atomic hot reload.
-  - `output "<NAME>" { mode "<W>x<H>[@<Hz>]"; position x=<i32> y=<i32>; transform "<name>"; scale <f64>; vrr #false|#true|"on-demand"; allow-tearing #true|#false; }`:
-    Per-output display configuration (any unique subset of `mode`, `position`,
-    `transform`, `scale`, `vrr`, and `allow-tearing`, with at least one setting;
-    transforms: `normal`, `90`, `180`, `270`, `flipped`, `flipped-90`,
-    `flipped-180`, `flipped-270`; `vrr` accepts `#false`/`"off"`, `#true`/`"on"`,
+  - `output "<NAME>" { enabled #true|#false; mode "<W>x<H>[@<Hz>]"; position x=<i32> y=<i32>; transform "<name>"; scale <f64>; vrr #false|#true|"on-demand"; allow-tearing #true|#false; }`:
+    Per-output display configuration (any unique subset of `enabled`, `mode`,
+    `position`, `transform`, `scale`, `vrr`, and `allow-tearing`, with at least
+    one setting; `enabled #false` parks and turns off the named KMS head on
+    attach or hot reload while preserving runtime `zwlr_output_management_v1`
+    toggles across unrelated reloads; transforms: `normal`, `90`, `180`, `270`,
+    `flipped`, `flipped-90`, `flipped-180`, `flipped-270`; `vrr` accepts `#false`/`"off"`, `#true`/`"on"`,
     or `"on-demand"` to enable adaptive sync only while a foreground fullscreen
     window occupies that output; `allow-tearing` defaults to `#true` so clients
     explicitly opting in via `wp_tearing_control_v1` can use asynchronous page
     flips when VRR is inactive). `config.get --source runtime` exports
-    per-output scales and preserves `output-defaults`, `mode`, `position`,
-    `transform`, `vrr`, and `allow-tearing`.
+    per-output scales and preserves `output-defaults`, `enabled`, `mode`,
+    `position`, `transform`, `vrr`, and `allow-tearing`.
   - `spawn-at-startup "<EXECUTABLE>" ["<ARG>"...]`: Literal startup argument
     vectors launched once after session output readiness.
 - **Singleton sections**:

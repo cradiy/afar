@@ -260,6 +260,7 @@ output "DP-2" {
     assert_eq!(
         settings.outputs["DP-1"],
         afar_core::wayland::ConfiguredOutput {
+            enabled: None,
             scale: Some(afar_core::wayland::OutputScale::new(1.25).unwrap()),
             mode: Some(afar_core::wayland::OutputModePreference {
                 width: 2560,
@@ -275,6 +276,7 @@ output "DP-2" {
     assert_eq!(
         settings.outputs["HDMI-A-1"],
         afar_core::wayland::ConfiguredOutput {
+            enabled: None,
             scale: None,
             mode: Some(afar_core::wayland::OutputModePreference {
                 width: 1920,
@@ -290,6 +292,7 @@ output "DP-2" {
     assert_eq!(
         settings.outputs["DP-2"],
         afar_core::wayland::ConfiguredOutput {
+            enabled: None,
             scale: None,
             mode: Some(afar_core::wayland::OutputModePreference {
                 width: 3840,
@@ -1397,4 +1400,35 @@ fn include_merges_nested_files_handles_optional_and_rejects_cycles_or_errors_wit
         cycle_err.message.contains("cyclic include"),
         "unexpected error: {cycle_err}"
     );
+}
+
+#[test]
+fn output_enabled_parses_booleans_and_rejects_invalid_values_or_defaults() {
+    let parsed = Settings::parse(
+        Path::new("output-enabled.kdl"),
+        r#"
+        output "drm-226-0-eDP-1" {
+            enabled #false
+        }
+        output "drm-226-0-DP-1" {
+            enabled #true
+            scale 1.25
+        }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(parsed.configured_output("drm-226-0-eDP-1").enabled, Some(false));
+    assert_eq!(parsed.configured_output("drm-226-0-DP-1").enabled, Some(true));
+    assert_eq!(parsed.configured_output("drm-226-0-HDMI-A-1").enabled, None);
+
+    for invalid in [
+        "output \"DP-1\" { enabled \"off\"; }",
+        "output \"DP-1\" { enabled #false; enabled #true; }",
+        "output-defaults { enabled #false; }",
+    ] {
+        assert!(
+            Settings::parse(Path::new("invalid-output-enabled.kdl"), invalid).is_err(),
+            "expected failure for {invalid}"
+        );
+    }
 }

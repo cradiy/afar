@@ -1202,6 +1202,7 @@ impl Reader<'_> {
         let mut configured = ConfiguredOutput::default();
         for child in children.nodes() {
             match child.name().value() {
+                "enabled" => configured.enabled = Some(self.boolean(child)?),
                 "scale" => configured.scale = Some(self.output_scale(child)?),
                 "mode" => configured.mode = Some(self.output_mode(child)?),
                 "position" => configured.position = Some(self.output_position(child)?),
