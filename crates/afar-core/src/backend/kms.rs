@@ -28,7 +28,7 @@ use smithay::{
 };
 
 use super::{CrtcPlan, DrmOutputSnapshot, DrmProbe};
-use crate::wayland::OutputVrr;
+use crate::wayland::{ContentType, OutputVrr};
 
 mod cursor;
 mod description;
@@ -180,7 +180,32 @@ struct KmsOutput<F> {
     current_cursor: Option<CursorPlaneSlot>,
     vrr_support: VrrSupport,
     vrr_failed_target: Option<bool>,
+    content_type_prop: Option<ContentTypeProperty>,
+    current_content_type: Option<u64>,
+    failed_content_type: Option<u64>,
     primary_fb_id_prop: Option<property::Handle>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ContentTypeProperty {
+    handle: property::Handle,
+    no_data: Option<u64>,
+    graphics: Option<u64>,
+    photo: Option<u64>,
+    cinema: Option<u64>,
+    game: Option<u64>,
+}
+
+impl ContentTypeProperty {
+    fn value_for(&self, content_type: ContentType) -> Option<u64> {
+        match content_type {
+            ContentType::None => self.no_data.or(self.graphics),
+            ContentType::Photo => self.photo.or(self.no_data),
+            ContentType::Video => self.cinema.or(self.no_data),
+            ContentType::Game => self.game.or(self.no_data),
+            _ => self.no_data.or(self.graphics),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -374,6 +399,54 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
         }
     }
 
+    /// Synchronize the connector's standard DRM `"content type"` property
+    /// (for example, TV/monitor Game Mode or Cinema Mode) to `content_type`.
+    pub(crate) fn sync_output_content_type(
+        &mut self,
+        id: &KmsOutputId,
+        content_type: ContentType,
+    ) -> bool {
+        if !self.drm.is_active()
+            || self
+                .pending
+                .get(&id.0.crtc)
+                .is_some_and(Option::is_some)
+        {
+            return false;
+        }
+        let Some(output) = self.outputs.get_mut(id) else {
+            return false;
+        };
+        let Some(prop) = output.content_type_prop else {
+            return false;
+        };
+        let Some(raw) = prop.value_for(content_type) else {
+            return false;
+        };
+        if output.current_content_type == Some(raw) || output.failed_content_type == Some(raw) {
+            return false;
+        }
+        match self
+            .drm
+            .device_fd()
+            .set_property(id.0.connector, prop.handle, raw)
+        {
+            Ok(()) => {
+                output.current_content_type = Some(raw);
+                output.failed_content_type = None;
+                true
+            }
+            Err(error) => {
+                log::debug!(
+                    "Cannot set DRM content type={content_type:?} on connector {:?}: {error}",
+                    id.0.connector
+                );
+                output.failed_content_type = Some(raw);
+                false
+            }
+        }
+    }
+
     pub fn cursor_size(&self) -> Size<u32, BufferCoord> {
         self.drm.cursor_size()
     }
@@ -559,6 +632,10 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
                 .surface
                 .vrr_supported(id.0.connector)
                 .unwrap_or(VrrSupport::NotSupported);
+            output.content_type_prop =
+                lookup_connector_content_type(self.drm.device_fd(), id.0.connector);
+            output.current_content_type = None;
+            output.failed_content_type = None;
         }
         for submission in self.pending.values_mut().flatten() {
             submission.frame = None;
@@ -630,6 +707,7 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
         let vrr_support = surface
             .vrr_supported(connector)
             .unwrap_or(VrrSupport::NotSupported);
+        let content_type_prop = lookup_connector_content_type(self.drm.device_fd(), connector);
         let primary_fb_id_prop =
             lookup_plane_property(self.drm.device_fd(), surface.plane(), "FB_ID");
         let id = KmsOutputId(Rc::new(OutputIdentity {
@@ -647,6 +725,9 @@ impl<F: KmsFramebuffer> KmsDevice<F> {
                 current_cursor: None,
                 vrr_support,
                 vrr_failed_target: None,
+                content_type_prop,
+                current_content_type: None,
+                failed_content_type: None,
                 primary_fb_id_prop,
             },
         );
@@ -1015,6 +1096,47 @@ fn lookup_plane_property(
     None
 }
 
+fn lookup_connector_content_type(
+    fd: &DrmDeviceFd,
+    connector: connector::Handle,
+) -> Option<ContentTypeProperty> {
+    let props = fd.get_properties(connector).ok()?;
+    for (handle, _) in props {
+        let info = fd.get_property(handle).ok()?;
+        if info.name().to_str().ok() != Some("content type") {
+            continue;
+        }
+        let property::ValueType::Enum(values) = info.value_type() else {
+            return None;
+        };
+        let mut parsed = ContentTypeProperty {
+            handle,
+            no_data: None,
+            graphics: None,
+            photo: None,
+            cinema: None,
+            game: None,
+        };
+        for item in values.values().1 {
+            match item.name().to_str().ok() {
+                Some("No Data") => parsed.no_data = Some(item.value()),
+                Some("Graphics") => parsed.graphics = Some(item.value()),
+                Some("Photo") => parsed.photo = Some(item.value()),
+                Some("Cinema") => parsed.cinema = Some(item.value()),
+                Some("Game") => parsed.game = Some(item.value()),
+                _ => {}
+            }
+        }
+        return (parsed.no_data.is_some()
+            || parsed.graphics.is_some()
+            || parsed.photo.is_some()
+            || parsed.cinema.is_some()
+            || parsed.game.is_some())
+        .then_some(parsed);
+    }
+    None
+}
+
 fn cursor_slot_unchanged(
     current: &Option<CursorPlaneSlot>,
     next: &Option<Option<CursorPlaneSlot>>,
@@ -1139,5 +1261,33 @@ impl<F: KmsFramebuffer> EventSource for KmsSource<F> {
     }
     fn unregister(&mut self, poll: &mut Poll) -> calloop::Result<()> {
         self.notifier.unregister(poll)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drm_content_type_property_maps_wayland_hints_and_falls_back_cleanly() {
+        let prop = ContentTypeProperty {
+            handle: property::Handle::from(std::num::NonZeroU32::new(1).unwrap()),
+            no_data: Some(0),
+            graphics: Some(1),
+            photo: Some(2),
+            cinema: Some(3),
+            game: Some(4),
+        };
+        assert_eq!(prop.value_for(ContentType::None), Some(0));
+        assert_eq!(prop.value_for(ContentType::Photo), Some(2));
+        assert_eq!(prop.value_for(ContentType::Video), Some(3));
+        assert_eq!(prop.value_for(ContentType::Game), Some(4));
+
+        // Partial enum (driver omits Game) falls back to No Data instead of guessing.
+        let partial = ContentTypeProperty {
+            game: None,
+            ..prop
+        };
+        assert_eq!(partial.value_for(ContentType::Game), Some(0));
     }
 }

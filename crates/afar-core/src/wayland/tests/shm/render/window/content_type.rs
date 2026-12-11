@@ -250,3 +250,70 @@ fn duplicate_content_type_objects_disconnect_only_the_offending_client() {
         ContentType::Game
     );
 }
+
+#[test]
+fn output_content_type_tracks_foreground_fullscreen_root_and_subsurface_hints() {
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            transform: Transform::Normal,
+            size: (80, 60).into(),
+            location: (0, 0).into(),
+            scale: 1.,
+            refresh_millihertz: 60_000,
+        },
+    );
+    let output = server.output_identity().unwrap();
+    let mut client = TestClient::connect(&mut server);
+    let native = Native::new(&client);
+    let red = scene::solid(&client, (80, 60), 0xffff0000);
+    native.map(&mut client, &mut server, &red);
+    let id = native.id(&server, &client);
+    server.place_window(&id, (0, 0).into());
+
+    let root_hint = hint(&client, &native.surface);
+    root_hint.set_content_type(wp_content_type_v1::Type::Game);
+    native.surface.commit();
+    client.sync(&mut server);
+
+    // Non-fullscreen window must not flip connector content type.
+    assert_eq!(server.output_content_type(&output), ContentType::None);
+
+    // Entering fullscreen exposes the root surface's Game hint.
+    native.top.set_fullscreen(None);
+    client.sync(&mut server);
+    native
+        .xdg
+        .ack_configure(*native.events.lock().unwrap().serials.last().unwrap());
+    native.surface.commit();
+    client.sync(&mut server);
+    assert_eq!(server.output_content_type(&output), ContentType::Game);
+
+    // When root surface has None, a child subsurface's Video hint is exposed.
+    root_hint.set_content_type(wp_content_type_v1::Type::None);
+    let child = client.create_surface();
+    let _sub = client
+        .probe
+        .subcompositor
+        .as_ref()
+        .unwrap()
+        .get_subsurface(&child, &native.surface, &client.queue.handle(), ());
+    let child_hint = hint(&client, &child);
+    child_hint.set_content_type(wp_content_type_v1::Type::Video);
+    child.attach(Some(&red.proxy), 0, 0);
+    child.commit();
+    native.surface.commit();
+    client.sync(&mut server);
+    assert_eq!(server.output_content_type(&output), ContentType::Video);
+
+    // Exiting fullscreen reverts connector content type to None.
+    native.top.unset_fullscreen();
+    client.sync(&mut server);
+    native
+        .xdg
+        .ack_configure(*native.events.lock().unwrap().serials.last().unwrap());
+    native.surface.commit();
+    client.sync(&mut server);
+    assert_eq!(server.output_content_type(&output), ContentType::None);
+}

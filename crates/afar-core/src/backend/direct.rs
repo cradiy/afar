@@ -313,6 +313,7 @@ impl DirectOutput {
             let vrr_policy = server.output_vrr_policy(identity);
             let fullscreen = server.output_has_foreground_fullscreen(identity);
             let vrr_changed = kms.sync_output_vrr(&self.id, vrr_policy, fullscreen);
+            let _ = kms.sync_output_content_type(&self.id, server.output_content_type(identity));
             let vrr_active = kms.output_vrr_enabled(&self.id);
             let allow_tearing = server.output_wants_tearing(identity) && !vrr_active;
             (vrr_changed, vrr_active, allow_tearing)

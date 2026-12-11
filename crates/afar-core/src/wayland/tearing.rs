@@ -16,11 +16,12 @@ use smithay::{
     },
     wayland::{
         Dispatch2, GlobalDispatch2,
-        compositor::{Cacheable, with_states},
+        compositor::{Cacheable, TraversalAction, with_states, with_surface_tree_downward},
+        content_type::ContentTypeSurfaceCachedState,
     },
 };
 
-use super::{OutputVrr, Resource, State, WaylandServer, WindowMode, WlSurface};
+use super::{ContentType, OutputVrr, Resource, State, WaylandServer, WindowMode, WlSurface};
 
 /// Per-surface double-buffered presentation hint from `wp_tearing_control_v1`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -268,4 +269,64 @@ impl WaylandServer {
             && window.output.as_ref() == Some(&output.output)
             && surface_tearing_hint(window.surface()) == TearingHint::Async
     }
+
+    /// Effective `wp_content_type_v1` hint for `identity`, derived from its
+    /// foreground fullscreen window's surface tree (root surface first, then
+    /// committed subsurfaces such as hardware video layers). Returns `None`
+    /// while locked or when no foreground fullscreen window occupies `identity`.
+    pub fn output_content_type(&self, identity: &WeakOutput) -> ContentType {
+        if self.state.session_lock.active() {
+            return ContentType::None;
+        }
+        let Some(output) = self.state.outputs.get(identity) else {
+            return ContentType::None;
+        };
+        let Some(window) = self
+            .state
+            .stacking
+            .iter()
+            .rev()
+            .map(|id| &self.state.windows[&id.surface])
+            .find(|window| {
+                window.output.as_ref() == Some(&output.output)
+                    && !window.is_minimized()
+                    && self.state.window_space_visible(window, Some(identity))
+            })
+        else {
+            return ContentType::None;
+        };
+        if window.mode() != WindowMode::Fullscreen || window.output.as_ref() != Some(&output.output)
+        {
+            return ContentType::None;
+        }
+        surface_tree_content_type(window.surface())
+    }
+}
+
+fn surface_tree_content_type(root: &WlSurface) -> ContentType {
+    let mut resolved = ContentType::None;
+    with_surface_tree_downward(
+        root,
+        (),
+        |_, states, ()| {
+            if resolved != ContentType::None {
+                return TraversalAction::SkipChildren;
+            }
+            if states.cached_state.has::<ContentTypeSurfaceCachedState>() {
+                let current = *states
+                    .cached_state
+                    .get::<ContentTypeSurfaceCachedState>()
+                    .current()
+                    .content_type();
+                if current != ContentType::None {
+                    resolved = current;
+                    return TraversalAction::SkipChildren;
+                }
+            }
+            TraversalAction::DoChildren(())
+        },
+        |_, _, ()| {},
+        |_, _, ()| true,
+    );
+    resolved
 }
