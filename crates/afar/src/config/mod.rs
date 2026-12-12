@@ -6,12 +6,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use afar_core::wayland::{
-    Animations, Appearance, BlockOutFrom, ConfiguredOutput, DockAnimation,
-    KeyboardWindowOperation, OutputModePreference, OutputScale, OutputVrr, ShadowStyle,
-    TitlebarAlign, TitlebarButtonKind, TitlebarButtonSide, TitlebarButtonStyle, TitlebarColors,
-    TitlebarIconSource, TitlebarStyle, TitlebarTheme, TouchpadGestureConfig, WaylandServer,
-    WindowModeAction,
+use afar_core::{
+    backend::GpuMode,
+    wayland::{
+        Animations, Appearance, BlockOutFrom, ConfiguredOutput, DockAnimation,
+        KeyboardWindowOperation, OutputModePreference, OutputScale, OutputVrr, ShadowStyle,
+        TitlebarAlign, TitlebarButtonKind, TitlebarButtonSide, TitlebarButtonStyle, TitlebarColors,
+        TitlebarIconSource, TitlebarStyle, TitlebarTheme, TouchpadGestureConfig, WaylandServer,
+        WindowModeAction,
+    },
 };
 use kdl::{KdlDocument, KdlNode, KdlValue};
 use smithay::{
@@ -169,11 +172,19 @@ pub(crate) struct EffectivePortalAppearance {
     pub reduced_motion: u32,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct GpuConfig {
+    pub mode: GpuMode,
+    pub render_device: Option<PathBuf>,
+    pub offload: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Settings {
     source: std::sync::Arc<str>,
     pub autostart: bool,
     pub startup: std::sync::Arc<[std::sync::Arc<[String]>]>,
+    pub gpu: GpuConfig,
     output_defaults: OutputDefaults,
     outputs: BTreeMap<String, ConfiguredOutput>,
     pub animations: Animations,
@@ -419,6 +430,7 @@ impl Settings {
             source: DEFAULT.into(),
             autostart: reader.boolean(document.get("autostart").unwrap()).unwrap(),
             startup: Default::default(),
+            gpu: GpuConfig::default(),
             output_defaults: OutputDefaults::default(),
             outputs: BTreeMap::new(),
             animations: reader
@@ -666,6 +678,7 @@ impl Settings {
             reader.shape(node, 0, &[], true)?;
             let children = reader.children(node)?;
             match node.name().value() {
+                "gpu" => reader.gpu(children, &mut self.gpu)?,
                 "output-defaults" => reader.merge_output_defaults(node, &mut self.output_defaults)?,
                 "window-rules" => {
                     for rule in children.nodes() {
@@ -1191,6 +1204,72 @@ impl Reader<'_> {
             .and_then(|value| i32::try_from(value).ok())
             .filter(|value| *value >= 0)
             .ok_or_else(|| self.error(node, "expected a nonnegative 32-bit logical distance"))
+    }
+
+    fn gpu(&self, children: &KdlDocument, gpu: &mut GpuConfig) -> Result<(), Error> {
+        let mut seen_mode = false;
+        let mut seen_render_device = false;
+        let mut offload = Vec::new();
+        for child in children.nodes() {
+            match child.name().value() {
+                "mode" => {
+                    if seen_mode {
+                        return self.fail(child, "duplicate gpu mode");
+                    }
+                    seen_mode = true;
+                    let value = self.string(child)?;
+                    gpu.mode = value
+                        .parse::<GpuMode>()
+                        .map_err(|message| self.error(child, message))?;
+                }
+                "render-device" => {
+                    if seen_render_device {
+                        return self.fail(child, "duplicate gpu render-device");
+                    }
+                    seen_render_device = true;
+                    let value = self.string(child)?;
+                    let path = PathBuf::from(value);
+                    if value.is_empty() || value.contains('\0') || !path.is_absolute() {
+                        return self.fail(
+                            child,
+                            "gpu render-device must be an absolute path without NUL",
+                        );
+                    }
+                    gpu.render_device = Some(path);
+                }
+                "offload" => {
+                    if child.children().is_some() {
+                        return self.fail(child, "unexpected child block");
+                    }
+                    let mut count = 0usize;
+                    for entry in child.entries() {
+                        if entry.name().is_some() {
+                            return self.fail(child, "gpu offload takes positional app patterns");
+                        }
+                        let Some(pattern) = entry
+                            .value()
+                            .as_string()
+                            .filter(|text| !text.is_empty() && !text.contains('\0'))
+                        else {
+                            return self.fail(
+                                child,
+                                "gpu offload patterns must be nonempty strings without NUL",
+                            );
+                        };
+                        offload.push(pattern.to_owned());
+                        count += 1;
+                    }
+                    if count == 0 {
+                        return self.fail(child, "gpu offload requires at least one app pattern");
+                    }
+                }
+                _ => return self.fail(child, "unknown gpu setting"),
+            }
+        }
+        if !offload.is_empty() {
+            gpu.offload = offload;
+        }
+        Ok(())
     }
 
     fn output(&self, node: &KdlNode) -> Result<ConfiguredOutput, Error> {

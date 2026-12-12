@@ -376,8 +376,11 @@ pub fn select_render_device(
 }
 
 /// Builds PRIME render offload environment variables targeting the discrete GPU
-/// discovered on this host, or returns an empty list on single-GPU systems.
+/// discovered on a multi-GPU host, or returns an empty list on single-GPU systems.
 pub fn prime_offload_env(devices: &[GpuDeviceInfo]) -> Vec<(String, String)> {
+    if devices.len() <= 1 {
+        return Vec::new();
+    }
     let Some(discrete) = devices
         .iter()
         .find(|device| device.kind == GpuKind::Discrete)

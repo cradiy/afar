@@ -1432,3 +1432,60 @@ fn output_enabled_parses_booleans_and_rejects_invalid_values_or_defaults() {
         );
     }
 }
+
+#[test]
+fn gpu_configuration_parses_validates_and_roundtrips_updates_without_losing_offload() {
+    assert_eq!(Settings::defaults().gpu.mode, afar_core::backend::GpuMode::Hybrid);
+    let parsed = Settings::parse(
+        Path::new("gpu.kdl"),
+        r#"
+        gpu {
+            mode "discrete"
+            render-device "/dev/dri/renderD129"
+            offload "blender" "steam"
+            offload "game-*"
+        }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(parsed.gpu.mode, afar_core::backend::GpuMode::Discrete);
+    assert_eq!(
+        parsed.gpu.render_device.as_deref(),
+        Some(Path::new("/dev/dri/renderD129"))
+    );
+    assert_eq!(parsed.gpu.offload, vec!["blender", "steam", "game-*"]);
+
+    // Updating mode and clearing render-device must preserve offload patterns.
+    let updated_kdl = parsed.with_gpu_update(afar_core::backend::GpuMode::Hybrid, Some(None));
+    let reparsed = Settings::parse(Path::new("gpu-updated.kdl"), &updated_kdl).unwrap();
+    assert_eq!(reparsed.gpu.mode, afar_core::backend::GpuMode::Hybrid);
+    assert_eq!(reparsed.gpu.render_device, None);
+    assert_eq!(reparsed.gpu.offload, vec!["blender", "steam", "game-*"]);
+
+    // Updating a config that had no gpu block inserts a valid gpu block.
+    let inserted_kdl = Settings::defaults().with_gpu_update(
+        afar_core::backend::GpuMode::Discrete,
+        Some(Some(Path::new("/dev/dri/renderD129"))),
+    );
+    let inserted = Settings::parse(Path::new("gpu-inserted.kdl"), &inserted_kdl).unwrap();
+    assert_eq!(inserted.gpu.mode, afar_core::backend::GpuMode::Discrete);
+    assert_eq!(
+        inserted.gpu.render_device.as_deref(),
+        Some(Path::new("/dev/dri/renderD129"))
+    );
+
+    for invalid in [
+        "gpu { mode \"turbo\"; }",
+        "gpu { mode \"hybrid\"; mode \"discrete\"; }",
+        "gpu { render-device \"renderD129\"; }",
+        "gpu { render-device \"\"; }",
+        "gpu { offload; }",
+        "gpu { offload \"\"; }",
+        "gpu { unknown #true; }",
+    ] {
+        assert!(
+            Settings::parse(Path::new("invalid-gpu.kdl"), invalid).is_err(),
+            "expected failure for {invalid}"
+        );
+    }
+}

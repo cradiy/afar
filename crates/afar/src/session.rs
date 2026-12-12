@@ -64,6 +64,7 @@ struct Session {
     capture_cursor_timer: Option<RegistrationToken>,
     configuration: Dispatcher<'static, crate::config::reload::ReloadSource, Self>,
     policy: crate::policy::DesktopPolicy,
+    gpu_state: crate::startup::GpuSessionState,
     registration: RegistrationToken,
     wayland: Dispatcher<'static, WaylandSource, Self>,
     schedule: OutputSchedule,
@@ -77,6 +78,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
         xwayland,
         configuration,
         control,
+        gpu_override,
     } = options;
     let control_path = control.path().to_owned();
     let crate::config::Startup {
@@ -94,6 +96,8 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
     }
     server.enable_toplevel_drag();
     let startup = settings.startup.to_vec();
+    let gpu_state = crate::startup::GpuSessionState::new(&settings.gpu, gpu_override);
+    let initial_gpu_policy = gpu_state.launch_policy(&settings.gpu);
     let policy = crate::policy::DesktopPolicy::new(&mut server, settings)?;
     let repeat_fd = policy.repeat_fd().try_clone_to_owned()?;
     let edge_scroll_fd = policy.edge_scroll_fd().try_clone_to_owned()?;
@@ -101,6 +105,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
     log::info!("Bound Wayland socket {}", socket.display());
     let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP])?;
     let mut launcher = crate::launch::Launcher::new(socket.clone(), control_path.clone())?;
+    launcher.set_gpu_policy(initial_gpu_policy);
     launcher.startup(startup, xwayland);
     let (mut output, events) = NestedOutput::new(
         WindowAttributes::default()
@@ -333,6 +338,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
             if session.closing {
                 return Ok(());
             }
+            let previous_gpu = session.policy.gpu_config();
             let source = session.wayland.clone();
             let mut source = source.as_source_mut();
             session.observations.configuration_event(
@@ -341,6 +347,15 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
                 source.server_mut(),
                 &mut session.policy,
             )?;
+            let gpu_config = session.policy.gpu_config();
+            if gpu_config != previous_gpu {
+                session.gpu_state.clear_cli_override();
+            }
+            session.gpu_state.sync_after_config_change(&gpu_config);
+            session
+                .launcher
+                .as_source_mut()
+                .set_gpu_policy(session.gpu_state.launch_policy(&gpu_config));
             source.server_mut().flush()?;
             Ok(())
         },
@@ -366,6 +381,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
         capture_cursor,
         capture_cursor_timer: None,
         policy,
+        gpu_state,
         configuration,
         registration,
         wayland,

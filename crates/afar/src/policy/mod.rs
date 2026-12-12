@@ -70,6 +70,10 @@ impl DesktopPolicy {
         self.settings.borrow().cursor.clone()
     }
 
+    pub fn gpu_config(&self) -> crate::config::GpuConfig {
+        self.settings.borrow().gpu.clone()
+    }
+
     pub fn input_configuration(&self) -> std::sync::Arc<afar_core::backend::InputConfiguration> {
         self.settings.borrow().input.clone()
     }

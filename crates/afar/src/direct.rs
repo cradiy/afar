@@ -105,6 +105,7 @@ struct Session {
     cursor: Option<NativeCursor>,
     configuration: Dispatcher<'static, crate::config::reload::ReloadSource, Self>,
     policy: DesktopPolicy,
+    gpu_state: crate::startup::GpuSessionState,
     bindings: VtBindings,
     pointer_initialized: bool,
     active: bool,
@@ -130,6 +131,7 @@ pub(super) fn run(
         xwayland,
         configuration,
         control,
+        gpu_override,
     } = options;
     let control_path = control.path().to_owned();
     let crate::config::Startup {
@@ -170,6 +172,8 @@ pub(super) fn run(
         log::info!("Discovered {} XDG autostart application(s)", entries.len());
         startup.extend(entries);
     }
+    let gpu_state = crate::startup::GpuSessionState::new(&settings.gpu, gpu_override);
+    let initial_gpu_policy = gpu_state.launch_policy(&settings.gpu);
     let policy = DesktopPolicy::new(&mut server, settings)?;
     let bindings = VtBindings::new(server.physical_keyboard_keymap())?;
     let repeat_fd = policy.repeat_fd().try_clone_to_owned()?;
@@ -177,6 +181,7 @@ pub(super) fn run(
     let (source, socket) = socket.bind(server)?;
     log::info!("Bound Wayland socket {}", socket.display());
     let mut launcher = crate::launch::Launcher::new(socket.clone(), control_path.clone())?;
+    launcher.set_gpu_policy(initial_gpu_policy);
     launcher.startup(startup, xwayland);
     let mut event_loop = EventLoop::<Session>::try_new()?;
     let handle = event_loop.handle();
@@ -243,6 +248,7 @@ pub(super) fn run(
                 return Ok(());
             }
             let previous_cursor = session.policy.cursor_config();
+            let previous_gpu = session.policy.gpu_config();
             let source = session.wayland.clone();
             let mut source = source.as_source_mut();
             session.observations.configuration_event(
@@ -264,6 +270,15 @@ pub(super) fn run(
                 }
             }
             let server = source.server_mut();
+            let gpu_config = session.policy.gpu_config();
+            if gpu_config != previous_gpu {
+                session.gpu_state.clear_cli_override();
+            }
+            session.gpu_state.sync_after_config_change(&gpu_config);
+            session
+                .launcher
+                .as_source_mut()
+                .set_gpu_policy(session.gpu_state.launch_policy(&gpu_config));
             session.bindings.refresh(
                 server.physical_keyboard_keymap(),
                 server.physical_keyboard_modifiers(),
@@ -302,6 +317,7 @@ pub(super) fn run(
         failed_frame: None,
         cursor: Some(cursor),
         policy,
+        gpu_state,
         configuration,
         bindings,
         pointer_initialized: false,

@@ -107,8 +107,45 @@ impl Session {
         probes: &mut DrmDeviceProbes,
         device_id: Dev,
         path: PathBuf,
+        gpu_devices: Vec<afar_core::backend::GpuDeviceInfo>,
     ) -> Result<()> {
-        let (probe, discovery, graphics) = probes.open_device(&mut self.seat, device_id, &path)?;
+        let gpu_config = self.policy.gpu_config();
+        let effective_gpu = self.gpu_state.effective_config(&gpu_config);
+        let selection = afar_core::backend::select_render_device(
+            effective_gpu.mode,
+            effective_gpu.render_device.as_deref(),
+            &path,
+            &gpu_devices,
+        );
+        let (probe, discovery, graphics) = probes.open_device_with_renderer(
+            &mut self.seat,
+            device_id,
+            &path,
+            selection.render_node.as_deref(),
+        )?;
+        let actual_render_node = graphics
+            .device()
+            .render_node()
+            .dev_path_with_type(NodeType::Render)
+            .or_else(|| graphics.device().render_node().dev_path());
+        let actual_cross_gpu = graphics.device().is_cross_gpu();
+        log::info!(
+            "Attached DRM display={} render={} cross_gpu={} gpu_mode={}",
+            path.display(),
+            actual_render_node
+                .as_deref()
+                .map_or_else(|| "none".to_owned(), |p| p.display().to_string()),
+            actual_cross_gpu,
+            effective_gpu.mode
+        );
+        self.gpu_state.active_mode = effective_gpu.mode;
+        self.gpu_state.active_render_device = actual_render_node;
+        self.gpu_state.display_device = Some(path);
+        self.gpu_state.cross_gpu = actual_cross_gpu;
+        self.gpu_state.devices = gpu_devices;
+        self.launcher
+            .as_source_mut()
+            .set_gpu_policy(self.gpu_state.launch_policy(&gpu_config));
         let fd = graphics.device().kms().device_fd().clone();
         let graphics = Dispatcher::new(graphics, |event, device, session: &mut Session| {
             if session.closing
@@ -272,7 +309,18 @@ impl Session {
         }
         if let Some((id, path)) = self.candidate.take() {
             let devices = self.devices.as_ref().unwrap().0.clone();
-            self.attach(devices.as_source_mut().probes_mut(), id, path)?;
+            let device_list: Vec<(Dev, PathBuf)> = devices
+                .as_source_ref()
+                .device_list()
+                .map(|(dev_id, dev_path)| (dev_id, dev_path.to_path_buf()))
+                .collect();
+            let gpu_devices = afar_core::backend::discover_gpu_devices(&device_list);
+            self.attach(
+                devices.as_source_mut().probes_mut(),
+                id,
+                path,
+                gpu_devices,
+            )?;
         }
         Ok(())
     }
@@ -330,6 +378,9 @@ impl Session {
             self.device.as_ref().unwrap().frames_pending()
         );
         self.active = false;
+        self.gpu_state.display_device = None;
+        self.gpu_state.active_render_device = None;
+        self.gpu_state.cross_gpu = false;
         self.cancel_cursor_timers();
         let device = self.device.as_mut().unwrap();
         device.state = DeviceState::Retiring;

@@ -446,3 +446,56 @@ with open(sys.argv[1], 'w') as f:
     waitpid(Some(pid), WaitOptions::empty()).unwrap();
     assert_detached_session_report(&direct_report, parent_sid);
 }
+
+#[test]
+fn gpu_launch_policy_routes_prime_offload_and_clears_inherited_vars_in_integrated_mode() {
+    let nv_env = vec![
+        ("__NV_PRIME_RENDER_OFFLOAD".into(), "1".into()),
+        ("__GLX_VENDOR_LIBRARY_NAME".into(), "nvidia".into()),
+        ("__VK_LAYER_NV_optimus".into(), "NVIDIA_only".into()),
+    ];
+    let hybrid = GpuLaunchPolicy {
+        mode: afar_core::backend::GpuMode::Hybrid,
+        offload: vec!["blender".into(), "game-*".into()],
+        discrete_env: nv_env.clone(),
+    };
+
+    // Matching executable basename gets NVIDIA PRIME offload in hybrid mode.
+    let mut vars = BTreeMap::new();
+    apply_gpu_environment(&mut vars, &hybrid, LaunchGpu::Auto, "/usr/bin/blender");
+    assert_eq!(vars.get(OsStr::new("__NV_PRIME_RENDER_OFFLOAD")), Some(&OsString::from("1")));
+    assert_eq!(vars.get(OsStr::new("__GLX_VENDOR_LIBRARY_NAME")), Some(&OsString::from("nvidia")));
+
+    // Matching glob gets offload; non-matching app stays untouched.
+    let mut glob_vars = BTreeMap::new();
+    apply_gpu_environment(&mut glob_vars, &hybrid, LaunchGpu::Auto, "game-launcher");
+    assert_eq!(glob_vars.get(OsStr::new("__NV_PRIME_RENDER_OFFLOAD")), Some(&OsString::from("1")));
+
+    let mut plain_vars = BTreeMap::new();
+    apply_gpu_environment(&mut plain_vars, &hybrid, LaunchGpu::Auto, "/usr/bin/kitty");
+    assert!(!plain_vars.contains_key(OsStr::new("__NV_PRIME_RENDER_OFFLOAD")));
+
+    // Explicit per-spawn Discrete override works even for non-matching apps.
+    let mut forced_dgpu = BTreeMap::new();
+    apply_gpu_environment(&mut forced_dgpu, &hybrid, LaunchGpu::Discrete, "kitty");
+    assert_eq!(forced_dgpu.get(OsStr::new("__NV_PRIME_RENDER_OFFLOAD")), Some(&OsString::from("1")));
+
+    // Explicit Integrated override strips inherited PRIME env variables.
+    let mut forced_igpu = BTreeMap::new();
+    forced_igpu.insert("__NV_PRIME_RENDER_OFFLOAD".into(), "1".into());
+    forced_igpu.insert("DRI_PRIME".into(), "1".into());
+    apply_gpu_environment(&mut forced_igpu, &hybrid, LaunchGpu::Integrated, "blender");
+    assert!(!forced_igpu.contains_key(OsStr::new("__NV_PRIME_RENDER_OFFLOAD")));
+    assert!(!forced_igpu.contains_key(OsStr::new("DRI_PRIME")));
+
+    // Integrated session mode strips inherited PRIME env vars by default.
+    let integrated = GpuLaunchPolicy {
+        mode: afar_core::backend::GpuMode::Integrated,
+        offload: vec!["blender".into()],
+        discrete_env: nv_env,
+    };
+    let mut igpu_vars = BTreeMap::new();
+    igpu_vars.insert("__NV_PRIME_RENDER_OFFLOAD".into(), "1".into());
+    apply_gpu_environment(&mut igpu_vars, &integrated, LaunchGpu::Auto, "blender");
+    assert!(!igpu_vars.contains_key(OsStr::new("__NV_PRIME_RENDER_OFFLOAD")));
+}

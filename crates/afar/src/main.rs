@@ -1,6 +1,6 @@
 use std::{io, path::PathBuf, process::ExitCode};
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 
 mod autostart;
 mod commands;
@@ -18,6 +18,23 @@ mod session;
 mod startup;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Clone, Copy, ValueEnum)]
+enum GpuModeArg {
+    Hybrid,
+    Integrated,
+    Discrete,
+}
+
+impl From<GpuModeArg> for afar_core::backend::GpuMode {
+    fn from(value: GpuModeArg) -> Self {
+        match value {
+            GpuModeArg::Hybrid => Self::Hybrid,
+            GpuModeArg::Integrated => Self::Integrated,
+            GpuModeArg::Discrete => Self::Discrete,
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -45,6 +62,14 @@ struct Arguments {
     /// Override automatic DRM device selection and start a standalone session
     #[arg(long)]
     drm_device: Option<PathBuf>,
+
+    /// Override GPU rendering/offload mode (hybrid, integrated, or discrete)
+    #[arg(long, value_enum)]
+    gpu_mode: Option<GpuModeArg>,
+
+    /// Override the primary DRM render device path (e.g. /dev/dri/renderD129)
+    #[arg(long)]
+    render_device: Option<PathBuf>,
 
     /// Restrict DRM outputs to these connectors in left-to-right order
     #[arg(long, requires = "drm_device")]
@@ -103,6 +128,11 @@ fn run(arguments: Arguments, log_file: Option<&std::path::Path>) -> Result<()> {
         settings.pointer.move_modifier,
         settings.pointer.resize_modifier
     );
+    if let Some(render_device) = &arguments.render_device
+        && !render_device.is_absolute()
+    {
+        return Err(io::Error::other("--render-device requires an absolute path").into());
+    }
     let socket = socket_path(arguments.socket)?;
     let configuration = config::Startup {
         selection,
@@ -114,6 +144,10 @@ fn run(arguments: Arguments, log_file: Option<&std::path::Path>) -> Result<()> {
         xwayland: arguments.xwayland,
         configuration,
         control,
+        gpu_override: startup::GpuOverride {
+            mode: arguments.gpu_mode.map(Into::into),
+            render_device: arguments.render_device,
+        },
     };
     let has_wayland_host = ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
         .iter()

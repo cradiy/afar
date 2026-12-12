@@ -6,7 +6,7 @@ use std::{
         fd::{AsRawFd, OwnedFd},
         unix::ffi::{OsStrExt, OsStringExt},
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -16,7 +16,10 @@ use std::{
 };
 
 use afar_control::{Failure, Responder};
-use afar_core::wayland::OperationOutcome;
+use afar_core::{
+    backend::{GpuMode, PRIME_OFFLOAD_ENV_KEYS},
+    wayland::OperationOutcome,
+};
 use calloop::{
     EventSource, Interest, LoopHandle, Mode, Poll, PostAction, Readiness, Token, TokenFactory,
     channel::{self, Channel},
@@ -32,16 +35,35 @@ use rustix::process::{
 
 pub(crate) const REQUEST_LIMIT: usize = 8;
 
+/// Per-launch GPU routing override for `app.spawn`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaunchGpu {
+    #[default]
+    Auto,
+    Integrated,
+    Discrete,
+}
+
+/// Active GPU offload environment policy applied to launched desktop apps.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct GpuLaunchPolicy {
+    pub mode: GpuMode,
+    pub offload: Vec<String>,
+    pub discrete_env: Vec<(String, String)>,
+}
+
 #[derive(Clone)]
 struct Environment {
     wayland: PathBuf,
     control: Option<PathBuf>,
     xwayland: Option<(String, PathBuf)>,
+    gpu_policy: GpuLaunchPolicy,
 }
 
 struct Work {
     id: u64,
     argv: Arc<[String]>,
+    gpu: LaunchGpu,
     environment: Arc<Environment>,
 }
 
@@ -90,7 +112,7 @@ impl Launcher {
                     if stopped.load(Ordering::Acquire) {
                         break;
                     }
-                    let result = spawn(&work.environment, &work.argv).map_err(|error| {
+                    let result = spawn(&work.environment, &work.argv, work.gpu).map_err(|error| {
                         io::Error::new(error.kind(), format!("start {:?}: {error}", work.argv[0]))
                     });
                     if let Err(error) = sender.send(Completed {
@@ -111,6 +133,7 @@ impl Launcher {
                 wayland,
                 control: Some(control),
                 xwayland: None,
+                gpu_policy: GpuLaunchPolicy::default(),
             }),
             requests,
             results,
@@ -140,6 +163,10 @@ impl Launcher {
         self.pump_startup()
     }
 
+    pub fn set_gpu_policy(&mut self, policy: GpuLaunchPolicy) {
+        Arc::make_mut(&mut self.environment).gpu_policy = policy;
+    }
+
     fn pump_startup(&mut self) -> io::Result<()> {
         if self.session_ready && !self.waiting_for_xwayland {
             while self.pending.len() < REQUEST_LIMIT {
@@ -154,13 +181,14 @@ impl Launcher {
     }
 
     fn queue(&mut self, argv: Arc<[String]>) -> Result<u64, Failure> {
-        self.queue_with_environment(self.environment.clone(), argv)
+        self.queue_with_environment(self.environment.clone(), argv, LaunchGpu::Auto)
     }
 
     fn queue_with_environment(
         &mut self,
         environment: Arc<Environment>,
         argv: Arc<[String]>,
+        gpu: LaunchGpu,
     ) -> Result<u64, Failure> {
         if self.pending.len() >= REQUEST_LIMIT {
             return Err(Failure::new(
@@ -176,6 +204,7 @@ impl Launcher {
             .send(Work {
                 id,
                 argv,
+                gpu,
                 environment,
             })
             .map_err(|_| Failure::new("internal_error", "Application launch worker stopped"))?;
@@ -185,7 +214,16 @@ impl Launcher {
     }
 
     pub fn request(&mut self, argv: Arc<[String]>, responder: Option<Responder>) -> io::Result<()> {
-        self.send_request(self.environment.clone(), argv, responder)
+        self.request_with_gpu(argv, LaunchGpu::Auto, responder)
+    }
+
+    pub fn request_with_gpu(
+        &mut self,
+        argv: Arc<[String]>,
+        gpu: LaunchGpu,
+        responder: Option<Responder>,
+    ) -> io::Result<()> {
+        self.send_request(self.environment.clone(), argv, gpu, responder)
     }
 
     pub fn request_isolated(
@@ -198,17 +236,19 @@ impl Launcher {
             wayland,
             control: None,
             xwayland: None,
+            gpu_policy: GpuLaunchPolicy::default(),
         });
-        self.send_request(environment, argv, responder)
+        self.send_request(environment, argv, LaunchGpu::Auto, responder)
     }
 
     fn send_request(
         &mut self,
         environment: Arc<Environment>,
         argv: Arc<[String]>,
+        gpu: LaunchGpu,
         responder: Option<Responder>,
     ) -> io::Result<()> {
-        match self.queue_with_environment(environment, argv) {
+        match self.queue_with_environment(environment, argv, gpu) {
             Ok(id) => {
                 *self.pending.get_mut(&id).unwrap() = responder;
                 Ok(())
@@ -231,7 +271,45 @@ impl Drop for Launcher {
     }
 }
 
-fn spawn(environment: &Environment, argv: &[String]) -> io::Result<Spawned> {
+fn apply_gpu_environment(
+    variables: &mut BTreeMap<OsString, OsString>,
+    policy: &GpuLaunchPolicy,
+    gpu: LaunchGpu,
+    argv0: &str,
+) {
+    let matches_offload = || {
+        let basename = Path::new(argv0)
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or(argv0);
+        policy.offload.iter().any(|pattern| {
+            afar_core::wayland::glob_match(pattern, argv0)
+                || afar_core::wayland::glob_match(pattern, basename)
+        })
+    };
+    let use_discrete = match gpu {
+        LaunchGpu::Discrete => true,
+        LaunchGpu::Integrated => false,
+        LaunchGpu::Auto => match policy.mode {
+            GpuMode::Integrated => false,
+            GpuMode::Discrete => true,
+            GpuMode::Hybrid => matches_offload(),
+        },
+    };
+    let force_clear =
+        gpu == LaunchGpu::Integrated || (gpu == LaunchGpu::Auto && policy.mode == GpuMode::Integrated);
+    if force_clear {
+        for key in PRIME_OFFLOAD_ENV_KEYS {
+            variables.remove(OsStr::new(key));
+        }
+    } else if use_discrete {
+        for (name, value) in &policy.discrete_env {
+            variables.insert(name.into(), value.into());
+        }
+    }
+}
+
+fn spawn(environment: &Environment, argv: &[String], gpu: LaunchGpu) -> io::Result<Spawned> {
     let mut variables: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
     for name in [
         "WAYLAND_SOCKET",
@@ -255,6 +333,9 @@ fn spawn(environment: &Environment, argv: &[String]) -> io::Result<Spawned> {
     if let Some((display, authority)) = &environment.xwayland {
         variables.insert("DISPLAY".into(), display.into());
         variables.insert("XAUTHORITY".into(), authority.as_os_str().into());
+    }
+    if let Some(program) = argv.first() {
+        apply_gpu_environment(&mut variables, &environment.gpu_policy, gpu, program);
     }
     let variables = encode_environment(variables);
     let argv: Vec<_> = argv
