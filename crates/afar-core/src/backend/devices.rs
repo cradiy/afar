@@ -1,16 +1,18 @@
 use std::{
     collections::HashMap,
-    fmt, io,
+    fmt, fs, io,
+    os::fd::OwnedFd,
     path::{Path, PathBuf},
 };
 
 use rustix::fs::Dev;
 use smithay::{
     backend::{
-        drm::DrmNode,
+        drm::{DrmNode, NodeType},
         udev::{UdevBackend, UdevEvent},
     },
     reexports::calloop::{self, EventSource, Poll, PostAction, Readiness, Token, TokenFactory},
+    utils::DeviceFd,
 };
 
 use super::{
@@ -81,6 +83,20 @@ impl DrmDeviceProbes {
         device_id: Dev,
         path: &Path,
     ) -> Result<(DrmProbe, DrmOutputSource, DirectDeviceSource), DrmDeviceOpenError> {
+        self.open_device_with_renderer(seat, device_id, path, None)
+    }
+
+    /// Open a KMS display device, optionally pairing it with a separate DRM
+    /// render node (`render_path`, e.g. `/dev/dri/renderD129` on a discrete GPU).
+    /// Render nodes are opened directly without acquiring DRM master on the
+    /// secondary card.
+    pub fn open_device_with_renderer(
+        &mut self,
+        seat: &mut SeatSession,
+        device_id: Dev,
+        path: &Path,
+        render_path: Option<&Path>,
+    ) -> Result<(DrmProbe, DrmOutputSource, DirectDeviceSource), DrmDeviceOpenError> {
         if self.probes.contains_key(&device_id) {
             return Err(DrmDeviceOpenError::AlreadyOpen(device_id));
         }
@@ -93,8 +109,12 @@ impl DrmDeviceProbes {
                 actual: probe.node(),
             });
         }
-        let graphics =
-            DirectDeviceSource::new(fd, probe.clone()).map_err(DrmDeviceOpenError::Graphics)?;
+        let render_fd = match render_path {
+            Some(render_path) => open_render_device_fd(seat, render_path, probe.node()),
+            None => None,
+        };
+        let graphics = DirectDeviceSource::new_with_render_node(fd, probe.clone(), render_fd)
+            .map_err(DrmDeviceOpenError::Graphics)?;
         self.track(probe.clone());
         Ok((probe, discovery, graphics))
     }
@@ -152,6 +172,44 @@ impl DrmDeviceProbes {
 impl Drop for DrmDeviceProbes {
     fn drop(&mut self) {
         self.stop_all();
+    }
+}
+
+fn open_render_device_fd(
+    seat: &mut SeatSession,
+    render_path: &Path,
+    display_node: DrmNode,
+) -> Option<DeviceFd> {
+    let target = match DrmNode::from_path(render_path) {
+        Ok(node) => {
+            if node.major() == display_node.major()
+                && node.minor() % 128 == display_node.minor() % 128
+            {
+                return None;
+            }
+            node.dev_path_with_type(NodeType::Render)
+                .unwrap_or_else(|| render_path.to_path_buf())
+        }
+        Err(_) => render_path.to_path_buf(),
+    };
+    match fs::OpenOptions::new().read(true).write(true).open(&target) {
+        Ok(file) => Some(DeviceFd::from(OwnedFd::from(file))),
+        Err(open_err) => {
+            log::warn!(
+                "Cannot open render node {} directly ({open_err}); trying seat device",
+                target.display()
+            );
+            match seat.open_device(render_path) {
+                Ok(fd) => Some(fd),
+                Err(seat_err) => {
+                    log::warn!(
+                        "Cannot open render device {} ({seat_err}); falling back to display GPU",
+                        render_path.display()
+                    );
+                    None
+                }
+            }
+        }
     }
 }
 

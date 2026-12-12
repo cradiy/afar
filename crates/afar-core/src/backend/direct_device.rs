@@ -67,8 +67,19 @@ pub struct DirectDeviceSource {
 impl DirectDeviceSource {
     /// fd comes from the seat; discovery and rendering share this open device.
     pub fn new(fd: DeviceFd, probe: DrmProbe) -> Result<Self, DirectDeviceError> {
+        Self::new_with_render_node(fd, probe, None)
+    }
+
+    /// Opens KMS on `fd` while optionally using a separate `render_fd` for
+    /// primary GLES rendering and Wayland DMA-BUF advertisement.
+    pub fn new_with_render_node(
+        fd: DeviceFd,
+        probe: DrmProbe,
+        render_fd: Option<DeviceFd>,
+    ) -> Result<Self, DirectDeviceError> {
         let kms = KmsSource::new(fd.clone(), probe).map_err(DirectDeviceError::Kms)?;
-        let graphics = DeviceRenderer::new(fd).map_err(DirectDeviceError::Renderer)?;
+        let graphics = DeviceRenderer::new_with_render_node(fd, render_fd)
+            .map_err(DirectDeviceError::Renderer)?;
         let (kms, notifier) = kms.into_parts();
         Ok(Self {
             device: DirectDevice {
@@ -111,6 +122,14 @@ impl DirectDevice {
         self.graphics.renderer()
     }
 
+    pub fn is_cross_gpu(&self) -> bool {
+        self.graphics.is_cross_gpu()
+    }
+
+    pub fn render_node(&self) -> smithay::backend::drm::DrmNode {
+        self.graphics.node()
+    }
+
     /// Install native capture only when readback and real monotonic presentation are available.
     pub fn enable_output_capture(&mut self, server: &mut WaylandServer) -> io::Result<()> {
         if self.kms.presentation_clock()? != rustix::time::ClockId::Monotonic {
@@ -144,7 +163,9 @@ impl DirectDevice {
         identity: &smithay::output::WeakOutput,
         server: &mut WaylandServer,
     ) {
-        if let Some((node, formats)) = self.kms.output_primary_plane_formats(id) {
+        if !self.graphics.is_cross_gpu()
+            && let Some((node, formats)) = self.kms.output_primary_plane_formats(id)
+        {
             server.set_output_scanout_formats(identity, node, formats);
         }
         let vrr_supported = self

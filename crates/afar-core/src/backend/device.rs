@@ -4,6 +4,7 @@ use smithay::{
     backend::{
         allocator::{
             Allocator, Fourcc, Modifier,
+            format::FormatSet,
             gbm::{GbmAllocator, GbmBuffer, GbmBufferFlags},
         },
         drm::{CreateDrmNodeError, DrmNode, NodeType},
@@ -39,13 +40,23 @@ impl std::error::Error for DeviceRendererError {
     }
 }
 
-/// One device's context and output allocator. Creating it never requests DRM
-/// master or changes KMS state; the direct-output owner manages presentation.
+#[derive(Debug)]
+struct CrossGpuTarget {
+    blitter: GlesRenderer,
+    transfer_allocator: DeviceAllocator,
+    scanout_node: DrmNode,
+}
+
+/// One render context and scanout output allocator. In single-GPU sessions both
+/// live on the KMS device; in cross-GPU sessions (`render_node != scanout_node`)
+/// scene rendering runs on the render GPU and `GbmOutput` transfers finished
+/// frames to the scanout GPU's blitter and swapchain.
 #[derive(Debug)]
 pub struct DeviceRenderer {
     renderer: GlesRenderer,
     allocator: DeviceAllocator,
     node: DrmNode,
+    cross_gpu: Option<CrossGpuTarget>,
 }
 
 /// Every allocated GBM buffer keeps its device lease, including buffers that
@@ -58,20 +69,71 @@ pub struct DeviceAllocator {
 
 impl DeviceRenderer {
     pub fn new(device: DeviceFd) -> Result<Self, DeviceRendererError> {
-        let node = DrmNode::from_file(&device).map_err(DeviceRendererError::Node)?;
-        if !matches!(node.ty(), NodeType::Primary | NodeType::Render) {
-            return Err(DeviceRendererError::UnsupportedNode(node.ty()));
+        Self::new_with_render_node(device, None)
+    }
+
+    /// Creates a renderer bound to `scanout_device` for KMS output allocation,
+    /// optionally using a separate `render_device` for primary GLES rendering
+    /// and Wayland DMA-BUF `main_device` advertisement.
+    pub fn new_with_render_node(
+        scanout_device: DeviceFd,
+        render_device: Option<DeviceFd>,
+    ) -> Result<Self, DeviceRendererError> {
+        let scanout_node = DrmNode::from_file(&scanout_device).map_err(DeviceRendererError::Node)?;
+        if !matches!(scanout_node.ty(), NodeType::Primary | NodeType::Render) {
+            return Err(DeviceRendererError::UnsupportedNode(scanout_node.ty()));
         }
+
+        if let Some(render_fd) = render_device {
+            let render_node = DrmNode::from_file(&render_fd).map_err(DeviceRendererError::Node)?;
+            if !matches!(render_node.ty(), NodeType::Primary | NodeType::Render) {
+                return Err(DeviceRendererError::UnsupportedNode(render_node.ty()));
+            }
+            let same_gpu = render_node.major() == scanout_node.major()
+                && render_node.minor() % 128 == scanout_node.minor() % 128;
+            if !same_gpu {
+                let (renderer, render_gbm) = GlesRenderer::from_gbm_fd(render_fd.clone())
+                    .map_err(DeviceRendererError::Renderer)?;
+                let (blitter, scanout_gbm) = GlesRenderer::from_gbm_fd(scanout_device.clone())
+                    .map_err(DeviceRendererError::Renderer)?;
+                let allocator = DeviceAllocator {
+                    allocator: GbmAllocator::new(
+                        scanout_gbm,
+                        GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
+                    ),
+                    device: scanout_device,
+                };
+                let transfer_allocator = DeviceAllocator {
+                    allocator: GbmAllocator::new(
+                        render_gbm,
+                        GbmBufferFlags::RENDERING | GbmBufferFlags::LINEAR,
+                    ),
+                    device: render_fd,
+                };
+                return Ok(Self {
+                    renderer,
+                    allocator,
+                    node: render_node,
+                    cross_gpu: Some(CrossGpuTarget {
+                        blitter,
+                        transfer_allocator,
+                        scanout_node,
+                    }),
+                });
+            }
+        }
+
         let (renderer, gbm) =
-            GlesRenderer::from_gbm_fd(device.clone()).map_err(DeviceRendererError::Renderer)?;
+            GlesRenderer::from_gbm_fd(scanout_device.clone()).map_err(DeviceRendererError::Renderer)?;
         let allocator = DeviceAllocator {
             allocator: GbmAllocator::new(gbm, GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT),
-            device,
+            device: scanout_device,
         };
         Ok(Self {
             renderer,
             allocator,
-            node,
+            node: scanout_node,
+            cross_gpu: None,
         })
     }
 
@@ -79,8 +141,55 @@ impl DeviceRenderer {
         self.node
     }
 
+    pub fn scanout_node(&self) -> DrmNode {
+        self.cross_gpu
+            .as_ref()
+            .map_or(self.node, |cross| cross.scanout_node)
+    }
+
+    pub fn is_cross_gpu(&self) -> bool {
+        self.cross_gpu.is_some()
+    }
+
     pub fn renderer(&mut self) -> &mut GlesRenderer {
         &mut self.renderer
+    }
+
+    pub(super) fn scanout_render_formats(&self) -> FormatSet {
+        match &self.cross_gpu {
+            Some(cross) => cross
+                .blitter
+                .egl_context()
+                .display()
+                .dmabuf_render_formats()
+                .clone(),
+            None => self
+                .renderer
+                .egl_context()
+                .display()
+                .dmabuf_render_formats()
+                .clone(),
+        }
+    }
+
+    pub(super) fn scanout_import_formats(&self) -> Option<FormatSet> {
+        use smithay::backend::renderer::ImportDma as _;
+        self.cross_gpu
+            .as_ref()
+            .map(|cross| cross.blitter.dmabuf_formats())
+    }
+
+    pub(super) fn transfer_allocator(&self) -> Option<&DeviceAllocator> {
+        self.cross_gpu
+            .as_ref()
+            .map(|cross| &cross.transfer_allocator)
+    }
+
+    pub(super) fn render_and_blitter_mut(
+        &mut self,
+    ) -> Option<(&mut GlesRenderer, &mut GlesRenderer)> {
+        let blitter = &mut self.cross_gpu.as_mut()?.blitter;
+        Some((&mut self.renderer, blitter))
     }
 
     pub fn dmabuf_capabilities(&mut self) -> io::Result<crate::wayland::DmabufCapabilities> {

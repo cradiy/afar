@@ -69,10 +69,21 @@ impl std::error::Error for DirectOutputError {
     }
 }
 
+struct RetainedSync(SyncPoint);
+
+impl Drop for RetainedSync {
+    fn drop(&mut self) {
+        if !self.0.is_reached() {
+            while self.0.wait().is_err() {}
+        }
+    }
+}
+
 /// One admitted scene. Its target retires before the input elements on teardown,
 /// so a known GPU fence is drained before any sampled client buffer is released.
 pub struct DirectFrame {
     target: Option<GbmFrame>,
+    capture_sync: Option<RetainedSync>,
     direct_scanout: Option<DirectScanoutFrame>,
     zero_copy: bool,
     vrr_changed: bool,
@@ -401,8 +412,10 @@ impl DirectOutput {
             }
             HardwareCursorCandidate::SoftwareFallback => None,
         });
+        let cross_gpu = graphics.is_cross_gpu();
         let capture_pending = identity.is_some_and(|id| server.output_capture_pending(id));
-        let direct_attempt = if current_fb.is_some()
+        let direct_attempt = if !cross_gpu
+            && current_fb.is_some()
             && identity.is_some()
             && !server.session_locked()
             && !animating
@@ -537,7 +550,8 @@ impl DirectOutput {
                 elements.iter().collect()
             };
             let cursor_slot = cursor_plane.as_ref().and_then(Option::as_ref);
-            let prepared_overlay = if kms.has_overlay_plane(&self.id)
+            let prepared_overlay = if !cross_gpu
+                && kms.has_overlay_plane(&self.id)
                 && identity.is_some()
                 && !server.session_locked()
                 && !animating
@@ -638,27 +652,50 @@ impl DirectOutput {
                 fifo,
             )
         };
+        let mut capture_sync = None;
         let capture = if rendered.is_ok()
             && let Some(identity) = identity
             && let Some(sync) = &mut sync
         {
-            OutputCapture::prepare(
-                server,
-                identity,
-                graphics.renderer(),
-                clear,
-                window_captures.expect("window captures sampled for the rendering output"),
-                CursorScene {
-                    named: pointer,
-                    tablets,
-                    image: cursor_image,
-                },
-                sync,
-            )
+            if cross_gpu {
+                let mut separate = SyncPoint::signaled();
+                let prepared = OutputCapture::prepare(
+                    server,
+                    identity,
+                    graphics.renderer(),
+                    clear,
+                    window_captures.expect("window captures sampled for the rendering output"),
+                    CursorScene {
+                        named: pointer,
+                        tablets,
+                        image: cursor_image,
+                    },
+                    &mut separate,
+                );
+                if prepared.is_some() {
+                    capture_sync = Some(RetainedSync(separate));
+                }
+                prepared
+            } else {
+                OutputCapture::prepare(
+                    server,
+                    identity,
+                    graphics.renderer(),
+                    clear,
+                    window_captures.expect("window captures sampled for the rendering output"),
+                    CursorScene {
+                        named: pointer,
+                        tablets,
+                        image: cursor_image,
+                    },
+                    sync,
+                )
+            }
         } else {
             None
         };
-        if capture.is_some()
+        if !cross_gpu
+            && capture.is_some()
             && let Some(gbm_target) = target.as_mut()
         {
             gbm_target.retain_until(
@@ -676,6 +713,7 @@ impl DirectOutput {
             .and_then(|identity| server.capture_lock_frame(identity));
         Ok(Some(DirectFrame {
             target,
+            capture_sync,
             direct_scanout,
             zero_copy,
             vrr_changed,
@@ -718,7 +756,8 @@ impl DirectOutput {
             "one GPU completion owns rendering admission"
         );
         let DirectFrame {
-            target,
+            mut target,
+            capture_sync,
             direct_scanout,
             zero_copy,
             vrr_changed,
@@ -742,6 +781,12 @@ impl DirectOutput {
             power_epoch,
             ..
         } = frame;
+        // Drain any separate render-GPU capture fence before retiring sampled
+        // elements or reading capture mappings, and release the transfer slot.
+        drop(capture_sync);
+        if let Some(target) = &mut target {
+            target.release_transfer();
+        }
         drop(elements);
         if let Some(capture) = &mut capture {
             capture.gpu_ready();

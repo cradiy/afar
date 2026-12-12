@@ -27,6 +27,7 @@ mod direct_device;
 mod discovery;
 mod gamma;
 mod gbm;
+mod gpu;
 mod kms;
 mod scheduling;
 mod seat;
@@ -47,6 +48,10 @@ pub use discovery::{
 };
 pub use gamma::GammaDevice;
 pub use gbm::{GbmFrame, GbmOutput, GbmOutputError, GbmRendered};
+pub use gpu::{
+    GpuDeviceInfo, GpuKind, GpuMode, GpuRenderSelection, PRIME_OFFLOAD_ENV_KEYS,
+    discover_gpu_devices, prime_offload_env, select_render_device,
+};
 pub use kms::{
     HardwareCursorBitmap, KmsDevice, KmsError, KmsEvent, KmsFramebuffer, KmsOutputId,
     KmsOutputInfo, KmsSource, KmsSubmitError, open_non_master_drm_fd,

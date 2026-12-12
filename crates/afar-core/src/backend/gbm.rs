@@ -8,12 +8,13 @@ use std::{
 use smithay::{
     backend::{
         allocator::{
-            Buffer, Fourcc, Slot, Swapchain,
+            Buffer, Format, Fourcc, Modifier, Slot, Swapchain,
             dmabuf::AsDmabuf,
             gbm::{GbmBuffer, GbmConvertError},
         },
         renderer::{
-            Bind, Color32F,
+            Bind, Color32F, ExportMem, Frame as _, ImportDma, ImportMem, Renderer as _,
+            TextureMapping as _,
             damage::{Error as DamageError, RenderOutputResult},
             element::{RenderElement, RenderElementStates},
             gles::{GlesError, GlesRenderer},
@@ -24,7 +25,7 @@ use smithay::{
         self,
         control::{self, Device as _, FbCmd2Flags, framebuffer},
     },
-    utils::DeviceFd,
+    utils::{Buffer as BufferCoord, DeviceFd, Physical, Rectangle, Size, Transform},
 };
 
 use super::{
@@ -144,6 +145,7 @@ struct PoolState {
 #[derive(Debug)]
 pub struct GbmFrame {
     slot: Slot<GbmBuffer>,
+    transfer: Option<Slot<GbmBuffer>>,
     framebuffer: framebuffer::Handle,
     pool: Rc<PoolState>,
     submitted: Cell<bool>,
@@ -168,6 +170,14 @@ impl GbmFrame {
     /// Extend sampled-resource retention to later work on the same GPU queue.
     pub(super) fn retain_until(&mut self, sync: SyncPoint) {
         self.sync = sync;
+    }
+
+    /// Release the intermediate render-GPU transfer slot once the scanout blit
+    /// fence has signalled so the transfer swapchain can recycle it immediately.
+    pub(super) fn release_transfer(&mut self) {
+        if self.sync.is_reached() {
+            self.transfer = None;
+        }
     }
 
     /// Read-only buffer access for inspection or readback. Rendering and
@@ -206,6 +216,8 @@ pub struct GbmRendered {
 #[derive(Debug)]
 pub struct GbmOutput {
     swapchain: Swapchain<DeviceAllocator>,
+    transfer_swapchain: Option<Swapchain<DeviceAllocator>>,
+    output_size: Size<i32, Physical>,
     composition: OutputCompositor,
     output: KmsOutputId,
     pool: Rc<PoolState>,
@@ -227,11 +239,7 @@ impl GbmOutput {
         if geometry.size != (i32::from(width), i32::from(height)).into() {
             return Err(GbmOutputError::GeometryMismatch);
         }
-        let formats = graphics
-            .renderer()
-            .egl_context()
-            .display()
-            .dmabuf_render_formats();
+        let formats = graphics.scanout_render_formats();
         let plane_formats = &surface.plane_info().formats;
         let (format, modifiers) = [Fourcc::Xrgb8888, Fourcc::Argb8888]
             .into_iter()
@@ -244,6 +252,52 @@ impl GbmOutput {
                 (!modifiers.is_empty()).then_some((code, modifiers))
             })
             .ok_or(GbmOutputError::NoCompatibleFormat)?;
+        let transfer_swapchain = if let Some(transfer_allocator) = graphics.transfer_allocator() {
+            let transfer_allocator = transfer_allocator.clone();
+            let render_formats = graphics
+                .renderer()
+                .egl_context()
+                .display()
+                .dmabuf_render_formats()
+                .clone();
+            let scanout_import_formats = graphics.scanout_import_formats();
+            let (transfer_format, transfer_modifiers) = [Fourcc::Argb8888, Fourcc::Xrgb8888]
+                .into_iter()
+                .find_map(|code| {
+                    let linear = Format {
+                        code,
+                        modifier: Modifier::Linear,
+                    };
+                    let both_support = render_formats.contains(&linear)
+                        && scanout_import_formats
+                            .as_ref()
+                            .is_some_and(|set| set.contains(&linear));
+                    both_support.then_some((code, vec![Modifier::Linear]))
+                })
+                .or_else(|| {
+                    [Fourcc::Argb8888, Fourcc::Xrgb8888]
+                        .into_iter()
+                        .find_map(|code| {
+                            let linear = Format {
+                                code,
+                                modifier: Modifier::Linear,
+                            };
+                            render_formats
+                                .contains(&linear)
+                                .then_some((code, vec![Modifier::Linear]))
+                        })
+                })
+                .unwrap_or((Fourcc::Argb8888, vec![Modifier::Invalid]));
+            Some(Swapchain::new(
+                transfer_allocator,
+                u32::from(width),
+                u32::from(height),
+                transfer_format,
+                transfer_modifiers,
+            ))
+        } else {
+            None
+        };
         let mut result = Self {
             swapchain: Swapchain::new(
                 graphics.allocator().clone(),
@@ -252,6 +306,8 @@ impl GbmOutput {
                 format,
                 modifiers,
             ),
+            transfer_swapchain,
+            output_size: geometry.size,
             composition: OutputCompositor::new(geometry),
             output: output.clone(),
             pool: Rc::new(PoolState {
@@ -307,6 +363,7 @@ impl GbmOutput {
         self.pool.acquired.set(true);
         Ok(GbmFrame {
             slot,
+            transfer: None,
             framebuffer,
             pool: self.pool.clone(),
             submitted: Cell::new(false),
@@ -319,11 +376,17 @@ impl GbmOutput {
     pub(super) fn configure_composition(&mut self, geometry: OutputGeometry) {
         self.composition.configure(geometry);
         self.swapchain.reset_buffer_ages();
+        if let Some(transfer) = &mut self.transfer_swapchain {
+            transfer.reset_buffer_ages();
+        }
     }
 
     pub fn invalidate(&mut self) {
         self.composition.invalidate();
         self.swapchain.reset_buffer_ages();
+        if let Some(transfer) = &mut self.transfer_swapchain {
+            transfer.reset_buffer_ages();
+        }
     }
 
     /// The caller owns the frame on both success and error. Retain it and the
@@ -345,6 +408,122 @@ impl GbmOutput {
             return Err(GbmOutputError::DeviceMismatch);
         }
         let result: Result<GbmRendered, GbmOutputError> = (|| {
+            if let Some(transfer_swapchain) = &mut self.transfer_swapchain {
+                let transfer_slot = transfer_swapchain
+                    .acquire()
+                    .map_err(GbmOutputError::Allocate)?
+                    .ok_or(GbmOutputError::BuffersBusy)?;
+                let mut transfer_dmabuf = transfer_slot.export().map_err(GbmOutputError::Export)?;
+                let mut scanout_dmabuf = frame.slot.export().map_err(GbmOutputError::Export)?;
+                let (renderer, blitter) = graphics
+                    .render_and_blitter_mut()
+                    .ok_or(GbmOutputError::DeviceMismatch)?;
+                let mut render_target = renderer
+                    .bind(&mut transfer_dmabuf)
+                    .map_err(GbmOutputError::Bind)?;
+                frame.rendered.set(true);
+                let RenderOutputResult {
+                    sync: render_sync,
+                    damage,
+                    states,
+                } = self
+                    .composition
+                    .render(
+                        renderer,
+                        &mut render_target,
+                        usize::from(transfer_slot.age()),
+                        elements,
+                        clear_color,
+                    )
+                    .map_err(GbmOutputError::Render)?;
+                if damage.is_none() {
+                    frame.rendered.set(false);
+                    return Ok(GbmRendered {
+                        damaged: false,
+                        sync: render_sync,
+                        states,
+                    });
+                }
+                drop(render_target);
+                transfer_swapchain.submitted(&transfer_slot);
+                let size = self.output_size;
+                let buffer_size: Size<i32, BufferCoord> = (size.w, size.h).into();
+                let full_physical = Rectangle::from_size(size);
+                let full_buffer = Rectangle::from_size(buffer_size);
+                let mut scanout_target = blitter
+                    .bind(&mut scanout_dmabuf)
+                    .map_err(GbmOutputError::Bind)?;
+                let blit_sync = match blitter.import_dmabuf(&transfer_dmabuf, None) {
+                    Ok(texture) => {
+                        let mut gl_frame = blitter
+                            .render(&mut scanout_target, size, Transform::Normal)
+                            .map_err(GbmOutputError::Bind)?;
+                        gl_frame.wait(&render_sync).map_err(GbmOutputError::Bind)?;
+                        gl_frame
+                            .clear(Color32F::TRANSPARENT, &[full_physical])
+                            .map_err(GbmOutputError::Bind)?;
+                        gl_frame
+                            .render_texture_from_to(
+                                &texture,
+                                full_buffer.to_f64(),
+                                full_physical,
+                                &[full_physical],
+                                &[full_physical],
+                                Transform::Normal,
+                                1.0,
+                                None,
+                                &[],
+                            )
+                            .map_err(GbmOutputError::Bind)?;
+                        gl_frame.finish().map_err(GbmOutputError::Bind)?
+                    }
+                    Err(error) => {
+                        log::debug!(
+                            "Cross-GPU DMA-BUF import failed ({error}); falling back to CPU copy"
+                        );
+                        let _ = render_sync.wait();
+                        let render_target = renderer
+                            .bind(&mut transfer_dmabuf)
+                            .map_err(GbmOutputError::Bind)?;
+                        let mapping = renderer
+                            .copy_framebuffer(&render_target, full_buffer, Fourcc::Abgr8888)
+                            .map_err(GbmOutputError::Bind)?;
+                        let pixels = renderer
+                            .map_texture(&mapping)
+                            .map_err(GbmOutputError::Bind)?;
+                        let texture = blitter
+                            .import_memory(pixels, mapping.format(), buffer_size, false)
+                            .map_err(GbmOutputError::Bind)?;
+                        let mut gl_frame = blitter
+                            .render(&mut scanout_target, size, Transform::Normal)
+                            .map_err(GbmOutputError::Bind)?;
+                        gl_frame
+                            .clear(Color32F::TRANSPARENT, &[full_physical])
+                            .map_err(GbmOutputError::Bind)?;
+                        gl_frame
+                            .render_texture_from_to(
+                                &texture,
+                                full_buffer.to_f64(),
+                                full_physical,
+                                &[full_physical],
+                                &[full_physical],
+                                Transform::Normal,
+                                1.0,
+                                None,
+                                &[],
+                            )
+                            .map_err(GbmOutputError::Bind)?;
+                        gl_frame.finish().map_err(GbmOutputError::Bind)?
+                    }
+                };
+                frame.transfer = Some(transfer_slot);
+                return Ok(GbmRendered {
+                    damaged: true,
+                    sync: blit_sync,
+                    states,
+                });
+            }
+
             let mut dmabuf = frame.slot.export().map_err(GbmOutputError::Export)?;
             let renderer = graphics.renderer();
             let mut target = renderer.bind(&mut dmabuf).map_err(GbmOutputError::Bind)?;
