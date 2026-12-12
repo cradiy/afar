@@ -25,11 +25,12 @@ fn spawn_bindings_work_without_focus_capture_argv_and_keep_inhibited_text_and_re
         .clone(),
     )
     .unwrap();
-    let crate::policy::ControlEffect::Spawn(argv) =
+    let crate::policy::ControlEffect::Spawn(argv, launch_gpu) =
         policy.execute_control(&mut server, invocation).unwrap()
     else {
         panic!("spawn tried to operate on a window")
     };
+    assert_eq!(launch_gpu, crate::launch::LaunchGpu::Auto);
     assert_eq!(
         argv.as_ref(),
         &["test-terminal", "two words", "$(touch marker)", ""]
@@ -40,6 +41,7 @@ fn spawn_bindings_work_without_focus_capture_argv_and_keep_inhibited_text_and_re
                 &mut server,
                 afar_control::Invocation {
                     action: afar_control::Action::Spawn {
+                        gpu: None,
                         argv: vec!["test-terminal".into()]
                     },
                     target: Some("focused".into())
@@ -174,6 +176,7 @@ fn spawn_stays_blocked_during_a_real_session_lock_and_resumes_only_after_unlock(
     assert!(server.session_locked());
     let invocation = || afar_control::Invocation {
         action: afar_control::Action::Spawn {
+            gpu: None,
             argv: vec!["test-terminal".into()],
         },
         target: None,
@@ -191,7 +194,7 @@ fn spawn_stays_blocked_during_a_real_session_lock_and_resumes_only_after_unlock(
     client.sync(&mut server);
     lock.unlock_and_destroy();
     client.sync(&mut server);
-    let crate::policy::ControlEffect::Spawn(_) =
+    let crate::policy::ControlEffect::Spawn(_, _) =
         policy.execute_control(&mut server, invocation()).unwrap()
     else {
         panic!("unlocked launch resolved a window")

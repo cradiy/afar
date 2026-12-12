@@ -33,6 +33,10 @@ enum Command {
         #[command(subcommand)]
         operation: OutputCommand,
     },
+    Gpu {
+        #[command(subcommand)]
+        operation: GpuCommand,
+    },
     Shortcuts {
         #[command(subcommand)]
         operation: ShortcutCommand,
@@ -51,6 +55,26 @@ enum Command {
     Agent {
         #[command(subcommand)]
         operation: AgentCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum GpuCommand {
+    /// Inspect detected GPUs, active render/display nodes, and configured mode
+    Status,
+    /// Switch GPU mode (hybrid, integrated, or discrete)
+    Set {
+        #[arg(value_enum)]
+        mode: afar_control::GpuMode,
+        /// Apply to the running session without updating config.kdl
+        #[arg(long)]
+        no_persist: bool,
+        /// Override the primary DRM render device path
+        #[arg(long, conflicts_with = "auto_render_device")]
+        render_device: Option<PathBuf>,
+        /// Clear any explicit render-device override and return to automatic selection
+        #[arg(long, conflicts_with = "render_device")]
+        auto_render_device: bool,
     },
 }
 
@@ -447,6 +471,25 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 )?
             );
         }
+        Command::Gpu { operation } => match operation {
+            GpuCommand::Status => println!("{}", client.gpu_get()?),
+            GpuCommand::Set {
+                mode,
+                no_persist,
+                render_device,
+                auto_render_device,
+            } => {
+                let render_override = if auto_render_device {
+                    Some(None)
+                } else {
+                    render_device.as_deref().map(Some)
+                };
+                println!(
+                    "{}",
+                    client.gpu_set_mode(mode, !no_persist, render_override)?
+                );
+            }
+        },
         Command::Shortcuts {
             operation: ShortcutCommand::Check { trigger },
         } => {
@@ -983,16 +1026,92 @@ mod tests {
         .unwrap();
         let Command::Execute {
             target,
-            action: Action::Spawn { argv },
+            action: Action::Spawn { argv, gpu },
         } = args.command
         else {
             panic!("expected spawn command")
         };
         assert!(target.is_none());
+        assert!(gpu.is_none());
         assert_eq!(
             argv,
             ["test-app", "--title", "two words", "$(touch marker)"]
         );
+
+        let gpu_spawn = Arguments::try_parse_from([
+            "afar-ctl",
+            "command",
+            "app.spawn",
+            "--gpu",
+            "discrete",
+            "--",
+            "vkcube",
+            "--gpu",
+            "0",
+        ])
+        .unwrap();
+        let Command::Execute {
+            action: Action::Spawn { argv, gpu },
+            ..
+        } = gpu_spawn.command
+        else {
+            panic!("expected spawn command")
+        };
+        assert_eq!(gpu, Some(afar_control::SpawnGpu::Discrete));
+        assert_eq!(argv, ["vkcube", "--gpu", "0"]);
+    }
+
+    #[test]
+    fn gpu_cli_subcommands_parse_status_and_set_options() {
+        let status = Arguments::try_parse_from(["afar-ctl", "gpu", "status"]).unwrap();
+        assert!(matches!(
+            status.command,
+            Command::Gpu {
+                operation: GpuCommand::Status
+            }
+        ));
+
+        let set = Arguments::try_parse_from([
+            "afar-ctl",
+            "gpu",
+            "set",
+            "discrete",
+            "--no-persist",
+            "--render-device",
+            "/dev/dri/renderD129",
+        ])
+        .unwrap();
+        assert!(matches!(
+            set.command,
+            Command::Gpu {
+                operation: GpuCommand::Set {
+                    mode: afar_control::GpuMode::Discrete,
+                    no_persist: true,
+                    render_device: Some(ref path),
+                    auto_render_device: false,
+                }
+            } if path == std::path::Path::new("/dev/dri/renderD129")
+        ));
+
+        let reset = Arguments::try_parse_from([
+            "afar-ctl",
+            "gpu",
+            "set",
+            "hybrid",
+            "--auto-render-device",
+        ])
+        .unwrap();
+        assert!(matches!(
+            reset.command,
+            Command::Gpu {
+                operation: GpuCommand::Set {
+                    mode: afar_control::GpuMode::Hybrid,
+                    no_persist: false,
+                    render_device: None,
+                    auto_render_device: true,
+                }
+            }
+        ));
     }
 
     #[test]

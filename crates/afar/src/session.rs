@@ -472,6 +472,32 @@ impl Session {
         ) {
             return self.policy.shortcut_request(request, responder);
         }
+        if matches!(request.method.as_str(), "gpu.get" | "gpu.set_mode") {
+            let wayland = self.wayland.clone();
+            let mut wayland = wayland.as_source_mut();
+            let configuration = self.configuration.clone();
+            let mut configuration = configuration.as_source_mut();
+            let reply = crate::control::gpu_request(
+                &request,
+                wayland.server(),
+                &mut self.policy,
+                &mut configuration,
+                &mut self.gpu_state,
+            );
+            if reply.is_ok() && request.method == "gpu.set_mode" {
+                let gpu_config = self.policy.gpu_config();
+                self.launcher
+                    .as_source_mut()
+                    .set_gpu_policy(self.gpu_state.launch_policy(&gpu_config));
+                if let Err(error) =
+                    self.observations
+                        .sync(wayland.server_mut(), &self.policy, &configuration)
+                {
+                    self.fail(error.into());
+                }
+            }
+            return responder.respond(reply);
+        }
         if matches!(
             request.method.as_str(),
             "config.check" | "config.reload" | "config.apply" | "config.get"
@@ -499,8 +525,10 @@ impl Session {
                 self.pace_agent_spaces(wayland.server_mut());
                 Ok(())
             }
-            Ok(crate::control::Response::Spawn(argv)) => {
-                self.launcher.as_source_mut().request(argv, Some(responder))
+            Ok(crate::control::Response::Spawn(argv, gpu)) => {
+                self.launcher
+                    .as_source_mut()
+                    .request_with_gpu(argv, gpu, Some(responder))
             }
             Ok(crate::control::Response::AgentSpawn { socket, argv }) => self
                 .launcher
@@ -674,8 +702,8 @@ impl Session {
             crate::control::Processed::Snapshot(snapshot) => {
                 return Ok(crate::control::Response::Immediate(snapshot));
             }
-            crate::control::Processed::Spawn(argv) => {
-                return Ok(crate::control::Response::Spawn(argv));
+            crate::control::Processed::Spawn(argv, gpu) => {
+                return Ok(crate::control::Response::Spawn(argv, gpu));
             }
             crate::control::Processed::AgentSpawn { socket, argv } => {
                 return Ok(crate::control::Response::AgentSpawn { socket, argv });

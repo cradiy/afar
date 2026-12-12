@@ -455,6 +455,11 @@ impl ReloadSource {
         self.generation
     }
 
+    pub fn save_source(&mut self, source: &str) -> io::Result<()> {
+        let candidate = self.advance();
+        self.selection.save(candidate, source)
+    }
+
     pub fn preparing(&self) -> bool {
         self.preparing
     }

@@ -847,3 +847,90 @@ fn screenshot_contracts_reject_window_targets_and_unknown_args() {
         "invalid_params"
     );
 }
+
+#[test]
+fn spawn_gpu_option_is_backwards_compatible_and_gpu_rpcs_frame_cleanly() {
+    // Legacy app.spawn without gpu continues to parse and omit gpu on serialization.
+    let legacy = json!({"action": "app.spawn", "args": {"argv": ["foot"]}});
+    let parsed_legacy =
+        crate::Invocation::parse(legacy.as_object().unwrap().clone()).unwrap();
+    assert_eq!(parsed_legacy.params(), legacy);
+
+    // Explicit gpu override round-trips cleanly.
+    let with_gpu =
+        json!({"action": "app.spawn", "args": {"argv": ["vkcube"], "gpu": "discrete"}});
+    let parsed_gpu = crate::Invocation::parse(with_gpu.as_object().unwrap().clone()).unwrap();
+    assert_eq!(parsed_gpu.params(), with_gpu);
+
+    // Invalid gpu value is rejected.
+    assert_eq!(
+        crate::Invocation::parse(
+            json!({"action": "app.spawn", "args": {"argv": ["vkcube"], "gpu": "turbo"}})
+                .as_object()
+                .unwrap()
+                .clone()
+        )
+        .unwrap_err()
+        .code,
+        "invalid_params"
+    );
+
+    // Real Unix-socket Client::gpu_get and Client::gpu_set_mode framing.
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("control.sock");
+    let endpoint = crate::Endpoint::bind(None, Some(&socket)).unwrap();
+    let source = crate::Source::new(endpoint).unwrap();
+    let mut event_loop = calloop::EventLoop::<Vec<crate::Request>>::try_new().unwrap();
+    event_loop
+        .handle()
+        .insert_source(source, |incoming, _, received| {
+            let method = incoming.request.method.clone();
+            let params = incoming.request.params.clone();
+            received.push(incoming.request);
+            let reply = Ok(json!({
+                "echo_method": method,
+                "echo_params": params,
+            }));
+            incoming.responder.respond(reply)
+        })
+        .unwrap();
+
+    let client_path = socket.clone();
+    let client_thread = std::thread::spawn(move || {
+        let mut client = crate::Client::connect(&client_path).unwrap();
+        let got = client.gpu_get().unwrap();
+        let set_discrete = client
+            .gpu_set_mode(
+                crate::GpuMode::Discrete,
+                true,
+                Some(Some(std::path::Path::new("/dev/dri/renderD129"))),
+            )
+            .unwrap();
+        let clear_override = client
+            .gpu_set_mode(crate::GpuMode::Hybrid, false, Some(None))
+            .unwrap();
+        (got, set_discrete, clear_override)
+    });
+
+    let mut received = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while received.len() < 3 {
+        assert!(std::time::Instant::now() < deadline);
+        event_loop
+            .dispatch(std::time::Duration::from_millis(20), &mut received)
+            .unwrap();
+    }
+    let (got, set_discrete, clear_override) = client_thread.join().unwrap();
+    assert_eq!(got["echo_method"], "gpu.get");
+    assert_eq!(got["echo_params"], json!({}));
+    assert_eq!(set_discrete["echo_method"], "gpu.set_mode");
+    assert_eq!(
+        set_discrete["echo_params"],
+        json!({"mode": "discrete", "persist": true, "render_device": "/dev/dri/renderD129"})
+    );
+    assert_eq!(clear_override["echo_method"], "gpu.set_mode");
+    assert_eq!(
+        clear_override["echo_params"],
+        json!({"mode": "hybrid", "persist": false, "render_device": null})
+    );
+}

@@ -54,12 +54,28 @@ pub enum HorizontalDirection {
     Right,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     Normal,
     Maximized,
     Fullscreen,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum GpuMode {
+    Hybrid,
+    Integrated,
+    Discrete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum SpawnGpu {
+    Auto,
+    Integrated,
+    Discrete,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Subcommand)]
@@ -68,6 +84,9 @@ pub enum Action {
     #[serde(rename = "app.spawn")]
     #[command(name = "app.spawn")]
     Spawn {
+        #[arg(long, value_enum)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gpu: Option<SpawnGpu>,
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         argv: Vec<String>,
     },
@@ -235,7 +254,7 @@ impl Invocation {
         let has_args = params.contains_key("args");
         let action = serde_json::from_value(Value::Object(params))
             .map_err(|error| Failure::new("invalid_params", error.to_string()))?;
-        if let Action::Spawn { argv } = &action {
+        if let Action::Spawn { argv, .. } = &action {
             validate_spawn(argv).map_err(invalid)?;
             if target.is_some() {
                 return Err(invalid("app.spawn does not accept a window target"));

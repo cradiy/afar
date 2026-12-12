@@ -1,4 +1,4 @@
-use afar_control::{Action, Direction, Failure, Invocation, Mode};
+use afar_control::{Action, Direction, Failure, Invocation, Mode, SpawnGpu};
 use afar_core::wayland::{
     LayoutError, OperationError, OperationOutcome, WaylandServer, Window, WindowId,
     WindowModeAction, WindowOperation,
@@ -10,7 +10,7 @@ use super::{DesktopPolicy, reachable_position, switching, window_work_area};
 #[derive(Debug)]
 pub(crate) enum ControlEffect {
     Window(OperationOutcome),
-    Spawn(std::sync::Arc<[String]>),
+    Spawn(std::sync::Arc<[String]>, crate::launch::LaunchGpu),
     Quit,
 }
 
@@ -44,9 +44,14 @@ impl DesktopPolicy {
         server: &mut WaylandServer,
         invocation: Invocation,
     ) -> Result<ControlEffect, Failure> {
-        if let Action::Spawn { argv } = invocation.action {
+        if let Action::Spawn { argv, gpu } = invocation.action {
+            let launch_gpu = match gpu.unwrap_or(SpawnGpu::Auto) {
+                SpawnGpu::Auto => crate::launch::LaunchGpu::Auto,
+                SpawnGpu::Integrated => crate::launch::LaunchGpu::Integrated,
+                SpawnGpu::Discrete => crate::launch::LaunchGpu::Discrete,
+            };
             return Self::prepare_spawn(server, argv.into(), invocation.target.is_some(), false)
-                .map(ControlEffect::Spawn);
+                .map(|argv| ControlEffect::Spawn(argv, launch_gpu));
         }
         match invocation.action {
             Action::Screenshot {} => {

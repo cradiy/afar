@@ -74,6 +74,18 @@ impl DesktopPolicy {
         self.settings.borrow().gpu.clone()
     }
 
+    pub fn apply_gpu_settings(&mut self, next: Settings) -> bool {
+        let changed = *self.settings.borrow() != next;
+        *self.settings.borrow_mut() = next;
+        if changed {
+            self.configuration_revision = self
+                .configuration_revision
+                .checked_add(1)
+                .expect("configuration revision exhausted");
+        }
+        changed
+    }
+
     pub fn input_configuration(&self) -> std::sync::Arc<afar_core::backend::InputConfiguration> {
         self.settings.borrow().input.clone()
     }

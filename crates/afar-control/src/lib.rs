@@ -10,7 +10,8 @@ pub use client::{
     default_runtime_dir, select_endpoint,
 };
 pub use command::{
-    ACTIONS, Action, Direction, HorizontalDirection, Invocation, Mode, validate_spawn,
+    ACTIONS, Action, Direction, GpuMode, HorizontalDirection, Invocation, Mode, SpawnGpu,
+    validate_spawn,
 };
 pub use endpoint::Endpoint;
 pub use protocol::{Backend, Failure, Hello, Reply, Request};

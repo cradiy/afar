@@ -94,7 +94,7 @@ pub(crate) enum Processed {
     Switcher(Reply),
     Shell(Reply),
     Agent(Reply),
-    Spawn(std::sync::Arc<[String]>),
+    Spawn(std::sync::Arc<[String]>, crate::launch::LaunchGpu),
     AgentSpawn {
         socket: PathBuf,
         argv: std::sync::Arc<[String]>,
@@ -157,7 +157,7 @@ pub(crate) struct WindowScreenshotRequest {
 
 pub(crate) enum Response {
     Immediate(Value),
-    Spawn(std::sync::Arc<[String]>),
+    Spawn(std::sync::Arc<[String]>, crate::launch::LaunchGpu),
     AgentSpawn {
         socket: PathBuf,
         argv: std::sync::Arc<[String]>,
@@ -1176,7 +1176,7 @@ impl Observations {
                 Ok(crate::policy::ControlEffect::Window(outcome)) => {
                     Processed::Mutation(Ok(outcome))
                 }
-                Ok(crate::policy::ControlEffect::Spawn(argv)) => Processed::Spawn(argv),
+                Ok(crate::policy::ControlEffect::Spawn(argv, gpu)) => Processed::Spawn(argv, gpu),
                 Ok(crate::policy::ControlEffect::Quit) => Processed::Quit,
                 Err(error) => Processed::Mutation(Err(error)),
             },
@@ -1196,6 +1196,128 @@ impl Observations {
         json!({"revision":self.revision.to_string(),"windows":self.order.iter().map(|mapping| by_mapping[mapping]).collect::<Vec<_>>(),
             "focused_window":self.focused.map(|mapping|format!("w{mapping}")),"outputs":self.outputs,"focused_output":self.focused_output,
             "active":self.active,"locked":self.locked,"active_space":self.active_space,"agent_view":self.agent_view,"spaces":self.spaces,"configuration":self.configuration})
+    }
+}
+
+pub(crate) fn gpu_status_value(
+    configured: &crate::config::GpuConfig,
+    state: &crate::startup::GpuSessionState,
+) -> Value {
+    let effective = state.effective_config(configured);
+    let restart_required = state.restart_required(configured);
+    let devices: Vec<Value> = state
+        .devices
+        .iter()
+        .map(|device| {
+            json!({
+                "primary_node": device.primary_node.to_string_lossy(),
+                "render_node": device.render_node.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                "kind": device.kind.as_str(),
+                "driver": device.driver,
+                "pci_id": device.pci_id,
+                "boot_vga": device.boot_vga,
+                "connected_displays": device.connected_displays,
+            })
+        })
+        .collect();
+    json!({
+        "configured_mode": effective.mode.as_str(),
+        "active_mode": state.active_mode.as_str(),
+        "restart_required": restart_required,
+        "render_device": state.active_render_device.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        "display_device": state.display_device.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        "cross_gpu": state.cross_gpu,
+        "offload_apps": effective.offload,
+        "devices": devices,
+    })
+}
+
+pub(crate) fn gpu_request(
+    request: &Request,
+    server: &WaylandServer,
+    policy: &mut DesktopPolicy,
+    reload: &mut ReloadSource,
+    gpu_state: &mut crate::startup::GpuSessionState,
+) -> Reply {
+    match request.method.as_str() {
+        "gpu.get" => {
+            if !request.params.is_empty() {
+                return Err(Failure::new("invalid_params", "Method takes empty params"));
+            }
+            Ok(gpu_status_value(&policy.gpu_config(), gpu_state))
+        }
+        "gpu.set_mode" => {
+            for key in request.params.keys() {
+                if !matches!(key.as_str(), "mode" | "persist" | "render_device") {
+                    return Err(Failure::new(
+                        "invalid_params",
+                        format!("Unknown gpu.set_mode parameter {key:?}"),
+                    ));
+                }
+            }
+            let mode_str = request
+                .params
+                .get("mode")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    Failure::new(
+                        "invalid_params",
+                        "mode must be hybrid, integrated, or discrete",
+                    )
+                })?;
+            let mode = mode_str
+                .parse::<afar_core::backend::GpuMode>()
+                .map_err(|message| Failure::new("invalid_params", message))?;
+            let persist = match request.params.get("persist") {
+                None => true,
+                Some(value) => value.as_bool().ok_or_else(|| {
+                    Failure::new("invalid_params", "persist must be a boolean")
+                })?,
+            };
+            let render_device = match request.params.get("render_device") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(Value::String(raw)) => {
+                    let path = PathBuf::from(raw);
+                    if raw.is_empty() || raw.contains('\0') || !path.is_absolute() {
+                        return Err(Failure::new(
+                            "invalid_params",
+                            "render_device must be an absolute path without NUL or null",
+                        ));
+                    }
+                    Some(Some(path))
+                }
+                Some(_) => {
+                    return Err(Failure::new(
+                        "invalid_params",
+                        "render_device must be an absolute path string or null",
+                    ));
+                }
+            };
+            if server.session_locked() {
+                return Err(Failure::new("locked", "Session is locked"));
+            }
+            let current = policy.shortcut_settings().borrow().clone();
+            let updated_kdl = current.with_gpu_update(
+                mode,
+                render_device.as_ref().map(|opt| opt.as_deref()),
+            );
+            let next_settings = crate::config::Settings::parse(reload.path(), &updated_kdl)
+                .map_err(|error| Failure::new("invalid_params", error.to_string()))?;
+            if persist {
+                reload.save_source(&updated_kdl).map_err(|error| {
+                    Failure::new(
+                        "internal_error",
+                        format!("Cannot persist GPU configuration: {error}"),
+                    )
+                })?;
+            }
+            let _ = policy.apply_gpu_settings(next_settings);
+            gpu_state.clear_cli_override();
+            gpu_state.sync_after_config_change(&policy.gpu_config());
+            Ok(gpu_status_value(&policy.gpu_config(), gpu_state))
+        }
+        _ => Err(Failure::new("unknown_method", "Unknown control method")),
     }
 }
 
@@ -3055,4 +3177,156 @@ fn agent_view(server: &mut WaylandServer, connection: u64, request: &Request) ->
             "content_rect": Value::Null,
         }),
     })
+}
+
+#[cfg(test)]
+mod gpu_tests {
+    use super::*;
+    use afar_core::backend::{GpuDeviceInfo, GpuKind, GpuMode};
+
+    fn make_request(method: &str, params: Value) -> Request {
+        Request {
+            id: "1".into(),
+            method: method.into(),
+            params: params.as_object().unwrap().clone(),
+        }
+    }
+
+    fn dual_gpu_state() -> crate::startup::GpuSessionState {
+        let mut state = crate::startup::GpuSessionState::new(
+            &crate::config::GpuConfig::default(),
+            crate::startup::GpuOverride::default(),
+        );
+        state.active_mode = GpuMode::Hybrid;
+        state.active_render_device = Some(PathBuf::from("/dev/dri/renderD128"));
+        state.display_device = Some(PathBuf::from("/dev/dri/card1"));
+        state.cross_gpu = false;
+        state.devices = vec![
+            GpuDeviceInfo {
+                primary_node: PathBuf::from("/dev/dri/card0"),
+                render_node: Some(PathBuf::from("/dev/dri/renderD129")),
+                kind: GpuKind::Discrete,
+                driver: Some("nvidia".into()),
+                pci_id: Some("0000:01:00.0".into()),
+                boot_vga: false,
+                connected_displays: 0,
+            },
+            GpuDeviceInfo {
+                primary_node: PathBuf::from("/dev/dri/card1"),
+                render_node: Some(PathBuf::from("/dev/dri/renderD128")),
+                kind: GpuKind::Integrated,
+                driver: Some("amdgpu".into()),
+                pci_id: Some("0000:c5:00.0".into()),
+                boot_vga: true,
+                connected_displays: 1,
+            },
+        ];
+        state
+    }
+
+    #[test]
+    fn gpu_get_and_set_mode_report_restart_required_persist_kdl_and_validate_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.kdl");
+        std::fs::write(
+            &config_path,
+            r#"
+            gpu {
+                mode "hybrid"
+                offload "blender" "steam"
+            }
+            "#,
+        )
+        .unwrap();
+        let mut selection =
+            crate::config::FileSelection::resolve(Some(config_path.clone())).unwrap();
+        selection.watch = false;
+        let settings = selection.load().unwrap().unwrap();
+        let mut reload = ReloadSource::new(selection).unwrap();
+        let mut server = WaylandServer::new().unwrap();
+        let mut policy = DesktopPolicy::new(&mut server, settings).unwrap();
+        let mut gpu_state = dual_gpu_state();
+
+        // gpu.get reports current hybrid state cleanly.
+        let initial = gpu_request(
+            &make_request("gpu.get", json!({})),
+            &server,
+            &mut policy,
+            &mut reload,
+            &mut gpu_state,
+        )
+        .unwrap();
+        assert_eq!(initial["configured_mode"], "hybrid");
+        assert_eq!(initial["active_mode"], "hybrid");
+        assert_eq!(initial["restart_required"], false);
+        assert_eq!(initial["render_device"], "/dev/dri/renderD128");
+        assert_eq!(initial["display_device"], "/dev/dri/card1");
+        assert_eq!(initial["cross_gpu"], false);
+        assert_eq!(initial["offload_apps"], json!(["blender", "steam"]));
+        assert_eq!(initial["devices"].as_array().unwrap().len(), 2);
+
+        // Switching hybrid -> integrated applies immediately without restart and persists KDL.
+        let integrated = gpu_request(
+            &make_request("gpu.set_mode", json!({"mode": "integrated", "persist": true})),
+            &server,
+            &mut policy,
+            &mut reload,
+            &mut gpu_state,
+        )
+        .unwrap();
+        assert_eq!(integrated["configured_mode"], "integrated");
+        assert_eq!(integrated["active_mode"], "integrated");
+        assert_eq!(integrated["restart_required"], false);
+        assert_eq!(integrated["offload_apps"], json!(["blender", "steam"]));
+        let saved = std::fs::read_to_string(&config_path).unwrap();
+        assert!(saved.contains("integrated") && saved.contains("blender"));
+
+        // Switching integrated -> discrete marks restart_required while keeping active_mode intact.
+        let discrete = gpu_request(
+            &make_request("gpu.set_mode", json!({"mode": "discrete", "persist": true})),
+            &server,
+            &mut policy,
+            &mut reload,
+            &mut gpu_state,
+        )
+        .unwrap();
+        assert_eq!(discrete["configured_mode"], "discrete");
+        assert_eq!(discrete["active_mode"], "integrated");
+        assert_eq!(discrete["restart_required"], true);
+
+        // Switching back to hybrid clears restart_required immediately.
+        let back = gpu_request(
+            &make_request(
+                "gpu.set_mode",
+                json!({"mode": "hybrid", "persist": false, "render_device": null}),
+            ),
+            &server,
+            &mut policy,
+            &mut reload,
+            &mut gpu_state,
+        )
+        .unwrap();
+        assert_eq!(back["configured_mode"], "hybrid");
+        assert_eq!(back["active_mode"], "hybrid");
+        assert_eq!(back["restart_required"], false);
+
+        // Validation errors reject bad parameters without mutating state.
+        for bad in [
+            make_request("gpu.get", json!({"extra": 1})),
+            make_request("gpu.set_mode", json!({"mode": "turbo"})),
+            make_request("gpu.set_mode", json!({"mode": "hybrid", "unknown": true})),
+            make_request(
+                "gpu.set_mode",
+                json!({"mode": "hybrid", "render_device": "relative/path"}),
+            ),
+            make_request("gpu.set_mode", json!({"mode": "hybrid", "persist": "yes"})),
+        ] {
+            assert_eq!(
+                gpu_request(&bad, &server, &mut policy, &mut reload, &mut gpu_state)
+                    .unwrap_err()
+                    .code,
+                "invalid_params"
+            );
+        }
+    }
 }

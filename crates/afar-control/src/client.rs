@@ -481,6 +481,31 @@ impl Client {
         }
         Ok(hello)
     }
+
+    pub fn gpu_get(&mut self) -> Result<Value, ClientError> {
+        self.call("gpu.get", serde_json::json!({}))
+    }
+
+    pub fn gpu_set_mode(
+        &mut self,
+        mode: crate::GpuMode,
+        persist: bool,
+        render_device: Option<Option<&Path>>,
+    ) -> Result<Value, ClientError> {
+        let mut params = Map::new();
+        params.insert("mode".into(), serde_json::to_value(mode).unwrap());
+        params.insert("persist".into(), Value::Bool(persist));
+        if let Some(render_device) = render_device {
+            params.insert(
+                "render_device".into(),
+                match render_device {
+                    Some(path) => Value::String(path.to_string_lossy().into_owned()),
+                    None => Value::Null,
+                },
+            );
+        }
+        self.call("gpu.set_mode", Value::Object(params))
+    }
 }
 
 fn has_response_keys(object: &Map<String, Value>) -> bool {
