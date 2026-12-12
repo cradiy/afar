@@ -167,13 +167,17 @@ fn device_reply(socket: &mut UnixStream, id: i32, device: std::os::fd::BorrowedF
     );
 }
 
-fn open_device(socket: &mut UnixStream) -> UnixStream {
+fn open_device_with_id(socket: &mut UnixStream, id: i32) -> UnixStream {
     device_request(socket, DEVICE);
     // A socket descriptor exercises ownership without opening a physical device.
     let (device, peer) = UnixStream::pair().unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    device_reply(socket, 17, device.as_fd());
+    device_reply(socket, id, device.as_fd());
     peer
+}
+
+fn open_device(socket: &mut UnixStream) -> UnixStream {
+    open_device_with_id(socket, 17)
 }
 
 fn close_device_request(socket: &mut UnixStream, id: i32) {
@@ -461,6 +465,74 @@ fn service_loss_retires_graphics_without_masking_the_original_error() {
             marker(control, b'B');
             socket.shutdown(std::net::Shutdown::Both).unwrap();
             assert_eq!(device.read(&mut [0]).unwrap(), 0);
+        },
+    );
+}
+
+#[test]
+fn hot_unplugged_device_close_retires_lease_without_closing_seat() {
+    peer(
+        "hot_unplugged_device_close_retires_lease_without_closing_seat",
+        "afar-test",
+        |_control| {
+            let (mut seat, source) = SeatSession::new().unwrap();
+            let first = seat.open_device(Path::new(DEVICE)).unwrap();
+            let second = seat.open_device(Path::new(DEVICE)).unwrap();
+            drop(first);
+            drop(second);
+            assert!(seat.needs_device_retirement());
+
+            let mut event_loop = EventLoop::<usize>::try_new().unwrap();
+            event_loop
+                .handle()
+                .insert_source(source, |_event, _seat, events| *events += 1)
+                .unwrap();
+            let mut events = 0usize;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while seat.needs_device_retirement() {
+                event_loop
+                    .dispatch(Duration::from_millis(50), &mut events)
+                    .unwrap();
+                assert!(Instant::now() < deadline, "timed out retiring removed devices");
+            }
+            assert_eq!(events, 0);
+            assert!(seat.is_active());
+
+            // Subsequent hot-plug open and normal close must still work on the active seat.
+            let third = seat.open_device(Path::new(DEVICE)).unwrap();
+            drop(third);
+            while seat.needs_device_retirement() {
+                event_loop
+                    .dispatch(Duration::from_millis(50), &mut events)
+                    .unwrap();
+                assert!(Instant::now() < deadline, "timed out retiring replugged device");
+            }
+            assert_eq!(events, 0);
+            assert!(seat.is_active());
+        },
+        |socket, _control| {
+            let mut first = open_device_with_id(socket, 17);
+            let mut second = open_device_with_id(socket, 18);
+            close_device_request(socket, 17);
+            send(
+                socket,
+                u16::MAX,
+                &rustix::io::Errno::INVAL.raw_os_error().to_ne_bytes(),
+            );
+            assert_eq!(first.read(&mut [0]).unwrap(), 0);
+            close_device_request(socket, 18);
+            send(
+                socket,
+                u16::MAX,
+                &rustix::io::Errno::NODEV.raw_os_error().to_ne_bytes(),
+            );
+            assert_eq!(second.read(&mut [0]).unwrap(), 0);
+
+            let mut third = open_device_with_id(socket, 19);
+            close_device_request(socket, 19);
+            send(socket, SERVER | 4, &[]);
+            assert_eq!(third.read(&mut [0]).unwrap(), 0);
+            close_seat(socket);
         },
     );
 }

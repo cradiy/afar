@@ -7,7 +7,7 @@ use std::{
     sync::mpsc::{self, Receiver, Sender},
 };
 
-use rustix::fs::OFlags;
+use rustix::{fs::OFlags, io::Errno};
 use smithay::{
     backend::session::{
         Event as SeatEvent, Session,
@@ -178,6 +178,22 @@ fn close_device(session: &mut SeatSession, fd: OwnedFd) -> Result<(), SeatError>
             session.leases.set(session.leases.get() - 1);
             log::debug!(
                 "Retired seat device fd {descriptor}: {} outstanding device leases",
+                session.leases.get()
+            );
+            Ok(())
+        }
+        // Hot-unplugged devices (for example USB mice or keyboards) can be
+        // evicted from systemd-logind's session table before libinput handles
+        // the udev removal and releases its fd, causing ReleaseDevice to fail
+        // with EINVAL/ENOENT/ENODEV. Smithay has already removed the device
+        // entry and closed the fd, so retire the lease without closing the seat.
+        Err(SessionError::FailedToCloseDevice(errno))
+            if matches!(errno, Errno::INVAL | Errno::NOENT | Errno::NODEV) =>
+        {
+            session.leases.set(session.leases.get() - 1);
+            log::warn!(
+                "Seat device fd {descriptor} was already removed by seat provider ({errno}); \
+                 retired lease ({} outstanding device leases)",
                 session.leases.get()
             );
             Ok(())
