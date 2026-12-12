@@ -288,6 +288,30 @@ fn classify_probed_devices(probes: &[RawGpuProbe]) -> Vec<GpuDeviceInfo> {
         .collect()
 }
 
+/// Returns `true` when `a` and `b` refer to the same physical DRM device
+/// (for example `/dev/dri/card1` and `/dev/dri/renderD128` on an AMD iGPU).
+///
+/// Linux allocates primary (`card*`) and render (`renderD*`) minor numbers
+/// independently in probe order, so comparing `minor() % 128` is invalid.
+pub(crate) fn same_drm_device(a: DrmNode, b: DrmNode) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Some(Ok(ra)), Some(Ok(rb))) = (
+        a.node_with_type(NodeType::Render),
+        b.node_with_type(NodeType::Render),
+    ) {
+        return ra == rb;
+    }
+    if let (Some(Ok(pa)), Some(Ok(pb))) = (
+        a.node_with_type(NodeType::Primary),
+        b.node_with_type(NodeType::Primary),
+    ) {
+        return pa == pb;
+    }
+    false
+}
+
 /// Resolves which DRM render node the compositor should use for GLES rendering
 /// and Wayland `zwp_linux_dmabuf_feedback_v1` `main_device`, relative to the
 /// selected KMS display primary card.
@@ -320,7 +344,7 @@ pub fn select_render_device(
             DrmNode::from_path(explicit),
             DrmNode::from_path(display_primary),
         ) {
-            (Ok(render), Ok(display)) => render.minor() % 128 == display.minor() % 128,
+            (Ok(render), Ok(display)) => same_drm_device(render, display),
             _ => explicit == display_primary || display_render.as_deref() == Some(explicit),
         };
         return GpuRenderSelection {
@@ -491,6 +515,20 @@ mod tests {
                 cross_gpu: true,
             }
         );
+        // Selecting the display GPU's render node explicitly (even when primary
+        // and render minor numbers do not share minor % 128) must stay single-GPU.
+        assert_eq!(
+            select_render_device(
+                GpuMode::Hybrid,
+                Some(Path::new("/dev/dri/renderD128")),
+                display,
+                &devices,
+            ),
+            GpuRenderSelection {
+                render_node: Some(PathBuf::from("/dev/dri/renderD128")),
+                cross_gpu: false,
+            }
+        );
 
         // NVIDIA PRIME offload environment variables.
         assert_eq!(
@@ -583,5 +621,78 @@ mod tests {
                 cross_gpu: false,
             }
         );
+    }
+
+    #[test]
+    fn same_drm_device_uses_drm_node_pairing_instead_of_minor_modulo() {
+        // When real DRM nodes are visible in sysfs, verify each card matches
+        // its own sysfs-paired render node and not another card's render node
+        // (catches swapped card1/renderD128 vs card0/renderD129 numbering).
+        let mut pairs = Vec::new();
+        if let Ok(entries) = fs::read_dir("/dev/dri") {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(primary) = DrmNode::from_path(&path) else {
+                    continue;
+                };
+                if primary.ty() != NodeType::Primary {
+                    continue;
+                }
+                assert!(same_drm_device(primary, primary));
+                if let Some(Ok(render)) = primary.node_with_type(NodeType::Render) {
+                    assert!(same_drm_device(render, render));
+                    assert!(
+                        same_drm_device(primary, render),
+                        "expected {primary:?} and its paired {render:?} to match"
+                    );
+                    assert!(
+                        same_drm_device(render, primary),
+                        "expected {render:?} and its paired {primary:?} to match"
+                    );
+                    // Also verify unlisted explicit render path selection matches sysfs pairing.
+                    let selection = select_render_device(
+                        GpuMode::Hybrid,
+                        render.dev_path().as_deref(),
+                        &path,
+                        &[],
+                    );
+                    assert!(
+                        !selection.cross_gpu,
+                        "expected paired render node for {} not to trigger cross_gpu",
+                        path.display()
+                    );
+                    pairs.push((path, primary, render));
+                }
+            }
+        }
+        for (i, (path_a, primary_a, render_a)) in pairs.iter().enumerate() {
+            for (j, (_, primary_b, render_b)) in pairs.iter().enumerate() {
+                if i != j {
+                    assert!(
+                        !same_drm_device(*primary_a, *primary_b),
+                        "expected {primary_a:?} and {primary_b:?} to differ"
+                    );
+                    assert!(
+                        !same_drm_device(*primary_a, *render_b),
+                        "expected {primary_a:?} and unrelated {render_b:?} to differ"
+                    );
+                    assert!(
+                        !same_drm_device(*render_a, *render_b),
+                        "expected {render_a:?} and {render_b:?} to differ"
+                    );
+                    let selection = select_render_device(
+                        GpuMode::Hybrid,
+                        render_b.dev_path().as_deref(),
+                        path_a,
+                        &[],
+                    );
+                    assert!(
+                        selection.cross_gpu,
+                        "expected unrelated render node for {} to trigger cross_gpu",
+                        path_a.display()
+                    );
+                }
+            }
+        }
     }
 }

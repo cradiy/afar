@@ -182,9 +182,7 @@ fn open_render_device_fd(
 ) -> Option<DeviceFd> {
     let target = match DrmNode::from_path(render_path) {
         Ok(node) => {
-            if node.major() == display_node.major()
-                && node.minor() % 128 == display_node.minor() % 128
-            {
+            if super::gpu::same_drm_device(node, display_node) {
                 return None;
             }
             node.dev_path_with_type(NodeType::Render)

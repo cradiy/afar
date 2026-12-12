@@ -117,11 +117,15 @@ impl Session {
             &path,
             &gpu_devices,
         );
+        let render_path = selection
+            .cross_gpu
+            .then_some(selection.render_node.as_deref())
+            .flatten();
         let (probe, discovery, graphics) = probes.open_device_with_renderer(
             &mut self.seat,
             device_id,
             &path,
-            selection.render_node.as_deref(),
+            render_path,
         )?;
         let actual_render_node = graphics
             .device()

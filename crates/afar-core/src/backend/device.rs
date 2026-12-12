@@ -89,8 +89,7 @@ impl DeviceRenderer {
             if !matches!(render_node.ty(), NodeType::Primary | NodeType::Render) {
                 return Err(DeviceRendererError::UnsupportedNode(render_node.ty()));
             }
-            let same_gpu = render_node.major() == scanout_node.major()
-                && render_node.minor() % 128 == scanout_node.minor() % 128;
+            let same_gpu = super::gpu::same_drm_device(render_node, scanout_node);
             if !same_gpu {
                 let (renderer, render_gbm) = GlesRenderer::from_gbm_fd(render_fd.clone())
                     .map_err(DeviceRendererError::Renderer)?;
