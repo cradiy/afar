@@ -96,20 +96,24 @@ No X11 compositor host backend is supported.
 Rendering supports Pixman software composition and GLES hardware rendering
 (including rounded corners, focus rings, drop shadows, server-side titlebars,
 grouped transitions, and half-resolution separable desktop background blur when
-supported by the GLES backend). Direct-display outputs also support DRM
-hardware cursor planes, DRM overlay plane promotion for unobstructed DMA-BUF
-surfaces above the composited primary plane (validated per frame via atomic
-`TEST_ONLY` with per-surface `ZeroCopy` presentation feedback and automatic GLES
-fallback), single-surface fullscreen direct scanout validated via atomic
+supported by the GLES backend). Direct-display outputs also support decoupled render/scanout GPU selection
+(`gpu { mode "hybrid" | "integrated" | "discrete"; render-device ... }` with
+linear DMA-BUF cross-GPU scanout transfer and CPU fallback when the render GPU
+differs from the KMS display card), DRM hardware cursor planes, DRM overlay
+plane promotion for unobstructed DMA-BUF surfaces above the composited primary
+plane (validated per frame via atomic `TEST_ONLY` with per-surface `ZeroCopy`
+presentation feedback and automatic GLES fallback; bypassed during cross-GPU
+transfer), single-surface fullscreen direct scanout validated via atomic
 `TEST_ONLY` (paired with per-surface `zwp_linux_dmabuf_feedback_v1` `SCANOUT`
-preference tranches and automatic GLES fallback), per-output adaptive sync (VRR
-via `VRR_ENABLED` in always-on or fullscreen `on-demand` modes), DRM connector
-`"content type"` signaling from `wp_content_type_v1` hints on foreground
-fullscreen surfaces, and atomic asynchronous page flips
-(`DRM_MODE_PAGE_FLIP_ASYNC`) when requested by fullscreen clients through
-`wp_tearing_control_v1`. Multi-GPU synchronization and color management remain
-outside current advertised guarantees until explicitly verified on target
-hardware.
+preference tranches and automatic GLES fallback; bypassed during cross-GPU
+transfer), per-output adaptive sync (VRR via `VRR_ENABLED` in always-on or
+fullscreen `on-demand` modes), DRM connector `"content type"` signaling from
+`wp_content_type_v1` hints on foreground fullscreen surfaces, and atomic
+asynchronous page flips (`DRM_MODE_PAGE_FLIP_ASYNC`) when requested by
+fullscreen clients through `wp_tearing_control_v1`. Multi-card simultaneous KMS
+scanout, real-hardware multi-GPU performance/sync acceptance, and color
+management remain outside current advertised guarantees until explicitly
+verified on target hardware.
 
 ### Implemented Wayland and XWayland baseline
 

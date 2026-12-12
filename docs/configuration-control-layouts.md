@@ -97,6 +97,20 @@ validator accepts these top-level sections:
   - `spawn-at-startup "<EXECUTABLE>" ["<ARG>"...]`: Literal startup argument
     vectors launched once after session output readiness.
 - **Singleton sections**:
+  - `gpu { mode "hybrid"|"integrated"|"discrete"; render-device "<PATH>"; offload "<PATTERN>"...; }`:
+    Controls primary render GPU selection and PRIME offload policy. `"hybrid"`
+    (default) keeps compositor rendering on the integrated/display GPU so a
+    discrete GPU can sleep (RTD3) while automatically injecting PRIME offload
+    environment variables (`__NV_PRIME_RENDER_OFFLOAD` / `__GLX_VENDOR_LIBRARY_NAME`
+    / `__VK_LAYER_NV_optimus` on NVIDIA or `DRI_PRIME` on Mesa discrete GPUs) for
+    applications matching any `offload` glob pattern. `"integrated"` keeps
+    rendering on the integrated GPU and disables automatic PRIME offload
+    (clearing inherited PRIME variables). `"discrete"` selects the discrete GPU
+    as the compositor's primary GLES renderer and Wayland `zwp_linux_dmabuf_feedback_v1`
+    `main_device`, transferring composed frames across GPUs to the KMS scanout
+    card when display connectors live on another card. Optional `render-device`
+    explicitly overrides the render node path; startup CLI flags `--gpu-mode`
+    and `--render-device` override the startup selection without editing KDL.
   - `output-defaults { scale <f64>; transform "<name>"; vrr #false|#true|"on-demand"; allow-tearing #true|#false; }`:
     At least one of `scale`, `transform`, `vrr`, and `allow-tearing`. Each
     desktop output, including newly attached outputs, inherits these settings
@@ -339,8 +353,10 @@ behavior are product requirements.
 | `hello` | Report protocol revision (`1`), session ID, backend (`"nested"` \| `"direct"`), and `command.execute` actions |
 | `state.get` | Return a coherent desktop snapshot and monotonic revision |
 | `events.subscribe` | Return the initial snapshot followed by ordered `desktop.changed` batches |
-| `command.execute` | Invoke one typed desktop command from the 31 supported actions |
+| `command.execute` | Invoke one typed desktop command from the 31 supported actions (`app.spawn` accepts optional `gpu?: "auto"\|"integrated"\|"discrete"`) |
 | `window.screenshot` | Capture one mapped window offscreen as PNG (`{target?, path?}` -> `{window, path, width, height, bytes}`) |
+| `gpu.get` | Return detected GPUs, active render/display nodes, `cross_gpu`, `configured_mode`, `active_mode`, `restart_required`, and `offload_apps` |
+| `gpu.set_mode` | Switch GPU mode (`{"mode": "hybrid"\|"integrated"\|"discrete", "persist"?: bool, "render_device"?: string\|null}`); hot-applies when primary render node is unchanged (`hybrid` ↔ `integrated`), otherwise updates configuration and reports `restart_required: true` |
 | `config.check` | Validate the running session's selected KDL file without applying it |
 | `config.reload` | Reload the selected file and return `applied`, `unchanged`, or `deferred` |
 | `config.get` | Read KDL source from `file` or `runtime` (`{"source": "file"\|"runtime"}`) |
@@ -706,8 +722,9 @@ These are proposed memory/fairness boundaries, not desktop latency claims:
 
 The CLI uses the same protocol and performs no private second implementation of
 window behavior. Supported `afar-ctl` subcommands are `hello`, `state`,
-`watch`, `config check|reload|get|apply`, `output scale`, `shortcuts
-check|listen`, `command <ACTION>`, `window screenshot`, and `agent <SUBCOMMAND>`. Successful one-shot
+`watch`, `config check|reload|get|apply`, `output scale`, `gpu status|set`,
+`shortcuts check|listen`, `command <ACTION>`, `window screenshot`, and
+`agent <SUBCOMMAND>`. Successful one-shot
 commands print their JSON result and exit 0; server errors print a diagnostic to
 stderr and exit 1; `clap` argument errors exit 2. `watch` prints its initial
 state and subsequent event envelopes as JSON lines. Connection loss exits 1;
