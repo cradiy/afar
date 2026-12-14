@@ -321,7 +321,8 @@ fn popup_pixels_and_input_follow_the_animated_parent_without_reconfiguring_the_p
     server.advance_motion(std::time::Instant::now() + Duration::from_millis(60));
     let origin = server.window(&id).unwrap().surface_origin();
     let position = server.popup_location(&pid).unwrap();
-    let scale = server.window(&id).unwrap().displayed_size().unwrap().w / 6.;
+    let scale = server.window(&id).unwrap().content_scale().x;
+    assert_eq!(scale, 1.0);
     assert!((position.x - initial.x * scale - origin.x).abs() < 0.001);
     let hit = server
         .window_under(position + smithay::utils::Point::from((0.5, 0.5)))

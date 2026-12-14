@@ -1,7 +1,8 @@
 use afar_core::wayland::{
-    CompositorGestureEvent, ConfiguredOutput, KeyboardWindowOperation, LayoutError, LayoutView,
-    OperationError, OperationOutcome, OutputLayoutId, SpaceId, SwipeAxis, WaylandServer, Window,
-    WindowId, WindowMode, WindowMove, WindowOperation, WindowPlacement,
+    CompositorGestureEvent, ConfiguredOutput, InitialConfigure, KeyboardWindowOperation,
+    LayoutError, LayoutView, OperationError, OperationOutcome, OutputLayoutId, SpaceId, SpaceKind,
+    SwipeAxis, WaylandServer, Window, WindowId, WindowMode, WindowMove, WindowOperation,
+    WindowPlacement,
 };
 use smithay::{
     backend::input::InputTime,
@@ -492,7 +493,127 @@ impl DesktopPolicy {
         }
     }
 
+    fn configure_pending_windows(&self, server: &mut WaylandServer) {
+        let pending = server.pending_initial_configure_windows();
+        if pending.is_empty() {
+            return;
+        }
+        if server.outputs().len() == 0 {
+            for id in pending {
+                server.complete_initial_configure(&id, InitialConfigure::default());
+            }
+            return;
+        }
+        let settings = self.settings.borrow();
+        let layout = settings.layout;
+        let spaces = server.spaces();
+        let mut pending_tiled: HashMap<(Option<SpaceId>, OutputLayoutId), usize> = HashMap::new();
+        for id in pending {
+            let proposal = (|| {
+                let window = server.window(&id)?;
+                if window.is_changing_mode() || server.is_agent_space(window.space()) {
+                    return Some(InitialConfigure::default());
+                }
+                let rule = window
+                    .parent()
+                    .is_none()
+                    .then(|| {
+                        let app_id = window.app_id();
+                        let title = window.title();
+                        settings.matching_window_rule(app_id.as_deref(), title.as_deref())
+                    })
+                    .flatten();
+                if rule
+                    .as_ref()
+                    .is_some_and(|rule| rule.open_fullscreen == Some(true) || rule.open_maximized == Some(true))
+                {
+                    return Some(InitialConfigure::default());
+                }
+                let target_output = rule
+                    .as_ref()
+                    .and_then(|rule| rule.open_on_output.as_deref())
+                    .and_then(|name| server.output_by_name(name))
+                    .or_else(|| {
+                        window
+                            .parent()
+                            .and_then(|parent| server.window(parent))
+                            .and_then(Window::output_identity)
+                    })
+                    .or_else(|| server.output_identity())?;
+                let target_space = match rule.as_ref().and_then(|rule| rule.open_on_space) {
+                    Some(slot) => spaces
+                        .iter()
+                        .find(|space| space.kind == SpaceKind::Interactive && space.slot == Some(slot))
+                        .map(|space| space.id),
+                    None => Some(window.space()),
+                };
+                let open_floating = rule.as_ref().and_then(|rule| {
+                    if rule.sticky == Some(true)
+                        || rule.scratchpad.as_ref().is_some_and(Option::is_some)
+                    {
+                        Some(true)
+                    } else {
+                        rule.open_floating
+                    }
+                });
+                let auto_float = window.parent().is_none()
+                    && open_floating != Some(false)
+                    && (window.size_constraints().is_fixed_size() || window.prefers_floating());
+                if layout.selected == crate::config::LayoutKind::Floating
+                    || window.parent().is_some()
+                    || open_floating == Some(true)
+                    || auto_float
+                {
+                    let size = if open_floating == Some(true)
+                        && let Some(configured) = rule.as_ref().and_then(|rule| rule.floating_size)
+                        && let Some(work_area) = server
+                            .layout_view()
+                            .for_output(&target_output)
+                            .and_then(|view| view.work_area())
+                    {
+                        let clamped = Size::from((
+                            configured.w.min(work_area.size.w),
+                            configured.h.min(work_area.size.h),
+                        ));
+                        Some(window.size_constraints().constrain(clamped))
+                    } else {
+                        None
+                    };
+                    return Some(InitialConfigure { size, tiled: false });
+                }
+                let output_id = server.output_layout_id(&target_output)?;
+                let extra_pending = pending_tiled
+                    .get(&(target_space, output_id.clone()))
+                    .copied()
+                    .unwrap_or(0);
+                let column_width = rule.as_ref().and_then(|rule| rule.column_width);
+                if let Some(size) = self.layout.initial_configure_size(
+                    server,
+                    layout,
+                    window,
+                    target_space,
+                    &target_output,
+                    column_width,
+                    extra_pending,
+                ) {
+                    *pending_tiled
+                        .entry((target_space, output_id))
+                        .or_insert(0) += 1;
+                    Some(InitialConfigure {
+                        size: Some(size),
+                        tiled: true,
+                    })
+                } else {
+                    Some(InitialConfigure::default())
+                }
+            })()
+            .unwrap_or_default();
+            server.complete_initial_configure(&id, proposal);
+        }
+    }
+
     pub fn reconcile_windows(&mut self, server: &mut WaylandServer, active: bool) {
+        self.configure_pending_windows(server);
         self.sync_portal_session_lock(server.session_locked());
         self.switching.reconcile(server, &self.shortcuts);
         self.snap.refresh(
@@ -519,6 +640,7 @@ impl DesktopPolicy {
         let mut initial_spaces = Vec::new();
         let mut initial_outputs = Vec::new();
         let mut initial_actions = Vec::new();
+        let mut newly_placed = Vec::new();
         let result = server.arrange_windows(|view| {
             let mut placements = Vec::new();
             let mut staged = HashMap::new();
@@ -532,6 +654,9 @@ impl DesktopPolicy {
                 };
                 let is_new = window.mapping_order().unwrap() > self.last_mapping
                     || window.location().is_none();
+                if window.location().is_none() {
+                    newly_placed.push(window.id().clone());
+                }
                 next_mapping = next_mapping.max(window.mapping_order().unwrap());
                 let initial = self.initial_rules.placement(window);
                 if let Some(rule) = initial.as_ref() {
@@ -748,6 +873,9 @@ impl DesktopPolicy {
         self.layout.initialize_widths(server, &widths);
         if !self.reconcile_layout(server) {
             return;
+        }
+        for id in &newly_placed {
+            server.settle_initial_position_motion(id);
         }
         self.last_mapping = next_mapping;
         for (id, always_on_top, sticky, scratchpad, open_maximized, open_fullscreen) in

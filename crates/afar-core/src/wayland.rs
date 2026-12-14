@@ -185,7 +185,7 @@ pub use titlebar::{
     TitlebarButtonStyle, TitlebarColors, TitlebarIconSource, TitlebarStyle, TitlebarTheme,
 };
 pub use toplevel_icon::{IconImage, WindowIcon};
-pub use window::{Window, WindowId, WindowMapping};
+pub use window::{InitialConfigure, Window, WindowId, WindowMapping};
 pub use window_mode::{WindowMode, WindowModeAction, WindowPending};
 pub use xwayland::{XWaylandEvent, XWaylandExit, XWaylandOptions, XWaylandStatus};
 
@@ -473,6 +473,8 @@ impl WaylandServer {
             keyboard_focus: None,
             output_update: false,
             placement_update: false,
+            defer_initial_configure: false,
+            pending_initial_configures: Vec::new(),
         };
         app_menu::register(&display.handle());
         always_on_top::register(&display.handle());
@@ -873,6 +875,8 @@ struct State {
     keyboard_focus: Option<scene::SceneOwner>,
     output_update: bool,
     placement_update: bool,
+    defer_initial_configure: bool,
+    pending_initial_configures: Vec<window::WindowId>,
 }
 
 struct ClientState {

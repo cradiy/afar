@@ -642,14 +642,19 @@ fn animated_window_reconciles_output_membership_without_client_commits() {
     assert!(enters.contains(&Event::Enter(root, oid)));
     assert!(enters.contains(&Event::Enter(child, oid)));
 
-    // The compositor stretches the committed tree while the resize awaits a
-    // client buffer. Only the child crosses the output edge.
+    // Growing a tiled window keeps the old buffer unstretched at 1:1 while
+    // waiting for a client commit; shrinking clips the child past the right edge.
     scroll(&mut server, 1, 8);
+    server.advance_motion(Instant::now() + Duration::from_secs(1));
+    client.sync(&mut server);
+    assert!(take(&log).is_empty());
+
+    scroll(&mut server, 1, 2);
     server.advance_motion(Instant::now() + Duration::from_secs(1));
     client.sync(&mut server);
     assert_eq!(take(&log), [Event::Leave(child, oid)]);
 
-    scroll(&mut server, 12, 8);
+    scroll(&mut server, 12, 2);
     server.set_animations(crate::wayland::Animations::new(false, 1.).unwrap());
     client.sync(&mut server);
     assert_eq!(take(&log), [Event::Leave(root, oid)]);

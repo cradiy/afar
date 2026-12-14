@@ -153,6 +153,7 @@ pub(super) fn run(
     server.enable_output_positioning();
     server.enable_output_hardware_changes();
     server.enable_motion();
+    server.defer_initial_configure();
     let mut observations = crate::control::Observations::new(&mut server, control.publisher());
     if let Some(dir) = control_path.parent() {
         observations.set_agent_socket_dir(dir.to_path_buf());

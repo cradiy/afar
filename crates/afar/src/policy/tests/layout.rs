@@ -931,3 +931,226 @@ fn cancelling_a_maximized_tile_restore_keeps_its_slot_and_discards_late_drop_aft
         }
     }
 }
+
+#[test]
+fn deferred_initial_configure_pre_sizes_scrolling_windows_without_double_configure_or_slide() {
+    let settings = Settings::parse(
+        std::path::Path::new("layout.kdl"),
+        r#"
+        layout {
+            default "scrolling"
+            padding { top 0; right 0; bottom 0; left 0; }
+            scrolling { column-width 0.5; gap 8; }
+        }
+        window-rules {
+            rule app-id="wide-app" {
+                column-width 0.75
+            }
+            rule app-id="float-app" {
+                open-floating #true
+                floating-size width=300 height=200
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let mut server = WaylandServer::new().unwrap();
+    server.enable_motion();
+    server.defer_initial_configure();
+    let mut policy = DesktopPolicy::new(&mut server, settings).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+
+    let spawn_empty = |client: &mut Client, server: &mut WaylandServer, app_id: &str| {
+        let surface = client
+            .probe
+            .compositor
+            .as_ref()
+            .unwrap()
+            .create_surface(&client.queue.handle(), ());
+        let xdg = client
+            .probe
+            .shell
+            .as_ref()
+            .unwrap()
+            .get_xdg_surface(&surface, &client.queue.handle(), ());
+        let top = xdg.get_toplevel(&client.queue.handle(), ());
+        top.set_app_id(app_id.to_owned());
+        surface.commit();
+        client.sync(server);
+        (surface, xdg, top)
+    };
+
+    // Normal tiled window in scrolling layout receives exact 50% column size on first configure.
+    let (s1, _x1, t1) = spawn_empty(&mut client, &mut server, "solor-app");
+    assert!(
+        client.probe.sizes.is_empty(),
+        "deferred initial configure must wait for policy reconciliation"
+    );
+    assert_eq!(server.pending_initial_configure_windows().len(), 1);
+    policy.reconcile_windows(&mut server, true);
+    client.sync(&mut server);
+    assert_eq!(client.probe.sizes, [(496, 600)]);
+    let states = &client.probe.toplevel_states[&t1.id().protocol_id()];
+    assert!(states.contains(&(xdg_toplevel::State::TiledLeft as u32)));
+
+    // Client renders its very first buffer at the pre-configured size: activation
+    // may notify Activated state, but no resize configure is sent and no
+    // center-to-slot slide animation starts.
+    let resizes_after_initial = client.probe.resizes;
+    client.commit(&mut server, &s1, (496, 600));
+    policy.reconcile_windows(&mut server, true);
+    client.sync(&mut server);
+    assert_eq!(
+        client.probe.resizes, resizes_after_initial,
+        "mapping at the pre-configured tiled size must not change configured size"
+    );
+    assert!(
+        client.probe.sizes.iter().all(|size| *size == (496, 600)),
+        "unexpected size configure after pre-sized initial map: {:?}",
+        client.probe.sizes
+    );
+    let win_id = server.mapped_windows().next().unwrap().id().clone();
+    let win = server.window(&win_id).unwrap();
+    assert_eq!(
+        win.tiled_geometry(),
+        Some(Rectangle::new((0, 0).into(), (496, 600).into()))
+    );
+    // First sample starts uniform PopIn centered on (0, 0) rather than sliding from screen center.
+    let start = Instant::now();
+    server.advance_motion(start);
+    let pop_loc = server.window(&win_id).unwrap().displayed_location().unwrap();
+    assert!(
+        pop_loc.x.abs() < 20. && pop_loc.y.abs() < 20.,
+        "new tiled window must open in its slot instead of flying from screen center: {pop_loc:?}"
+    );
+    server.advance_motion(start + Duration::from_secs(1));
+    assert_eq!(
+        server.window(&win_id).unwrap().displayed_size(),
+        Some((496., 600.).into())
+    );
+    assert_eq!(
+        server.window(&win_id).unwrap().displayed_location(),
+        Some((0., 0.).into())
+    );
+
+    // Window rule column-width 0.75 pre-sizes to round((1000 - 8) * 0.75) = 744.
+    let (_s2, _x2, t2) = spawn_empty(&mut client, &mut server, "wide-app");
+    policy.reconcile_windows(&mut server, true);
+    client.sync(&mut server);
+    assert_eq!(client.probe.sizes.last().copied(), Some((744, 600)));
+    assert!(
+        client.probe.toplevel_states[&t2.id().protocol_id()]
+            .contains(&(xdg_toplevel::State::TiledLeft as u32))
+    );
+
+    // Window rule open-floating + floating-size pre-sizes without Tiled state.
+    let (_s3, _x3, t3) = spawn_empty(&mut client, &mut server, "float-app");
+    policy.reconcile_windows(&mut server, true);
+    client.sync(&mut server);
+    assert_eq!(client.probe.sizes.last().copied(), Some((300, 200)));
+    assert!(
+        !client.probe.toplevel_states[&t3.id().protocol_id()]
+            .contains(&(xdg_toplevel::State::TiledLeft as u32))
+    );
+}
+
+#[test]
+fn deferred_initial_configure_pre_sizes_master_stack_respects_constraints_and_unblocks_without_outputs()
+{
+    let mut server = WaylandServer::new().unwrap();
+    server.enable_motion();
+    server.defer_initial_configure();
+    let mut policy = DesktopPolicy::new(&mut server, master(0.6, 10)).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let out = server.output_identity().unwrap();
+    let mut client = Client::new(&mut server);
+
+    let spawn_empty =
+        |client: &mut Client, server: &mut WaylandServer, setup: fn(&xdg_toplevel::XdgToplevel)| {
+            let surface = client
+                .probe
+                .compositor
+                .as_ref()
+                .unwrap()
+                .create_surface(&client.queue.handle(), ());
+            let xdg = client
+                .probe
+                .shell
+                .as_ref()
+                .unwrap()
+                .get_xdg_surface(&surface, &client.queue.handle(), ());
+            let top = xdg.get_toplevel(&client.queue.handle(), ());
+            setup(&top);
+            surface.commit();
+            client.sync(server);
+            (surface, xdg, top)
+        };
+
+    // First master-stack window gets the full area (1000x600) in its initial configure.
+    let (s1, _x1, t1) = spawn_empty(&mut client, &mut server, |_| {});
+    policy.reconcile_windows(&mut server, true);
+    client.sync(&mut server);
+    assert_eq!(client.probe.sizes, [(1000, 600)]);
+    assert!(
+        client.probe.toplevel_states[&t1.id().protocol_id()]
+            .contains(&(xdg_toplevel::State::TiledLeft as u32))
+    );
+    let resizes_after_w1 = client.probe.resizes;
+    client.commit(&mut server, &s1, (1000, 600));
+    policy.reconcile_windows(&mut server, true);
+    client.sync(&mut server);
+    assert_eq!(client.probe.resizes, resizes_after_w1);
+    assert!(client.probe.sizes.iter().all(|size| *size == (1000, 600)));
+
+    // Second master-stack window gets the stack slot (396x600) in its initial configure.
+    let (s2, _x2, t2) = spawn_empty(&mut client, &mut server, |_| {});
+    policy.reconcile_windows(&mut server, true);
+    client.sync(&mut server);
+    assert_eq!(
+        client.probe.configured_sizes.get(&t2.id().protocol_id()),
+        Some(&(396, 600))
+    );
+    assert!(
+        client.probe.toplevel_states[&t2.id().protocol_id()]
+            .contains(&(xdg_toplevel::State::TiledLeft as u32))
+    );
+    let resizes_before_w2_map = client.probe.resizes;
+    client.commit(&mut server, &s2, (396, 600));
+    policy.reconcile_windows(&mut server, true);
+    client.sync(&mut server);
+    // Only window 1 shrinks from 1000 to 594 (+1 resize); window 2 already matched 396x600.
+    assert_eq!(client.probe.resizes, resizes_before_w2_map + 1);
+    assert_eq!(
+        client.probe.configured_sizes.get(&t1.id().protocol_id()),
+        Some(&(594, 600))
+    );
+    assert_eq!(
+        client.probe.configured_sizes.get(&t2.id().protocol_id()),
+        Some(&(396, 600))
+    );
+
+    // Fixed-size window auto-floats: receives (0, 0) without Tiled state.
+    let (_s3, _x3, t3) = spawn_empty(&mut client, &mut server, |top| {
+        top.set_min_size(200, 150);
+        top.set_max_size(200, 150);
+    });
+    policy.reconcile_windows(&mut server, true);
+    client.sync(&mut server);
+    assert_eq!(client.probe.sizes.last().copied(), Some((0, 0)));
+    assert!(
+        !client.probe.toplevel_states[&t3.id().protocol_id()]
+            .contains(&(xdg_toplevel::State::TiledLeft as u32))
+    );
+
+    // Removing all outputs must still complete deferred initial configures so clients never hang.
+    assert!(server.remove_output(&out));
+    let (_s4, _x4, t4) = spawn_empty(&mut client, &mut server, |_| {});
+    policy.reconcile_windows(&mut server, true);
+    client.sync(&mut server);
+    assert_eq!(client.probe.sizes.last().copied(), Some((0, 0)));
+    assert!(
+        !client.probe.toplevel_states[&t4.id().protocol_id()]
+            .contains(&(xdg_toplevel::State::TiledLeft as u32))
+    );
+}

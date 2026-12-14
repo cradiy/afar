@@ -604,6 +604,7 @@ impl XWaylandShellHandler for State {
                 native_app_menu: None,
                 always_on_top_control: None,
                 pending_always_on_top: initial_above,
+                pending_initial_configure: false,
                 block_out_id: smithay::backend::renderer::element::Id::new(),
             },
         );

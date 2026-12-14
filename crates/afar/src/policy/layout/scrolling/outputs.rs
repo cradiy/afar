@@ -336,4 +336,22 @@ impl Scrollings {
         self.state(server, &movement.window)?
             .drop_window(server, layout, movement)
     }
+
+    pub(in super::super) fn initial_configure_size(
+        &self,
+        server: &WaylandServer,
+        layout: Layout,
+        window: &Window,
+        output: &WeakOutput,
+        column_width: Option<f64>,
+    ) -> Option<Size<i32, Logical>> {
+        let work_area = server.layout_view().for_output(output)?.work_area()?;
+        let area = layout.area(work_area)?;
+        let ratio = column_width.unwrap_or(layout.column_width);
+        let width = ColumnWidth::Proportion(ratio).resolve(area.size.w, layout.column_gap);
+        let constrained = window
+            .size_constraints()
+            .constrain((width, area.size.h).into());
+        (constrained.w > 0 && constrained.h > 0).then_some(constrained)
+    }
 }

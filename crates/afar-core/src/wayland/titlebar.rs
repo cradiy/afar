@@ -1411,7 +1411,12 @@ impl State {
         let Some(content) = window.content_geometry() else {
             return Ok(None);
         };
-        let logical_size: Size<i32, Logical> = (content.size.w.max(1), window.titlebar_height).into();
+        let width_logical = window
+            .layout_displayed_size()
+            .map_or(f64::from(content.size.w), |size| size.w)
+            .round()
+            .max(1.0) as i32;
+        let logical_size: Size<i32, Logical> = (width_logical, window.titlebar_height).into();
         let render_scale: Scale<f64> = (scale.x * resize.x, scale.y * resize.y).into();
         let phys_w = (f64::from(logical_size.w) * render_scale.x)
             .round()

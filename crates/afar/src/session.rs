@@ -90,6 +90,7 @@ pub(super) fn run(options: crate::startup::SessionOptions) -> Result<()> {
     server.initialize_background_effects();
     server.enable_output_management();
     server.enable_motion();
+    server.defer_initial_configure();
     let mut observations = crate::control::Observations::new(&mut server, control.publisher());
     if let Some(dir) = control_path.parent() {
         observations.set_agent_socket_dir(dir.to_path_buf());

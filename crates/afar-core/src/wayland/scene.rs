@@ -582,6 +582,11 @@ impl WaylandServer {
                 || !self.state.focus_color_rules.is_empty());
         let has_dock = !self.state.closing.is_empty()
             || self.state.windows.values().any(Window::has_dock_opening);
+        let has_clipped_resize = self
+            .state
+            .windows
+            .values()
+            .any(Window::clips_content_to_displayed_size);
         let programs = if style.corner_radius > 0
             || focus_ring
             || style.inactive_dim > 0.
@@ -590,6 +595,7 @@ impl WaylandServer {
             || overlays_visible
             || !self.state.tabs.is_empty()
             || has_dock
+            || has_clipped_resize
         {
             Some(renderer.appearance_programs()?)
         } else {
@@ -757,8 +763,12 @@ impl WaylandServer {
                     } else {
                         None
                     };
+                    let clips_resize = decorate
+                        && window
+                            .and_then(|id| self.window(id))
+                            .is_some_and(Window::clips_content_to_displayed_size);
                     let shape = rect
-                        .filter(|_| style.corner_radius > 0)
+                        .filter(|_| style.corner_radius > 0 || clips_resize)
                         .map(|rect| Shape::new(rect, style.corner_radius, output_origin, scale));
                     let physical_scale: Scale<f64> =
                         (scale.x * resize.x, scale.y * resize.y).into();
@@ -1389,8 +1399,10 @@ impl State {
                         return ControlFlow::Continue(());
                     }
                     if decorate
-                        && self.appearance.corner_radius > 0
-                        && let Some(rect) = self.windows[&window.unwrap().surface].appearance_rect()
+                        && let Some(win) = self.windows.get(&window.unwrap().surface)
+                        && (self.appearance.corner_radius > 0
+                            || win.clips_content_to_displayed_size())
+                        && let Some(rect) = win.appearance_rect()
                         && !Shape::contains(rect, self.appearance.corner_radius, point)
                     {
                         return ControlFlow::Continue(());

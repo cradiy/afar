@@ -328,30 +328,26 @@ fn warp_uses_viewport_subsurface_and_animated_coordinates() {
     child.commit();
     native.surface.commit();
     client.sync(&mut server);
+    // Place well inside the output vertically so the swap arc stays in-bounds,
+    // then drive a real non-unit content_scale() via swap micro-scale.
+    server.place_window(&id, (0, 20).into());
     server.enable_motion();
-    let target = server.window(&id).unwrap().mapping().unwrap();
-    server
-        .arrange_windows(|_| {
-            vec![WindowPlacement::Floating {
-                target,
-                location: (-8, 0).into(),
-                size: Some((24, 10).into()),
-            }]
-        })
-        .unwrap();
-    server.advance_motion(Instant::now() + Duration::from_millis(70));
-    let scale = server.window(&id).unwrap().displayed_size().unwrap().w / 12.;
-    assert!(scale > 1. && scale < 2.);
+    server.place_window(&id, (10, 20).into());
+    server.animate_window_swap(std::slice::from_ref(&id), &[], (1, 0).into());
+    server.advance_motion(Instant::now() + Duration::from_millis(55));
+    let origin = server.window(&id).unwrap().surface_origin();
+    let scale = server.window(&id).unwrap().content_scale();
+    assert!(scale.x > 1.0 && scale.y > 1.0);
     let (pointer, events) = bind(&mut client, &mut server);
-    motion(&mut server, -8. + 3. * scale, 2.);
+    motion(&mut server, origin.x + 3. * scale.x, origin.y + 2. * scale.y);
     client.sync(&mut server);
     let serial = enter(&events);
     take(&events);
     manager.warp_pointer(&child, &pointer, 2.5, 2., serial);
     client.sync(&mut server);
     let position = server.cursor_position().unwrap();
-    assert!((position.x - (-8. + 4.5 * scale)).abs() < 0.001);
-    assert_eq!(position.y, 3.);
+    assert!((position.x - (origin.x + 4.5 * scale.x)).abs() < 0.001);
+    assert!((position.y - (origin.y + 3. * scale.y)).abs() < 0.001);
     let received = take(&events);
     let [Event::Motion(x, y), Event::Frame] = received.as_slice() else {
         panic!("expected one framed motion, received {received:?}");

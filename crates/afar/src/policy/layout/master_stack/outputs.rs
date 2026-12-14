@@ -190,4 +190,90 @@ impl MasterStacks {
         self.state(server, &target)
             .is_ok_and(|state| state.update_resize(server, layout, resize))
     }
+
+    pub(in super::super) fn initial_configure_size(
+        &self,
+        server: &WaylandServer,
+        layout: Layout,
+        window: &Window,
+        space: Option<SpaceId>,
+        output: &WeakOutput,
+        extra_pending: usize,
+    ) -> Option<smithay::utils::Size<i32, Logical>> {
+        let work_area = server.layout_view().for_output(output)?.work_area()?;
+        let area = layout.area(work_area)?;
+        let output_id = server.output_layout_id(output);
+        let state = space.zip(output_id).and_then(|key| self.outputs.get(&key));
+        let effective = state.map_or(layout, |state| state.adjustments.effective(layout));
+        let empty_weights = HashMap::new();
+        let weights = state.map_or(&empty_weights, |state| &state.adjustments.weights);
+        let existing_weights: Vec<f64> = if let Some(view) = space
+            .and_then(|space| server.layout_view().for_space(space))
+            .and_then(|view| view.for_output(output))
+        {
+            let mut existing: Vec<_> = view
+                .windows()
+                .filter(|w| {
+                    w.location().is_some()
+                        && w.parent().is_none()
+                        && !w.is_minimized()
+                        && !w.has_floating_override()
+                        && !w.is_constraint_floating()
+                })
+                .collect();
+            if let Some(state) = state {
+                let ranks: HashMap<_, _> = state
+                    .order
+                    .iter()
+                    .enumerate()
+                    .map(|(index, mapping)| (mapping.id(), index))
+                    .collect();
+                existing.sort_by_key(|w| ranks.get(w.id()).copied().unwrap_or(usize::MAX));
+            }
+            existing
+                .into_iter()
+                .map(|w| {
+                    w.mapping()
+                        .and_then(|mapping| weights.get(&mapping).copied())
+                        .unwrap_or(1.)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let total = existing_weights.len() + extra_pending + 1;
+        let slot_size = if total == 1 {
+            area.size
+        } else {
+            let rows = i64::try_from(total - 1).ok()?;
+            let gap = i64::from(effective.gap);
+            let width = i64::from(area.size.w) - gap;
+            let height = i64::from(area.size.h) - gap.checked_mul(rows - 1)?;
+            if width < 2 || height < rows {
+                return None;
+            }
+            let master =
+                ((width as f64 * effective.master_ratio).floor() as i64).clamp(1, width - 1);
+            let mut row_weights: Vec<f64> = existing_weights.into_iter().skip(1).collect();
+            row_weights.resize(total - 1, 1.);
+            let sum: f64 = row_weights.iter().sum();
+            let equal = row_weights.iter().all(|weight| *weight == row_weights[0]);
+            let mut remaining = height;
+            let mut last_height = height;
+            for row in 0..rows {
+                let size = if equal {
+                    height / rows + i64::from(row < height % rows)
+                } else if row == rows - 1 {
+                    remaining
+                } else {
+                    ((height as f64 * row_weights[row as usize] / sum).round() as i64)
+                        .clamp(1, remaining - (rows - row - 1))
+                };
+                remaining -= size;
+                last_height = size;
+            }
+            smithay::utils::Size::from(((width - master) as i32, i32::try_from(last_height).ok()?))
+        };
+        (window.size_constraints().constrain(slot_size) == slot_size).then_some(slot_size)
+    }
 }

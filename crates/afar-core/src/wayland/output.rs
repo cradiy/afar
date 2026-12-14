@@ -944,6 +944,9 @@ impl State {
         let window = window
             .filter(|window| window.mapped && !window.is_minimized() && window.location.is_some());
         let scale = window.map_or_else(|| 1.0.into(), super::Window::content_scale);
+        let clip = window
+            .filter(|window| window.clips_content_to_displayed_size())
+            .and_then(super::Window::appearance_rect);
         let origin = window
             .map(|window| window.surface_origin())
             .or_else(|| self.lock_surface_origin(&root))
@@ -976,8 +979,11 @@ impl State {
                 && owner_output
                     .as_ref()
                     .is_none_or(|owner| owner == &output.output)
+                && let Some(bounds) = clip.map_or_else(
+                    || Some(output.configuration.bounds()),
+                    |clip| output.configuration.bounds().intersection(clip),
+                )
             {
-                let bounds = output.configuration.bounds();
                 with_surface_tree_downward(
                     &root,
                     origin,

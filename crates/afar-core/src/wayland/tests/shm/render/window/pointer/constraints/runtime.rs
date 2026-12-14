@@ -202,20 +202,17 @@ fn confinement_uses_client_coordinates_inside_a_resizing_scene() {
     let mut server = server();
     let mut app = App::new(&mut server, 0);
     server.set_keyboard_focus(Some(&app.id));
+    // Place well inside the output vertically so the swap arc stays in-bounds,
+    // then drive a real non-unit content_scale() via swap micro-scale.
+    server.place_window(&app.id, (10, 22).into());
     server.enable_motion();
-    let target = server.window(&app.id).unwrap().mapping().unwrap();
-    server
-        .arrange_windows(|_| {
-            vec![WindowPlacement::Floating {
-                target,
-                location: (0, 0).into(),
-                size: Some((24, 10).into()),
-            }]
-        })
-        .unwrap();
-    server.advance_motion(Instant::now() + Duration::from_millis(70));
-    let scale = server.window(&app.id).unwrap().displayed_size().unwrap().w / 12.;
-    motion(&mut server, 2. * scale, 2.);
+    server.place_window(&app.id, (20, 22).into());
+    server.animate_window_swap(std::slice::from_ref(&app.id), &[], (1, 0).into());
+    server.advance_motion(Instant::now() + Duration::from_millis(55));
+    let origin = server.window(&app.id).unwrap().surface_origin();
+    let scale = server.window(&app.id).unwrap().content_scale();
+    assert!(scale.x > 1.0 && scale.y > 1.0);
+    motion(&mut server, origin.x + 2. * scale.x, origin.y + 2. * scale.y);
     let region = app
         .client
         .probe
@@ -235,9 +232,9 @@ fn confinement_uses_client_coordinates_inside_a_resizing_scene() {
     );
     app.client.sync(&mut server);
     assert_eq!(*log.lock().unwrap(), [Transition::Confined]);
-    motion(&mut server, 70., 2.);
+    motion(&mut server, origin.x + 70., origin.y + 2. * scale.y);
     let cursor = server.cursor_position().unwrap();
-    assert!(cursor.x > 7. && cursor.x < 7. * scale);
+    assert!(cursor.x > origin.x + 7. && cursor.x < origin.x + 7. * scale.x);
     let hit = server.window_under(cursor).unwrap();
     assert!(hit.position.x >= 1. && hit.position.x < 7.);
     app.client.sync(&mut server);

@@ -52,6 +52,16 @@ impl WindowMapping {
     }
 }
 
+/// Compositor policy proposal applied to an unmapped `xdg_toplevel` before its
+/// initial `xdg_surface.configure` is sent.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct InitialConfigure {
+    /// Proposed outer window size (including any compositor titlebar).
+    pub size: Option<Size<i32, Logical>>,
+    /// Whether the window is entering a tiled layout on map.
+    pub tiled: bool,
+}
+
 /// One managed window. Protocol state and committed buffers remain
 /// owned by Smithay; this record owns mapping, placement, and parent membership.
 #[derive(Debug)]
@@ -84,6 +94,7 @@ pub struct Window {
     pub(super) native_app_menu: Option<Box<super::app_menu::NativeMenu>>,
     pub(super) always_on_top_control: Option<Box<super::always_on_top::AlwaysOnTopControl>>,
     pub(super) pending_always_on_top: bool,
+    pub(super) pending_initial_configure: bool,
     pub(super) block_out_id: smithay::backend::renderer::element::Id,
 }
 
@@ -357,6 +368,52 @@ impl WaylandServer {
             .then(|| native.send_configure())
     }
 
+    /// Hold initial `xdg_toplevel` configures for desktop windows until the
+    /// owner calls `complete_initial_configure` during placement reconciliation.
+    pub fn defer_initial_configure(&mut self) {
+        self.state.defer_initial_configure = true;
+    }
+
+    /// Unmapped native toplevels waiting for their initial `xdg_surface.configure`,
+    /// in commit order.
+    pub fn pending_initial_configure_windows(&self) -> Vec<WindowId> {
+        self.state
+            .pending_initial_configures
+            .iter()
+            .filter(|id| {
+                self.window(id).is_some_and(|window| {
+                    !window.mapped
+                        && window.pending_initial_configure
+                        && window
+                            .native()
+                            .is_some_and(|native| !native.is_initial_configure_sent())
+                })
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Complete a deferred initial `xdg_toplevel` configure with the layout's
+    /// proposed outer size and tiled state, honoring client constraints and
+    /// higher-priority session restore or initial maximize/fullscreen requests.
+    pub fn complete_initial_configure(
+        &mut self,
+        id: &WindowId,
+        proposal: InitialConfigure,
+    ) -> bool {
+        self.state
+            .pending_initial_configures
+            .retain(|entry| entry != id);
+        let Some(surface) = self
+            .window(id)
+            .filter(|window| !window.mapped && window.native().is_some())
+            .map(|window| window.surface().clone())
+        else {
+            return false;
+        };
+        self.state.send_initial_configure(&surface, Some(proposal))
+    }
+
     /// Sends the standard close request without unmapping or destroying the
     /// client's window. The client decides whether and when to close it.
     pub fn close_window(&mut self, id: &WindowId) -> bool {
@@ -476,6 +533,8 @@ impl State {
             self.cancel_keyboard();
         }
         if let Some(window) = self.windows.remove(surface) {
+            self.pending_initial_configures
+                .retain(|id| id != &window.id);
             self.clear_window_titlebar_state(&window.id);
             if window.mapped {
                 self.mapped_order.retain(|id| id != &window.id);
@@ -649,18 +708,22 @@ impl State {
             && let Some(native) = self.windows[&surface_id].native().cloned()
             && !native.is_initial_configure_sent()
         {
-            self.refresh_window_decoration(&surface_id, false);
-            self.prepare_toplevel_bounds(&native);
-            self.refresh_window_suspension(&self.windows[&surface_id]);
-            if let Some(size) =
-                self.configure_restored_session_window(&self.windows[&surface_id].id)
+            if self.defer_initial_configure
+                && !self.spaces.is_agent(self.windows[&surface_id].space)
             {
-                let h = self.windows[&surface_id].titlebar_height;
-                let content = Window::content_size_for_outer(size, h);
-                native.with_pending_state(|pending| pending.size = Some(content));
+                self.refresh_window_decoration(&surface_id, false);
+                let id = {
+                    let window = self.windows.get_mut(&surface_id).unwrap();
+                    window.pending_initial_configure = true;
+                    window.id.clone()
+                };
+                if !self.pending_initial_configures.contains(&id) {
+                    self.pending_initial_configures.push(id);
+                }
+                self.placement_update = true;
+            } else {
+                self.send_initial_configure(surface, None);
             }
-            let serial = native.send_configure();
-            self.initial_mode_configure(surface, serial);
         }
         if unmapping && !tab_was_hidden {
             self.close_window_visual(&surface_id);
@@ -687,7 +750,9 @@ impl State {
             *window.titlebar_cache.borrow_mut() = None;
             window.visibility = Default::default();
             window.pending_always_on_top = false;
+            window.pending_initial_configure = false;
             let id = window.id.clone();
+            self.pending_initial_configures.retain(|entry| entry != &id);
             let parent = window.parent.take();
             self.clear_window_titlebar_state(&id);
             self.activation.forget_target(&id);
@@ -719,6 +784,62 @@ impl State {
             self.restore_parent_focus(restore);
         }
         changed
+    }
+
+    pub(super) fn send_initial_configure(
+        &mut self,
+        surface: &WlSurface,
+        proposal: Option<InitialConfigure>,
+    ) -> bool {
+        let surface_id = surface.id();
+        let Some(native) = self
+            .windows
+            .get(&surface_id)
+            .and_then(|window| window.native().cloned())
+        else {
+            return false;
+        };
+        if native.is_initial_configure_sent() {
+            if let Some(window) = self.windows.get_mut(&surface_id) {
+                window.pending_initial_configure = false;
+            }
+            return false;
+        }
+        self.refresh_window_decoration(&surface_id, false);
+        self.prepare_toplevel_bounds(&native);
+        self.refresh_window_suspension(&self.windows[&surface_id]);
+        let has_mode_transition = self.windows[&surface_id].is_changing_mode();
+        if !has_mode_transition {
+            if let Some(size) =
+                self.configure_restored_session_window(&self.windows[&surface_id].id)
+            {
+                let h = self.windows[&surface_id].titlebar_height;
+                let content = Window::content_size_for_outer(size, h);
+                native.with_pending_state(|pending| pending.size = Some(content));
+            } else if let Some(proposal) = proposal {
+                let window = &self.windows[&surface_id];
+                let h = window.titlebar_height;
+                let constrained = proposal
+                    .size
+                    .filter(|size| size.w > 0 && size.h > 0)
+                    .map(|size| {
+                        let outer = window.size_constraints().constrain(size);
+                        Window::content_size_for_outer(outer, h)
+                    });
+                native.with_pending_state(|pending| {
+                    super::layout::set_tiled_states(pending, proposal.tiled);
+                    if let Some(content) = constrained {
+                        pending.size = Some(content);
+                    }
+                });
+            }
+        }
+        let serial = native.send_configure();
+        self.initial_mode_configure(surface, serial);
+        if let Some(window) = self.windows.get_mut(&surface_id) {
+            window.pending_initial_configure = false;
+        }
+        true
     }
 }
 
@@ -769,6 +890,7 @@ impl XdgShellHandler for State {
                 native_app_menu: None,
                 always_on_top_control: None,
                 pending_always_on_top: false,
+                pending_initial_configure: false,
                 block_out_id: smithay::backend::renderer::element::Id::new(),
             },
         );

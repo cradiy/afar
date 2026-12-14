@@ -407,31 +407,28 @@ impl Window {
             .is_some_and(super::transition::Opening::is_dock)
     }
 
-    pub(super) fn layout_content_scale(&self) -> Scale<f64> {
-        if self
-            .motion
+    pub(super) fn clips_content_to_displayed_size(&self) -> bool {
+        self.motion
             .as_ref()
-            .is_none_or(|motion| motion.extent.is_none())
-        {
-            return 1.0.into();
-        }
-        let actual = self.geometry().unwrap().size.to_f64();
-        let shown = self.layout_displayed_size().unwrap();
-        (shown.w / actual.w, shown.h / actual.h).into()
+            .is_some_and(|motion| motion.extent.is_some())
+    }
+
+    pub(super) fn layout_content_scale(&self) -> Scale<f64> {
+        1.0.into()
     }
 
     pub(super) fn content_scale(&self) -> Scale<f64> {
         if self
             .motion
             .as_ref()
-            .is_none_or(|motion| motion.extent.is_none() && motion.swap.is_none())
+            .is_none_or(|motion| motion.swap.is_none())
             && self.visual.opening.is_none()
         {
             return 1.0.into();
         }
-        let actual = self.geometry().unwrap().size.to_f64();
+        let base = self.layout_displayed_size().unwrap();
         let shown = self.displayed_size().unwrap();
-        (shown.w / actual.w, shown.h / actual.h).into()
+        (shown.w / base.w, shown.h / base.h).into()
     }
 
     pub(super) fn animate_size(&mut self, target: Size<i32, Logical>, now: Instant, speed: f64) {
@@ -480,18 +477,33 @@ impl Window {
         if extent.target != actual {
             self.animate_size(actual, Instant::now(), self.motion.as_ref().unwrap().speed);
         }
-        self.motion
-            .as_mut()
-            .unwrap()
-            .extent
-            .as_mut()
-            .unwrap()
-            .pending = false;
+        let motion = self.motion.as_mut().unwrap();
+        if let Some(extent) = &mut motion.extent {
+            extent.pending = false;
+            let active = extent.offset.x.abs().max(extent.offset.y.abs()) >= 0.05
+                || extent.velocity.x.abs().max(extent.velocity.y.abs()) >= 0.5;
+            if !active {
+                motion.extent = None;
+            }
+        }
+        if motion.extent.is_none()
+            && motion.swap.is_none()
+            && motion.offset.x.abs().max(motion.offset.y.abs()) < 0.05
+            && motion.velocity.x.abs().max(motion.velocity.y.abs()) < 0.5
+        {
+            self.motion = None;
+        }
     }
 
     pub(super) fn stop_size_motion(&mut self) {
         if let Some(motion) = &mut self.motion {
             motion.extent = None;
+            if motion.swap.is_none()
+                && motion.offset.x.abs().max(motion.offset.y.abs()) < 0.05
+                && motion.velocity.x.abs().max(motion.velocity.y.abs()) < 0.5
+            {
+                self.motion = None;
+            }
         }
     }
 
@@ -586,6 +598,28 @@ impl WaylandServer {
     /// composing a frame and request another paced frame while it remains active.
     pub fn enable_motion(&mut self) {
         self.state.motion_enabled = true;
+    }
+
+    /// Clear spurious position slide introduced when a newly mapped window is
+    /// provisionally placed and immediately tiled during the same reconciliation
+    /// pass, preserving its opening transition and any active size/swap state.
+    pub fn settle_initial_position_motion(&mut self, id: &WindowId) {
+        let Some(window) = self
+            .state
+            .windows
+            .get_mut(&id.surface)
+            .filter(|window| window.id == *id)
+        else {
+            return;
+        };
+        if let Some(motion) = &mut window.motion {
+            motion.offset = (0., 0.).into();
+            motion.rendered = (0., 0.).into();
+            motion.velocity = (0., 0.).into();
+            if motion.extent.is_none() && motion.swap.is_none() {
+                window.motion = None;
+            }
+        }
     }
 
     /// Advance the shared visual/input snapshot without changing logical placement

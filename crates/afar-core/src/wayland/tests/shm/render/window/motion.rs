@@ -71,22 +71,28 @@ fn resize_motion_keeps_pixels_and_pointer_touch_coordinates_continuous_across_ne
     assert!(server.advance_motion(start + Duration::from_millis(70)));
     let width = server.window(&id).unwrap().displayed_size().unwrap().w;
     assert!(width > 41. && width < 82.);
+    assert_eq!(server.window(&id).unwrap().content_scale(), 1.0.into());
     let (before, _) = canvas.draw(&server);
-    for (fraction, color) in [(0.25, 0xffff0000), (0.75, 0xff0000ff)] {
-        let x = ((10. + width * fraction) * 1.5) as usize;
+    // Old 41x40 buffer renders at 1:1 without stretching across the animated box.
+    for (local_x, color) in [(10., 0xffff0000), (30., 0xff0000ff)] {
+        let x = ((10. + local_x) * 1.5) as usize;
         assert_eq!(before[30 * 300 + x], color);
-        let hit = server
-            .window_under((10. + width * fraction, 20.).into())
-            .unwrap();
-        assert!((hit.position.x - 41. * fraction).abs() < 0.001);
+        let hit = server.window_under((10. + local_x, 20.).into()).unwrap();
+        assert!((hit.position.x - local_x).abs() < 0.001);
     }
-    let sample = (10. + width * 0.75, 20.);
+    // Exposed area past the old 41px buffer is not stretched old pixels.
+    let exposed_x = ((10. + 41. + (width - 41.) * 0.5) * 1.5) as usize;
+    assert_eq!(before[30 * 300 + exposed_x], 0xff000000);
+    assert!(server
+        .window_under((10. + 41. + (width - 41.) * 0.5, 20.).into())
+        .is_none());
+    let sample = (10. + 30., 20.);
     server.pointer_motion(sample.into(), InputTime::now());
     touch::down(&mut server, 0, sample.0, sample.1);
     server.state.touch_frame();
     client.sync(&mut server);
-    assert!(pointer::take(&pointer_log).iter().any(|event| matches!(event, pointer::Event::Enter(_, x, y, _) if (*x-30.75).abs()<0.01 && (*y-10.).abs()<0.01)));
-    assert!(touch::take(&touch_log).iter().any(|event| matches!(event, touch::Event::Down(_, 0, x, y, _) if (*x-30.75).abs()<0.01 && (*y-10.).abs()<0.01)));
+    assert!(pointer::take(&pointer_log).iter().any(|event| matches!(event, pointer::Event::Enter(_, x, y, _) if (*x-30.).abs()<0.01 && (*y-10.).abs()<0.01)));
+    assert!(touch::take(&touch_log).iter().any(|event| matches!(event, touch::Event::Down(_, 0, x, y, _) if (*x-30.).abs()<0.01 && (*y-10.).abs()<0.01)));
     let resized = client.buffer(82, 40, wl_shm::Format::Xrgb8888);
     let pixels: Vec<_> = (0..3280)
         .map(|pixel| {
@@ -112,28 +118,40 @@ fn resize_motion_keeps_pixels_and_pointer_touch_coordinates_continuous_across_ne
         width
     );
     let (after, _) = canvas.draw(&server);
+    // New 82x40 buffer renders at 1:1 clipped to `width` even with corner_radius == 0.
+    let inside_red = ((10. + 30.) * 1.5) as usize;
+    assert_eq!(after[30 * 300 + inside_red], 0xffff0000);
+    let inside_blue = ((10. + 45.) * 1.5) as usize;
+    if 45. < width - 1. {
+        assert_eq!(after[30 * 300 + inside_blue], 0xff0000ff);
+    }
+    let clipped_x = ((10. + width + 4.) * 1.5) as usize;
     assert_eq!(
-        after, before,
-        "the client buffer swap changed the animated outline or normalized content"
+        after[30 * 300 + clipped_x], 0xff000000,
+        "oversized buffer spilled past the animated clip rect"
     );
-    server.pointer_motion(sample.into(), InputTime::now());
+    assert!(
+        server.window_under((10. + width + 4., 20.).into()).is_none(),
+        "input hit clipped pixels past the animated rect"
+    );
+    server.pointer_motion((10. + 35., 20.).into(), InputTime::now());
     server.state.touch_motion(
         Some(0).into(),
-        (10. + width * 0.5, 20.).into(),
+        (10. + 25., 20.).into(),
         InputTime::now(),
     );
     server.state.touch_frame();
     client.sync(&mut server);
-    assert!(pointer::take(&pointer_log).iter().any(|event| matches!(event, pointer::Event::Motion(x, y) if (*x-61.5).abs()<0.01 && (*y-10.).abs()<0.01)));
-    assert!(touch::take(&touch_log).iter().any(|event| matches!(event, touch::Event::Motion(0, x, y) if (*x-41.).abs()<0.01 && (*y-10.).abs()<0.01)));
-    let marker = server
-        .window_under((10. + 21. * width / 82., 36.).into())
-        .unwrap();
+    assert!(pointer::take(&pointer_log).iter().any(|event| matches!(event, pointer::Event::Motion(x, y) if (*x-35.).abs()<0.01 && (*y-10.).abs()<0.01)));
+    assert!(touch::take(&touch_log).iter().any(|event| matches!(event, touch::Event::Motion(0, x, y) if (*x-25.).abs()<0.01 && (*y-10.).abs()<0.01)));
+    let marker = server.window_under((10. + 21., 36.).into()).unwrap();
     assert_eq!(marker.surface, client.server_surface(&server, &child).id());
     assert!((marker.position.x - 1.).abs() < 0.001 && (marker.position.y - 1.).abs() < 0.001);
     touch::up(&mut server, 0);
     assert!(!server.advance_motion(start + Duration::from_secs(1)));
-    canvas.draw(&server);
+    let (settled, _) = canvas.draw(&server);
+    let far_right = ((10. + 75.) * 1.5) as usize;
+    assert_eq!(settled[30 * 300 + far_right], 0xff0000ff);
     assert!(!canvas.draw(&server).1);
 }
 
@@ -337,8 +355,10 @@ fn disabling_motion_finishes_pending_resize_without_losing_input_transform_or_re
         Some((60., 10.).into())
     );
     assert!(!server.advance_motion(Instant::now() + Duration::from_secs(10)));
-    let hit = server.window_under((120., 30.).into()).unwrap();
+    // Old 40x40 buffer remains unstretched at [60..100) while waiting for 80x40 commit.
+    let hit = server.window_under((90., 30.).into()).unwrap();
     assert!((hit.position.x - 30.).abs() < 0.001);
+    assert!(server.window_under((120., 30.).into()).is_none());
     let target = server.window(&id).unwrap().mapping().unwrap();
     server
         .arrange_windows(|_| {
@@ -352,29 +372,26 @@ fn disabling_motion_finishes_pending_resize_without_losing_input_transform_or_re
     assert_eq!(
         server.window(&id).unwrap().displayed_size().unwrap().w,
         80.,
-        "an unchanged layout discarded the pending buffer transform"
+        "an unchanged layout discarded the pending extent"
     );
     server.place_window(&id, (70, 10).into());
     assert_eq!(server.window(&id).unwrap().displayed_size().unwrap().w, 80.);
-    let hit = server.window_under((130., 30.).into()).unwrap();
+    let hit = server.window_under((100., 30.).into()).unwrap();
     assert!((hit.position.x - 30.).abs() < 0.001);
     let mut canvas = Canvas::new((300, 120), (0, 0), 1.5);
-    let before = canvas.draw(&server).0;
+    canvas.draw(&server);
     let serial = *native.events.lock().unwrap().serials.last().unwrap();
     native.xdg.ack_configure(serial);
     let resized = solid(&client, (80, 40), 0xffff0000);
     resized.attach(&native.surface);
     native.surface.commit();
     client.sync(&mut server);
-    assert_eq!(
-        canvas.draw(&server).0,
-        before,
-        "disabled resize jumped at buffer commit"
-    );
+    let hit = server.window_under((130., 30.).into()).unwrap();
+    assert!((hit.position.x - 60.).abs() < 0.001);
+    canvas.draw(&server);
     server.set_animations(Animations::default());
     assert!(!server.advance_motion(Instant::now() + Duration::from_secs(1)));
     assert_eq!(server.window(&id).unwrap().displayed_size().unwrap().w, 80.);
-    canvas.draw(&server);
     assert!(
         !canvas.draw(&server).1,
         "completed transition kept damaging idle frames"

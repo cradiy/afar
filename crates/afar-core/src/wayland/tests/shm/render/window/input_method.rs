@@ -405,7 +405,9 @@ fn candidates_follow_the_visual_parent_during_compositor_motion() {
     server.advance_motion(Instant::now() + Duration::from_millis(60));
     let origin = server.state.input_popup_origin(&cid).unwrap();
     let parent = server.window(&id).unwrap().surface_origin();
-    let scale = server.window(&id).unwrap().displayed_size().unwrap().w / 12.;
+    let scale = server.window(&id).unwrap().content_scale().x;
+    assert_eq!(scale, 1.0);
+    assert!(parent.x > before.x - 3. && parent.x < 31.);
     assert!((origin.x - parent.x - 3. * scale).abs() < 0.001);
     let hit = server.window_under(origin + Point::from((5., 1.))).unwrap();
     assert_eq!(hit.surface, cid);

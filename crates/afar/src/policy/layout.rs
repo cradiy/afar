@@ -271,6 +271,28 @@ impl Arrangement {
             self.master_stack.update_resize(server, layout)
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn initial_configure_size(
+        &self,
+        server: &WaylandServer,
+        layout: Layout,
+        window: &Window,
+        space: Option<afar_core::wayland::SpaceId>,
+        output: &smithay::output::WeakOutput,
+        column_width: Option<f64>,
+        extra_pending: usize,
+    ) -> Option<smithay::utils::Size<i32, Logical>> {
+        match layout.selected {
+            LayoutKind::Floating => None,
+            LayoutKind::Scrolling => self
+                .scrolling
+                .initial_configure_size(server, layout, window, output, column_width),
+            LayoutKind::MasterStack => self
+                .master_stack
+                .initial_configure_size(server, layout, window, space, output, extra_pending),
+        }
+    }
 }
 
 // A client's outstanding mode configure owns its geometry until it commits.
