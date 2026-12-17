@@ -123,6 +123,7 @@ mod tablet;
 mod tabs;
 mod tearing;
 mod text;
+mod text_v1;
 mod titlebar;
 mod toplevel_icon;
 mod toplevel_management;
@@ -447,6 +448,7 @@ impl WaylandServer {
             shortcuts_inhibit: KeyboardShortcutsInhibitState::new::<State>(&display.handle()),
             keyboard_repeat: (25, 600),
             input_method: input_method::InputMethod::new(&display.handle(), keyboard.keymap_file()),
+            text_input_v1: text_v1::TextInputV1State::new(&display.handle()),
             data_device: data_device::DataDevice::new(&display.handle()),
             activation: activation::Activation::new(&display.handle()),
             input_serials: input_activity::InputSerials::default(),
@@ -833,6 +835,7 @@ struct State {
     shortcuts_inhibit: KeyboardShortcutsInhibitState,
     keyboard_repeat: (i32, i32),
     input_method: input_method::InputMethod,
+    text_input_v1: text_v1::TextInputV1State,
     data_device: data_device::DataDevice,
     activation: activation::Activation,
     input_serials: input_activity::InputSerials,
@@ -1015,6 +1018,7 @@ impl CompositorHandler for State {
         self.remove_popup(&surface.id(), false);
         self.retire_focus_grab_surface(&surface.id());
         self.retire_transient_seat_surface(&surface.id());
+        self.retire_text_input_v1_surface(&surface.id());
         self.retire_input_popup(surface);
         self.retire_cursor(&surface.id());
         self.retire_tablet_cursor(&surface.id());

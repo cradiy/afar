@@ -74,7 +74,8 @@ The Cargo workspace contains five member crates:
   definitions, client implementation, and `afar-ctl` CLI binary.
 - `crates/afar-protocols`: Wayland protocol bindings generated via
   `wayland-scanner` (`appmenu`, `afar-appmenu-v1`, `afar-always-on-top-v1`,
-  `xdg-session-management-v1`).
+  `xdg-session-management-v1`, `hyprland-focus-grab-v1`,
+  `hyprland-global-shortcuts-v1`).
 - `crates/afar-portal`: Standalone `org.freedesktop.impl.portal.ScreenCast` and
   `org.freedesktop.impl.portal.Screenshot` (including `PickColor`) service over
   standard Wayland protocols and PipeWire.
@@ -127,7 +128,7 @@ client connection:
   `xdg_toplevel_icon_v1`, `xdg_toplevel_tag_v1`, KDE `org_kde_kwin_appmenu`
   (plus Afar-scoped appmenu / always-on-top integration bindings).
 - **Input & text**: Keyboard/pointer/touch seats, `ext_transient_seat_v1`,
-  `zwp_text_input_v3`,
+  `zwp_text_input_v3`, `zwp_text_input_v1`,
   `zwp_input_method_v2`, `zwp_virtual_keyboard_v1`, `zwlr_virtual_pointer_v1`,
   `zwp_pointer_constraints_v1`, `zwp_relative_pointer_v1`, `wp_pointer_warp_v1`,
   `zwp_pointer_gestures_v1`, `zwp_tablet_v2`, `zwp_keyboard_shortcuts_inhibit_v1`,

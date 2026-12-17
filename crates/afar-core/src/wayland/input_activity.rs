@@ -124,6 +124,7 @@ impl State {
         self.activation.clear();
         self.input_serials.clear();
         self.cancel_window_interaction(InputTime::now());
+        self.deactivate_text_input_v1(true);
         self.cancel_keyboard();
         self.cancel_touch();
         self.cancel_tablets();

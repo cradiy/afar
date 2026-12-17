@@ -869,6 +869,7 @@ impl SeatHandler for State {
                         .is_some_and(|client| client.get_data::<super::ClientState>().is_some())
             })
             .map(Resource::id);
+        self.text_input_v1_focus_changed(focused);
         self.hide_input_popup();
         self.refresh_pads_with_focus(focused);
     }

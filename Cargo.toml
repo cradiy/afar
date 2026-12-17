@@ -12,7 +12,7 @@ license = "MIT"
 afar-protocols = { path = "crates/afar-protocols", default-features = false }
 clap = { version = "4.6.7", features = ["derive"] }
 calloop = { version = "0.14.5", features = ["signals"] }
-smithay = { git = "https://github.com/cradiy/smithay.git", rev = "31f87d00b143909152c33a88af253817903d12ab", default-features = false, features = ["wayland_frontend", "renderer_pixman", "backend_winit_wayland", "backend_drm", "backend_gbm", "backend_udev", "backend_session_libseat", "backend_libinput", "desktop", "xwayland"] }
+smithay = { git = "https://github.com/cradiy/smithay.git", rev = "f8db436b666171bd8b245786cdb109f1383d3afb", default-features = false, features = ["wayland_frontend", "renderer_pixman", "backend_winit_wayland", "backend_drm", "backend_gbm", "backend_udev", "backend_session_libseat", "backend_libinput", "desktop", "xwayland"] }
 rustix = { version = "1.1.6", features = ["event", "fs", "net", "process", "time"] }
 xcursor = "0.3.11"
 kdl = { version = "6.7.1", default-features = false, features = ["span"] }
@@ -30,7 +30,7 @@ wayland-client = "0.31.15"
 wayland-backend = { version = "0.3.17", features = ["libwayland_server_1_22"] }
 wayland-scanner = "0.31.11"
 wayland-server = "0.31.14"
-wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
 wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 tempfile = "3.27.0"

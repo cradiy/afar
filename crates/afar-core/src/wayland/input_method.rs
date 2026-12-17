@@ -130,9 +130,9 @@ impl State {
         {
             return None;
         }
-        let mut active = false;
+        let mut active = self.text_input_v1_active_on(&popup.id.parent);
         self.seat.text_input().with_active_text_input(|_, parent| {
-            active = parent.id() == popup.id.parent;
+            active = active || parent.id() == popup.id.parent;
         });
         if !active {
             return None;
@@ -289,6 +289,7 @@ impl TextInputActivation for State {
         &mut self,
         _: Option<(smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3::ContentHint, smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3::ContentPurpose)>,
     ) {
+        self.deactivate_text_input_v1(false);
         self.keyboard_trigger = None;
         self.refresh_input_popup();
     }
@@ -375,5 +376,22 @@ impl InputMethodHandler for State {
             let keyboard = self.keyboard.clone();
             keyboard.advertise_modifier_state(self);
         }
+    }
+
+    fn external_text_input_focus(&self) -> Option<WlSurface> {
+        self.text_input_v1_active_surface()
+    }
+
+    fn commit_without_text_input_v3(
+        &mut self,
+        commit: Option<String>,
+        preedit: Option<(String, i32, i32)>,
+        delete: Option<(u32, u32)>,
+    ) {
+        self.deliver_text_input_v1_commit(commit, preedit, delete);
+    }
+
+    fn input_method_destroyed(&mut self) {
+        self.deactivate_text_input_v1(false);
     }
 }

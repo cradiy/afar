@@ -55,6 +55,7 @@ mod space;
 mod suspension;
 mod tablet;
 mod tearing;
+mod text_v1;
 mod toplevel_icon;
 mod toplevel_management;
 mod toplevel_tag;

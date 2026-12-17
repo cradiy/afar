@@ -48,7 +48,7 @@ Cargo 工作区包含五个成员 crate：
 - `crates/afar-core`：Wayland 显示服务器（`WaylandServer`）、状态/窗口/空间生命周期、输入/焦点/抓取路由、场景合成（Pixman 与 GLES 外观/模糊渲染器）、DRM/libinput/libseat/Winit 后端支持、XWayland/XWM 集成以及 Agent Space 运行时。
 - `crates/afar`：主合成器可执行文件（`afar`）、KDL 2 配置加载器与原子热重载所有者、内置布局/导航策略、`afar-control` v1 服务端、非阻塞应用启动器工作线程，以及 `org.freedesktop.impl.portal.GlobalShortcuts` 后端。
 - `crates/afar-control`：共享的 `afar-control` v1 协议分帧/命令/客户端库，以及 `afar-ctl` 命令行工具。
-- `crates/afar-protocols`：由 `wayland-scanner` 生成的 Wayland 协议绑定（`appmenu`、`afar-appmenu-v1`、`afar-always-on-top-v1`、`xdg-session-management-v1`）。
+- `crates/afar-protocols`：由 `wayland-scanner` 生成的 Wayland 协议绑定（`appmenu`、`afar-appmenu-v1`、`afar-always-on-top-v1`、`xdg-session-management-v1`、`hyprland-focus-grab-v1`、`hyprland-global-shortcuts-v1`）。
 - `crates/afar-portal`：独立的 `org.freedesktop.impl.portal.ScreenCast` 服务，将标准 Wayland 屏幕捕获桥接至 PipeWire 流。
 
 ### 后端模式与渲染
@@ -67,8 +67,8 @@ Afar 基于 Smithay 构建块配合自研桌面状态、场景合成与策略代
 `WaylandServer` 按客户端连接边界隔离并暴露标准协议：
 
 - **核心表面与 Shell**：`wl_compositor`、`wl_subcompositor`、`wl_shm`、`wl_output`、`wl_seat`、`xdg-shell`、`zwlr_layer_shell_v1`、`xdg-decoration`、`xdg-dialog`、`xdg-foreign`、`xdg-activation`、`xdg-session-management-v1`、`zwlr_foreign_toplevel_management_v1`、`xdg_toplevel_icon_v1`、`xdg_toplevel_tag_v1`、KDE `org_kde_kwin_appmenu`（及 Afar 作用域下的 appmenu / always-on-top 集成绑定）。
-- **输入与文本**：键盘/指针/触控 Seat、`zwp_text_input_v3`、`zwp_input_method_v2`、`zwp_virtual_keyboard_v1`、`zwlr_virtual_pointer_v1`、`zwp_pointer_constraints_v1`、`zwp_relative_pointer_v1`、`wp_pointer_warp_v1`、`zwp_pointer_gestures_v1`、`zwp_tablet_v2`、`zwp_keyboard_shortcuts_inhibit_v1`、`zwp_input_timestamps_v1`。
-- **会话、空闲、效果与呈现**：`ext_session_lock_v1`、`ext_idle_notify_v1`、`kde_idle`、`wp_security_context_v1`、`ext_background_effect_manager_v1`、`wp_viewporter`、`wp_fractional_scale_v1`、`wp_presentation`、`wp_commit_timing_v1`、`wp_fifo_v1`、`zwp_linux_dmabuf_v1`、`wp_linux_drm_syncobj_v1`。
+- **输入与文本**：键盘/指针/触控 Seat、`ext_transient_seat_v1`、`zwp_text_input_v3`、`zwp_text_input_v1`、`zwp_input_method_v2`、`zwp_virtual_keyboard_v1`、`zwlr_virtual_pointer_v1`、`zwp_pointer_constraints_v1`、`zwp_relative_pointer_v1`、`wp_pointer_warp_v1`、`zwp_pointer_gestures_v1`、`zwp_tablet_v2`、`zwp_keyboard_shortcuts_inhibit_v1`、`zwp_input_timestamps_v1`、`hyprland_focus_grab_v1`、`hyprland_global_shortcuts_v1`。
+- **会话、空闲、效果与呈现**：`ext_session_lock_v1`、`ext_idle_notify_v1`、`kde_idle`、`wp_security_context_v1`、`ext_background_effect_manager_v1`、`wp_color_representation_v1`（`premultiplied_electrical` + `identity`/`full`）、`wp_viewporter`、`wp_fractional_scale_v1`、`wp_presentation`、`wp_commit_timing_v1`、`wp_fifo_v1`、`zwp_linux_dmabuf_v1`、`wp_linux_drm_syncobj_v1`。
 - **屏幕捕获与输出管理**：`zwlr_screencopy_manager_v1`、`ext_image_copy_capture_manager_v1`、`zwlr_export_dmabuf_manager_v1`、`zwlr_output_management_v1`、`zwlr_output_power_management_v1`、`zwlr_gamma_control_manager_v1`。
 - **选区剪贴板与系统提示音**：`wl_data_device`、`zwp_primary_selection_v1`、`xdg_system_bell_v1`。
 
