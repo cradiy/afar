@@ -127,6 +127,7 @@ mod toplevel_icon;
 mod toplevel_management;
 mod toplevel_tag;
 mod touch;
+mod transient_seat;
 mod transition;
 mod transport;
 mod virtual_pointer;
@@ -400,6 +401,7 @@ impl WaylandServer {
             pointer_constraints: pointer_constraints::Constraints::default(),
             pointer_gestures: pointer_gestures::Gestures::default(),
             touch: touch::Touch::default(),
+            transient_seats: transient_seat::TransientSeats::new(&display.handle()),
             tablets: tablet::Tablets::new(&display.handle()),
             presentation: None,
             session_lock: session_lock::Lock::default(),
@@ -570,6 +572,9 @@ impl WaylandServer {
     pub fn flush(&mut self) -> io::Result<()> {
         loop {
             self.retire_disconnected_clients()?;
+            for global in self.state.transient_seats.take_retired_globals() {
+                self.retire_global(global);
+            }
             self.dispatch_virtual_pointers();
             self.drive_xwayland()?;
             self.state.refresh_workspaces();
@@ -632,6 +637,9 @@ impl WaylandServer {
             backend.kill_client(id, DisconnectReason::ConnectionClosed);
         }
         self.retire_disconnected_clients()?;
+        for global in self.state.transient_seats.take_retired_globals() {
+            self.retire_global(global);
+        }
         self.dispatch_virtual_pointers();
         self.refresh_idle_inhibition();
         self.state.idle.refresh()
@@ -854,6 +862,7 @@ struct State {
     pointer_constraints: pointer_constraints::Constraints,
     pointer_gestures: pointer_gestures::Gestures,
     touch: touch::Touch,
+    transient_seats: transient_seat::TransientSeats,
     tablets: tablet::Tablets,
     presentation: Option<smithay::wayland::presentation::PresentationState>,
     session_lock: session_lock::Lock,
@@ -999,6 +1008,7 @@ impl CompositorHandler for State {
         self.remove_x11_override_redirect(&surface.id());
         self.remove_popup(&surface.id(), false);
         self.retire_focus_grab_surface(&surface.id());
+        self.retire_transient_seat_surface(&surface.id());
         self.retire_input_popup(surface);
         self.retire_cursor(&surface.id());
         self.retire_tablet_cursor(&surface.id());

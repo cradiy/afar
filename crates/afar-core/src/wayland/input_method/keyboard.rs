@@ -148,6 +148,9 @@ impl State {
 
 impl VirtualKeyboardHandler for State {
     fn process_virtual_keyboard_event(&mut self, event: InputEvent<VirtualKeyboardBackend>) {
+        if self.handle_transient_keyboard_event(&event) {
+            return;
+        }
         match event {
             InputEvent::DeviceAdded { device } => {
                 self.input_method

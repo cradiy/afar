@@ -58,6 +58,7 @@ mod toplevel_icon;
 mod toplevel_management;
 mod toplevel_tag;
 mod touch;
+mod transient_seat;
 mod transitions;
 mod xdg_foreign;
 

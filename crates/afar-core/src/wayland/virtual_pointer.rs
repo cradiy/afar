@@ -110,6 +110,9 @@ impl VirtualPointerHandler for State {
                     requested_buttons: HashSet::new(),
                 },
             );
+            if let Some(seat) = source.wl_seat() {
+                self.transient_seat_pointer_added(seat);
+            }
             return;
         }
         let Some(owner) = self
@@ -181,27 +184,42 @@ impl WaylandServer {
             let source = device(&event);
             self.state.virtual_pointers.current = Some(source.clone());
             if matches!(event, InputEvent::DeviceRemoved { .. }) {
-                let held: Vec<_> = self.state.virtual_pointers.devices[&source]
-                    .buttons
-                    .iter()
-                    .copied()
-                    .collect();
-                for button in held {
-                    self.pointer_button(button, ButtonState::Released, InputTime::now());
+                let transient = source
+                    .wl_seat()
+                    .is_some_and(|seat| self.state.transient_seat_pointer_removed(seat));
+                if !transient {
+                    let held: Vec<_> = self.state.virtual_pointers.devices[&source]
+                        .buttons
+                        .iter()
+                        .copied()
+                        .collect();
+                    for button in held {
+                        self.pointer_button(button, ButtonState::Released, InputTime::now());
+                    }
+                    self.state.pointer.clone().frame(&mut self.state);
                 }
-                self.state.pointer.clone().frame(&mut self.state);
                 self.state.virtual_pointers.devices.remove(&source);
+                self.state.virtual_pointers.current = None;
+                continue;
+            }
+            let hint = &self.state.virtual_pointers.devices[&source].output;
+            let mapped_output = hint
+                .as_ref()
+                .and_then(|identity| self.state.outputs.get(identity))
+                .map(|output| output.configuration);
+            if let Some(seat) = source.wl_seat()
+                && self.state.is_transient_seat(seat)
+            {
+                if hint.is_none() || mapped_output.is_some() {
+                    self.state
+                        .dispatch_transient_pointer_event(seat, event, mapped_output);
+                }
                 self.state.virtual_pointers.current = None;
                 continue;
             }
             let seat_matches = source.wl_seat().is_none_or(|seat| {
                 Seat::<State>::from_resource(seat).as_ref() == Some(&self.state.seat)
             });
-            let hint = &self.state.virtual_pointers.devices[&source].output;
-            let mapped_output = hint
-                .as_ref()
-                .and_then(|identity| self.state.outputs.get(identity))
-                .map(|output| output.configuration);
             let allowed = self.state.input_activity == InputActivity::Enabled
                 && !self.session_locked()
                 && seat_matches

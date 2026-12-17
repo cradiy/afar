@@ -126,7 +126,8 @@ client connection:
   `xdg-session-management-v1`, `zwlr_foreign_toplevel_management_v1`,
   `xdg_toplevel_icon_v1`, `xdg_toplevel_tag_v1`, KDE `org_kde_kwin_appmenu`
   (plus Afar-scoped appmenu / always-on-top integration bindings).
-- **Input & text**: Keyboard/pointer/touch seats, `zwp_text_input_v3`,
+- **Input & text**: Keyboard/pointer/touch seats, `ext_transient_seat_v1`,
+  `zwp_text_input_v3`,
   `zwp_input_method_v2`, `zwp_virtual_keyboard_v1`, `zwlr_virtual_pointer_v1`,
   `zwp_pointer_constraints_v1`, `zwp_relative_pointer_v1`, `wp_pointer_warp_v1`,
   `zwp_pointer_gestures_v1`, `zwp_tablet_v2`, `zwp_keyboard_shortcuts_inhibit_v1`,
