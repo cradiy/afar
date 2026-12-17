@@ -58,6 +58,7 @@ mod app_menu;
 pub mod background;
 mod bell;
 mod capture;
+mod color_representation;
 mod commit_timing;
 mod data_device;
 mod decoration;
@@ -325,6 +326,9 @@ impl WaylandServer {
             shm: ShmState::new::<State>(&display.handle(), []),
             _single_pixel: SinglePixelBufferState::new::<State>(&display.handle()),
             _alpha_modifier: AlphaModifierState::new::<State>(&display.handle()),
+            _color_representation: color_representation::ColorRepresentationState::new(
+                &display.handle(),
+            ),
             _content_type: smithay::wayland::content_type::ContentTypeState::new::<State>(
                 &display.handle(),
             ),
@@ -754,6 +758,7 @@ struct State {
     shm: ShmState,
     _single_pixel: SinglePixelBufferState,
     _alpha_modifier: AlphaModifierState,
+    _color_representation: color_representation::ColorRepresentationState,
     _content_type: smithay::wayland::content_type::ContentTypeState,
     _input_timestamps: smithay::wayland::input_timestamps::InputTimestampsState,
     bell: bell::Bell,
@@ -949,6 +954,9 @@ impl CompositorHandler for State {
     fn commit(&mut self, surface: &WlSurface) {
         let replaced_buffer = surface_tree_replaces_buffer(surface);
         on_commit_buffer_handler::<Self>(surface);
+        if !self.validate_color_representation(surface) {
+            return;
+        }
         if replaced_buffer {
             self.invalidate_surface_visual_frame(surface);
         }

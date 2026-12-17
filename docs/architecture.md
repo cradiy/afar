@@ -133,7 +133,9 @@ client connection:
   `zwp_input_timestamps_v1`, `hyprland_focus_grab_v1`.
 - **Session, idle, effects & presentation**: `ext_session_lock_v1`,
   `ext_idle_notify_v1`, `kde_idle`, `wp_security_context_v1`,
-  `ext_background_effect_manager_v1`, `wp_viewporter`, `wp_fractional_scale_v1`,
+  `ext_background_effect_manager_v1`, `wp_color_representation_v1`
+  (`premultiplied_electrical` + `identity`/`full`), `wp_viewporter`,
+  `wp_fractional_scale_v1`,
   `wp_presentation`, `wp_commit_timing_v1`, `wp_fifo_v1`,
   `wp_tearing_control_manager_v1` (advertised on DRM devices reporting
   `AtomicASyncPageFlip`), `zwp_linux_dmabuf_v1`, `wp_linux_drm_syncobj_v1`.
