@@ -128,6 +128,7 @@ impl State {
         self.cancel_touch();
         self.cancel_tablets();
         self.suspend_popup_grab();
+        self.clear_focus_grab(false);
         self.cancel_pointer(InputTime::now());
         self.finish_motion();
         self.refresh_window_suspensions();

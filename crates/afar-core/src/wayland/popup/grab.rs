@@ -125,6 +125,7 @@ impl State {
         if let Some(grab) = &mut self.popup_grab {
             grab.top = id.clone();
         } else {
+            self.clear_focus_grab(false);
             self.popup_grab = Some(PopupGrab {
                 top: id.clone(),
                 owner,
@@ -151,6 +152,7 @@ impl State {
         self.popup_grab
             .as_ref()
             .is_none_or(|grab| grab.owner.surface().same_client_as(surface))
+            && self.focus_grab_allows_surface_id(surface)
     }
 
     pub(in super::super) fn dismiss_popup_grab(&mut self) {
@@ -252,7 +254,7 @@ impl State {
         }
     }
 
-    fn popup_keyboard_restore(&self, owner: Option<SceneOwner>) -> Option<SceneOwner> {
+    pub(in super::super) fn popup_keyboard_restore(&self, owner: Option<SceneOwner>) -> Option<SceneOwner> {
         owner.filter(|owner| {
             self.input_activity == InputActivity::Enabled
                 && self.eligible_scene_owner(owner)

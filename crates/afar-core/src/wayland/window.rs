@@ -513,6 +513,7 @@ impl State {
             self.forget_tracked_session_window(&owner);
             self.activation.forget_target(&owner);
             self.dismiss_root_popups(&owner.surface);
+            self.unmap_focus_grab_surface(&owner.surface);
             self.retire_agent_window(space, &owner, &surf);
             if self
                 .agent_spaces
@@ -757,6 +758,7 @@ impl State {
             self.clear_window_titlebar_state(&id);
             self.activation.forget_target(&id);
             self.dismiss_root_popups(&id.surface);
+            self.unmap_focus_grab_surface(&id.surface);
             self.stacking.retain(|entry| entry != &id);
             self.reparent_children(&id, parent);
             let was_pinned = self.pinned_windows.remove(&id);

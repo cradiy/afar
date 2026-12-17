@@ -171,6 +171,7 @@ impl State {
                 .popup_grab
                 .as_ref()
                 .is_some_and(|grab| owns(grab.owner()))
+            || self.focus_grab_contains_owner(&SceneOwner::Layer(surface.id.clone()))
     }
 
     pub(super) fn layer_accepts_keyboard(&self, id: &LayerId) -> bool {
@@ -182,9 +183,20 @@ impl State {
         })
     }
 
+    pub(super) fn layer_live(&self, id: &LayerId) -> bool {
+        self.layer(id)
+            .is_some_and(|surface| !surface.closed && surface.native.alive())
+    }
+
+    pub(super) fn layer_mapped_live(&self, id: &LayerId) -> bool {
+        self.layer(id)
+            .is_some_and(|surface| surface.mapped && !surface.closed && surface.native.alive())
+    }
+
     pub(super) fn focus_layer_input(&mut self, surface: &WlSurface) {
         if self.session_lock.active()
             || self.popup_grab.is_some()
+            || self.focus_grab_active()
             || self.input_activity != InputActivity::Enabled
         {
             return;
@@ -221,9 +233,16 @@ impl State {
             {
                 self.dismiss_popup_grab();
             }
+            if self.focus_grab_active()
+                && !self.focus_grab_contains_owner(&SceneOwner::Layer(id.clone()))
+            {
+                self.clear_focus_grab(false);
+            }
             if self.keyboard_focus.as_ref() != Some(&SceneOwner::Layer(id.clone())) {
                 self.activate_layer(id);
             }
+        } else if self.focus_grab_active() {
+            return;
         } else if match &self.keyboard_focus {
             Some(SceneOwner::Layer(id)) => !self.layer_accepts_keyboard(id),
             None => self.layers.restore.is_some(),
@@ -283,6 +302,7 @@ impl State {
             surface.opening = None;
             surface.visual = Default::default();
             self.dismiss_root_popups(&root.id());
+            self.unmap_focus_grab_surface(&root.id());
             self.clear_output_tree(&root.id());
         }
         self.arrange_layers();
@@ -302,6 +322,7 @@ impl State {
             .closing
             .retain(|closing| closing.surface != *root);
         self.dismiss_root_popups(root);
+        self.unmap_focus_grab_surface(root);
         self.clear_output_tree(root);
         self.layers
             .surfaces
@@ -407,6 +428,7 @@ impl State {
         }
         for root in roots {
             self.dismiss_root_popups(&root);
+            self.unmap_focus_grab_surface(&root);
             self.clear_output_tree(&root);
         }
         self.refresh_layer_focus();

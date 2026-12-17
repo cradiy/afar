@@ -123,8 +123,11 @@ impl State {
                 transform: hit.transform(),
                 surface: hit.surface,
             });
-            if self.touch.target.is_none() && self.popup_grab.is_some() {
+            if self.touch.target.is_none()
+                && (self.popup_grab.is_some() || self.focus_grab_active())
+            {
                 self.dismiss_popup_grab();
+                self.clear_focus_grab(true);
                 self.refresh_pointer(time);
             }
         }

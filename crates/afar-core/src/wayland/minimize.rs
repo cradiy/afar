@@ -167,6 +167,7 @@ impl State {
             let fallback = self.agent_focus_fallback(space, &minimized_id);
             self.set_agent_space_focus(space, fallback.as_ref(), false);
         }
+        self.sync_focus_grab();
         self.refresh_input_popup();
         self.refresh_pointer(InputTime::now());
         for (id, hidden) in changes {

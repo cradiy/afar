@@ -68,6 +68,7 @@ mod dock_targets;
 mod drm_lease;
 mod export_dmabuf;
 mod fifo;
+mod focus_grab;
 mod foreign_toplevel;
 mod frame;
 mod gamma;
@@ -428,6 +429,7 @@ impl WaylandServer {
             popups: HashMap::new(),
             popup_order: HashMap::new(),
             popup_grab: None,
+            focus_grabs: focus_grab::FocusGrabs::new(&display.handle()),
             keyboard_trigger: None,
             pointer_trigger: None,
             key_filter: keyboard::KeyFilter::default(),
@@ -805,6 +807,7 @@ struct State {
     popups: HashMap<ObjectId, Popup>,
     popup_order: HashMap<ObjectId, Vec<PopupId>>,
     popup_grab: Option<popup::PopupGrab>,
+    focus_grabs: focus_grab::FocusGrabs,
     keyboard_trigger: Option<input_activity::Trigger>,
     pointer_trigger: Option<input_activity::Trigger>,
     key_filter: keyboard::KeyFilter,
@@ -960,6 +963,7 @@ impl CompositorHandler for State {
         self.commit_owner_resize(surface);
         self.observe_committed_geometry(surface);
         self.commit_popup(surface);
+        self.sync_focus_grab();
         self.note_agent_space_commit(surface);
         self.refresh_input_popup();
         self.cursor_commit(surface);
@@ -986,6 +990,7 @@ impl CompositorHandler for State {
         self.retire_kde_decoration(&surface.id());
         self.remove_x11_override_redirect(&surface.id());
         self.remove_popup(&surface.id(), false);
+        self.retire_focus_grab_surface(&surface.id());
         self.retire_input_popup(surface);
         self.retire_cursor(&surface.id());
         self.retire_tablet_cursor(&surface.id());

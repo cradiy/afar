@@ -265,9 +265,13 @@ impl State {
         if handle.current_tablet().is_none() || self.tablets.tools[index].down == down {
             return;
         }
-        if down && self.popup_grab.is_some() && self.tablets.tools[index].focus.is_none() {
+        if down
+            && (self.popup_grab.is_some() || self.focus_grab_active())
+            && self.tablets.tools[index].focus.is_none()
+        {
             self.tablets.tools[index].suppressed_tip = true;
             self.dismiss_popup_grab();
+            self.clear_focus_grab(true);
             self.refresh_pointer(time);
             return;
         }
@@ -300,6 +304,7 @@ impl State {
         else {
             return;
         };
+        let focus_grab_active = self.focus_grab_active();
         let tool = &mut self.tablets.tools[index];
         if state == ButtonState::Released {
             let Some(held) = tool.buttons.iter().position(|held| held.code == button) else {
@@ -313,12 +318,16 @@ impl State {
         if handle.current_tablet().is_none() {
             return;
         }
-        if state == ButtonState::Pressed && self.popup_grab.is_some() && tool.focus.is_none() {
+        if state == ButtonState::Pressed
+            && (self.popup_grab.is_some() || focus_grab_active)
+            && tool.focus.is_none()
+        {
             tool.buttons.push(HeldButton {
                 code: button,
                 forwarded: false,
             });
             self.dismiss_popup_grab();
+            self.clear_focus_grab(true);
             self.refresh_pointer(time);
             return;
         }

@@ -21,6 +21,7 @@ mod dmabuf_scanout;
 mod drm_lease;
 mod export_dmabuf;
 mod fifo;
+mod focus_grab;
 mod foreign_toplevel;
 mod idle_inhibit;
 mod input_activity;

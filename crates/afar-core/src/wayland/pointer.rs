@@ -360,11 +360,12 @@ impl WaylandServer {
         if state == ButtonState::Pressed
             && !screenshot
             && !self.state.pointer_drag_active()
-            && self.state.popup_grab.is_some()
+            && (self.state.popup_grab.is_some() || self.state.focus_grab_active())
             && self.state.pointer.current_focus().is_none()
         {
             self.state.release_pointer_buttons(time);
             self.state.dismiss_popup_grab();
+            self.state.clear_focus_grab(true);
             self.state.refresh_pointer(time);
             return;
         }
@@ -561,7 +562,7 @@ impl State {
     }
 
     pub(super) fn pointer_grabbed(&self) -> bool {
-        self.pointer.is_grabbed() || self.popup_grab.is_some()
+        self.pointer.is_grabbed() || self.popup_grab.is_some() || self.focus_grab_active()
     }
 
     pub(super) fn surface_origin(&self, surface: &WlSurface) -> Option<Point<f64, Logical>> {

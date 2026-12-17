@@ -347,6 +347,14 @@ impl State {
             self.dismiss_popup_grab();
             self.refresh_pointer(InputTime::now());
         }
+        if self.focus_grab_active()
+            && target
+                .as_ref()
+                .is_none_or(|id| !self.focus_grab_contains_owner(&SceneOwner::Window(id.clone())))
+        {
+            self.clear_focus_grab(false);
+            self.refresh_pointer(InputTime::now());
+        }
         let changed = self.apply_scene_focus(target.map(SceneOwner::Window));
         self.refresh_keyboard_interaction();
         // A released Top layer may now be below fullscreen. Re-hit only after
