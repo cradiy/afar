@@ -1005,7 +1005,7 @@ fn agent_control_window_operations_and_dynamic_resize_validate_and_scope() {
     .unwrap();
     assert_eq!(mode_reply["applied"], true);
 
-    // Resize virtual output dynamically and verify updated metadata.
+    // Resize virtual output dynamically and verify updated metadata (and refresh rate).
     let resized_space = call_agent(
         &mut observations,
         &mut server,
@@ -1019,6 +1019,60 @@ fn agent_control_window_operations_and_dynamic_resize_validate_and_scope() {
     assert_eq!(resized_space["width"], 1024);
     assert_eq!(resized_space["height"], 768);
     assert_eq!(resized_space["scale"], 2.0);
+    assert_eq!(resized_space["refresh_millihertz"], 60_000);
+
+    let high_refresh = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.resize",
+        json!({
+            "space": space_handle,
+            "width": 1024,
+            "height": 768,
+            "refresh_millihertz": 144_000
+        }),
+    )
+    .unwrap();
+    assert_eq!(high_refresh["refresh_millihertz"], 144_000);
+
+    let created_240 = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.create",
+        json!({ "name": "fast-space", "refresh_millihertz": 240_000 }),
+    )
+    .unwrap();
+    assert_eq!(created_240["refresh_millihertz"], 240_000);
+    let _ = call_agent(
+        &mut observations,
+        &mut server,
+        &policy,
+        &reload,
+        1,
+        "agent.destroy",
+        json!({ "space": created_240["id"] }),
+    )
+    .unwrap();
+
+    for bad_refresh in [json!(999), json!(1_000_001), json!("120")] {
+        let err = call_agent(
+            &mut observations,
+            &mut server,
+            &policy,
+            &reload,
+            1,
+            "agent.create",
+            json!({ "name": "bad-refresh", "refresh_millihertz": bad_refresh }),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_params");
+    }
 
     // Exclusive human takeover blocks agent.window mutations.
     call_agent(

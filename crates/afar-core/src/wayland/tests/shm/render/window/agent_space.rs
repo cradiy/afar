@@ -56,6 +56,7 @@ struct RegistrySnapshot {
     interfaces: HashSet<String>,
     seat_names: Vec<String>,
     output_names: Vec<String>,
+    output_refreshes: Vec<i32>,
 }
 type AgentRegistry = Arc<Mutex<RegistrySnapshot>>;
 
@@ -120,8 +121,14 @@ impl Dispatch<wl_output::WlOutput, OutputNameCollector> for Probe {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_output::Event::Name { name } = event {
-            data.0.lock().unwrap().output_names.push(name);
+        match event {
+            wl_output::Event::Name { name } => {
+                data.0.lock().unwrap().output_names.push(name);
+            }
+            wl_output::Event::Mode { refresh, .. } => {
+                data.0.lock().unwrap().output_refreshes.push(refresh);
+            }
+            _ => {}
         }
     }
 }
@@ -1147,6 +1154,134 @@ fn agent_space_frame_pacing_and_commit_settle_track_callbacks_and_input() {
 }
 
 #[test]
+fn agent_space_configurable_refresh_and_fixed_phase_pacing_avoid_drift() {
+    let mut server = setup_server();
+    let agent =
+        server.create_agent_space_with_refresh("agent-120hz", (200, 120).into(), 1.0, 120_000);
+    assert_eq!(
+        server.agent_space_meta(agent).unwrap().refresh_millihertz,
+        120_000
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("agent-120hz.sock");
+    server.bind_agent_space_socket(agent, sock.clone()).unwrap();
+
+    let mut observer = connect_agent_socket(&mut server, &sock);
+    let registry = AgentRegistry::default();
+    observer
+        .connection
+        .display()
+        .get_registry(&observer.queue.handle(), registry.clone());
+    observer.sync(&mut server);
+    observer.sync(&mut server);
+    assert_eq!(registry.lock().unwrap().output_refreshes, [120_000]);
+
+    let mut client = connect_agent_socket(&mut server, &sock);
+    let win = Native::new(&client);
+    let buf = solid(&client, (100, 60), 0xff112233);
+    win.map(&mut client, &mut server, &buf);
+    let id = win.id(&server, &client);
+    assert!(server.place_window(&id, (10, 10).into()));
+    client.sync(&mut server);
+
+    // 120 Hz -> 8_333_333 ns per frame. Waking 1.5 ms late on every frame must
+    // stay phase-locked to `t0 + k * interval` instead of accumulating drift.
+    let interval = Duration::from_nanos(8_333_333);
+    let t0 = std::time::Instant::now();
+    for frame in 0..10u32 {
+        let done = Arc::new(AtomicBool::new(false));
+        win.surface.frame(&client.queue.handle(), done.clone());
+        win.surface.commit();
+        client.sync(&mut server);
+
+        let jitter = if frame == 0 {
+            Duration::ZERO
+        } else {
+            Duration::from_micros(1_500)
+        };
+        let wake = t0 + interval * frame + jitter;
+        assert_eq!(
+            server.pace_agent_space_frame_callbacks(wake),
+            None,
+            "frame {frame} should fire on fixed 120 Hz phase without drift"
+        );
+        client.sync(&mut server);
+        assert!(done.load(Ordering::Relaxed));
+    }
+
+    // After a long idle gap, phase snaps to `now` so the next callback is still
+    // throttled by one full period (no catch-up burst).
+    let after_idle = t0 + Duration::from_secs(2);
+    let done_idle = Arc::new(AtomicBool::new(false));
+    win.surface.frame(&client.queue.handle(), done_idle.clone());
+    win.surface.commit();
+    client.sync(&mut server);
+    assert_eq!(server.pace_agent_space_frame_callbacks(after_idle), None);
+    client.sync(&mut server);
+    assert!(done_idle.load(Ordering::Relaxed));
+
+    let done_after_idle = Arc::new(AtomicBool::new(false));
+    win.surface
+        .frame(&client.queue.handle(), done_after_idle.clone());
+    win.surface.commit();
+    client.sync(&mut server);
+    let delay = server
+        .pace_agent_space_frame_callbacks(after_idle + Duration::from_millis(2))
+        .expect("no burst after idle gap");
+    assert!(delay >= Duration::from_millis(6) && delay <= Duration::from_millis(7));
+
+    // Dynamically switching refresh rate to 240 Hz via resize updates both
+    // output metadata and pacing interval (~4.167 ms) and validates bounds.
+    assert!(matches!(
+        server.resize_agent_space(agent, (200, 120).into(), None, Some(999)),
+        Err(OperationError::Unsupported)
+    ));
+    assert!(matches!(
+        server.resize_agent_space(agent, (200, 120).into(), None, Some(1_000_001)),
+        Err(OperationError::Unsupported)
+    ));
+    server
+        .resize_agent_space(agent, (200, 120).into(), None, Some(240_000))
+        .unwrap();
+    observer.sync(&mut server);
+    assert_eq!(
+        registry.lock().unwrap().output_refreshes.last().copied(),
+        Some(240_000),
+        "virtual wl_output must broadcast updated refresh_millihertz on resize"
+    );
+    assert_eq!(
+        server.agent_space_meta(agent).unwrap().refresh_millihertz,
+        240_000
+    );
+    assert_eq!(
+        server
+            .agent_space_configuration(agent)
+            .unwrap()
+            .refresh_millihertz,
+        240_000
+    );
+    let t_fast = after_idle + Duration::from_millis(20);
+    assert_eq!(server.pace_agent_space_frame_callbacks(t_fast), None);
+    client.sync(&mut server);
+    assert!(done_after_idle.load(Ordering::Relaxed));
+
+    let done_fast = Arc::new(AtomicBool::new(false));
+    win.surface.frame(&client.queue.handle(), done_fast.clone());
+    win.surface.commit();
+    client.sync(&mut server);
+    let fast_delay = server
+        .pace_agent_space_frame_callbacks(t_fast + Duration::from_millis(2))
+        .expect("240 Hz callback within 4.17ms schedules timer");
+    assert!(fast_delay <= Duration::from_millis(3));
+    assert_eq!(
+        server.pace_agent_space_frame_callbacks(t_fast + Duration::from_micros(4_200)),
+        None
+    );
+    client.sync(&mut server);
+    assert!(done_fast.load(Ordering::Relaxed));
+}
+
+#[test]
 fn headless_agent_space_input_works_while_host_vt_is_paused() {
     let mut server = setup_server();
     let agent = server.create_agent_space_with_output("agent-vt-paused", (200, 120).into(), 1.0);
@@ -1919,7 +2054,7 @@ fn agent_space_window_actions_and_dynamic_resize_work_without_desktop_outputs() 
     // reconfigures the maximized window, and exports a screenshot at the new physical size.
     scales.lock().unwrap().clear();
     server
-        .resize_agent_space(agent, (640, 480).into(), Some(1.5))
+        .resize_agent_space(agent, (640, 480).into(), Some(1.5), None)
         .unwrap();
     client.sync(&mut server);
     assert!(

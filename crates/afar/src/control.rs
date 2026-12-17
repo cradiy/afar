@@ -1654,6 +1654,7 @@ fn agent_space_record(meta: &afar_core::wayland::AgentSpaceMeta) -> Value {
         "width": meta.width,
         "height": meta.height,
         "scale": meta.scale,
+        "refresh_millihertz": meta.refresh_millihertz,
         "window_count": meta.window_count,
         "lifetime": match meta.lifetime {
             AgentSpaceLifetime::Manual => "manual",
@@ -1783,7 +1784,13 @@ fn agent_create(
     for key in request.params.keys() {
         if !matches!(
             key.as_str(),
-            "name" | "width" | "height" | "scale" | "lifetime" | "idle_timeout_secs"
+            "name"
+                | "width"
+                | "height"
+                | "scale"
+                | "refresh_millihertz"
+                | "lifetime"
+                | "idle_timeout_secs"
         ) {
             return Err(invalid("Unknown parameter for agent.create"));
         }
@@ -1817,6 +1824,18 @@ fn agent_create(
             .filter(|s| s.is_finite() && (0.5..=4.0).contains(s))
             .ok_or_else(|| invalid("scale must be in 0.5..=4.0"))?,
     };
+    let refresh_millihertz = match request.params.get("refresh_millihertz") {
+        None => afar_core::wayland::DEFAULT_AGENT_REFRESH_MILLIHERTZ,
+        Some(v) => v
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .filter(|r| {
+                (afar_core::wayland::MIN_AGENT_REFRESH_MILLIHERTZ
+                    ..=afar_core::wayland::MAX_AGENT_REFRESH_MILLIHERTZ)
+                    .contains(r)
+            })
+            .ok_or_else(|| invalid("refresh_millihertz must be an integer in 1000..=1000000"))?,
+    };
     let lifetime = match request.params.get("lifetime") {
         None => AgentSpaceLifetime::Manual,
         Some(v) => match v.as_str() {
@@ -1833,7 +1852,12 @@ fn agent_create(
                 .ok_or_else(|| invalid("idle_timeout_secs must be >= 1"))?,
         ),
     };
-    let space = server.create_agent_space_with_output(name, (width, height).into(), scale);
+    let space = server.create_agent_space_with_refresh(
+        name,
+        (width, height).into(),
+        scale,
+        refresh_millihertz,
+    );
     server.set_agent_space_lifetime(space, lifetime, idle_timeout_secs);
     let socket = socket_dir.join(format!("agent-{}.sock", space.raw()));
     if let Err(error) = server.bind_agent_space_socket(space, socket.clone()) {
@@ -2875,7 +2899,10 @@ fn agent_window(server: &mut WaylandServer, request: &Request) -> Reply {
 fn agent_resize(server: &mut WaylandServer, request: &Request) -> Reply {
     let invalid = |msg: &str| Failure::new("invalid_params", msg);
     for key in request.params.keys() {
-        if !matches!(key.as_str(), "space" | "width" | "height" | "scale") {
+        if !matches!(
+            key.as_str(),
+            "space" | "width" | "height" | "scale" | "refresh_millihertz"
+        ) {
             return Err(invalid("Unknown parameter for agent.resize"));
         }
     }
@@ -2902,8 +2929,23 @@ fn agent_resize(server: &mut WaylandServer, request: &Request) -> Reply {
                 .ok_or_else(|| invalid("scale must be in 0.5..=4.0"))?,
         ),
     };
+    let refresh_millihertz = match request.params.get("refresh_millihertz") {
+        None => None,
+        Some(v) => Some(
+            v.as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .filter(|r| {
+                    (afar_core::wayland::MIN_AGENT_REFRESH_MILLIHERTZ
+                        ..=afar_core::wayland::MAX_AGENT_REFRESH_MILLIHERTZ)
+                        .contains(r)
+                })
+                .ok_or_else(|| {
+                    invalid("refresh_millihertz must be an integer in 1000..=1000000")
+                })?,
+        ),
+    };
     server
-        .resize_agent_space(space, (width, height).into(), scale)
+        .resize_agent_space(space, (width, height).into(), scale, refresh_millihertz)
         .map_err(map_agent_operation_error)?;
     let meta = server
         .agent_space_meta(space)

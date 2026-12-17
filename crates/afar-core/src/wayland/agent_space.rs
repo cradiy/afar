@@ -145,6 +145,20 @@ pub(super) struct ResolvedAgentViewLayout {
     pub host_window: Option<WindowId>,
 }
 
+pub const DEFAULT_AGENT_REFRESH_MILLIHERTZ: i32 = 60_000;
+pub const MIN_AGENT_REFRESH_MILLIHERTZ: i32 = 1_000;
+pub const MAX_AGENT_REFRESH_MILLIHERTZ: i32 = 1_000_000;
+
+fn frame_interval_for_refresh(refresh_millihertz: i32) -> Duration {
+    let rate = u64::try_from(refresh_millihertz)
+        .unwrap_or(DEFAULT_AGENT_REFRESH_MILLIHERTZ as u64)
+        .clamp(
+            MIN_AGENT_REFRESH_MILLIHERTZ as u64,
+            MAX_AGENT_REFRESH_MILLIHERTZ as u64,
+        );
+    Duration::from_nanos((1_000_000_000_000u64 + rate / 2) / rate)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentSpaceMeta {
     pub id: SpaceId,
@@ -153,6 +167,7 @@ pub struct AgentSpaceMeta {
     pub width: i32,
     pub height: i32,
     pub scale: f64,
+    pub refresh_millihertz: i32,
     pub window_count: usize,
     pub lifetime: AgentSpaceLifetime,
     pub idle_timeout_secs: Option<u64>,
@@ -433,13 +448,18 @@ impl AgentSpaces {
         space: SpaceId,
         size: Size<i32, Physical>,
         scale: f64,
+        refresh_millihertz: i32,
         repeat: (i32, i32),
     ) {
         assert!(size.w > 0 && size.h > 0);
         assert!(scale.is_finite() && scale > 0.0);
+        assert!(
+            (MIN_AGENT_REFRESH_MILLIHERTZ..=MAX_AGENT_REFRESH_MILLIHERTZ)
+                .contains(&refresh_millihertz)
+        );
         let configuration = OutputConfiguration {
             size,
-            refresh_millihertz: 60_000,
+            refresh_millihertz,
             scale,
             location: (0, 0).into(),
             transform: Transform::Normal,
@@ -457,7 +477,7 @@ impl AgentSpaces {
         );
         let mode = Mode {
             size,
-            refresh: 60_000,
+            refresh: refresh_millihertz,
         };
         output.set_preferred(mode);
         output.change_current_state(
@@ -1750,11 +1770,18 @@ impl WaylandServer {
         space: SpaceId,
         size: Size<i32, Physical>,
         scale: Option<f64>,
+        refresh_millihertz: Option<i32>,
     ) -> Result<(), OperationError> {
         if self.session_locked() {
             return Err(OperationError::Locked);
         }
-        if size.w <= 0 || size.h <= 0 || scale.is_some_and(|s| !s.is_finite() || s <= 0.0) {
+        if size.w <= 0
+            || size.h <= 0
+            || scale.is_some_and(|s| !s.is_finite() || s <= 0.0)
+            || refresh_millihertz.is_some_and(|r| {
+                !(MIN_AGENT_REFRESH_MILLIHERTZ..=MAX_AGENT_REFRESH_MILLIHERTZ).contains(&r)
+            })
+        {
             return Err(OperationError::Unsupported);
         }
         let Some(runtime) = self.state.agent_spaces.runtimes.get_mut(&space) else {
@@ -1762,19 +1789,27 @@ impl WaylandServer {
         };
         let old_size = runtime.configuration.size;
         let old_scale = runtime.configuration.scale;
+        let old_refresh = runtime.configuration.refresh_millihertz;
         let new_scale = scale.unwrap_or(old_scale);
-        if old_size == size && (old_scale - new_scale).abs() <= f64::EPSILON {
+        let new_refresh = refresh_millihertz.unwrap_or(old_refresh);
+        let geometry_changed = old_size != size || (old_scale - new_scale).abs() > f64::EPSILON;
+        let refresh_changed = old_refresh != new_refresh;
+        if !geometry_changed && !refresh_changed {
             return Ok(());
         }
         runtime.configuration.size = size;
         runtime.configuration.scale = new_scale;
+        runtime.configuration.refresh_millihertz = new_refresh;
+        if refresh_changed {
+            runtime.last_frame_callback = None;
+        }
         let mode = Mode {
             size,
-            refresh: runtime.configuration.refresh_millihertz,
+            refresh: new_refresh,
         };
         let old_mode = Mode {
             size: old_size,
-            refresh: runtime.configuration.refresh_millihertz,
+            refresh: old_refresh,
         };
         if mode != old_mode {
             runtime.output.delete_mode(old_mode);
@@ -1787,34 +1822,37 @@ impl WaylandServer {
                 .then_some(Scale::Fractional(new_scale)),
             None,
         );
-        let backdrop_size = runtime.configuration.bounds().size.to_i32_ceil();
-        let surfaces: Vec<_> = self
-            .state
-            .windows
-            .values()
-            .filter(|window| window.mapped && window.space == space)
-            .map(|window| window.surface().clone())
-            .collect();
-        for surface in &surfaces {
-            self.state.refresh_surface_tree_preferences(surface);
-            if let Some(backdrop) = self
+        if geometry_changed {
+            let backdrop_size = runtime.configuration.bounds().size.to_i32_ceil();
+            let surfaces: Vec<_> = self
                 .state
                 .windows
-                .get_mut(&surface.id())
-                .and_then(|window| window.mode.backdrop.as_mut())
-            {
-                backdrop.resize(backdrop_size);
+                .values()
+                .filter(|window| window.mapped && window.space == space)
+                .map(|window| window.surface().clone())
+                .collect();
+            for surface in &surfaces {
+                self.state.refresh_surface_tree_preferences(surface);
+                if let Some(backdrop) = self
+                    .state
+                    .windows
+                    .get_mut(&surface.id())
+                    .and_then(|window| window.mode.backdrop.as_mut())
+                {
+                    backdrop.resize(backdrop_size);
+                }
+                self.state.configure_mode(&surface.id(), false, None);
+                self.state.refresh_root_popups(&surface.id());
             }
-            self.state.configure_mode(&surface.id(), false, None);
-            self.state.refresh_root_popups(&surface.id());
         }
         self.state.agent_spaces.touch(space);
-        if self
-            .state
-            .agent_spaces
-            .view
-            .as_ref()
-            .is_some_and(|view| view.space == space)
+        if geometry_changed
+            && self
+                .state
+                .agent_spaces
+                .view
+                .as_ref()
+                .is_some_and(|view| view.space == space)
         {
             self.state.output_update = true;
         }
@@ -2078,6 +2116,7 @@ impl WaylandServer {
             width: runtime.configuration.size.w,
             height: runtime.configuration.size.h,
             scale: runtime.configuration.scale,
+            refresh_millihertz: runtime.configuration.refresh_millihertz,
             window_count: info.window_count,
             lifetime: runtime.lifetime,
             idle_timeout_secs: runtime.idle_timeout_secs,
@@ -3535,7 +3574,6 @@ impl WaylandServer {
     }
 
     pub fn pace_agent_space_frame_callbacks(&mut self, now: Instant) -> Option<Duration> {
-        const AGENT_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
         let spaces: Vec<_> = self.state.agent_spaces.runtimes.keys().copied().collect();
         let mut flushed = false;
         let mut next_delay: Option<Duration> = None;
@@ -3543,14 +3581,22 @@ impl WaylandServer {
             if !self.agent_space_has_pending_frame_callbacks(space) {
                 continue;
             }
-            let elapsed = self
+            let Some((interval, last)) = self
                 .state
                 .agent_spaces
                 .runtimes
                 .get(&space)
-                .and_then(|runtime| runtime.last_frame_callback)
-                .map(|last| now.saturating_duration_since(last));
-            if elapsed.is_none_or(|elapsed| elapsed >= AGENT_FRAME_INTERVAL) {
+                .map(|runtime| {
+                    (
+                        frame_interval_for_refresh(runtime.configuration.refresh_millihertz),
+                        runtime.last_frame_callback,
+                    )
+                })
+            else {
+                continue;
+            };
+            let next_tick = last.map(|last| last + interval);
+            if next_tick.is_none_or(|tick| now >= tick) {
                 if self.send_agent_space_frame_callbacks(
                     space,
                     Duration::from_micros(InputTime::now().micros()),
@@ -3558,11 +3604,18 @@ impl WaylandServer {
                 {
                     flushed = true;
                 }
+                // Advance in fixed phase steps when waking within one period so
+                // timer wake latency does not accumulate into steady FPS drift,
+                // while snapping to `now` after idle/stalls to avoid bursts.
+                let next_last = match next_tick {
+                    Some(tick) if now < tick + interval => tick,
+                    _ => now,
+                };
                 if let Some(runtime) = self.state.agent_spaces.runtimes.get_mut(&space) {
-                    runtime.last_frame_callback = Some(now);
+                    runtime.last_frame_callback = Some(next_last);
                 }
-            } else if let Some(elapsed) = elapsed {
-                let remaining = AGENT_FRAME_INTERVAL.saturating_sub(elapsed);
+            } else if let Some(tick) = next_tick {
+                let remaining = tick.saturating_duration_since(now);
                 next_delay = Some(next_delay.map_or(remaining, |cur| cur.min(remaining)));
             }
         }

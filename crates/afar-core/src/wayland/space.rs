@@ -251,12 +251,28 @@ impl WaylandServer {
         size: Size<i32, Physical>,
         scale: f64,
     ) -> SpaceId {
+        self.create_agent_space_with_refresh(
+            name,
+            size,
+            scale,
+            super::agent_space::DEFAULT_AGENT_REFRESH_MILLIHERTZ,
+        )
+    }
+
+    pub fn create_agent_space_with_refresh(
+        &mut self,
+        name: impl Into<String>,
+        size: Size<i32, Physical>,
+        scale: f64,
+        refresh_millihertz: i32,
+    ) -> SpaceId {
         let id = self.state.spaces.create_agent(name);
         self.state.agent_spaces.create_runtime(
             &mut self.state.seats,
             id,
             size,
             scale,
+            refresh_millihertz,
             self.state.keyboard_repeat,
         );
         id

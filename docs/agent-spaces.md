@@ -213,6 +213,7 @@ Request params:
 | `width` | integer | No | `64..=7680` (default `1280`) |
 | `height` | integer | No | `64..=7680` (default `720`) |
 | `scale` | number | No | Finite float in `0.5..=4.0` (default `1.0`) |
+| `refresh_millihertz` | integer | No | Virtual refresh rate in `1000..=1000000` mHz (`1..=1000` Hz, default `60000`) |
 | `lifetime` | string | No | `"manual"` (default) or `"owner_connection"` |
 | `idle_timeout_secs` | integer \| null | No | `>= 1`, or `null` (default `null`) |
 
@@ -226,6 +227,7 @@ Result (`agent_space_record`):
   "width": 1280,
   "height": 720,
   "scale": 1.0,
+  "refresh_millihertz": 60000,
   "window_count": 0,
   "lifetime": "manual",
   "idle_timeout_secs": null,
@@ -356,12 +358,14 @@ Rendering and frame-pacing behavior:
   sessions), `agent.screenshot` imports pending DMA-BUFs (including multi-plane
   buffers) and renders offscreen on the GPU before reading pixels back for PNG
   encoding. Without an attached GPU device, it falls back to Pixman.
-- Active Agent Spaces automatically pace pending client frame callbacks at a
-  60 Hz virtual refresh cadence so animations and post-input redraws keep
-  advancing between screenshots. When pending callbacks exist, `advance_frame`
-  is `#true`, or input arrived just before the capture, `agent.screenshot`
-  pushes frame callbacks immediately and waits briefly (non-blocking, up to
-  150 ms) for the client's next committed frame before rendering.
+- Active Agent Spaces automatically pace pending client frame callbacks at the
+  space's configured virtual refresh rate (`refresh_millihertz`, default 60 Hz)
+  using fixed-phase scheduling so animations and post-input redraws keep
+  advancing without cumulative timer drift. When pending callbacks exist,
+  `advance_frame` is `#true`, or input arrived just before the capture,
+  `agent.screenshot` pushes frame callbacks immediately and waits briefly
+  (non-blocking, up to 150 ms) for the client's next committed frame before
+  rendering.
 
 Result: `{ "space": "<handle>", "path": "<path>", "width": <i32>, "height": <i32>, "bytes": <usize> }`.
 
@@ -392,8 +396,8 @@ Clipboard operations target only the dedicated `wl_seat` of the given Agent Spac
   - Target `window` must be currently mapped inside `space` (`not_found` otherwise). Rejected with `takeover_active` during exclusive takeover. `move`/`resize` require `normal` window mode (`unsupported_operation` otherwise).
   - Result: `{ "space": "<handle>", "window": "<window_handle>", "applied": <bool> }`.
 - **`agent.resize`**:
-  - Request params: `{ "space": "<handle>", "width": <64..=7680>, "height": <64..=7680>, "scale"?: <0.5..=4.0> }`.
-  - Updates the Agent Space virtual `wl_output` resolution and scale, refreshes surface scale preferences, and reconfigures maximized/fullscreen windows in `space` to match the new output bounds.
+  - Request params: `{ "space": "<handle>", "width": <64..=7680>, "height": <64..=7680>, "scale"?: <0.5..=4.0>, "refresh_millihertz"?: <1000..=1000000> }`.
+  - Updates the Agent Space virtual `wl_output` resolution, scale, and optional refresh rate, refreshes surface scale preferences, and reconfigures maximized/fullscreen windows in `space` to match the new output bounds.
   - Result: updated `<agent_space_record>`.
 
 ### 6.7 View Control (`agent.view`)
@@ -478,7 +482,7 @@ Agent Space handlers report structured `afar-control` error codes:
 
 `afar-ctl agent <subcommand>` wraps all Agent Space RPC methods:
 
-- `afar-ctl agent create --name <NAME> [--width 1280] [--height 720] [--scale 1.0] [--lifetime manual|owner_connection] [--idle-timeout <SECS>]`
+- `afar-ctl agent create --name <NAME> [--width 1280] [--height 720] [--scale 1.0] [--refresh-hz <HZ>] [--lifetime manual|owner_connection] [--idle-timeout <SECS>]`
 - `afar-ctl agent list`
 - `afar-ctl agent state --space <HANDLE>`
 - `afar-ctl agent destroy --space <HANDLE>`
@@ -497,7 +501,7 @@ Agent Space handlers report structured `afar-control` error codes:
 - `afar-ctl agent clipboard get --space <HANDLE> [--mime <MIME>]`
 - `afar-ctl agent clipboard set --space <HANDLE> (--text <STRING> | --stdin) [--mime <MIME>]`
 - `afar-ctl agent window close|move|resize|mode --space <HANDLE> --window <WINDOW_HANDLE> ...`
-- `afar-ctl agent resize --space <HANDLE> --width <WIDTH> --height <HEIGHT> [--scale <SCALE>]`
+- `afar-ctl agent resize --space <HANDLE> --width <WIDTH> --height <HEIGHT> [--scale <SCALE>] [--refresh-hz <HZ>]`
 - `afar-ctl agent preview --space <HANDLE>`
 - `afar-ctl agent observe --space <HANDLE>`
 - `afar-ctl agent takeover --space <HANDLE> [--shared]`

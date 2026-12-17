@@ -193,6 +193,8 @@ enum AgentCommand {
         height: i32,
         #[arg(long, default_value_t = 1.0)]
         scale: f64,
+        #[arg(long)]
+        refresh_hz: Option<f64>,
         #[arg(long, value_enum, default_value_t = AgentLifetimeArg::Manual)]
         lifetime: AgentLifetimeArg,
         #[arg(long)]
@@ -346,6 +348,8 @@ enum AgentCommand {
         height: i32,
         #[arg(long)]
         scale: Option<f64>,
+        #[arg(long)]
+        refresh_hz: Option<f64>,
     },
     Window {
         #[command(subcommand)]
@@ -558,6 +562,17 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn parse_refresh_hz_to_millihertz(hz: f64) -> Result<i32, String> {
+    if !hz.is_finite() || !(1.0..=1000.0).contains(&hz) {
+        return Err("refresh-hz must be a finite number in 1..=1000".into());
+    }
+    let mhz = (hz * 1000.0).round() as i64;
+    if !(1_000..=1_000_000).contains(&mhz) {
+        return Err("refresh-hz must be in 1..=1000".into());
+    }
+    Ok(mhz as i32)
+}
+
 fn run_agent(
     client: &mut Client,
     operation: AgentCommand,
@@ -568,6 +583,7 @@ fn run_agent(
             width,
             height,
             scale,
+            refresh_hz,
             lifetime,
             idle_timeout,
         } => {
@@ -576,6 +592,10 @@ fn run_agent(
             params.insert("width".into(), afar_control::json!(width));
             params.insert("height".into(), afar_control::json!(height));
             params.insert("scale".into(), afar_control::json!(scale));
+            if let Some(hz) = refresh_hz {
+                let mhz = parse_refresh_hz_to_millihertz(hz)?;
+                params.insert("refresh_millihertz".into(), afar_control::json!(mhz));
+            }
             params.insert(
                 "lifetime".into(),
                 afar_control::json!(match lifetime {
@@ -891,6 +911,7 @@ fn run_agent(
             width,
             height,
             scale,
+            refresh_hz,
         } => {
             let mut params = serde_json::Map::new();
             params.insert("space".into(), afar_control::json!(space));
@@ -898,6 +919,10 @@ fn run_agent(
             params.insert("height".into(), afar_control::json!(height));
             if let Some(scale) = scale {
                 params.insert("scale".into(), afar_control::json!(scale));
+            }
+            if let Some(hz) = refresh_hz {
+                let mhz = parse_refresh_hz_to_millihertz(hz)?;
+                params.insert("refresh_millihertz".into(), afar_control::json!(mhz));
             }
             client.call("agent.resize", serde_json::Value::Object(params))?
         }
@@ -1278,6 +1303,57 @@ mod tests {
                 }
             }
         ));
+
+        let create_fast = Arguments::try_parse_from([
+            "afar-ctl",
+            "agent",
+            "create",
+            "--name",
+            "bench",
+            "--refresh-hz",
+            "144",
+        ])
+        .unwrap();
+        assert!(matches!(
+            create_fast.command,
+            Command::Agent {
+                operation: AgentCommand::Create {
+                    refresh_hz: Some(hz),
+                    ..
+                }
+            } if (hz - 144.0).abs() < f64::EPSILON
+        ));
+
+        let resize_fast = Arguments::try_parse_from([
+            "afar-ctl",
+            "agent",
+            "resize",
+            "--space",
+            "s2",
+            "--width",
+            "1920",
+            "--height",
+            "1080",
+            "--refresh-hz",
+            "59.94",
+        ])
+        .unwrap();
+        assert!(matches!(
+            resize_fast.command,
+            Command::Agent {
+                operation: AgentCommand::Resize {
+                    refresh_hz: Some(hz),
+                    ..
+                }
+            } if (hz - 59.94).abs() < 1e-9
+        ));
+        assert_eq!(parse_refresh_hz_to_millihertz(1.0).unwrap(), 1_000);
+        assert_eq!(parse_refresh_hz_to_millihertz(59.94).unwrap(), 59_940);
+        assert_eq!(parse_refresh_hz_to_millihertz(144.0).unwrap(), 144_000);
+        assert_eq!(parse_refresh_hz_to_millihertz(1000.0).unwrap(), 1_000_000);
+        assert!(parse_refresh_hz_to_millihertz(0.5).is_err());
+        assert!(parse_refresh_hz_to_millihertz(1000.1).is_err());
+        assert!(parse_refresh_hz_to_millihertz(f64::NAN).is_err());
 
         let batch = Arguments::try_parse_from([
             "afar-ctl",
