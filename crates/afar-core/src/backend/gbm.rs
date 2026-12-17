@@ -261,33 +261,8 @@ impl GbmOutput {
                 .dmabuf_render_formats()
                 .clone();
             let scanout_import_formats = graphics.scanout_import_formats();
-            let (transfer_format, transfer_modifiers) = [Fourcc::Argb8888, Fourcc::Xrgb8888]
-                .into_iter()
-                .find_map(|code| {
-                    let linear = Format {
-                        code,
-                        modifier: Modifier::Linear,
-                    };
-                    let both_support = render_formats.contains(&linear)
-                        && scanout_import_formats
-                            .as_ref()
-                            .is_some_and(|set| set.contains(&linear));
-                    both_support.then_some((code, vec![Modifier::Linear]))
-                })
-                .or_else(|| {
-                    [Fourcc::Argb8888, Fourcc::Xrgb8888]
-                        .into_iter()
-                        .find_map(|code| {
-                            let linear = Format {
-                                code,
-                                modifier: Modifier::Linear,
-                            };
-                            render_formats
-                                .contains(&linear)
-                                .then_some((code, vec![Modifier::Linear]))
-                        })
-                })
-                .unwrap_or((Fourcc::Argb8888, vec![Modifier::Invalid]));
+            let (transfer_format, transfer_modifiers) =
+                select_transfer_format(&render_formats, scanout_import_formats.as_ref());
             Some(Swapchain::new(
                 transfer_allocator,
                 u32::from(width),
@@ -617,5 +592,107 @@ impl GbmOutput {
                 Err(error)
             }
         }
+    }
+}
+
+pub(super) fn select_transfer_format(
+    render_formats: &smithay::backend::allocator::format::FormatSet,
+    scanout_import_formats: Option<&smithay::backend::allocator::format::FormatSet>,
+) -> (Fourcc, Vec<Modifier>) {
+    [Fourcc::Argb8888, Fourcc::Xrgb8888]
+        .into_iter()
+        .find_map(|code| {
+            let linear = Format {
+                code,
+                modifier: Modifier::Linear,
+            };
+            let both_support = render_formats.contains(&linear)
+                && scanout_import_formats.is_some_and(|set| set.contains(&linear));
+            both_support.then_some((code, vec![Modifier::Linear]))
+        })
+        .or_else(|| {
+            [Fourcc::Argb8888, Fourcc::Xrgb8888]
+                .into_iter()
+                .find_map(|code| {
+                    let linear = Format {
+                        code,
+                        modifier: Modifier::Linear,
+                    };
+                    render_formats
+                        .contains(&linear)
+                        .then_some((code, vec![Modifier::Linear]))
+                })
+        })
+        .or_else(|| {
+            [Fourcc::Argb8888, Fourcc::Xrgb8888]
+                .into_iter()
+                .find_map(|code| {
+                    let modifiers: Vec<_> = render_formats
+                        .iter()
+                        .filter(|format| {
+                            format.code == code && format.modifier != Modifier::Invalid
+                        })
+                        .map(|format| format.modifier)
+                        .collect();
+                    (!modifiers.is_empty()).then_some((code, modifiers))
+                })
+        })
+        .or_else(|| {
+            [Fourcc::Argb8888, Fourcc::Xrgb8888]
+                .into_iter()
+                .find_map(|code| {
+                    render_formats
+                        .iter()
+                        .any(|format| format.code == code)
+                        .then_some((code, vec![Modifier::Invalid]))
+                })
+        })
+        .unwrap_or((Fourcc::Argb8888, vec![Modifier::Invalid]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(items: &[(Fourcc, Modifier)]) -> smithay::backend::allocator::format::FormatSet {
+        items
+            .iter()
+            .map(|&(code, modifier)| Format { code, modifier })
+            .collect()
+    }
+
+    #[test]
+    fn select_transfer_format_prefers_shared_linear_then_falls_back_for_non_linear_render_gpus() {
+        let tiled = Modifier::Unrecognized(0x0300_0000_0060_6014);
+        // 1. Both GPUs support Linear for Xrgb8888 (even if render also has tiled Argb8888).
+        let render = set(&[
+            (Fourcc::Argb8888, tiled),
+            (Fourcc::Xrgb8888, Modifier::Linear),
+        ]);
+        let scanout = set(&[(Fourcc::Xrgb8888, Modifier::Linear)]);
+        assert_eq!(
+            select_transfer_format(&render, Some(&scanout)),
+            (Fourcc::Xrgb8888, vec![Modifier::Linear])
+        );
+
+        // 2. Render GPU supports Linear even when scanout import lacks Linear.
+        assert_eq!(
+            select_transfer_format(&render, Some(&set(&[]))),
+            (Fourcc::Xrgb8888, vec![Modifier::Linear])
+        );
+
+        // 3. Render GPU without Linear support (e.g. NVIDIA) falls back to explicit render modifiers.
+        let nvidia_render = set(&[(Fourcc::Xrgb8888, tiled), (Fourcc::Xrgb8888, Modifier::Invalid)]);
+        assert_eq!(
+            select_transfer_format(&nvidia_render, Some(&scanout)),
+            (Fourcc::Xrgb8888, vec![tiled])
+        );
+
+        // 4. Render GPU advertising only implicit Invalid falls back to Invalid for that code.
+        let implicit_only = set(&[(Fourcc::Xrgb8888, Modifier::Invalid)]);
+        assert_eq!(
+            select_transfer_format(&implicit_only, Some(&scanout)),
+            (Fourcc::Xrgb8888, vec![Modifier::Invalid])
+        );
     }
 }

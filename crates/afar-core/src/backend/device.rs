@@ -59,12 +59,23 @@ pub struct DeviceRenderer {
     cross_gpu: Option<CrossGpuTarget>,
 }
 
+/// Allocation path for transfer buffers rendered on one GPU and consumed by
+/// another. Drivers without EGL-linear rendering support still allocate
+/// renderable buffers without explicit modifiers; the exported modifier must
+/// then come from GBM instead of being forced to `Invalid`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AllocatorKind {
+    Modifiers,
+    LegacyRenderable,
+}
+
 /// Every allocated GBM buffer keeps its device lease, including buffers that
 /// outlive the allocator or renderer during frame retirement.
 #[derive(Debug, Clone)]
 pub struct DeviceAllocator {
     allocator: GbmAllocator<DeviceFd>,
     device: DeviceFd,
+    kind: AllocatorKind,
 }
 
 impl DeviceRenderer {
@@ -101,13 +112,30 @@ impl DeviceRenderer {
                         GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
                     ),
                     device: scanout_device,
+                    kind: AllocatorKind::Modifiers,
+                };
+                let linear_renderable =
+                    [Fourcc::Argb8888, Fourcc::Xrgb8888]
+                        .into_iter()
+                        .any(|code| {
+                            renderer
+                                .egl_context()
+                                .display()
+                                .dmabuf_render_formats()
+                                .contains(&smithay::backend::allocator::Format {
+                                    code,
+                                    modifier: Modifier::Linear,
+                                })
+                        });
+                let kind = if linear_renderable {
+                    AllocatorKind::Modifiers
+                } else {
+                    AllocatorKind::LegacyRenderable
                 };
                 let transfer_allocator = DeviceAllocator {
-                    allocator: GbmAllocator::new(
-                        render_gbm,
-                        GbmBufferFlags::RENDERING | GbmBufferFlags::LINEAR,
-                    ),
+                    allocator: GbmAllocator::new(render_gbm, GbmBufferFlags::RENDERING),
                     device: render_fd,
+                    kind,
                 };
                 return Ok(Self {
                     renderer,
@@ -127,6 +155,7 @@ impl DeviceRenderer {
         let allocator = DeviceAllocator {
             allocator: GbmAllocator::new(gbm, GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT),
             device: scanout_device,
+            kind: AllocatorKind::Modifiers,
         };
         Ok(Self {
             renderer,
@@ -226,9 +255,21 @@ impl Allocator for DeviceAllocator {
         format: Fourcc,
         modifiers: &[Modifier],
     ) -> io::Result<GbmBuffer> {
-        self.allocator
-            .create_buffer(width, height, format, modifiers)
-            .map(|buffer| buffer.with_owner(self.device.clone()))
+        match self.kind {
+            AllocatorKind::Modifiers => self
+                .allocator
+                .create_buffer(width, height, format, modifiers)
+                .map(|buffer| buffer.with_owner(self.device.clone())),
+            AllocatorKind::LegacyRenderable => self
+                .allocator
+                .as_ref()
+                .create_buffer_object::<()>(width, height, format, GbmBufferFlags::RENDERING)
+                .map(|buffer| {
+                    // Keep the driver-selected modifier: EGL must import the
+                    // exported DMA-BUF with the same layout it rendered to.
+                    GbmBuffer::from_bo(buffer, false).with_owner(self.device.clone())
+                }),
+        }
     }
 }
 
@@ -276,4 +317,93 @@ fn explicit_sync_for_node(node: DrmNode) -> io::Result<crate::wayland::ExplicitS
     crate::wayland::ExplicitSyncCapabilities::from_device(DrmDeviceFd::new(DeviceFd::from(
         std::os::fd::OwnedFd::from(file),
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::backend::{
+        allocator::{Buffer as _, dmabuf::AsDmabuf},
+        renderer::{
+            Bind, Color32F, ExportMem, Frame, ImportDma, ImportMem, Renderer, TextureMapping,
+        },
+    };
+    use smithay::utils::{Rectangle, Size, Transform};
+
+    #[test]
+    #[ignore = "requires AFAR_SCANOUT_RENDER_NODE and AFAR_RENDER_NODE; runs headless cross-GPU allocation and EGL bind without DRM master"]
+    fn cross_gpu_transfer_buffer_allocates_and_binds_on_render_gpu() {
+        let scanout_path = std::env::var("AFAR_SCANOUT_RENDER_NODE")
+            .expect("AFAR_SCANOUT_RENDER_NODE must be set");
+        let render_path =
+            std::env::var("AFAR_RENDER_NODE").expect("AFAR_RENDER_NODE must be set");
+        let open = |path: &str| {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap_or_else(|err| panic!("failed to open {path}: {err}"));
+            DeviceFd::from(std::os::fd::OwnedFd::from(file))
+        };
+        let mut graphics =
+            DeviceRenderer::new_with_render_node(open(&scanout_path), Some(open(&render_path)))
+                .expect("cross-GPU DeviceRenderer initialization failed");
+        assert!(graphics.is_cross_gpu());
+
+        let render_formats = graphics
+            .renderer()
+            .egl_context()
+            .display()
+            .dmabuf_render_formats()
+            .clone();
+        let scanout_import = graphics.scanout_import_formats();
+        let (code, modifiers) =
+            super::super::gbm::select_transfer_format(&render_formats, scanout_import.as_ref());
+        let mut transfer_allocator = graphics.transfer_allocator().unwrap().clone();
+        let buffer = transfer_allocator
+            .create_buffer(64, 64, code, &modifiers)
+            .expect("cross-GPU transfer buffer allocation failed");
+        assert_eq!(buffer.size(), (64, 64).into());
+        let mut transfer_dmabuf = buffer.export().expect("transfer buffer DMA-BUF export failed");
+        assert_ne!(
+            transfer_dmabuf.format().modifier,
+            Modifier::Invalid,
+            "exported transfer DMA-BUF must retain a real driver modifier"
+        );
+
+        let (renderer, blitter) = graphics.render_and_blitter_mut().unwrap();
+        let mut target = renderer
+            .bind(&mut transfer_dmabuf)
+            .expect("render GPU failed to bind exported transfer DMA-BUF");
+        let mut frame = renderer
+            .render(&mut target, (64, 64).into(), Transform::Normal)
+            .expect("render GPU failed to start frame");
+        frame
+            .clear(
+                Color32F::new(0.25, 0.5, 0.75, 1.0),
+                &[Rectangle::from_size((64, 64).into())],
+            )
+            .expect("render GPU clear failed");
+        let sync = frame.finish().expect("render GPU frame finish failed");
+        drop(target);
+
+        // Verify scanout GPU can consume the frame via direct DMA-BUF import or CPU copy fallback.
+        if blitter.import_dmabuf(&transfer_dmabuf, None).is_err() {
+            let _ = sync.wait();
+            let bound = renderer
+                .bind(&mut transfer_dmabuf)
+                .expect("render GPU rebind for CPU fallback failed");
+            let mapping = renderer
+                .copy_framebuffer(
+                    &bound,
+                    Rectangle::from_size(Size::from((64, 64))),
+                    Fourcc::Abgr8888,
+                )
+                .expect("copy_framebuffer failed");
+            let pixels = renderer.map_texture(&mapping).expect("map_texture failed");
+            let _tex = blitter
+                .import_memory(pixels, mapping.format(), (64, 64).into(), false)
+                .expect("blitter import_memory failed");
+        }
+    }
 }
