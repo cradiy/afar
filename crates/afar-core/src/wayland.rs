@@ -73,6 +73,7 @@ mod focus_grab;
 mod foreign_toplevel;
 mod frame;
 mod gamma;
+mod global_shortcuts;
 mod idle;
 mod input_activity;
 mod input_method;
@@ -154,6 +155,9 @@ pub use dock_targets::{DockAppTarget, DockTargetError, DockWindowTarget};
 pub use drm_lease::{DrmLeaseConnectorInfo, PendingDrmLeaseRequest};
 pub(crate) use fifo::SceneFifo;
 pub use frame::FrameCallbacks;
+pub use global_shortcuts::{
+    WaylandGlobalShortcut, WaylandGlobalShortcutEvent, WaylandShortcutId,
+};
 pub use idle::SceneVisibility;
 pub use interaction::{KeyboardWindowOperation, WindowLayoutResize, WindowMove};
 pub use keyboard::{KeyboardAction, KeyboardPress};
@@ -436,6 +440,7 @@ impl WaylandServer {
             popup_order: HashMap::new(),
             popup_grab: None,
             focus_grabs: focus_grab::FocusGrabs::new(&display.handle()),
+            global_shortcuts: global_shortcuts::GlobalShortcuts::new(&display.handle()),
             keyboard_trigger: None,
             pointer_trigger: None,
             key_filter: keyboard::KeyFilter::default(),
@@ -821,6 +826,7 @@ struct State {
     popup_order: HashMap<ObjectId, Vec<PopupId>>,
     popup_grab: Option<popup::PopupGrab>,
     focus_grabs: focus_grab::FocusGrabs,
+    global_shortcuts: global_shortcuts::GlobalShortcuts,
     keyboard_trigger: Option<input_activity::Trigger>,
     pointer_trigger: Option<input_activity::Trigger>,
     key_filter: keyboard::KeyFilter,

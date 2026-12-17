@@ -1221,3 +1221,145 @@ fn inhibit_portal_suppresses_idle_releases_on_close_and_disconnect_and_monitors_
     worker.join().unwrap();
     drop(service);
 }
+
+#[derive(Default)]
+struct HyprShortcutGlobal {
+    manager: Option<
+        afar_protocols::hyprland_global_shortcuts::client::hyprland_global_shortcuts_manager_v1::HyprlandGlobalShortcutsManagerV1,
+    >,
+}
+type SharedHyprShortcutGlobal = std::sync::Arc<std::sync::Mutex<HyprShortcutGlobal>>;
+type HyprShortcutEvents = std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>;
+
+wayland_client::delegate_noop!(
+    super::Probe:
+    afar_protocols::hyprland_global_shortcuts::client::hyprland_global_shortcuts_manager_v1::HyprlandGlobalShortcutsManagerV1
+);
+
+impl wayland_client::Dispatch<wayland_client::protocol::wl_registry::WlRegistry, SharedHyprShortcutGlobal>
+    for super::Probe
+{
+    fn event(
+        _: &mut Self,
+        registry: &wayland_client::protocol::wl_registry::WlRegistry,
+        event: wayland_client::protocol::wl_registry::Event,
+        data: &SharedHyprShortcutGlobal,
+        _: &wayland_client::Connection,
+        queue: &wayland_client::QueueHandle<Self>,
+    ) {
+        if let wayland_client::protocol::wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+            && interface == "hyprland_global_shortcuts_manager_v1"
+        {
+            assert_eq!(version, 1);
+            data.lock().unwrap().manager = Some(registry.bind(name, 1, queue, ()));
+        }
+    }
+}
+
+impl
+    wayland_client::Dispatch<
+        afar_protocols::hyprland_global_shortcuts::client::hyprland_global_shortcut_v1::HyprlandGlobalShortcutV1,
+        HyprShortcutEvents,
+    > for super::Probe
+{
+    fn event(
+        _: &mut Self,
+        _: &afar_protocols::hyprland_global_shortcuts::client::hyprland_global_shortcut_v1::HyprlandGlobalShortcutV1,
+        event: afar_protocols::hyprland_global_shortcuts::client::hyprland_global_shortcut_v1::Event,
+        log: &HyprShortcutEvents,
+        _: &wayland_client::Connection,
+        _: &wayland_client::QueueHandle<Self>,
+    ) {
+        use afar_protocols::hyprland_global_shortcuts::client::hyprland_global_shortcut_v1::Event;
+        match event {
+            Event::Pressed { .. } => log.lock().unwrap().push("pressed"),
+            Event::Released { .. } => log.lock().unwrap().push("released"),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn hyprland_global_shortcuts_binds_triggers_and_kdl_actions_with_paired_press_release() {
+    let mut server = WaylandServer::new().unwrap();
+    let cfg = Settings::parse(
+        std::path::Path::new("hypr-shortcuts.kdl"),
+        r#"
+bindings {
+    bind "Super+Alt+Y" { shortcut.trigger app-id="org.example.Pot" id="ocr"; }
+}
+"#,
+    )
+    .unwrap();
+    let mut policy = DesktopPolicy::new(&mut server, cfg).unwrap();
+    output(&mut server, (800, 600), 1.);
+
+    let mut client = Client::new(&mut server);
+    let global = SharedHyprShortcutGlobal::default();
+    let _registry = client
+        .connection
+        .display()
+        .get_registry(&client.queue.handle(), global.clone());
+    client.sync(&mut server);
+    let mgr = global.lock().unwrap().manager.clone().unwrap();
+
+    // 1. Automatic trigger_description binding (XDG syntax CTRL+ALT+T -> Ctrl+Alt+T).
+    let auto_log = HyprShortcutEvents::default();
+    let auto_sc = mgr.register_shortcut(
+        "translate".into(),
+        "org.example.Pot".into(),
+        "Translate selection".into(),
+        "CTRL+ALT+T".into(),
+        &client.queue.handle(),
+        auto_log.clone(),
+    );
+    // 2. Explicit KDL shortcut.trigger binding with empty trigger_description.
+    let kdl_log = HyprShortcutEvents::default();
+    let kdl_sc = mgr.register_shortcut(
+        "ocr".into(),
+        "org.example.Pot".into(),
+        "OCR region".into(),
+        "".into(),
+        &client.queue.handle(),
+        kdl_log.clone(),
+    );
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+
+    // Press and release Ctrl+Alt+T (evdev 29=LCtrl, 56=LAlt, 20=T).
+    key(&mut server, &mut policy, 29, KeyState::Pressed);
+    key(&mut server, &mut policy, 56, KeyState::Pressed);
+    key(&mut server, &mut policy, 20, KeyState::Pressed);
+    client.sync(&mut server);
+    assert_eq!(*auto_log.lock().unwrap(), ["pressed"]);
+
+    key(&mut server, &mut policy, 20, KeyState::Released);
+    key(&mut server, &mut policy, 56, KeyState::Released);
+    key(&mut server, &mut policy, 29, KeyState::Released);
+    client.sync(&mut server);
+    assert_eq!(*auto_log.lock().unwrap(), ["pressed", "released"]);
+
+    // Press and release Super+Alt+Y (evdev 125=LSuper, 56=LAlt, 21=Y).
+    key(&mut server, &mut policy, 125, KeyState::Pressed);
+    key(&mut server, &mut policy, 56, KeyState::Pressed);
+    key(&mut server, &mut policy, 21, KeyState::Pressed);
+    client.sync(&mut server);
+    assert_eq!(*kdl_log.lock().unwrap(), ["pressed"]);
+
+    key(&mut server, &mut policy, 21, KeyState::Released);
+    key(&mut server, &mut policy, 56, KeyState::Released);
+    key(&mut server, &mut policy, 125, KeyState::Released);
+    client.sync(&mut server);
+    assert_eq!(*kdl_log.lock().unwrap(), ["pressed", "released"]);
+
+    // Destroying shortcuts frees their bindings cleanly.
+    auto_sc.destroy();
+    kdl_sc.destroy();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    assert!(policy.runtime_shortcuts().borrow().is_empty());
+}

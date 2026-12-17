@@ -625,6 +625,10 @@ impl DesktopPolicy {
     }
 
     pub fn reconcile_windows(&mut self, server: &mut WaylandServer, active: bool) {
+        self.shortcuts
+            .globals
+            .borrow_mut()
+            .sync_wayland(server, &self.settings.borrow());
         self.configure_pending_windows(server);
         self.sync_portal_session_lock(server.session_locked());
         self.switching.reconcile(server, &self.shortcuts);
@@ -1337,6 +1341,10 @@ impl DesktopPolicy {
         changed |= self.dispatch_gestures(server);
         changed |= self.update_layout_resize(server);
         changed |= self.apply_configuration(server)?;
+        self.shortcuts
+            .globals
+            .borrow_mut()
+            .sync_wayland(server, &self.settings.borrow());
         let focus_before = server.keyboard_focus().cloned();
         let output_before = server.output_identity();
         let overlay_before = self.switching.is_active() || self.overview.is_active();
@@ -1557,6 +1565,18 @@ impl DesktopPolicy {
                     }
                     continue;
                 }
+                commands::Invocation::TriggerGlobalShortcut {
+                    app_id,
+                    id,
+                    modifiers,
+                    key,
+                } => {
+                    self.shortcuts
+                        .globals
+                        .borrow_mut()
+                        .activate_wayland_trigger(&app_id, &id, modifiers, key, server);
+                    continue;
+                }
                 commands::Invocation::DetachAgentView => {
                     changed |= server
                         .set_agent_view(None, afar_core::wayland::AgentViewMode::Detached, false)
@@ -1738,6 +1758,10 @@ impl DesktopPolicy {
                 }
             }
         }
+        self.shortcuts
+            .globals
+            .borrow_mut()
+            .sync_wayland(server, &self.settings.borrow());
         changed |= self.update_layout_resize(server);
         changed |= self.switching.refresh(server, &self.shortcuts);
         changed |= self.overview.refresh(server, &self.shortcuts);

@@ -8,10 +8,12 @@ use std::{
 };
 
 use afar_control::{Failure, Publisher, Reply, Request, Responder, json};
-use afar_core::wayland::WaylandServer;
+use afar_core::wayland::{
+    WaylandGlobalShortcut, WaylandGlobalShortcutEvent, WaylandServer, WaylandShortcutId,
+};
 use smithay::input::keyboard::Keycode;
 
-use crate::config::{Chord, EffectivePortalAppearance, Settings};
+use crate::config::{Action, Chord, EffectivePortalAppearance, Modifiers, Settings};
 
 pub(crate) const BINDING_LIMIT: usize = 256;
 const OWNER_LIMIT: usize = 64;
@@ -20,6 +22,7 @@ const OWNER_LIMIT: usize = 64;
 pub(crate) enum Owner {
     Ipc(u64),
     Portal(u64),
+    Wayland(WaylandShortcutId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -30,6 +33,11 @@ struct Binding {
     name: Arc<str>,
     chord: Chord,
     active: Option<Keycode>,
+}
+
+struct ActiveConfiguredTrigger {
+    key: Keycode,
+    modifiers: Modifiers,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +52,7 @@ pub(crate) struct Notice {
     pub id: Arc<str>,
     pub kind: Kind,
     pub timestamp: u64,
+    pub timestamp_nanos: u64,
 }
 
 pub(crate) struct PortalAppearanceChannel {
@@ -67,6 +76,8 @@ impl PortalSessionLockChannel {
 pub(crate) struct Registry {
     entries: BTreeMap<BindingId, Binding>,
     chords: BTreeMap<Chord, BindingId>,
+    wayland_shortcuts: BTreeMap<WaylandShortcutId, WaylandGlobalShortcut>,
+    wayland_configured_active: BTreeMap<WaylandShortcutId, ActiveConfiguredTrigger>,
     next_id: u64,
     epoch: Instant,
     notices: Vec<Notice>,
@@ -80,6 +91,8 @@ impl Default for Registry {
         Self {
             entries: BTreeMap::new(),
             chords: BTreeMap::new(),
+            wayland_shortcuts: BTreeMap::new(),
+            wayland_configured_active: BTreeMap::new(),
             next_id: 0,
             epoch: Instant::now(),
             notices: Vec::new(),
@@ -169,12 +182,105 @@ impl Registry {
 
     fn notify(&mut self, id: BindingId, kind: Kind) {
         let binding = &self.entries[&id];
+        let elapsed = self.epoch.elapsed();
         self.notices.push(Notice {
             owner: binding.owner,
             id: binding.name.clone(),
             kind,
-            timestamp: self.epoch.elapsed().as_millis() as u64,
+            timestamp: elapsed.as_millis() as u64,
+            timestamp_nanos: elapsed.as_nanos() as u64,
         });
+    }
+
+    pub fn activate_wayland_trigger(
+        &mut self,
+        app_id: &str,
+        id: &str,
+        modifiers: Modifiers,
+        key: Keycode,
+        server: &WaylandServer,
+    ) {
+        if !server.input_active()
+            || server.session_locked()
+            || server.keyboard_shortcuts_inhibited()
+        {
+            return;
+        }
+        let Some((&handle, shortcut)) = self
+            .wayland_shortcuts
+            .iter()
+            .find(|(_, item)| &*item.app_id == app_id && &*item.id == id)
+        else {
+            return;
+        };
+        if self
+            .wayland_configured_active
+            .insert(handle, ActiveConfiguredTrigger { key, modifiers })
+            .is_none()
+        {
+            let elapsed = self.epoch.elapsed();
+            self.notices.push(Notice {
+                owner: Owner::Wayland(handle),
+                id: shortcut.id.clone(),
+                kind: Kind::Activated,
+                timestamp: elapsed.as_millis() as u64,
+                timestamp_nanos: elapsed.as_nanos() as u64,
+            });
+        }
+    }
+
+    pub fn sync_wayland(&mut self, server: &mut WaylandServer, settings: &Settings) {
+        for event in server.drain_global_shortcut_events() {
+            match event {
+                WaylandGlobalShortcutEvent::Registered(shortcut) => {
+                    let handle = shortcut.handle;
+                    let explicit = settings.bindings.values().any(|binding| {
+                        matches!(
+                            &binding.action,
+                            Action::TriggerGlobalShortcut { app_id, id }
+                                if **app_id == *shortcut.app_id && **id == *shortcut.id
+                        )
+                    });
+                    if !explicit
+                        && let Ok(chord) = parse_wayland_trigger(&shortcut.trigger_description)
+                    {
+                        let _ = self.register(
+                            Owner::Wayland(handle),
+                            &shortcut.id,
+                            chord,
+                            settings,
+                        );
+                    }
+                    self.wayland_shortcuts.insert(handle, shortcut);
+                }
+                WaylandGlobalShortcutEvent::Unregistered(handle) => {
+                    self.wayland_shortcuts.remove(&handle);
+                    self.wayland_configured_active.remove(&handle);
+                    self.remove_owner(Owner::Wayland(handle));
+                }
+            }
+        }
+        self.refresh(server, settings);
+        self.dispatch_wayland_notices(server);
+    }
+
+    pub fn dispatch_wayland_notices(&mut self, server: &WaylandServer) {
+        let mut remaining = Vec::new();
+        for notice in self.notices.drain(..) {
+            match notice.owner {
+                Owner::Wayland(handle) => match notice.kind {
+                    Kind::Activated => {
+                        server.send_global_shortcut_pressed(handle, notice.timestamp_nanos);
+                    }
+                    Kind::Deactivated => {
+                        server.send_global_shortcut_released(handle, notice.timestamp_nanos);
+                    }
+                    Kind::Revoked => {}
+                },
+                _ => remaining.push(notice),
+            }
+        }
+        self.notices = remaining;
     }
 
     pub fn activate(&mut self, id: BindingId, key: Keycode, server: &WaylandServer) {
@@ -217,6 +323,31 @@ impl Registry {
         for id in revoked {
             self.notify(id, Kind::Revoked);
             self.remove(id);
+        }
+        let mut released_configured = Vec::new();
+        for (&handle, active) in &self.wayland_configured_active {
+            if !server.keyboard_shortcut_key_held(active.key)
+                || !active.modifiers.matches(&modifiers)
+                || server.keyboard_shortcuts_inhibited()
+                || server.session_locked()
+                || !self.wayland_shortcuts.contains_key(&handle)
+            {
+                released_configured.push(handle);
+            }
+        }
+        for handle in released_configured {
+            self.wayland_configured_active.remove(&handle);
+            let elapsed = self.epoch.elapsed();
+            self.notices.push(Notice {
+                owner: Owner::Wayland(handle),
+                id: self
+                    .wayland_shortcuts
+                    .get(&handle)
+                    .map_or_else(|| Arc::from(""), |shortcut| shortcut.id.clone()),
+                kind: Kind::Deactivated,
+                timestamp: elapsed.as_millis() as u64,
+                timestamp_nanos: elapsed.as_nanos() as u64,
+            });
         }
     }
 
@@ -335,8 +466,10 @@ impl Registry {
             self.remove_owner(owner);
         }
         self.refresh(server, settings);
+        self.dispatch_wayland_notices(server);
         for notice in self.notices.drain(..) {
             match notice.owner {
+                Owner::Wayland(_) => unreachable!("wayland notices already dispatched"),
                 Owner::Ipc(connection) => {
                     let event = match notice.kind {
                         Kind::Activated => "shortcut.activated",
@@ -381,4 +514,28 @@ impl Registry {
         }
         Ok(())
     }
+}
+
+fn parse_wayland_trigger(trigger: &str) -> Result<Chord, String> {
+    let trimmed = trigger.trim();
+    if trimmed.is_empty() {
+        return Err("Empty shortcut trigger".into());
+    }
+    if let Ok(chord) = Chord::parse(trimmed) {
+        return Ok(chord);
+    }
+    let mut parts: Vec<_> = trimmed.split('+').map(str::trim).collect();
+    let key = parts.pop().filter(|part| !part.is_empty()).ok_or("Missing shortcut key")?;
+    let mut names = Vec::with_capacity(parts.len() + 1);
+    for modifier in parts {
+        names.push(match modifier.to_ascii_uppercase().as_str() {
+            "CTRL" | "CONTROL" => "Ctrl",
+            "ALT" => "Alt",
+            "SHIFT" => "Shift",
+            "LOGO" | "SUPER" | "META" => "Super",
+            _ => return Err("Unsupported shortcut modifier".into()),
+        });
+    }
+    names.push(key);
+    Chord::parse(&names.join("+"))
 }

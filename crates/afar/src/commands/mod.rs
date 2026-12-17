@@ -195,6 +195,12 @@ pub(super) enum Invocation {
         target: WindowId,
         name: std::sync::Arc<str>,
     },
+    TriggerGlobalShortcut {
+        app_id: std::sync::Arc<str>,
+        id: std::sync::Arc<str>,
+        modifiers: Modifiers,
+        key: Keycode,
+    },
     DetachAgentView,
     ToggleOverview,
     ScreenshotRegion,
@@ -640,6 +646,12 @@ impl Shortcuts {
                         name: name.clone(),
                     }
                 }
+                Action::TriggerGlobalShortcut { app_id, id } => Invocation::TriggerGlobalShortcut {
+                    app_id: app_id.clone(),
+                    id: id.clone(),
+                    modifiers: chord.modifiers,
+                    key: symbol.raw_code(),
+                },
                 Action::ToggleOverview => Invocation::ToggleOverview,
                 Action::ScreenshotRegion => Invocation::ScreenshotRegion,
                 Action::ScreenshotScreen => Invocation::ScreenshotScreen,

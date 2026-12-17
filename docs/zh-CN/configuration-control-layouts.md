@@ -44,7 +44,7 @@
 - **全局单例节**：
   - `animations`：`enabled`（`bool`）、`speed`（`f64`）、`dock`（`"genie"` | `"scale"` | `"card"` | `"suck"` | `"fold"` | `"vortex"`，默认 `"genie"`，应用从 Dock 启动、最小化及恢复共用，自动适配底部/顶部/左侧/右侧停靠栏方向）。
   - `appearance`：`corner-radius`、`focus-ring`（`width`、`color`）、`shadow`（`enabled`、`radius`、`unfocused-radius`、`spread`、`offset-x`、`offset-y`、`color`、`unfocused-color`、`floating-only`）、`titlebar`（`enabled`、`height`、`theme`、`buttons-side`、`buttons`、`button-style`、`title-align`、`show-icon`）。
-  - `bindings`：`bind "<CHORD>" [allow-when-locked=#true] { <action> ...; }` 与 `unbind "<CHORD>"`。`allow-when-locked=#true` 仅允许配合 `app.spawn` 使用；`bindings` 亦支持未锁屏时触发正常退出的 `session.quit`。
+  - `bindings`：`bind "<CHORD>" [allow-when-locked=#true] { <action> ...; }` 与 `unbind "<CHORD>"`。`allow-when-locked=#true` 仅允许配合 `app.spawn` 使用；`bindings` 亦支持未锁屏时触发正常退出的 `session.quit`，以及用于触发 `hyprland_global_shortcuts_v1` 客户端全局快捷键的 `shortcut.trigger app-id="<APP_ID>" id="<ID>"`。
   - `keyboard`：`xkb`、`repeat-delay`、`repeat-rate`、`operation`（`step`、`fine-step`、`fast-step`）。
   - `cursor`：`theme`（Xcursor 主题名；次级光标图标缺失时自动回退到默认指针光标）、`size`（`8..=256` 整数）、`hide-when-typing`（`bool`，按下非修饰键后隐藏指针直到指针活动恢复）。
   - `input`：libinput 输入设备与触控板配置块（`mouse`、`touchpad` 与 `device "<NAME>"` 子节均支持 `accel-speed`、`accel-profile`、`natural-scroll`、`left-handed`、`middle-emulation`、`scroll-factor`（`0.05..=20.0`）；`touchpad` 与具名 `device` 额外支持 `tap`、`tap-drag`、`disable-while-typing` 与 `click-method`（`"button-areas"` 或 `"clickfinger"`））。

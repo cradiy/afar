@@ -131,7 +131,8 @@ client connection:
   `zwp_input_method_v2`, `zwp_virtual_keyboard_v1`, `zwlr_virtual_pointer_v1`,
   `zwp_pointer_constraints_v1`, `zwp_relative_pointer_v1`, `wp_pointer_warp_v1`,
   `zwp_pointer_gestures_v1`, `zwp_tablet_v2`, `zwp_keyboard_shortcuts_inhibit_v1`,
-  `zwp_input_timestamps_v1`, `hyprland_focus_grab_v1`.
+  `zwp_input_timestamps_v1`, `hyprland_focus_grab_v1`,
+  `hyprland_global_shortcuts_v1`.
 - **Session, idle, effects & presentation**: `ext_session_lock_v1`,
   `ext_idle_notify_v1`, `kde_idle`, `wp_security_context_v1`,
   `ext_background_effect_manager_v1`, `wp_color_representation_v1`

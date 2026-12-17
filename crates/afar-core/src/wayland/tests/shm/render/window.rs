@@ -24,6 +24,7 @@ mod export_dmabuf;
 mod fifo;
 mod focus_grab;
 mod foreign_toplevel;
+mod global_shortcuts;
 mod idle_inhibit;
 mod input_activity;
 mod input_coordinates;

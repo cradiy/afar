@@ -62,6 +62,10 @@ pub(crate) enum Action {
     WindowMoveToOutput(OutputTarget),
     ToggleScratchpad(std::sync::Arc<str>),
     WindowToggleScratchpad(std::sync::Arc<str>),
+    TriggerGlobalShortcut {
+        app_id: std::sync::Arc<str>,
+        id: std::sync::Arc<str>,
+    },
     ToggleOverview,
     ScreenshotRegion,
     ScreenshotScreen,
@@ -2084,6 +2088,27 @@ impl Reader<'_> {
                     Action::ToggleScratchpad(name)
                 } else {
                     Action::WindowToggleScratchpad(name)
+                })
+            }
+            "shortcut.trigger" => {
+                self.shape(node, 0, &["app-id", "id"], false)?;
+                let app_id = node
+                    .get("app-id")
+                    .and_then(KdlValue::as_string)
+                    .filter(|text| !text.is_empty() && !text.contains('\0'))
+                    .ok_or_else(|| {
+                        self.error(node, "shortcut.trigger requires nonempty app-id without NUL")
+                    })?;
+                let id = node
+                    .get("id")
+                    .and_then(KdlValue::as_string)
+                    .filter(|text| !text.is_empty() && !text.contains('\0'))
+                    .ok_or_else(|| {
+                        self.error(node, "shortcut.trigger requires nonempty id without NUL")
+                    })?;
+                Ok(Action::TriggerGlobalShortcut {
+                    app_id: std::sync::Arc::from(app_id),
+                    id: std::sync::Arc::from(id),
                 })
             }
             "window.set_mode" => {

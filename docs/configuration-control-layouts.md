@@ -142,7 +142,8 @@ validator accepts these top-level sections:
     center a floating normal window inside its output work area, and
     `focus.output direction="left"|"right"|"up"|"down" | name="<OUTPUT>"` /
     `window.move_to_output direction="..." | name="<OUTPUT>"` for multi-output
-    navigation.
+    navigation, and `shortcut.trigger app-id="<APP_ID>" id="<ID>"` to bind a
+    chord to a `hyprland_global_shortcuts_v1` client shortcut.
   - `keyboard`: `xkb`, `repeat-delay`, `repeat-rate`, `operation` (`step`,
     `fine-step`, `fast-step`).
   - `cursor`: `theme` (Xcursor theme name; secondary cursor shapes fall back to
