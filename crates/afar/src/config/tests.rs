@@ -777,6 +777,9 @@ window-rules {
         "window-rules { rule app-id=\"a\" { block-out-from #true; } }",
         "window-rules { rule app-id=\"a\" { sticky #true; open-floating #false; } }",
         "window-rules { rule app-id=\"a\" { sticky #true; column-width 0.5; } }",
+        "window-rules { rule app-id=\"a\" { open-at-cursor #true; open-floating #false; } }",
+        "window-rules { rule app-id=\"a\" { open-at-cursor #true; column-width 0.5; } }",
+        "window-rules { rule app-id=\"a\" { open-at-cursor \"yes\"; } }",
         "window-rules { rule app-id=\"a\" { scratchpad \"\"; } }",
         "window-rules { rule app-id=\"a\" { scratchpad #true; open-on-space 2; } }",
         "window-rules { rule app-id=\"a\" { scratchpad \"notes\"; sticky #true; } }",
@@ -804,6 +807,10 @@ window-rules {
     rule app-id="org.example.QuickTerm" {
         scratchpad #true
     }
+    rule app-id="org.example.Translator" {
+        open-at-cursor #true
+        floating-size width=360 height=220
+    }
 }
 bindings {
     bind "Super+Alt+S" { window.set_sticky #true; }
@@ -826,6 +833,11 @@ bindings {
         .matching_window_rule(Some("org.example.QuickTerm"), None)
         .unwrap();
     assert_eq!(term.scratchpad.as_ref().and_then(Option::as_deref), Some("default"));
+    let translator = special
+        .matching_window_rule(Some("org.example.Translator"), None)
+        .unwrap();
+    assert_eq!(translator.open_at_cursor, Some(true));
+    assert_eq!(translator.floating_size, Some((360, 220).into()));
     assert_eq!(
         special.bindings.get(&Chord::parse("Super+Alt+N").unwrap()).map(|b| &b.action),
         Some(&Action::ToggleScratchpad(std::sync::Arc::from("notes")))

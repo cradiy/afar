@@ -169,7 +169,8 @@ validator accepts these top-level sections:
     `gap`).
   - `window-rules`: `rule` matching by `app-id="<GLOB>"` and/or `title="<GLOB>"`
     (supporting `*` wildcards; multiple matching rules merge in declaration
-    order), with settings `open-floating`, `tabbed`, `titlebar`,
+    order), with settings `open-floating`, `open-at-cursor`, `tabbed`,
+    `titlebar`,
     `block-out-from` (`"none"` | `"screencast"` | `"screen-capture"`),
     `focus-on-open`, `always-on-top`, `sticky`, `scratchpad` (`#true` |
     `#false` | `"<name>"`), `open-maximized`, `open-fullscreen`,
@@ -179,8 +180,11 @@ validator accepts these top-level sections:
     (`"#RRGGBB"` / `"#RRGGBBAA"`, live-reloaded per-window focus ring color
     override), `column-width`, and `floating-size`.
     `open-maximized #true` and `open-fullscreen #true` cannot be combined on the
-    same rule; `sticky #true` and `scratchpad` imply floating placement and
-    cannot be combined with `open-floating #false` or `column-width`.
+    same rule; `sticky #true`, `open-at-cursor #true`, and `scratchpad` imply
+    floating placement and cannot be combined with `open-floating #false` or
+    `column-width`. `open-at-cursor #true` opens floating windows anchored near
+    the current cursor on the cursor's output with edge flipping and work-area
+    clamping without exposing global cursor coordinates to clients.
 
 ```kdl
 bindings {

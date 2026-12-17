@@ -240,6 +240,7 @@ pub(crate) struct WindowRuleEntry {
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct WindowRule {
     pub open_floating: Option<bool>,
+    pub open_at_cursor: Option<bool>,
     pub tabbed: Option<bool>,
     pub titlebar: Option<bool>,
     pub block_out_from: Option<BlockOutFrom>,
@@ -260,6 +261,7 @@ pub(crate) struct WindowRule {
 impl WindowRule {
     pub(crate) fn has_initial_effect(&self) -> bool {
         self.open_floating.is_some()
+            || self.open_at_cursor.is_some()
             || self.column_width.is_some()
             || self.focus_on_open.is_some()
             || self.always_on_top.is_some()
@@ -275,6 +277,9 @@ impl WindowRule {
     fn merge(&mut self, later: Self) {
         if later.open_floating.is_some() {
             self.open_floating = later.open_floating;
+        }
+        if later.open_at_cursor.is_some() {
+            self.open_at_cursor = later.open_at_cursor;
         }
         if later.tabbed.is_some() {
             self.tabbed = later.tabbed;
@@ -721,6 +726,9 @@ impl Settings {
                                 "open-floating" => {
                                     value.open_floating = Some(reader.boolean(parameter)?)
                                 }
+                                "open-at-cursor" => {
+                                    value.open_at_cursor = Some(reader.boolean(parameter)?)
+                                }
                                 "tabbed" => value.tabbed = Some(reader.boolean(parameter)?),
                                 "titlebar" => value.titlebar = Some(reader.boolean(parameter)?),
                                 "block-out-from" => {
@@ -848,6 +856,14 @@ impl Settings {
                             return reader.fail(
                                 rule,
                                 "sticky true requires floating placement and cannot be combined with open-floating false or column-width",
+                            );
+                        }
+                        if value.open_at_cursor == Some(true)
+                            && (value.open_floating == Some(false) || value.column_width.is_some())
+                        {
+                            return reader.fail(
+                                rule,
+                                "open-at-cursor true requires floating placement and cannot be combined with open-floating false or column-width",
                             );
                         }
                         let has_scratchpad = value.scratchpad.as_ref().is_some_and(Option::is_some);

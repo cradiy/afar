@@ -899,3 +899,130 @@ bindings {
         "moved window must receive placement inside DP-2 bounds"
     );
 }
+
+#[test]
+fn open_at_cursor_anchors_near_cursor_flips_at_edges_and_follows_cursor_output() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut policy = DesktopPolicy::new(
+        &mut server,
+        settings(
+            r#"
+window-rules {
+    rule app-id="org.example.Popup" {
+        open-at-cursor #true
+        floating-size width=300 height=200
+    }
+    rule app-id="org.example.PinnedLeft" {
+        open-at-cursor #true
+        open-on-output "afar-nested-0"
+        floating-size width=300 height=200
+    }
+}
+"#,
+        ),
+    )
+    .unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let left_output = server.output_identity().unwrap();
+    assert!(server.publish_output(
+        OutputDescription {
+            name: "DP-2".into(),
+            ..OutputDescription::nested()
+        },
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            size: (1000, 600).into(),
+            location: (1000, 0).into(),
+            scale: 1.,
+            refresh_millihertz: 60_000,
+        },
+    ));
+    server.select_output(&left_output);
+    let mut client = Client::new(&mut server);
+
+    // Without a cursor position, falls back cleanly to centered floating placement.
+    let centered = client.window_with(&mut server, (300, 200), |top| {
+        top.set_app_id("org.example.Popup".into());
+    });
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &mut policy, &[&centered]);
+    assert!(server.window(&centered.id).unwrap().has_floating_override());
+    assert_eq!(
+        server.window(&centered.id).unwrap().location(),
+        Some((350, 200).into())
+    );
+
+    // Normal cursor position anchors bottom-right of cursor (+12, +12).
+    server.pointer_motion((200., 150.).into(), InputTime::from_millis(1));
+    let near = client.window_with(&mut server, (300, 200), |top| {
+        top.set_app_id("org.example.Popup".into());
+    });
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &mut policy, &[&centered, &near]);
+    assert_eq!(
+        server.window(&near.id).unwrap().location(),
+        Some((212, 162).into())
+    );
+
+    // Near bottom-right edge of the output, flips to top-left of cursor without clipping.
+    server.pointer_motion((900., 500.).into(), InputTime::from_millis(2));
+    let flipped = client.window_with(&mut server, (300, 200), |top| {
+        top.set_app_id("org.example.Popup".into());
+    });
+    policy.reconcile_windows(&mut server, true);
+    settle(
+        &mut client,
+        &mut server,
+        &mut policy,
+        &[&centered, &near, &flipped],
+    );
+    assert_eq!(
+        server.window(&flipped.id).unwrap().location(),
+        Some((588, 288).into())
+    );
+
+    // Cursor on secondary output DP-2 places popup on DP-2 anchored near cursor even while left_output is focused.
+    server.pointer_motion((1200., 100.).into(), InputTime::from_millis(3));
+    let on_second = client.window_with(&mut server, (300, 200), |top| {
+        top.set_app_id("org.example.Popup".into());
+    });
+    policy.reconcile_windows(&mut server, true);
+    settle(
+        &mut client,
+        &mut server,
+        &mut policy,
+        &[&centered, &near, &flipped, &on_second],
+    );
+    assert_eq!(
+        server.window(&on_second.id).unwrap().output_name().as_deref(),
+        Some("DP-2")
+    );
+    assert_eq!(
+        server.window(&on_second.id).unwrap().location(),
+        Some((1212, 112).into())
+    );
+
+    // Explicit open-on-output pointing at another monitor falls back to centered on that monitor.
+    let pinned_left = client.window_with(&mut server, (300, 200), |top| {
+        top.set_app_id("org.example.PinnedLeft".into());
+    });
+    policy.reconcile_windows(&mut server, true);
+    settle(
+        &mut client,
+        &mut server,
+        &mut policy,
+        &[&centered, &near, &flipped, &on_second, &pinned_left],
+    );
+    assert_eq!(
+        server
+            .window(&pinned_left.id)
+            .unwrap()
+            .output_name()
+            .as_deref(),
+        Some("afar-nested-0")
+    );
+    assert_eq!(
+        server.window(&pinned_left.id).unwrap().location(),
+        Some((350, 200).into())
+    );
+}

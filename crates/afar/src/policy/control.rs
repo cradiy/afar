@@ -484,7 +484,7 @@ impl DesktopPolicy {
             let configured = settings
                 .matching_window_rule(window.app_id().as_deref(), window.title().as_deref())
                 .and_then(|rule| rule.floating_size);
-            Some(floating_geometry(window, area, configured))
+            Some(floating_geometry(window, area, configured, None))
         } else {
             None
         };
@@ -649,10 +649,43 @@ impl DesktopPolicy {
     }
 }
 
+const CURSOR_PLACEMENT_OFFSET: i64 = 12;
+
+fn cursor_anchored_location(
+    area: Rectangle<i32, Logical>,
+    size: Size<i32, Logical>,
+    cursor: Point<f64, Logical>,
+) -> Point<i64, Logical> {
+    let axis = |coord: i64, extent: i32, area_min: i32, area_extent: i32| {
+        let extent = i64::from(extent);
+        let min = i64::from(area_min);
+        let max = min + i64::from(area_extent);
+        let after = coord + CURSOR_PLACEMENT_OFFSET;
+        if after >= min && after + extent <= max {
+            return after;
+        }
+        let before = coord - CURSOR_PLACEMENT_OFFSET - extent;
+        if before >= min && before + extent <= max {
+            return before;
+        }
+        if (max - coord) >= (coord - min) {
+            after
+        } else {
+            before
+        }
+    };
+    (
+        axis(cursor.x.round() as i64, size.w, area.loc.x, area.size.w),
+        axis(cursor.y.round() as i64, size.h, area.loc.y, area.size.h),
+    )
+        .into()
+}
+
 pub(super) fn floating_geometry(
     window: &Window,
     area: Rectangle<i32, Logical>,
     configured: Option<Size<i32, Logical>>,
+    cursor_anchor: Option<Point<f64, Logical>>,
 ) -> Rectangle<i32, Logical> {
     let natural = window.floating_natural_size().or_else(|| {
         window
@@ -672,19 +705,19 @@ pub(super) fn floating_geometry(
     let size = window
         .size_constraints()
         .constrain((size.w.min(area.size.w), size.h.min(area.size.h)).into());
-    let location = window
-        .floating_restore_location()
-        .or_else(|| window.x11_requested_location())
-        .map_or_else(
-            || {
-                (
-                    i64::from(area.loc.x) + (i64::from(area.size.w) - i64::from(size.w)) / 2,
-                    i64::from(area.loc.y) + (i64::from(area.size.h) - i64::from(size.h)) / 2,
-                )
-                    .into()
-            },
-            |location| (i64::from(location.x), i64::from(location.y)).into(),
-        );
+    let location = if let Some(restore) = window.floating_restore_location() {
+        (i64::from(restore.x), i64::from(restore.y)).into()
+    } else if let Some(cursor) = cursor_anchor {
+        cursor_anchored_location(area, size, cursor)
+    } else if let Some(requested) = window.x11_requested_location() {
+        (i64::from(requested.x), i64::from(requested.y)).into()
+    } else {
+        (
+            i64::from(area.loc.x) + (i64::from(area.size.w) - i64::from(size.w)) / 2,
+            i64::from(area.loc.y) + (i64::from(area.size.h) - i64::from(size.h)) / 2,
+        )
+            .into()
+    };
     Rectangle::new(reachable_position(area, size, location), size)
 }
 

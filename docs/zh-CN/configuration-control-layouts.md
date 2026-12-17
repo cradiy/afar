@@ -52,7 +52,7 @@
   - `switcher`：`wrap`。
   - `gestures`：`enabled`、`fingers`、`threshold`、`natural`。
   - `layout`：`default`（`"scrolling"` | `"master-stack"` | `"floating"`）、`padding`（`top`、`right`、`bottom`、`left`）、`scrolling`（`column-width`、`width-presets`、`gap`）、`master-stack`（`master-ratio`、`gap`）。
-  - `window-rules`：`rule` 支持按 `app-id="<GLOB>"` 与/或 `title="<GLOB>"` 匹配（支持 `*` 通配符；多条命中规则按声明顺序叠加合并），可配置 `open-floating`、`tabbed`、`titlebar`、`focus-on-open`、`always-on-top`、`open-maximized`、`open-fullscreen`、`open-on-space`（`1..=9`，除非同时显式设置 `focus-on-open #true`，否则保持当前空间激活）、`column-width` 与 `floating-size`。单条规则中 `open-maximized #true` 与 `open-fullscreen #true` 不能同时启用。
+  - `window-rules`：`rule` 支持按 `app-id="<GLOB>"` 与/或 `title="<GLOB>"` 匹配（支持 `*` 通配符；多条命中规则按声明顺序叠加合并），可配置 `open-floating`、`open-at-cursor`（按当前鼠标位置及其所在输出就近弹出浮动窗口，自动在屏幕边缘翻转并钳制到工作区，不向客户端暴露全局坐标）、`tabbed`、`titlebar`、`focus-on-open`、`always-on-top`、`sticky`、`scratchpad`、`open-maximized`、`open-fullscreen`、`open-on-space`（`1..=9`，除非同时显式设置 `focus-on-open #true`，否则保持当前空间激活）、`open-on-output`、`opacity`、`focus-color`、`column-width` 与 `floating-size`。单条规则中 `open-maximized #true` 与 `open-fullscreen #true` 不能同时启用；`sticky #true`、`open-at-cursor #true` 与 `scratchpad` 均隐含浮动放置，不可与 `open-floating #false` 或 `column-width` 组合。
 
 ```kdl
 bindings {

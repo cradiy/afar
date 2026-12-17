@@ -529,10 +529,21 @@ impl DesktopPolicy {
                 {
                     return Some(InitialConfigure::default());
                 }
+                let cursor_output = server.cursor_position().and_then(|pos| {
+                    server
+                        .outputs()
+                        .find_map(|(output, config)| config.bounds().contains(pos).then(|| output.downgrade()))
+                });
                 let target_output = rule
                     .as_ref()
                     .and_then(|rule| rule.open_on_output.as_deref())
                     .and_then(|name| server.output_by_name(name))
+                    .or_else(|| {
+                        rule.as_ref()
+                            .is_some_and(|rule| rule.open_at_cursor == Some(true))
+                            .then_some(cursor_output)
+                            .flatten()
+                    })
                     .or_else(|| {
                         window
                             .parent()
@@ -549,6 +560,7 @@ impl DesktopPolicy {
                 };
                 let open_floating = rule.as_ref().and_then(|rule| {
                     if rule.sticky == Some(true)
+                        || rule.open_at_cursor == Some(true)
                         || rule.scratchpad.as_ref().is_some_and(Option::is_some)
                     {
                         Some(true)
@@ -641,6 +653,41 @@ impl DesktopPolicy {
         let mut initial_outputs = Vec::new();
         let mut initial_actions = Vec::new();
         let mut newly_placed = Vec::new();
+        let cursor = server.cursor_position();
+        let output_bounds: Vec<_> = server
+            .outputs()
+            .map(|(output, config)| (output.downgrade(), config.bounds()))
+            .collect();
+        let cursor_output = cursor.and_then(|pos| {
+            output_bounds
+                .iter()
+                .find_map(|(output, bounds)| bounds.contains(pos).then(|| output.clone()))
+        });
+        if !server.session_locked() {
+            let pre_moves: Vec<_> = {
+                let view = server.layout_view();
+                view.windows()
+                    .filter_map(|window| {
+                        let rule = self.initial_rules.placement(window)?;
+                        if rule.open_at_cursor != Some(true)
+                            || view.session_window_placement(window.id()).is_some()
+                        {
+                            return None;
+                        }
+                        let target = if let Some(name) = rule.open_on_output.as_deref() {
+                            server.output_by_name(name)?
+                        } else {
+                            cursor_output.clone()?
+                        };
+                        (window.output_identity().as_ref() != Some(&target))
+                            .then(|| (window.id().clone(), target))
+                    })
+                    .collect()
+            };
+            for (id, target) in pre_moves {
+                let _ = server.move_window_to_output(&id, &target);
+            }
+        }
         let result = server.arrange_windows(|view| {
             let mut placements = Vec::new();
             let mut staged = HashMap::new();
@@ -704,6 +751,7 @@ impl DesktopPolicy {
                 });
                 let open_floating = initial.as_ref().and_then(|rule| {
                     if rule.sticky == Some(true)
+                        || rule.open_at_cursor == Some(true)
                         || rule.scratchpad.as_ref().is_some_and(Option::is_some)
                     {
                         Some(true)
@@ -735,10 +783,22 @@ impl DesktopPolicy {
                         }
                     });
                 } else if open_floating == Some(true) || auto_float {
+                    let cursor_anchor = (initial.as_ref().and_then(|rule| rule.open_at_cursor)
+                        == Some(true))
+                    .then_some(cursor)
+                    .flatten()
+                    .filter(|pos| {
+                        window.output_identity().is_some_and(|identity| {
+                            output_bounds
+                                .iter()
+                                .any(|(output, rect)| *output == identity && rect.contains(*pos))
+                        })
+                    });
                     let geometry = control::floating_geometry(
                         window,
                         bounds,
                         initial.as_ref().and_then(|rule| rule.floating_size),
+                        cursor_anchor,
                     );
                     staged.insert(
                         window.id(),
