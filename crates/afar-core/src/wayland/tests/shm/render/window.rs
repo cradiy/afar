@@ -13,6 +13,7 @@ mod background;
 mod bell;
 mod bounds;
 mod capture;
+mod color_management;
 mod color_representation;
 mod content_type;
 mod data_device;

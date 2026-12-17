@@ -58,6 +58,7 @@ mod app_menu;
 pub mod background;
 mod bell;
 mod capture;
+mod color_management;
 mod color_representation;
 mod commit_timing;
 mod data_device;
@@ -332,6 +333,7 @@ impl WaylandServer {
             shm: ShmState::new::<State>(&display.handle(), []),
             _single_pixel: SinglePixelBufferState::new::<State>(&display.handle()),
             _alpha_modifier: AlphaModifierState::new::<State>(&display.handle()),
+            color_management: color_management::ColorManagementState::new(&display.handle()),
             _color_representation: color_representation::ColorRepresentationState::new(
                 &display.handle(),
             ),
@@ -602,6 +604,7 @@ impl WaylandServer {
             self.state.refresh_output_captures();
             self.resolve_gamma()?;
             self.state.refresh_gamma();
+            self.state.flush_color_management();
             self.refresh_idle_inhibition();
             self.state.idle.refresh()?;
             self.transport
@@ -773,6 +776,7 @@ struct State {
     shm: ShmState,
     _single_pixel: SinglePixelBufferState,
     _alpha_modifier: AlphaModifierState,
+    color_management: color_management::ColorManagementState,
     _color_representation: color_representation::ColorRepresentationState,
     _content_type: smithay::wayland::content_type::ContentTypeState,
     _input_timestamps: smithay::wayland::input_timestamps::InputTimestampsState,

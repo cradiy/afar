@@ -112,8 +112,8 @@ fullscreen `on-demand` modes), DRM connector `"content type"` signaling from
 `wp_content_type_v1` hints on foreground fullscreen surfaces, and atomic
 asynchronous page flips (`DRM_MODE_PAGE_FLIP_ASYNC`) when requested by
 fullscreen clients through `wp_tearing_control_v1`. Multi-card simultaneous KMS
-scanout, real-hardware multi-GPU performance/sync acceptance, and color
-management remain outside current advertised guarantees until explicitly
+scanout, real-hardware multi-GPU performance/sync acceptance, and wide-gamut/HDR
+color conversion remain outside current advertised guarantees until explicitly
 verified on target hardware.
 
 ### Implemented Wayland and XWayland baseline
@@ -136,7 +136,9 @@ client connection:
   `hyprland_global_shortcuts_v1`.
 - **Session, idle, effects & presentation**: `ext_session_lock_v1`,
   `ext_idle_notify_v1`, `kde_idle`, `wp_security_context_v1`,
-  `ext_background_effect_manager_v1`, `wp_color_representation_v1`
+  `ext_background_effect_manager_v1`, `wp_color_management_v1` (v2, verified
+  sRGB subset: `perceptual`, `parametric`, `srgb` primaries, `gamma22` transfer
+  function), `wp_color_representation_v1`
   (`premultiplied_electrical` + `identity`/`full`), `wp_viewporter`,
   `wp_fractional_scale_v1`,
   `wp_presentation`, `wp_commit_timing_v1`, `wp_fifo_v1`,

@@ -364,6 +364,12 @@ impl AgentSpaces {
         self.view_revision.increment();
     }
 
+    pub(super) fn has_live_output(&self, identity: &WeakOutput) -> bool {
+        self.runtimes
+            .values()
+            .any(|runtime| runtime.output == *identity && runtime.output_global.is_some())
+    }
+
     pub(super) fn touch(&mut self, space: SpaceId) {
         if let Some(runtime) = self.runtimes.get_mut(&space) {
             runtime.last_activity = Instant::now();
