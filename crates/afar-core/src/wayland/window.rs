@@ -259,6 +259,27 @@ impl Window {
         })
     }
 
+    /// Borrows `title` and `app_id` without allocating on native Wayland windows.
+    pub(super) fn with_title_and_app_id<R>(
+        &self,
+        f: impl FnOnce(Option<&str>, Option<&str>) -> R,
+    ) -> R {
+        if let Some(window) = self.x11() {
+            let title = window.title();
+            let app_id = window.class();
+            return f(Some(title.as_str()), Some(app_id.as_str()));
+        }
+        with_states(self.surface(), |states| {
+            let guard = states
+                .data_map
+                .get::<XdgToplevelSurfaceData>()
+                .unwrap()
+                .lock()
+                .unwrap();
+            f(guard.title.as_deref(), guard.app_id.as_deref())
+        })
+    }
+
     pub(super) fn content_size_for_outer(
         outer: Size<i32, Logical>,
         titlebar_height: i32,

@@ -156,15 +156,15 @@ impl super::State {
         let Some(window) = self.windows.get(&id.surface) else {
             return 1.0;
         };
-        let app_id = window.app_id();
-        let title = window.title();
-        let mut resolved = 1.0_f32;
-        for rule in &self.opacity_rules {
-            if rule.matches(app_id.as_deref(), title.as_deref()) {
-                resolved = rule.opacity.clamp(0.05, 1.0);
+        window.with_title_and_app_id(|title, app_id| {
+            let mut resolved = 1.0_f32;
+            for rule in &self.opacity_rules {
+                if rule.matches(app_id, title) {
+                    resolved = rule.opacity.clamp(0.05, 1.0);
+                }
             }
-        }
-        resolved
+            resolved
+        })
     }
 
     pub(super) fn window_rule_focus_color(&self, id: &super::WindowId) -> Option<[f32; 4]> {
@@ -172,15 +172,15 @@ impl super::State {
             return None;
         }
         let window = self.windows.get(&id.surface)?;
-        let app_id = window.app_id();
-        let title = window.title();
-        let mut resolved = None;
-        for rule in &self.focus_color_rules {
-            if rule.matches(app_id.as_deref(), title.as_deref()) {
-                resolved = Some(rule.color);
+        window.with_title_and_app_id(|title, app_id| {
+            let mut resolved = None;
+            for rule in &self.focus_color_rules {
+                if rule.matches(app_id, title) {
+                    resolved = Some(rule.color);
+                }
             }
-        }
-        resolved
+            resolved
+        })
     }
 }
 

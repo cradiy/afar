@@ -224,7 +224,6 @@ impl TitlebarPart {
 
 #[derive(Debug)]
 pub(super) struct TitlebarLayout {
-    pub resize_top_band: f64,
     pub buttons: Vec<(TitlebarButtonKind, Rectangle<f64, Logical>)>,
     pub icon_rect: Option<Rectangle<f64, Logical>>,
     pub title_rect: Rectangle<f64, Logical>,
@@ -233,9 +232,8 @@ pub(super) struct TitlebarLayout {
 pub(super) fn compute_layout(
     rect: Rectangle<f64, Logical>,
     style: &TitlebarStyle,
-    maximized: bool,
+    _maximized: bool,
 ) -> TitlebarLayout {
-    let resize_top_band = if maximized { 0.0 } else { TOP_RESIZE_BAND };
     let pad_x = 8.0;
     let (btn_w, btn_h, btn_gap) = match style.button_style {
         TitlebarButtonStyle::TrafficLights => (20.0, 22.0, 2.0),
@@ -288,7 +286,6 @@ pub(super) fn compute_layout(
     }
 
     TitlebarLayout {
-        resize_top_band,
         buttons,
         icon_rect,
         title_rect: Rectangle::new(
@@ -307,8 +304,7 @@ pub(super) fn hit_test(
     if !rect.contains(point) {
         return None;
     }
-    let layout = compute_layout(rect, style, maximized);
-    if layout.resize_top_band > 0.0 && point.y < rect.loc.y + layout.resize_top_band {
+    if !maximized && point.y < rect.loc.y + TOP_RESIZE_BAND {
         let edge = if point.x < rect.loc.x + TOP_RESIZE_CORNER {
             xdg_toplevel::ResizeEdge::TopLeft
         } else if point.x >= rect.loc.x + rect.size.w - TOP_RESIZE_CORNER {
@@ -318,17 +314,35 @@ pub(super) fn hit_test(
         };
         return Some(TitlebarPart::Resize(edge));
     }
-    for (kind, button_rect) in layout.buttons {
-        let hit_rect = if maximized {
-            Rectangle::new(
-                (button_rect.loc.x, rect.loc.y).into(),
-                (button_rect.size.w, rect.size.h).into(),
-            )
-        } else {
-            button_rect
+    let count = style.buttons.len();
+    if count > 0 {
+        let pad_x = 8.0;
+        let (btn_w, btn_h, btn_gap) = match style.button_style {
+            TitlebarButtonStyle::TrafficLights => (20.0, 22.0, 2.0),
+            TitlebarButtonStyle::Symbols | TitlebarButtonStyle::Minimal => (28.0, 24.0, 4.0),
         };
-        if hit_rect.contains(point) {
-            return Some(TitlebarPart::Button(kind));
+        let cluster_w = count as f64 * btn_w + (count - 1) as f64 * btn_gap;
+        let max_cluster_w = (rect.size.w - pad_x * 2.0).max(0.0);
+        if cluster_w <= max_cluster_w {
+            let (hit_y, hit_h) = if maximized {
+                (rect.loc.y, rect.size.h)
+            } else {
+                (rect.loc.y + (rect.size.h - btn_h) * 0.5, btn_h)
+            };
+            if point.y >= hit_y && point.y < hit_y + hit_h {
+                let start_x = match style.buttons_side {
+                    TitlebarButtonSide::Left => rect.loc.x + pad_x,
+                    TitlebarButtonSide::Right => rect.loc.x + rect.size.w - pad_x - cluster_w,
+                };
+                if point.x >= start_x && point.x < start_x + cluster_w {
+                    let stride = btn_w + btn_gap;
+                    let rel_x = point.x - start_x;
+                    let idx = (rel_x / stride).floor() as usize;
+                    if idx < count && (rel_x - idx as f64 * stride) < btn_w {
+                        return Some(TitlebarPart::Button(style.buttons[idx]));
+                    }
+                }
+            }
         }
     }
     Some(TitlebarPart::Blank)
@@ -1464,31 +1478,45 @@ impl State {
             .round()
             .clamp(0.0, 32.0) as u8;
         let maximized = window.mode() == WindowMode::Maximized;
-        let title = window.title();
-        let app_id = window.app_id();
         let icon_id = window.icon().map(|icon| icon.id());
 
-        let key = RenderKey {
-            width_logical: logical_size.w,
-            height_logical: logical_size.h,
-            phys_w,
-            phys_h,
-            corner_radius: effective_radius,
-            title: title.clone(),
-            app_id,
-            icon_id,
-            focus_step,
-            maximized,
-            hovered_button,
-            pressed_button,
-            style_revision: self.titlebar_style_revision,
-        };
-
         let mut cache_slot = window.titlebar_cache.borrow_mut();
-        let needs_rebuild = cache_slot
-            .as_ref()
-            .is_none_or(|cache| cache.key != key);
+        let needs_rebuild = window.with_title_and_app_id(|title, app_id| {
+            cache_slot.as_ref().is_none_or(|cache| {
+                cache.key.width_logical != logical_size.w
+                    || cache.key.height_logical != logical_size.h
+                    || cache.key.phys_w != phys_w
+                    || cache.key.phys_h != phys_h
+                    || cache.key.corner_radius != effective_radius
+                    || cache.key.focus_step != focus_step
+                    || cache.key.maximized != maximized
+                    || cache.key.hovered_button != hovered_button
+                    || cache.key.pressed_button != pressed_button
+                    || cache.key.style_revision != self.titlebar_style_revision
+                    || cache.key.icon_id != icon_id
+                    || cache.key.title.as_deref() != title
+                    || cache.key.app_id.as_deref() != app_id
+            })
+        });
         if needs_rebuild {
+            let (title, app_id) = window.with_title_and_app_id(|title, app_id| {
+                (title.map(str::to_owned), app_id.map(str::to_owned))
+            });
+            let key = RenderKey {
+                width_logical: logical_size.w,
+                height_logical: logical_size.h,
+                phys_w,
+                phys_h,
+                corner_radius: effective_radius,
+                title: title.clone(),
+                app_id,
+                icon_id,
+                focus_step,
+                maximized,
+                hovered_button,
+                pressed_button,
+                style_revision: self.titlebar_style_revision,
+            };
             let icon_px = ((16.0 * render_scale.x.max(render_scale.y)).round() as u32).clamp(16, 64);
             let icon_data = if self.titlebar_style.show_icon {
                 resolve_window_icon_argb(window, icon_px)
