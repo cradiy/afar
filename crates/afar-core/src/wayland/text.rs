@@ -1,8 +1,9 @@
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    path::{Path, PathBuf},
-    sync::{OnceLock, RwLock},
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::{Arc, OnceLock, RwLock},
 };
 
 use ab_glyph::{Font, FontVec, GlyphId, PxScale, ScaleFont};
@@ -19,272 +20,193 @@ use smithay::{
 
 use super::{SceneElement, appearance::AppearanceRenderer};
 
-enum FontSource {
+const MAX_DYNAMIC_FONTS: usize = 32;
+const MAX_FC_FAILED_QUERIES: usize = 64;
+
+enum LazyFontSource {
     File(PathBuf),
     Memory(Vec<u8>),
 }
 
-struct FontSlot {
-    source: FontSource,
+struct LazyFace {
+    source: LazyFontSource,
     index: u32,
-    font: OnceLock<Option<FontVec>>,
 }
 
-impl FontSlot {
+impl LazyFace {
     fn from_face(db: &fontdb::Database, id: fontdb::ID) -> Option<Self> {
         let face = db.face(id)?;
         let index = face.index;
         let source = match &face.source {
-            fontdb::Source::File(path) => FontSource::File(path.clone()),
-            fontdb::Source::Binary(data) => FontSource::Memory((**data).as_ref().to_vec()),
+            fontdb::Source::File(path) => LazyFontSource::File(path.clone()),
+            fontdb::Source::Binary(data) => LazyFontSource::Memory((**data).as_ref().to_vec()),
         };
-        Some(Self {
-            source,
-            index,
-            font: OnceLock::new(),
-        })
+        Some(Self { source, index })
     }
 
-    fn get(&self) -> Option<&FontVec> {
-        self.font
-            .get_or_init(|| match &self.source {
-                FontSource::File(path) => {
-                    let bytes = fs::read(path).ok()?;
-                    FontVec::try_from_vec_and_index(bytes, self.index).ok()
-                }
-                FontSource::Memory(bytes) => {
-                    FontVec::try_from_vec_and_index(bytes.clone(), self.index).ok()
-                }
-            })
-            .as_ref()
+    fn load(&self) -> Option<Arc<FontVec>> {
+        let font = match &self.source {
+            LazyFontSource::File(path) => {
+                let bytes = fs::read(path).ok()?;
+                FontVec::try_from_vec_and_index(bytes, self.index).ok()?
+            }
+            LazyFontSource::Memory(bytes) => {
+                FontVec::try_from_vec_and_index(bytes.clone(), self.index).ok()?
+            }
+        };
+        Some(Arc::new(font))
     }
 }
 
+#[derive(Clone)]
+struct ResolvedGlyph {
+    font_index: usize,
+    font: Arc<FontVec>,
+    glyph: GlyphId,
+}
+
+struct FontStore {
+    loaded: Vec<Arc<FontVec>>,
+    loaded_keys: HashSet<(PathBuf, u32)>,
+    // Fallback pool used only when Fontconfig (`fc-match`) is unavailable.
+    lazy_fallback: Vec<LazyFace>,
+    lazy_cursor: usize,
+    fc_available: bool,
+    fc_failed_queries: usize,
+}
+
 struct FontSystem {
-    slots: Vec<FontSlot>,
-    ascii_cache: [OnceLock<Option<(usize, GlyphId)>>; 128],
-    glyph_cache: RwLock<HashMap<char, Option<(usize, GlyphId)>>>,
+    store: RwLock<FontStore>,
+    ascii_cache: [OnceLock<Option<ResolvedGlyph>>; 128],
+    glyph_cache: RwLock<HashMap<char, Option<ResolvedGlyph>>>,
 }
 
 static FONTS: OnceLock<FontSystem> = OnceLock::new();
 
-const LATIN_FAMILIES: [&str; 6] = [
-    "Inter",
-    "Cantarell",
-    "Noto Sans",
-    "Ubuntu",
-    "DejaVu Sans",
-    "Liberation Sans",
-];
-
-const CJK_FAMILIES: [&str; 6] = [
-    "Noto Sans CJK SC",
-    "Noto Sans CJK TC",
-    "Noto Sans CJK JP",
-    "Source Han Sans SC",
-    "WenQuanYi Micro Hei",
-    "Droid Sans Fallback",
-];
-
-const SYMBOL_FAMILIES: [&str; 2] = ["Noto Sans Symbols", "Noto Sans Symbols 2"];
-
-fn is_preferred_font_dir(name_lower: &str) -> bool {
-    if name_lower.contains("mono")
-        || name_lower.contains("serif")
-        || name_lower.contains("emoji")
-        || name_lower.contains("urw")
-        || name_lower.contains("math")
-    {
-        return false;
+fn parse_fc_match_output(stdout: &str) -> Option<(PathBuf, u32)> {
+    let line = stdout.lines().next()?.trim_end_matches(['\r', '\n']);
+    let (file, raw_index) = line.rsplit_once('\t')?;
+    if file.is_empty() {
+        return None;
     }
-    name_lower.contains("inter")
-        || name_lower.contains("cantarell")
-        || name_lower.contains("adwaita")
-        || name_lower.contains("noto")
-        || name_lower.contains("ubuntu")
-        || name_lower.contains("dejavu")
-        || name_lower.contains("liberation")
-        || name_lower.contains("source-han")
-        || name_lower.contains("sourcehan")
-        || name_lower.contains("wqy")
-        || name_lower.contains("wenquanyi")
-        || name_lower.contains("droid")
+    // Fontconfig stores FreeType named variable-font instance IDs in the upper
+    // 16 bits of `index`; the lower 16 bits hold the TTC/OTF face index.
+    let index = raw_index.trim().parse::<u32>().ok()? & 0xFFFF;
+    Some((PathBuf::from(file), index))
 }
 
-fn is_preferred_font_file(file_lower: &str) -> bool {
-    if !(file_lower.ends_with(".ttf")
-        || file_lower.ends_with(".otf")
-        || file_lower.ends_with(".ttc"))
-    {
-        return false;
+/// Queries Linux Fontconfig (`fc-match`) for an outline font face matching `pattern`.
+/// Uses the system's pre-built Fontconfig binary cache and user/distro configuration
+/// rather than hardcoding font family names, filenames, or search paths.
+fn fc_match_face(pattern: &str) -> Option<(PathBuf, u32)> {
+    let output = Command::new("fc-match")
+        .args(["-f", "%{file}\t%{index}\n", pattern])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
     }
-    if file_lower.contains("italic")
-        || file_lower.contains("oblique")
-        || file_lower.contains("bold")
-        || file_lower.contains("black")
-        || file_lower.contains("thin")
-        || file_lower.contains("light")
-        || file_lower.contains("condensed")
-        || file_lower.contains("mono")
-        || file_lower.contains("serif")
-    {
-        return false;
-    }
-    file_lower.starts_with("inter")
-        || file_lower.starts_with("cantarell")
-        || file_lower.starts_with("adwaitasans")
-        || file_lower.starts_with("ubuntu-r")
-        || file_lower.starts_with("ubuntu-m")
-        || file_lower == "dejavusans.ttf"
-        || file_lower.starts_with("liberationsans-regular")
-        || file_lower.starts_with("notosans-regular")
-        || file_lower.starts_with("notosans-medium")
-        || file_lower.starts_with("notosans[")
-        || file_lower.starts_with("notosanscjk-medium")
-        || file_lower.starts_with("notosanscjk-regular")
-        || file_lower.starts_with("notosanscjksc-medium")
-        || file_lower.starts_with("notosanscjksc-regular")
-        || file_lower.starts_with("notosanscjk-vf")
-        || file_lower.starts_with("notosanssymbols")
-        || file_lower.starts_with("sourcehansans")
-        || file_lower.starts_with("wqy-microhei")
-        || file_lower.starts_with("droidsansfallback")
+    let stdout = std::str::from_utf8(&output.stdout).ok()?;
+    parse_fc_match_output(stdout)
 }
 
-fn scan_preferred_dir(db: &mut fontdb::Database, dir: &Path, depth: u8) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut subdirs = Vec::new();
-    let mut files = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
+fn load_font_file(path: &PathBuf, index: u32) -> Option<Arc<FontVec>> {
+    let bytes = fs::read(path).ok()?;
+    FontVec::try_from_vec_and_index(bytes, index)
+        .ok()
+        .map(Arc::new)
+}
+
+fn load_generic_fontdb_fallback() -> FontStore {
+    let mut db = fontdb::Database::new();
+    db.load_system_fonts();
+
+    let mut selected = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut seen_paths = HashSet::new();
+
+    for weight in [fontdb::Weight::MEDIUM, fontdb::Weight::NORMAL] {
+        let query = fontdb::Query {
+            families: &[fontdb::Family::SansSerif],
+            weight,
+            stretch: fontdb::Stretch::Normal,
+            style: fontdb::Style::Normal,
         };
-        let lower = name.to_ascii_lowercase();
-        if path.is_dir() {
-            if depth < 2 && is_preferred_font_dir(&lower) {
-                subdirs.push((lower, path));
+        if let Some(id) = db.query(&query)
+            && seen_ids.insert(id)
+        {
+            if let Some(face) = db.face(id)
+                && let fontdb::Source::File(path) = &face.source
+            {
+                seen_paths.insert(path.clone());
             }
-        } else if is_preferred_font_file(&lower) {
-            files.push((lower, path));
+            selected.push(id);
+            break;
         }
     }
-    // Prefer static font files/directories before variable TTCs so large VF bundles
-    // are not parsed unnecessarily when static Medium/Regular faces already exist.
-    files.sort_by_key(|(lower, _)| (lower.contains("-vf"), lower.contains("regular"), lower.clone()));
-    let mut loaded_cjk_static = false;
-    for (lower, path) in files {
-        let is_cjk = lower.contains("cjk") || lower.contains("sourcehan") || lower.contains("wqy");
-        if is_cjk && loaded_cjk_static {
-            continue;
-        }
-        if db.load_font_file(&path).is_ok() && is_cjk && !lower.contains("-vf") {
-            loaded_cjk_static = true;
-        }
-    }
-    subdirs.sort_by_key(|(lower, _)| (lower.contains("-vf"), lower.clone()));
-    for (lower, path) in subdirs {
-        let is_cjk_vf = lower.contains("cjk") && lower.contains("-vf");
-        if is_cjk_vf
-            && db.faces().any(|f| {
-                f.families
-                    .iter()
-                    .any(|(fam, _)| fam.to_ascii_lowercase().contains("cjk"))
-            })
+
+    // Collect remaining normal upright faces ordered by generic weight closeness
+    // and file size so static Regular/Medium faces are tried before heavy bundles.
+    let mut candidates: Vec<(u8, u64, fontdb::ID)> = db
+        .faces()
+        .filter(|face| {
+            !seen_ids.contains(&face.id)
+                && face.style == fontdb::Style::Normal
+                && face.stretch == fontdb::Stretch::Normal
+        })
+        .map(|face| {
+            let weight_rank = if face.weight == fontdb::Weight::MEDIUM {
+                0
+            } else if face.weight == fontdb::Weight::NORMAL {
+                1
+            } else {
+                2
+            };
+            let file_len = match &face.source {
+                fontdb::Source::File(path) => fs::metadata(path).map_or(0, |m| m.len()),
+                fontdb::Source::Binary(data) => (**data).as_ref().len() as u64,
+            };
+            (weight_rank, file_len, face.id)
+        })
+        .collect();
+    candidates.sort_by_key(|&(rank, len, _)| (rank, len));
+
+    for (_, _, id) in candidates {
+        if let Some(face) = db.face(id)
+            && let fontdb::Source::File(path) = &face.source
+            && !seen_paths.insert(path.clone())
         {
             continue;
         }
-        scan_preferred_dir(db, &path, depth + 1);
-    }
-}
-
-fn load_preferred_fonts_fast(db: &mut fontdb::Database) {
-    let mut roots = Vec::new();
-    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
-        roots.push(PathBuf::from(data_home).join("fonts"));
-    } else if let Some(home) = std::env::var_os("HOME") {
-        roots.push(PathBuf::from(home).join(".local/share/fonts"));
-    }
-    roots.push(PathBuf::from("/usr/share/fonts"));
-    roots.push(PathBuf::from("/usr/local/share/fonts"));
-    roots.push(PathBuf::from("/run/current-system/sw/share/fonts"));
-
-    for root in roots {
-        if root.is_dir() {
-            scan_preferred_dir(db, &root, 0);
+        if seen_ids.insert(id) {
+            selected.push(id);
         }
     }
-}
 
-fn face_path(face: &fontdb::FaceInfo) -> Option<&Path> {
-    match &face.source {
-        fontdb::Source::File(path) => Some(path.as_path()),
-        fontdb::Source::Binary(_) => None,
-    }
-}
-
-fn push_face(
-    db: &fontdb::Database,
-    id: fontdb::ID,
-    selected: &mut Vec<fontdb::ID>,
-    seen_ids: &mut HashSet<fontdb::ID>,
-    seen_paths: &mut HashSet<PathBuf>,
-) -> bool {
-    if !seen_ids.insert(id) {
-        return false;
-    }
-    if let Some(path) = db.face(id).and_then(face_path)
-        && !seen_paths.insert(path.to_path_buf())
-    {
-        return false;
-    }
-    selected.push(id);
-    true
-}
-
-fn pick_best_face_for_family(
-    db: &fontdb::Database,
-    family_name: &str,
-    seen_paths: &HashSet<PathBuf>,
-    seen_ids: &HashSet<fontdb::ID>,
-) -> Option<fontdb::ID> {
-    let mut best: Option<(u8, u64, fontdb::ID)> = None;
-    for face in db.faces() {
-        if seen_ids.contains(&face.id)
-            || face.style != fontdb::Style::Normal
-            || face.stretch != fontdb::Stretch::Normal
-        {
-            continue;
-        }
-        if face_path(face).is_some_and(|p| seen_paths.contains(p)) {
-            continue;
-        }
-        if !face
-            .families
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case(family_name))
-        {
-            continue;
-        }
-        let weight_rank = if face.weight == fontdb::Weight::MEDIUM {
-            0
-        } else if face.weight == fontdb::Weight::NORMAL {
-            1
-        } else {
-            continue;
-        };
-        // Prefer smaller static font files over multi-axis variable TTCs when both match.
-        let file_len = face_path(face)
-            .and_then(|p| fs::metadata(p).ok())
-            .map_or(0, |m| m.len());
-        let candidate = (weight_rank, file_len, face.id);
-        if best.is_none_or(|prev| (candidate.0, candidate.1) < (prev.0, prev.1)) {
-            best = Some(candidate);
+    let mut lazy_fallback: Vec<LazyFace> = selected
+        .into_iter()
+        .filter_map(|id| LazyFace::from_face(&db, id))
+        .collect();
+    let mut loaded = Vec::new();
+    let mut lazy_cursor = 0;
+    if let Some(first) = lazy_fallback.first() {
+        lazy_cursor = 1;
+        if let Some(font) = first.load() {
+            loaded.push(font);
         }
     }
-    best.map(|(_, _, id)| id)
+    // Trim fallback pool to avoid retaining excessive face metadata when unused.
+    lazy_fallback.truncate(MAX_DYNAMIC_FONTS * 4);
+    FontStore {
+        loaded,
+        loaded_keys: HashSet::new(),
+        lazy_fallback,
+        lazy_cursor,
+        fc_available: false,
+        fc_failed_queries: 0,
+    }
 }
 
 impl FontSystem {
@@ -293,141 +215,152 @@ impl FontSystem {
     }
 
     fn load() -> Self {
-        let mut db = fontdb::Database::new();
-        load_preferred_fonts_fast(&mut db);
+        let primary = fc_match_face("sans-serif:weight=medium:slant=roman:outline=true")
+            .or_else(|| fc_match_face("sans-serif:slant=roman:outline=true"));
+        let store = if let Some((path, index)) = primary
+            && let Some(font) = load_font_file(&path, index)
+        {
+            let mut loaded_keys = HashSet::new();
+            loaded_keys.insert((path, index));
+            FontStore {
+                loaded: vec![font],
+                loaded_keys,
+                lazy_fallback: Vec::new(),
+                lazy_cursor: 0,
+                fc_available: true,
+                fc_failed_queries: 0,
+            }
+        } else {
+            load_generic_fontdb_fallback()
+        };
 
-        let has_latin = LATIN_FAMILIES.iter().any(|name| {
-            db.faces().any(|f| {
-                f.style == fontdb::Style::Normal
-                    && f.families
-                        .iter()
-                        .any(|(fam, _)| fam.eq_ignore_ascii_case(name))
-            })
-        });
-        let has_cjk = CJK_FAMILIES.iter().any(|name| {
-            db.faces().any(|f| {
-                f.style == fontdb::Style::Normal
-                    && f.families
-                        .iter()
-                        .any(|(fam, _)| fam.eq_ignore_ascii_case(name))
-            })
-        });
-
-        // Fall back to full system scan only when targeted discovery missed Latin or CJK.
-        if !has_latin || !has_cjk {
-            db.load_system_fonts();
-            if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
-                db.load_fonts_dir(PathBuf::from(data_home).join("fonts"));
-            }
-            let nix_fonts = PathBuf::from("/run/current-system/sw/share/fonts");
-            if nix_fonts.is_dir() {
-                db.load_fonts_dir(nix_fonts);
-            }
-        }
-
-        let mut selected = Vec::new();
-        let mut seen_ids = HashSet::new();
-        let mut seen_paths = HashSet::new();
-
-        // Pick one primary UI Latin family (Medium preferred over Regular).
-        for family in LATIN_FAMILIES {
-            if let Some(id) = pick_best_face_for_family(&db, family, &seen_paths, &seen_ids) {
-                push_face(&db, id, &mut selected, &mut seen_ids, &mut seen_paths);
-                break;
-            }
-        }
-        // Keep one secondary Latin fallback + generic SansSerif if distinct.
-        for family in LATIN_FAMILIES {
-            if selected.len() >= 2 {
-                break;
-            }
-            if let Some(id) = pick_best_face_for_family(&db, family, &seen_paths, &seen_ids) {
-                push_face(&db, id, &mut selected, &mut seen_ids, &mut seen_paths);
-            }
-        }
-        if selected.is_empty() {
-            let query = fontdb::Query {
-                families: &[fontdb::Family::SansSerif],
-                weight: fontdb::Weight::NORMAL,
-                stretch: fontdb::Stretch::Normal,
-                style: fontdb::Style::Normal,
-            };
-            if let Some(id) = db.query(&query) {
-                push_face(&db, id, &mut selected, &mut seen_ids, &mut seen_paths);
-            }
-        }
-
-        // Pick a single CJK fallback family (e.g. Noto Sans CJK SC already covers
-        // unified Han/Kana/Hangul/CJK punctuation without duplicating 18+ MB TTC blobs).
-        for family in CJK_FAMILIES {
-            if let Some(id) = pick_best_face_for_family(&db, family, &seen_paths, &seen_ids) {
-                push_face(&db, id, &mut selected, &mut seen_ids, &mut seen_paths);
-                break;
-            }
-        }
-        for family in SYMBOL_FAMILIES {
-            if let Some(id) = pick_best_face_for_family(&db, family, &seen_paths, &seen_ids) {
-                push_face(&db, id, &mut selected, &mut seen_ids, &mut seen_paths);
-            }
-        }
-        if selected.is_empty() {
-            let fallback_ids: Vec<_> = db
-                .faces()
-                .filter(|face| face.style == fontdb::Style::Normal)
-                .map(|face| face.id)
-                .take(4)
-                .collect();
-            for id in fallback_ids {
-                push_face(&db, id, &mut selected, &mut seen_ids, &mut seen_paths);
-            }
-        }
-
-        let slots: Vec<FontSlot> = selected
-            .into_iter()
-            .filter_map(|id| FontSlot::from_face(&db, id))
-            .collect();
-        // Eagerly warm only the primary UI font; fallback/CJK fonts load lazily on demand.
-        if let Some(primary) = slots.first() {
-            let _ = primary.get();
-        }
         Self {
-            slots,
+            store: RwLock::new(store),
             ascii_cache: std::array::from_fn(|_| OnceLock::new()),
             glyph_cache: RwLock::new(HashMap::new()),
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.slots.is_empty()
+        let store = self.store.read().unwrap();
+        store.loaded.is_empty() && store.lazy_cursor >= store.lazy_fallback.len()
     }
 
-    fn font(&self, index: usize) -> Option<&FontVec> {
-        self.slots.get(index)?.get()
-    }
-
-    fn resolve_uncached(&self, ch: char) -> Option<(usize, GlyphId)> {
-        for (index, slot) in self.slots.iter().enumerate() {
-            let Some(font) = slot.get() else {
-                continue;
-            };
+    fn find_in_loaded(loaded: &[Arc<FontVec>], ch: char) -> Option<ResolvedGlyph> {
+        for (font_index, font) in loaded.iter().enumerate() {
             let glyph = font.glyph_id(ch);
             if glyph.0 != 0 {
-                return Some((index, glyph));
+                return Some(ResolvedGlyph {
+                    font_index,
+                    font: Arc::clone(font),
+                    glyph,
+                });
             }
         }
         None
     }
 
-    fn resolve(&self, ch: char) -> Option<(usize, GlyphId)> {
+    fn resolve_uncached(&self, ch: char) -> Option<ResolvedGlyph> {
+        // 1. Check already-loaded fonts in memory first.
+        let (fc_available, can_query_fc) = {
+            let store = self.store.read().unwrap();
+            if let Some(found) = Self::find_in_loaded(&store.loaded, ch) {
+                return Some(found);
+            }
+            (
+                store.fc_available,
+                store.fc_available
+                    && !ch.is_control()
+                    && store.loaded.len() < MAX_DYNAMIC_FONTS
+                    && store.fc_failed_queries < MAX_FC_FAILED_QUERIES,
+            )
+        };
+
+        // 2. Ask Fontconfig on demand for the system-configured outline font covering `ch`.
+        if can_query_fc {
+            let pattern = format!(
+                "sans-serif:weight=medium:slant=roman:outline=true:charset={:x}",
+                ch as u32
+            );
+            let matched = fc_match_face(&pattern);
+            if let Some((path, index)) = matched {
+                let already_loaded = self
+                    .store
+                    .read()
+                    .unwrap()
+                    .loaded_keys
+                    .contains(&(path.clone(), index));
+                if !already_loaded
+                    && let Some(font) = load_font_file(&path, index)
+                {
+                    let glyph = font.glyph_id(ch);
+                    if glyph.0 != 0 {
+                        let mut store = self.store.write().unwrap();
+                        if let Some(found) = Self::find_in_loaded(&store.loaded, ch) {
+                            return Some(found);
+                        }
+                        if store.loaded.len() < MAX_DYNAMIC_FONTS
+                            && store.loaded_keys.insert((path, index))
+                        {
+                            let font_index = store.loaded.len();
+                            store.loaded.push(Arc::clone(&font));
+                            return Some(ResolvedGlyph {
+                                font_index,
+                                font,
+                                glyph,
+                            });
+                        }
+                    }
+                }
+            }
+            let mut store = self.store.write().unwrap();
+            store.fc_failed_queries = store.fc_failed_queries.saturating_add(1);
+            return None;
+        }
+
+        // 3. When Fontconfig is unavailable, probe lazy fontdb fallback faces on demand.
+        if !fc_available {
+            let mut store = self.store.write().unwrap();
+            if let Some(found) = Self::find_in_loaded(&store.loaded, ch) {
+                return Some(found);
+            }
+            while store.lazy_cursor < store.lazy_fallback.len()
+                && store.loaded.len() < MAX_DYNAMIC_FONTS
+            {
+                let cursor = store.lazy_cursor;
+                store.lazy_cursor += 1;
+                if let Some(font) = store.lazy_fallback[cursor].load() {
+                    let glyph = font.glyph_id(ch);
+                    if glyph.0 != 0 {
+                        let font_index = store.loaded.len();
+                        store.loaded.push(Arc::clone(&font));
+                        return Some(ResolvedGlyph {
+                            font_index,
+                            font,
+                            glyph,
+                        });
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn resolve(&self, ch: char) -> Option<ResolvedGlyph> {
         let code = ch as u32;
         if code < 128 {
-            return *self.ascii_cache[code as usize].get_or_init(|| self.resolve_uncached(ch));
+            return self.ascii_cache[code as usize]
+                .get_or_init(|| self.resolve_uncached(ch))
+                .clone();
         }
-        if let Some(&cached) = self.glyph_cache.read().unwrap().get(&ch) {
-            return cached;
+        if let Some(cached) = self.glyph_cache.read().unwrap().get(&ch) {
+            return cached.clone();
         }
         let resolved = self.resolve_uncached(ch);
-        self.glyph_cache.write().unwrap().insert(ch, resolved);
+        self.glyph_cache
+            .write()
+            .unwrap()
+            .insert(ch, resolved.clone());
         resolved
     }
 }
@@ -555,7 +488,7 @@ impl LabelCache {
 }
 
 struct PositionedGlyph {
-    font_index: usize,
+    font: Arc<FontVec>,
     glyph: GlyphId,
     x: f32,
     advance: f32,
@@ -572,8 +505,11 @@ fn measure_glyphs(system: &FontSystem, text: &str, px: PxScale) -> Vec<Positione
         let resolved = system
             .resolve(ch)
             .or_else(|| (ch != ' ').then(|| system.resolve('?')).flatten());
-        if let Some((font_index, glyph)) = resolved
-            && let Some(font) = system.font(font_index)
+        if let Some(ResolvedGlyph {
+            font_index,
+            font,
+            glyph,
+        }) = resolved
         {
             let scaled = font.as_scaled(px);
             if let Some((prev_font, prev_glyph)) = previous
@@ -583,7 +519,7 @@ fn measure_glyphs(system: &FontSystem, text: &str, px: PxScale) -> Vec<Positione
             }
             let advance = scaled.h_advance(glyph);
             out.push(PositionedGlyph {
-                font_index,
+                font,
                 glyph,
                 x: cursor,
                 advance,
@@ -697,20 +633,17 @@ fn rasterize_label_raw(
     let phys_w = ((f64::from(logical_w) * density).round() as i32).max(4);
     let glyph_origin_x = halo_pad_phys as f32 + 1.0;
 
-    let primary = system.font(glyphs[0].font_index)?.as_scaled(px);
+    let primary = glyphs[0].font.as_scaled(px);
     let ascent = primary.ascent();
     let descent = primary.descent();
     let baseline = ((phys_h as f32 - (ascent - descent)) * 0.5 + ascent).round();
 
     let mut alpha_mask = vec![0.0_f32; (phys_w * phys_h) as usize];
     for item in &glyphs {
-        let Some(font) = system.font(item.font_index) else {
-            continue;
-        };
         let glyph = item
             .glyph
             .with_scale_and_position(px, ab_glyph::point(item.x + glyph_origin_x, baseline));
-        if let Some(outlined) = font.outline_glyph(glyph) {
+        if let Some(outlined) = item.font.outline_glyph(glyph) {
             let bounds = outlined.px_bounds();
             outlined.draw(|gx, gy, coverage| {
                 let x = bounds.min.x as i32 + gx as i32;
@@ -971,10 +904,12 @@ fn rasterize_monogram(key: &MonogramKey, density: f64) -> LabelImage {
     let mut glyph_mask = vec![0.0_f32; (size * size) as usize];
     let system = FontSystem::global();
     let px = PxScale::from((size as f32 * 0.56).max(8.0));
-    if let Some((font_index, glyph_id)) = system.resolve(key.initial)
-        && let Some(font) = system.font(font_index)
+    if let Some(ResolvedGlyph {
+        font,
+        glyph: glyph_id,
+        ..
+    }) = system.resolve(key.initial)
     {
-        let scaled = font.as_scaled(px);
         let glyph = glyph_id.with_scale(px);
         if let Some(outlined) = font.outline_glyph(glyph) {
             let bounds = outlined.px_bounds();
@@ -982,7 +917,6 @@ fn rasterize_monogram(key: &MonogramKey, density: f64) -> LabelImage {
             let gh = bounds.height();
             let dx = ((size as f32 - gw) * 0.5 - bounds.min.x).round() as i32;
             let dy = ((size as f32 - gh) * 0.5 - bounds.min.y).round() as i32;
-            let _ = scaled;
             outlined.draw(|gx, gy, coverage| {
                 let x = bounds.min.x as i32 + gx as i32 + dx;
                 let y = bounds.min.y as i32 + gy as i32 + dy;
@@ -1051,6 +985,17 @@ fn rasterize_monogram(key: &MonogramKey, density: f64) -> LabelImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fc_match_output_masks_variable_instance_bits_and_rejects_malformed_lines() {
+        assert_eq!(
+            parse_fc_match_output("/fonts/My Font Family.ttc\t65538\n"),
+            Some((PathBuf::from("/fonts/My Font Family.ttc"), 2))
+        );
+        assert_eq!(parse_fc_match_output("\t0\n"), None);
+        assert_eq!(parse_fc_match_output("/fonts/a.ttf\tnot-a-number\n"), None);
+        assert_eq!(parse_fc_match_output(""), None);
+    }
 
     #[test]
     fn label_and_monogram_caches_produce_non_empty_buffers_and_truncate() {
