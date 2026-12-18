@@ -461,6 +461,7 @@ pub(super) struct WindowChromeCache {
     ring_style: Option<(Shape, Appearance)>,
     ring_commit: CommitCounter,
     shadow_style: Option<(Shape, ShadowSpec)>,
+    shadow_caster: Option<Shape>,
     shadow_commit: CommitCounter,
     dim_style: Option<(Shape, f32)>,
     dim_commit: CommitCounter,
@@ -475,6 +476,7 @@ impl Default for WindowChromeCache {
             ring_style: None,
             ring_commit: Default::default(),
             shadow_style: None,
+            shadow_caster: None,
             shadow_commit: Default::default(),
             dim_style: None,
             dim_commit: Default::default(),
@@ -506,16 +508,25 @@ impl WindowChromeCache {
     }
 
     pub(super) fn shadow(&mut self, window_shape: Shape, spec: ShadowSpec) -> Shadow {
-        if self.shadow_style != Some((window_shape, spec)) {
+        let caster = if self.shadow_style == Some((window_shape, spec))
+            && let Some(caster) = self.shadow_caster
+        {
+            caster
+        } else {
             self.shadow_style = Some((window_shape, spec));
             self.shadow_commit.increment();
-        }
-        Shadow::from_parts(
-            self.shadow_id.clone(),
-            self.shadow_commit,
+            let caster = Shadow::compute_caster(window_shape, spec);
+            self.shadow_caster = Some(caster);
+            caster
+        };
+        Shadow {
+            id: self.shadow_id.clone(),
+            commit: self.shadow_commit,
             window_shape,
-            spec,
-        )
+            caster,
+            blur: spec.blur.max(0.),
+            color: spec.color,
+        }
     }
 }
 
@@ -923,12 +934,7 @@ pub struct Shadow {
 }
 
 impl Shadow {
-    fn from_parts(
-        id: Id,
-        commit: CommitCounter,
-        window_shape: Shape,
-        spec: ShadowSpec,
-    ) -> Self {
+    fn compute_caster(window_shape: Shape, spec: ShadowSpec) -> Shape {
         let scale = window_shape.scale;
         let caster_w = (window_shape.rect.size.w + 2. * spec.spread * scale.x).max(0.);
         let caster_h = (window_shape.rect.size.h + 2. * spec.spread * scale.y).max(0.);
@@ -941,7 +947,7 @@ impl Shadow {
         }
         .min(logical_w / 2.)
         .min(logical_h / 2.);
-        let caster = Shape {
+        Shape {
             rect: Rectangle::new(
                 (
                     window_shape.rect.loc.x + (spec.offset_x - spec.spread) * scale.x,
@@ -952,14 +958,6 @@ impl Shadow {
             ),
             scale,
             radius: caster_radius,
-        };
-        Self {
-            id,
-            commit,
-            window_shape,
-            caster,
-            blur: spec.blur.max(0.),
-            color: spec.color,
         }
     }
 

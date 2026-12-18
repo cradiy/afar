@@ -476,9 +476,10 @@ impl WaylandServer {
                 || self.state.agent_spaces.view.is_some());
         let (programs, blur_programs) = self.scene_programs(renderer, overlays_visible)?;
         let mut elements = Vec::with_capacity(self.state.stacking.len().saturating_mul(4) + 8);
-        if let Some(ring) =
-            self.state
-                .bell_element::<R>(None, programs.as_ref(), output_origin, scale, output)
+        if self.state.bell.active()
+            && let Some(ring) =
+                self.state
+                    .bell_element::<R>(None, programs.as_ref(), output_origin, scale, output)
         {
             elements.push(SceneElement::Ring(ring));
         }
@@ -497,64 +498,62 @@ impl WaylandServer {
             output: output_bounds,
             target: render_target,
         };
-        let agent_view = if !self.session_locked() {
-            self.agent_view_elements(
+        let (agent_view, switcher) = if overlays_visible {
+            let agent_view = self.agent_view_elements(
                 renderer,
                 target,
                 output,
                 geometry,
                 programs.as_ref(),
                 blur_programs.as_ref(),
-            )?
-        } else {
-            Vec::new()
-        };
-        let screenshot_overlay = if !self.session_locked()
-            && render_target == super::RenderTarget::Display
-        {
-            self.screenshot_overlay_elements(
+            )?;
+            let screenshot_overlay = if render_target == super::RenderTarget::Display {
+                self.screenshot_overlay_elements(
+                    renderer,
+                    target,
+                    output,
+                    geometry,
+                    programs.as_ref(),
+                    blur_programs.as_ref(),
+                )?
+            } else {
+                Vec::new()
+            };
+            if render_target == super::RenderTarget::Display
+                && self.state.screenshot.is_active()
+                && let Some(frozen) =
+                    self.frozen_screenshot_elements(renderer, output, output_origin, scale)?
+            {
+                let mut result = screenshot_overlay;
+                result.extend(frozen);
+                return Ok(result);
+            }
+            let mut switcher = screenshot_overlay;
+            switcher.extend(self.switcher_elements(
                 renderer,
-                target,
                 output,
                 geometry,
                 programs.as_ref(),
                 blur_programs.as_ref(),
-            )?
+            )?);
+            switcher.extend(self.overview_elements(
+                renderer,
+                output,
+                geometry,
+                programs.as_ref(),
+                blur_programs.as_ref(),
+            )?);
+            switcher.extend(self.snap_picker_elements(
+                renderer,
+                output,
+                geometry,
+                programs.as_ref(),
+                blur_programs.as_ref(),
+            )?);
+            (agent_view, switcher)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
-        if !self.session_locked()
-            && render_target == super::RenderTarget::Display
-            && self.state.screenshot.is_active()
-            && let Some(frozen) =
-                self.frozen_screenshot_elements(renderer, output, output_origin, scale)?
-        {
-            let mut result = screenshot_overlay;
-            result.extend(frozen);
-            return Ok(result);
-        }
-        let mut switcher = screenshot_overlay;
-        switcher.extend(self.switcher_elements(
-            renderer,
-            output,
-            geometry,
-            programs.as_ref(),
-            blur_programs.as_ref(),
-        )?);
-        switcher.extend(self.overview_elements(
-            renderer,
-            output,
-            geometry,
-            programs.as_ref(),
-            blur_programs.as_ref(),
-        )?);
-        switcher.extend(self.snap_picker_elements(
-            renderer,
-            output,
-            geometry,
-            programs.as_ref(),
-            blur_programs.as_ref(),
-        )?);
         self.render_windows_elements(
             renderer,
             target,
@@ -654,6 +653,18 @@ impl WaylandServer {
                 config.bounds().size.to_physical(scale).to_i32_round(),
             )
         });
+        let target_output_phys = target.map(|config| {
+            let bounds = config.bounds();
+            Rectangle::new(
+                (bounds.loc - output_origin.to_f64()).to_physical(scale),
+                bounds.size.to_physical(scale),
+            )
+        });
+        let renderer_context = renderer.context_id().erased();
+        let animate_placements = self.state.animate_placements();
+        let bell_active = self.state.bell.active();
+        let has_agent_view = self.state.agent_spaces.view.is_some();
+        let shadow_cfg = self.state.shadow;
         let shell_host = self
             .state
             .agent_spaces
@@ -668,7 +679,7 @@ impl WaylandServer {
             target: render_target,
         };
         let mut visit = |node: SceneNode<'_>| -> ControlFlow<Result<(), R::Error>> {
-            if !matches!(node, SceneNode::Tree { cursor: true, .. }) {
+            if !switcher.is_empty() && !matches!(node, SceneNode::Tree { cursor: true, .. }) {
                 elements.append(&mut switcher);
             }
             match node {
@@ -729,6 +740,7 @@ impl WaylandServer {
                 } => {
                     let window_id = window.map(|win| &win.id);
                     if decorate
+                        && bell_active
                         && let Some(ring) = self.state.bell_element::<R>(
                             window_id,
                             programs.as_ref(),
@@ -739,7 +751,6 @@ impl WaylandServer {
                     {
                         elements.push(SceneElement::Ring(ring));
                     }
-                    let animate_placements = self.state.animate_placements();
                     let dock_opening =
                         decorate && animate_placements && window.unwrap().has_dock_opening();
                     let render_origin = if dock_opening {
@@ -763,25 +774,29 @@ impl WaylandServer {
                     };
                     let clips_resize =
                         decorate && window.is_some_and(Window::clips_content_to_displayed_size);
-                    let shape = rect
-                        .filter(|_| style.corner_radius > 0 || clips_resize)
-                        .map(|rect| Shape::new(rect, style.corner_radius, output_origin, scale));
+                    let window_shape =
+                        rect.map(|rect| Shape::new(rect, style.corner_radius, output_origin, scale));
+                    let shape = window_shape.filter(|_| style.corner_radius > 0 || clips_resize);
                     let physical_scale: Scale<f64> =
                         (scale.x * resize.x, scale.y * resize.y).into();
-                    let tree_config = target.or_else(|| {
-                        self.state
+                    let (tree_config, output) = if target.is_some() {
+                        (target, output_bounds)
+                    } else {
+                        let cfg = self
+                            .state
                             .surface_owner(surface)
-                            .and_then(|owner| self.state.scene_owner_configuration(&owner))
-                    });
-                    let output = tree_config.map(|config| {
-                        Rectangle::new(
-                            (config.location - output_origin)
-                                .to_f64()
-                                .to_physical(scale)
-                                .to_i32_round(),
-                            config.bounds().size.to_physical(scale).to_i32_round(),
-                        )
-                    });
+                            .and_then(|owner| self.state.scene_owner_configuration(&owner));
+                        let out = cfg.map(|config| {
+                            Rectangle::new(
+                                (config.location - output_origin)
+                                    .to_f64()
+                                    .to_physical(scale)
+                                    .to_i32_round(),
+                                config.bounds().size.to_physical(scale).to_i32_round(),
+                            )
+                        });
+                        (cfg, out)
+                    };
                     let animated_layer = layer.and_then(|id| self.state.layer(id)).filter(|ls| {
                         ls.animates_edge() && animate_placements && output.is_some()
                     });
@@ -810,15 +825,13 @@ impl WaylandServer {
                         && !dock_opening
                         && style.inactive_dim > 0.
                         && window_id != shell_host
-                        && let Some(dim_rect) = rect
+                        && let Some(dim_shape) = window_shape
                         && let Some(win) = window
                         && win.mode() == super::WindowMode::Normal
                     {
                         let dim_alpha = (style.inactive_dim * (1.0 - focus_weight) * opacity)
                             .clamp(0.0, 1.0);
                         if dim_alpha > 0.005 {
-                            let dim_shape =
-                                Shape::new(dim_rect, style.corner_radius, output_origin, scale);
                             let (dim_id, dim_commit) =
                                 win.chrome.borrow_mut().dim_state(dim_shape, dim_alpha);
                             let dim_color = [0.0, 0.0, 0.0, dim_alpha];
@@ -917,7 +930,7 @@ impl WaylandServer {
                                 (Point::from((0., 0.)), 0, 0, 0, false, None, None)
                             };
                             Some(super::transition::WindowImageKey {
-                                context: renderer.context_id().erased(),
+                                context: renderer_context.clone(),
                                 surface_generation: win.surface_generation,
                                 metadata_generation: win.metadata_generation,
                                 output_origin,
@@ -946,7 +959,8 @@ impl WaylandServer {
                         if let Some(ref key) = cache_key
                             && let Some(cached) = window.unwrap().visual.cached_image::<R>(key)
                         {
-                            if let Some(win_id) = window_id
+                            if has_agent_view
+                                && let Some(win_id) = window_id
                                 && self
                                     .state
                                     .agent_spaces
@@ -1166,16 +1180,18 @@ impl WaylandServer {
                             }
                         }
                     }
-                    if let Some(rect) = rect {
-                        let output_phys = tree_config.map(|config| {
-                            let bounds = config.bounds();
-                            Rectangle::new(
-                                (bounds.loc - output_origin.to_f64()).to_physical(scale),
-                                bounds.size.to_physical(scale),
-                            )
-                        });
-                        let window_shape =
-                            Shape::new(rect, style.corner_radius, output_origin, scale);
+                    if let Some(window_shape) = window_shape {
+                        let output_phys = if target.is_some() {
+                            target_output_phys
+                        } else {
+                            tree_config.map(|config| {
+                                let bounds = config.bounds();
+                                Rectangle::new(
+                                    (bounds.loc - output_origin.to_f64()).to_physical(scale),
+                                    bounds.size.to_physical(scale),
+                                )
+                            })
+                        };
                         let active_focus_color = window_id
                             .and_then(|id| self.state.window_rule_focus_color(id))
                             .unwrap_or(style.focus_color);
@@ -1200,7 +1216,6 @@ impl WaylandServer {
                                 elements.push(SceneElement::Ring(ring));
                             }
                         }
-                        let shadow_cfg = self.state.shadow;
                         if shadow_cfg.enabled
                             && !dock_opening
                             && let Some(win) = window

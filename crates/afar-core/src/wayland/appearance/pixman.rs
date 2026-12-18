@@ -1,13 +1,22 @@
 use super::*;
-use smithay::backend::renderer::{
-    Color32F, Frame, element::surface::WaylandSurfaceTexture, pixman::PixmanRenderer,
+use smithay::backend::{
+    allocator::Fourcc,
+    renderer::{
+        Color32F, Frame, FrameContext, ImportMem,
+        element::surface::WaylandSurfaceTexture,
+        pixman::{PixmanError, PixmanFrame, PixmanRenderer, PixmanTexture},
+    },
 };
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::HashMap};
+
+const MAX_CORNER_TEXTURE_EXTENT: i32 = 128;
+const MAX_CORNER_CACHE_ENTRIES: usize = 64;
 
 struct SpanScratch {
     buckets: [Vec<Rectangle<i32, Physical>>; 256],
     non_empty: [u64; 4],
     edges: Vec<Rectangle<i32, Physical>>,
+    corner_damage: [Vec<Rectangle<i32, Physical>>; 4],
 }
 
 impl SpanScratch {
@@ -16,6 +25,7 @@ impl SpanScratch {
             buckets: std::array::from_fn(|_| Vec::new()),
             non_empty: [0; 4],
             edges: Vec::new(),
+            corner_damage: std::array::from_fn(|_| Vec::new()),
         }
     }
 
@@ -35,6 +45,9 @@ impl SpanScratch {
                 word &= word - 1;
             }
             self.non_empty[word_idx] = 0;
+        }
+        for corner in &mut self.corner_damage {
+            corner.clear();
         }
     }
 
@@ -65,8 +78,62 @@ impl SpanScratch {
     }
 }
 
+#[derive(PartialEq, Eq, Hash)]
+enum CornerCacheKey {
+    Shape {
+        radius: u64,
+        sx: u64,
+        sy: u64,
+        color: [u32; 4],
+        dims: [i32; 4],
+    },
+    Ring {
+        radius: u64,
+        width: u64,
+        sx: u64,
+        sy: u64,
+        color: [u32; 4],
+        dims: [i32; 4],
+    },
+    Shadow {
+        win_radius: u64,
+        caster_radius: u64,
+        blur: u64,
+        sx: u64,
+        sy: u64,
+        offsets: [u64; 4],
+        color: [u32; 4],
+        dims: [i32; 4],
+    },
+}
+
+struct CornerRects {
+    dst: [Rectangle<i32, Physical>; 4],
+    dims: [i32; 4],
+}
+
 thread_local! {
     static SPAN_SCRATCH: RefCell<SpanScratch> = RefCell::new(SpanScratch::new());
+    static CORNER_CACHE: RefCell<HashMap<CornerCacheKey, [PixmanTexture; 4]>> =
+        RefCell::new(HashMap::new());
+}
+
+#[inline]
+fn f64_bits(v: f64) -> u64 {
+    if v == 0. { 0.0_f64.to_bits() } else { v.to_bits() }
+}
+
+#[inline]
+fn color_bits(c: [f32; 4]) -> [u32; 4] {
+    c.map(|v| if v == 0. { 0.0_f32.to_bits() } else { v.to_bits() })
+}
+
+#[inline]
+fn is_integer_rect(rect: Rectangle<f64, Physical>) -> bool {
+    rect.loc.x.fract() == 0.
+        && rect.loc.y.fract() == 0.
+        && rect.size.w.fract() == 0.
+        && rect.size.h.fract() == 0.
 }
 
 #[inline]
@@ -128,6 +195,108 @@ fn straight_pixel_range(min_phys: f64, max_phys: f64, dst_origin: i32) -> (i32, 
     if end <= start { (0, 0) } else { (start, end) }
 }
 
+fn compute_corner_rects(
+    outer: Rectangle<f64, Physical>,
+    straight: (f64, f64, f64, f64),
+) -> Option<CornerRects> {
+    let outer = outer.to_i32_up();
+    let ox0 = outer.loc.x;
+    let oy0 = outer.loc.y;
+    let ox1 = ox0 + outer.size.w;
+    let oy1 = oy0 + outer.size.h;
+    let (ax0, ax1) = straight_pixel_range(straight.0, straight.1, 0);
+    let (ay0, ay1) = straight_pixel_range(straight.2, straight.3, 0);
+    if ax0 >= ax1 || ay0 >= ay1 || ax0 <= ox0 || ax1 >= ox1 || ay0 <= oy0 || ay1 >= oy1 {
+        return None;
+    }
+    let w_l = ax0 - ox0;
+    let w_r = ox1 - ax1;
+    let h_t = ay0 - oy0;
+    let h_b = oy1 - ay1;
+    if w_l > MAX_CORNER_TEXTURE_EXTENT
+        || w_r > MAX_CORNER_TEXTURE_EXTENT
+        || h_t > MAX_CORNER_TEXTURE_EXTENT
+        || h_b > MAX_CORNER_TEXTURE_EXTENT
+    {
+        return None;
+    }
+    Some(CornerRects {
+        dst: [
+            Rectangle::new((ox0, oy0).into(), (w_l, h_t).into()),
+            Rectangle::new((ax1, oy0).into(), (w_r, h_t).into()),
+            Rectangle::new((ox0, ay1).into(), (w_l, h_b).into()),
+            Rectangle::new((ax1, ay1).into(), (w_r, h_b).into()),
+        ],
+        dims: [w_l, w_r, h_t, h_b],
+    })
+}
+
+fn rasterize_corner_texture(
+    renderer: &mut PixmanRenderer,
+    rect: Rectangle<i32, Physical>,
+    color: [f32; 4],
+    coverage: &impl Fn(f64, f64) -> f64,
+) -> Result<PixmanTexture, PixmanError> {
+    let w = rect.size.w;
+    let h = rect.size.h;
+    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        let py = f64::from(rect.loc.y + y) + 0.5;
+        let row = (y * w * 4) as usize;
+        for x in 0..w {
+            let alpha_u8 = to_alpha_u8(coverage(f64::from(rect.loc.x + x) + 0.5, py));
+            if alpha_u8 == 0 {
+                continue;
+            }
+            let f = f32::from(alpha_u8) / 255.;
+            let a = (color[3] * f * 255.).round().clamp(0., 255.) as u8;
+            if a == 0 {
+                continue;
+            }
+            let r = ((color[0] * f * 255.).round().clamp(0., 255.) as u8).min(a);
+            let g = ((color[1] * f * 255.).round().clamp(0., 255.) as u8).min(a);
+            let b = ((color[2] * f * 255.).round().clamp(0., 255.) as u8).min(a);
+            let word = (u32::from(a) << 24)
+                | (u32::from(r) << 16)
+                | (u32::from(g) << 8)
+                | u32::from(b);
+            let idx = row + (x * 4) as usize;
+            pixels[idx..idx + 4].copy_from_slice(&word.to_ne_bytes());
+        }
+    }
+    renderer.import_memory(&pixels, Fourcc::Argb8888, (w, h).into(), false)
+}
+
+fn get_or_build_corners(
+    frame: &mut PixmanFrame<'_, '_>,
+    key: CornerCacheKey,
+    rects: &[Rectangle<i32, Physical>; 4],
+    color: [f32; 4],
+    coverage: &impl Fn(f64, f64) -> f64,
+) -> Result<[PixmanTexture; 4], PixmanError> {
+    if let Some(cached) = CORNER_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return Ok(cached);
+    }
+    let textures = {
+        let mut renderer = frame.renderer();
+        let r = renderer.as_mut();
+        [
+            rasterize_corner_texture(r, rects[0], color, coverage)?,
+            rasterize_corner_texture(r, rects[1], color, coverage)?,
+            rasterize_corner_texture(r, rects[2], color, coverage)?,
+            rasterize_corner_texture(r, rects[3], color, coverage)?,
+        ]
+    };
+    CORNER_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= MAX_CORNER_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(key, textures.clone());
+    });
+    Ok(textures)
+}
+
 fn scan_2d(
     scratch: &mut SpanScratch,
     dst: Point<i32, Physical>,
@@ -148,19 +317,49 @@ fn scan_2d(
             let alpha = to_alpha_u8(coverage(f64::from(dst.x + x) + 0.5, py));
             if alpha != previous {
                 if previous != 0 {
-                    scratch.push(previous, Rectangle::new((start, y).into(), (x - start, 1).into()));
+                    scratch.push(
+                        previous,
+                        Rectangle::new((start, y).into(), (x - start, 1).into()),
+                    );
                 }
                 start = x;
                 previous = alpha;
             }
         }
         if previous != 0 {
-            scratch.push(previous, Rectangle::new((start, y).into(), (x1 - start, 1).into()));
+            scratch.push(
+                previous,
+                Rectangle::new((start, y).into(), (x1 - start, 1).into()),
+            );
         }
     }
 }
 
-fn scan_side_strip(
+#[inline]
+fn record_corner_damage(
+    scratch: &mut SpanScratch,
+    corner_idx: usize,
+    corner_dst: Rectangle<i32, Physical>,
+    dst: Point<i32, Physical>,
+    x0: i32,
+    x1: i32,
+    y0: i32,
+    y1: i32,
+) {
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let phys = Rectangle::new((dst.x + x0, dst.y + y0).into(), (x1 - x0, y1 - y0).into());
+    if let Some(inter) = phys.intersection(corner_dst) {
+        scratch.corner_damage[corner_idx].push(Rectangle::new(
+            inter.loc - corner_dst.loc,
+            inter.size,
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_vertical_strip(
     scratch: &mut SpanScratch,
     dst: Point<i32, Physical>,
     x0: i32,
@@ -169,18 +368,25 @@ fn scan_side_strip(
     ry1: i32,
     iy0: i32,
     iy1: i32,
+    top_corner: Option<(usize, Rectangle<i32, Physical>)>,
+    bot_corner: Option<(usize, Rectangle<i32, Physical>)>,
     coverage: &impl Fn(f64, f64) -> f64,
 ) {
     if x0 >= x1 || ry0 >= ry1 {
         return;
     }
     if iy0 < iy1 {
+        let top_end = ry1.min(iy0);
+        if ry0 < top_end {
+            if let Some((idx, corner_dst)) = top_corner {
+                record_corner_damage(scratch, idx, corner_dst, dst, x0, x1, ry0, top_end);
+            } else {
+                scan_2d(scratch, dst, x0, x1, ry0, top_end, coverage);
+            }
+        }
         let sy0 = ry0.max(iy0);
         let sy1 = ry1.min(iy1);
         if sy0 < sy1 {
-            // Top corner of this strip.
-            scan_2d(scratch, dst, x0, x1, ry0, sy0, coverage);
-            // Vertical straight band: coverage depends only on `x`.
             let sample_y = f64::from(dst.y + sy0) + 0.5;
             let height = sy1 - sy0;
             let mut start = x0;
@@ -204,16 +410,180 @@ fn scan_side_strip(
                     Rectangle::new((start, sy0).into(), (x1 - start, height).into()),
                 );
             }
-            // Bottom corner of this strip.
-            scan_2d(scratch, dst, x0, x1, sy1, ry1, coverage);
-            return;
         }
+        let bot_start = ry0.max(iy1);
+        if bot_start < ry1 {
+            if let Some((idx, corner_dst)) = bot_corner {
+                record_corner_damage(scratch, idx, corner_dst, dst, x0, x1, bot_start, ry1);
+            } else {
+                scan_2d(scratch, dst, x0, x1, bot_start, ry1, coverage);
+            }
+        }
+        return;
     }
     scan_2d(scratch, dst, x0, x1, ry0, ry1, coverage);
 }
 
 // Pixman's software path groups equal-coverage runs; the GLES path evaluates the mask in its shader.
-// Straight edge bands are 1D (evaluated once per row or column); only corners evaluate 2D pixels.
+// Straight edge bands are 1D (evaluated once per row or column); solid-color integer-aligned corners
+// blit pre-rasterized shared ARGB8888 corner textures instead of issuing dozens of tiny draw_solid calls.
+fn draw_solid_with_corners(
+    frame: &mut PixmanFrame<'_, '_>,
+    draw: &Draw<'_>,
+    shape: Shape,
+    fill: bool,
+    straight: (f64, f64, f64, f64),
+    color: [f32; 4],
+    corner_cache: Option<(CornerCacheKey, CornerRects)>,
+    coverage: impl Fn(f64, f64) -> f64,
+) -> Result<(), PixmanError> {
+    let corners = match corner_cache {
+        Some((key, rects)) => {
+            let textures = get_or_build_corners(frame, key, &rects.dst, color, &coverage)?;
+            Some((rects.dst, textures))
+        }
+        None => None,
+    };
+    let bands = shape_opaque_bands(shape, draw.dst.loc);
+    let base_color = Color32F::from(color);
+    SPAN_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.clear_all();
+        let mut edges = std::mem::take(&mut scratch.edges);
+        edges.clear();
+        edges.extend_from_slice(draw.damage);
+
+        for band in bands.into_iter().flatten() {
+            if fill {
+                for &damage in &edges {
+                    if let Some(inter) = damage.intersection(band) {
+                        scratch.push(255, inter);
+                    }
+                }
+            }
+            edges = Rectangle::subtract_rects_many_in_place(edges, [band]);
+        }
+
+        let (ix0, ix1) = straight_pixel_range(straight.0, straight.1, draw.dst.loc.x);
+        let (iy0, iy1) = straight_pixel_range(straight.2, straight.3, draw.dst.loc.y);
+        let dst = draw.dst.loc;
+        let corner_dsts = corners.as_ref().map(|(dsts, _)| *dsts);
+
+        for rect in &edges {
+            let rx0 = rect.loc.x;
+            let rx1 = rect.loc.x + rect.size.w;
+            let ry0 = rect.loc.y;
+            let ry1 = rect.loc.y + rect.size.h;
+            if ix0 < ix1 {
+                let left_end = rx1.min(ix0);
+                if rx0 < left_end {
+                    scan_vertical_strip(
+                        &mut scratch,
+                        dst,
+                        rx0,
+                        left_end,
+                        ry0,
+                        ry1,
+                        iy0,
+                        iy1,
+                        corner_dsts.map(|d| (0, d[0])),
+                        corner_dsts.map(|d| (2, d[2])),
+                        &coverage,
+                    );
+                }
+                let sx0 = rx0.max(ix0);
+                let sx1 = rx1.min(ix1);
+                if sx0 < sx1 {
+                    let sample_x = f64::from(dst.x + sx0) + 0.5;
+                    let width = sx1 - sx0;
+                    let mut start = ry0;
+                    let mut previous = 0u8;
+                    for y in ry0..ry1 {
+                        let alpha = to_alpha_u8(coverage(sample_x, f64::from(dst.y + y) + 0.5));
+                        if alpha != previous {
+                            if previous != 0 {
+                                scratch.push(
+                                    previous,
+                                    Rectangle::new(
+                                        (sx0, start).into(),
+                                        (width, y - start).into(),
+                                    ),
+                                );
+                            }
+                            start = y;
+                            previous = alpha;
+                        }
+                    }
+                    if previous != 0 {
+                        scratch.push(
+                            previous,
+                            Rectangle::new((sx0, start).into(), (width, ry1 - start).into()),
+                        );
+                    }
+                }
+                let right_start = rx0.max(ix1);
+                if right_start < rx1 {
+                    scan_vertical_strip(
+                        &mut scratch,
+                        dst,
+                        right_start,
+                        rx1,
+                        ry0,
+                        ry1,
+                        iy0,
+                        iy1,
+                        corner_dsts.map(|d| (1, d[1])),
+                        corner_dsts.map(|d| (3, d[3])),
+                        &coverage,
+                    );
+                }
+            } else {
+                scan_vertical_strip(
+                    &mut scratch,
+                    dst,
+                    rx0,
+                    rx1,
+                    ry0,
+                    ry1,
+                    iy0,
+                    iy1,
+                    None,
+                    None,
+                    &coverage,
+                );
+            }
+        }
+        scratch.edges = edges;
+        let res = scratch.drain_each(|alpha, damage| {
+            frame.draw_solid(draw.dst, damage, base_color * (f32::from(alpha) / 255.))
+        });
+        if let Some((dsts, textures)) = &corners {
+            let mut corner_res = res;
+            for i in 0..4 {
+                if corner_res.is_ok() && !scratch.corner_damage[i].is_empty() {
+                    let c_dst = dsts[i];
+                    let src = Rectangle::from_size(
+                        (f64::from(c_dst.size.w), f64::from(c_dst.size.h)).into(),
+                    );
+                    corner_res = frame.render_texture_from_to(
+                        &textures[i],
+                        src,
+                        c_dst,
+                        &scratch.corner_damage[i],
+                        &[],
+                        Transform::Normal,
+                        1.0,
+                    );
+                }
+                scratch.corner_damage[i].clear();
+            }
+            corner_res
+        } else {
+            res
+        }
+    })
+}
+
 fn for_each_shape_span<E>(
     draw: &Draw<'_>,
     shape: Shape,
@@ -251,12 +621,25 @@ fn for_each_shape_span<E>(
             let ry0 = rect.loc.y;
             let ry1 = rect.loc.y + rect.size.h;
             if ix0 < ix1 {
+                let left_end = rx1.min(ix0);
+                if rx0 < left_end {
+                    scan_vertical_strip(
+                        &mut scratch,
+                        dst,
+                        rx0,
+                        left_end,
+                        ry0,
+                        ry1,
+                        iy0,
+                        iy1,
+                        None,
+                        None,
+                        &coverage,
+                    );
+                }
                 let sx0 = rx0.max(ix0);
                 let sx1 = rx1.min(ix1);
                 if sx0 < sx1 {
-                    // Left strip (2D corners + 1D vertical straight edge).
-                    scan_side_strip(&mut scratch, dst, rx0, sx0, ry0, ry1, iy0, iy1, &coverage);
-                    // Horizontal straight middle: coverage depends only on `y`.
                     let sample_x = f64::from(dst.x + sx0) + 0.5;
                     let width = sx1 - sx0;
                     let mut start = ry0;
@@ -283,12 +666,38 @@ fn for_each_shape_span<E>(
                             Rectangle::new((sx0, start).into(), (width, ry1 - start).into()),
                         );
                     }
-                    // Right strip (2D corners + 1D vertical straight edge).
-                    scan_side_strip(&mut scratch, dst, sx1, rx1, ry0, ry1, iy0, iy1, &coverage);
-                    continue;
                 }
+                let right_start = rx0.max(ix1);
+                if right_start < rx1 {
+                    scan_vertical_strip(
+                        &mut scratch,
+                        dst,
+                        right_start,
+                        rx1,
+                        ry0,
+                        ry1,
+                        iy0,
+                        iy1,
+                        None,
+                        None,
+                        &coverage,
+                    );
+                }
+            } else {
+                scan_vertical_strip(
+                    &mut scratch,
+                    dst,
+                    rx0,
+                    rx1,
+                    ry0,
+                    ry1,
+                    iy0,
+                    iy1,
+                    None,
+                    None,
+                    &coverage,
+                );
             }
-            scan_side_strip(&mut scratch, dst, rx0, rx1, ry0, ry1, iy0, iy1, &coverage);
         }
         scratch.edges = edges;
         scratch.drain_each(emit)
@@ -339,7 +748,6 @@ impl AppearanceRenderer for PixmanRenderer {
         frame: &mut Self::Frame<'_, '_>,
         image: &super::super::transition::WindowImage<Self>,
     ) -> Result<(), Self::Error> {
-        use smithay::backend::renderer::FrameContext;
         let mut renderer = frame.renderer();
         image.prepare_group(renderer.as_mut())
     }
@@ -396,19 +804,35 @@ impl AppearanceRenderer for PixmanRenderer {
         color: [f32; 4],
         draw: Draw<'_>,
     ) -> Result<(), Self::Error> {
+        let scaled_color = color.map(|c| c * draw.alpha);
         let bands = shape_opaque_bands(shape, draw.dst.loc);
         if damage_inside_bands(draw.damage, bands) {
-            return frame.draw_solid(draw.dst, draw.damage, Color32F::from(color) * draw.alpha);
+            return frame.draw_solid(draw.dst, draw.damage, Color32F::from(scaled_color));
         }
         let eval = shape.eval();
-        let base_color = Color32F::from(color) * draw.alpha;
-        for_each_shape_span(
+        let straight = shape.straight_bounds();
+        let corner_cache = (shape.radius > 0. && is_integer_rect(shape.rect))
+            .then(|| compute_corner_rects(shape.rect, straight))
+            .flatten()
+            .map(|rects| {
+                let key = CornerCacheKey::Shape {
+                    radius: f64_bits(shape.radius),
+                    sx: f64_bits(shape.scale.x),
+                    sy: f64_bits(shape.scale.y),
+                    color: color_bits(scaled_color),
+                    dims: rects.dims,
+                };
+                (key, rects)
+            });
+        draw_solid_with_corners(
+            frame,
             &draw,
             shape,
             true,
-            shape.straight_bounds(),
+            straight,
+            scaled_color,
+            corner_cache,
             |px, py| eval.coverage(px, py),
-            |alpha, damage| frame.draw_solid(draw.dst, damage, base_color * (f32::from(alpha) / 255.)),
         )
     }
 
@@ -426,12 +850,28 @@ impl AppearanceRenderer for PixmanRenderer {
         let inner_eval = ring.shape.eval();
         let outer_eval = outer.eval();
         let straight = intersect_straight(ring.shape.straight_bounds(), outer.straight_bounds());
-        let base_color = Color32F::from(ring.color);
-        for_each_shape_span(
+        let corner_cache = (is_integer_rect(ring.shape.rect) && is_integer_rect(outer.rect))
+            .then(|| compute_corner_rects(outer.rect, straight))
+            .flatten()
+            .map(|rects| {
+                let key = CornerCacheKey::Ring {
+                    radius: f64_bits(ring.shape.radius),
+                    width: f64_bits(ring.width),
+                    sx: f64_bits(ring.shape.scale.x),
+                    sy: f64_bits(ring.shape.scale.y),
+                    color: color_bits(ring.color),
+                    dims: rects.dims,
+                };
+                (key, rects)
+            });
+        draw_solid_with_corners(
+            frame,
             &draw,
             ring.shape,
             false,
             straight,
+            ring.color,
+            corner_cache,
             |px, py| {
                 let inner = inner_eval.coverage(px, py);
                 if inner == 1. {
@@ -441,7 +881,6 @@ impl AppearanceRenderer for PixmanRenderer {
                     ((outer - inner) / (1. - inner)).clamp(0., 1.)
                 }
             },
-            |alpha, damage| frame.draw_solid(draw.dst, damage, base_color * (f32::from(alpha) / 255.)),
         )
     }
 
@@ -465,12 +904,38 @@ impl AppearanceRenderer for PixmanRenderer {
             shadow.caster.straight_sdf_bounds()
         };
         let straight = intersect_straight(shadow.window_shape.straight_bounds(), caster_straight);
-        let base_color = Color32F::from(shadow.color);
-        for_each_shape_span(
+        let corner_cache = (is_integer_rect(shadow.window_shape.rect)
+            && is_integer_rect(shadow.caster.rect))
+        .then(|| compute_corner_rects(shadow.outer_rect(), straight))
+        .flatten()
+        .map(|rects| {
+            let w = shadow.window_shape.rect;
+            let c = shadow.caster.rect;
+            let key = CornerCacheKey::Shadow {
+                win_radius: f64_bits(shadow.window_shape.radius),
+                caster_radius: f64_bits(shadow.caster.radius),
+                blur: f64_bits(blur),
+                sx: f64_bits(shadow.window_shape.scale.x),
+                sy: f64_bits(shadow.window_shape.scale.y),
+                offsets: [
+                    f64_bits(c.loc.x - w.loc.x),
+                    f64_bits((c.loc.x + c.size.w) - (w.loc.x + w.size.w)),
+                    f64_bits(c.loc.y - w.loc.y),
+                    f64_bits((c.loc.y + c.size.h) - (w.loc.y + w.size.h)),
+                ],
+                color: color_bits(shadow.color),
+                dims: rects.dims,
+            };
+            (key, rects)
+        });
+        draw_solid_with_corners(
+            frame,
             &draw,
             shadow.window_shape,
             false,
             straight,
+            shadow.color,
+            corner_cache,
             |px, py| {
                 let inner = win_eval.coverage(px, py);
                 if inner >= 1. {
@@ -491,7 +956,6 @@ impl AppearanceRenderer for PixmanRenderer {
                 };
                 (falloff * (1. - inner)).clamp(0., 1.)
             },
-            |alpha, damage| frame.draw_solid(draw.dst, damage, base_color * (f32::from(alpha) / 255.)),
         )
     }
 

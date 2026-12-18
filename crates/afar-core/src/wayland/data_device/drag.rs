@@ -164,6 +164,9 @@ impl State {
     }
 
     pub(in super::super) fn refresh_drag(&mut self) {
+        if self.data_device.drag.is_none() && self.data_device.toplevel_drag.is_none() {
+            return;
+        }
         if self
             .data_device
             .drag

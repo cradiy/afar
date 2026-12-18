@@ -282,11 +282,21 @@ impl WaylandServer {
             self.state.refresh_constraints(false);
             if let Some(location) = self.state.constrain_pointer(location) {
                 self.state.sync_pointer(location, time, true);
-                self.drain_pending_titlebar_action();
-                self.refresh_switcher_hover();
-                self.refresh_overview_hover();
-                self.refresh_snap_picker_hover(location);
-                self.refresh_snap_divider_hover(location);
+                if self.state.pending_titlebar_action.is_some() {
+                    self.drain_pending_titlebar_action();
+                }
+                if self.state.switcher.visible_on(None) {
+                    self.refresh_switcher_hover();
+                }
+                if self.state.overview.visible_on(None) {
+                    self.refresh_overview_hover();
+                }
+                if self.state.snap_overlay.visible_on(None) {
+                    self.refresh_snap_picker_hover(location);
+                }
+                if self.has_snap_dividers() {
+                    self.refresh_snap_divider_hover(location);
+                }
             }
             self.state.refresh_constraints(true);
         }

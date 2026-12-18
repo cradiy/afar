@@ -1467,6 +1467,12 @@ impl State {
     }
 
     pub(super) fn refresh_agent_view_hover(&mut self, location: Point<f64, Logical>) {
+        if self.agent_spaces.view.is_none() {
+            if self.agent_spaces.hovered_button.take().is_some() {
+                self.output_update = true;
+            }
+            return;
+        }
         if self.session_lock.active() || self.screenshot.is_active() {
             if self.agent_spaces.hovered_button.take().is_some() {
                 self.output_update = true;

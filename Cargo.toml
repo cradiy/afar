@@ -40,5 +40,9 @@ fontdb = { version = "0.24.0", default-features = false, features = ["fs"] }
 png = "0.18.1"
 resvg = { version = "0.49.0", default-features = false }
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
