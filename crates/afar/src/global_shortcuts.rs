@@ -265,6 +265,9 @@ impl Registry {
     }
 
     pub fn dispatch_wayland_notices(&mut self, server: &WaylandServer) {
+        if self.notices.is_empty() {
+            return;
+        }
         let mut remaining = Vec::new();
         for notice in self.notices.drain(..) {
             match notice.owner {
@@ -299,6 +302,9 @@ impl Registry {
     }
 
     pub fn refresh(&mut self, server: &WaylandServer, settings: &Settings) {
+        if self.entries.is_empty() && self.wayland_configured_active.is_empty() {
+            return;
+        }
         let modifiers = server.physical_keyboard_modifiers();
         let mut released = Vec::new();
         let mut revoked = Vec::new();

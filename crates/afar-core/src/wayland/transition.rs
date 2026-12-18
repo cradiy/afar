@@ -310,11 +310,45 @@ impl FocusTransition {
     }
 }
 
+/// Cache key validating reuse of a calm window's `Rc<WindowImage<R>>` across
+/// frames when neither surface commits, metadata, placement, nor chrome state
+/// changed.
+#[derive(Clone, PartialEq)]
+pub(super) struct WindowImageKey {
+    pub context: ErasedContextId,
+    pub surface_generation: u64,
+    pub metadata_generation: u64,
+    pub output_origin: Point<i32, Logical>,
+    pub scale: Scale<f64>,
+    pub viewport: Rectangle<i32, Physical>,
+    pub render_origin: Point<f64, Logical>,
+    pub resize: Scale<f64>,
+    pub shape: Option<super::appearance::Shape>,
+    pub opacity: f32,
+    pub fullscreen: bool,
+    pub has_programs: bool,
+    pub titlebar_height: i32,
+    pub titlebar_loc: Point<f64, Physical>,
+    pub titlebar_width_logical: i32,
+    pub titlebar_corner_radius: u32,
+    pub titlebar_focus_step: u8,
+    pub titlebar_maximized: bool,
+    pub titlebar_hovered: Option<super::titlebar::TitlebarButtonKind>,
+    pub titlebar_pressed: Option<super::titlebar::TitlebarButtonKind>,
+    pub titlebar_style_revision: u64,
+}
+
+#[derive(Default)]
+struct StoredVisual {
+    frame: Option<Box<dyn Any>>,
+    key: Option<WindowImageKey>,
+}
+
 #[derive(Default)]
 pub(super) struct Visual {
     pub opening: Option<Opening>,
     pub focus: Option<FocusTransition>,
-    frame: RefCell<Option<Box<dyn Any>>>,
+    stored: RefCell<StoredVisual>,
     revision: Cell<CommitCounter>,
     texels: Cell<u64>,
     fullscreen: Cell<bool>,
@@ -335,11 +369,28 @@ impl Visual {
     }
 
     pub(super) fn has_frame(&self) -> bool {
-        self.frame.borrow().is_some()
+        self.stored.borrow().frame.is_some()
+    }
+
+    pub(super) fn cached_image<R: AppearanceRenderer>(
+        &self,
+        key: &WindowImageKey,
+    ) -> Option<Rc<WindowImage<R>>> {
+        let stored = self.stored.borrow();
+        if stored.key.as_ref() != Some(key) {
+            return None;
+        }
+        stored
+            .frame
+            .as_ref()?
+            .downcast_ref::<Rc<WindowImage<R>>>()
+            .cloned()
     }
 
     pub fn invalidate_frame(&self) {
-        if self.frame.borrow_mut().take().is_some() {
+        let mut stored = self.stored.borrow_mut();
+        stored.key = None;
+        if stored.frame.take().is_some() {
             let mut revision = self.revision.get();
             revision.increment();
             self.revision.set(revision);
@@ -350,8 +401,18 @@ impl Visual {
     pub fn remember<R: AppearanceRenderer>(
         &self,
         image: Rc<WindowImage<R>>,
+        rect: Rectangle<f64, Logical>,
+        fullscreen: bool,
+    ) {
+        self.remember_with_key(image, rect, fullscreen, None);
+    }
+
+    pub fn remember_with_key<R: AppearanceRenderer>(
+        &self,
+        image: Rc<WindowImage<R>>,
         _: Rectangle<f64, Logical>,
         fullscreen: bool,
+        key: Option<WindowImageKey>,
     ) {
         self.fullscreen.set(fullscreen && !image.bounds.is_empty());
         let mut revision = self.revision.get();
@@ -392,12 +453,23 @@ impl Visual {
                     .map(BlurElement::scratch_texels)
                     .sum::<u64>(),
         );
-        *self.frame.borrow_mut() = Some(Box::new(image));
+        let mut stored = self.stored.borrow_mut();
+        stored.key = key;
+        if let Some(slot) = stored
+            .frame
+            .as_mut()
+            .and_then(|boxed| boxed.downcast_mut::<Rc<WindowImage<R>>>())
+        {
+            *slot = image;
+        } else {
+            stored.frame = Some(Box::new(image));
+        }
     }
 
     fn image<R: AppearanceRenderer>(&self) -> Option<Rc<WindowImage<R>>> {
-        self.frame
+        self.stored
             .borrow()
+            .frame
             .as_ref()?
             .downcast_ref::<Rc<WindowImage<R>>>()
             .cloned()
@@ -1365,7 +1437,7 @@ impl State {
         visual: Visual,
         shift: Point<f64, Logical>,
     ) {
-        if visual.frame.borrow().is_none() || visual.texels.get() > MAX_TEXELS {
+        if !visual.has_frame() || visual.texels.get() > MAX_TEXELS {
             return;
         }
         self.layers.closing.retain(|entry| entry.surface != surface);

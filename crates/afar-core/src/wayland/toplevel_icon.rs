@@ -402,6 +402,7 @@ impl State {
         });
         if window.icon.as_ref().map(|icon| icon.id) != icon.as_ref().map(|icon| icon.id) {
             window.icon = icon;
+            window.metadata_generation = window.metadata_generation.wrapping_add(1);
             let id = window.id.clone();
             self.observe_window(&id, WindowChange::Full);
         }
@@ -422,7 +423,9 @@ impl State {
             .as_deref()
             .and_then(|data| self.icons.snapshot_x11(data, existing.as_ref()));
         if existing.as_ref().map(|icon| icon.id) != next.as_ref().map(|icon| icon.id) {
-            self.windows.get_mut(surface).unwrap().icon = next;
+            let window = self.windows.get_mut(surface).unwrap();
+            window.icon = next;
+            window.metadata_generation = window.metadata_generation.wrapping_add(1);
             self.observe_window(&id, WindowChange::Full);
             self.output_update = true;
         }

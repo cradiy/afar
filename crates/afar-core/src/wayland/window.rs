@@ -86,6 +86,11 @@ pub struct Window {
     pub(super) layout_limits: Option<(Size<i32, Logical>, Size<i32, Logical>)>,
     pub(super) cached_content_geometry: Option<Rectangle<i32, Logical>>,
     pub(super) cached_input_region: Option<smithay::wayland::compositor::RegionAttributes>,
+    pub(super) cached_fast_hit_rect: Option<Rectangle<i32, Logical>>,
+    pub(super) cached_surface_bbox: Option<Rectangle<i32, Logical>>,
+    pub(super) surface_generation: u64,
+    pub(super) metadata_generation: u64,
+    pub(super) chrome: std::cell::RefCell<super::appearance::WindowChromeCache>,
     pub(super) decoration: super::decoration::DecorationState,
     pub(super) titlebar_height: i32,
     pub(super) titlebar_cache: std::cell::RefCell<Option<super::titlebar::TitlebarCache>>,
@@ -516,10 +521,80 @@ impl State {
         let Some(window) = self.windows.get(surface_id) else {
             return false;
         };
-        let next = window.compute_content_geometry();
+        let (next, fast_hit_rect, surface_bbox, input_region) = if !window.mapped {
+            (None, None, None, None)
+        } else {
+            let surface = window.surface();
+            let has_subsurfaces = !smithay::wayland::compositor::get_children(surface).is_empty();
+            let is_native = window.native().is_some();
+            if !has_subsurfaces {
+                let (has_buf, view, xdg_geom, input_region) = with_states(surface, |states| {
+                    let (has_buf, view) = states
+                        .data_map
+                        .get::<smithay::backend::renderer::utils::RendererSurfaceStateUserData>()
+                        .map(|data| {
+                            let guard = data.lock().unwrap();
+                            (guard.buffer().is_some(), guard.view())
+                        })
+                        .unwrap_or((false, None));
+                    let xdg_geom = is_native
+                        .then(|| {
+                            states
+                                .cached_state
+                                .get::<SurfaceCachedState>()
+                                .current()
+                                .geometry
+                        })
+                        .flatten();
+                    let input_region = states
+                        .cached_state
+                        .get::<smithay::wayland::compositor::SurfaceAttributes>()
+                        .current()
+                        .input_region
+                        .clone();
+                    (has_buf, view, xdg_geom, input_region)
+                });
+                let bounds = view.map_or_else(
+                    || Rectangle::new((0, 0).into(), (0, 0).into()),
+                    |view| {
+                        Rectangle::new((0, 0).into(), (0, 0).into())
+                            .merge(Rectangle::new(view.offset, view.dst))
+                    },
+                );
+                let content = if is_native {
+                    xdg_geom
+                        .and_then(|geom| geom.intersection(bounds))
+                        .unwrap_or(bounds)
+                } else {
+                    bounds
+                };
+                let fast_hit = (has_buf && input_region.is_none())
+                    .then_some(view)
+                    .flatten()
+                    .filter(|v| v.offset == (0, 0).into() && v.dst.w > 0 && v.dst.h > 0)
+                    .map(|v| Rectangle::from_size(v.dst));
+                (Some(content), fast_hit, Some(bounds), input_region)
+            } else {
+                let content = window.compute_content_geometry();
+                let bbox = smithay::desktop::utils::bbox_from_surface_tree(surface, (0, 0));
+                let input_region = with_states(surface, |states| {
+                    states
+                        .cached_state
+                        .get::<smithay::wayland::compositor::SurfaceAttributes>()
+                        .current()
+                        .input_region
+                        .clone()
+                });
+                (content, None, Some(bbox), input_region)
+            }
+        };
         let window = self.windows.get_mut(surface_id).unwrap();
         let changed = window.cached_content_geometry != next;
         window.cached_content_geometry = next;
+        window.cached_fast_hit_rect = fast_hit_rect;
+        window.cached_surface_bbox = surface_bbox;
+        window.cached_input_region = input_region;
+        window.surface_generation = window.surface_generation.wrapping_add(1);
         changed
     }
 
@@ -922,6 +997,11 @@ impl XdgShellHandler for State {
                 layout_limits: None,
                 cached_content_geometry: None,
                 cached_input_region: None,
+                cached_fast_hit_rect: None,
+                cached_surface_bbox: None,
+                surface_generation: 0,
+                metadata_generation: 0,
+                chrome: Default::default(),
                 decoration: Default::default(),
                 titlebar_height: 0,
                 titlebar_cache: Default::default(),
@@ -1004,6 +1084,9 @@ impl XdgShellHandler for State {
 
     fn title_changed(&mut self, native: ToplevelSurface) {
         let surface = native.wl_surface().id();
+        if let Some(window) = self.windows.get_mut(&surface) {
+            window.metadata_generation = window.metadata_generation.wrapping_add(1);
+        }
         self.refresh_foreign_toplevel(&surface);
         self.refresh_window_decoration(&surface, true);
         self.placement_update |= self.windows.get(&surface).is_some_and(Window::is_mapped);
@@ -1011,6 +1094,9 @@ impl XdgShellHandler for State {
 
     fn app_id_changed(&mut self, native: ToplevelSurface) {
         let surface = native.wl_surface().id();
+        if let Some(window) = self.windows.get_mut(&surface) {
+            window.metadata_generation = window.metadata_generation.wrapping_add(1);
+        }
         self.refresh_foreign_toplevel(&surface);
         self.refresh_window_decoration(&surface, true);
         self.placement_update |= self.windows.get(&surface).is_some_and(Window::is_mapped);

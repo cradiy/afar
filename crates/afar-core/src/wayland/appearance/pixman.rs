@@ -2,89 +2,297 @@ use super::*;
 use smithay::backend::renderer::{
     Color32F, Frame, element::surface::WaylandSurfaceTexture, pixman::PixmanRenderer,
 };
-use std::collections::BTreeMap;
+use std::cell::RefCell;
 
-// Pixman's software path groups equal-coverage runs; the GLES path evaluates the mask in its shader.
-fn spans(
-    dst: Rectangle<i32, Physical>,
+struct SpanScratch {
+    buckets: [Vec<Rectangle<i32, Physical>>; 256],
+    non_empty: [u64; 4],
+    edges: Vec<Rectangle<i32, Physical>>,
+}
+
+impl SpanScratch {
+    fn new() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| Vec::new()),
+            non_empty: [0; 4],
+            edges: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, alpha: u8, rect: Rectangle<i32, Physical>) {
+        let idx = usize::from(alpha);
+        self.buckets[idx].push(rect);
+        self.non_empty[idx >> 6] |= 1u64 << (idx & 63);
+    }
+
+    fn clear_all(&mut self) {
+        for word_idx in 0..4 {
+            let mut word = self.non_empty[word_idx];
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                self.buckets[(word_idx << 6) | bit].clear();
+                word &= word - 1;
+            }
+            self.non_empty[word_idx] = 0;
+        }
+    }
+
+    fn drain_each<E>(
+        &mut self,
+        mut f: impl FnMut(u8, &[Rectangle<i32, Physical>]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut err = None;
+        for word_idx in 0..4 {
+            let mut word = self.non_empty[word_idx];
+            self.non_empty[word_idx] = 0;
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                let alpha = (word_idx << 6) | bit;
+                if err.is_none()
+                    && let Err(e) = f(alpha as u8, &self.buckets[alpha])
+                {
+                    err = Some(e);
+                }
+                self.buckets[alpha].clear();
+                word &= word - 1;
+            }
+        }
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+thread_local! {
+    static SPAN_SCRATCH: RefCell<SpanScratch> = RefCell::new(SpanScratch::new());
+}
+
+#[inline]
+fn to_alpha_u8(coverage: f64) -> u8 {
+    (coverage * 255.).round() as u8
+}
+
+#[inline]
+fn shape_opaque_bands(
+    shape: Shape,
+    dst_loc: Point<i32, Physical>,
+) -> [Option<Rectangle<i32, Physical>>; 2] {
+    let rect = shape.rect;
+    let rx = shape.radius * shape.scale.x;
+    let ry = shape.radius * shape.scale.y;
+    let mut band_h = inward_opaque_region(Rectangle::new(
+        (rect.loc.x + rx, rect.loc.y).into(),
+        ((rect.size.w - 2. * rx).max(0.), rect.size.h).into(),
+    ));
+    if let Some(band) = &mut band_h {
+        band.loc -= dst_loc;
+    }
+    let mut band_v = inward_opaque_region(Rectangle::new(
+        (rect.loc.x, rect.loc.y + ry).into(),
+        (rect.size.w, (rect.size.h - 2. * ry).max(0.)).into(),
+    ));
+    if let Some(band) = &mut band_v {
+        band.loc -= dst_loc;
+    }
+    [band_h, band_v]
+}
+
+#[inline]
+fn damage_inside_bands(
     damage: &[Rectangle<i32, Physical>],
-    coverage: impl Fn(Point<f64, Physical>) -> f64,
-) -> BTreeMap<u8, Vec<Rectangle<i32, Physical>>> {
-    let mut spans = BTreeMap::<u8, Vec<_>>::new();
-    for rect in damage {
-        for y in rect.loc.y..rect.loc.y + rect.size.h {
-            let mut start = rect.loc.x;
-            let mut previous = 0;
-            for x in rect.loc.x..=rect.loc.x + rect.size.w {
-                let alpha = if x == rect.loc.x + rect.size.w {
-                    0
-                } else {
-                    (coverage(
-                        (
-                            f64::from(dst.loc.x + x) + 0.5,
-                            f64::from(dst.loc.y + y) + 0.5,
-                        )
-                            .into(),
-                    ) * 255.)
-                        .round() as u8
-                };
+    bands: [Option<Rectangle<i32, Physical>>; 2],
+) -> bool {
+    damage.iter().all(|rect| {
+        bands[0].is_some_and(|band| band.contains_rect(*rect))
+            || bands[1].is_some_and(|band| band.contains_rect(*rect))
+    })
+}
+
+#[inline]
+fn intersect_straight(
+    a: (f64, f64, f64, f64),
+    b: (f64, f64, f64, f64),
+) -> (f64, f64, f64, f64) {
+    (a.0.max(b.0), a.1.min(b.1), a.2.max(b.2), a.3.min(b.3))
+}
+
+#[inline]
+fn straight_pixel_range(min_phys: f64, max_phys: f64, dst_origin: i32) -> (i32, i32) {
+    if min_phys > max_phys {
+        return (0, 0);
+    }
+    let start = (min_phys - 0.5 - f64::from(dst_origin)).ceil() as i32;
+    let end = (max_phys - 0.5 - f64::from(dst_origin)).floor() as i32 + 1;
+    if end <= start { (0, 0) } else { (start, end) }
+}
+
+fn scan_2d(
+    scratch: &mut SpanScratch,
+    dst: Point<i32, Physical>,
+    x0: i32,
+    x1: i32,
+    y0: i32,
+    y1: i32,
+    coverage: &impl Fn(f64, f64) -> f64,
+) {
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    for y in y0..y1 {
+        let py = f64::from(dst.y + y) + 0.5;
+        let mut start = x0;
+        let mut previous = 0u8;
+        for x in x0..x1 {
+            let alpha = to_alpha_u8(coverage(f64::from(dst.x + x) + 0.5, py));
+            if alpha != previous {
+                if previous != 0 {
+                    scratch.push(previous, Rectangle::new((start, y).into(), (x - start, 1).into()));
+                }
+                start = x;
+                previous = alpha;
+            }
+        }
+        if previous != 0 {
+            scratch.push(previous, Rectangle::new((start, y).into(), (x1 - start, 1).into()));
+        }
+    }
+}
+
+fn scan_side_strip(
+    scratch: &mut SpanScratch,
+    dst: Point<i32, Physical>,
+    x0: i32,
+    x1: i32,
+    ry0: i32,
+    ry1: i32,
+    iy0: i32,
+    iy1: i32,
+    coverage: &impl Fn(f64, f64) -> f64,
+) {
+    if x0 >= x1 || ry0 >= ry1 {
+        return;
+    }
+    if iy0 < iy1 {
+        let sy0 = ry0.max(iy0);
+        let sy1 = ry1.min(iy1);
+        if sy0 < sy1 {
+            // Top corner of this strip.
+            scan_2d(scratch, dst, x0, x1, ry0, sy0, coverage);
+            // Vertical straight band: coverage depends only on `x`.
+            let sample_y = f64::from(dst.y + sy0) + 0.5;
+            let height = sy1 - sy0;
+            let mut start = x0;
+            let mut previous = 0u8;
+            for x in x0..x1 {
+                let alpha = to_alpha_u8(coverage(f64::from(dst.x + x) + 0.5, sample_y));
                 if alpha != previous {
                     if previous != 0 {
-                        spans
-                            .entry(previous)
-                            .or_default()
-                            .push(Rectangle::new((start, y).into(), (x - start, 1).into()));
+                        scratch.push(
+                            previous,
+                            Rectangle::new((start, sy0).into(), (x - start, height).into()),
+                        );
                     }
                     start = x;
                     previous = alpha;
                 }
             }
+            if previous != 0 {
+                scratch.push(
+                    previous,
+                    Rectangle::new((start, sy0).into(), (x1 - start, height).into()),
+                );
+            }
+            // Bottom corner of this strip.
+            scan_2d(scratch, dst, x0, x1, sy1, ry1, coverage);
+            return;
         }
     }
-    spans
+    scan_2d(scratch, dst, x0, x1, ry0, ry1, coverage);
 }
 
-fn shape_spans(
+// Pixman's software path groups equal-coverage runs; the GLES path evaluates the mask in its shader.
+// Straight edge bands are 1D (evaluated once per row or column); only corners evaluate 2D pixels.
+fn for_each_shape_span<E>(
     draw: &Draw<'_>,
     shape: Shape,
     fill: bool,
-    coverage: impl Fn(Point<f64, Physical>) -> f64,
-) -> BTreeMap<u8, Vec<Rectangle<i32, Physical>>> {
-    let rect = shape.rect;
-    let rx = shape.radius * shape.scale.x;
-    let ry = shape.radius * shape.scale.y;
-    // The straight bands are entirely inside the mask. Only rasterize the
-    // damage along the curved corners and subpixel edges.
-    let bands = [
-        Rectangle::new(
-            (rect.loc.x + rx, rect.loc.y).into(),
-            ((rect.size.w - 2. * rx).max(0.), rect.size.h).into(),
-        ),
-        Rectangle::new(
-            (rect.loc.x, rect.loc.y + ry).into(),
-            (rect.size.w, (rect.size.h - 2. * ry).max(0.)).into(),
-        ),
-    ];
-    let bands = bands
-        .into_iter()
-        .filter_map(inward_opaque_region)
-        .map(|mut band| {
-            band.loc -= draw.dst.loc;
-            band
-        });
-    let mut edges = draw.damage.to_vec();
-    let mut center = Vec::new();
-    for band in bands {
-        if fill {
-            center.extend(edges.iter().filter_map(|damage| damage.intersection(band)));
+    straight: (f64, f64, f64, f64),
+    coverage: impl Fn(f64, f64) -> f64,
+    emit: impl FnMut(u8, &[Rectangle<i32, Physical>]) -> Result<(), E>,
+) -> Result<(), E> {
+    let bands = shape_opaque_bands(shape, draw.dst.loc);
+    SPAN_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.clear_all();
+        let mut edges = std::mem::take(&mut scratch.edges);
+        edges.clear();
+        edges.extend_from_slice(draw.damage);
+
+        for band in bands.into_iter().flatten() {
+            if fill {
+                for &damage in &edges {
+                    if let Some(inter) = damage.intersection(band) {
+                        scratch.push(255, inter);
+                    }
+                }
+            }
+            edges = Rectangle::subtract_rects_many_in_place(edges, [band]);
         }
-        edges = Rectangle::subtract_rects_many_in_place(edges, [band]);
-    }
-    let mut spans = spans(draw.dst, &edges, coverage);
-    if !center.is_empty() {
-        spans.entry(255).or_default().append(&mut center);
-    }
-    spans
+
+        let (ix0, ix1) = straight_pixel_range(straight.0, straight.1, draw.dst.loc.x);
+        let (iy0, iy1) = straight_pixel_range(straight.2, straight.3, draw.dst.loc.y);
+        let dst = draw.dst.loc;
+
+        for rect in &edges {
+            let rx0 = rect.loc.x;
+            let rx1 = rect.loc.x + rect.size.w;
+            let ry0 = rect.loc.y;
+            let ry1 = rect.loc.y + rect.size.h;
+            if ix0 < ix1 {
+                let sx0 = rx0.max(ix0);
+                let sx1 = rx1.min(ix1);
+                if sx0 < sx1 {
+                    // Left strip (2D corners + 1D vertical straight edge).
+                    scan_side_strip(&mut scratch, dst, rx0, sx0, ry0, ry1, iy0, iy1, &coverage);
+                    // Horizontal straight middle: coverage depends only on `y`.
+                    let sample_x = f64::from(dst.x + sx0) + 0.5;
+                    let width = sx1 - sx0;
+                    let mut start = ry0;
+                    let mut previous = 0u8;
+                    for y in ry0..ry1 {
+                        let alpha = to_alpha_u8(coverage(sample_x, f64::from(dst.y + y) + 0.5));
+                        if alpha != previous {
+                            if previous != 0 {
+                                scratch.push(
+                                    previous,
+                                    Rectangle::new(
+                                        (sx0, start).into(),
+                                        (width, y - start).into(),
+                                    ),
+                                );
+                            }
+                            start = y;
+                            previous = alpha;
+                        }
+                    }
+                    if previous != 0 {
+                        scratch.push(
+                            previous,
+                            Rectangle::new((sx0, start).into(), (width, ry1 - start).into()),
+                        );
+                    }
+                    // Right strip (2D corners + 1D vertical straight edge).
+                    scan_side_strip(&mut scratch, dst, sx1, rx1, ry0, ry1, iy0, iy1, &coverage);
+                    continue;
+                }
+            }
+            scan_side_strip(&mut scratch, dst, rx0, rx1, ry0, ry1, iy0, iy1, &coverage);
+        }
+        scratch.edges = edges;
+        scratch.drain_each(emit)
+    })
 }
 
 impl AppearanceRenderer for PixmanRenderer {
@@ -145,28 +353,41 @@ impl AppearanceRenderer for PixmanRenderer {
         shape: Option<Shape>,
         draw: Draw<'_>,
     ) -> Result<(), Self::Error> {
-        let spans = shape.map_or_else(
-            || BTreeMap::from([(255, draw.damage.to_vec())]),
-            |shape| shape_spans(&draw, shape, true, |point| shape.coverage(point)),
-        );
-        for (alpha, damage) in spans {
-            let alpha = surface.alpha() * draw.alpha * f32::from(alpha) / 255.;
+        let base_alpha = surface.alpha() * draw.alpha;
+        let render_direct = |frame: &mut Self::Frame<'_, '_>,
+                             damage: &[Rectangle<i32, Physical>],
+                             alpha: f32| {
             match surface.texture() {
                 WaylandSurfaceTexture::Texture(texture) => frame.render_texture_from_to(
                     texture,
                     draw.src,
                     draw.dst,
-                    &damage,
+                    damage,
                     &[],
                     surface.transform(),
                     alpha,
-                )?,
+                ),
                 WaylandSurfaceTexture::SolidColor(color) => {
-                    frame.draw_solid(draw.dst, &damage, *color * alpha)?
+                    frame.draw_solid(draw.dst, damage, *color * alpha)
                 }
             }
+        };
+        let Some(shape) = shape else {
+            return render_direct(frame, draw.damage, base_alpha);
+        };
+        let bands = shape_opaque_bands(shape, draw.dst.loc);
+        if damage_inside_bands(draw.damage, bands) {
+            return render_direct(frame, draw.damage, base_alpha);
         }
-        Ok(())
+        let eval = shape.eval();
+        for_each_shape_span(
+            &draw,
+            shape,
+            true,
+            shape.straight_bounds(),
+            |px, py| eval.coverage(px, py),
+            |alpha, damage| render_direct(frame, damage, base_alpha * f32::from(alpha) / 255.),
+        )
     }
     fn draw_shape(
         frame: &mut Self::Frame<'_, '_>,
@@ -175,14 +396,20 @@ impl AppearanceRenderer for PixmanRenderer {
         color: [f32; 4],
         draw: Draw<'_>,
     ) -> Result<(), Self::Error> {
-        for (alpha, damage) in shape_spans(&draw, shape, true, |point| shape.coverage(point)) {
-            frame.draw_solid(
-                draw.dst,
-                &damage,
-                Color32F::from(color) * (draw.alpha * f32::from(alpha) / 255.),
-            )?;
+        let bands = shape_opaque_bands(shape, draw.dst.loc);
+        if damage_inside_bands(draw.damage, bands) {
+            return frame.draw_solid(draw.dst, draw.damage, Color32F::from(color) * draw.alpha);
         }
-        Ok(())
+        let eval = shape.eval();
+        let base_color = Color32F::from(color) * draw.alpha;
+        for_each_shape_span(
+            &draw,
+            shape,
+            true,
+            shape.straight_bounds(),
+            |px, py| eval.coverage(px, py),
+            |alpha, damage| frame.draw_solid(draw.dst, damage, base_color * (f32::from(alpha) / 255.)),
+        )
     }
 
     fn draw_ring(
@@ -191,14 +418,31 @@ impl AppearanceRenderer for PixmanRenderer {
         ring: &Ring,
         draw: Draw<'_>,
     ) -> Result<(), Self::Error> {
-        for (alpha, damage) in shape_spans(&draw, ring.shape, false, |point| ring.coverage(point)) {
-            frame.draw_solid(
-                draw.dst,
-                &damage,
-                Color32F::from(ring.color) * (f32::from(alpha) / 255.),
-            )?;
+        let bands = shape_opaque_bands(ring.shape, draw.dst.loc);
+        if damage_inside_bands(draw.damage, bands) {
+            return Ok(());
         }
-        Ok(())
+        let outer = ring.outer();
+        let inner_eval = ring.shape.eval();
+        let outer_eval = outer.eval();
+        let straight = intersect_straight(ring.shape.straight_bounds(), outer.straight_bounds());
+        let base_color = Color32F::from(ring.color);
+        for_each_shape_span(
+            &draw,
+            ring.shape,
+            false,
+            straight,
+            |px, py| {
+                let inner = inner_eval.coverage(px, py);
+                if inner == 1. {
+                    0.
+                } else {
+                    let outer = outer_eval.coverage(px, py);
+                    ((outer - inner) / (1. - inner)).clamp(0., 1.)
+                }
+            },
+            |alpha, damage| frame.draw_solid(draw.dst, damage, base_color * (f32::from(alpha) / 255.)),
+        )
     }
 
     fn draw_shadow(
@@ -207,18 +451,48 @@ impl AppearanceRenderer for PixmanRenderer {
         shadow: &Shadow,
         draw: Draw<'_>,
     ) -> Result<(), Self::Error> {
-        for (alpha, damage) in
-            shape_spans(&draw, shadow.window_shape, false, |point| {
-                shadow.coverage(point)
-            })
-        {
-            frame.draw_solid(
-                draw.dst,
-                &damage,
-                Color32F::from(shadow.color) * (f32::from(alpha) / 255.),
-            )?;
+        let bands = shape_opaque_bands(shadow.window_shape, draw.dst.loc);
+        if damage_inside_bands(draw.damage, bands) {
+            return Ok(());
         }
-        Ok(())
+        let win_eval = shadow.window_shape.eval();
+        let caster_eval = shadow.caster.eval();
+        let blur = shadow.blur;
+        let inv_blur = if blur > 0. { 1. / blur } else { 0. };
+        let caster_straight = if blur <= 0. {
+            shadow.caster.straight_bounds()
+        } else {
+            shadow.caster.straight_sdf_bounds()
+        };
+        let straight = intersect_straight(shadow.window_shape.straight_bounds(), caster_straight);
+        let base_color = Color32F::from(shadow.color);
+        for_each_shape_span(
+            &draw,
+            shadow.window_shape,
+            false,
+            straight,
+            |px, py| {
+                let inner = win_eval.coverage(px, py);
+                if inner >= 1. {
+                    return 0.;
+                }
+                let falloff = if blur <= 0. {
+                    caster_eval.coverage(px, py)
+                } else {
+                    let dist = caster_eval.distance(px, py);
+                    if dist >= blur {
+                        0.
+                    } else if dist <= 0. {
+                        1.
+                    } else {
+                        let t = 1. - dist * inv_blur;
+                        t * t * t
+                    }
+                };
+                (falloff * (1. - inner)).clamp(0., 1.)
+            },
+            |alpha, damage| frame.draw_solid(draw.dst, damage, base_color * (f32::from(alpha) / 255.)),
+        )
     }
 
     fn draw_dock_transition(

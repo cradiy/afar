@@ -17,7 +17,7 @@ use smithay::{
 };
 
 use super::appearance::{
-    AppearanceRenderer, Ring, RingElement, RoundedSurface, Shadow, ShadowElement, ShadowSpec, Shape,
+    AppearanceRenderer, RingElement, RoundedSurface, ShadowElement, ShadowSpec, Shape,
     SurfaceStyle,
 };
 use super::{ObjectId, Resource, State, WaylandServer, Window, WindowId, WlSurface};
@@ -238,7 +238,7 @@ pub(super) enum SceneNode<'a> {
         window_rect: Rectangle<f64, Logical>,
     },
     Titlebar {
-        window: &'a WindowId,
+        window: &'a Window,
         rect: Rectangle<f64, Logical>,
         maximized: bool,
     },
@@ -246,7 +246,7 @@ pub(super) enum SceneNode<'a> {
     Tree {
         surface: &'a WlSurface,
         origin: Point<f64, Logical>,
-        window: Option<&'a WindowId>,
+        window: Option<&'a Window>,
         layer: Option<&'a super::layer::LayerId>,
         input: bool,
         decorate: bool,
@@ -475,7 +475,7 @@ impl WaylandServer {
                 || self.state.screenshot.is_active()
                 || self.state.agent_spaces.view.is_some());
         let (programs, blur_programs) = self.scene_programs(renderer, overlays_visible)?;
-        let mut elements = Vec::new();
+        let mut elements = Vec::with_capacity(self.state.stacking.len().saturating_mul(4) + 8);
         if let Some(ring) =
             self.state
                 .bell_element::<R>(None, programs.as_ref(), output_origin, scale, output)
@@ -586,13 +586,6 @@ impl WaylandServer {
             && (style.focus_color[3] > 0.
                 || style.inactive_focus_color[3] > 0.
                 || !self.state.focus_color_rules.is_empty());
-        let has_dock = !self.state.closing.is_empty()
-            || self.state.windows.values().any(Window::has_dock_opening);
-        let has_clipped_resize = self
-            .state
-            .windows
-            .values()
-            .any(Window::clips_content_to_displayed_size);
         let programs = if style.corner_radius > 0
             || focus_ring
             || style.inactive_dim > 0.
@@ -600,8 +593,10 @@ impl WaylandServer {
             || self.state.bell.active()
             || overlays_visible
             || !self.state.tabs.is_empty()
-            || has_dock
-            || has_clipped_resize
+            || !self.state.closing.is_empty()
+            || self.state.windows.values().any(|win| {
+                win.has_dock_opening() || win.clips_content_to_displayed_size()
+            })
         {
             Some(renderer.appearance_programs()?)
         } else {
@@ -732,9 +727,10 @@ impl WaylandServer {
                     cursor,
                     ..
                 } => {
+                    let window_id = window.map(|win| &win.id);
                     if decorate
                         && let Some(ring) = self.state.bell_element::<R>(
-                            window,
+                            window_id,
                             programs.as_ref(),
                             output_origin,
                             scale,
@@ -743,36 +739,30 @@ impl WaylandServer {
                     {
                         elements.push(SceneElement::Ring(ring));
                     }
-                    let dock_opening = decorate
-                        && self.state.animate_placements()
-                        && self.window(window.unwrap()).unwrap().has_dock_opening();
+                    let animate_placements = self.state.animate_placements();
+                    let dock_opening =
+                        decorate && animate_placements && window.unwrap().has_dock_opening();
                     let render_origin = if dock_opening {
-                        self.window(window.unwrap())
-                            .unwrap()
-                            .unwarped_surface_origin()
+                        window.unwrap().unwarped_surface_origin()
                     } else {
                         origin
                     };
                     let resize = if dock_opening {
-                        self.window(window.unwrap()).unwrap().layout_content_scale()
+                        window.unwrap().layout_content_scale()
                     } else if decorate {
-                        self.window(window.unwrap()).unwrap().content_scale()
+                        window.unwrap().content_scale()
                     } else {
                         1.0.into()
                     };
                     let rect = if dock_opening {
-                        self.window(window.unwrap())
-                            .unwrap()
-                            .unwarped_appearance_rect()
+                        window.unwrap().unwarped_appearance_rect()
                     } else if decorate {
-                        self.window(window.unwrap()).unwrap().appearance_rect()
+                        window.unwrap().appearance_rect()
                     } else {
                         None
                     };
-                    let clips_resize = decorate
-                        && window
-                            .and_then(|id| self.window(id))
-                            .is_some_and(Window::clips_content_to_displayed_size);
+                    let clips_resize =
+                        decorate && window.is_some_and(Window::clips_content_to_displayed_size);
                     let shape = rect
                         .filter(|_| style.corner_radius > 0 || clips_resize)
                         .map(|rect| Shape::new(rect, style.corner_radius, output_origin, scale));
@@ -793,25 +783,24 @@ impl WaylandServer {
                         )
                     });
                     let animated_layer = layer.and_then(|id| self.state.layer(id)).filter(|ls| {
-                        ls.animates_edge() && self.state.animate_placements() && output.is_some()
+                        ls.animates_edge() && animate_placements && output.is_some()
                     });
                     let opacity = if dock_opening {
                         1.
                     } else if decorate {
-                        self.window(window.unwrap()).unwrap().visual.opacity()
-                            * self.state.window_rule_opacity(window.unwrap())
+                        let win = window.unwrap();
+                        win.visual.opacity() * self.state.window_rule_opacity(&win.id)
                     } else if let Some(ls) = animated_layer {
                         ls.visual_opacity()
                     } else {
                         1.
                     };
-                    let is_focused = window.is_some() && window == focused_window.as_ref();
-                    let focus_weight = window
-                        .and_then(|id| self.window(id))
-                        .map_or(if is_focused { 1.0 } else { 0.0 }, |win| {
-                            win.focus_weight(is_focused)
-                        });
-                    let blocked = window
+                    let is_focused = window_id.is_some() && window_id == focused_window.as_ref();
+                    let focus_weight = window.map_or(
+                        if is_focused { 1.0 } else { 0.0 },
+                        |win| win.focus_weight(is_focused),
+                    );
+                    let blocked = window_id
                         .is_some_and(|id| self.state.window_blocked_for_id(id, render_target));
                     if blocked && !decorate {
                         return ControlFlow::Continue(());
@@ -820,10 +809,9 @@ impl WaylandServer {
                         && decorate
                         && !dock_opening
                         && style.inactive_dim > 0.
-                        && window != shell_host
+                        && window_id != shell_host
                         && let Some(dim_rect) = rect
-                        && let Some(win_id) = window
-                        && let Some(win) = self.window(win_id)
+                        && let Some(win) = window
                         && win.mode() == super::WindowMode::Normal
                     {
                         let dim_alpha = (style.inactive_dim * (1.0 - focus_weight) * opacity)
@@ -831,9 +819,8 @@ impl WaylandServer {
                         if dim_alpha > 0.005 {
                             let dim_shape =
                                 Shape::new(dim_rect, style.corner_radius, output_origin, scale);
-                            let (dim_id, dim_commit) = with_states(surface, |states| {
-                                super::appearance::dim_state(states, dim_shape, dim_alpha)
-                            });
+                            let (dim_id, dim_commit) =
+                                win.chrome.borrow_mut().dim_state(dim_shape, dim_alpha);
                             let dim_color = [0.0, 0.0, 0.0, dim_alpha];
                             if let Some(programs) = programs.as_ref() {
                                 elements.push(SceneElement::Overlay(
@@ -859,9 +846,8 @@ impl WaylandServer {
                             }
                         }
                     }
-                    let mut tree = Vec::new();
                     if blocked {
-                        let win = self.window(window.unwrap()).unwrap();
+                        let win = window.unwrap();
                         if let Some(block_rect) = rect.or_else(|| {
                             win.displayed_size()
                                 .map(|size| Rectangle::new(win.visual_location(), size))
@@ -895,205 +881,290 @@ impl WaylandServer {
                             }
                         }
                     } else {
-                    if decorate
-                        && let Some(win) = window.and_then(|id| self.window(id))
-                        && win.titlebar_height > 0
-                    {
-                        let outer_origin = if dock_opening {
-                            win.location.expect("scene window is placed").to_f64()
-                                + win.motion_offset()
-                        } else {
-                            win.visual_location()
-                        };
-                        let titlebar_loc = (outer_origin - output_origin.to_f64()).to_physical(scale);
-                        match self.state.window_titlebar_element(
-                            renderer,
-                            win,
-                            super::titlebar::TitlebarRenderParams {
-                                location: titlebar_loc,
-                                resize,
-                                scale,
-                                opacity,
-                                corner_radius: style.corner_radius,
-                            },
-                        ) {
-                            Ok(Some(element)) => {
-                                tree.push((SceneElement::Decoration(element), None));
-                            }
-                            Ok(None) => {}
-                            Err(error) => return ControlFlow::Break(Err(error)),
-                        }
-                    }
-                    if let Err(error) =
-                        self.append_surface_tree_render_elements(
-                            surface,
-                            renderer,
-                            (
-                                (render_origin - output_origin.to_f64()).to_physical(scale),
-                                physical_scale,
-                            ),
-                            1.0,
-                            &mut tree,
-                            |states, element, location| {
-                                let view = element.view();
-                                let blur = blur_programs.clone().zip(output).and_then(
-                                    |(programs, output)| {
-                                        super::background::BlurElement::new(
-                                            states,
-                                            programs,
-                                            super::background::Geometry {
-                                                surface: Rectangle::new(
-                                                    location,
-                                                    view.dst.to_f64().to_physical(physical_scale),
-                                                ),
-                                                output,
-                                                scale: physical_scale,
-                                                shape,
-                                                opacity: element.alpha(),
-                                                kind: if cursor {
-                                                    Kind::Cursor
-                                                } else {
-                                                    Kind::Unspecified
-                                                },
-                                            },
-                                        )
-                                    },
-                                );
-                                let surface = if decorate || animated_layer.is_some() {
-                                    SceneElement::Rounded(RoundedSurface::new(
-                                        element,
-                                        programs.clone(),
-                                        states,
-                                        scale,
-                                        SurfaceStyle {
-                                            shape,
-                                            resize,
-                                            location,
-                                            opacity,
-                                        },
-                                    ))
-                                } else if cursor {
-                                    SceneElement::CursorSurface(element)
+                        let group_window = decorate
+                            && render_target == super::RenderTarget::Display
+                            && animate_placements
+                            && window.is_some_and(|win| {
+                                !self.state.spaces.is_agent(win.space)
+                                    && win.accepts_tab_collection()
+                            });
+                        let cache_key = if group_window
+                            && !dock_opening
+                            && blur_programs.is_none()
+                            && let Some(viewport) = output
+                        {
+                            let win = window.unwrap();
+                            let (
+                                titlebar_loc,
+                                titlebar_width_logical,
+                                titlebar_corner_radius,
+                                titlebar_focus_step,
+                                titlebar_maximized,
+                                titlebar_hovered,
+                                titlebar_pressed,
+                            ) = if win.titlebar_height > 0 {
+                                let loc = (win.visual_location() - output_origin.to_f64())
+                                    .to_physical(scale);
+                                if let Some((w, r, fs, max, hov, prs)) =
+                                    self.state
+                                        .window_titlebar_dynamic_state(win, style.corner_radius)
+                                {
+                                    (loc, w, r, fs, max, hov, prs)
                                 } else {
-                                    SceneElement::Surface(element)
-                                };
-                                (surface, blur)
-                            },
-                        )
-                    {
-                        return ControlFlow::Break(Err(error));
-                    }
-                    if decorate
-                        && !dock_opening
-                        && let Some(win_id) = window
-                        && self
-                            .state
-                            .agent_spaces
-                            .view
-                            .as_ref()
-                            .is_some_and(|v| v.host_window.as_ref() == Some(win_id))
-                    {
-                        elements.append(&mut agent_view);
-                    }
-                    if ((decorate
-                        && render_target == super::RenderTarget::Display
-                        && {
-                            let win = self.window(window.unwrap()).unwrap();
-                            !self.state.spaces.is_agent(win.space) && win.accepts_tab_collection()
-                        }
-                        && self.state.animate_placements())
-                        || (animated_layer.is_some()
-                            && render_target == super::RenderTarget::Display))
-                        && !tree.is_empty()
-                    {
-                        let surfaces = tree
-                            .into_iter()
-                            .map(|(surface, blur)| {
-                                let layer = match surface {
-                                    SceneElement::Rounded(surface) => {
-                                        super::transition::WindowLayer::Surface(surface)
-                                    }
-                                    SceneElement::Decoration(decoration) => {
-                                        super::transition::WindowLayer::Decoration(decoration)
-                                    }
-                                    _ => unreachable!("a grouped root contains only rounded surfaces and titlebar decorations"),
-                                };
-                                super::transition::WindowSurface { layer, blur }
-                            })
-                            .collect();
-                        let image = super::transition::WindowImage::new(
-                            surfaces,
-                            programs.clone(),
-                            renderer.context_id().erased(),
-                            output_origin,
-                            scale,
-                            opacity,
-                            output.unwrap(),
-                        );
-                        if let Some(ls) = animated_layer {
-                            let size = with_renderer_surface_size(surface)
-                                .unwrap_or_else(|| (1, 1).into())
-                                .to_f64();
-                            ls.visual
-                                .remember(image.clone(), Rectangle::new(origin, size), false);
-                            for surface in image.live() {
-                                let blur = surface.blur();
-                                elements.push(SceneElement::Window(surface));
-                                if let Some(blur) = blur {
-                                    elements.push(SceneElement::Blur(blur));
-                                }
-                            }
-                        } else {
-                            let window = self.window(window.unwrap()).unwrap();
-                            window.visual.remember(
-                                image.clone(),
-                                rect.unwrap_or_else(|| {
-                                    Rectangle::new(
-                                        window.visual_location(),
-                                        window.displayed_size().unwrap(),
-                                    )
-                                }),
-                                window.mode() == super::WindowMode::Fullscreen,
-                            );
-                            if dock_opening
-                                && let Some(opening) = window.visual.opening.as_ref()
-                                && let Some((dock, edge, dock_style)) = opening.dock_target()
-                            {
-                                let dock_phys = Rectangle::new(
-                                    (dock.loc - output_origin.to_f64()).to_physical(scale),
-                                    dock.size.to_physical(scale),
-                                );
-                                let radius_phys =
-                                    f64::from(style.corner_radius) * scale.x.min(scale.y);
-                                for surface in image.live_dock(
-                                    dock_phys,
-                                    edge,
-                                    dock_style,
-                                    opening.fade.rendered,
-                                    opening.opacity(),
-                                    radius_phys,
-                                    opening.fade.revision,
-                                ) {
-                                    elements.push(SceneElement::Window(surface));
+                                    (loc, 0, 0, 0, false, None, None)
                                 }
                             } else {
-                                for surface in image.live() {
-                                    let blur = surface.blur();
-                                    elements.push(SceneElement::Window(surface));
+                                (Point::from((0., 0.)), 0, 0, 0, false, None, None)
+                            };
+                            Some(super::transition::WindowImageKey {
+                                context: renderer.context_id().erased(),
+                                surface_generation: win.surface_generation,
+                                metadata_generation: win.metadata_generation,
+                                output_origin,
+                                scale,
+                                viewport,
+                                render_origin,
+                                resize,
+                                shape,
+                                opacity,
+                                fullscreen: win.mode() == super::WindowMode::Fullscreen,
+                                has_programs: programs.is_some(),
+                                titlebar_height: win.titlebar_height,
+                                titlebar_loc,
+                                titlebar_width_logical,
+                                titlebar_corner_radius,
+                                titlebar_focus_step,
+                                titlebar_maximized,
+                                titlebar_hovered,
+                                titlebar_pressed,
+                                titlebar_style_revision: self.state.titlebar_style_revision,
+                            })
+                        } else {
+                            None
+                        };
+
+                        if let Some(ref key) = cache_key
+                            && let Some(cached) = window.unwrap().visual.cached_image::<R>(key)
+                        {
+                            if let Some(win_id) = window_id
+                                && self
+                                    .state
+                                    .agent_spaces
+                                    .view
+                                    .as_ref()
+                                    .is_some_and(|v| v.host_window.as_ref() == Some(win_id))
+                            {
+                                elements.append(&mut agent_view);
+                            }
+                            for surface in cached.live() {
+                                elements.push(SceneElement::Window(surface));
+                            }
+                        } else {
+                            let mut tree = Vec::with_capacity(2);
+                            if decorate
+                                && let Some(win) = window
+                                && win.titlebar_height > 0
+                            {
+                                let outer_origin = if dock_opening {
+                                    win.location.expect("scene window is placed").to_f64()
+                                        + win.motion_offset()
+                                } else {
+                                    win.visual_location()
+                                };
+                                let titlebar_loc =
+                                    (outer_origin - output_origin.to_f64()).to_physical(scale);
+                                match self.state.window_titlebar_element(
+                                    renderer,
+                                    win,
+                                    super::titlebar::TitlebarRenderParams {
+                                        location: titlebar_loc,
+                                        resize,
+                                        scale,
+                                        opacity,
+                                        corner_radius: style.corner_radius,
+                                    },
+                                ) {
+                                    Ok(Some(element)) => {
+                                        tree.push((SceneElement::Decoration(element), None));
+                                    }
+                                    Ok(None) => {}
+                                    Err(error) => return ControlFlow::Break(Err(error)),
+                                }
+                            }
+                            if let Err(error) = self.append_surface_tree_render_elements(
+                                surface,
+                                renderer,
+                                (
+                                    (render_origin - output_origin.to_f64()).to_physical(scale),
+                                    physical_scale,
+                                ),
+                                1.0,
+                                &mut tree,
+                                |states, element, location| {
+                                    let view = element.view();
+                                    let blur = blur_programs.clone().zip(output).and_then(
+                                        |(programs, output)| {
+                                            super::background::BlurElement::new(
+                                                states,
+                                                programs,
+                                                super::background::Geometry {
+                                                    surface: Rectangle::new(
+                                                        location,
+                                                        view.dst
+                                                            .to_f64()
+                                                            .to_physical(physical_scale),
+                                                    ),
+                                                    output,
+                                                    scale: physical_scale,
+                                                    shape,
+                                                    opacity: element.alpha(),
+                                                    kind: if cursor {
+                                                        Kind::Cursor
+                                                    } else {
+                                                        Kind::Unspecified
+                                                    },
+                                                },
+                                            )
+                                        },
+                                    );
+                                    let surface = if decorate || animated_layer.is_some() {
+                                        SceneElement::Rounded(RoundedSurface::new(
+                                            element,
+                                            programs.clone(),
+                                            states,
+                                            scale,
+                                            SurfaceStyle {
+                                                shape,
+                                                resize,
+                                                location,
+                                                opacity,
+                                            },
+                                        ))
+                                    } else if cursor {
+                                        SceneElement::CursorSurface(element)
+                                    } else {
+                                        SceneElement::Surface(element)
+                                    };
+                                    (surface, blur)
+                                },
+                            ) {
+                                return ControlFlow::Break(Err(error));
+                            }
+                            if decorate
+                                && !dock_opening
+                                && let Some(win_id) = window_id
+                                && self
+                                    .state
+                                    .agent_spaces
+                                    .view
+                                    .as_ref()
+                                    .is_some_and(|v| v.host_window.as_ref() == Some(win_id))
+                            {
+                                elements.append(&mut agent_view);
+                            }
+                            if (group_window
+                                || (animated_layer.is_some()
+                                    && render_target == super::RenderTarget::Display))
+                                && !tree.is_empty()
+                            {
+                                let surfaces = tree
+                                    .into_iter()
+                                    .map(|(surface, blur)| {
+                                        let layer = match surface {
+                                            SceneElement::Rounded(surface) => {
+                                                super::transition::WindowLayer::Surface(surface)
+                                            }
+                                            SceneElement::Decoration(decoration) => {
+                                                super::transition::WindowLayer::Decoration(
+                                                    decoration,
+                                                )
+                                            }
+                                            _ => unreachable!(
+                                                "a grouped root contains only rounded surfaces and titlebar decorations"
+                                            ),
+                                        };
+                                        super::transition::WindowSurface { layer, blur }
+                                    })
+                                    .collect();
+                                let image = super::transition::WindowImage::new(
+                                    surfaces,
+                                    programs.clone(),
+                                    renderer.context_id().erased(),
+                                    output_origin,
+                                    scale,
+                                    opacity,
+                                    output.unwrap(),
+                                );
+                                if let Some(ls) = animated_layer {
+                                    let size = with_renderer_surface_size(surface)
+                                        .unwrap_or_else(|| (1, 1).into())
+                                        .to_f64();
+                                    ls.visual.remember(
+                                        image.clone(),
+                                        Rectangle::new(origin, size),
+                                        false,
+                                    );
+                                    for surface in image.live() {
+                                        let blur = surface.blur();
+                                        elements.push(SceneElement::Window(surface));
+                                        if let Some(blur) = blur {
+                                            elements.push(SceneElement::Blur(blur));
+                                        }
+                                    }
+                                } else {
+                                    let win = window.unwrap();
+                                    win.visual.remember_with_key(
+                                        image.clone(),
+                                        rect.unwrap_or_else(|| {
+                                            Rectangle::new(
+                                                win.visual_location(),
+                                                win.displayed_size().unwrap(),
+                                            )
+                                        }),
+                                        win.mode() == super::WindowMode::Fullscreen,
+                                        cache_key,
+                                    );
+                                    if dock_opening
+                                        && let Some(opening) = win.visual.opening.as_ref()
+                                        && let Some((dock, edge, dock_style)) =
+                                            opening.dock_target()
+                                    {
+                                        let dock_phys = Rectangle::new(
+                                            (dock.loc - output_origin.to_f64()).to_physical(scale),
+                                            dock.size.to_physical(scale),
+                                        );
+                                        let radius_phys =
+                                            f64::from(style.corner_radius) * scale.x.min(scale.y);
+                                        for surface in image.live_dock(
+                                            dock_phys,
+                                            edge,
+                                            dock_style,
+                                            opening.fade.rendered,
+                                            opening.opacity(),
+                                            radius_phys,
+                                            opening.fade.revision,
+                                        ) {
+                                            elements.push(SceneElement::Window(surface));
+                                        }
+                                    } else {
+                                        for surface in image.live() {
+                                            let blur = surface.blur();
+                                            elements.push(SceneElement::Window(surface));
+                                            if let Some(blur) = blur {
+                                                elements.push(SceneElement::Blur(blur));
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                for (surface, blur) in tree {
+                                    elements.push(surface);
                                     if let Some(blur) = blur {
                                         elements.push(SceneElement::Blur(blur));
                                     }
                                 }
                             }
                         }
-                    } else {
-                        for (surface, blur) in tree {
-                            elements.push(surface);
-                            if let Some(blur) = blur {
-                                elements.push(SceneElement::Blur(blur));
-                            }
-                        }
-                    }
                     }
                     if let Some(rect) = rect {
                         let output_phys = tree_config.map(|config| {
@@ -1103,8 +1174,9 @@ impl WaylandServer {
                                 bounds.size.to_physical(scale),
                             )
                         });
-                        let window_shape = Shape::new(rect, style.corner_radius, output_origin, scale);
-                        let active_focus_color = window
+                        let window_shape =
+                            Shape::new(rect, style.corner_radius, output_origin, scale);
+                        let active_focus_color = window_id
                             .and_then(|id| self.state.window_rule_focus_color(id))
                             .unwrap_or(style.focus_color);
                         let ring_color = std::array::from_fn(|i| {
@@ -1112,16 +1184,14 @@ impl WaylandServer {
                             let f = active_focus_color[i];
                             (u + (f - u) * focus_weight) * opacity
                         });
-                        if window.is_some()
+                        if let Some(win) = window
                             && ring_color[3] > 0.005
-                            && window != shell_host
+                            && window_id != shell_host
                             && focus_ring
                         {
                             let mut ring_style = style;
                             ring_style.focus_color = ring_color;
-                            let ring = with_states(surface, |states| {
-                                Ring::new(states, window_shape, ring_style)
-                            });
+                            let ring = win.chrome.borrow_mut().ring(window_shape, ring_style);
                             if let Some(ring) = RingElement::new(
                                 ring,
                                 programs.as_ref().unwrap().clone(),
@@ -1133,8 +1203,7 @@ impl WaylandServer {
                         let shadow_cfg = self.state.shadow;
                         if shadow_cfg.enabled
                             && !dock_opening
-                            && let Some(win_id) = window
-                            && let Some(win) = self.window(win_id)
+                            && let Some(win) = window
                             && win.mode() == super::WindowMode::Normal
                             && !(shadow_cfg.floating_only && win.tiled.is_some())
                         {
@@ -1165,9 +1234,8 @@ impl WaylandServer {
                                         offset_y: f64::from(shadow_cfg.offset_y),
                                         color,
                                     };
-                                    let shadow = with_states(surface, |states| {
-                                        Shadow::new(states, window_shape, spec)
-                                    });
+                                    let shadow =
+                                        win.chrome.borrow_mut().shadow(window_shape, spec);
                                     if let Some(shadow) = ShadowElement::new(
                                         shadow,
                                         programs.as_ref().unwrap().clone(),
@@ -1393,66 +1461,89 @@ impl State {
         hovered: &mut Option<(WindowId, Option<usize>)>,
     ) -> ControlFlow<Option<SceneHit>> {
         match node {
-                SceneNode::Tree {
+            SceneNode::Tree {
+                surface,
+                origin,
+                window,
+                input: true,
+                decorate,
+                ..
+            } => {
+                let win_id = window.map(|win| &win.id);
+                if win_id.is_some() && win_id == excluded {
+                    return ControlFlow::Continue(());
+                }
+                if decorate
+                    && let Some(win) = window
+                    && (self.appearance.corner_radius > 0 || win.clips_content_to_displayed_size())
+                    && let Some(rect) = win.appearance_rect()
+                    && !Shape::contains(rect, self.appearance.corner_radius, point)
+                {
+                    return ControlFlow::Continue(());
+                }
+                let scale = if decorate {
+                    window.unwrap().content_scale()
+                } else {
+                    1.0.into()
+                };
+                let relative = SurfaceTransform { origin, scale }.local(point);
+                if decorate
+                    && let Some(win) = window
+                {
+                    if let Some(fast_rect) = win.cached_fast_hit_rect {
+                        if fast_rect.to_f64().contains(relative) {
+                            return ControlFlow::Break(Some(SceneHit::Surface(SurfaceHit {
+                                surface: surface.clone(),
+                                origin,
+                                window: Some(win.id.clone()),
+                                scale,
+                            })));
+                        }
+                        return ControlFlow::Continue(());
+                    }
+                    if let Some(bbox) = win.cached_surface_bbox
+                        && !bbox.to_f64().contains(relative)
+                    {
+                        return ControlFlow::Continue(());
+                    }
+                }
+                if let Some((surface, offset)) = under_from_surface_tree(
                     surface,
-                    origin,
-                    window,
-                    input: true,
-                    decorate,
-                    ..
-                } => {
-                    if window.is_some() && window == excluded {
-                        return ControlFlow::Continue(());
-                    }
-                    if decorate
-                        && let Some(win) = self.windows.get(&window.unwrap().surface)
-                        && (self.appearance.corner_radius > 0
-                            || win.clips_content_to_displayed_size())
-                        && let Some(rect) = win.appearance_rect()
-                        && !Shape::contains(rect, self.appearance.corner_radius, point)
-                    {
-                        return ControlFlow::Continue(());
-                    }
-                    let scale = if decorate {
-                        self.windows[&window.unwrap().surface].content_scale()
-                    } else {
-                        1.0.into()
-                    };
-                    let relative = SurfaceTransform { origin, scale }.local(point);
-                    if let Some((surface, offset)) = under_from_surface_tree(
+                    relative,
+                    (0, 0),
+                    WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE,
+                ) {
+                    return ControlFlow::Break(Some(SceneHit::Surface(SurfaceHit {
                         surface,
-                        relative,
-                        (0, 0),
-                        WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE,
-                    ) {
-                        return ControlFlow::Break(Some(SceneHit::Surface(SurfaceHit {
-                            surface,
-                            origin: origin + offset.to_f64().upscale(scale),
-                            window: window.cloned(),
-                            scale,
-                        })));
-                    }
+                        origin: origin + offset.to_f64().upscale(scale),
+                        window: win_id.cloned(),
+                        scale,
+                    })));
                 }
-                SceneNode::Titlebar {
-                    window,
-                    rect,
-                    maximized,
-                } if excluded != Some(window) => {
-                    if self.appearance.corner_radius > 0
-                        && let Some(outer_rect) = self.windows[&window.surface].appearance_rect()
-                        && !Shape::contains(outer_rect, self.appearance.corner_radius, point)
-                    {
-                        return ControlFlow::Continue(());
-                    }
-                    if let Some(part) =
-                        super::titlebar::hit_test(rect, &self.titlebar_style, maximized, point)
-                    {
-                        return ControlFlow::Break(Some(SceneHit::Titlebar {
-                            window: window.clone(),
-                            part,
-                        }));
-                    }
+            }
+            SceneNode::Titlebar {
+                window,
+                rect,
+                maximized,
+            } if excluded != Some(&window.id) => {
+                if !rect.contains(point) {
+                    return ControlFlow::Continue(());
                 }
+                if self.appearance.corner_radius > 0
+                    && let Some(outer_rect) = window.appearance_rect()
+                    && !Shape::contains(outer_rect, self.appearance.corner_radius, point)
+                {
+                    return ControlFlow::Continue(());
+                }
+                if let Some(part) =
+                    super::titlebar::hit_test(rect, &self.titlebar_style, maximized, point)
+                {
+                    return ControlFlow::Break(Some(SceneHit::Titlebar {
+                        window: window.id.clone(),
+                        part,
+                    }));
+                }
+            }
                 SceneNode::Tabs {
                     window,
                     group,
@@ -1569,20 +1660,24 @@ impl State {
                 cursor: false,
             })?;
         }
-        self.visit_closing_layers(Layer::Overlay, identity, &mut visit)?;
-        for surface in self.scene_layers(Layer::Overlay, identity) {
-            self.visit_scene_branch(
-                surface.native.wl_surface(),
-                surface.displayed_location().unwrap(),
-                None,
-                Some(&surface.id),
-                &mut visit,
-            )?;
+        let has_layers = !self.layers.surfaces.is_empty() || !self.layers.closing.is_empty();
+        if has_layers {
+            self.visit_closing_layers(Layer::Overlay, identity, &mut visit)?;
+            for surface in self.scene_layers(Layer::Overlay, identity) {
+                self.visit_scene_branch(
+                    surface.native.wl_surface(),
+                    surface.displayed_location().unwrap(),
+                    None,
+                    Some(&surface.id),
+                    &mut visit,
+                )?;
+            }
+            self.visit_top_layers(true, identity, &mut visit)?;
         }
-        self.visit_top_layers(true, identity, &mut visit)?;
-        let passive_top = self
-            .scene_layers(Layer::Top, identity)
-            .any(|surface| !self.layer_above_fullscreen(surface));
+        let passive_top = has_layers
+            && self
+                .scene_layers(Layer::Top, identity)
+                .any(|surface| !self.layer_above_fullscreen(surface));
         let mut fullscreen = if passive_top {
             self.windows
                 .values()
@@ -1615,7 +1710,7 @@ impl State {
         } else {
             0
         };
-        if fullscreen == 0 {
+        if has_layers && fullscreen == 0 {
             self.visit_top_layers(false, identity, &mut visit)?;
         }
         if !self.session_lock.active()
@@ -1688,16 +1783,18 @@ impl State {
             }
             ControlFlow::Continue(())
         })?;
-        for layer in [Layer::Bottom, Layer::Background] {
-            self.visit_closing_layers(layer, identity, &mut visit)?;
-            for surface in self.scene_layers(layer, identity) {
-                self.visit_scene_branch(
-                    surface.native.wl_surface(),
-                    surface.displayed_location().unwrap(),
-                    None,
-                    Some(&surface.id),
-                    &mut visit,
-                )?;
+        if has_layers {
+            for layer in [Layer::Bottom, Layer::Background] {
+                self.visit_closing_layers(layer, identity, &mut visit)?;
+                for surface in self.scene_layers(layer, identity) {
+                    self.visit_scene_branch(
+                        surface.native.wl_surface(),
+                        surface.displayed_location().unwrap(),
+                        None,
+                        Some(&surface.id),
+                        &mut visit,
+                    )?;
+                }
             }
         }
         ControlFlow::Continue(())
@@ -1762,17 +1859,20 @@ impl State {
         output: Option<&WeakOutput>,
         mut visit: impl FnMut(SceneNode<'_>) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
+        let has_closing = !self.closing.is_empty();
         for window in self.scene_windows(output) {
-            for closing in self
-                .closing
-                .iter()
-                .rev()
-                .filter(|closing| closing.below.as_ref() == Some(&window.id))
-                .filter(|closing| {
-                    output.is_none_or(|identity| closing.output.as_ref() == Some(identity))
-                })
-            {
-                visit(SceneNode::Closing(closing))?;
+            if has_closing {
+                for closing in self
+                    .closing
+                    .iter()
+                    .rev()
+                    .filter(|closing| closing.below.as_ref() == Some(&window.id))
+                    .filter(|closing| {
+                        output.is_none_or(|identity| closing.output.as_ref() == Some(identity))
+                    })
+                {
+                    visit(SceneNode::Closing(closing))?;
+                }
             }
             if window.is_minimized()
                 || window.space != space
@@ -1791,7 +1891,7 @@ impl State {
             self.visit_scene_branch(
                 window.surface(),
                 window.surface_origin(),
-                Some(&window.id),
+                Some(window),
                 None,
                 &mut visit,
             )?;
@@ -1815,16 +1915,18 @@ impl State {
                 })?;
             }
         }
-        for closing in self
-            .closing
-            .iter()
-            .rev()
-            .filter(|closing| closing.below.is_none())
-            .filter(|closing| {
-                output.is_none_or(|identity| closing.output.as_ref() == Some(identity))
-            })
-        {
-            visit(SceneNode::Closing(closing))?;
+        if has_closing {
+            for closing in self
+                .closing
+                .iter()
+                .rev()
+                .filter(|closing| closing.below.is_none())
+                .filter(|closing| {
+                    output.is_none_or(|identity| closing.output.as_ref() == Some(identity))
+                })
+            {
+                visit(SceneNode::Closing(closing))?;
+            }
         }
         ControlFlow::Continue(())
     }
@@ -1833,11 +1935,13 @@ impl State {
         &self,
         surface: &WlSurface,
         origin: Point<f64, Logical>,
-        window: Option<&WindowId>,
+        window: Option<&Window>,
         layer: Option<&super::layer::LayerId>,
         visit: &mut impl FnMut(SceneNode<'_>) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
-        if let Some((popup, origin)) = self.input_popup_for_owner(&surface.id()) {
+        if self.input_method.has_popup()
+            && let Some((popup, origin)) = self.input_popup_for_owner(&surface.id())
+        {
             visit(SceneNode::Tree {
                 surface: popup,
                 origin,
@@ -1848,36 +1952,43 @@ impl State {
                 cursor: false,
             })?;
         }
-        for (popup, origin) in self.scene_popups(&surface.id()) {
-            visit(SceneNode::Tree {
-                surface: popup.native.wl_surface(),
-                origin,
-                window,
-                layer: None,
-                input: true,
-                decorate: false,
-                cursor: false,
-            })?;
+        if !self.popups.is_empty() {
+            for (popup, origin) in self.scene_popups(&surface.id()) {
+                visit(SceneNode::Tree {
+                    surface: popup.native.wl_surface(),
+                    origin,
+                    window,
+                    layer: None,
+                    input: true,
+                    decorate: false,
+                    cursor: false,
+                })?;
+            }
         }
-        if let Some(id) = window
-            && let Some((group, window_rect)) = self.tab_strip(&self.windows[&id.surface])
-        {
-            visit(SceneNode::Tabs {
-                window: id,
-                group,
-                window_rect,
-            })?;
-        }
-        if let Some(id) = window
-            && let Some(win) = self.windows.get(&id.surface)
-            && win.visual.opening.as_ref().is_none_or(super::transition::Opening::accepts_input)
-            && let Some(rect) = win.titlebar_logical_rect()
-        {
-            visit(SceneNode::Titlebar {
-                window: id,
-                rect,
-                maximized: win.mode() == super::WindowMode::Maximized,
-            })?;
+        if let Some(win) = window {
+            if !self.tabs.is_empty()
+                && let Some((group, window_rect)) = self.tab_strip(win)
+            {
+                visit(SceneNode::Tabs {
+                    window: &win.id,
+                    group,
+                    window_rect,
+                })?;
+            }
+            if win.titlebar_height > 0
+                && win
+                    .visual
+                    .opening
+                    .as_ref()
+                    .is_none_or(super::transition::Opening::accepts_input)
+                && let Some(rect) = win.titlebar_logical_rect()
+            {
+                visit(SceneNode::Titlebar {
+                    window: win,
+                    rect,
+                    maximized: win.mode() == super::WindowMode::Maximized,
+                })?;
+            }
         }
         visit(SceneNode::Tree {
             surface,
@@ -1885,7 +1996,7 @@ impl State {
             window,
             layer,
             input: window
-                .and_then(|id| self.windows[&id.surface].visual.opening.as_ref())
+                .and_then(|win| win.visual.opening.as_ref())
                 .is_none_or(super::transition::Opening::accepts_input),
             decorate: window.is_some(),
             cursor: false,

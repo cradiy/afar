@@ -201,6 +201,59 @@ pub struct Shape {
     pub radius: f64,
 }
 
+#[inline]
+fn sdf_rounded_box(qx: f64, qy: f64, radius: f64) -> f64 {
+    if qx > 0. && qy > 0. {
+        (qx * qx + qy * qy).sqrt() - radius
+    } else {
+        qx.max(qy) - radius
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ShapeEval {
+    cx: f64,
+    cy: f64,
+    inv_sx: f64,
+    inv_sy: f64,
+    half_logical_w_minus_r: f64,
+    half_logical_h_minus_r: f64,
+    radius: f64,
+    min_scale: f64,
+}
+
+impl ShapeEval {
+    #[inline]
+    pub(super) fn new(shape: Shape) -> Self {
+        let half_w = shape.rect.size.w * 0.5;
+        let half_h = shape.rect.size.h * 0.5;
+        let inv_sx = 1. / shape.scale.x;
+        let inv_sy = 1. / shape.scale.y;
+        Self {
+            cx: shape.rect.loc.x + half_w,
+            cy: shape.rect.loc.y + half_h,
+            inv_sx,
+            inv_sy,
+            half_logical_w_minus_r: half_w * inv_sx - shape.radius,
+            half_logical_h_minus_r: half_h * inv_sy - shape.radius,
+            radius: shape.radius,
+            min_scale: shape.scale.x.min(shape.scale.y),
+        }
+    }
+
+    #[inline]
+    pub(super) fn distance(self, px: f64, py: f64) -> f64 {
+        let qx = (px - self.cx).abs() * self.inv_sx - self.half_logical_w_minus_r;
+        let qy = (py - self.cy).abs() * self.inv_sy - self.half_logical_h_minus_r;
+        sdf_rounded_box(qx, qy, self.radius)
+    }
+
+    #[inline]
+    pub(super) fn coverage(self, px: f64, py: f64) -> f64 {
+        (0.5 - self.distance(px, py) * self.min_scale).clamp(0., 1.)
+    }
+}
+
 impl Shape {
     pub(super) fn new(
         rect: Rectangle<f64, Logical>,
@@ -238,16 +291,58 @@ impl Shape {
         delta.x * delta.x + delta.y * delta.y <= radius * radius
     }
 
+    #[inline]
+    pub(super) fn eval(self) -> ShapeEval {
+        ShapeEval::new(self)
+    }
+
+    /// Physical `(x0, x1, y0, y1)` intervals where `coverage` depends only on
+    /// `y` (within `[x0, x1]`) or only on `x` (within `[y0, y1]`).
+    pub(super) fn straight_bounds(self) -> (f64, f64, f64, f64) {
+        let min_scale = self.scale.x.min(self.scale.y);
+        if min_scale <= 0. {
+            return (
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            );
+        }
+        let margin = self.radius.max(0.5 / min_scale);
+        let mx = margin * self.scale.x + 1e-6;
+        let my = margin * self.scale.y + 1e-6;
+        (
+            self.rect.loc.x + mx,
+            self.rect.loc.x + self.rect.size.w - mx,
+            self.rect.loc.y + my,
+            self.rect.loc.y + self.rect.size.h - my,
+        )
+    }
+
+    /// Physical `(x0, x1, y0, y1)` intervals where clamped SDF distance
+    /// `max(distance, 0)` depends only on `y` or only on `x`.
+    pub(super) fn straight_sdf_bounds(self) -> (f64, f64, f64, f64) {
+        if self.scale.x <= 0. || self.scale.y <= 0. {
+            return (
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            );
+        }
+        let mx = self.radius * self.scale.x + 1e-6;
+        let my = self.radius * self.scale.y + 1e-6;
+        (
+            self.rect.loc.x + mx,
+            self.rect.loc.x + self.rect.size.w - mx,
+            self.rect.loc.y + my,
+            self.rect.loc.y + self.rect.size.h - my,
+        )
+    }
+
+    #[inline]
     pub(super) fn coverage(self, point: Point<f64, Physical>) -> f64 {
-        let p = point - self.rect.loc;
-        let qx = ((p.x - self.rect.size.w / 2.) / self.scale.x).abs()
-            - self.rect.size.w / self.scale.x / 2.
-            + self.radius;
-        let qy = ((p.y - self.rect.size.h / 2.) / self.scale.y).abs()
-            - self.rect.size.h / self.scale.y / 2.
-            + self.radius;
-        let distance = qx.max(0.).hypot(qy.max(0.)) + qx.max(qy).min(0.) - self.radius;
-        (0.5 - distance * self.scale.x.min(self.scale.y)).clamp(0., 1.)
+        self.eval().coverage(point.x, point.y)
     }
 
     fn relative(mut self, origin: Point<i32, Physical>) -> Self {
@@ -334,59 +429,94 @@ pub trait AppearanceRenderer: Renderer + ImportAll + ImportMem + Sized + 'static
 }
 
 struct SurfaceAppearance {
-    ring_id: Id,
-    shadow_id: Id,
-    dim_id: Id,
     original: Option<CommitCounter>,
     shape: Option<Shape>,
     resize: Option<Scale<f64>>,
     initialized: bool,
     opacity: f32,
-    ring_style: Option<(Shape, Appearance)>,
-    ring_commit: CommitCounter,
-    shadow_style: Option<(Shape, ShadowSpec)>,
-    shadow_commit: CommitCounter,
-    dim_style: Option<(Shape, f32)>,
-    dim_commit: CommitCounter,
     damage: DamageBag<i32, Physical>,
 }
 
 impl Default for SurfaceAppearance {
     fn default() -> Self {
         Self {
-            ring_id: Id::new(),
-            shadow_id: Id::new(),
-            dim_id: Id::new(),
             original: None,
             shape: None,
             resize: None,
             initialized: false,
             opacity: 1.,
+            damage: DamageBag::default(),
+        }
+    }
+}
+
+/// Per-window element IDs and commit counters for compositor chrome (dim scrim,
+/// focus ring, drop shadow). Stored directly on `Window` so scene construction
+/// never locks `SurfaceData` or queries `data_map` for chrome elements.
+#[derive(Debug)]
+pub(super) struct WindowChromeCache {
+    ring_id: Id,
+    shadow_id: Id,
+    dim_id: Id,
+    ring_style: Option<(Shape, Appearance)>,
+    ring_commit: CommitCounter,
+    shadow_style: Option<(Shape, ShadowSpec)>,
+    shadow_commit: CommitCounter,
+    dim_style: Option<(Shape, f32)>,
+    dim_commit: CommitCounter,
+}
+
+impl Default for WindowChromeCache {
+    fn default() -> Self {
+        Self {
+            ring_id: Id::new(),
+            shadow_id: Id::new(),
+            dim_id: Id::new(),
             ring_style: None,
             ring_commit: Default::default(),
             shadow_style: None,
             shadow_commit: Default::default(),
             dim_style: None,
             dim_commit: Default::default(),
-            damage: DamageBag::default(),
         }
     }
 }
 
-pub(super) fn dim_state(states: &SurfaceData, shape: Shape, alpha: f32) -> (Id, CommitCounter) {
-    states
-        .data_map
-        .insert_if_missing(|| RefCell::new(SurfaceAppearance::default()));
-    let mut cache = states
-        .data_map
-        .get::<RefCell<SurfaceAppearance>>()
-        .unwrap()
-        .borrow_mut();
-    if cache.dim_style != Some((shape, alpha)) {
-        cache.dim_style = Some((shape, alpha));
-        cache.dim_commit.increment();
+impl WindowChromeCache {
+    pub(super) fn dim_state(&mut self, shape: Shape, alpha: f32) -> (Id, CommitCounter) {
+        if self.dim_style != Some((shape, alpha)) {
+            self.dim_style = Some((shape, alpha));
+            self.dim_commit.increment();
+        }
+        (self.dim_id.clone(), self.dim_commit)
     }
-    (cache.dim_id.clone(), cache.dim_commit)
+
+    pub(super) fn ring(&mut self, shape: Shape, style: Appearance) -> Ring {
+        if self.ring_style != Some((shape, style)) {
+            self.ring_style = Some((shape, style));
+            self.ring_commit.increment();
+        }
+        Ring {
+            id: self.ring_id.clone(),
+            commit: self.ring_commit,
+            shape,
+            width: f64::from(style.focus_width),
+            color: style.focus_color,
+        }
+    }
+
+    pub(super) fn shadow(&mut self, window_shape: Shape, spec: ShadowSpec) -> Shadow {
+        if self.shadow_style != Some((window_shape, spec)) {
+            self.shadow_style = Some((window_shape, spec));
+            self.shadow_commit.increment();
+        }
+        Shadow::from_parts(
+            self.shadow_id.clone(),
+            self.shadow_commit,
+            window_shape,
+            spec,
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -683,28 +813,6 @@ impl Ring {
             color,
         }
     }
-
-    pub(super) fn new(states: &SurfaceData, shape: Shape, style: Appearance) -> Self {
-        states
-            .data_map
-            .insert_if_missing(|| RefCell::new(SurfaceAppearance::default()));
-        let mut cache = states
-            .data_map
-            .get::<RefCell<SurfaceAppearance>>()
-            .unwrap()
-            .borrow_mut();
-        if cache.ring_style != Some((shape, style)) {
-            cache.ring_style = Some((shape, style));
-            cache.ring_commit.increment();
-        }
-        Self {
-            id: cache.ring_id.clone(),
-            commit: cache.ring_commit,
-            shape,
-            width: f64::from(style.focus_width),
-            color: style.focus_color,
-        }
-    }
     pub fn outer(&self) -> Shape {
         let width = self.width;
         let mut shape = self.shape;
@@ -815,19 +923,12 @@ pub struct Shadow {
 }
 
 impl Shadow {
-    pub(super) fn new(states: &SurfaceData, window_shape: Shape, spec: ShadowSpec) -> Self {
-        states
-            .data_map
-            .insert_if_missing(|| RefCell::new(SurfaceAppearance::default()));
-        let mut cache = states
-            .data_map
-            .get::<RefCell<SurfaceAppearance>>()
-            .unwrap()
-            .borrow_mut();
-        if cache.shadow_style != Some((window_shape, spec)) {
-            cache.shadow_style = Some((window_shape, spec));
-            cache.shadow_commit.increment();
-        }
+    fn from_parts(
+        id: Id,
+        commit: CommitCounter,
+        window_shape: Shape,
+        spec: ShadowSpec,
+    ) -> Self {
         let scale = window_shape.scale;
         let caster_w = (window_shape.rect.size.w + 2. * spec.spread * scale.x).max(0.);
         let caster_h = (window_shape.rect.size.h + 2. * spec.spread * scale.y).max(0.);
@@ -853,8 +954,8 @@ impl Shadow {
             radius: caster_radius,
         };
         Self {
-            id: cache.shadow_id.clone(),
-            commit: cache.shadow_commit,
+            id,
+            commit,
             window_shape,
             caster,
             blur: spec.blur.max(0.),
@@ -879,6 +980,7 @@ impl Shadow {
         )
     }
 
+    #[inline]
     pub fn coverage(&self, point: Point<f64, Physical>) -> f64 {
         let inner = self.window_shape.coverage(point);
         if inner >= 1. {
@@ -887,14 +989,7 @@ impl Shadow {
         let falloff = if self.blur <= 0. {
             self.caster.coverage(point)
         } else {
-            let p = point - self.caster.rect.loc;
-            let qx = ((p.x - self.caster.rect.size.w / 2.) / self.caster.scale.x).abs()
-                - self.caster.rect.size.w / self.caster.scale.x / 2.
-                + self.caster.radius;
-            let qy = ((p.y - self.caster.rect.size.h / 2.) / self.caster.scale.y).abs()
-                - self.caster.rect.size.h / self.caster.scale.y / 2.
-                + self.caster.radius;
-            let dist = qx.max(0.).hypot(qy.max(0.)) + qx.max(qy).min(0.) - self.caster.radius;
+            let dist = self.caster.eval().distance(point.x, point.y);
             if dist >= self.blur {
                 0.
             } else if dist <= 0. {

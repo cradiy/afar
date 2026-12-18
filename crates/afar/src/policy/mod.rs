@@ -456,10 +456,14 @@ impl DesktopPolicy {
         {
             return;
         }
-        let hovered = server
-            .cursor_position()
-            .and_then(|pos| server.window_under(pos))
-            .map(|hit| hit.window);
+        let hovered = if !server.has_snap_dividers() {
+            server.pointer_focus_window().cloned()
+        } else {
+            server
+                .cursor_position()
+                .and_then(|pos| server.window_under(pos))
+                .map(|hit| hit.window)
+        };
         if hovered == self.last_hover_window {
             return;
         }

@@ -596,6 +596,11 @@ impl XWaylandShellHandler for State {
                 layout_limits: None,
                 cached_content_geometry: None,
                 cached_input_region: None,
+                cached_fast_hit_rect: None,
+                cached_surface_bbox: None,
+                surface_generation: 0,
+                metadata_generation: 0,
+                chrome: Default::default(),
                 decoration: Default::default(),
                 titlebar_height: 0,
                 titlebar_cache: Default::default(),
@@ -905,6 +910,9 @@ impl XwmHandler for State {
                 .find(|record| record.x11() == Some(&window))
                 .map(|record| record.id.surface.clone())
         {
+            if let Some(record) = self.windows.get_mut(&surface) {
+                record.metadata_generation = record.metadata_generation.wrapping_add(1);
+            }
             self.refresh_foreign_toplevel(&surface);
         }
         if matches!(

@@ -103,6 +103,12 @@ impl WaylandServer {
             .then(|| self.state.pointer.current_location())
     }
 
+    /// Managed window currently under the ungrabbed pointer focus, updated on
+    /// every `sync_pointer` pass without re-running a full scene hit-test.
+    pub fn pointer_focus_window(&self) -> Option<&super::WindowId> {
+        self.state.pointer_focus_window.as_ref()
+    }
+
     /// Inspects a client-supplied cursor surface (`CursorImage::Surface`) to determine whether
     /// it is off-output (`Hidden`), uploadable to a DRM cursor plane (`Hardware`), or requires
     /// software compositing (`SoftwareFallback`).
@@ -570,6 +576,19 @@ impl State {
             .map(|transform| transform.origin)
     }
 
+    fn surface_is_live_in_scene(&self, surface: &WlSurface) -> bool {
+        if let Some(win) = self.windows.get(&surface.id())
+            && win.mapped
+            && !win.is_minimized()
+            && win.location.is_some()
+            && win.cached_fast_hit_rect.is_some()
+            && (self.outputs.is_empty() || self.window_output(win).is_some())
+        {
+            return true;
+        }
+        self.surface_origin(surface).is_some()
+    }
+
     pub(super) fn surface_transform(
         &self,
         surface: &WlSurface,
@@ -655,6 +674,7 @@ impl State {
         }
         self.refresh_drag();
         if self.pointer_drag_active() {
+            self.pointer_focus_window = None;
             self.set_hovered_tab_strip(None);
             self.set_hovered_titlebar(None);
             self.drag_motion(location, time, moved);
@@ -667,7 +687,7 @@ impl State {
         let mut old = pointer.current_focus();
         if old
             .as_ref()
-            .is_some_and(|surface| self.surface_origin(surface).is_none())
+            .is_some_and(|surface| !self.surface_is_live_in_scene(surface))
         {
             self.pointer_trigger = None;
             self.cancel_gesture(time);
@@ -685,6 +705,7 @@ impl State {
             old = None;
         }
         let prev_titlebar = self.hovered_titlebar.clone();
+        let mut hit_window = None;
         let focus = if pointer.is_grabbed() {
             self.set_hovered_tab_strip(None);
             if self.titlebar_press.is_none() {
@@ -699,11 +720,13 @@ impl State {
             })
         } else {
             self.pointer_hit(location).map(|hit| {
+                hit_window = hit.window.clone();
                 let origin = hit.transform().input_origin(location);
                 (hit.surface, origin)
             })
         }
         .filter(|(surface, _)| self.popup_pointer_allowed(&surface.id()));
+        self.pointer_focus_window = if focus.is_some() { hit_window } else { None };
         let same = old.as_ref() == focus.as_ref().map(|(surface, _)| surface);
         if !same {
             self.pointer_trigger = None;

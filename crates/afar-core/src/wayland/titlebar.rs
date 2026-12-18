@@ -1403,39 +1403,25 @@ impl State {
         self.clear_agent_titlebar_state(id);
     }
 
-    pub(super) fn window_titlebar_element<R: AppearanceRenderer>(
+    pub(super) fn window_titlebar_dynamic_state(
         &self,
-        renderer: &mut R,
         window: &Window,
-        params: TitlebarRenderParams,
-    ) -> Result<Option<MemoryRenderBufferRenderElement<R>>, R::Error>
-    where
-        R::TextureId: Send + Clone + 'static,
-    {
-        let TitlebarRenderParams {
-            location,
-            resize,
-            scale,
-            opacity,
-            corner_radius,
-        } = params;
+        corner_radius: u32,
+    ) -> Option<(
+        i32,
+        u32,
+        u8,
+        bool,
+        Option<TitlebarButtonKind>,
+        Option<TitlebarButtonKind>,
+    )> {
         if window.titlebar_height <= 0 || !window.mapped {
-            return Ok(None);
+            return None;
         }
-        let Some(content) = window.content_geometry() else {
-            return Ok(None);
-        };
+        let content = window.content_geometry()?;
         let width_logical = window
             .layout_displayed_size()
             .map_or(f64::from(content.size.w), |size| size.w)
-            .round()
-            .max(1.0) as i32;
-        let logical_size: Size<i32, Logical> = (width_logical, window.titlebar_height).into();
-        let render_scale: Scale<f64> = (scale.x * resize.x, scale.y * resize.y).into();
-        let phys_w = (f64::from(logical_size.w) * render_scale.x)
-            .round()
-            .max(1.0) as i32;
-        let phys_h = (f64::from(logical_size.h) * render_scale.y)
             .round()
             .max(1.0) as i32;
         let effective_radius = if window.mode() == WindowMode::Normal {
@@ -1478,6 +1464,51 @@ impl State {
             .round()
             .clamp(0.0, 32.0) as u8;
         let maximized = window.mode() == WindowMode::Maximized;
+        Some((
+            width_logical,
+            effective_radius,
+            focus_step,
+            maximized,
+            hovered_button,
+            pressed_button,
+        ))
+    }
+
+    pub(super) fn window_titlebar_element<R: AppearanceRenderer>(
+        &self,
+        renderer: &mut R,
+        window: &Window,
+        params: TitlebarRenderParams,
+    ) -> Result<Option<MemoryRenderBufferRenderElement<R>>, R::Error>
+    where
+        R::TextureId: Send + Clone + 'static,
+    {
+        let TitlebarRenderParams {
+            location,
+            resize,
+            scale,
+            opacity,
+            corner_radius,
+        } = params;
+        let Some((
+            width_logical,
+            effective_radius,
+            focus_step,
+            maximized,
+            hovered_button,
+            pressed_button,
+        )) = self.window_titlebar_dynamic_state(window, corner_radius)
+        else {
+            return Ok(None);
+        };
+        let logical_size: Size<i32, Logical> = (width_logical, window.titlebar_height).into();
+        let render_scale: Scale<f64> = (scale.x * resize.x, scale.y * resize.y).into();
+        let phys_w = (f64::from(logical_size.w) * render_scale.x)
+            .round()
+            .max(1.0) as i32;
+        let phys_h = (f64::from(logical_size.h) * render_scale.y)
+            .round()
+            .max(1.0) as i32;
         let icon_id = window.icon().map(|icon| icon.id());
 
         let mut cache_slot = window.titlebar_cache.borrow_mut();

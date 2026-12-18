@@ -721,7 +721,8 @@ impl State {
         &self,
         point: Point<f64, Logical>,
     ) -> Option<(WeakOutput, usize, DividerAxis)> {
-        if self.session_lock.active()
+        if self.snap_overlay.dividers.views.is_empty()
+            || self.session_lock.active()
             || self.input_activity != InputActivity::Enabled
             || self.switcher.visible_on(None)
             || self.snap_overlay.open
@@ -753,6 +754,9 @@ impl State {
 }
 
 impl WaylandServer {
+    pub fn has_snap_dividers(&self) -> bool {
+        !self.state.snap_overlay.dividers.views.is_empty()
+    }
     pub fn set_snap_assist(&mut self, view: Option<SnapAssistView>) -> bool {
         let animate = self.state.animate_placements();
         let assist = &mut self.state.snap_overlay.assist;

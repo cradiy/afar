@@ -507,6 +507,7 @@ impl WaylandServer {
             input_activity: InputActivity::Enabled,
             pointer_present: false,
             pointer_bounds_dirty: None,
+            pointer_focus_window: None,
             cursor: CursorImage::Named(smithay::input::pointer::CursorIcon::Default),
             interaction: None,
             magnetic_snap_distance: 0,
@@ -911,6 +912,7 @@ struct State {
     input_activity: InputActivity,
     pointer_present: bool,
     pointer_bounds_dirty: Option<smithay::output::WeakOutput>,
+    pointer_focus_window: Option<window::WindowId>,
     cursor: CursorImage,
     interaction: Option<interaction::Interaction>,
     magnetic_snap_distance: i32,
@@ -995,7 +997,15 @@ impl CompositorHandler for State {
         smithay::wayland::compositor::add_pre_commit_hook::<Self, _>(surface, fifo::track);
     }
 
-    fn new_subsurface(&mut self, surface: &WlSurface, _: &WlSurface) {
+    fn new_subsurface(&mut self, surface: &WlSurface, parent: &WlSurface) {
+        let mut root = parent.clone();
+        while let Some(ancestor) = get_parent(&root) {
+            root = ancestor;
+        }
+        if let Some(window) = self.windows.get_mut(&root.id()) {
+            window.cached_fast_hit_rect = None;
+            window.surface_generation = window.surface_generation.wrapping_add(1);
+        }
         self.refresh_surface_tree_preferences(surface);
     }
 
@@ -1115,6 +1125,8 @@ impl CompositorHandler for State {
                 && window.layout_limits == Some(post_limits)
                 && input_unchanged;
             if unchanged {
+                let window = self.windows.get_mut(&surface_id).unwrap();
+                window.surface_generation = window.surface_generation.wrapping_add(1);
                 if replaced_buffer {
                     window.visual.invalidate_frame();
                 }
@@ -1211,18 +1223,6 @@ impl State {
         }
         let root_id = root.id();
         let geom_changed = self.refresh_window_content_geometry(&root_id);
-        if let Some(window) = self.windows.get_mut(&root_id)
-            && root_id == *surface_id
-        {
-            window.cached_input_region = with_states(surface, |states| {
-                states
-                    .cached_state
-                    .get::<SurfaceAttributes>()
-                    .current()
-                    .input_region
-                    .clone()
-            });
-        }
         self.commit_x11_override_redirect(surface);
         self.commit_icon(surface);
         self.commit_resize(surface);
