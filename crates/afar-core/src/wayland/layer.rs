@@ -225,6 +225,12 @@ impl State {
         if self.session_lock.active() || self.input_activity != InputActivity::Enabled {
             return;
         }
+        if self.layers.surfaces.is_empty()
+            && self.layers.restore.is_none()
+            && !matches!(self.keyboard_focus, Some(SceneOwner::Layer(_)))
+        {
+            return;
+        }
         if let Some(id) = self.exclusive_layer().map(|surface| surface.id.clone()) {
             if self
                 .popup_grab

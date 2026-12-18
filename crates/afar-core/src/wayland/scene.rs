@@ -288,9 +288,8 @@ impl Window {
         })
     }
 
-    /// Committed client content geometry clamped to mapped surface bounds,
-    /// without any compositor-drawn titlebar chrome.
-    pub(super) fn content_geometry(&self) -> Option<Rectangle<i32, Logical>> {
+    /// Computes committed client content geometry by walking the surface tree.
+    pub(super) fn compute_content_geometry(&self) -> Option<Rectangle<i32, Logical>> {
         self.mapped.then(|| {
             if self.native().is_some() {
                 surface_geometry(self.surface())
@@ -298,6 +297,13 @@ impl Window {
                 bbox_from_surface_tree(self.surface(), (0, 0))
             }
         })
+    }
+
+    /// Committed client content geometry clamped to mapped surface bounds,
+    /// without any compositor-drawn titlebar chrome.
+    #[inline]
+    pub(super) fn content_geometry(&self) -> Option<Rectangle<i32, Logical>> {
+        self.mapped.then_some(self.cached_content_geometry).flatten()
     }
 
     /// Effective outer window geometry including compositor titlebar chrome.

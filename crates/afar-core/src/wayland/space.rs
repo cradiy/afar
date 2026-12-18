@@ -46,6 +46,7 @@ pub(super) struct Spaces {
     next_id: u64,
     spaces: Vec<Space>,
     active: SpaceId,
+    generation: u64,
 }
 
 impl Spaces {
@@ -61,7 +62,16 @@ impl Spaces {
                 last_focus: None,
             }],
             active: initial,
+            generation: 1,
         }
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn bump(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub(super) fn active(&self) -> SpaceId {
@@ -134,6 +144,7 @@ impl Spaces {
             slot: Some(slot),
             last_focus: None,
         });
+        self.bump();
         Some(id)
     }
 
@@ -181,6 +192,7 @@ impl Spaces {
             slot: None,
             last_focus: None,
         });
+        self.bump();
         id
     }
 
@@ -200,7 +212,11 @@ impl Spaces {
         }
         let before = self.spaces.len();
         self.spaces.retain(|space| space.id != id);
-        self.spaces.len() != before
+        let removed = self.spaces.len() != before;
+        if removed {
+            self.bump();
+        }
+        removed
     }
 }
 
@@ -463,6 +479,9 @@ impl State {
         {
             self.active_scratchpad = None;
         }
+        if was_sticky || was_scratchpad {
+            self.workspaces.mark_dirty();
+        }
         was_sticky || was_scratchpad
     }
 
@@ -613,6 +632,7 @@ impl State {
         {
             self.active_scratchpad = None;
         }
+        self.workspaces.mark_dirty();
         self.refresh_window_suspensions();
         self.refresh_stacking_order();
         self.refresh_pointer(InputTime::now());
@@ -663,6 +683,7 @@ impl State {
             }
             self.raise_window_branch(&root);
         }
+        self.workspaces.mark_dirty();
         self.refresh_window_suspensions();
         self.refresh_stacking_order();
         self.refresh_pointer(InputTime::now());
@@ -692,6 +713,7 @@ impl State {
             let replacement = self.fallback_active_space_focus();
             self.focus_keyboard_target(replacement);
         }
+        self.workspaces.mark_dirty();
         self.refresh_window_suspensions();
         self.refresh_stacking_order();
         self.refresh_pointer(InputTime::now());
@@ -785,6 +807,9 @@ impl State {
                 self.retire_agent_window(old_space, &id, &surface);
             }
             if let Some(window) = self.windows.get_mut(&id.surface) {
+                if window.space != target {
+                    self.workspaces.mark_dirty();
+                }
                 window.space = target;
                 window.motion = None;
                 if window.mapped {
@@ -929,6 +954,8 @@ impl State {
             space.last_focus = outgoing_focus;
         }
         self.spaces.active = target;
+        self.spaces.bump();
+        self.workspaces.mark_dirty();
         if self.spaces.kind(target) == Some(SpaceKind::Interactive) {
             let following_roots: Vec<_> = self
                 .windows

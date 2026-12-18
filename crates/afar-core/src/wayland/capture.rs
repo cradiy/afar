@@ -771,6 +771,13 @@ impl State {
     }
 
     pub(super) fn refresh_output_captures(&mut self) {
+        if self.capture.is_none()
+            && self.screencopy.is_none()
+            && self.export_dmabuf.is_none()
+            && self.output_capture_damage.scopes.is_empty()
+        {
+            return;
+        }
         self.refresh_export_dmabuf();
         self.refresh_screencopy();
         if let Some(capture) = &mut self.capture {

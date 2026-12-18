@@ -285,7 +285,7 @@ impl WaylandServer {
             Ok(session) => self.xwayland.session = Some(session),
             Err(error) => {
                 self.state.xwayland_client = None;
-                self.disconnected_clients.lock().unwrap().push(client_id);
+                self.disconnected_clients.push(client_id);
                 self.retire_disconnected_clients()?;
                 self.remove_xwayland_globals();
                 return Err(error);
@@ -413,10 +413,7 @@ impl WaylandServer {
                     .handle()
                     .backend_handle()
                     .kill_client(session.client.id(), DisconnectReason::ConnectionClosed);
-                self.disconnected_clients
-                    .lock()
-                    .unwrap()
-                    .push(session.client.id());
+                self.disconnected_clients.push(session.client.id());
                 // Tear down protocol sources before releasing the XWM record.
                 session.xwm.take();
                 let surfaces: Vec<_> = self

@@ -83,6 +83,9 @@ impl InputMethod {
             pointer_dirty: false,
         }
     }
+    pub(super) fn has_popup(&self) -> bool {
+        self.popup.is_some()
+    }
 }
 
 impl State {

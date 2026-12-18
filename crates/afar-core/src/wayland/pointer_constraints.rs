@@ -42,6 +42,14 @@ impl Constraints {
         self.active.is_some()
     }
 
+    pub(super) fn is_idle(&self) -> bool {
+        !self.dirty && self.active.is_none()
+    }
+
+    pub(super) fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
     pub(super) fn surface_committed(&mut self, surface: &ObjectId) {
         self.dirty |= self.requested.contains(surface);
         if self

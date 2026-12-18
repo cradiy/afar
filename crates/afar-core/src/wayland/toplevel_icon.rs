@@ -395,6 +395,9 @@ impl State {
             return;
         }
         let icon = with_states(surface, |states| {
+            if !states.cached_state.has::<PendingIcon>() {
+                return None;
+            }
             states.cached_state.get::<PendingIcon>().current().0.clone()
         });
         if window.icon.as_ref().map(|icon| icon.id) != icon.as_ref().map(|icon| icon.id) {

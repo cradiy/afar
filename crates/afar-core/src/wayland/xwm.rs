@@ -594,6 +594,8 @@ impl XWaylandShellHandler for State {
                 floating_override: false,
                 floating: Default::default(),
                 layout_limits: None,
+                cached_content_geometry: None,
+                cached_input_region: None,
                 decoration: Default::default(),
                 titlebar_height: 0,
                 titlebar_cache: Default::default(),
@@ -612,6 +614,7 @@ impl XWaylandShellHandler for State {
         // the Wayland commit, the buffer is already effective.
         self.refresh_x11_icon(&surface.id());
         let mapping_changed = self.commit_window(&surface);
+        self.refresh_window_content_geometry(&surface.id());
         self.refresh_window_decoration(&surface.id(), false);
         self.refresh_x11_parents();
         if mapping_changed {

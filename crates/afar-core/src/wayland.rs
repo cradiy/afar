@@ -6,7 +6,10 @@ use std::{
         fd::{AsFd, BorrowedFd},
         unix::net::UnixStream,
     },
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use smithay::{
@@ -37,8 +40,8 @@ use smithay::{
         buffer::BufferHandler,
         compositor::{
             BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
-            SurfaceAttributes, TraversalAction, is_sync_subsurface, with_states,
-            with_surface_tree_downward,
+            SurfaceAttributes, TraversalAction, get_children, get_parent, is_sync_subsurface,
+            with_states, with_surface_tree_downward,
         },
         cursor_shape::CursorShapeManagerState,
         drm_syncobj::DrmSyncobjCachedState,
@@ -214,13 +217,35 @@ pub struct SurfaceContent {
     pub damage: DamageSnapshot<i32, BufferCoord>,
 }
 
+#[derive(Default)]
+struct DisconnectedQueue {
+    pending: AtomicBool,
+    clients: Mutex<Vec<ClientId>>,
+}
+
+impl DisconnectedQueue {
+    fn push(&self, id: ClientId) {
+        self.clients.lock().unwrap().push(id);
+        self.pending.store(true, Ordering::Release);
+    }
+
+    fn take(&self) -> Vec<ClientId> {
+        if !self.pending.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut guard = self.clients.lock().unwrap();
+        self.pending.store(false, Ordering::Release);
+        std::mem::take(&mut *guard)
+    }
+}
+
 /// Owns Wayland connections and live surface identities on the compositor thread.
 pub struct WaylandServer {
     transport: transport::Transport,
     listener: Option<Generic<ListeningSocket>>,
     display: Display<State>,
     state: State,
-    disconnected_clients: Arc<Mutex<Vec<ClientId>>>,
+    disconnected_clients: Arc<DisconnectedQueue>,
     retired_output_globals: Vec<output::RetiredOutputGlobal>,
     accepting_clients: bool,
     xwayland: xwayland::Integration,
@@ -334,7 +359,7 @@ impl WaylandServer {
             _single_pixel: SinglePixelBufferState::new::<State>(&display.handle()),
             _alpha_modifier: AlphaModifierState::new::<State>(&display.handle()),
             color_management: color_management::ColorManagementState::new(&display.handle()),
-            _color_representation: color_representation::ColorRepresentationState::new(
+            color_representation: color_representation::ColorRepresentationState::new(
                 &display.handle(),
             ),
             _content_type: smithay::wayland::content_type::ContentTypeState::new::<State>(
@@ -501,7 +526,7 @@ impl WaylandServer {
             listener: None,
             display,
             state,
-            disconnected_clients: Arc::new(Mutex::new(Vec::new())),
+            disconnected_clients: Arc::new(DisconnectedQueue::default()),
             retired_output_globals: Vec::new(),
             accepting_clients: true,
             xwayland: xwayland::Integration::new(),
@@ -656,11 +681,12 @@ impl WaylandServer {
     }
 
     fn retire_disconnected_clients(&mut self) -> io::Result<()> {
-        let mut disconnected = std::mem::take(&mut *self.disconnected_clients.lock().unwrap());
+        let mut disconnected = self.disconnected_clients.take();
         if let Some(id) = self.retire_xwayland_connection() {
             disconnected.push(id);
         }
         if !disconnected.is_empty() {
+            self.state.workspaces.mark_dirty();
             self.state
                 .dmabuf
                 .retire_disconnected(&self.display.handle());
@@ -777,7 +803,7 @@ struct State {
     _single_pixel: SinglePixelBufferState,
     _alpha_modifier: AlphaModifierState,
     color_management: color_management::ColorManagementState,
-    _color_representation: color_representation::ColorRepresentationState,
+    color_representation: color_representation::ColorRepresentationState,
     _content_type: smithay::wayland::content_type::ContentTypeState,
     _input_timestamps: smithay::wayland::input_timestamps::InputTimestampsState,
     bell: bell::Bell,
@@ -914,7 +940,7 @@ struct ClientState {
     security_context: Option<Arc<smithay::wayland::security_context::SecurityContext>>,
     space: Option<space::SpaceId>,
     compositor: CompositorClientState,
-    disconnected_clients: Arc<Mutex<Vec<ClientId>>>,
+    disconnected_clients: Arc<DisconnectedQueue>,
 }
 
 impl ClientState {
@@ -938,7 +964,7 @@ impl ClientState {
 
 impl ClientData for ClientState {
     fn disconnected(&self, id: ClientId, _reason: DisconnectReason) {
-        self.disconnected_clients.lock().unwrap().push(id);
+        self.disconnected_clients.push(id);
     }
 }
 
@@ -974,6 +1000,144 @@ impl CompositorHandler for State {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        let surface_id = surface.id();
+        // Fast path for steady-state native toplevel pixel flips (no subsurfaces,
+        // already mapped, unchanged view/geometry/input-region/limits, no active
+        // resize/mode transition/popup-IME/focus-grab/pointer-constraint).
+        let fast_candidate = self.windows.get(&surface_id).is_some_and(|window| {
+            window.mapped
+                && window.native().is_some()
+                && window.resize.is_none()
+                && window.owner_resize.is_none()
+                && !window.is_changing_mode()
+        }) && get_parent(surface).is_none()
+            && get_children(surface).is_empty()
+            && !self.input_method.has_popup()
+            && !self.focus_grab_active()
+            && self.pointer_constraints.is_idle();
+
+        if fast_candidate {
+            let (replaced_buffer, pre_view) = with_states(surface, |states| {
+                let new_buf = match &states.cached_state.get::<SurfaceAttributes>().current().buffer
+                {
+                    Some(BufferAssignment::NewBuffer(buffer)) => Some(buffer.id()),
+                    _ => None,
+                };
+                let explicit = states.cached_state.has::<DrmSyncobjCachedState>() && {
+                    let mut guard = states.cached_state.get::<DrmSyncobjCachedState>();
+                    let syncobj = guard.current();
+                    syncobj.acquire_point.is_some() || syncobj.release_point.is_some()
+                };
+                let (old_view, had_different_buffer) = states
+                    .data_map
+                    .get::<RendererSurfaceStateUserData>()
+                    .map(|data| {
+                        let guard = data.lock().unwrap();
+                        let diff = new_buf.is_some_and(|new_id| {
+                            guard
+                                .buffer()
+                                .is_some_and(|old| explicit || old.id() != new_id)
+                        });
+                        (guard.view(), diff)
+                    })
+                    .unwrap_or((None, false));
+                (had_different_buffer, old_view)
+            });
+            on_commit_buffer_handler::<Self>(surface);
+            if !self.validate_color_representation(surface) {
+                return;
+            }
+            let (post_view, post_has_buffer, post_xdg_geom, post_limits, input_unchanged) = {
+                let cached_input = &self.windows[&surface_id].cached_input_region;
+                with_states(surface, |states| {
+                    let (view, has_buf) = states
+                        .data_map
+                        .get::<RendererSurfaceStateUserData>()
+                        .map(|data| {
+                            let guard = data.lock().unwrap();
+                            (guard.view(), guard.buffer().is_some())
+                        })
+                        .unwrap_or((None, false));
+                    let (xdg_geom, limits) = {
+                        let mut guard = states
+                            .cached_state
+                            .get::<smithay::wayland::shell::xdg::SurfaceCachedState>();
+                        let current = guard.current();
+                        (current.geometry, (current.min_size, current.max_size))
+                    };
+                    let input_same = {
+                        let mut guard = states.cached_state.get::<SurfaceAttributes>();
+                        match (&guard.current().input_region, cached_input) {
+                            (None, None) => true,
+                            (Some(a), Some(b)) => {
+                                a.rects.len() == b.rects.len()
+                                    && a.rects.iter().zip(&b.rects).all(|((ka, ra), (kb, rb))| {
+                                        ra == rb
+                                            && matches!(
+                                                (ka, kb),
+                                                (
+                                                    smithay::wayland::compositor::RectangleKind::Add,
+                                                    smithay::wayland::compositor::RectangleKind::Add,
+                                                ) | (
+                                                    smithay::wayland::compositor::RectangleKind::Subtract,
+                                                    smithay::wayland::compositor::RectangleKind::Subtract,
+                                                )
+                                            )
+                                    })
+                            }
+                            _ => false,
+                        }
+                    };
+                    (view, has_buf, xdg_geom, limits, input_same)
+                })
+            };
+            let post_last_acked = self.windows[&surface_id]
+                .native()
+                .unwrap()
+                .with_cached_state(|state| state.last_acked.is_some());
+            let post_geom = (post_has_buffer && post_last_acked).then(|| {
+                let bounds = post_view.map_or_else(
+                    || smithay::utils::Rectangle::new((0, 0).into(), (0, 0).into()),
+                    |view| {
+                        smithay::utils::Rectangle::new((0, 0).into(), (0, 0).into())
+                            .merge(smithay::utils::Rectangle::new(view.offset, view.dst))
+                    },
+                );
+                post_xdg_geom
+                    .and_then(|geom| geom.intersection(bounds))
+                    .unwrap_or(bounds)
+            });
+            let window = &self.windows[&surface_id];
+            let unchanged = post_has_buffer
+                && post_last_acked
+                && pre_view == post_view
+                && window.cached_content_geometry == post_geom
+                && window.layout_limits == Some(post_limits)
+                && input_unchanged;
+            if unchanged {
+                if replaced_buffer {
+                    window.visual.invalidate_frame();
+                }
+                self.commit_fifo(surface);
+                self.pointer_constraints.surface_committed(&surface_id);
+                if self.pointer_constraints.is_dirty() {
+                    self.refresh_pointer(smithay::backend::input::InputTime::now());
+                }
+                self.commit_icon(surface);
+                if !self.agent_spaces.runtimes.is_empty() {
+                    self.note_agent_space_commit(surface);
+                }
+                self.output_update = true;
+                return;
+            }
+            // Fall through to general path (buffer handler & color representation already ran).
+            if replaced_buffer {
+                self.invalidate_surface_visual_frame(surface);
+            }
+            self.finish_commit_after_buffer(surface, &surface_id);
+            return;
+        }
+
         let replaced_buffer = surface_tree_replaces_buffer(surface);
         on_commit_buffer_handler::<Self>(surface);
         if !self.validate_color_representation(surface) {
@@ -982,33 +1146,15 @@ impl CompositorHandler for State {
         if replaced_buffer {
             self.invalidate_surface_visual_frame(surface);
         }
-        self.commit_fifo(surface);
-        self.commit_layer(surface);
-        self.pointer_constraints.surface_committed(&surface.id());
-        let mapping_changed = self.commit_window(surface);
-        self.commit_x11_override_redirect(surface);
-        self.commit_icon(surface);
-        self.commit_resize(surface);
-        self.commit_mode(surface);
-        self.commit_owner_resize(surface);
-        self.observe_committed_geometry(surface);
-        self.commit_popup(surface);
-        self.sync_focus_grab();
-        self.note_agent_space_commit(surface);
-        self.refresh_input_popup();
-        self.cursor_commit(surface);
-        self.drag_icon_commit(surface);
-        self.refresh_pointer(smithay::backend::input::InputTime::now());
-        self.refresh_output_tree(surface);
-        self.refresh_surface_suspension(surface);
-        if mapping_changed {
-            self.refresh_surface_tree_preferences(surface);
-            self.refresh_foreign_toplevel(&surface.id());
-        }
-        self.output_update = true;
+        self.finish_commit_after_buffer(surface, &surface_id);
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        let parent_root = (root != *surface).then(|| root.id());
         self.idle.forget_inhibiting_surface(&surface.id());
         self.syncobj.retire_surface(surface);
         self.commit_timing.retire_surface(surface);
@@ -1026,17 +1172,78 @@ impl CompositorHandler for State {
         self.retire_input_popup(surface);
         self.retire_cursor(&surface.id());
         self.retire_tablet_cursor(&surface.id());
+        if let Some(root_id) = parent_root
+            && self.refresh_window_content_geometry(&root_id)
+        {
+            self.observe_surface(&root_id, WindowChange::Geometry);
+        }
         self.refresh_popup_parents(surface);
         self.refresh_pointer(smithay::backend::input::InputTime::now());
         self.output_update = true;
     }
 
     fn subsurface_destroyed(&mut self, surface: &WlSurface, parent: &WlSurface) {
+        let mut root = parent.clone();
+        while let Some(ancestor) = get_parent(&root) {
+            root = ancestor;
+        }
+        if self.refresh_window_content_geometry(&root.id()) {
+            self.observe_surface(&root.id(), WindowChange::Geometry);
+        }
         self.refresh_popup_parents(parent);
         self.refresh_surface_suspension(parent);
         self.refresh_pointer(smithay::backend::input::InputTime::now());
         self.refresh_output_tree(parent);
         self.refresh_output_tree(surface);
+        self.output_update = true;
+    }
+}
+
+impl State {
+    fn finish_commit_after_buffer(&mut self, surface: &WlSurface, surface_id: &ObjectId) {
+        self.commit_fifo(surface);
+        self.commit_layer(surface);
+        self.pointer_constraints.surface_committed(surface_id);
+        let mapping_changed = self.commit_window(surface);
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        let root_id = root.id();
+        let geom_changed = self.refresh_window_content_geometry(&root_id);
+        if let Some(window) = self.windows.get_mut(&root_id)
+            && root_id == *surface_id
+        {
+            window.cached_input_region = with_states(surface, |states| {
+                states
+                    .cached_state
+                    .get::<SurfaceAttributes>()
+                    .current()
+                    .input_region
+                    .clone()
+            });
+        }
+        self.commit_x11_override_redirect(surface);
+        self.commit_icon(surface);
+        self.commit_resize(surface);
+        self.commit_mode(surface);
+        self.commit_owner_resize(surface);
+        if geom_changed || mapping_changed {
+            self.observe_surface(&root_id, WindowChange::Geometry);
+        }
+        self.commit_popup(surface);
+        self.sync_focus_grab();
+        self.note_agent_space_commit(surface);
+        self.refresh_input_popup();
+        self.cursor_commit(surface);
+        self.drag_icon_commit(surface);
+        self.refresh_pointer(smithay::backend::input::InputTime::now());
+        self.refresh_output_tree(surface);
+        self.refresh_surface_suspension(surface);
+        if mapping_changed {
+            self.refresh_surface_tree_preferences(surface);
+            self.refresh_foreign_toplevel(surface_id);
+        }
         self.output_update = true;
     }
 }

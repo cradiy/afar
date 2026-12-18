@@ -502,6 +502,7 @@ impl WaylandServer {
                 configuration.bounds().size.to_i32_round(),
             ),
         });
+        self.state.workspaces.mark_dirty();
         output
     }
 
@@ -701,6 +702,7 @@ impl WaylandServer {
             self.state.activation.clear();
             self.state.input_serials.clear();
         }
+        self.state.workspaces.mark_dirty();
         self.state.refresh_output_captures();
         self.state.refresh_window_suspensions();
         self.state.refresh_managed_outputs();
@@ -1048,6 +1050,7 @@ impl OutputHandler for State {
         _: Output,
         output: smithay::reexports::wayland_server::protocol::wl_output::WlOutput,
     ) {
+        self.workspaces.mark_dirty();
         if output
             .client()
             .is_some_and(|client| super::ClientState::is_unrestricted(&client))

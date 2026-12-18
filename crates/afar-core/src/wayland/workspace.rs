@@ -18,6 +18,8 @@ const MAX_PENDING_REQUESTS: usize = 64;
 pub(super) struct Workspaces {
     display: DisplayHandle,
     managers: Vec<ManagerInstance>,
+    dirty: bool,
+    synced_space_gen: u64,
 }
 
 struct ManagerInstance {
@@ -67,7 +69,13 @@ impl Workspaces {
         Self {
             display: display.clone(),
             managers: Vec::new(),
+            dirty: true,
+            synced_space_gen: 0,
         }
+    }
+
+    pub(super) fn mark_dirty(&mut self) {
+        self.dirty = true;
     }
 }
 
@@ -122,6 +130,17 @@ fn emit_workspace_created(
 
 impl State {
     pub(super) fn refresh_workspaces(&mut self) {
+        if self.workspaces.managers.is_empty() {
+            self.workspaces.dirty = false;
+            self.workspaces.synced_space_gen = self.spaces.generation();
+            return;
+        }
+        let space_gen = self.spaces.generation();
+        if !self.workspaces.dirty && self.workspaces.synced_space_gen == space_gen {
+            return;
+        }
+        self.workspaces.dirty = false;
+        self.workspaces.synced_space_gen = space_gen;
         self.workspaces
             .managers
             .retain(|instance| instance.manager.is_alive() && instance.manager.client().is_some());
@@ -280,6 +299,7 @@ impl State {
                 }
             }
         }
+        self.workspaces.mark_dirty();
         self.refresh_workspaces();
     }
 }

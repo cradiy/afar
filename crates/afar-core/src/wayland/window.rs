@@ -84,6 +84,8 @@ pub struct Window {
     pub(super) floating_override: bool,
     pub(super) floating: super::layout::FloatingState,
     pub(super) layout_limits: Option<(Size<i32, Logical>, Size<i32, Logical>)>,
+    pub(super) cached_content_geometry: Option<Rectangle<i32, Logical>>,
+    pub(super) cached_input_region: Option<smithay::wayland::compositor::RegionAttributes>,
     pub(super) decoration: super::decoration::DecorationState,
     pub(super) titlebar_height: i32,
     pub(super) titlebar_cache: std::cell::RefCell<Option<super::titlebar::TitlebarCache>>,
@@ -510,7 +512,21 @@ impl State {
         true
     }
 
+    pub(super) fn refresh_window_content_geometry(&mut self, surface_id: &ObjectId) -> bool {
+        let Some(window) = self.windows.get(surface_id) else {
+            return false;
+        };
+        let next = window.compute_content_geometry();
+        let window = self.windows.get_mut(surface_id).unwrap();
+        let changed = window.cached_content_geometry != next;
+        window.cached_content_geometry = next;
+        changed
+    }
+
     pub(super) fn remove_window(&mut self, surface: &ObjectId) {
+        if self.windows.contains_key(surface) {
+            self.workspaces.mark_dirty();
+        }
         if !self
             .windows
             .get(surface)
@@ -683,6 +699,7 @@ impl State {
         let mut retire_agent = None;
         window.mapped = mapped;
         if was_mapped != window.mapped {
+            self.workspaces.mark_dirty();
             if let Some(changes) = &mut self.observations {
                 changes
                     .windows
@@ -903,6 +920,8 @@ impl XdgShellHandler for State {
                 floating_override: false,
                 floating: Default::default(),
                 layout_limits: None,
+                cached_content_geometry: None,
+                cached_input_region: None,
                 decoration: Default::default(),
                 titlebar_height: 0,
                 titlebar_cache: Default::default(),

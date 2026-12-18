@@ -1,4 +1,7 @@
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use smithay::{
     backend::{
@@ -52,16 +55,19 @@ struct ColorRepresentationSurfaceData {
 
 pub(super) struct ColorRepresentationUserData {
     surface: Weak<WlSurface>,
+    detached: AtomicBool,
 }
 
 pub(super) struct ColorRepresentationState {
     _global: GlobalId,
+    active_surfaces: usize,
 }
 
 impl ColorRepresentationState {
     pub(super) fn new(display: &DisplayHandle) -> Self {
         Self {
             _global: display.create_global::<State, WpColorRepresentationManagerV1, _>(1, ()),
+            active_surfaces: 0,
         }
     }
 }
@@ -204,6 +210,9 @@ impl State {
     /// attached buffer formats across the surface tree. Returns `false` if a
     /// protocol error was posted.
     pub(super) fn validate_color_representation(&self, root: &WlSurface) -> bool {
+        if self.color_representation.active_surfaces == 0 {
+            return true;
+        }
         let mut valid = true;
         with_surface_tree_downward(
             root,
@@ -237,30 +246,34 @@ fn live_surface(
 }
 
 fn detach_surface_object(
+    state: &mut State,
     data: &ColorRepresentationUserData,
     resource: &WpColorRepresentationSurfaceV1,
 ) {
-    let Ok(surface) = data.surface.upgrade() else {
-        return;
-    };
-    if !surface.is_alive() {
+    if data.detached.swap(true, Ordering::Relaxed) {
         return;
     }
-    with_states(&surface, |states| {
-        if let Some(surface_data) = states.data_map.get::<ColorRepresentationSurfaceData>() {
-            let mut slot = surface_data.resource.lock().unwrap();
-            if slot
-                .as_ref()
-                .is_some_and(|current| current.id() == resource.id())
-            {
-                *slot = None;
+    state.color_representation.active_surfaces =
+        state.color_representation.active_surfaces.saturating_sub(1);
+    if let Ok(surface) = data.surface.upgrade()
+        && surface.is_alive()
+    {
+        with_states(&surface, |states| {
+            if let Some(surface_data) = states.data_map.get::<ColorRepresentationSurfaceData>() {
+                let mut slot = surface_data.resource.lock().unwrap();
+                if slot
+                    .as_ref()
+                    .is_some_and(|current| current.id() == resource.id())
+                {
+                    *slot = None;
+                }
             }
-        }
-        *states
-            .cached_state
-            .get::<ColorRepresentationCachedState>()
-            .pending() = ColorRepresentationCachedState::default();
-    });
+            *states
+                .cached_state
+                .get::<ColorRepresentationCachedState>()
+                .pending() = ColorRepresentationCachedState::default();
+        });
+    }
 }
 
 impl GlobalDispatch<WpColorRepresentationManagerV1, ()> for State {
@@ -284,7 +297,7 @@ impl GlobalDispatch<WpColorRepresentationManagerV1, ()> for State {
 
 impl Dispatch<WpColorRepresentationManagerV1, ()> for State {
     fn request(
-        _: &mut Self,
+        state: &mut Self,
         _: &Client,
         manager: &WpColorRepresentationManagerV1,
         request: manager::Request,
@@ -316,6 +329,7 @@ impl Dispatch<WpColorRepresentationManagerV1, ()> for State {
                     id,
                     ColorRepresentationUserData {
                         surface: surface.downgrade(),
+                        detached: AtomicBool::new(false),
                     },
                 );
                 with_states(&surface, |states| {
@@ -328,6 +342,7 @@ impl Dispatch<WpColorRepresentationManagerV1, ()> for State {
                         .unwrap();
                     *data.resource.lock().unwrap() = Some(resource);
                 });
+                state.color_representation.active_surfaces += 1;
             }
             manager::Request::Destroy => {}
             _ => {}
@@ -337,7 +352,7 @@ impl Dispatch<WpColorRepresentationManagerV1, ()> for State {
 
 impl Dispatch<WpColorRepresentationSurfaceV1, ColorRepresentationUserData> for State {
     fn request(
-        _: &mut Self,
+        state: &mut Self,
         _: &Client,
         resource: &WpColorRepresentationSurfaceV1,
         request: surface::Request,
@@ -410,18 +425,18 @@ impl Dispatch<WpColorRepresentationSurfaceV1, ColorRepresentationUserData> for S
                 });
             }
             surface::Request::Destroy => {
-                detach_surface_object(data, resource);
+                detach_surface_object(state, data, resource);
             }
             _ => {}
         }
     }
 
     fn destroyed(
-        _: &mut Self,
+        state: &mut Self,
         _: ClientId,
         resource: &WpColorRepresentationSurfaceV1,
         data: &ColorRepresentationUserData,
     ) {
-        detach_surface_object(data, resource);
+        detach_surface_object(state, data, resource);
     }
 }
