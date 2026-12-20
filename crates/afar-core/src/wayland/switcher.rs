@@ -1164,22 +1164,26 @@ impl WaylandServer {
             return Ok(());
         }
         let corner = bounds.loc + ((bounds.size - fitted) / 2).to_point();
-        let dst_bounds = Rectangle::new(corner, fitted);
+        let unclipped_bounds = Rectangle::new(corner, fitted);
+        let clip_bounds = content_shape.rect.to_i32_round();
+        let Some(dst_bounds) = unclipped_bounds.intersection(clip_bounds) else {
+            return Ok(());
+        };
+        let clipped_to_container = dst_bounds != unclipped_bounds;
         if self.state.window_blocked_for(window, overlay.target) {
-            if let Some(clipped) = dst_bounds.intersection(content_shape.rect.to_i32_round()) {
-                let mut blocked = content_shape;
-                blocked.rect = clipped.to_f64();
-                blocked.radius = blocked.radius.min(
-                    (blocked.rect.size.w / blocked.scale.x)
-                        .min(blocked.rect.size.h / blocked.scale.y)
-                        / 2.,
-                );
-                elements.push(overlay.fill(
-                    &window.block_out_id,
-                    blocked,
-                    overlay::color([0.0, 0.0, 0.0, 1.0], opacity),
-                ));
+            let mut blocked = content_shape;
+            if !clipped_to_container {
+                blocked.rect = dst_bounds.to_f64();
             }
+            blocked.radius = blocked.radius.min(
+                (blocked.rect.size.w / blocked.scale.x).min(blocked.rect.size.h / blocked.scale.y)
+                    / 2.,
+            );
+            elements.push(overlay.fill(
+                &window.block_out_id,
+                blocked,
+                overlay::color([0.0, 0.0, 0.0, 1.0], opacity),
+            ));
             return Ok(());
         }
         let offset = Point::<f64, Logical>::from((
@@ -1200,7 +1204,14 @@ impl WaylandServer {
                 },
             )?
         {
-            elements.push(SceneElement::Decoration(titlebar));
+            if clipped_to_container {
+                if let Some(cropped) = CropRenderElement::from_element(titlebar, scale, dst_bounds)
+                {
+                    elements.push(SceneElement::CroppedDecoration(cropped));
+                }
+            } else {
+                elements.push(SceneElement::Decoration(titlebar));
+            }
         }
         self.append_fitted_surface_preview(
             renderer,
@@ -1210,6 +1221,7 @@ impl WaylandServer {
             fit,
             dst_bounds,
             content_shape,
+            clipped_to_container,
             scale,
             opacity,
             overlay,
@@ -1248,16 +1260,15 @@ impl WaylandServer {
             return Ok(());
         }
         let corner = bounds.loc + ((bounds.size - fitted) / 2).to_point();
-        let Some(dst_bounds) =
-            Rectangle::new(corner, fitted).intersection(content_shape.rect.to_i32_round())
+        let unclipped_bounds = Rectangle::new(corner, fitted);
+        let Some(dst_bounds) = unclipped_bounds.intersection(content_shape.rect.to_i32_round())
         else {
             return Ok(());
         };
-        let offset = Point::<f64, Logical>::from((
-            -f64::from(geometry.loc.x),
-            -f64::from(geometry.loc.y),
-        ))
-        .to_physical(scale);
+        let clipped_to_container = dst_bounds != unclipped_bounds;
+        let offset =
+            Point::<f64, Logical>::from((-f64::from(geometry.loc.x), -f64::from(geometry.loc.y)))
+                .to_physical(scale);
         self.append_fitted_surface_preview(
             renderer,
             surface,
@@ -1266,6 +1277,7 @@ impl WaylandServer {
             fit,
             dst_bounds,
             content_shape,
+            clipped_to_container,
             scale,
             opacity,
             overlay,
@@ -1284,6 +1296,7 @@ impl WaylandServer {
         fit: f64,
         dst_bounds: Rectangle<i32, Physical>,
         content_shape: Shape,
+        clipped_to_container: bool,
         scale: Scale<f64>,
         opacity: f32,
         overlay: &Overlay<'_, R>,
@@ -1315,7 +1328,9 @@ impl WaylandServer {
             let cropped = CropRenderElement::from_element(placed, scale, dst_bounds)?;
             let (area, src) = (cropped.geometry(scale), cropped.src());
             let mut clip = content_shape;
-            clip.rect = dst_bounds.to_f64();
+            if !clipped_to_container {
+                clip.rect = dst_bounds.to_f64();
+            }
             clip.radius = clip
                 .radius
                 .min((clip.rect.size.w / clip.scale.x).min(clip.rect.size.h / clip.scale.y) / 2.);

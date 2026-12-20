@@ -7,6 +7,7 @@ use smithay::{
         memory::MemoryRenderBufferRenderElement,
         solid::{SolidColorBuffer, SolidColorRenderElement},
         surface::WaylandSurfaceRenderElement,
+        utils::CropRenderElement,
     },
     desktop::{
         WindowSurfaceType,
@@ -17,8 +18,7 @@ use smithay::{
 };
 
 use super::appearance::{
-    AppearanceRenderer, RingElement, RoundedSurface, ShadowElement, ShadowSpec, Shape,
-    SurfaceStyle,
+    AppearanceRenderer, RingElement, RoundedSurface, ShadowElement, ShadowSpec, Shape, SurfaceStyle,
 };
 use super::{ObjectId, Resource, State, WaylandServer, Window, WindowId, WlSurface};
 use smithay::output::WeakOutput;
@@ -29,6 +29,7 @@ pub enum SceneElement<R: AppearanceRenderer> {
     Backdrop(SolidColorRenderElement),
     Cursor(MemoryRenderBufferRenderElement<R>),
     Decoration(MemoryRenderBufferRenderElement<R>),
+    CroppedDecoration(CropRenderElement<MemoryRenderBufferRenderElement<R>>),
     Rounded(RoundedSurface<R>),
     Ring(RingElement<R>),
     Shadow(ShadowElement<R>),
@@ -47,6 +48,7 @@ macro_rules! scene_dispatch {
             Self::Backdrop($element) => $body,
             Self::Cursor($element) => $body,
             Self::Decoration($element) => $body,
+            Self::CroppedDecoration($element) => $body,
             Self::Rounded($element) => $body,
             Self::Ring($element) => $body,
             Self::Shadow($element) => $body,
@@ -303,7 +305,9 @@ impl Window {
     /// without any compositor-drawn titlebar chrome.
     #[inline]
     pub(super) fn content_geometry(&self) -> Option<Rectangle<i32, Logical>> {
-        self.mapped.then_some(self.cached_content_geometry).flatten()
+        self.mapped
+            .then_some(self.cached_content_geometry)
+            .flatten()
     }
 
     /// Effective outer window geometry including compositor titlebar chrome.
@@ -318,8 +322,7 @@ impl Window {
 
     pub(super) fn surface_origin(&self) -> Point<f64, Logical> {
         let scale = self.content_scale();
-        self.visual_location()
-            + Point::from((0.0, f64::from(self.titlebar_height) * scale.y))
+        self.visual_location() + Point::from((0.0, f64::from(self.titlebar_height) * scale.y))
             - self
                 .content_geometry()
                 .expect("scene window is mapped")
@@ -593,9 +596,11 @@ impl WaylandServer {
             || overlays_visible
             || !self.state.tabs.is_empty()
             || !self.state.closing.is_empty()
-            || self.state.windows.values().any(|win| {
-                win.has_dock_opening() || win.clips_content_to_displayed_size()
-            })
+            || self
+                .state
+                .windows
+                .values()
+                .any(|win| win.has_dock_opening() || win.clips_content_to_displayed_size())
         {
             Some(renderer.appearance_programs()?)
         } else {
@@ -774,8 +779,8 @@ impl WaylandServer {
                     };
                     let clips_resize =
                         decorate && window.is_some_and(Window::clips_content_to_displayed_size);
-                    let window_shape =
-                        rect.map(|rect| Shape::new(rect, style.corner_radius, output_origin, scale));
+                    let window_shape = rect
+                        .map(|rect| Shape::new(rect, style.corner_radius, output_origin, scale));
                     let shape = window_shape.filter(|_| style.corner_radius > 0 || clips_resize);
                     let physical_scale: Scale<f64> =
                         (scale.x * resize.x, scale.y * resize.y).into();
@@ -797,9 +802,9 @@ impl WaylandServer {
                         });
                         (cfg, out)
                     };
-                    let animated_layer = layer.and_then(|id| self.state.layer(id)).filter(|ls| {
-                        ls.animates_edge() && animate_placements && output.is_some()
-                    });
+                    let animated_layer = layer
+                        .and_then(|id| self.state.layer(id))
+                        .filter(|ls| ls.animates_edge() && animate_placements && output.is_some());
                     let opacity = if dock_opening {
                         1.
                     } else if decorate {
@@ -811,10 +816,9 @@ impl WaylandServer {
                         1.
                     };
                     let is_focused = window_id.is_some() && window_id == focused_window.as_ref();
-                    let focus_weight = window.map_or(
-                        if is_focused { 1.0 } else { 0.0 },
-                        |win| win.focus_weight(is_focused),
-                    );
+                    let focus_weight = window.map_or(if is_focused { 1.0 } else { 0.0 }, |win| {
+                        win.focus_weight(is_focused)
+                    });
                     let blocked = window_id
                         .is_some_and(|id| self.state.window_blocked_for_id(id, render_target));
                     if blocked && !decorate {
@@ -829,8 +833,8 @@ impl WaylandServer {
                         && let Some(win) = window
                         && win.mode() == super::WindowMode::Normal
                     {
-                        let dim_alpha = (style.inactive_dim * (1.0 - focus_weight) * opacity)
-                            .clamp(0.0, 1.0);
+                        let dim_alpha =
+                            (style.inactive_dim * (1.0 - focus_weight) * opacity).clamp(0.0, 1.0);
                         if dim_alpha > 0.005 {
                             let (dim_id, dim_commit) =
                                 win.chrome.borrow_mut().dim_state(dim_shape, dim_alpha);
@@ -918,9 +922,9 @@ impl WaylandServer {
                             ) = if win.titlebar_height > 0 {
                                 let loc = (win.visual_location() - output_origin.to_f64())
                                     .to_physical(scale);
-                                if let Some((w, r, fs, max, hov, prs)) =
-                                    self.state
-                                        .window_titlebar_dynamic_state(win, style.corner_radius)
+                                if let Some((w, r, fs, max, hov, prs)) = self
+                                    .state
+                                    .window_titlebar_dynamic_state(win, style.corner_radius)
                                 {
                                     (loc, w, r, fs, max, hov, prs)
                                 } else {
@@ -1249,8 +1253,7 @@ impl WaylandServer {
                                         offset_y: f64::from(shadow_cfg.offset_y),
                                         color,
                                     };
-                                    let shadow =
-                                        win.chrome.borrow_mut().shadow(window_shape, spec);
+                                    let shadow = win.chrome.borrow_mut().shadow(window_shape, spec);
                                     if let Some(shadow) = ShadowElement::new(
                                         shadow,
                                         programs.as_ref().unwrap().clone(),
@@ -1334,8 +1337,8 @@ impl State {
         let output = output.and_then(|identity| self.outputs.get(identity));
         let allow_promotion =
             output.is_none_or(|output| !self.foreground_fullscreen(&output.output));
-        let promote_pinned =
-            allow_promotion && (!self.pinned_windows.is_empty() || self.active_scratchpad.is_some());
+        let promote_pinned = allow_promotion
+            && (!self.pinned_windows.is_empty() || self.active_scratchpad.is_some());
         let promote_floating = allow_promotion && self.floating_above_tiled;
         let output_allows = move |window: &Window| {
             window.output.as_ref().is_some_and(|owner| match output {
@@ -1353,7 +1356,11 @@ impl State {
                 && output_allows(window)
         };
         let pinned_candidates: &[WindowId] = if promote_pinned { &self.stacking } else { &[] };
-        let floating_candidates: &[WindowId] = if promote_floating { &self.stacking } else { &[] };
+        let floating_candidates: &[WindowId] = if promote_floating {
+            &self.stacking
+        } else {
+            &[]
+        };
         stack(pinned_candidates)
             .filter(pinned)
             .chain(stack(floating_candidates).filter(floating))
@@ -1502,9 +1509,7 @@ impl State {
                     1.0.into()
                 };
                 let relative = SurfaceTransform { origin, scale }.local(point);
-                if decorate
-                    && let Some(win) = window
-                {
+                if decorate && let Some(win) = window {
                     if let Some(fast_rect) = win.cached_fast_hit_rect {
                         if fast_rect.to_f64().contains(relative) {
                             return ControlFlow::Break(Some(SceneHit::Surface(SurfaceHit {
@@ -1559,40 +1564,40 @@ impl State {
                     }));
                 }
             }
-                SceneNode::Tabs {
-                    window,
-                    group,
-                    window_rect,
-                } if excluded != Some(window) => {
-                    let was_open = self
-                        .hovered_tab_strip
-                        .as_ref()
-                        .is_some_and(|(id, _)| id == window);
-                    if let Some(row) = group.hit_test(window_rect, was_open, point) {
-                        if track_tab_hover {
-                            hovered.get_or_insert_with(|| (window.clone(), row));
-                        }
-                        let target = row.map(|idx| group.member(idx).clone());
-                        return ControlFlow::Break(Some(SceneHit::Tab(target)));
+            SceneNode::Tabs {
+                window,
+                group,
+                window_rect,
+            } if excluded != Some(window) => {
+                let was_open = self
+                    .hovered_tab_strip
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == window);
+                if let Some(row) = group.hit_test(window_rect, was_open, point) {
+                    if track_tab_hover {
+                        hovered.get_or_insert_with(|| (window.clone(), row));
                     }
+                    let target = row.map(|idx| group.member(idx).clone());
+                    return ControlFlow::Break(Some(SceneHit::Tab(target)));
                 }
-                SceneNode::AgentView => {
-                    if let Some(layout) = self.resolve_agent_view_layout(None, true) {
-                        let hits_dim = layout.view.mode != super::AgentViewMode::Preview
-                            && layout.dim_area.is_some_and(|dim| dim.contains(point));
-                        if layout.frame_rect.contains(point) || hits_dim {
-                            return ControlFlow::Break(None);
-                        }
-                    }
-                }
-                SceneNode::Backdrop {
-                    area, input: true, ..
-                } if area.contains(point) => {
-                    return ControlFlow::Break(None);
-                }
-                _ => (),
             }
-            ControlFlow::Continue(())
+            SceneNode::AgentView => {
+                if let Some(layout) = self.resolve_agent_view_layout(None, true) {
+                    let hits_dim = layout.view.mode != super::AgentViewMode::Preview
+                        && layout.dim_area.is_some_and(|dim| dim.contains(point));
+                    if layout.frame_rect.contains(point) || hits_dim {
+                        return ControlFlow::Break(None);
+                    }
+                }
+            }
+            SceneNode::Backdrop {
+                area, input: true, ..
+            } if area.contains(point) => {
+                return ControlFlow::Break(None);
+            }
+            _ => (),
+        }
+        ControlFlow::Continue(())
     }
 
     pub(super) fn visit_scene<B>(
@@ -2128,7 +2133,10 @@ impl State {
                 .filter(|window| window.location.is_some())
                 .map(|window| {
                     window.visual_location()
-                        + Point::from((0.0, f64::from(window.titlebar_height) * window.content_scale().y))
+                        + Point::from((
+                            0.0,
+                            f64::from(window.titlebar_height) * window.content_scale().y,
+                        ))
                 }),
             SceneOwner::Layer(id) => self
                 .layer(id)
@@ -2204,22 +2212,25 @@ impl State {
         let animate = self.animate_placements();
         let inserted = self.windows[&id.surface].location.is_none();
         let is_agent = self.spaces.is_agent(self.windows[&id.surface].space);
-        let launch_origin =
-            if inserted && !is_agent && animate && self.windows[&id.surface].accepts_tab_collection() {
-                self.launch_origin_for_surface(&id.surface)
-                    .map(|dock| (dock, self.dock_edge(&self.windows[&id.surface], dock)))
-            } else {
-                None
-            };
+        let launch_origin = if inserted
+            && !is_agent
+            && animate
+            && self.windows[&id.surface].accepts_tab_collection()
+        {
+            self.launch_origin_for_surface(&id.surface)
+                .map(|dock| (dock, self.dock_edge(&self.windows[&id.surface], dock)))
+        } else {
+            None
+        };
         let dock_style = self.animations.dock();
         let window = self.windows.get_mut(&id.surface).unwrap();
         window.place_mode(location);
         if inserted {
             if !is_agent && animate && window.accepts_tab_collection() {
-                window.visual.opening = Some(launch_origin.map_or_else(
-                    Default::default,
-                    |(dock, edge)| super::transition::Opening::from_dock(dock, edge, dock_style),
-                ));
+                window.visual.opening =
+                    Some(launch_origin.map_or_else(Default::default, |(dock, edge)| {
+                        super::transition::Opening::from_dock(dock, edge, dock_style)
+                    }));
             }
             self.dialog_focus_dirty = true;
             // Insert below descendants that may already have placements.

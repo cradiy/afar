@@ -19,7 +19,9 @@ use wayland_client::{
         wl_output, wl_pointer, wl_registry, wl_seat,
     },
 };
-use wayland_protocols::wp::text_input::zv3::client::{zwp_text_input_manager_v3, zwp_text_input_v3};
+use wayland_protocols::wp::text_input::zv3::client::{
+    zwp_text_input_manager_v3, zwp_text_input_v3,
+};
 
 use super::scene::{Canvas, solid};
 use super::*;
@@ -356,12 +358,22 @@ fn socket_birth_attribution_isolates_registries_and_outputs_per_agent_space() {
 
     assert_eq!(server.window(&id_a).unwrap().space(), agent_a);
     assert_eq!(
-        server.window(&id_a).unwrap().output.as_ref().map(|o| o.downgrade()),
+        server
+            .window(&id_a)
+            .unwrap()
+            .output
+            .as_ref()
+            .map(|o| o.downgrade()),
         server.agent_space_output(agent_a)
     );
     assert_eq!(server.window(&id_b).unwrap().space(), agent_b);
     assert_eq!(
-        server.window(&id_b).unwrap().output.as_ref().map(|o| o.downgrade()),
+        server
+            .window(&id_b)
+            .unwrap()
+            .output
+            .as_ref()
+            .map(|o| o.downgrade()),
         server.agent_space_output(agent_b)
     );
 
@@ -447,7 +459,11 @@ fn agent_space_renders_offscreen_and_routes_input_and_frames_without_disturbing_
     let _ = keyboard::take(&agent_kbd_events);
 
     // Inject pointer + keyboard events strictly into the Agent space.
-    assert!(server.agent_space_pointer_motion(agent, (25.0, 25.0).into(), InputTime::from_millis(20)));
+    assert!(server.agent_space_pointer_motion(
+        agent,
+        (25.0, 25.0).into(),
+        InputTime::from_millis(20)
+    ));
     assert!(server.agent_space_pointer_button(
         agent,
         0x110,
@@ -479,16 +495,33 @@ fn agent_space_renders_offscreen_and_routes_input_and_frames_without_disturbing_
     assert_eq!(server.keyboard_focus(), Some(&desktop_id));
 
     let agent_ptr = pointer::take(&agent_ptr_events);
-    assert!(agent_ptr.iter().any(|e| matches!(e, pointer::Event::Enter(..))));
+    assert!(
+        agent_ptr
+            .iter()
+            .any(|e| matches!(e, pointer::Event::Enter(..)))
+    );
     assert!(agent_ptr.iter().any(|e| matches!(
         e,
-        pointer::Event::Button(0x110, wayland_client::protocol::wl_pointer::ButtonState::Pressed, _)
+        pointer::Event::Button(
+            0x110,
+            wayland_client::protocol::wl_pointer::ButtonState::Pressed,
+            _
+        )
     )));
     let agent_kbd = keyboard::take(&agent_kbd_events);
-    assert!(agent_kbd.iter().any(|e| matches!(e, keyboard::Event::Enter(..))));
+    assert!(
+        agent_kbd
+            .iter()
+            .any(|e| matches!(e, keyboard::Event::Enter(..)))
+    );
     assert!(agent_kbd.iter().any(|e| matches!(
         e,
-        keyboard::Event::Key(30, wayland_client::protocol::wl_keyboard::KeyState::Pressed, _, _)
+        keyboard::Event::Key(
+            30,
+            wayland_client::protocol::wl_keyboard::KeyState::Pressed,
+            _,
+            _
+        )
     )));
 
     // Desktop client saw zero leaked input events.
@@ -681,7 +714,12 @@ fn agent_view_preview_observe_takeover_rendering_input_and_png_capture() {
     // 1. Offscreen PNG capture produces valid 120x80 RGBA PNG containing blue without red.
     let png_path = dir.path().join("agent.png");
     let shot = server
-        .capture_agent_space_png(agent, &png_path, true, &crate::wayland::AgentScreenshotClip::Full)
+        .capture_agent_space_png(
+            agent,
+            &png_path,
+            true,
+            &crate::wayland::AgentScreenshotClip::Full,
+        )
         .unwrap();
     assert_eq!((shot.width, shot.height), (120, 80));
     let decoder = png::Decoder::new(std::io::BufReader::new(File::open(&png_path).unwrap()));
@@ -722,8 +760,16 @@ fn agent_view_preview_observe_takeover_rendering_input_and_png_capture() {
     server
         .set_agent_view(Some(agent), AgentViewMode::Observe, false)
         .unwrap();
-    server.keyboard_key(Keycode::new(9), KeyState::Pressed, InputTime::from_millis(45));
-    server.keyboard_key(Keycode::new(9), KeyState::Released, InputTime::from_millis(46));
+    server.keyboard_key(
+        Keycode::new(9),
+        KeyState::Pressed,
+        InputTime::from_millis(45),
+    );
+    server.keyboard_key(
+        Keycode::new(9),
+        KeyState::Released,
+        InputTime::from_millis(46),
+    );
     assert!(server.agent_view().is_none());
 
     // 4. Takeover (exclusive): blocks AI input, leaves desktop pointer, and routes physical mouse/key to Agent Space only.
@@ -737,8 +783,16 @@ fn agent_view_preview_observe_takeover_rendering_input_and_png_capture() {
     server.pointer_motion((40.0, 30.0).into(), InputTime::from_millis(50));
     server.pointer_button(0x110, ButtonState::Pressed, InputTime::from_millis(51));
     server.pointer_button(0x110, ButtonState::Released, InputTime::from_millis(52));
-    server.keyboard_key(Keycode::new(38), KeyState::Pressed, InputTime::from_millis(53));
-    server.keyboard_key(Keycode::new(38), KeyState::Released, InputTime::from_millis(54));
+    server.keyboard_key(
+        Keycode::new(38),
+        KeyState::Pressed,
+        InputTime::from_millis(53),
+    );
+    server.keyboard_key(
+        Keycode::new(38),
+        KeyState::Released,
+        InputTime::from_millis(54),
+    );
     agent_client.sync(&mut server);
     desktop.sync(&mut server);
     assert!(
@@ -790,7 +844,8 @@ fn agent_space_lifetime_owner_disconnect_and_idle_timeout_with_view_protection()
 
     let now = std::time::Instant::now();
     // Connection 7 alive -> owner_space stays; idle_space has a mapped window -> stays even at +10s.
-    let retired = server.retire_expired_agent_spaces(now + Duration::from_secs(10), |conn| conn == 7);
+    let retired =
+        server.retire_expired_agent_spaces(now + Duration::from_secs(10), |conn| conn == 7);
     assert!(retired.is_empty());
 
     // Connection 7 drops -> owner_space retires; idle_space unmapped while viewed stays protected.
@@ -879,11 +934,9 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, AgentTextInputLog> for Probe {
                 .lock()
                 .unwrap()
                 .push(AgentTextEvent::Leave(surface.id().protocol_id())),
-            zwp_text_input_v3::Event::CommitString { text } => log
-                .0
-                .lock()
-                .unwrap()
-                .push(AgentTextEvent::Commit(text)),
+            zwp_text_input_v3::Event::CommitString { text } => {
+                log.0.lock().unwrap().push(AgentTextEvent::Commit(text))
+            }
             zwp_text_input_v3::Event::Done { serial } => {
                 log.0.lock().unwrap().push(AgentTextEvent::Done(serial))
             }
@@ -916,7 +969,10 @@ fn agent_space_text_input_key_combo_and_pointer_scroll_stay_isolated_from_deskto
 
     // Printable ASCII 0x20..=0x7e plus \n and \t map cleanly; non-ASCII returns None.
     for code in 0x20u8..=0x7e {
-        assert!(ascii_to_evdev(code as char).is_some(), "missing ASCII {code}");
+        assert!(
+            ascii_to_evdev(code as char).is_some(),
+            "missing ASCII {code}"
+        );
     }
     assert!(ascii_to_evdev('\n').is_some());
     assert!(ascii_to_evdev('\t').is_some());
@@ -988,7 +1044,11 @@ fn agent_space_text_input_key_combo_and_pointer_scroll_stay_isolated_from_deskto
         e,
         AgentTextEvent::Commit(Some(text)) if text == "你好 Afar\n"
     )));
-    assert!(ti_events.iter().any(|e| matches!(e, AgentTextEvent::Done(_))));
+    assert!(
+        ti_events
+            .iter()
+            .any(|e| matches!(e, AgentTextEvent::Done(_)))
+    );
     assert!(d_ti_log.0.lock().unwrap().is_empty());
 
     // 3. Disabling text-input falls back to US-QWERTY keystrokes; non-ASCII yields Unsupported without partial keys.
@@ -1070,9 +1130,10 @@ fn agent_space_text_input_key_combo_and_pointer_scroll_stay_isolated_from_deskto
         e,
         pointer::Event::Axis(wl_pointer::Axis::VerticalScroll, v) if (*v - -15.0).abs() < 1e-6
     )));
-    assert!(scroll_events
-        .iter()
-        .any(|e| matches!(e, pointer::Event::V120(wl_pointer::Axis::VerticalScroll, -120))));
+    assert!(scroll_events.iter().any(|e| matches!(
+        e,
+        pointer::Event::V120(wl_pointer::Axis::VerticalScroll, -120)
+    )));
     assert!(
         scroll_events
             .iter()
@@ -1302,7 +1363,11 @@ fn headless_agent_space_input_works_while_host_vt_is_paused() {
     // Pause host desktop seat (e.g., user switched to another VT/session).
     server.set_input_active(false);
     assert!(server.agent_space_focus_window(agent, Some(&id)));
-    assert!(server.agent_space_pointer_motion(agent, (20.0, 20.0).into(), InputTime::from_millis(1)));
+    assert!(server.agent_space_pointer_motion(
+        agent,
+        (20.0, 20.0).into(),
+        InputTime::from_millis(1)
+    ));
     assert!(server.agent_space_pointer_button(
         agent,
         0x110,
@@ -1321,9 +1386,11 @@ fn headless_agent_space_input_works_while_host_vt_is_paused() {
         KeyState::Pressed,
         InputTime::from_millis(4)
     ));
-    assert!(server
-        .agent_space_commit_text(agent, "ok", InputTime::from_millis(5))
-        .unwrap());
+    assert!(
+        server
+            .agent_space_commit_text(agent, "ok", InputTime::from_millis(5))
+            .unwrap()
+    );
     assert!(server.agent_space_key_combo(agent, &[28], InputTime::from_millis(6)));
     assert!(server.agent_space_pointer_scroll(
         agent,
@@ -1341,10 +1408,10 @@ fn headless_agent_space_input_works_while_host_vt_is_paused() {
 #[test]
 fn agent_view_custom_viewport_layer_passthrough_and_host_window_lifecycle() {
     use super::layer::Shell;
+    use crate::wayland::{AgentViewMode, AgentViewOptions, AgentViewViewport};
     use wayland_protocols_wlr::layer_shell::v1::client::{
         zwlr_layer_shell_v1 as shell, zwlr_layer_surface_v1 as layer,
     };
-    use crate::wayland::{AgentViewMode, AgentViewOptions, AgentViewViewport};
 
     let mut server = WaylandServer::new().unwrap();
     server.publish_output(
@@ -1525,8 +1592,16 @@ fn agent_view_custom_viewport_layer_passthrough_and_host_window_lifecycle() {
     let _ = keyboard::take(&agent_kbd_events);
     let _ = keyboard::take(&desktop_kbd_events);
     assert!(server.set_keyboard_focus(Some(&other_id)));
-    server.keyboard_key(Keycode::new(38), KeyState::Pressed, InputTime::from_millis(30));
-    server.keyboard_key(Keycode::new(38), KeyState::Released, InputTime::from_millis(31));
+    server.keyboard_key(
+        Keycode::new(38),
+        KeyState::Pressed,
+        InputTime::from_millis(30),
+    );
+    server.keyboard_key(
+        Keycode::new(38),
+        KeyState::Released,
+        InputTime::from_millis(31),
+    );
     desktop.sync(&mut server);
     agent_client.sync(&mut server);
     assert!(keyboard::take(&agent_kbd_events).is_empty());
@@ -1555,12 +1630,85 @@ fn agent_view_custom_viewport_layer_passthrough_and_host_window_lifecycle() {
 }
 
 #[test]
+fn hosted_agent_view_clips_oversized_guest_window_at_fractional_space_scale() {
+    use crate::wayland::{AgentViewMode, AgentViewOptions, AgentViewViewport};
+
+    let mut server = WaylandServer::new().unwrap();
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            size: (640, 480).into(),
+            scale: 1.0,
+            refresh_millihertz: 0,
+            location: (0, 0).into(),
+        },
+    );
+    let output_id = server.output_identity().unwrap();
+    let mut canvas = Canvas::new((640, 480), (0, 0), 1.0);
+
+    // 1.5x fractional-scale Agent Space: physical 300×180 -> logical 200×120.
+    let agent = server.create_agent_space_with_output("hidpi-overflow", (300, 180).into(), 1.5);
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("hidpi-overflow.sock");
+    server.bind_agent_space_socket(agent, sock.clone()).unwrap();
+
+    let mut desktop = TestClient::connect(&mut server);
+    let host = Native::new(&desktop);
+    let host_buf = solid(&desktop, (260, 200), 0xffff0000);
+    host.map(&mut desktop, &mut server, &host_buf);
+    let host_id = host.id(&server, &desktop);
+    assert!(server.place_window(&host_id, (40, 50).into()));
+    desktop.sync(&mut server);
+
+    // Guest client maps a 360×240 logical BLUE surface (overflowing the 200×120 logical space).
+    let mut agent_client = connect_agent_socket(&mut server, &sock);
+    let agent_win = Native::new(&agent_client);
+    let blue_buf = solid(&agent_client, (360, 240), 0xff0000ff);
+    agent_win.map(&mut agent_client, &mut server, &blue_buf);
+    let agent_id = agent_win.id(&server, &agent_client);
+    assert!(server.place_window(&agent_id, (0, 0).into()));
+    agent_client.sync(&mut server);
+
+    // Host viewport inside host_window: x=30, y=40, w=200, h=120 -> global content_rect=(70, 90, 200, 120).
+    server
+        .set_agent_view_options(AgentViewOptions {
+            space: Some(agent),
+            mode: AgentViewMode::Observe,
+            exclusive: false,
+            chrome: Some(false),
+            viewport: Some(AgentViewViewport {
+                x: 30.0,
+                y: 40.0,
+                width: 200.0,
+                height: 120.0,
+                output: None,
+                radius: 0,
+            }),
+            host_window: Some(host_id),
+            host_connection: Some(91),
+        })
+        .unwrap();
+
+    let (pixels, _, _) = canvas.render_on(&server, Some(&output_id));
+    // Inside content_rect (70..270, 90..210): guest BLUE renders.
+    assert_eq!(pixels[150 * 640 + 160], 0xff0000ff);
+    assert_eq!(pixels[205 * 640 + 265], 0xff0000ff);
+    // Right and bottom margins of host_window (270..300, 210..250) stay host RED, not guest BLUE.
+    assert_eq!(pixels[150 * 640 + 285], 0xffff0000);
+    assert_eq!(pixels[230 * 640 + 160], 0xffff0000);
+    // Desktop pixels outside host_window (> 300, > 250) where 360×240 would spill contain no guest BLUE.
+    assert_ne!(pixels[150 * 640 + 340], 0xff0000ff);
+    assert_ne!(pixels[280 * 640 + 160], 0xff0000ff);
+}
+
+#[test]
 fn agent_view_native_chrome_render_and_click_share_work_area_at_fractional_scale() {
     use super::layer::Shell;
+    use crate::wayland::AgentViewMode;
     use wayland_protocols_wlr::layer_shell::v1::client::{
         zwlr_layer_shell_v1 as shell, zwlr_layer_surface_v1 as layer,
     };
-    use crate::wayland::AgentViewMode;
 
     let mut server = WaylandServer::new().unwrap();
     let config = OutputConfiguration {
@@ -1702,8 +1850,12 @@ fn agent_view_takeover_releases_held_buttons_on_switch_or_detach() {
     let dir = tempfile::tempdir().unwrap();
     let sock1 = dir.path().join("one.sock");
     let sock2 = dir.path().join("two.sock");
-    server.bind_agent_space_socket(space1, sock1.clone()).unwrap();
-    server.bind_agent_space_socket(space2, sock2.clone()).unwrap();
+    server
+        .bind_agent_space_socket(space1, sock1.clone())
+        .unwrap();
+    server
+        .bind_agent_space_socket(space2, sock2.clone())
+        .unwrap();
 
     let mut client1 = connect_agent_socket(&mut server, &sock1);
     let (_, ptr1) = pointer::bind(&mut client1, &mut server);
@@ -1736,11 +1888,14 @@ fn agent_view_takeover_releases_held_buttons_on_switch_or_detach() {
     server.pointer_motion(inside, InputTime::from_millis(10));
     server.pointer_button(0x110, ButtonState::Pressed, InputTime::from_millis(11));
     client1.sync(&mut server);
-    assert!(
-        pointer::take(&ptr1)
-            .iter()
-            .any(|e| matches!(e, pointer::Event::Button(0x110, wayland_client::protocol::wl_pointer::ButtonState::Pressed, _)))
-    );
+    assert!(pointer::take(&ptr1).iter().any(|e| matches!(
+        e,
+        pointer::Event::Button(
+            0x110,
+            wayland_client::protocol::wl_pointer::ButtonState::Pressed,
+            _
+        )
+    )));
 
     // Switching view to space2 while BTN_LEFT is held must synthesize Released for space1.
     server
@@ -1748,11 +1903,14 @@ fn agent_view_takeover_releases_held_buttons_on_switch_or_detach() {
         .unwrap();
     client1.sync(&mut server);
     client2.sync(&mut server);
-    assert!(
-        pointer::take(&ptr1)
-            .iter()
-            .any(|e| matches!(e, pointer::Event::Button(0x110, wayland_client::protocol::wl_pointer::ButtonState::Released, _)))
-    );
+    assert!(pointer::take(&ptr1).iter().any(|e| matches!(
+        e,
+        pointer::Event::Button(
+            0x110,
+            wayland_client::protocol::wl_pointer::ButtonState::Released,
+            _
+        )
+    )));
     assert!(
         !pointer::take(&ptr2)
             .iter()
@@ -1789,7 +1947,12 @@ fn detached_agent_space_releases_old_shm_buffer_on_new_commit_after_screenshot()
 
     let shot = dir.path().join("shot1.png");
     server
-        .capture_agent_space_png(agent, &shot, false, &crate::wayland::AgentScreenshotClip::Full)
+        .capture_agent_space_png(
+            agent,
+            &shot,
+            false,
+            &crate::wayland::AgentScreenshotClip::Full,
+        )
         .unwrap();
     assert_eq!(buf1.releases(), 0);
 
@@ -1831,8 +1994,12 @@ fn agent_space_server_clipboard_set_and_read_are_isolated_per_space_and_respect_
     let dir = tempfile::tempdir().unwrap();
     let sock_a = dir.path().join("clip-a.sock");
     let sock_b = dir.path().join("clip-b.sock");
-    server.bind_agent_space_socket(agent_a, sock_a.clone()).unwrap();
-    server.bind_agent_space_socket(agent_b, sock_b.clone()).unwrap();
+    server
+        .bind_agent_space_socket(agent_a, sock_a.clone())
+        .unwrap();
+    server
+        .bind_agent_space_socket(agent_b, sock_b.clone())
+        .unwrap();
 
     let mut desktop = TestClient::connect(&mut server);
     let (_d_mgr, _d_dev, d_log, _d_kbd, _d_keys) = clipboard_pair(&mut desktop, &mut server);
@@ -2003,7 +2170,10 @@ fn agent_space_window_actions_and_dynamic_resize_work_without_desktop_outputs() 
             .agent_space_window_action(agent, &id, AgentWindowAction::Move((20, 30).into()))
             .unwrap()
     );
-    assert_eq!(server.window(&id).unwrap().location(), Some((20, 30).into()));
+    assert_eq!(
+        server.window(&id).unwrap().location(),
+        Some((20, 30).into())
+    );
 
     assert!(
         server
@@ -2018,7 +2188,10 @@ fn agent_space_window_actions_and_dynamic_resize_work_without_desktop_outputs() 
     resized_buf.attach(&win.surface);
     win.surface.commit();
     client.sync(&mut server);
-    assert_eq!(server.window(&id).unwrap().geometry().unwrap().size, (140, 90).into());
+    assert_eq!(
+        server.window(&id).unwrap().geometry().unwrap().size,
+        (140, 90).into()
+    );
 
     // Maximize sizes against virtual output even with zero desktop outputs.
     assert!(
@@ -2033,7 +2206,10 @@ fn agent_space_window_actions_and_dynamic_resize_work_without_desktop_outputs() 
     client.sync(&mut server);
     let (serial, max_size) = {
         let events = win.events.lock().unwrap();
-        (*events.serials.last().unwrap(), *events.sizes.last().unwrap())
+        (
+            *events.serials.last().unwrap(),
+            *events.sizes.last().unwrap(),
+        )
     };
     assert_eq!(max_size, (320, 240));
     let max_buf = solid(&client, (320, 240), 0xff335577);
@@ -2064,7 +2240,10 @@ fn agent_space_window_actions_and_dynamic_resize_work_without_desktop_outputs() 
     );
     let (serial, new_max_size) = {
         let events = win.events.lock().unwrap();
-        (*events.serials.last().unwrap(), *events.sizes.last().unwrap())
+        (
+            *events.serials.last().unwrap(),
+            *events.sizes.last().unwrap(),
+        )
     };
     assert_eq!(new_max_size, (427, 320));
     let new_max_buf = solid(&client, (427, 320), 0xff557799);
@@ -2101,7 +2280,10 @@ fn agent_space_window_actions_and_dynamic_resize_work_without_desktop_outputs() 
     client.sync(&mut server);
     let (serial, fs_size) = {
         let events = win.events.lock().unwrap();
-        (*events.serials.last().unwrap(), *events.sizes.last().unwrap())
+        (
+            *events.serials.last().unwrap(),
+            *events.sizes.last().unwrap(),
+        )
     };
     assert_eq!(fs_size, (427, 320));
     let fs_buf = solid(&client, (427, 320), 0xff112233);
@@ -2198,7 +2380,13 @@ fn agent_space_pointer_drag_and_cropped_screenshots_work_accurately() {
     let mut reader = decoder.read_info().unwrap();
     let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
     reader.next_frame(&mut pixels).unwrap();
-    assert!(pixels.as_chunks::<4>().0.iter().all(|px| *px == [255, 0, 0, 255]));
+    assert!(
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| *px == [255, 0, 0, 255])
+    );
 
     // 3. Region-clipped screenshot crops to window interior and clamps out-of-bounds cleanly.
     let region_path = dir.path().join("region.png");
@@ -2348,7 +2536,11 @@ fn agent_space_popups_grab_render_in_screenshot_and_live_view_and_dismiss_on_out
     let _ = keyboard::take(&agent_kbd_events);
 
     // Obtain a real input serial on the isolated agent seat before creating a grabbing popup.
-    assert!(server.agent_space_pointer_motion(agent, (40.0, 40.0).into(), InputTime::from_millis(10)));
+    assert!(server.agent_space_pointer_motion(
+        agent,
+        (40.0, 40.0).into(),
+        InputTime::from_millis(10)
+    ));
     assert!(server.agent_space_pointer_button(
         agent,
         0x110,
@@ -2436,7 +2628,10 @@ fn agent_space_popups_grab_render_in_screenshot_and_live_view_and_dismiss_on_out
             _ => None,
         })
         .collect();
-    assert_eq!(agent_enters.last().copied(), Some(popup_surface.id().protocol_id()));
+    assert_eq!(
+        agent_enters.last().copied(),
+        Some(popup_surface.id().protocol_id())
+    );
     assert!(
         keyboard::take(&d_kbd_events).is_empty(),
         "agent popup grab must never disturb desktop keyboard focus"
@@ -2467,7 +2662,8 @@ fn agent_space_popups_grab_render_in_screenshot_and_live_view_and_dismiss_on_out
     let layout = server.state.resolve_agent_view_layout(None, true).unwrap();
     let reticle_center =
         layout.content_rect.loc + smithay::utils::Point::from((40.0, 40.0)).upscale(layout.fit);
-    let reticle_px = obs_pixels[reticle_center.y.round() as usize * 160 + reticle_center.x.round() as usize];
+    let reticle_px =
+        obs_pixels[reticle_center.y.round() as usize * 160 + reticle_center.x.round() as usize];
     assert_ne!(
         reticle_px, 0xff0000ff,
         "Preview/Observe must show the agent pointer indicator at the agent cursor position"
@@ -2493,7 +2689,13 @@ fn agent_space_popups_grab_render_in_screenshot_and_live_view_and_dismiss_on_out
         InputTime::from_millis(22)
     ));
     agent_client.sync(&mut server);
-    assert!(!popup_events.0.lock().unwrap().contains(&AgentPopupEvent::PopupDone));
+    assert!(
+        !popup_events
+            .0
+            .lock()
+            .unwrap()
+            .contains(&AgentPopupEvent::PopupDone)
+    );
     assert!(
         pointer::take(&agent_ptr_events)
             .iter()
@@ -2502,7 +2704,11 @@ fn agent_space_popups_grab_render_in_screenshot_and_live_view_and_dismiss_on_out
 
     // Clicking outside the popup dismisses it and restores focus to the parent window.
     let _ = keyboard::take(&agent_kbd_events);
-    assert!(server.agent_space_pointer_motion(agent, (5.0, 5.0).into(), InputTime::from_millis(30)));
+    assert!(server.agent_space_pointer_motion(
+        agent,
+        (5.0, 5.0).into(),
+        InputTime::from_millis(30)
+    ));
     assert!(server.agent_space_pointer_button(
         agent,
         0x110,
@@ -2510,8 +2716,18 @@ fn agent_space_popups_grab_render_in_screenshot_and_live_view_and_dismiss_on_out
         InputTime::from_millis(31)
     ));
     agent_client.sync(&mut server);
-    assert!(popup_events.0.lock().unwrap().contains(&AgentPopupEvent::PopupDone));
-    assert!(!server.popups().any(|popup| popup.surface_id() == &popup_server_id && popup.is_mapped()));
+    assert!(
+        popup_events
+            .0
+            .lock()
+            .unwrap()
+            .contains(&AgentPopupEvent::PopupDone)
+    );
+    assert!(
+        !server
+            .popups()
+            .any(|popup| popup.surface_id() == &popup_server_id && popup.is_mapped())
+    );
     let restored_enters: Vec<_> = keyboard::take(&agent_kbd_events)
         .into_iter()
         .filter_map(|e| match e {
@@ -2519,10 +2735,17 @@ fn agent_space_popups_grab_render_in_screenshot_and_live_view_and_dismiss_on_out
             _ => None,
         })
         .collect();
-    assert_eq!(restored_enters.last().copied(), Some(parent.surface.id().protocol_id()));
+    assert_eq!(
+        restored_enters.last().copied(),
+        Some(parent.surface.id().protocol_id())
+    );
     popup_role.destroy();
     agent_client.sync(&mut server);
-    assert!(!server.popups().any(|popup| popup.surface_id() == &popup_server_id));
+    assert!(
+        !server
+            .popups()
+            .any(|popup| popup.surface_id() == &popup_server_id)
+    );
 }
 
 #[test]
@@ -2550,12 +2773,19 @@ fn agent_space_focus_raises_overlapped_window_and_closing_focused_window_restore
 
     assert!(server.agent_space_focus_window(agent, Some(&w2_id)));
     assert_eq!(
-        server.agent_space_window_under(agent, (30.0, 30.0).into()).unwrap().window,
+        server
+            .agent_space_window_under(agent, (30.0, 30.0).into())
+            .unwrap()
+            .window,
         w2_id
     );
 
     // Clicking the exposed region of w1 focuses and raises w1 above w2.
-    assert!(server.agent_space_pointer_motion(agent, (15.0, 15.0).into(), InputTime::from_millis(10)));
+    assert!(server.agent_space_pointer_motion(
+        agent,
+        (15.0, 15.0).into(),
+        InputTime::from_millis(10)
+    ));
     assert!(server.agent_space_pointer_button(
         agent,
         0x110,
@@ -2570,7 +2800,10 @@ fn agent_space_focus_raises_overlapped_window_and_closing_focused_window_restore
     ));
     assert_eq!(server.agent_space_keyboard_focus(agent), Some(&w1_id));
     assert_eq!(
-        server.agent_space_window_under(agent, (30.0, 30.0).into()).unwrap().window,
+        server
+            .agent_space_window_under(agent, (30.0, 30.0).into())
+            .unwrap()
+            .window,
         w1_id
     );
 
@@ -2599,9 +2832,9 @@ fn agent_space_focus_raises_overlapped_window_and_closing_focused_window_restore
 
 #[test]
 fn agent_view_takeover_scroll_routes_without_prior_motion_and_empty_space_renders_hint() {
+    use crate::wayland::AgentViewMode;
     use smithay::input::pointer::AxisFrame;
     use wayland_client::protocol::wl_pointer;
-    use crate::wayland::AgentViewMode;
 
     let mut canvas = Canvas::new((320, 240), (0, 0), 1.0);
     let mut server = WaylandServer::new().unwrap();
@@ -2632,8 +2865,12 @@ fn agent_view_takeover_scroll_routes_without_prior_motion_and_empty_space_render
     let cx1 = (layout.content_rect.loc.x + layout.content_rect.size.w).floor() as usize - 4;
     let cy1 = (layout.content_rect.loc.y + layout.content_rect.size.h).floor() as usize - 4;
     let corner_px = empty_pixels[cy0 * 320 + cx0];
-    let has_hint_text = (cy0..cy1).any(|y| (cx0..cx1).any(|x| empty_pixels[y * 320 + x] != corner_px));
-    assert!(has_hint_text, "empty agent space view must render empty-state hint");
+    let has_hint_text =
+        (cy0..cy1).any(|y| (cx0..cx1).any(|x| empty_pixels[y * 320 + x] != corner_px));
+    assert!(
+        has_hint_text,
+        "empty agent space view must render empty-state hint"
+    );
 
     // 2. Switching from Observe to Takeover without extra pointer_motion still routes wheel scroll.
     let mut client = connect_agent_socket(&mut server, &sock);
@@ -2659,9 +2896,9 @@ fn agent_view_takeover_scroll_routes_without_prior_motion_and_empty_space_render
     client.sync(&mut server);
     let events = pointer::take(&ptr_events);
     assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, pointer::Event::Enter(s, ..) if *s == win.surface.id().protocol_id())),
+        events.iter().any(
+            |e| matches!(e, pointer::Event::Enter(s, ..) if *s == win.surface.id().protocol_id())
+        ),
         "takeover scroll without prior motion must sync pointer enter first: {events:?}"
     );
     assert!(
@@ -2741,13 +2978,30 @@ fn agent_space_ssd_titlebar_renders_focus_and_handles_buttons_double_click_and_d
         InputTime::from_millis(10),
     ));
     let moved_loc = server.window(&w1_id).unwrap().location().unwrap();
-    assert_eq!(moved_loc, before_loc + smithay::utils::Point::from((30, 20)));
+    assert_eq!(
+        moved_loc,
+        before_loc + smithay::utils::Point::from((30, 20))
+    );
 
     // 3. Click Maximize button on moved w1 (left=40, width=180, right=220; close [184..212], max [152..180], y=27+20=47).
     w1.events.lock().unwrap().states.clear();
-    assert!(server.agent_space_pointer_motion(agent, (166.0, 47.0).into(), InputTime::from_millis(20)));
-    assert!(server.agent_space_pointer_button(agent, 0x110, ButtonState::Pressed, InputTime::from_millis(21)));
-    assert!(server.agent_space_pointer_button(agent, 0x110, ButtonState::Released, InputTime::from_millis(22)));
+    assert!(server.agent_space_pointer_motion(
+        agent,
+        (166.0, 47.0).into(),
+        InputTime::from_millis(20)
+    ));
+    assert!(server.agent_space_pointer_button(
+        agent,
+        0x110,
+        ButtonState::Pressed,
+        InputTime::from_millis(21)
+    ));
+    assert!(server.agent_space_pointer_button(
+        agent,
+        0x110,
+        ButtonState::Released,
+        InputTime::from_millis(22)
+    ));
     client.sync(&mut server);
     let max_states = w1.events.lock().unwrap().states.last().unwrap().clone();
     assert!(
@@ -2770,9 +3024,23 @@ fn agent_space_ssd_titlebar_renders_focus_and_handles_buttons_double_click_and_d
     w1.events.lock().unwrap().states.clear();
     for (i, t) in [(0, 30), (1, 40)] {
         let _ = i;
-        assert!(server.agent_space_pointer_motion(agent, (80.0, 17.0).into(), InputTime::from_millis(t)));
-        assert!(server.agent_space_pointer_button(agent, 0x110, ButtonState::Pressed, InputTime::from_millis(t + 1)));
-        assert!(server.agent_space_pointer_button(agent, 0x110, ButtonState::Released, InputTime::from_millis(t + 2)));
+        assert!(server.agent_space_pointer_motion(
+            agent,
+            (80.0, 17.0).into(),
+            InputTime::from_millis(t)
+        ));
+        assert!(server.agent_space_pointer_button(
+            agent,
+            0x110,
+            ButtonState::Pressed,
+            InputTime::from_millis(t + 1)
+        ));
+        assert!(server.agent_space_pointer_button(
+            agent,
+            0x110,
+            ButtonState::Released,
+            InputTime::from_millis(t + 2)
+        ));
     }
     client.sync(&mut server);
     let norm_states = w1.events.lock().unwrap().states.last().unwrap().clone();
@@ -2795,9 +3063,23 @@ fn agent_space_ssd_titlebar_renders_focus_and_handles_buttons_double_click_and_d
     // 5. Click Close button on w1 sends xdg_toplevel.close and keeps desktop focus untouched.
     let close_x = f64::from(moved_loc.x) + 180.0 - 22.0;
     let close_y = f64::from(moved_loc.y) + 17.0;
-    assert!(server.agent_space_pointer_motion(agent, (close_x, close_y).into(), InputTime::from_millis(60)));
-    assert!(server.agent_space_pointer_button(agent, 0x110, ButtonState::Pressed, InputTime::from_millis(61)));
-    assert!(server.agent_space_pointer_button(agent, 0x110, ButtonState::Released, InputTime::from_millis(62)));
+    assert!(server.agent_space_pointer_motion(
+        agent,
+        (close_x, close_y).into(),
+        InputTime::from_millis(60)
+    ));
+    assert!(server.agent_space_pointer_button(
+        agent,
+        0x110,
+        ButtonState::Pressed,
+        InputTime::from_millis(61)
+    ));
+    assert!(server.agent_space_pointer_button(
+        agent,
+        0x110,
+        ButtonState::Released,
+        InputTime::from_millis(62)
+    ));
     client.sync(&mut server);
     assert_eq!(w1.events.lock().unwrap().closes, 1);
     assert_eq!(server.keyboard_focus(), Some(&desktop_id));
@@ -2821,8 +3103,17 @@ fn agent_space_client_initiated_move_and_resize_work_on_agent_seat() {
     client.sync(&mut server);
 
     // 1. Client-initiated xdg_toplevel.move on agent seat.
-    assert!(server.agent_space_pointer_motion(agent, (40.0, 40.0).into(), InputTime::from_millis(10)));
-    assert!(server.agent_space_pointer_button(agent, 0x110, ButtonState::Pressed, InputTime::from_millis(11)));
+    assert!(server.agent_space_pointer_motion(
+        agent,
+        (40.0, 40.0).into(),
+        InputTime::from_millis(10)
+    ));
+    assert!(server.agent_space_pointer_button(
+        agent,
+        0x110,
+        ButtonState::Pressed,
+        InputTime::from_millis(11)
+    ));
     client.sync(&mut server);
     let press_serial = pointer::take(&ptr_events)
         .into_iter()
@@ -2832,18 +3123,40 @@ fn agent_space_client_initiated_move_and_resize_work_on_agent_seat() {
             _ => None,
         })
         .unwrap();
-    win.top._move(client.probe.seat.as_ref().unwrap(), press_serial);
+    win.top
+        ._move(client.probe.seat.as_ref().unwrap(), press_serial);
     client.sync(&mut server);
-    assert!(server.agent_space_pointer_motion(agent, (70.0, 65.0).into(), InputTime::from_millis(15)));
-    assert_eq!(server.window(&id).unwrap().location(), Some((50, 45).into()));
-    assert!(server.agent_space_pointer_button(agent, 0x110, ButtonState::Released, InputTime::from_millis(16)));
+    assert!(server.agent_space_pointer_motion(
+        agent,
+        (70.0, 65.0).into(),
+        InputTime::from_millis(15)
+    ));
+    assert_eq!(
+        server.window(&id).unwrap().location(),
+        Some((50, 45).into())
+    );
+    assert!(server.agent_space_pointer_button(
+        agent,
+        0x110,
+        ButtonState::Released,
+        InputTime::from_millis(16)
+    ));
     client.sync(&mut server);
 
     // 2. Client-initiated xdg_toplevel.resize on agent seat.
     win.events.lock().unwrap().sizes.clear();
     win.events.lock().unwrap().states.clear();
-    assert!(server.agent_space_pointer_motion(agent, (125.0, 100.0).into(), InputTime::from_millis(20)));
-    assert!(server.agent_space_pointer_button(agent, 0x110, ButtonState::Pressed, InputTime::from_millis(21)));
+    assert!(server.agent_space_pointer_motion(
+        agent,
+        (125.0, 100.0).into(),
+        InputTime::from_millis(20)
+    ));
+    assert!(server.agent_space_pointer_button(
+        agent,
+        0x110,
+        ButtonState::Pressed,
+        InputTime::from_millis(21)
+    ));
     client.sync(&mut server);
     let resize_serial = pointer::take(&ptr_events)
         .into_iter()
@@ -2862,7 +3175,11 @@ fn agent_space_client_initiated_move_and_resize_work_on_agent_seat() {
     let initial_resize_serial = *win.events.lock().unwrap().serials.last().unwrap();
     win.xdg.ack_configure(initial_resize_serial);
     client.sync(&mut server);
-    assert!(server.agent_space_pointer_motion(agent, (155.0, 120.0).into(), InputTime::from_millis(25)));
+    assert!(server.agent_space_pointer_motion(
+        agent,
+        (155.0, 120.0).into(),
+        InputTime::from_millis(25)
+    ));
     client.sync(&mut server);
     {
         let events = win.events.lock().unwrap();
@@ -2885,7 +3202,12 @@ fn agent_space_client_initiated_move_and_resize_work_on_agent_seat() {
     client.sync(&mut server);
 
     win.events.lock().unwrap().states.clear();
-    assert!(server.agent_space_pointer_button(agent, 0x110, ButtonState::Released, InputTime::from_millis(30)));
+    assert!(server.agent_space_pointer_button(
+        agent,
+        0x110,
+        ButtonState::Released,
+        InputTime::from_millis(30)
+    ));
     client.sync(&mut server);
     let final_states = win.events.lock().unwrap().states.last().unwrap().clone();
     assert!(
@@ -2954,21 +3276,34 @@ fn agent_space_modal_focus_minimize_fallback_and_xdg_activation_stay_isolated() 
     let id_b = win_b.id(&server, &client);
     assert!(server.place_window(&id_b, (30, 25).into()));
     win_b.top.set_parent(Some(&win_a.top));
-    let dialog_b = client
-        .probe
-        .dialogs
-        .as_ref()
-        .unwrap()
-        .get_xdg_dialog(&win_b.top, &client.queue.handle(), ());
+    let dialog_b = client.probe.dialogs.as_ref().unwrap().get_xdg_dialog(
+        &win_b.top,
+        &client.queue.handle(),
+        (),
+    );
     dialog_b.set_modal();
     client.sync(&mut server);
 
     // 1. Focusing parent A redirects to modal child B; clicking exposed region of A keeps focus on B.
     assert!(server.agent_space_focus_window(agent, Some(&id_a)));
     assert_eq!(server.agent_space_keyboard_focus(agent), Some(&id_b));
-    assert!(server.agent_space_pointer_motion(agent, (12.0, 12.0).into(), InputTime::from_millis(10)));
-    assert!(server.agent_space_pointer_button(agent, 0x110, ButtonState::Pressed, InputTime::from_millis(11)));
-    assert!(server.agent_space_pointer_button(agent, 0x110, ButtonState::Released, InputTime::from_millis(12)));
+    assert!(server.agent_space_pointer_motion(
+        agent,
+        (12.0, 12.0).into(),
+        InputTime::from_millis(10)
+    ));
+    assert!(server.agent_space_pointer_button(
+        agent,
+        0x110,
+        ButtonState::Pressed,
+        InputTime::from_millis(11)
+    ));
+    assert!(server.agent_space_pointer_button(
+        agent,
+        0x110,
+        ButtonState::Released,
+        InputTime::from_millis(12)
+    ));
     assert_eq!(server.agent_space_keyboard_focus(agent), Some(&id_b));
 
     // 2. Minimizing modal child B falls back focus to parent A cleanly.
