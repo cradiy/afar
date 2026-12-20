@@ -1327,3 +1327,100 @@ fn space_switch_during_data_drag_keeps_drag_alive_and_enters_target_on_new_space
     assert_eq!(log.lock().unwrap().dropped, 1);
     assert_eq!(log.lock().unwrap().cancelled, 0);
 }
+
+#[test]
+fn late_set_actions_after_drop_is_ignored_without_disconnecting_client() {
+    use wl_data_device_manager::DndAction as Action;
+
+    // 1. Concrete drop action (`Copy`): a late post-drop `set_actions` (e.g.
+    //    sent asynchronously in response to a pre-drop motion) must be ignored
+    //    without altering the locked action or disconnecting the destination.
+    {
+        let mut server = server();
+        let mut a = App::new(&mut server, (0, 0));
+        let mut b = App::new(&mut server, (12, 0));
+        let (source, log) = a.source(&["text/plain"]);
+        source.set_actions(Action::Copy | Action::Move | Action::Ask);
+        start(&mut a, &mut server, Some(&source), None);
+        motion(&mut server, (12.5, 0.5));
+        b.client.sync(&mut server);
+        let (serial, offer) = dropped_offer(&b);
+        let offer_log = offer.data::<OfferLog>().unwrap().clone();
+        offer.accept(serial, Some("text/plain".into()));
+        offer.set_actions(Action::Copy | Action::Move, Action::Copy);
+        b.client.sync(&mut server);
+        a.client.sync(&mut server);
+
+        release(&mut server);
+        b.client.sync(&mut server);
+        a.client.sync(&mut server);
+        assert_eq!(b.log.lock().unwrap().drops, 1);
+        let source_actions_before = log.lock().unwrap().actions.clone();
+        let offer_actions_before = offer_log.lock().unwrap().actions.clone();
+        assert_eq!(source_actions_before.last(), Some(&Action::Copy));
+        assert_eq!(offer_actions_before.last(), Some(&Action::Copy));
+
+        offer.set_actions(Action::Copy | Action::Move, Action::Move);
+        offer.set_actions(Action::Copy, Action::Copy);
+        b.client.sync(&mut server);
+        a.client.sync(&mut server);
+        assert!(b.client.connection.protocol_error().is_none());
+        assert!(server.window(&b.id).is_some());
+        assert_eq!(log.lock().unwrap().actions, source_actions_before);
+        assert_eq!(offer_log.lock().unwrap().actions, offer_actions_before);
+
+        offer.finish();
+        b.client.sync(&mut server);
+        a.client.sync(&mut server);
+        assert!(b.client.connection.protocol_error().is_none());
+        assert_eq!(log.lock().unwrap().finished, 1);
+        assert_eq!(log.lock().unwrap().cancelled, 0);
+    }
+
+    // 2. `Ask` drop: an in-flight pre-drop `Ask` update after `drop` is ignored,
+    //    then resolving to `Move` notifies the source (without emitting a
+    //    post-drop `wl_data_offer.action`) and finishes cleanly.
+    {
+        let mut server = server();
+        let mut a = App::new(&mut server, (0, 0));
+        let mut b = App::new(&mut server, (12, 0));
+        let (source, log) = a.source(&["text/plain"]);
+        source.set_actions(Action::Copy | Action::Move | Action::Ask);
+        start(&mut a, &mut server, Some(&source), None);
+        motion(&mut server, (12.5, 0.5));
+        b.client.sync(&mut server);
+        let (serial, offer) = dropped_offer(&b);
+        let offer_log = offer.data::<OfferLog>().unwrap().clone();
+        offer.accept(serial, Some("text/plain".into()));
+        offer.set_actions(Action::Copy | Action::Move | Action::Ask, Action::Ask);
+        b.client.sync(&mut server);
+        a.client.sync(&mut server);
+
+        release(&mut server);
+        b.client.sync(&mut server);
+        a.client.sync(&mut server);
+        assert_eq!(b.log.lock().unwrap().drops, 1);
+        let source_actions_before = log.lock().unwrap().actions.clone();
+        let offer_actions_before = offer_log.lock().unwrap().actions.clone();
+        assert_eq!(source_actions_before.last(), Some(&Action::Ask));
+        assert_eq!(offer_actions_before.last(), Some(&Action::Ask));
+
+        offer.set_actions(Action::Copy | Action::Move | Action::Ask, Action::Ask);
+        b.client.sync(&mut server);
+        a.client.sync(&mut server);
+        assert!(b.client.connection.protocol_error().is_none());
+        assert_eq!(log.lock().unwrap().actions, source_actions_before);
+
+        offer.set_actions(Action::Move, Action::Move);
+        offer.finish();
+        b.client.sync(&mut server);
+        a.client.sync(&mut server);
+        assert!(b.client.connection.protocol_error().is_none());
+        let mut expected_source_actions = source_actions_before;
+        expected_source_actions.push(Action::Move);
+        assert_eq!(log.lock().unwrap().actions, expected_source_actions);
+        assert_eq!(offer_log.lock().unwrap().actions, offer_actions_before);
+        assert_eq!(log.lock().unwrap().finished, 1);
+        assert_eq!(log.lock().unwrap().cancelled, 0);
+    }
+}
