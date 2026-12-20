@@ -2216,3 +2216,285 @@ fn acquiring_ime_grab_while_keys_are_held_releases_them_on_client_without_losing
 
     keyboard::key(&mut server, 20, KeyState::Released, 9);
 }
+
+#[test]
+fn persistent_candidate_popup_frame_callbacks_do_not_deadlock_on_fast_unmap_or_inplace_reenable() {
+    let mut server = server();
+    let mut ime = Ime::new(&mut server);
+    let mut client = TestClient::connect(&mut server);
+    let (_native, _image, id, text, _log) = app(&mut client, &mut server, (1, 2));
+    server.activate_window(&id);
+    enable(&text);
+    client.sync(&mut server);
+    ime.sync(&mut server);
+
+    let candidate = ime.client.create_surface();
+    let _role =
+        ime.method
+            .get_input_popup_surface(&candidate, &ime.client.queue.handle(), ime.log.clone());
+    let image = ime.client.buffer(10, 3, wl_shm::Format::Xrgb8888);
+    write_pixels(&image.file, 0, &[0xff00ff00; 30]);
+    let mut canvas = scene::Canvas::new((80, 40), (0, 0), 1.0);
+    let output = server.output_identity().unwrap();
+
+    // 1. Hide after render, before KMS vblank (`send_frame_callbacks`):
+    //    the already-rendered frame callback must still complete for the same session.
+    image.attach(&candidate);
+    let done_after_render = Arc::new(AtomicBool::new(false));
+    candidate.frame(&ime.client.queue.handle(), done_after_render.clone());
+    candidate.commit();
+    ime.sync(&mut server);
+    let cid = ime.client.server_surface(&server, &candidate).id();
+    let session_id = server.state.input_popup_id(&cid).unwrap();
+    let (_, _, states) = canvas.render(&server);
+    let captured = server.capture_scene_frame_callbacks(Some(&output), &states);
+
+    candidate.attach(None, 0, 0);
+    candidate.commit();
+    ime.sync(&mut server);
+    assert!(server.state.input_popup_origin(&cid).is_none());
+    let sent: usize = captured
+        .into_iter()
+        .map(|cb| server.send_frame_callbacks(cb, Duration::from_millis(16)))
+        .sum();
+    assert_eq!(sent, 1);
+    ime.sync(&mut server);
+    assert!(
+        done_after_render.load(Ordering::Relaxed),
+        "fast attach(nil) before vblank must not strand the candidate popup's frame callback"
+    );
+
+    // 2. Hide before render (e.g. while a previous page flip is still pending):
+    //    the next scene capture must still pick up and pace the stranded callback.
+    image.attach(&candidate);
+    let done_before_render = Arc::new(AtomicBool::new(false));
+    candidate.frame(&ime.client.queue.handle(), done_before_render.clone());
+    candidate.commit();
+    candidate.attach(None, 0, 0);
+    candidate.commit();
+    ime.sync(&mut server);
+    assert!(server.state.input_popup_origin(&cid).is_none());
+    let (_, _, states2) = canvas.render(&server);
+    let captured2 = server.capture_scene_frame_callbacks(Some(&output), &states2);
+    let sent2: usize = captured2
+        .into_iter()
+        .map(|cb| server.send_frame_callbacks(cb, Duration::from_millis(32)))
+        .sum();
+    assert_eq!(sent2, 1);
+    ime.sync(&mut server);
+    assert!(
+        done_before_render.load(Ordering::Relaxed),
+        "attach(nil) before composition must not leave a frame callback permanently stranded"
+    );
+
+    // 3. In-place same-parent `enable + commit` while a candidate frame callback is
+    //    in flight must preserve session ownership and still deliver the callback.
+    image.attach(&candidate);
+    let done_inplace = Arc::new(AtomicBool::new(false));
+    candidate.frame(&ime.client.queue.handle(), done_inplace.clone());
+    candidate.commit();
+    ime.sync(&mut server);
+    let (_, _, states3) = canvas.render(&server);
+    let captured3 = server.capture_scene_frame_callbacks(Some(&output), &states3);
+    enable(&text);
+    client.sync(&mut server);
+    ime.sync(&mut server);
+    assert_eq!(
+        server.state.input_popup_id(&cid).unwrap(),
+        session_id,
+        "in-place same-parent re-enable must preserve popup session generation"
+    );
+    let sent3: usize = captured3
+        .into_iter()
+        .map(|cb| server.send_frame_callbacks(cb, Duration::from_millis(48)))
+        .sum();
+    assert_eq!(sent3, 1);
+    ime.sync(&mut server);
+    assert!(done_inplace.load(Ordering::Relaxed));
+
+    // 4. Guardrail: real deactivation (`disable + commit`) still blocks stale callbacks.
+    let done_stale = Arc::new(AtomicBool::new(false));
+    candidate.frame(&ime.client.queue.handle(), done_stale.clone());
+    candidate.commit();
+    ime.sync(&mut server);
+    let (_, _, states4) = canvas.render(&server);
+    let stale = server.capture_scene_frame_callbacks(Some(&output), &states4);
+    text.disable();
+    text.commit();
+    client.sync(&mut server);
+    ime.sync(&mut server);
+    enable(&text);
+    client.sync(&mut server);
+    ime.sync(&mut server);
+    assert_ne!(
+        server.state.input_popup_id(&cid).unwrap(),
+        session_id,
+        "re-enabling after a real disable must start a fresh session generation"
+    );
+    let sent_stale: usize = stale
+        .into_iter()
+        .map(|cb| server.send_frame_callbacks(cb, Duration::from_millis(64)))
+        .sum();
+    assert_eq!(sent_stale, 0);
+    ime.sync(&mut server);
+    assert!(!done_stale.load(Ordering::Relaxed));
+}
+
+#[test]
+fn deferred_candidate_popup_self_heals_after_transient_missing_parent_role() {
+    let mut server = server();
+    let mut ime = Ime::new(&mut server);
+    let candidate = ime.client.create_surface();
+    let _role =
+        ime.method
+            .get_input_popup_surface(&candidate, &ime.client.queue.handle(), ime.log.clone());
+    let image = ime.client.buffer(10, 3, wl_shm::Format::Xrgb8888);
+    write_pixels(&image.file, 0, &[0xff00ff00; 30]);
+    image.attach(&candidate);
+    candidate.commit();
+    ime.sync(&mut server);
+    let cid = ime.client.server_surface(&server, &candidate).id();
+
+    let mut client = TestClient::connect(&mut server);
+    let (native, _image, id, text, _log) = app(&mut client, &mut server, (10, 6));
+    server.set_keyboard_focus(Some(&id));
+    client.sync(&mut server);
+    let (_keyboard, keys) = keyboard::bind(&mut client, &mut server);
+    keyboard::key(&mut server, 30, KeyState::Pressed, 1);
+    keyboard::key(&mut server, 30, KeyState::Released, 2);
+    client.sync(&mut server);
+    let serial = keyboard::take(&keys)
+        .into_iter()
+        .find_map(|event| match event {
+            keyboard::Event::Key(
+                30,
+                wayland_client::protocol::wl_keyboard::KeyState::Pressed,
+                serial,
+                _,
+            ) => Some(serial),
+            _ => None,
+        })
+        .unwrap();
+
+    // Map a grabbing xdg_popup so keyboard focus moves to the popup surface.
+    let popup_surface = client.create_surface();
+    let events = SharedEvents::default();
+    let base = client.probe.xdg.as_ref().unwrap();
+    let xdg = base.get_xdg_surface(&popup_surface, &client.queue.handle(), events.clone());
+    let positioner = base.create_positioner(&client.queue.handle(), ());
+    positioner.set_size(8, 6);
+    positioner.set_anchor_rect(0, 0, 1, 1);
+    let popup = xdg.get_popup(
+        Some(&native.xdg),
+        &positioner,
+        &client.queue.handle(),
+        Log::default(),
+    );
+    popup.grab(client.probe.seat.as_ref().unwrap(), serial);
+    popup_surface.commit();
+    client.sync(&mut server);
+    xdg.ack_configure(*events.lock().unwrap().serials.last().unwrap());
+    let popup_image = client.buffer(8, 6, wl_shm::Format::Xrgb8888);
+    popup_image.attach(&popup_surface);
+    popup_surface.commit();
+    client.sync(&mut server);
+    let popup_id = client.server_surface(&server, &popup_surface).id();
+    assert_eq!(server.state.input_method.focus, Some(popup_id));
+
+    // Remove the output transiently so `popup_location` (and therefore
+    // `input_popup_role`) returns None while text_input activates.
+    let configuration = server.output_configuration().unwrap();
+    server.remove_output(&server.output_identity().unwrap());
+    enable(&text);
+    client.sync(&mut server);
+    ime.sync(&mut server);
+    assert!(
+        server.state.input_popup_origin(&cid).is_none(),
+        "candidate popup cannot anchor while its parent xdg_popup has no output location"
+    );
+
+    // Restoring the output must promote the deferred candidate popup
+    // automatically without requiring a window switch or re-enable.
+    server.publish_output(OutputDescription::nested(), configuration);
+    ime.sync(&mut server);
+    let origin = server
+        .state
+        .input_popup_origin(&cid)
+        .expect("deferred candidate popup must attach once its parent role recovers");
+    let mut canvas = scene::Canvas::new((80, 40), (0, 0), 1.0);
+    assert_eq!(
+        canvas.draw(&server).0[origin.y as usize * 80 + origin.x as usize],
+        0xff00ff00
+    );
+}
+
+#[test]
+fn window_candidate_popup_renders_above_overlapping_floating_windows_and_passive_top_layers() {
+    use wayland_protocols_wlr::layer_shell::v1::client::{
+        zwlr_layer_shell_v1, zwlr_layer_surface_v1,
+    };
+    let mut server = server();
+    server.set_floating_above_tiled(true);
+    let mut ime = Ime::new(&mut server);
+    let mut focused_client = TestClient::connect(&mut server);
+    let (_focused_native, _focused_image, focused_id, text, _log) =
+        app(&mut focused_client, &mut server, (2, 2));
+
+    // Place a pinned overlapping window right over the candidate popup region.
+    let mut blocker_client = TestClient::connect(&mut server);
+    let blocker_native = Native::new(&mut blocker_client);
+    let blocker_image = blocker_client.buffer(30, 20, wl_shm::Format::Xrgb8888);
+    write_pixels(&blocker_image.file, 0, &[0xffff0000; 600]);
+    blocker_native.map(&mut blocker_client, &mut server, &blocker_image);
+    let blocker_id = blocker_native.id(&server, &blocker_client);
+    server.place_window(&blocker_id, (0, 0).into());
+    server
+        .execute_window_operation(
+            &blocker_id,
+            crate::wayland::WindowOperation::SetAlwaysOnTop(Some(true)),
+        )
+        .unwrap();
+
+    // Also add a passive Top layer bar overlapping the candidate popup region.
+    let mut shell = super::layer::Shell::new(&mut server);
+    let bar = shell.layer(
+        zwlr_layer_shell_v1::Layer::Top,
+        (30, 12),
+        zwlr_layer_surface_v1::Anchor::Top | zwlr_layer_surface_v1::Anchor::Left,
+        -1,
+        zwlr_layer_surface_v1::KeyboardInteractivity::None,
+    );
+    let _bar = bar.map(&mut shell, &mut server, (30, 12), 0xff0000ff);
+
+    server.activate_window(&focused_id);
+    enable(&text);
+    focused_client.sync(&mut server);
+    ime.sync(&mut server);
+
+    let candidate = ime.client.create_surface();
+    let _role =
+        ime.method
+            .get_input_popup_surface(&candidate, &ime.client.queue.handle(), ime.log.clone());
+    let candidate_image = ime.client.buffer(10, 3, wl_shm::Format::Xrgb8888);
+    write_pixels(&candidate_image.file, 0, &[0xff00ff00; 30]);
+    candidate_image.attach(&candidate);
+    candidate.commit();
+    ime.sync(&mut server);
+
+    let cid = ime.client.server_surface(&server, &candidate).id();
+    let origin = server.state.input_popup_origin(&cid).unwrap();
+    assert_eq!(origin, (5.0, 8.0).into());
+
+    let mut canvas = scene::Canvas::new((80, 40), (0, 0), 1.0);
+    let pixels = canvas.draw(&server).0;
+    assert_eq!(
+        pixels[origin.y as usize * 80 + origin.x as usize],
+        0xff00ff00,
+        "focused window's IME candidate popup must render above pinned windows and passive Top layers"
+    );
+    let hit = server
+        .window_under(origin + Point::from((0.5, 0.5)))
+        .unwrap();
+    assert_eq!(hit.window, focused_id);
+    assert_eq!(hit.surface, cid);
+}

@@ -72,6 +72,40 @@ impl WaylandServer {
             }
         };
         self.for_each_scene_root(output.map(|(identity, _)| identity), &mut capture);
+        // Pace callbacks queued on an active persistent input popup that is
+        // currently unmapped (e.g. hidden via `attach(nil)` before render or
+        // awaiting a frame before attaching its next buffer).
+        if let Some((surface, popup_id)) = self
+            .state
+            .active_unmapped_input_popup(output.map(|(identity, _)| identity))
+        {
+            let mut requests = FrameCallbacks {
+                owner: FrameOwner::InputPopup(popup_id),
+                output: output
+                    .map(|(identity, output)| (identity.clone(), output.frame_generation)),
+                boundaries: Vec::new(),
+            };
+            with_surface_tree_downward(
+                surface,
+                (),
+                |_, _, _| TraversalAction::DoChildren(()),
+                |surface, states, _| {
+                    if let Some(last) = states
+                        .cached_state
+                        .get::<SurfaceAttributes>()
+                        .current()
+                        .frame_callbacks
+                        .last()
+                    {
+                        requests.boundaries.push((surface.id(), last.id()));
+                    }
+                },
+                |_, _, _| true,
+            );
+            if !requests.boundaries.is_empty() {
+                callbacks.push(requests);
+            }
+        }
         callbacks
     }
 
@@ -201,7 +235,17 @@ impl WaylandServer {
             let Some(surface) = self.surface(&surface) else {
                 continue;
             };
-            if frame_owner(self, surface).as_ref() != Some(&callbacks.owner) {
+            let owned = match &callbacks.owner {
+                FrameOwner::InputPopup(captured) => {
+                    let mut root = surface.clone();
+                    while let Some(parent) = get_parent(&root) {
+                        root = parent;
+                    }
+                    self.state.input_popup_owns_frame(&root.id(), captured)
+                }
+                _ => frame_owner(self, surface).as_ref() == Some(&callbacks.owner),
+            };
+            if !owned {
                 continue;
             }
             with_states(surface, |states| {

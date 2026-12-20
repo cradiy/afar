@@ -1689,6 +1689,20 @@ impl State {
             }
             self.visit_top_layers(true, identity, &mut visit)?;
         }
+        if self.input_method.has_popup()
+            && let Some((window, popup, origin)) =
+                self.window_input_popup_in_space(self.spaces.active(), identity)
+        {
+            visit(SceneNode::Tree {
+                surface: popup,
+                origin,
+                window: Some(window),
+                layer: None,
+                input: true,
+                decorate: false,
+                cursor: false,
+            })?;
+        }
         let passive_top = has_layers
             && self
                 .scene_layers(Layer::Top, identity)
@@ -1868,12 +1882,47 @@ impl State {
         self.visit_windows_in_space(self.spaces.active(), output, visit)
     }
 
+    pub(super) fn window_visible_in_space(
+        &self,
+        window: &Window,
+        space: super::SpaceId,
+        output: Option<&WeakOutput>,
+    ) -> bool {
+        window.is_mapped()
+            && !window.is_minimized()
+            && window.location.is_some()
+            && window.space == space
+            && !self.window_scratchpad_hidden(window)
+            && !self.tab_hidden(window)
+            && !(window.output.is_none() && !self.outputs.is_empty())
+            && output.is_none_or(|identity| {
+                window
+                    .output
+                    .as_ref()
+                    .is_some_and(|output| output == identity)
+            })
+    }
+
     pub(super) fn visit_windows_in_space<B>(
         &self,
         space: super::SpaceId,
         output: Option<&WeakOutput>,
         mut visit: impl FnMut(SceneNode<'_>) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
+        if space != self.spaces.active()
+            && self.input_method.has_popup()
+            && let Some((window, popup, origin)) = self.window_input_popup_in_space(space, output)
+        {
+            visit(SceneNode::Tree {
+                surface: popup,
+                origin,
+                window: Some(window),
+                layer: None,
+                input: true,
+                decorate: false,
+                cursor: false,
+            })?;
+        }
         let has_closing = !self.closing.is_empty();
         for window in self.scene_windows(output) {
             if has_closing {
@@ -1889,18 +1938,7 @@ impl State {
                     visit(SceneNode::Closing(closing))?;
                 }
             }
-            if window.is_minimized()
-                || window.space != space
-                || self.window_scratchpad_hidden(window)
-                || self.tab_hidden(window)
-                || (window.output.is_none() && !self.outputs.is_empty())
-                || output.is_some_and(|identity| {
-                    window
-                        .output
-                        .as_ref()
-                        .is_none_or(|output| output != identity)
-                })
-            {
+            if !self.window_visible_in_space(window, space, output) {
                 continue;
             }
             self.visit_scene_branch(
@@ -1954,7 +1992,8 @@ impl State {
         layer: Option<&super::layer::LayerId>,
         visit: &mut impl FnMut(SceneNode<'_>) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
-        if self.input_method.has_popup()
+        if layer.is_some()
+            && self.input_method.has_popup()
             && let Some((popup, origin)) = self.input_popup_for_owner(&surface.id())
         {
             visit(SceneNode::Tree {

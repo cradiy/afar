@@ -5,6 +5,7 @@ use smithay::{
         Seat,
         keyboard::{KeymapFile, ModifiersState},
     },
+    output::WeakOutput,
     reexports::wayland_server::DisplayHandle,
     utils::{Logical, Point, Rectangle},
     wayland::{
@@ -17,7 +18,9 @@ use smithay::{
     },
 };
 
-use super::{ClientState, ObjectId, PopupId, Resource, State, WlSurface, scene::SceneOwner};
+use super::{
+    ClientState, ObjectId, PopupId, Resource, SpaceId, State, Window, WlSurface, scene::SceneOwner,
+};
 
 mod keyboard;
 pub(super) use keyboard::VirtualKeys;
@@ -29,6 +32,15 @@ pub(super) struct InputMethod {
     pub focus: Option<ObjectId>,
     had_instance: bool,
     popup: Option<InputPopup>,
+    /// Persistent `PopupSurface` deferred when `new_popup` ran before its
+    /// parent surface had an eligible scene role (for example an unplaced
+    /// window or unmapped `xdg_popup`). Promoted automatically once eligible.
+    deferred_popup: Option<PopupSurface>,
+    /// Preserves `generation` across in-place same-parent reactivations
+    /// (`enable + commit` without focus loss or deactivation) so in-flight
+    /// frame callbacks remain valid. Cleared on every real deactivation or
+    /// focus transition.
+    reusable_session: Option<InputPopupId>,
     generation: u64,
     pub physical_keymap: KeymapFile,
     pub devices: HashMap<VirtualKeyboardDevice, VirtualKeys>,
@@ -74,6 +86,8 @@ impl InputMethod {
             focus: None,
             had_instance: false,
             popup: None,
+            deferred_popup: None,
+            reusable_session: None,
             generation: 0,
             physical_keymap,
             devices: HashMap::new(),
@@ -119,36 +133,102 @@ impl State {
         })
     }
 
-    pub(super) fn input_popup_id(&self, surface: &ObjectId) -> Option<InputPopupId> {
-        let popup = self.input_method.popup.as_ref()?;
-        (popup.native.wl_surface().id() == *surface && self.input_popup_origin(surface).is_some())
-            .then(|| popup.id.clone())
-    }
-
-    pub(super) fn input_popup_origin(&self, surface: &ObjectId) -> Option<Point<f64, Logical>> {
-        let popup = self.input_method.popup.as_ref()?;
-        if self.input_method.focus.as_ref() != Some(&popup.id.parent)
-            || popup.native.wl_surface().id() != *surface
+    fn input_popup_session_live(&self, popup: &InputPopup) -> bool {
+        if self.session_lock.active()
+            || self.input_method.focus.as_ref() != Some(&popup.id.parent)
             || !popup.native.alive()
         {
-            return None;
+            return false;
         }
         let mut active = self.text_input_v1_active_on(&popup.id.parent);
         self.seat.text_input().with_active_text_input(|_, parent| {
             active = active || parent.id() == popup.id.parent;
         });
         if !active {
-            return None;
+            return false;
         }
         match &popup.parent_role {
-            ParentRole::Root(id) => {
-                if !self.eligible_scene_owner(id) {
-                    return None;
-                }
-            }
-            ParentRole::Popup(id) => {
-                self.popup_location(id)?;
-            }
+            ParentRole::Root(id) => self.eligible_scene_owner(id),
+            ParentRole::Popup(id) => self.popup_location(id).is_some(),
+        }
+    }
+
+    fn scene_owner_visible_on(&self, owner: &SceneOwner, output: Option<&WeakOutput>) -> bool {
+        match owner {
+            SceneOwner::Window(id) => self.windows.get(&id.surface).is_some_and(|window| {
+                window.id == *id
+                    && self.window_visible_in_space(window, self.spaces.active(), output)
+            }),
+            SceneOwner::Layer(id) => self.layer(id).is_some_and(|layer| {
+                layer.mapped
+                    && layer.displayed_location().is_some()
+                    && output.is_none_or(|identity| layer.output.as_ref() == Some(identity))
+            }),
+        }
+    }
+
+    pub(super) fn input_popup_id(&self, surface: &ObjectId) -> Option<InputPopupId> {
+        let popup = self.input_method.popup.as_ref()?;
+        (popup.native.wl_surface().id() == *surface && self.input_popup_origin(surface).is_some())
+            .then(|| popup.id.clone())
+    }
+
+    /// Returns whether `root` still belongs to the same active input-popup
+    /// session captured in `captured`, even if the client temporarily hid the
+    /// persistent popup with `attach(nil)` before the frame callback fired.
+    pub(super) fn input_popup_owns_frame(&self, root: &ObjectId, captured: &InputPopupId) -> bool {
+        let Some(popup) = self.input_method.popup.as_ref() else {
+            return false;
+        };
+        popup.id == *captured
+            && popup.native.wl_surface().id() == *root
+            && self.input_popup_session_live(popup)
+    }
+
+    /// Returns the active input popup when its session is live on `output` but
+    /// the popup surface currently has no mapped buffer (for example after a
+    /// fast `attach(nil)` hide or a pre-attach frame request), so pending frame
+    /// callbacks queued on the surface are still paced and cannot deadlock.
+    pub(super) fn active_unmapped_input_popup(
+        &self,
+        output: Option<&WeakOutput>,
+    ) -> Option<(&WlSurface, InputPopupId)> {
+        let popup = self.input_method.popup.as_ref()?;
+        if !self.input_popup_session_live(popup) {
+            return None;
+        }
+        if self
+            .input_popup_origin(&popup.native.wl_surface().id())
+            .is_some()
+        {
+            return None;
+        }
+        if !self.scene_owner_visible_on(&popup.owner, output) {
+            return None;
+        }
+        Some((popup.native.wl_surface(), popup.id.clone()))
+    }
+
+    pub(super) fn window_input_popup_in_space(
+        &self,
+        space: SpaceId,
+        output: Option<&WeakOutput>,
+    ) -> Option<(&Window, &WlSurface, Point<f64, Logical>)> {
+        let popup = self.input_method.popup.as_ref()?;
+        let SceneOwner::Window(id) = &popup.owner else {
+            return None;
+        };
+        let window = self.windows.get(&id.surface).filter(|window| {
+            window.id == *id && self.window_visible_in_space(window, space, output)
+        })?;
+        let origin = self.input_popup_origin(&popup.native.wl_surface().id())?;
+        Some((window, popup.native.wl_surface(), origin))
+    }
+
+    pub(super) fn input_popup_origin(&self, surface: &ObjectId) -> Option<Point<f64, Logical>> {
+        let popup = self.input_method.popup.as_ref()?;
+        if popup.native.wl_surface().id() != *surface || !self.input_popup_session_live(popup) {
+            return None;
         }
         let parent = popup.native.get_parent()?;
         let transform = self.surface_transform(&parent.surface)?;
@@ -208,7 +288,7 @@ impl State {
         self.input_popup_origin(&root.id()).is_some()
     }
 
-    pub(super) fn hide_input_popup(&mut self) {
+    fn clear_input_popup(&mut self) {
         if let Some(popup) = self.input_method.popup.take() {
             self.input_method.pointer_dirty = true;
             self.clear_output_tree(&popup.native.wl_surface().id());
@@ -216,15 +296,102 @@ impl State {
         }
     }
 
+    pub(super) fn hide_input_popup(&mut self) {
+        self.input_method.deferred_popup = None;
+        self.input_method.reusable_session = None;
+        self.clear_input_popup();
+    }
+
     pub(super) fn retire_input_popup(&mut self, surface: &WlSurface) {
-        if self.input_method.popup.as_ref().is_some_and(|popup| {
-            popup.native.wl_surface() == surface || popup.id.parent == surface.id()
-        }) {
+        let surface_id = surface.id();
+        let matches_popup = self.input_method.popup.as_ref().is_some_and(|popup| {
+            popup.native.wl_surface() == surface || popup.id.parent == surface_id
+        });
+        let matches_deferred = self
+            .input_method
+            .deferred_popup
+            .as_ref()
+            .is_some_and(|popup| {
+                popup.wl_surface() == surface
+                    || popup
+                        .get_parent()
+                        .is_some_and(|parent| parent.surface.id() == surface_id)
+            });
+        if matches_popup || matches_deferred {
             self.hide_input_popup();
+        } else if self
+            .input_method
+            .reusable_session
+            .as_ref()
+            .is_some_and(|session| session.parent == surface_id)
+        {
+            self.input_method.reusable_session = None;
         }
     }
 
+    fn attach_input_popup(&mut self, native: PopupSurface) {
+        let Some(parent) = native.get_parent() else {
+            return;
+        };
+        let Some((parent_role, owner)) = self.input_popup_role(&parent.surface) else {
+            if native.alive() {
+                self.input_method.deferred_popup = Some(native);
+            }
+            return;
+        };
+        let role = native.surface_role.id();
+        let parent_id = parent.surface.id();
+        let generation = match self.input_method.reusable_session.as_ref() {
+            Some(reusable)
+                if reusable.role == role
+                    && reusable.parent == parent_id
+                    && self.input_method.focus.as_ref() == Some(&parent_id) =>
+            {
+                reusable.generation
+            }
+            _ => {
+                self.input_method.generation += 1;
+                self.input_method.generation
+            }
+        };
+        let id = InputPopupId {
+            role,
+            parent: parent_id,
+            generation,
+        };
+        self.input_method.reusable_session = Some(id.clone());
+        self.input_method.deferred_popup = None;
+        self.input_method.popup = Some(InputPopup {
+            id,
+            native,
+            parent_role,
+            owner,
+            sent_rectangle: None,
+            origin: None,
+        });
+        self.output_update = true;
+    }
+
+    fn try_attach_deferred_input_popup(&mut self) {
+        let Some(native) = self.input_method.deferred_popup.take() else {
+            return;
+        };
+        if !native.alive() {
+            return;
+        }
+        let Some(parent) = native.get_parent() else {
+            return;
+        };
+        if self.input_method.focus.as_ref() != Some(&parent.surface.id()) {
+            return;
+        }
+        self.attach_input_popup(native);
+    }
+
     pub(super) fn refresh_input_popup(&mut self) {
+        if self.input_method.popup.is_none() {
+            self.try_attach_deferred_input_popup();
+        }
         let Some(popup) = &self.input_method.popup else {
             return;
         };
@@ -305,49 +472,54 @@ impl TextInputActivation for State {
 
 impl InputMethodHandler for State {
     fn new_popup(&mut self, native: PopupSurface) {
-        self.hide_input_popup();
-        let Some(parent) = native.get_parent() else {
-            return;
-        };
-        let Some((parent_role, owner)) = self.input_popup_role(&parent.surface) else {
-            return;
-        };
-        self.input_method.generation += 1;
-        self.input_method.popup = Some(InputPopup {
-            id: InputPopupId {
-                role: native.surface_role.id(),
-                parent: parent.surface.id(),
-                generation: self.input_method.generation,
-            },
-            native,
-            parent_role,
-            owner,
-            sent_rectangle: None,
-            origin: None,
-        });
-        self.output_update = true;
+        self.clear_input_popup();
+        self.input_method.deferred_popup = None;
+        self.attach_input_popup(native);
         self.refresh_input_popup();
     }
 
     fn dismiss_popup(&mut self, popup: PopupSurface) {
-        if self.input_method.popup.as_ref().is_some_and(|current| {
-            current.native.surface_role == popup.surface_role
-                && current
-                    .native
-                    .get_parent()
-                    .map(|parent| parent.surface.id())
+        let matches_surface = |current: &PopupSurface| {
+            current.surface_role == popup.surface_role
+                && current.get_parent().map(|parent| parent.surface.id())
                     == popup.get_parent().map(|parent| parent.surface.id())
-        }) {
-            self.hide_input_popup();
+        };
+        if self
+            .input_method
+            .popup
+            .as_ref()
+            .is_some_and(|current| matches_surface(&current.native))
+        {
+            self.clear_input_popup();
+        }
+        if self
+            .input_method
+            .deferred_popup
+            .as_ref()
+            .is_some_and(matches_surface)
+        {
+            self.input_method.deferred_popup = None;
         }
     }
 
     fn popup_repositioned(&mut self, popup: PopupSurface) {
+        let Some(parent_id) = popup.get_parent().map(|parent| parent.surface.id()) else {
+            return;
+        };
         if let Some(current) = &mut self.input_method.popup
             && current.native.surface_role == popup.surface_role
-            && current.id.parent == popup.get_parent().unwrap().surface.id()
+            && current.id.parent == parent_id
         {
             current.native = popup;
+            self.refresh_input_popup();
+            self.output_update = true;
+        } else if let Some(deferred) = &mut self.input_method.deferred_popup
+            && deferred.surface_role == popup.surface_role
+            && deferred
+                .get_parent()
+                .is_some_and(|parent| parent.surface.id() == parent_id)
+        {
+            *deferred = popup;
             self.refresh_input_popup();
             self.output_update = true;
         }
@@ -396,5 +568,6 @@ impl InputMethodHandler for State {
 
     fn input_method_destroyed(&mut self) {
         self.deactivate_text_input_v1(false);
+        self.hide_input_popup();
     }
 }
