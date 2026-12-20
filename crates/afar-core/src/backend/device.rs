@@ -322,13 +322,15 @@ fn explicit_sync_for_node(node: DrmNode) -> io::Result<crate::wayland::ExplicitS
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::gbm::{
+        CrossGpuTransferMode, blit_texture_to_target, copy_framebuffer_to_staging,
+        select_transfer_strategy,
+    };
     use smithay::backend::{
         allocator::{Buffer as _, dmabuf::AsDmabuf},
-        renderer::{
-            Bind, Color32F, ExportMem, Frame, ImportDma, ImportMem, Renderer, TextureMapping,
-        },
+        renderer::{Bind, Color32F, ExportMem, Frame, ImportDma, Renderer},
     };
-    use smithay::utils::{Rectangle, Size, Transform};
+    use smithay::utils::{Buffer as BufferCoord, Physical, Rectangle, Size, Transform};
 
     #[test]
     #[ignore = "requires AFAR_SCANOUT_RENDER_NODE and AFAR_RENDER_NODE; runs headless cross-GPU allocation and EGL bind without DRM master"]
@@ -357,13 +359,18 @@ mod tests {
             .dmabuf_render_formats()
             .clone();
         let scanout_import = graphics.scanout_import_formats();
-        let (code, modifiers) =
-            super::super::gbm::select_transfer_format(&render_formats, scanout_import.as_ref());
+        let strategy = select_transfer_strategy(&render_formats, scanout_import.as_ref());
         let mut transfer_allocator = graphics.transfer_allocator().unwrap().clone();
+        let size: Size<i32, Physical> = (64, 48).into();
         let buffer = transfer_allocator
-            .create_buffer(64, 64, code, &modifiers)
+            .create_buffer(
+                size.w as u32,
+                size.h as u32,
+                strategy.format,
+                &strategy.modifiers,
+            )
             .expect("cross-GPU transfer buffer allocation failed");
-        assert_eq!(buffer.size(), (64, 64).into());
+        assert_eq!(buffer.size(), (size.w, size.h).into());
         let mut transfer_dmabuf = buffer.export().expect("transfer buffer DMA-BUF export failed");
         assert_ne!(
             transfer_dmabuf.format().modifier,
@@ -371,39 +378,183 @@ mod tests {
             "exported transfer DMA-BUF must retain a real driver modifier"
         );
 
+        let scanout_formats = graphics.scanout_render_formats();
+        let scanout_modifiers: Vec<_> = scanout_formats
+            .iter()
+            .filter(|f| f.code == Fourcc::Xrgb8888 && f.modifier != Modifier::Invalid)
+            .map(|f| f.modifier)
+            .collect();
+        let scanout_buffer = graphics
+            .allocator()
+            .create_buffer(
+                size.w as u32,
+                size.h as u32,
+                Fourcc::Xrgb8888,
+                &scanout_modifiers,
+            )
+            .expect("scanout buffer allocation failed");
+        let mut scanout_dmabuf = scanout_buffer.export().expect("scanout export failed");
+
         let (renderer, blitter) = graphics.render_and_blitter_mut().unwrap();
+        let full_physical = Rectangle::from_size(size);
+        let full_buffer = Rectangle::<i32, BufferCoord>::from_size((size.w, size.h).into());
+
+        // Frame 1: fill red background + green bottom-right quadrant.
         let mut target = renderer
             .bind(&mut transfer_dmabuf)
             .expect("render GPU failed to bind exported transfer DMA-BUF");
         let mut frame = renderer
-            .render(&mut target, (64, 64).into(), Transform::Normal)
-            .expect("render GPU failed to start frame");
+            .render(&mut target, size, Transform::Normal)
+            .expect("render GPU failed to start frame 1");
+        frame
+            .clear(Color32F::new(1.0, 0.0, 0.0, 1.0), &[full_physical])
+            .expect("clear red failed");
         frame
             .clear(
-                Color32F::new(0.25, 0.5, 0.75, 1.0),
-                &[Rectangle::from_size((64, 64).into())],
+                Color32F::new(0.0, 1.0, 0.0, 1.0),
+                &[Rectangle::new((32, 24).into(), (32, 24).into())],
             )
-            .expect("render GPU clear failed");
-        let sync = frame.finish().expect("render GPU frame finish failed");
+            .expect("clear green quadrant failed");
+        let sync1 = frame.finish().expect("frame 1 finish failed");
+
+        if strategy.mode == CrossGpuTransferMode::DirectDmabuf {
+            drop(target);
+            let tex = blitter
+                .import_dmabuf(&transfer_dmabuf, None)
+                .expect("shared modifier DMA-BUF import failed");
+            let mut scanout_target = blitter.bind(&mut scanout_dmabuf).unwrap();
+            let blit_sync =
+                blit_texture_to_target(blitter, &mut scanout_target, &tex, size, Some(&sync1))
+                    .expect("direct blit failed");
+            let _ = blit_sync.wait();
+            target = renderer.bind(&mut transfer_dmabuf).unwrap();
+        }
+
+        // Exercise CPU staging full-frame copy (frame 1).
+        let mut cpu_staging = None;
+        copy_framebuffer_to_staging(
+            renderer,
+            &target,
+            blitter,
+            &mut cpu_staging,
+            size,
+            Transform::Normal,
+            &[full_physical],
+        )
+        .expect("initial full CPU staging copy failed");
+
+        // Frame 2: update two small disjoint patches (blue at top-left, white near bottom-right).
+        let patch_a = Rectangle::new((4, 6).into(), (10, 8).into());
+        let patch_b = Rectangle::new((40, 30).into(), (12, 10).into());
+        let mut frame2 = renderer
+            .render(&mut target, size, Transform::Normal)
+            .expect("render GPU failed to start frame 2");
+        frame2
+            .clear(Color32F::new(0.0, 0.0, 1.0, 1.0), &[patch_a])
+            .expect("clear patch A failed");
+        frame2
+            .clear(Color32F::new(1.0, 1.0, 1.0, 1.0), &[patch_b])
+            .expect("clear patch B failed");
+        let _sync2 = frame2.finish().expect("frame 2 finish failed");
+
+        // Exercise incremental partial multi-rect staging copy without rebinding `target`.
+        copy_framebuffer_to_staging(
+            renderer,
+            &target,
+            blitter,
+            &mut cpu_staging,
+            size,
+            Transform::Normal,
+            &[patch_a, patch_b],
+        )
+        .expect("partial CPU staging copy failed");
         drop(target);
 
-        // Verify scanout GPU can consume the frame via direct DMA-BUF import or CPU copy fallback.
-        if blitter.import_dmabuf(&transfer_dmabuf, None).is_err() {
-            let _ = sync.wait();
-            let bound = renderer
-                .bind(&mut transfer_dmabuf)
-                .expect("render GPU rebind for CPU fallback failed");
-            let mapping = renderer
-                .copy_framebuffer(
-                    &bound,
-                    Rectangle::from_size(Size::from((64, 64))),
-                    Fourcc::Abgr8888,
-                )
-                .expect("copy_framebuffer failed");
-            let pixels = renderer.map_texture(&mapping).expect("map_texture failed");
-            let _tex = blitter
-                .import_memory(pixels, mapping.format(), (64, 64).into(), false)
-                .expect("blitter import_memory failed");
-        }
+        let mut scanout_target = blitter
+            .bind(&mut scanout_dmabuf)
+            .expect("scanout target bind failed");
+        let blit_sync = blit_texture_to_target(
+            blitter,
+            &mut scanout_target,
+            cpu_staging.as_ref().unwrap(),
+            size,
+            None,
+        )
+        .expect("staging blit to scanout failed");
+        let _ = blit_sync.wait();
+
+        // Read back scanout target and verify exact pixel colors at 4 landmarks
+        // (proving no Y-flip, no offset error, and exact partial patch blending).
+        let mapping = blitter
+            .copy_framebuffer(&scanout_target, full_buffer, Fourcc::Abgr8888)
+            .expect("scanout readback failed");
+        let pixels = blitter.map_texture(&mapping).expect("scanout map failed");
+        let pixel = |x: i32, y: i32| -> [u8; 4] {
+            let idx = ((y * size.w + x) * 4) as usize;
+            [pixels[idx], pixels[idx + 1], pixels[idx + 2], pixels[idx + 3]]
+        };
+        assert_eq!(pixel(1, 1), [255, 0, 0, 255], "untouched top-left must stay red");
+        assert_eq!(pixel(8, 10), [0, 0, 255, 255], "patch A must be blue");
+        assert_eq!(pixel(35, 26), [0, 255, 0, 255], "untouched bottom-right must stay green");
+        assert_eq!(pixel(45, 35), [255, 255, 255, 255], "patch B must be white");
+
+        // Also verify rotated output (geometry_transform = _90 => output_transform = _270)
+        // partial damage maps to the exact rotated framebuffer pixels.
+        let mut target = renderer.bind(&mut transfer_dmabuf).unwrap();
+        let output_transform = Transform::_90.invert();
+        let mut frame3 = renderer
+            .render(&mut target, size, output_transform)
+            .expect("rotated render failed");
+        let rotated_patch = Rectangle::new((6, 10).into(), (8, 12).into());
+        frame3
+            .clear(Color32F::new(1.0, 1.0, 0.0, 1.0), &[rotated_patch])
+            .expect("clear rotated patch failed");
+        let _sync3 = frame3.finish().expect("frame 3 finish failed");
+        copy_framebuffer_to_staging(
+            renderer,
+            &target,
+            blitter,
+            &mut cpu_staging,
+            size,
+            Transform::_90,
+            &[rotated_patch],
+        )
+        .expect("rotated partial CPU staging copy failed");
+        drop(target);
+
+        let blit_sync3 = blit_texture_to_target(
+            blitter,
+            &mut scanout_target,
+            cpu_staging.as_ref().unwrap(),
+            size,
+            None,
+        )
+        .expect("rotated staging blit failed");
+        let _ = blit_sync3.wait();
+        let mapping3 = blitter
+            .copy_framebuffer(&scanout_target, full_buffer, Fourcc::Abgr8888)
+            .expect("rotated readback failed");
+        let pixels3 = blitter.map_texture(&mapping3).expect("rotated map failed");
+        let pixel3 = |x: i32, y: i32| -> [u8; 4] {
+            let idx = ((y * size.w + x) * 4) as usize;
+            [
+                pixels3[idx],
+                pixels3[idx + 1],
+                pixels3[idx + 2],
+                pixels3[idx + 3],
+            ]
+        };
+        // Under output_transform = _270 on transformed_size (48, 64),
+        // rect (6, 10, 8, 12) maps to framebuffer (10, 48 - 6 - 8 = 34, 12, 8).
+        assert_eq!(
+            pixel3(15, 38),
+            [255, 255, 0, 255],
+            "rotated partial patch must land at exact transformed framebuffer pixel"
+        );
+        assert_eq!(
+            pixel3(1, 1),
+            [255, 0, 0, 255],
+            "pixels outside rotated partial patch must remain untouched"
+        );
     }
 }

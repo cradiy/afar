@@ -17,7 +17,7 @@ use smithay::{
             TextureMapping as _,
             damage::{Error as DamageError, RenderOutputResult},
             element::{RenderElement, RenderElementStates},
-            gles::{GlesError, GlesRenderer},
+            gles::{GlesError, GlesRenderer, GlesTarget, GlesTexture},
             sync::SyncPoint,
         },
     },
@@ -210,13 +210,41 @@ pub struct GbmRendered {
     pub states: RenderElementStates,
 }
 
+/// Maximum number of individual damage rectangles copied via partial CPU
+/// readback before falling back to a single full-frame copy.
+const MAX_PARTIAL_COPY_RECTS: usize = 8;
+
+/// Threshold percentage of full-frame pixels above which partial staging copy
+/// switches to a full-frame copy to avoid the extra staging blit pass.
+const PARTIAL_COPY_AREA_THRESHOLD_PERCENT: i64 = 65;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CrossGpuTransferMode {
+    DirectDmabuf,
+    CpuCopy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TransferStrategy {
+    pub(super) mode: CrossGpuTransferMode,
+    pub(super) format: Fourcc,
+    pub(super) modifiers: Vec<Modifier>,
+}
+
+#[derive(Debug)]
+struct CrossGpuTransfer {
+    swapchain: Swapchain<DeviceAllocator>,
+    mode: CrossGpuTransferMode,
+    cpu_staging: Option<GlesTexture>,
+}
+
 /// A same-device GBM swapchain and composition history for one KMS output.
 /// Cached framebuffers retain the raw device lease, not the DRM-master owner;
 /// the pool may outlive KmsSource while displayed slots remain held by KMS.
 #[derive(Debug)]
 pub struct GbmOutput {
     swapchain: Swapchain<DeviceAllocator>,
-    transfer_swapchain: Option<Swapchain<DeviceAllocator>>,
+    transfer: Option<CrossGpuTransfer>,
     output_size: Size<i32, Physical>,
     composition: OutputCompositor,
     output: KmsOutputId,
@@ -252,7 +280,7 @@ impl GbmOutput {
                 (!modifiers.is_empty()).then_some((code, modifiers))
             })
             .ok_or(GbmOutputError::NoCompatibleFormat)?;
-        let transfer_swapchain = if let Some(transfer_allocator) = graphics.transfer_allocator() {
+        let transfer = if let Some(transfer_allocator) = graphics.transfer_allocator() {
             let transfer_allocator = transfer_allocator.clone();
             let render_formats = graphics
                 .renderer()
@@ -261,15 +289,32 @@ impl GbmOutput {
                 .dmabuf_render_formats()
                 .clone();
             let scanout_import_formats = graphics.scanout_import_formats();
-            let (transfer_format, transfer_modifiers) =
-                select_transfer_format(&render_formats, scanout_import_formats.as_ref());
-            Some(Swapchain::new(
-                transfer_allocator,
-                u32::from(width),
-                u32::from(height),
-                transfer_format,
-                transfer_modifiers,
-            ))
+            let strategy =
+                select_transfer_strategy(&render_formats, scanout_import_formats.as_ref());
+            match strategy.mode {
+                CrossGpuTransferMode::DirectDmabuf => log::info!(
+                    "Cross-GPU output {:?} using direct DMA-BUF transfer ({:?}, {} shared modifier(s))",
+                    output,
+                    strategy.format,
+                    strategy.modifiers.len(),
+                ),
+                CrossGpuTransferMode::CpuCopy => log::info!(
+                    "Cross-GPU output {:?} has no shared explicit DMA-BUF modifier; using CPU-staged transfer ({:?})",
+                    output,
+                    strategy.format,
+                ),
+            }
+            Some(CrossGpuTransfer {
+                swapchain: Swapchain::new(
+                    transfer_allocator,
+                    u32::from(width),
+                    u32::from(height),
+                    strategy.format,
+                    strategy.modifiers,
+                ),
+                mode: strategy.mode,
+                cpu_staging: None,
+            })
         } else {
             None
         };
@@ -281,7 +326,7 @@ impl GbmOutput {
                 format,
                 modifiers,
             ),
-            transfer_swapchain,
+            transfer,
             output_size: geometry.size,
             composition: OutputCompositor::new(geometry),
             output: output.clone(),
@@ -351,16 +396,18 @@ impl GbmOutput {
     pub(super) fn configure_composition(&mut self, geometry: OutputGeometry) {
         self.composition.configure(geometry);
         self.swapchain.reset_buffer_ages();
-        if let Some(transfer) = &mut self.transfer_swapchain {
-            transfer.reset_buffer_ages();
+        if let Some(transfer) = &mut self.transfer {
+            transfer.swapchain.reset_buffer_ages();
+            transfer.cpu_staging = None;
         }
     }
 
     pub fn invalidate(&mut self) {
         self.composition.invalidate();
         self.swapchain.reset_buffer_ages();
-        if let Some(transfer) = &mut self.transfer_swapchain {
-            transfer.reset_buffer_ages();
+        if let Some(transfer) = &mut self.transfer {
+            transfer.swapchain.reset_buffer_ages();
+            transfer.cpu_staging = None;
         }
     }
 
@@ -383,8 +430,9 @@ impl GbmOutput {
             return Err(GbmOutputError::DeviceMismatch);
         }
         let result: Result<GbmRendered, GbmOutputError> = (|| {
-            if let Some(transfer_swapchain) = &mut self.transfer_swapchain {
-                let transfer_slot = transfer_swapchain
+            if let Some(transfer) = &mut self.transfer {
+                let transfer_slot = transfer
+                    .swapchain
                     .acquire()
                     .map_err(GbmOutputError::Allocate)?
                     .ok_or(GbmOutputError::BuffersBusy)?;
@@ -393,9 +441,12 @@ impl GbmOutput {
                 let (renderer, blitter) = graphics
                     .render_and_blitter_mut()
                     .ok_or(GbmOutputError::DeviceMismatch)?;
+                let import_dmabuf = (transfer.mode == CrossGpuTransferMode::DirectDmabuf)
+                    .then(|| transfer_dmabuf.clone());
                 let mut render_target = renderer
                     .bind(&mut transfer_dmabuf)
                     .map_err(GbmOutputError::Bind)?;
+                let geometry_transform = self.composition.geometry().transform;
                 frame.rendered.set(true);
                 let RenderOutputResult {
                     sync: render_sync,
@@ -411,87 +462,80 @@ impl GbmOutput {
                         clear_color,
                     )
                     .map_err(GbmOutputError::Render)?;
-                if damage.is_none() {
+                let Some(damage) = damage else {
                     frame.rendered.set(false);
                     return Ok(GbmRendered {
                         damaged: false,
                         sync: render_sync,
                         states,
                     });
-                }
-                drop(render_target);
-                transfer_swapchain.submitted(&transfer_slot);
-                let size = self.output_size;
-                let buffer_size: Size<i32, BufferCoord> = (size.w, size.h).into();
-                let full_physical = Rectangle::from_size(size);
-                let full_buffer = Rectangle::from_size(buffer_size);
-                let mut scanout_target = blitter
-                    .bind(&mut scanout_dmabuf)
-                    .map_err(GbmOutputError::Bind)?;
-                let blit_sync = match blitter.import_dmabuf(&transfer_dmabuf, None) {
-                    Ok(texture) => {
-                        let mut gl_frame = blitter
-                            .render(&mut scanout_target, size, Transform::Normal)
-                            .map_err(GbmOutputError::Bind)?;
-                        gl_frame.wait(&render_sync).map_err(GbmOutputError::Bind)?;
-                        gl_frame
-                            .clear(Color32F::TRANSPARENT, &[full_physical])
-                            .map_err(GbmOutputError::Bind)?;
-                        gl_frame
-                            .render_texture_from_to(
-                                &texture,
-                                full_buffer.to_f64(),
-                                full_physical,
-                                &[full_physical],
-                                &[full_physical],
-                                Transform::Normal,
-                                1.0,
-                                None,
-                                &[],
-                            )
-                            .map_err(GbmOutputError::Bind)?;
-                        gl_frame.finish().map_err(GbmOutputError::Bind)?
-                    }
-                    Err(error) => {
-                        log::debug!(
-                            "Cross-GPU DMA-BUF import failed ({error}); falling back to CPU copy"
-                        );
-                        let _ = render_sync.wait();
-                        let render_target = renderer
-                            .bind(&mut transfer_dmabuf)
-                            .map_err(GbmOutputError::Bind)?;
-                        let mapping = renderer
-                            .copy_framebuffer(&render_target, full_buffer, Fourcc::Abgr8888)
-                            .map_err(GbmOutputError::Bind)?;
-                        let pixels = renderer
-                            .map_texture(&mapping)
-                            .map_err(GbmOutputError::Bind)?;
-                        let texture = blitter
-                            .import_memory(pixels, mapping.format(), buffer_size, false)
-                            .map_err(GbmOutputError::Bind)?;
-                        let mut gl_frame = blitter
-                            .render(&mut scanout_target, size, Transform::Normal)
-                            .map_err(GbmOutputError::Bind)?;
-                        gl_frame
-                            .clear(Color32F::TRANSPARENT, &[full_physical])
-                            .map_err(GbmOutputError::Bind)?;
-                        gl_frame
-                            .render_texture_from_to(
-                                &texture,
-                                full_buffer.to_f64(),
-                                full_physical,
-                                &[full_physical],
-                                &[full_physical],
-                                Transform::Normal,
-                                1.0,
-                                None,
-                                &[],
-                            )
-                            .map_err(GbmOutputError::Bind)?;
-                        gl_frame.finish().map_err(GbmOutputError::Bind)?
-                    }
                 };
-                frame.transfer = Some(transfer_slot);
+                transfer.swapchain.submitted(&transfer_slot);
+                let size = self.output_size;
+
+                let direct_texture = match import_dmabuf {
+                    Some(ref dmabuf) => match blitter.import_dmabuf(dmabuf, None) {
+                        Ok(texture) => Some(texture),
+                        Err(error) => {
+                            log::warn!(
+                                "Cross-GPU DMA-BUF import failed ({error}); latching CPU-staged transfer for output {:?}",
+                                self.output,
+                            );
+                            transfer.mode = CrossGpuTransferMode::CpuCopy;
+                            None
+                        }
+                    },
+                    None => None,
+                };
+
+                let blit_sync = if let Some(texture) = direct_texture {
+                    drop(render_target);
+                    let mut scanout_target =
+                        blitter.bind(&mut scanout_dmabuf).map_err(|error| {
+                            let _ = render_sync.wait();
+                            GbmOutputError::Bind(error)
+                        })?;
+                    let sync = blit_texture_to_target(
+                        blitter,
+                        &mut scanout_target,
+                        &texture,
+                        size,
+                        Some(&render_sync),
+                    )
+                    .map_err(|error| {
+                        let _ = render_sync.wait();
+                        GbmOutputError::Bind(error)
+                    })?;
+                    frame.transfer = Some(transfer_slot);
+                    sync
+                } else {
+                    copy_framebuffer_to_staging(
+                        renderer,
+                        &render_target,
+                        blitter,
+                        &mut transfer.cpu_staging,
+                        size,
+                        geometry_transform,
+                        damage,
+                    )
+                    .map_err(|error| {
+                        let _ = render_sync.wait();
+                        GbmOutputError::Bind(error)
+                    })?;
+                    drop(render_target);
+                    let staging = transfer
+                        .cpu_staging
+                        .as_ref()
+                        .expect("CPU staging texture populated after framebuffer copy");
+                    let mut scanout_target = blitter
+                        .bind(&mut scanout_dmabuf)
+                        .map_err(GbmOutputError::Bind)?;
+                    // Both GPUs are done with `transfer_slot` once pixels are
+                    // staged on the scanout GPU; dropping it here lets the
+                    // transfer swapchain reuse slot 0 with age = 1 next frame.
+                    blit_texture_to_target(blitter, &mut scanout_target, staging, size, None)
+                        .map_err(GbmOutputError::Bind)?
+                };
                 return Ok(GbmRendered {
                     damaged: true,
                     sync: blit_sync,
@@ -595,33 +639,71 @@ impl GbmOutput {
     }
 }
 
-pub(super) fn select_transfer_format(
+pub(super) fn select_transfer_strategy(
     render_formats: &smithay::backend::allocator::format::FormatSet,
     scanout_import_formats: Option<&smithay::backend::allocator::format::FormatSet>,
-) -> (Fourcc, Vec<Modifier>) {
-    [Fourcc::Argb8888, Fourcc::Xrgb8888]
+) -> TransferStrategy {
+    // 1. Prefer a shared explicit Linear modifier for direct cross-GPU DMA-BUF import.
+    if let Some((format, modifiers)) =
+        [Fourcc::Argb8888, Fourcc::Xrgb8888]
+            .into_iter()
+            .find_map(|code| {
+                let linear = Format {
+                    code,
+                    modifier: Modifier::Linear,
+                };
+                let both_support = render_formats.contains(&linear)
+                    && scanout_import_formats.is_some_and(|set| set.contains(&linear));
+                both_support.then_some((code, vec![Modifier::Linear]))
+            })
+    {
+        return TransferStrategy {
+            mode: CrossGpuTransferMode::DirectDmabuf,
+            format,
+            modifiers,
+        };
+    }
+
+    // 2. Otherwise accept any shared explicit (non-Invalid) modifier supported by
+    // both render output and scanout texture import (e.g. same-vendor dual GPU).
+    if let Some((format, modifiers)) =
+        [Fourcc::Argb8888, Fourcc::Xrgb8888]
+            .into_iter()
+            .find_map(|code| {
+                let scanout = scanout_import_formats?;
+                let modifiers: Vec<_> = render_formats
+                    .iter()
+                    .filter(|format| {
+                        format.code == code
+                            && format.modifier != Modifier::Invalid
+                            && scanout.contains(format)
+                    })
+                    .map(|format| format.modifier)
+                    .collect();
+                (!modifiers.is_empty()).then_some((code, modifiers))
+            })
+    {
+        return TransferStrategy {
+            mode: CrossGpuTransferMode::DirectDmabuf,
+            format,
+            modifiers,
+        };
+    }
+
+    // 3. No shared explicit modifier exists between the render and scanout GPUs
+    // (for example NVIDIA block-linear render with AMD scanout). Select the
+    // best render-GPU format and transfer via CPU staging without attempting
+    // doomed cross-vendor EGL DMA-BUF imports.
+    let (format, modifiers) = [Fourcc::Argb8888, Fourcc::Xrgb8888]
         .into_iter()
         .find_map(|code| {
             let linear = Format {
                 code,
                 modifier: Modifier::Linear,
             };
-            let both_support = render_formats.contains(&linear)
-                && scanout_import_formats.is_some_and(|set| set.contains(&linear));
-            both_support.then_some((code, vec![Modifier::Linear]))
-        })
-        .or_else(|| {
-            [Fourcc::Argb8888, Fourcc::Xrgb8888]
-                .into_iter()
-                .find_map(|code| {
-                    let linear = Format {
-                        code,
-                        modifier: Modifier::Linear,
-                    };
-                    render_formats
-                        .contains(&linear)
-                        .then_some((code, vec![Modifier::Linear]))
-                })
+            render_formats
+                .contains(&linear)
+                .then_some((code, vec![Modifier::Linear]))
         })
         .or_else(|| {
             [Fourcc::Argb8888, Fourcc::Xrgb8888]
@@ -647,7 +729,149 @@ pub(super) fn select_transfer_format(
                         .then_some((code, vec![Modifier::Invalid]))
                 })
         })
-        .unwrap_or((Fourcc::Argb8888, vec![Modifier::Invalid]))
+        .unwrap_or((Fourcc::Argb8888, vec![Modifier::Invalid]));
+
+    TransferStrategy {
+        mode: CrossGpuTransferMode::CpuCopy,
+        format,
+        modifiers,
+    }
+}
+
+/// Converts `OutputDamageTracker` damage rectangles (in output-transformed
+/// physical coordinates) into clamped framebuffer rectangles suitable for
+/// partial CPU readback, or returns `None` when a full-frame copy is preferable.
+pub(super) fn cpu_copy_damage_rects(
+    output_size: Size<i32, Physical>,
+    geometry_transform: Transform,
+    damage: &[Rectangle<i32, Physical>],
+) -> Option<Vec<Rectangle<i32, BufferCoord>>> {
+    if output_size.w <= 0 || output_size.h <= 0 || damage.is_empty() {
+        return None;
+    }
+    let output_transform = geometry_transform.invert();
+    let transformed_size = output_transform.transform_size(output_size);
+    let fb_bounds = Rectangle::from_size(output_size);
+    let full_area = i64::from(output_size.w) * i64::from(output_size.h);
+
+    let mut rects = Vec::with_capacity(damage.len().min(MAX_PARTIAL_COPY_RECTS));
+    let mut dirty_area = 0i64;
+    for &rect in damage {
+        let fb_rect = output_transform.transform_rect_in(rect, &transformed_size);
+        let Some(clamped) = fb_rect.intersection(fb_bounds) else {
+            continue;
+        };
+        if clamped.is_empty() {
+            continue;
+        }
+        if rects.len() >= MAX_PARTIAL_COPY_RECTS {
+            return None;
+        }
+        dirty_area += i64::from(clamped.size.w) * i64::from(clamped.size.h);
+        if dirty_area * 100 >= full_area * PARTIAL_COPY_AREA_THRESHOLD_PERCENT {
+            return None;
+        }
+        rects.push(Rectangle::new(
+            (clamped.loc.x, clamped.loc.y).into(),
+            (clamped.size.w, clamped.size.h).into(),
+        ));
+    }
+
+    (!rects.is_empty()).then_some(rects)
+}
+
+pub(super) fn copy_framebuffer_to_staging(
+    renderer: &mut GlesRenderer,
+    render_target: &GlesTarget<'_>,
+    blitter: &mut GlesRenderer,
+    cpu_staging: &mut Option<GlesTexture>,
+    output_size: Size<i32, Physical>,
+    geometry_transform: Transform,
+    damage: &[Rectangle<i32, Physical>],
+) -> Result<(), GlesError> {
+    let buffer_size: Size<i32, BufferCoord> = (output_size.w, output_size.h).into();
+    let full_buffer = Rectangle::from_size(buffer_size);
+
+    if let Some(staging) = cpu_staging.as_mut()
+        && let Some(dirty_rects) = cpu_copy_damage_rects(output_size, geometry_transform, damage)
+    {
+        let patches = {
+            // Queue all PBO readbacks on the render GPU before mapping any so
+            // multi-rect frames do not stall between regions.
+            let mut mappings = Vec::with_capacity(dirty_rects.len());
+            for rect in dirty_rects {
+                let mapping = renderer.copy_framebuffer(render_target, rect, Fourcc::Abgr8888)?;
+                mappings.push((rect, mapping));
+            }
+            let mut patches = Vec::with_capacity(mappings.len());
+            for (rect, mapping) in &mappings {
+                let pixels = renderer.map_texture(mapping)?;
+                let patch = blitter.import_memory(pixels, mapping.format(), rect.size, false)?;
+                patches.push((*rect, patch));
+            }
+            patches
+        };
+
+        let mut staging_target = blitter.bind(staging)?;
+        let mut staging_frame =
+            blitter.render(&mut staging_target, output_size, Transform::Normal)?;
+        for (rect, patch) in &patches {
+            let src = Rectangle::from_size(rect.size).to_f64();
+            let dst = Rectangle::<i32, Physical>::new(
+                (rect.loc.x, rect.loc.y).into(),
+                (rect.size.w, rect.size.h).into(),
+            );
+            let local_full = Rectangle::from_size(dst.size);
+            staging_frame.render_texture_from_to(
+                patch,
+                src,
+                dst,
+                &[local_full],
+                &[local_full],
+                Transform::Normal,
+                1.0,
+                None,
+                &[],
+            )?;
+        }
+        // `blitter` consumes `staging` next on the same GLES context, and
+        // `finish()` already records the texture write barrier on `staging`.
+        let _ = staging_frame.finish()?;
+        return Ok(());
+    }
+
+    let mapping = renderer.copy_framebuffer(render_target, full_buffer, Fourcc::Abgr8888)?;
+    let pixels = renderer.map_texture(&mapping)?;
+    *cpu_staging = Some(blitter.import_memory(pixels, mapping.format(), buffer_size, false)?);
+    Ok(())
+}
+
+pub(super) fn blit_texture_to_target(
+    blitter: &mut GlesRenderer,
+    scanout_target: &mut GlesTarget<'_>,
+    texture: &GlesTexture,
+    output_size: Size<i32, Physical>,
+    wait_sync: Option<&SyncPoint>,
+) -> Result<SyncPoint, GlesError> {
+    let buffer_size: Size<i32, BufferCoord> = (output_size.w, output_size.h).into();
+    let full_physical = Rectangle::from_size(output_size);
+    let full_buffer = Rectangle::from_size(buffer_size);
+    let mut gl_frame = blitter.render(scanout_target, output_size, Transform::Normal)?;
+    if let Some(sync) = wait_sync {
+        gl_frame.wait(sync)?;
+    }
+    gl_frame.render_texture_from_to(
+        texture,
+        full_buffer.to_f64(),
+        full_physical,
+        &[full_physical],
+        &[full_physical],
+        Transform::Normal,
+        1.0,
+        None,
+        &[],
+    )?;
+    gl_frame.finish()
 }
 
 #[cfg(test)]
@@ -662,37 +886,117 @@ mod tests {
     }
 
     #[test]
-    fn select_transfer_format_prefers_shared_linear_then_falls_back_for_non_linear_render_gpus() {
-        let tiled = Modifier::Unrecognized(0x0300_0000_0060_6014);
-        // 1. Both GPUs support Linear for Xrgb8888 (even if render also has tiled Argb8888).
+    fn select_transfer_strategy_distinguishes_direct_dmabuf_and_disjoint_cpu_copy() {
+        let nvidia_tiled = Modifier::Unrecognized(0x0300_0000_0060_6014);
+        let amd_tiled = Modifier::Unrecognized(0x0200_0000_0000_0001);
+
+        // 1. Both GPUs support Linear -> DirectDmabuf with Linear.
         let render = set(&[
-            (Fourcc::Argb8888, tiled),
+            (Fourcc::Argb8888, nvidia_tiled),
             (Fourcc::Xrgb8888, Modifier::Linear),
         ]);
         let scanout = set(&[(Fourcc::Xrgb8888, Modifier::Linear)]);
         assert_eq!(
-            select_transfer_format(&render, Some(&scanout)),
-            (Fourcc::Xrgb8888, vec![Modifier::Linear])
+            select_transfer_strategy(&render, Some(&scanout)),
+            TransferStrategy {
+                mode: CrossGpuTransferMode::DirectDmabuf,
+                format: Fourcc::Xrgb8888,
+                modifiers: vec![Modifier::Linear],
+            }
         );
 
-        // 2. Render GPU supports Linear even when scanout import lacks Linear.
+        // 2. Shared non-linear explicit modifier (e.g. same-vendor dual GPU) -> DirectDmabuf.
+        let shared_tiled = set(&[
+            (Fourcc::Argb8888, nvidia_tiled),
+            (Fourcc::Argb8888, Modifier::Invalid),
+        ]);
         assert_eq!(
-            select_transfer_format(&render, Some(&set(&[]))),
-            (Fourcc::Xrgb8888, vec![Modifier::Linear])
+            select_transfer_strategy(&shared_tiled, Some(&shared_tiled)),
+            TransferStrategy {
+                mode: CrossGpuTransferMode::DirectDmabuf,
+                format: Fourcc::Argb8888,
+                modifiers: vec![nvidia_tiled],
+            }
         );
 
-        // 3. Render GPU without Linear support (e.g. NVIDIA) falls back to explicit render modifiers.
-        let nvidia_render = set(&[(Fourcc::Xrgb8888, tiled), (Fourcc::Xrgb8888, Modifier::Invalid)]);
+        // 3. Disjoint vendor modifiers (NVIDIA render vs AMD scanout) -> CpuCopy
+        // directly so the render loop never attempts doomed EGL DMA-BUF imports.
+        let nvidia_render = set(&[
+            (Fourcc::Xrgb8888, nvidia_tiled),
+            (Fourcc::Xrgb8888, Modifier::Invalid),
+        ]);
+        let amd_scanout = set(&[
+            (Fourcc::Xrgb8888, amd_tiled),
+            (Fourcc::Xrgb8888, Modifier::Linear),
+            (Fourcc::Xrgb8888, Modifier::Invalid),
+        ]);
         assert_eq!(
-            select_transfer_format(&nvidia_render, Some(&scanout)),
-            (Fourcc::Xrgb8888, vec![tiled])
+            select_transfer_strategy(&nvidia_render, Some(&amd_scanout)),
+            TransferStrategy {
+                mode: CrossGpuTransferMode::CpuCopy,
+                format: Fourcc::Xrgb8888,
+                modifiers: vec![nvidia_tiled],
+            }
         );
 
-        // 4. Render GPU advertising only implicit Invalid falls back to Invalid for that code.
+        // 4. Render GPU supports Linear but scanout import lacks Linear -> CpuCopy with Linear.
+        assert_eq!(
+            select_transfer_strategy(&render, Some(&set(&[]))),
+            TransferStrategy {
+                mode: CrossGpuTransferMode::CpuCopy,
+                format: Fourcc::Xrgb8888,
+                modifiers: vec![Modifier::Linear],
+            }
+        );
+
+        // 5. Render GPU advertising only implicit Invalid -> CpuCopy with Invalid.
         let implicit_only = set(&[(Fourcc::Xrgb8888, Modifier::Invalid)]);
         assert_eq!(
-            select_transfer_format(&implicit_only, Some(&scanout)),
-            (Fourcc::Xrgb8888, vec![Modifier::Invalid])
+            select_transfer_strategy(&implicit_only, Some(&amd_scanout)),
+            TransferStrategy {
+                mode: CrossGpuTransferMode::CpuCopy,
+                format: Fourcc::Xrgb8888,
+                modifiers: vec![Modifier::Invalid],
+            }
         );
+    }
+
+    #[test]
+    fn cpu_copy_damage_rects_handles_disjoint_regions_transforms_and_thresholds() {
+        let size: Size<i32, Physical> = (1000, 600).into();
+
+        // Two small opposite-corner regions (status bar + IME popup) stay
+        // separate instead of merging into a full-screen readback.
+        let disjoint = [
+            Rectangle::new((900, 0).into(), (100, 30).into()),
+            Rectangle::new((20, 500).into(), (200, 60).into()),
+        ];
+        assert_eq!(
+            cpu_copy_damage_rects(size, Transform::Normal, &disjoint),
+            Some(vec![
+                Rectangle::new((900, 0).into(), (100, 30).into()),
+                Rectangle::new((20, 500).into(), (200, 60).into()),
+            ])
+        );
+
+        // Rotated output (geometry.transform = _90 => output_transform = _270):
+        // transformed_size is (600, 1000); rect (10, 20, 30, 40) maps to
+        // framebuffer (20, 600 - 10 - 30 = 560, 40, 30) — wait: verify!
+        // Under _270 on area (600, 1000): (y, w - x - rect.w) = (20, 560), size (40, 30).
+        let rotated = [Rectangle::new((10, 20).into(), (30, 40).into())];
+        assert_eq!(
+            cpu_copy_damage_rects(size, Transform::_90, &rotated),
+            Some(vec![Rectangle::new((20, 560).into(), (40, 30).into())])
+        );
+
+        // Damage covering >= 65% of the frame falls back to None (full-frame copy).
+        let large = [Rectangle::new((0, 0).into(), (800, 500).into())];
+        assert_eq!(cpu_copy_damage_rects(size, Transform::Normal, &large), None);
+
+        // Too many fragments falls back to None (single full-frame copy).
+        let many: Vec<_> = (0..=MAX_PARTIAL_COPY_RECTS as i32)
+            .map(|i| Rectangle::new((i * 10, 0).into(), (5, 5).into()))
+            .collect();
+        assert_eq!(cpu_copy_damage_rects(size, Transform::Normal, &many), None);
     }
 }

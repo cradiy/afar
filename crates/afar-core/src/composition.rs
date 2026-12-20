@@ -35,6 +35,10 @@ impl OutputCompositor {
         }
     }
 
+    pub fn geometry(&self) -> OutputGeometry {
+        self.geometry
+    }
+
     /// Changes size, scale, and transform together. A changed configuration
     /// invalidates old damage history even if the backend reports a positive age.
     pub fn configure(&mut self, geometry: OutputGeometry) {
