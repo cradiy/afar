@@ -155,7 +155,7 @@ impl WindowPlacement {
 pub(super) struct TiledPlacement {
     pub(super) geometry: Rectangle<i32, Logical>,
     pub(super) mode_origin: Option<Point<i32, Logical>>,
-    floating: Rectangle<i32, Logical>,
+    floating: Option<Rectangle<i32, Logical>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,9 +215,11 @@ impl Window {
     /// Floating restore intent is saved once when joining a managed arrangement.
     /// Pending resize commits cannot overwrite it with a tile's buffer dimensions.
     pub fn floating_geometry(&self) -> Option<Rectangle<i32, Logical>> {
-        self.tiled
-            .map(|tiled| tiled.floating)
-            .or_else(|| self.normal_geometry())
+        if let Some(tiled) = self.tiled {
+            tiled.floating
+        } else {
+            self.normal_geometry()
+        }
     }
 
     pub fn is_constraint_floating(&self) -> bool {
@@ -278,6 +280,7 @@ struct CheckedPlacement {
     constraint_floating: bool,
     floating_override: bool,
     normal: Option<Rectangle<i32, Logical>>,
+    clear_normal: bool,
     moved: bool,
     inserted: bool,
     recovery: bool,
@@ -863,6 +866,7 @@ impl WaylandServer {
                 _ => window.floating_override,
             };
             let mut normal = None;
+            let mut clear_normal = false;
             let (location, size, tiled) = match placement {
                 WindowPlacement::Floating { location, .. }
                 | WindowPlacement::RecoverFloating { location, .. } => {
@@ -896,9 +900,10 @@ impl WaylandServer {
                     if window.parent().is_some() {
                         return Err(OperationError::Unsupported.into());
                     }
-                    let floating = window
-                        .floating_geometry()
-                        .ok_or(OperationError::BlockedTarget)?;
+                    if window.location().is_none() {
+                        return Err(OperationError::BlockedTarget.into());
+                    }
+                    let floating = window.floating_geometry();
                     normal = Some(*geometry);
                     (
                         geometry.loc,
@@ -936,12 +941,28 @@ impl WaylandServer {
                         return Err(OperationError::Busy.into());
                     }
                     if let Some(tiled) = window.tiled {
-                        let floating = Rectangle::new(
-                            tiled.floating.loc,
-                            window.size_constraints().constrain(tiled.floating.size),
-                        );
-                        normal = Some(floating);
-                        (floating.loc, Some(floating.size), None)
+                        if let Some(saved) = tiled.floating {
+                            let floating = Rectangle::new(
+                                saved.loc,
+                                window.size_constraints().constrain(saved.size),
+                            );
+                            normal = Some(floating);
+                            (floating.loc, Some(floating.size), None)
+                        } else if window.mode() == super::WindowMode::Normal {
+                            let floating = Rectangle::new(
+                                tiled.geometry.loc,
+                                window.size_constraints().constrain(tiled.geometry.size),
+                            );
+                            normal = Some(floating);
+                            (floating.loc, Some(floating.size), None)
+                        } else {
+                            clear_normal = true;
+                            (
+                                window.location().ok_or(OperationError::BlockedTarget)?,
+                                None,
+                                None,
+                            )
+                        }
                     } else {
                         (
                             window.location().ok_or(OperationError::BlockedTarget)?,
@@ -1011,6 +1032,7 @@ impl WaylandServer {
                 constraint_floating,
                 floating_override,
                 normal,
+                clear_normal,
                 moved: moving != Some(window.id()) && window.location() != Some(location),
                 inserted: window.location().is_none(),
                 recovery: matches!(placement, WindowPlacement::RecoverFloating { .. }),
@@ -1058,6 +1080,8 @@ impl WaylandServer {
                 window.floating_override = checked.floating_override;
                 if let Some(normal) = checked.normal {
                     window.set_normal_geometry(normal);
+                } else if checked.clear_normal {
+                    window.clear_normal_geometry();
                 }
                 applied = true;
             }

@@ -398,7 +398,10 @@ fn scrolling_modes_minimization_floating_switch_and_unmapping_preserve_window_li
     settle(&mut client, &mut server, &[&a, &b, &c]);
     let mapping = server.window(&c.id).unwrap().mapping();
     let floating = server.window(&c.id).unwrap().floating_geometry();
-    c.top.set_maximized();
+    assert!(server.change_window_mode(
+        &c.id,
+        afar_core::wayland::WindowModeAction::SetMaximized(true),
+    ));
     client.sync(&mut server);
     client.commit(&mut server, &c.surface, (1000, 600));
     policy.reconcile_windows(&mut server, true);
@@ -477,4 +480,220 @@ fn scrolling_viewport_moves_transient_branches_with_their_column() {
     policy.dispatch_shortcuts(&mut server).unwrap();
     assert_eq!(slot(&server, &a).loc.x, 0);
     assert_eq!(server.window(&dialog.id).unwrap().location(), Some(before));
+}
+
+#[test]
+fn client_maximize_requests_are_ignored_in_tiled_layouts_but_allowed_when_floating_or_compositor_driven()
+{
+    let mut server = WaylandServer::new().unwrap();
+    server.defer_initial_configure();
+    let mut settings = Settings::defaults();
+    settings.layout.column_width = 1.0;
+    let mut policy = DesktopPolicy::new(&mut server, settings).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+
+    // Simulate Blender calling xdg_toplevel::set_maximized twice before initial commit.
+    let surface = client
+        .probe
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&client.queue.handle(), ());
+    let xdg = client
+        .probe
+        .shell
+        .as_ref()
+        .unwrap()
+        .get_xdg_surface(&surface, &client.queue.handle(), ());
+    let top = xdg.get_toplevel(&client.queue.handle(), ());
+    top.set_app_id("blender".into());
+    top.set_maximized();
+    top.set_maximized();
+    surface.commit();
+    client.sync(&mut server);
+    assert!(client.probe.sizes.is_empty());
+
+    policy.reconcile_windows(&mut server, true);
+    client.sync(&mut server);
+    // Default padding is 8 on each side -> 984x584 tiled slot, never Maximized.
+    assert_eq!(client.probe.sizes.last(), Some(&(984, 584)));
+    let states = &client.probe.toplevel_states[&top.id().protocol_id()];
+    assert!(!states.contains(&(xdg_toplevel::State::Maximized as u32)));
+    assert!(states.contains(&(xdg_toplevel::State::TiledLeft as u32)));
+
+    client.commit(&mut server, &surface, (984, 584));
+    let id = server.mapped_windows().next().unwrap().id().clone();
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Normal);
+    assert_eq!(
+        server.window(&id).unwrap().tiled_geometry(),
+        Some(Rectangle::new((8, 8).into(), (984, 584).into()))
+    );
+    assert!(server.window(&id).unwrap().scrolling_origin().is_some());
+    client.sync(&mut server);
+
+    // Post-map client set_maximized must still reply with a non-maximized configure.
+    let before_configures = client.probe.sizes.len();
+    top.set_maximized();
+    client.sync(&mut server);
+    assert_eq!(client.probe.sizes.len(), before_configures + 1);
+    let states = &client.probe.toplevel_states[&top.id().protocol_id()];
+    assert!(!states.contains(&(xdg_toplevel::State::Maximized as u32)));
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Normal);
+
+    // Compositor-driven maximization (Super+M / window.set_mode) and client unset_maximized still work.
+    assert!(server.change_window_mode(
+        &id,
+        afar_core::wayland::WindowModeAction::SetMaximized(true),
+    ));
+    client.sync(&mut server);
+    let states = &client.probe.toplevel_states[&top.id().protocol_id()];
+    assert!(states.contains(&(xdg_toplevel::State::Maximized as u32)));
+    client.commit(&mut server, &surface, (1000, 600));
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Maximized);
+    top.unset_maximized();
+    client.sync(&mut server);
+    client.commit(&mut server, &surface, (984, 584));
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Normal);
+
+    // Floating override (Super+V) allows client-initiated maximize requests again.
+    chord(&mut server, &mut policy, &[125, 47]);
+    client.sync(&mut server);
+    let float_size = *client.probe.sizes.last().unwrap();
+    client.commit(&mut server, &surface, float_size);
+    policy.reconcile_windows(&mut server, true);
+    assert!(server.window(&id).unwrap().has_floating_override());
+    top.set_maximized();
+    client.sync(&mut server);
+    let states = &client.probe.toplevel_states[&top.id().protocol_id()];
+    assert!(states.contains(&(xdg_toplevel::State::Maximized as u32)));
+    client.commit(&mut server, &surface, (1000, 600));
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Maximized);
+    top.unset_maximized();
+    client.sync(&mut server);
+    client.commit(&mut server, &surface, float_size);
+
+    // Switching to Floating layout also restores pre-map client set_maximized.
+    assert!(
+        policy
+            .offer_configuration(&mut server, floating_settings())
+            .unwrap()
+    );
+    let f_surface = client
+        .probe
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&client.queue.handle(), ());
+    let f_xdg = client
+        .probe
+        .shell
+        .as_ref()
+        .unwrap()
+        .get_xdg_surface(&f_surface, &client.queue.handle(), ());
+    let f_top = f_xdg.get_toplevel(&client.queue.handle(), ());
+    f_top.set_maximized();
+    f_surface.commit();
+    client.sync(&mut server);
+    policy.reconcile_windows(&mut server, true);
+    client.sync(&mut server);
+    let states = &client.probe.toplevel_states[&f_top.id().protocol_id()];
+    assert!(states.contains(&(xdg_toplevel::State::Maximized as u32)));
+    client.commit(&mut server, &f_surface, (1000, 600));
+    let floating_max_id = server
+        .mapped_windows()
+        .find(|window| window.id() != &id)
+        .unwrap()
+        .id()
+        .clone();
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(
+        server.window(&floating_max_id).unwrap().mode(),
+        WindowMode::Maximized
+    );
+}
+
+#[test]
+fn initially_fullscreen_window_joins_scrolling_moves_with_viewport_and_restores_cleanly() {
+    let mut server = WaylandServer::new().unwrap();
+    let mut settings = Settings::defaults();
+    settings.layout.column_width = 1.0;
+    let mut policy = DesktopPolicy::new(&mut server, settings).unwrap();
+    output(&mut server, (1000, 600), 1.);
+    let mut client = Client::new(&mut server);
+
+    let a = client.window(&mut server, (100, 80));
+    policy.reconcile_windows(&mut server, true);
+    settle(&mut client, &mut server, &[&a]);
+
+    // Map a second window directly in Fullscreen before any Normal commit.
+    let b = client.window_with(&mut server, (1000, 600), |top| top.set_fullscreen(None));
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(server.window(&b.id).unwrap().mode(), WindowMode::Fullscreen);
+    assert!(
+        server.window(&b.id).unwrap().tiled_geometry().is_some(),
+        "initially fullscreen window must join scrolling instead of being stranded untiled"
+    );
+    assert!(server.window(&b.id).unwrap().scrolling_origin().is_some());
+    assert_eq!(server.window(&b.id).unwrap().floating_geometry(), None);
+    assert_eq!(
+        server.window(&b.id).unwrap().location(),
+        Some((0, 0).into())
+    );
+
+    // Directional focus back to column A must scroll B cleanly off-screen to the right.
+    chord(&mut server, &mut policy, &[125, 35]); // Super+H (focus left)
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(server.keyboard_focus(), Some(&a.id));
+    assert_eq!(
+        server.window(&a.id).unwrap().location(),
+        Some((8, 8).into())
+    );
+    assert!(
+        server.window(&b.id).unwrap().location().unwrap().x >= 1000,
+        "initially fullscreen column must scroll off-screen when focusing another column, got {:?}",
+        server.window(&b.id).unwrap().location()
+    );
+
+    // Refocus B and exit fullscreen -> lands directly in its scrolling tile slot.
+    chord(&mut server, &mut policy, &[125, 38]); // Super+L (focus right)
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(server.keyboard_focus(), Some(&b.id));
+    assert_eq!(
+        server.window(&b.id).unwrap().location(),
+        Some((0, 0).into())
+    );
+    b.top.unset_fullscreen();
+    client.sync(&mut server);
+    assert_eq!(client.probe.sizes.last(), Some(&(984, 584)));
+    let states = &client.probe.toplevel_states[&b.top.id().protocol_id()];
+    assert!(states.contains(&(xdg_toplevel::State::TiledLeft as u32)));
+    client.commit(&mut server, &b.surface, (984, 584));
+    policy.reconcile_windows(&mut server, true);
+    assert_eq!(server.window(&b.id).unwrap().mode(), WindowMode::Normal);
+    assert_eq!(
+        server.window(&b.id).unwrap().location(),
+        Some((8, 8).into())
+    );
+
+    // Switching to Floating while an initially fullscreen window is still fullscreen
+    // must clear tiled state without inventing a tile-sized floating restore geometry.
+    let c = client.window_with(&mut server, (1000, 600), |top| top.set_fullscreen(None));
+    policy.reconcile_windows(&mut server, true);
+    assert!(server.window(&c.id).unwrap().tiled_geometry().is_some());
+    assert!(
+        policy
+            .offer_configuration(&mut server, floating_settings())
+            .unwrap()
+    );
+    assert!(server.window(&c.id).unwrap().tiled_geometry().is_none());
+    assert_eq!(server.window(&c.id).unwrap().floating_geometry(), None);
+    c.top.unset_fullscreen();
+    client.sync(&mut server);
+    assert_eq!(client.probe.sizes.last(), Some(&(0, 0)));
+    client.commit(&mut server, &c.surface, (320, 200));
+    assert_eq!(server.window(&c.id).unwrap().mode(), WindowMode::Normal);
 }

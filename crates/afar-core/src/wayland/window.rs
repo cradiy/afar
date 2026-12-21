@@ -1152,6 +1152,22 @@ impl XdgShellHandler for State {
     }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
+        let id = surface.wl_surface().id();
+        if let Some(window) = self.windows.get(&id)
+            && !self.client_maximize_allowed(window)
+        {
+            log::info!(
+                target: "afar::window",
+                "Ignoring client maximize request in tiled layout window={:?} mapping={:?} app_id={:?}",
+                window.id,
+                window.mapping_order(),
+                window.app_id()
+            );
+            if surface.is_initial_configure_sent() {
+                surface.send_configure();
+            }
+            return;
+        }
         self.request_mode(surface, Some(true), None, true);
     }
     fn minimize_request(&mut self, surface: ToplevelSurface) {

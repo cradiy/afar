@@ -784,7 +784,13 @@ while selected or inactive, pruning destroyed/unmapped members without pretendin
 to persist sessions. Switching strategies does not recreate application windows.
 
 Maximization/fullscreen retain enough arrangement state to restore the window to
-its previous slot. Minimized windows retain their logical order but do not consume
+its previous slot, including windows that map directly into fullscreen or
+compositor-requested maximization. In `scrolling` and `master-stack` layouts,
+client-initiated maximize requests on non-floating windows are ignored (with a
+non-maximized configure reply) so applications that request maximization at
+startup adapt to the managed tiling layout; explicit user/rule maximization,
+client unmaximize/fullscreen requests, floating windows, and Agent Spaces remain
+honored. Minimized windows retain their logical order but do not consume
 visible arrangement space. Popups and attached dialogs follow their parent and
 core modal rules rather than entering the ordinary tile sequence independently.
 

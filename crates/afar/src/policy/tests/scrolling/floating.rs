@@ -240,11 +240,11 @@ fn a_client_without_unconstrained_geometry_uses_a_work_area_fraction_and_remap_f
     let mut policy = DesktopPolicy::new(&mut server, Settings::defaults()).unwrap();
     output(&mut server, (1500, 900), 1.5);
     let mut client = Client::new(&mut server);
-    let window = client.window_with(&mut server, (1000, 600), |top| top.set_maximized());
+    let window = client.window_with(&mut server, (1000, 600), |top| top.set_fullscreen(None));
     policy.reconcile_windows(&mut server, true);
     assert_eq!(
         server.window(&window.id).unwrap().mode(),
-        WindowMode::Maximized
+        WindowMode::Fullscreen
     );
     assert_eq!(
         server.window(&window.id).unwrap().floating_natural_size(),
@@ -256,7 +256,7 @@ fn a_client_without_unconstrained_geometry_uses_a_work_area_fraction_and_remap_f
         &window,
         afar_control::Action::SetFloating { floating: true },
     );
-    // Floating membership can change while maximized; mode restoration uses the accepted normal size.
+    // Floating membership can change while constrained; mode restoration uses the accepted normal size.
     control(
         &mut policy,
         &mut server,

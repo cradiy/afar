@@ -381,15 +381,12 @@ fn plan(
         }
     }
     for (window, geometry) in windows.iter().zip(geometry) {
-        // A newly mapped maximized/fullscreen client has no established
-        // floating size yet. Reserve its order and join after restoration.
         let joining =
             request.is_some_and(|(target, geometry)| target == window.id() && geometry.is_none());
         if (joining
             || window.tiled_geometry() != Some(geometry)
             || (window.mode() == WindowMode::Normal && window.location() != Some(geometry.loc)))
-            && (window.tiled_geometry().is_some()
-                || (window.mode() == WindowMode::Normal && !window.is_changing_mode()))
+            && (window.tiled_geometry().is_some() || !window.is_changing_mode())
         {
             placements.push(if joining {
                 WindowPlacement::JoinTiled {

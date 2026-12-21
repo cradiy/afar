@@ -890,3 +890,58 @@ fn fullscreen_transitions_morph_geometry_and_fade_backdrop_without_premature_occ
     assert_eq!(visual(&server), before);
     assert_eq!(canvas.draw(&server).0, normal_pixels);
 }
+
+#[test]
+fn disabled_client_maximize_requests_ignore_toplevel_maximize_while_replying_and_allowing_owner_modes()
+{
+    let mut server = WaylandServer::new().unwrap();
+    server.set_client_maximize_requests(false);
+    output(&mut server, (120, 80), 1., (0, 0));
+    let mut client = TestClient::connect(&mut server);
+
+    // Pre-map client set_maximized is ignored without prematurely setting maximized mode.
+    let native = Native::new(&client);
+    native.top.set_maximized();
+    let initial = native.initial(&mut client, &mut server);
+    let (_, _, initial_states) = latest(&native);
+    assert!(!initial_states.contains(&(xdg_toplevel::State::Maximized as u32)));
+    let _normal = commit(&native, &mut client, &mut server, initial, (40, 30));
+    let id = native.id(&server, &client);
+    assert!(server.place_window(&id, (10, 10).into()));
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Normal);
+
+    // Post-map client set_maximized still sends a configure reply without Maximized state.
+    let count = native.events.lock().unwrap().serials.len();
+    native.top.set_maximized();
+    client.sync(&mut server);
+    assert_eq!(native.events.lock().unwrap().serials.len(), count + 1);
+    let (_, _, states) = latest(&native);
+    assert!(!states.contains(&(xdg_toplevel::State::Maximized as u32)));
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Normal);
+
+    // Owner mode toggle and client unset_maximized still work normally.
+    assert!(server.change_window_mode(&id, crate::wayland::WindowModeAction::SetMaximized(true)));
+    client.sync(&mut server);
+    let (serial, size, states) = latest(&native);
+    assert_eq!(size, (120, 80));
+    assert!(states.contains(&(xdg_toplevel::State::Maximized as u32)));
+    let _max = commit(&native, &mut client, &mut server, serial, size);
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Maximized);
+
+    native.top.unset_maximized();
+    client.sync(&mut server);
+    let (serial, size, states) = latest(&native);
+    assert_eq!(size, (40, 30));
+    assert!(!states.contains(&(xdg_toplevel::State::Maximized as u32)));
+    let _restored = commit(&native, &mut client, &mut server, serial, size);
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Normal);
+
+    // Client fullscreen requests remain allowed even when client maximize is disabled.
+    native.top.set_fullscreen(None);
+    client.sync(&mut server);
+    let (serial, size, states) = latest(&native);
+    assert_eq!(size, (120, 80));
+    assert!(states.contains(&(xdg_toplevel::State::Fullscreen as u32)));
+    let _full = commit(&native, &mut client, &mut server, serial, size);
+    assert_eq!(server.window(&id).unwrap().mode(), WindowMode::Fullscreen);
+}

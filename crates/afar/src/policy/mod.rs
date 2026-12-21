@@ -165,6 +165,9 @@ impl DesktopPolicy {
         server.set_client_window_decorations(
             settings.layout.selected == crate::config::LayoutKind::Floating,
         );
+        server.set_client_maximize_requests(
+            settings.layout.selected == crate::config::LayoutKind::Floating,
+        );
         server.set_floating_above_tiled(
             settings.layout.selected != crate::config::LayoutKind::Floating,
         );
@@ -411,6 +414,9 @@ impl DesktopPolicy {
         server.set_opacity_rules(opacity_rules(&settings));
         server.set_focus_color_rules(focus_color_rules(&settings));
         server.set_client_window_decorations(
+            settings.layout.selected == crate::config::LayoutKind::Floating,
+        );
+        server.set_client_maximize_requests(
             settings.layout.selected == crate::config::LayoutKind::Floating,
         );
         server.set_floating_above_tiled(

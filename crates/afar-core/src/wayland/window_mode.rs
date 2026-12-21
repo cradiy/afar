@@ -156,6 +156,11 @@ impl Window {
         self.mode.normal_size = Some(geometry.size);
     }
 
+    pub(super) fn clear_normal_geometry(&mut self) {
+        self.mode.normal_location = None;
+        self.mode.normal_size = None;
+    }
+
     pub(super) fn place_mode(&mut self, location: Point<i32, Logical>) {
         self.mode.normal_location = Some(location);
         self.location = Some(location);
@@ -277,9 +282,23 @@ impl WaylandServer {
     pub fn change_window_mode(&mut self, id: &WindowId, action: WindowModeAction) -> bool {
         self.state.change_window_mode(id, action)
     }
+
+    /// Control whether client-initiated maximize requests (`xdg_toplevel::set_maximized`
+    /// and X11 maximize requests) are honored for managed non-floating windows.
+    /// Compositor-initiated mode changes, fullscreen requests, floating windows,
+    /// and Agent Spaces remain unaffected.
+    pub fn set_client_maximize_requests(&mut self, enabled: bool) {
+        self.state.client_maximize_requests = enabled;
+    }
 }
 
 impl State {
+    pub(super) fn client_maximize_allowed(&self, window: &Window) -> bool {
+        self.client_maximize_requests
+            || self.spaces.is_agent(window.space)
+            || window.has_floating_override()
+            || window.is_constraint_floating()
+    }
     pub(super) fn change_window_mode(&mut self, id: &WindowId, action: WindowModeAction) -> bool {
         if self.session_lock.active() {
             return false;

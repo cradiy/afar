@@ -964,6 +964,20 @@ impl XwmHandler for State {
         self.output_update = true;
     }
     fn maximize_request(&mut self, _: XwmId, window: X11Surface) {
+        let allowed = self
+            .windows
+            .values()
+            .find(|record| record.x11() == Some(&window))
+            .is_none_or(|record| self.client_maximize_allowed(record));
+        if !allowed {
+            log::info!(
+                target: "afar::window",
+                "Ignoring client X11 maximize request in tiled layout x11={}",
+                window.window_id()
+            );
+            self.xwm_result(window.set_maximized(false));
+            return;
+        }
         self.request_x11_mode(&window, Some(true), None);
     }
     fn unmaximize_request(&mut self, _: XwmId, window: X11Surface) {

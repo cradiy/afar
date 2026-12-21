@@ -99,7 +99,10 @@ fn hidden_modes_keep_their_order_and_accept_layout_switches_without_forcing_a_re
     client.sync(&mut server);
     client.commit(&mut server, &a.surface, (300, 400));
     client.commit(&mut server, &b.surface, (300, 400));
-    b.top.set_maximized();
+    assert!(server.change_window_mode(
+        &b.id,
+        afar_core::wayland::WindowModeAction::SetMaximized(true),
+    ));
     client.sync(&mut server);
     client.commit(&mut server, &b.surface, (600, 400));
     policy.reconcile_windows(&mut server, true);
@@ -825,7 +828,10 @@ fn maximized_tile_titlebar_drag_restores_under_pointer_and_defers_early_drop_unt
         client.commit(&mut server, &a.surface, (600, 600));
         client.commit(&mut server, &b.surface, (400, 600));
         let floating = server.window(&a.id).unwrap().floating_geometry();
-        a.top.set_maximized();
+        assert!(server.change_window_mode(
+            &a.id,
+            afar_core::wayland::WindowModeAction::SetMaximized(true),
+        ));
         client.sync(&mut server);
         client.commit(&mut server, &a.surface, (1000, 600));
         let _pointer = client
@@ -892,7 +898,10 @@ fn cancelling_a_maximized_tile_restore_keeps_its_slot_and_discards_late_drop_aft
     client.sync(&mut server);
     client.commit(&mut server, &a.surface, (600, 600));
     client.commit(&mut server, &b.surface, (400, 600));
-    a.top.set_maximized();
+    assert!(server.change_window_mode(
+        &a.id,
+        afar_core::wayland::WindowModeAction::SetMaximized(true),
+    ));
     client.sync(&mut server);
     client.commit(&mut server, &a.surface, (1000, 600));
     let _pointer = client

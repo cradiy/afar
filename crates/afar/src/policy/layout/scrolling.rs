@@ -485,11 +485,11 @@ impl Scrolling {
                     || window.is_constraint_floating()
                     || joining;
                 if changed {
-                    if window.is_changing_mode() && window.tiled_geometry().is_some() {
-                        waiting = true;
-                    } else if window.tiled_geometry().is_some()
-                        || (window.mode() == WindowMode::Normal && !window.is_changing_mode())
-                    {
+                    if window.is_changing_mode() {
+                        if window.tiled_geometry().is_some() {
+                            waiting = true;
+                        }
+                    } else {
                         placements.push(if joining {
                             WindowPlacement::JoinTiled {
                                 target: window.mapping().unwrap(),
