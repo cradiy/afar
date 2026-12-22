@@ -4650,3 +4650,377 @@ fn installed_xwayland_net_wm_icon_lifecycle() {
     let exited = next_event(&mut loop_, &source, &mut Vec::new());
     assert!(matches!(exited, XWaylandEvent::Exited { .. }));
 }
+
+#[test]
+#[ignore = "requires AFAR_XWAYLAND_EXECUTABLE; run with --test-threads=1"]
+fn installed_xwayland_stacking_order_routes_clicks_to_frontmost_overlapping_dialog_and_space() {
+    use smithay::{
+        backend::input::{ButtonState, InputTime},
+        reexports::x11rb::{
+            connection::Connection as _,
+            protocol::{
+                Event,
+                xproto::{
+                    AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode,
+                    WindowClass,
+                },
+            },
+            rust_connection::RustConnection,
+            wrapper::ConnectionExt as _,
+        },
+        utils::{Logical, Point},
+    };
+
+    enum Cmd {
+        ReadStacking,
+        WaitButtonPress,
+        MapOther,
+        Stop,
+    }
+    enum Reply {
+        Stacking(Vec<u32>),
+        ButtonPress { window: u32, x: i16, y: i16 },
+        OtherMapped(u32),
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = WaylandServer::new().unwrap();
+    server.set_client_window_decorations(true);
+    server.publish_output(
+        OutputDescription::nested(),
+        OutputConfiguration {
+            transform: smithay::utils::Transform::Normal,
+            refresh_millihertz: 60_000,
+            size: (900, 600).into(),
+            scale: 1.5,
+            location: (0, 0).into(),
+        },
+    );
+    server
+        .start_xwayland(options(
+            &PathBuf::from(std::env::var_os("AFAR_XWAYLAND_EXECUTABLE").unwrap()),
+            directory.path(),
+            Duration::from_secs(5),
+        ))
+        .unwrap();
+    let (mut loop_, source) = attach(server);
+    let (display, authority) = match next_event(&mut loop_, &source, &mut Vec::new()) {
+        XWaylandEvent::Ready {
+            display,
+            xauthority,
+        } => (display, xauthority),
+        event => panic!("not ready: {event:?}"),
+    };
+    let authentication = cookie(&authority);
+    let (xids_tx, xids_rx) = mpsc::channel();
+    let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
+    let (reply_tx, reply_rx) = mpsc::channel::<Reply>();
+
+    let worker = std::thread::spawn(move || {
+        let socket = UnixStream::connect(format!(
+            "/tmp/.X11-unix/X{}",
+            display.trim_start_matches(':')
+        ))
+        .unwrap();
+        let stream = DefaultStream::from_unix_stream(socket).unwrap().0;
+        let conn = RustConnection::connect_to_stream_with_auth_info(
+            stream,
+            0,
+            b"MIT-MAGIC-COOKIE-1".to_vec(),
+            authentication,
+        )
+        .unwrap();
+        let root = conn.setup().roots[0].root;
+        let depth = conn.setup().roots[0].root_depth;
+        let atom = |name: &[u8]| conn.intern_atom(false, name).unwrap().reply().unwrap().atom;
+        let net_client_list_stacking = atom(b"_NET_CLIENT_LIST_STACKING");
+
+        let create_mapped = |w: u16, h: u16, transient_for: Option<u32>| {
+            let wid = conn.generate_id().unwrap();
+            conn.create_window(
+                depth,
+                wid,
+                root,
+                0,
+                0,
+                w,
+                h,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new()
+                    .background_pixel(0x336699)
+                    .event_mask(EventMask::BUTTON_PRESS | EventMask::EXPOSURE),
+            )
+            .unwrap();
+            if let Some(parent) = transient_for {
+                conn.change_property32(
+                    PropMode::REPLACE,
+                    wid,
+                    AtomEnum::WM_TRANSIENT_FOR,
+                    AtomEnum::WINDOW,
+                    &[parent],
+                )
+                .unwrap();
+            }
+            conn.map_window(wid).unwrap();
+            conn.flush().unwrap();
+            wid
+        };
+
+        // Main window (300x240 X11 px = 200x160 logical at 1.5x) and transient child
+        // (180x120 X11 px = 120x80 logical at 1.5x).
+        let main_xid = create_mapped(300, 240, None);
+        let dialog_xid = create_mapped(180, 120, Some(main_xid));
+        xids_tx.send((main_xid, dialog_xid)).unwrap();
+
+        loop {
+            match cmd_rx.recv() {
+                Ok(Cmd::ReadStacking) => {
+                    let reply = conn
+                        .get_property(
+                            false,
+                            root,
+                            net_client_list_stacking,
+                            AtomEnum::WINDOW,
+                            0,
+                            32,
+                        )
+                        .unwrap()
+                        .reply()
+                        .unwrap();
+                    let list = reply
+                        .value32()
+                        .map(|iter| iter.collect::<Vec<_>>())
+                        .unwrap_or_default();
+                    reply_tx.send(Reply::Stacking(list)).unwrap();
+                }
+                Ok(Cmd::WaitButtonPress) => {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let hit = loop {
+                        let mut found = None;
+                        while let Some(ev) = conn.poll_for_event().unwrap() {
+                            if let Event::ButtonPress(bp) = ev {
+                                found = Some((bp.event, bp.event_x, bp.event_y));
+                                break;
+                            }
+                        }
+                        if let Some(hit) = found {
+                            break hit;
+                        }
+                        assert!(
+                            Instant::now() < deadline,
+                            "timed out waiting for X11 ButtonPress"
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    };
+                    reply_tx
+                        .send(Reply::ButtonPress {
+                            window: hit.0,
+                            x: hit.1,
+                            y: hit.2,
+                        })
+                        .unwrap();
+                }
+                Ok(Cmd::MapOther) => {
+                    let other_xid = create_mapped(240, 180, None);
+                    reply_tx.send(Reply::OtherMapped(other_xid)).unwrap();
+                }
+                Ok(Cmd::Stop) | Err(_) => break,
+            }
+        }
+    });
+
+    let wait_reply = |loop_: &mut EventLoop<Vec<WaylandEvent>>| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match reply_rx.try_recv() {
+                Ok(reply) => return reply,
+                Err(mpsc::TryRecvError::Empty) => (),
+                Err(error) => panic!("X11 worker failed: {error}"),
+            }
+            assert!(Instant::now() < deadline, "X11 worker reply timed out");
+            loop_
+                .dispatch(Duration::from_millis(5), &mut Vec::new())
+                .unwrap();
+        }
+    };
+
+    let (main_xid, dialog_xid) = xids_rx.recv().unwrap();
+    until(&mut loop_, &source, |server| {
+        server
+            .windows()
+            .any(|w| w.x11_window_id() == Some(main_xid) && w.is_mapped())
+            && server.windows().any(|w| {
+                w.x11_window_id() == Some(dialog_xid) && w.is_mapped() && w.parent().is_some()
+            })
+    });
+
+    let (main_id, dialog_id) = {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        let main_id = server
+            .windows()
+            .find(|w| w.x11_window_id() == Some(main_xid))
+            .unwrap()
+            .id()
+            .clone();
+        let dialog_id = server
+            .windows()
+            .find(|w| w.x11_window_id() == Some(dialog_xid))
+            .unwrap()
+            .id()
+            .clone();
+        assert!(server.place_window(&main_id, (20, 20).into()));
+        assert!(server.place_window(&dialog_id, (50, 50).into()));
+        server.flush().unwrap();
+        (main_id, dialog_id)
+    };
+    for _ in 0..10 {
+        loop_.dispatch(Duration::from_millis(10), &mut Vec::new()).unwrap();
+    }
+
+    // 1. Overlapping transient dialog must be stacked ABOVE its parent in X11
+    // (_NET_CLIENT_LIST_STACKING is bottom -> top) and must receive pointer clicks.
+    cmd_tx.send(Cmd::ReadStacking).unwrap();
+    let Reply::Stacking(stacking) = wait_reply(&mut loop_) else {
+        panic!("expected Stacking reply");
+    };
+    let main_pos = stacking.iter().position(|&id| id == main_xid).unwrap();
+    let dialog_pos = stacking.iter().position(|&id| id == dialog_xid).unwrap();
+    assert!(
+        dialog_pos > main_pos,
+        "dialog ({dialog_xid:#x}) must sit above parent ({main_xid:#x}) in _NET_CLIENT_LIST_STACKING, got {stacking:?}"
+    );
+
+    let click_point: Point<f64, Logical> = {
+        let guard = source.as_source_ref();
+        let dialog = guard.server().window(&dialog_id).unwrap();
+        let loc = dialog.location().unwrap();
+        let geom = dialog.geometry().unwrap();
+        // Aim squarely inside dialog content (below the SSD titlebar) while overlapping main.
+        (
+            f64::from(loc.x) + f64::from(geom.size.w) / 2.0,
+            f64::from(loc.y) + f64::from(geom.size.h) - 20.0,
+        )
+            .into()
+    };
+    {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        server.pointer_motion(click_point, InputTime::now());
+        assert_eq!(server.pointer_focus(), Some(dialog_id.surface.clone()));
+        server.pointer_button(0x110, ButtonState::Pressed, InputTime::now());
+        server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+        server.flush().unwrap();
+    }
+    cmd_tx.send(Cmd::WaitButtonPress).unwrap();
+    let Reply::ButtonPress { window, x, y } = wait_reply(&mut loop_) else {
+        panic!("expected ButtonPress reply");
+    };
+    assert_eq!(
+        window, dialog_xid,
+        "click over overlapping dialog must reach dialog ({dialog_xid:#x}), not parent ({main_xid:#x}); got ({x}, {y})"
+    );
+
+    // 2. Minimizing the dialog must sink it below the parent in X11 so clicks reach main.
+    {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        assert!(server.set_window_minimized(&dialog_id, true));
+        server.flush().unwrap();
+    }
+    for _ in 0..10 {
+        loop_.dispatch(Duration::from_millis(10), &mut Vec::new()).unwrap();
+    }
+    cmd_tx.send(Cmd::ReadStacking).unwrap();
+    let Reply::Stacking(stacking) = wait_reply(&mut loop_) else {
+        panic!("expected Stacking reply");
+    };
+    let main_pos = stacking.iter().position(|&id| id == main_xid).unwrap();
+    let dialog_pos = stacking.iter().position(|&id| id == dialog_xid).unwrap();
+    assert!(
+        main_pos > dialog_pos,
+        "minimized dialog must sink below visible parent in X11 stacking, got {stacking:?}"
+    );
+    {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        server.pointer_motion(click_point, InputTime::now());
+        assert_eq!(server.pointer_focus(), Some(main_id.surface.clone()));
+        server.pointer_button(0x110, ButtonState::Pressed, InputTime::now());
+        server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+        server.flush().unwrap();
+    }
+    cmd_tx.send(Cmd::WaitButtonPress).unwrap();
+    let Reply::ButtonPress { window, .. } = wait_reply(&mut loop_) else {
+        panic!("expected ButtonPress reply");
+    };
+    assert_eq!(
+        window, main_xid,
+        "click after minimizing dialog must reach parent ({main_xid:#x})"
+    );
+
+    // 3. Switching to another space must stack that space's X11 window above inactive-space windows.
+    cmd_tx.send(Cmd::MapOther).unwrap();
+    let Reply::OtherMapped(other_xid) = wait_reply(&mut loop_) else {
+        panic!("expected OtherMapped reply");
+    };
+    until(&mut loop_, &source, |server| {
+        server
+            .windows()
+            .any(|w| w.x11_window_id() == Some(other_xid) && w.is_mapped())
+    });
+    let other_id = {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        let other_id = server
+            .windows()
+            .find(|w| w.x11_window_id() == Some(other_xid))
+            .unwrap()
+            .id()
+            .clone();
+        assert!(server.place_window(&other_id, (20, 20).into()));
+        let space2 = server.ensure_interactive_space(2).unwrap();
+        assert!(server.move_window_to_space(&other_id, space2));
+        assert!(server.set_window_minimized(&dialog_id, false));
+        assert!(server.switch_space(space2));
+        server.flush().unwrap();
+        other_id
+    };
+    for _ in 0..10 {
+        loop_.dispatch(Duration::from_millis(10), &mut Vec::new()).unwrap();
+    }
+    cmd_tx.send(Cmd::ReadStacking).unwrap();
+    let Reply::Stacking(stacking) = wait_reply(&mut loop_) else {
+        panic!("expected Stacking reply");
+    };
+    assert_eq!(
+        stacking.last().copied(),
+        Some(other_xid),
+        "active-space X11 window must sit above inactive-space X11 windows, got {stacking:?}"
+    );
+    {
+        let mut guard = source.as_source_mut();
+        let server = guard.server_mut();
+        server.pointer_motion(click_point, InputTime::now());
+        assert_eq!(server.pointer_focus(), Some(other_id.surface.clone()));
+        server.pointer_button(0x110, ButtonState::Pressed, InputTime::now());
+        server.pointer_button(0x110, ButtonState::Released, InputTime::now());
+        server.flush().unwrap();
+    }
+    cmd_tx.send(Cmd::WaitButtonPress).unwrap();
+    let Reply::ButtonPress { window, .. } = wait_reply(&mut loop_) else {
+        panic!("expected ButtonPress reply");
+    };
+    assert_eq!(
+        window, other_xid,
+        "click on active space must reach space 2 X11 window ({other_xid:#x})"
+    );
+
+    cmd_tx.send(Cmd::Stop).unwrap();
+    worker.join().unwrap();
+    assert!(source.as_source_mut().server_mut().stop_xwayland().unwrap());
+    let exited = next_event(&mut loop_, &source, &mut Vec::new());
+    assert!(matches!(exited, XWaylandEvent::Exited { .. }));
+}

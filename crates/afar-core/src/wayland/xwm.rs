@@ -207,13 +207,28 @@ impl State {
         if self.xwm.is_none() {
             return;
         }
-        let windows: Vec<_> = self
-            .scene_windows(None)
-            .rev()
-            .filter_map(|window| window.x11().cloned())
-            .collect();
+        let active_space = self.spaces.active();
+        let mut visible = Vec::new();
+        let mut hidden = Vec::new();
+        for window in self.scene_windows(None) {
+            let Some(x11) = window.x11() else {
+                continue;
+            };
+            let is_visible = window.space == active_space
+                && !window.is_minimized()
+                && !self.window_scratchpad_hidden(window);
+            if is_visible {
+                visible.push(x11.clone());
+            } else {
+                hidden.push(x11.clone());
+            }
+        }
+        visible.extend(hidden);
+        // Smithay's `update_stacking_order_downwards` uses `StackMode::BELOW`
+        // (`last_pos < pos`), so it expects top-to-bottom order (its docstring
+        // is inverted relative to `StackingDirection::Downwards`).
         if let Some(xwm) = self.xwm.as_mut() {
-            let result = xwm.update_stacking_order_downwards(windows.iter());
+            let result = xwm.update_stacking_order_downwards(visible.iter());
             self.xwm_result(result);
         }
     }
@@ -300,7 +315,9 @@ impl State {
                 self.dialog_focus_dirty = true;
                 self.windows.get_mut(&id.surface).unwrap().parent = parent;
                 self.inherit_parent_pin(&id);
-                self.raise_window_branch(&id.surface);
+                if !self.raise_window_branch(&id.surface) {
+                    self.sync_x11_stacking();
+                }
                 self.refresh_minimized_branch(&id.surface);
                 self.refresh_managed_toplevel(&id.surface);
             }

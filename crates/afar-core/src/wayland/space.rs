@@ -1024,6 +1024,7 @@ impl State {
 
         self.focus_keyboard_target(next_focus);
         self.refresh_window_suspensions();
+        self.sync_x11_stacking();
         self.refresh_pointer(InputTime::now());
         if self.touch_drag_slot().is_some() {
             self.refresh_drag();
@@ -1105,6 +1106,7 @@ impl State {
         }
 
         self.refresh_window_suspensions();
+        self.sync_x11_stacking();
         self.refresh_pointer(InputTime::now());
         self.release_agent_takeover_for_hidden_host();
         self.output_update = true;

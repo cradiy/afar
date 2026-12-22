@@ -144,6 +144,8 @@ impl State {
         }
         if self.has_stacking_priority() {
             self.refresh_stacking_order();
+        } else {
+            self.sync_x11_stacking();
         }
         if self
             .focused_window()
