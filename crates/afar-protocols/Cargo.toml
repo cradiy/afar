@@ -10,6 +10,7 @@ client = ["dep:wayland-client", "wayland-protocols/client"]
 server = ["dep:wayland-server", "wayland-protocols/server"]
 
 [dependencies]
+bitflags.workspace = true
 wayland-backend.workspace = true
 wayland-scanner.workspace = true
 wayland-client = { workspace = true, optional = true }

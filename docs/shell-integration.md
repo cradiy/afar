@@ -182,16 +182,51 @@ The client remains responsible for effects between elements drawn inside a
 single surface.
 
 Afar samples only scene content below the requesting surface, clips the blur to
-the committed region and surface bounds, and honors compositor rounding, motion and surface
-opacity. Background damage also refreshes the filter's sampling margin. GLES
-uses a cached half-resolution separable filter without CPU readback or waits in
-the effect path; idle effects do not schedule frames. Native window opening and
-closing compose the surface tree and its effects before applying group opacity.
-Normal desktop blur and closing pictures are excluded from the session-lock scene.
+the committed region and surface bounds, infers independent rounded-rectangle
+SDF masks for multi-pill rounded strip regions (such as multi-pill top bars),
+and honors compositor rounding, motion and surface opacity. Background damage
+also refreshes the filter's sampling margin. GLES uses a cached multi-level
+Dual-Kawase pyramid (`1/2 -> 1/4 -> 1/2`, with an automatic `1/8` level for
+large blur radii) without CPU readback or waits in the effect path; idle effects
+do not schedule frames. Native window opening and closing compose the surface
+tree and its effects before applying group opacity. Normal desktop blur and
+closing pictures are excluded from the session-lock scene.
 
 Shell code owns its translucent color, material regions and visibility. It must
-not capture the desktop to simulate this effect. No Afar-specific command,
-configuration key or effect protocol is needed for this integration.
+not capture the desktop to simulate this effect.
+
+### Composable optical backdrops (`afar_backdrop_v1`)
+
+For shells and clients that need customizable cross-window optical materials
+beyond `ext-background-effect-v1` (such as Apple-style Liquid Glass edge
+refraction, chromatic dispersion, sharp-edge/frosted-center blending, per-corner
+or superellipse radii, backdrop color grading/tinting, directional rim sheen and
+caustics, or micro-grain), Afar also publishes the MIT-licensed
+`afar_backdrop_manager_v1` (v1) protocol:
+
+1. Bind `afar_backdrop_manager_v1` and observe `capabilities` bitflags (`blur`,
+   `refraction`, `dispersion`, `color_adjust`, `specular`, `per_corner_radius`,
+   `noise`). Capabilities track the same GLES readiness and suspension lifecycle
+   as `ext_background_effect_manager_v1` (empty on Pixman or suspended GPU).
+2. Create a per-surface controller with `get_backdrop(surface)` and one or more
+   reusable descriptors with `create_region()`.
+3. Configure geometry (`set_rect`, optional `set_corner_radius`,
+   `set_corner_exponent`) and only the optical setters needed (`set_blur`,
+   `set_refraction`, `set_dispersion`, `set_color_adjust`, `set_tint`,
+   `set_specular`, `set_noise`); unset parameters remain neutral.
+4. Call `add_region(region)` (up to 32 per surface; snapshots by value so the
+   same `afar_backdrop_region_v1` can be mutated and reused across multiple
+   pills) and commit the `wl_surface`. Each commit cycle with `clear` or
+   `add_region` atomically replaces the committed region list; ordinary repaint
+   commits preserve it.
+
+When a surface commits a non-empty `afar_backdrop_v1` region list, it takes
+precedence over `ext-background-effect-v1` on that surface without double
+capturing; clearing or destroying it falls back to any committed
+`ext-background-effect-v1` blur region. On GLES, lenses that require sharp rim
+refraction (`edge_frost < 1.0`, `frost < 1.0`, or `blur_radius = 0`) retain a
+1:1 sharp capture alongside the Dual-Kawase blur pyramid and blend both textures
+in a single composite pass; pure blur surfaces do not allocate the 1:1 texture.
 
 ## Notification ownership
 

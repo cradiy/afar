@@ -6,7 +6,7 @@ use smithay::{
         gles::{GlesError, GlesRenderer},
         utils::{CommitCounter, DamageSet},
     },
-    utils::{Buffer, Physical, Point, Rectangle, Scale, Size, Transform, user_data::UserDataMap},
+    utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, Transform, user_data::UserDataMap},
     wayland::{
         background_effect::{
             BackgroundEffectState, BackgroundEffectSurfaceCachedState, Capability,
@@ -20,6 +20,17 @@ use super::appearance::{AppearanceRenderer, Shape};
 use super::{State, WaylandServer};
 
 pub(super) mod gles;
+pub(super) mod protocol;
+
+pub(in crate::wayland) use protocol::AfarBackdropSurfaceCachedState;
+
+/// Default logical blur radius for standard `ext-background-effect-v1` surfaces
+/// and compositor-owned `OverlayBlur` chrome.
+pub(super) const DEFAULT_BLUR_RADIUS: f32 = 9.0;
+
+/// Maximum logical capture margin (logical pixels) bounded compositor-side so
+/// untrusted client parameters cannot force oversized offscreen captures.
+const MAX_LOGICAL_MARGIN: f64 = 64.0;
 
 pub(super) fn texture_capacity(size: Size<i32, Buffer>) -> Size<i32, Buffer> {
     (
@@ -39,8 +50,134 @@ pub(super) fn texture_limit(size: Size<i32, Buffer>) -> Size<i32, Buffer> {
         .into()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BevelProfile {
+    Smooth,
+    Spherical,
+    Dome,
+}
+
+impl BevelProfile {
+    pub(super) fn shader_id(self) -> f32 {
+        match self {
+            Self::Smooth => 0.0,
+            Self::Spherical => 1.0,
+            Self::Dome => 2.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct BackdropMaterial {
+    pub corner_radii: [f32; 4],
+    pub corner_exponent: f32,
+    pub blur_radius: f32,
+    pub frost: f32,
+    pub edge_frost: f32,
+    pub bevel_width: f32,
+    pub refraction: f32,
+    pub bevel_profile: BevelProfile,
+    pub bevel_power: f32,
+    pub dispersion: f32,
+    pub saturation: f32,
+    pub brightness: f32,
+    pub contrast: f32,
+    pub tint: [f32; 4],
+    pub top_sheen: f32,
+    pub bottom_caustic: f32,
+    pub rim_width: f32,
+    pub light_angle_deg: f32,
+    pub noise: f32,
+}
+
+impl BackdropMaterial {
+    /// Neutral defaults for a newly created `afar_backdrop_region_v1`.
+    pub(super) fn neutral() -> Self {
+        Self {
+            corner_radii: [0.0; 4],
+            corner_exponent: 2.0,
+            blur_radius: 0.0,
+            frost: 1.0,
+            edge_frost: 0.0,
+            bevel_width: 0.0,
+            refraction: 0.0,
+            bevel_profile: BevelProfile::Spherical,
+            bevel_power: 1.0,
+            dispersion: 0.0,
+            saturation: 1.0,
+            brightness: 0.0,
+            contrast: 1.0,
+            tint: [0.0; 4],
+            top_sheen: 0.0,
+            bottom_caustic: 0.0,
+            rim_width: 2.0,
+            light_angle_deg: 270.0,
+            noise: 0.0,
+        }
+    }
+
+    /// Standard creamy frosted blur (used by `ext-background-effect-v1` and `OverlayBlur`).
+    pub(super) fn simple_blur(radius: f32, blur_radius: f32) -> Self {
+        Self {
+            corner_radii: [radius; 4],
+            blur_radius,
+            frost: 1.0,
+            edge_frost: 1.0,
+            ..Self::neutral()
+        }
+    }
+
+    pub(super) fn uniform_radius(&self) -> Option<f32> {
+        let r = self.corner_radii[0];
+        if self.corner_radii.iter().all(|v| (*v - r).abs() < 1e-4) {
+            Some(r)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn needs_blur(&self) -> bool {
+        self.blur_radius > 1e-3 && (self.frost > 1e-3 || self.edge_frost > 1e-3)
+    }
+
+    pub(super) fn needs_sharp(&self) -> bool {
+        !self.needs_blur()
+            || self.frost < 0.999
+            || (self.bevel_width > 1e-3 && self.edge_frost < 0.999)
+    }
+
+    /// True when the fast single-texture `composite.frag` shader produces the exact output.
+    pub(super) fn is_simple_blur(&self) -> bool {
+        self.uniform_radius().is_some()
+            && (self.corner_exponent - 2.0).abs() < 1e-4
+            && self.needs_blur()
+            && !self.needs_sharp()
+            && self.refraction.abs() < 1e-4
+            && self.dispersion < 1e-4
+            && (self.saturation - 1.0).abs() < 1e-4
+            && self.brightness.abs() < 1e-4
+            && (self.contrast - 1.0).abs() < 1e-4
+            && self.tint[3] < 1e-4
+            && self.top_sheen < 1e-4
+            && self.bottom_caustic < 1e-4
+            && self.noise < 1e-4
+    }
+
+    pub(super) fn logical_margin(&self) -> f64 {
+        let blur = if self.needs_blur() {
+            f64::from(self.blur_radius)
+        } else {
+            0.0
+        };
+        let refraction = f64::from(self.refraction.abs());
+        let dispersion = f64::from(self.dispersion);
+        (blur + refraction + dispersion).min(MAX_LOGICAL_MARGIN)
+    }
+}
+
 pub(super) struct Background {
     protocol: BackgroundEffectState,
+    afar_protocol: protocol::AfarBackdropState,
     available: bool,
 }
 
@@ -48,6 +185,7 @@ impl Background {
     pub(super) fn new(display: &smithay::reexports::wayland_server::DisplayHandle) -> Self {
         Self {
             protocol: BackgroundEffectState::new::<State>(display),
+            afar_protocol: protocol::AfarBackdropState::new(display),
             available: false,
         }
     }
@@ -57,16 +195,16 @@ impl Background {
 }
 
 impl WaylandServer {
-    /// Publishes the implemented protocol with empty capabilities before shell
-    /// startup. Clients can bind once and observe renderer readiness afterward.
+    /// Publishes the implemented backdrop protocols with empty capabilities before
+    /// shell startup. Clients can bind once and observe renderer readiness afterward.
     pub fn initialize_background_effects(&mut self) {
         if self.state.background.is_none() {
             self.state.background = Some(Background::new(&self.display.handle()));
         }
     }
 
-    /// Enables the Blur capability only after compiling the GPU path and
-    /// verifying its required blit and fence capabilities.
+    /// Enables backdrop blur and optical liquid glass capabilities only after
+    /// compiling the GPU shaders and verifying required blit and fence support.
     pub fn enable_background_blur(
         &mut self,
         renderer: &mut GlesRenderer,
@@ -80,19 +218,25 @@ impl WaylandServer {
         if !background.available {
             background.available = true;
             background.protocol.send_capabilities(Capability::Blur);
+            background
+                .afar_protocol
+                .send_capabilities(protocol::full_capabilities());
             self.state.output_update = true;
         }
         Ok(true)
     }
 
-    /// Withdraws blur while the graphics backend is unavailable. Existing
-    /// surface requests stay committed and resume after capability restoration.
+    /// Withdraws backdrop capabilities while the graphics backend is unavailable.
+    /// Existing surface requests stay committed and resume after capability restoration.
     pub fn suspend_background_blur(&mut self) {
         if let Some(background) = &mut self.state.background
             && background.available
         {
             background.available = false;
             background.protocol.send_capabilities(Capability::empty());
+            background
+                .afar_protocol
+                .send_capabilities(afar_protocols::afar_backdrop::server::afar_backdrop_manager_v1::Capability::empty());
             self.state.output_update = true;
         }
     }
@@ -109,12 +253,23 @@ impl ExtBackgroundEffectHandler for State {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct Placement {
-    bounds: Rectangle<i32, Physical>,
-    regions: Vec<Rectangle<i32, Physical>>,
-    shape: Option<Shape>,
-    opacity: f32,
-    scale: Scale<f64>,
+pub(super) struct BackdropItem {
+    pub regions: Vec<Rectangle<i32, Physical>>,
+    pub rect: Option<Rectangle<f64, Physical>>,
+    pub scale: Scale<f64>,
+    pub material: BackdropMaterial,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Placement {
+    pub bounds: Rectangle<i32, Physical>,
+    pub items: Vec<BackdropItem>,
+    pub clip_shape: Option<Shape>,
+    pub opacity: f32,
+    pub scale: Scale<f64>,
+    pub max_blur_radius: f32,
+    pub needs_sharp: bool,
+    pub needs_blur: bool,
 }
 
 #[derive(Default)]
@@ -149,7 +304,9 @@ impl OverlayBlur {
         if area.is_empty() {
             return None;
         }
-        let margin = (8. * shape.scale.x.max(shape.scale.y)).ceil() as i32 + 2;
+        let material = BackdropMaterial::simple_blur(shape.radius as f32, DEFAULT_BLUR_RADIUS);
+        let margin = (material.logical_margin() * shape.scale.x.max(shape.scale.y)).ceil() as i32
+            + 4;
         let bounds = Rectangle::new(
             (area.loc.x - margin, area.loc.y - margin).into(),
             (area.size.w + margin * 2, area.size.h + margin * 2).into(),
@@ -157,10 +314,18 @@ impl OverlayBlur {
         .intersection(output)?;
         let placement = Placement {
             bounds,
-            regions: vec![area],
-            shape: (shape.radius > 0.).then_some(shape),
+            items: vec![BackdropItem {
+                regions: vec![area],
+                rect: (shape.radius > 0.).then_some(shape.rect),
+                scale: shape.scale,
+                material,
+            }],
+            clip_shape: None,
             opacity,
             scale: shape.scale,
+            max_blur_radius: DEFAULT_BLUR_RADIUS,
+            needs_sharp: false,
+            needs_blur: true,
         };
         let mut cached = self.cached.borrow_mut();
         let commit = match cached.as_mut() {
@@ -188,11 +353,11 @@ impl OverlayBlur {
 }
 
 /// A background framebuffer effect. Its geometry includes the filter's sampling
-/// margin; only the committed, clipped region is composited back to the output.
+/// margin; only the committed, clipped regions are composited back to the output.
 pub struct BlurElement<R: AppearanceRenderer> {
     id: Id,
     commit: CommitCounter,
-    placement: Placement,
+    pub(super) placement: Placement,
     kind: Kind,
     pub(crate) programs: R::BlurPrograms,
 }
@@ -218,11 +383,17 @@ impl<R: AppearanceRenderer> BlurElement<R> {
     pub(super) fn translated(&self, offset: Point<i32, Physical>) -> Self {
         let mut placement = self.placement.clone();
         placement.bounds.loc -= offset;
-        for region in &mut placement.regions {
-            region.loc -= offset;
+        let offset_f = offset.to_f64();
+        for item in &mut placement.items {
+            for region in &mut item.regions {
+                region.loc -= offset;
+            }
+            if let Some(rect) = &mut item.rect {
+                rect.loc -= offset_f;
+            }
         }
-        if let Some(shape) = &mut placement.shape {
-            shape.rect.loc -= offset.to_f64();
+        if let Some(clip) = &mut placement.clip_shape {
+            clip.rect.loc -= offset_f;
         }
         Self {
             id: self.id.clone(),
@@ -235,9 +406,25 @@ impl<R: AppearanceRenderer> BlurElement<R> {
 
     pub(super) fn scratch_texels(&self) -> u64 {
         let size = self.placement.bounds.size;
-        let size = texture_limit(((size.w + 1) / 2, (size.h + 1) / 2).into());
-        3 * size.w as u64 * size.h as u64
+        let mut texels = 0u64;
+        if self.placement.needs_sharp {
+            let full = texture_limit((size.w, size.h).into());
+            texels += full.w as u64 * full.h as u64;
+        }
+        if self.placement.needs_blur {
+            let half = texture_limit(((size.w + 1) / 2, (size.h + 1) / 2).into());
+            let quarter = texture_limit(((half.w + 1) / 2, (half.h + 1) / 2).into());
+            texels += 2 * half.w as u64 * half.h as u64 + quarter.w as u64 * quarter.h as u64;
+            let phys_blur = f64::from(self.placement.max_blur_radius)
+                * self.placement.scale.x.max(self.placement.scale.y);
+            if phys_blur > 22.0 && size.w >= 16 && size.h >= 16 {
+                let eighth = texture_limit(((quarter.w + 1) / 2, (quarter.h + 1) / 2).into());
+                texels += eighth.w as u64 * eighth.h as u64;
+            }
+        }
+        texels
     }
+
     pub(super) fn new(
         states: &SurfaceData,
         programs: R::BlurPrograms,
@@ -247,65 +434,149 @@ impl<R: AppearanceRenderer> BlurElement<R> {
             surface,
             output,
             scale,
-            mut shape,
+            shape,
             opacity,
             kind,
         } = geometry;
-        let region = states
-            .cached_state
-            .get::<BackgroundEffectSurfaceCachedState>()
-            .current()
-            .blur_region
-            .clone()?;
         if opacity == 0. {
             return None;
         }
         let local = Rectangle::from_size(surface.size.to_logical(scale));
-        let (regions, area) = if shape.is_none()
-            && let Some((logical_rect, radius)) = infer_rounded_strip_shape(&region.rects, local)
-        {
-            let physical_rect = Rectangle::new(
-                surface.loc + logical_rect.loc.to_physical(scale),
-                logical_rect.size.to_physical(scale),
-            );
-            let area = physical_rect
-                .to_i32_round()
-                .intersection(surface.to_i32_round())
-                .and_then(|rect| rect.intersection(output))?;
-            shape = Some(Shape {
-                rect: physical_rect,
-                scale,
-                radius,
-            });
-            (vec![area], area)
-        } else {
-            let mut regions = Vec::new();
-            for (kind, rect) in region.rects {
-                // Clip before conversion so a client's coordinates cannot overflow
-                // output-physical arithmetic. wl_region operations are ordered.
-                let Some(rect) = rect.to_f64().intersection(local) else {
+        let surface_i32 = surface.to_i32_round();
+
+        // Precedence: non-empty committed afar_backdrop_v1 overrides ext-background-effect-v1.
+        let afar_regions = states
+            .cached_state
+            .get::<AfarBackdropSurfaceCachedState>()
+            .current()
+            .regions
+            .clone();
+
+        let (items, area, clip_shape) = if !afar_regions.is_empty() {
+            let mut items = Vec::with_capacity(afar_regions.len());
+            for spec in afar_regions {
+                let Some(clipped_logical) = spec.rect.intersection(local) else {
                     continue;
                 };
-                let rect = Rectangle::new(
-                    surface.loc + rect.loc.to_physical(scale),
-                    rect.size.to_physical(scale),
+                let area = Rectangle::new(
+                    surface.loc + clipped_logical.loc.to_physical(scale),
+                    clipped_logical.size.to_physical(scale),
                 )
                 .to_i32_round();
-                let Some(rect) = rect
-                    .intersection(surface.to_i32_round())
+                let Some(area) = area
+                    .intersection(surface_i32)
                     .and_then(|rect| rect.intersection(output))
                 else {
                     continue;
                 };
-                regions = Rectangle::subtract_rects_many_in_place(regions, [rect]);
-                if matches!(kind, RectangleKind::Add) {
-                    regions.push(rect);
+                if area.is_empty() {
+                    continue;
                 }
+                let physical_rect = Rectangle::new(
+                    surface.loc + spec.rect.loc.to_physical(scale),
+                    spec.rect.size.to_physical(scale),
+                );
+                items.push(BackdropItem {
+                    regions: vec![area],
+                    rect: Some(physical_rect),
+                    scale,
+                    material: spec.material,
+                });
             }
-            let area = regions.iter().copied().reduce(|a, b| a.merge(b))?;
-            (regions, area)
+            let area = items
+                .iter()
+                .flat_map(|item| item.regions.iter().copied())
+                .reduce(|a, b| a.merge(b))?;
+            (items, area, shape)
+        } else {
+            let region = states
+                .cached_state
+                .get::<BackgroundEffectSurfaceCachedState>()
+                .current()
+                .blur_region
+                .clone()?;
+            if shape.is_none()
+                && let Some(inferred) = infer_rounded_strip_shapes(&region.rects, local)
+            {
+                let mut items = Vec::with_capacity(inferred.len());
+                for (logical_rect, radius) in inferred {
+                    let physical_rect = Rectangle::new(
+                        surface.loc + logical_rect.loc.to_physical(scale),
+                        logical_rect.size.to_physical(scale),
+                    );
+                    let Some(area) = physical_rect
+                        .to_i32_round()
+                        .intersection(surface_i32)
+                        .and_then(|rect| rect.intersection(output))
+                    else {
+                        continue;
+                    };
+                    if area.is_empty() {
+                        continue;
+                    }
+                    items.push(BackdropItem {
+                        regions: vec![area],
+                        rect: (radius > 0.).then_some(physical_rect),
+                        scale,
+                        material: BackdropMaterial::simple_blur(radius as f32, DEFAULT_BLUR_RADIUS),
+                    });
+                }
+                let area = items
+                    .iter()
+                    .flat_map(|item| item.regions.iter().copied())
+                    .reduce(|a, b| a.merge(b))?;
+                (items, area, None)
+            } else {
+                let mut regions = Vec::new();
+                for (kind, rect) in region.rects {
+                    // Clip before conversion so a client's coordinates cannot overflow
+                    // output-physical arithmetic. wl_region operations are ordered.
+                    let Some(rect) = rect.to_f64().intersection(local) else {
+                        continue;
+                    };
+                    let rect = Rectangle::new(
+                        surface.loc + rect.loc.to_physical(scale),
+                        rect.size.to_physical(scale),
+                    )
+                    .to_i32_round();
+                    let Some(rect) = rect
+                        .intersection(surface_i32)
+                        .and_then(|rect| rect.intersection(output))
+                    else {
+                        continue;
+                    };
+                    regions = Rectangle::subtract_rects_many_in_place(regions, [rect]);
+                    if matches!(kind, RectangleKind::Add) {
+                        regions.push(rect);
+                    }
+                }
+                let area = regions.iter().copied().reduce(|a, b| a.merge(b))?;
+                let (rect, radius) = match shape {
+                    Some(shape) => (Some(shape.rect), shape.radius as f32),
+                    None => (None, 0.0),
+                };
+                let item = BackdropItem {
+                    regions,
+                    rect,
+                    scale,
+                    material: BackdropMaterial::simple_blur(radius, DEFAULT_BLUR_RADIUS),
+                };
+                (vec![item], area, None)
+            }
         };
-        let margin = (8. * scale.x.max(scale.y)).ceil() as i32 + 2;
+
+        let max_logical_margin = items
+            .iter()
+            .map(|item| item.material.logical_margin())
+            .fold(0.0_f64, f64::max);
+        let max_blur_radius = items
+            .iter()
+            .filter(|item| item.material.needs_blur())
+            .map(|item| item.material.blur_radius)
+            .fold(0.0_f32, f32::max);
+        let needs_sharp = items.iter().any(|item| item.material.needs_sharp());
+        let needs_blur = items.iter().any(|item| item.material.needs_blur());
+        let margin = (max_logical_margin * scale.x.max(scale.y)).ceil() as i32 + 4;
         let bounds = Rectangle::new(
             (area.loc.x - margin, area.loc.y - margin).into(),
             (area.size.w + margin * 2, area.size.h + margin * 2).into(),
@@ -313,10 +584,13 @@ impl<R: AppearanceRenderer> BlurElement<R> {
         .intersection(output)?;
         let placement = Placement {
             bounds,
-            regions,
-            shape,
+            items,
+            clip_shape,
             opacity,
             scale,
+            max_blur_radius,
+            needs_sharp,
+            needs_blur,
         };
         let mut identity = states
             .data_map
@@ -407,18 +681,82 @@ impl<R: AppearanceRenderer> RenderElement<R> for BlurElement<R> {
     }
 }
 
-fn infer_rounded_strip_shape(
-    rects: &[(RectangleKind, Rectangle<i32, smithay::utils::Logical>)],
-    local: Rectangle<f64, smithay::utils::Logical>,
-) -> Option<(Rectangle<f64, smithay::utils::Logical>, f64)> {
-    let k = rects.len();
-    if k < 3 || k.is_multiple_of(2) {
+fn rects_touch_or_overlap(a: Rectangle<i32, Logical>, b: Rectangle<i32, Logical>) -> Option<bool> {
+    let a_right = a.loc.x.checked_add(a.size.w)?;
+    let b_right = b.loc.x.checked_add(b.size.w)?;
+    let a_bottom = a.loc.y.checked_add(a.size.h)?;
+    let b_bottom = b.loc.y.checked_add(b.size.h)?;
+    // Strips within a rounded pill overlap horizontally and touch vertically.
+    let x_overlap = a.loc.x < b_right && b.loc.x < a_right;
+    let y_touch = a.loc.y <= b_bottom && b.loc.y <= a_bottom;
+    let y_overlap = a.loc.y < b_bottom && b.loc.y < a_bottom;
+    let x_touch = a.loc.x <= b_right && b.loc.x <= a_right;
+    Some((x_overlap && y_touch) || (y_overlap && x_touch))
+}
+
+fn infer_rounded_strip_shapes(
+    rects: &[(RectangleKind, Rectangle<i32, Logical>)],
+    local: Rectangle<f64, Logical>,
+) -> Option<Vec<(Rectangle<f64, Logical>, f64)>> {
+    if rects.is_empty() || rects.len() > 2048 {
         return None;
     }
     if rects
         .iter()
         .any(|(kind, r)| !matches!(kind, RectangleKind::Add) || r.size.w <= 0 || r.size.h <= 0)
     {
+        return None;
+    }
+    let mut visited = vec![false; rects.len()];
+    let mut queue = Vec::new();
+    let mut shapes = Vec::new();
+    for start in 0..rects.len() {
+        if visited[start] {
+            continue;
+        }
+        if shapes.len() >= 64 {
+            return None;
+        }
+        visited[start] = true;
+        queue.clear();
+        queue.push(start);
+        let mut group = Vec::new();
+        while let Some(idx) = queue.pop() {
+            let current = rects[idx].1;
+            group.push(rects[idx]);
+            for other in 0..rects.len() {
+                if !visited[other] && rects_touch_or_overlap(current, rects[other].1)? {
+                    visited[other] = true;
+                    queue.push(other);
+                }
+            }
+        }
+        group.sort_by_key(|(_, r)| (r.loc.y, r.loc.x));
+        if let Some(shape) = infer_single_rounded_strip_shape(&group, local) {
+            shapes.push(shape);
+        } else if group.len() == 1 {
+            let r = group[0].1;
+            let logical = Rectangle::new(
+                (f64::from(r.loc.x), f64::from(r.loc.y)).into(),
+                (f64::from(r.size.w), f64::from(r.size.h)).into(),
+            );
+            if !local.contains_rect(logical) {
+                return None;
+            }
+            shapes.push((logical, 0.0));
+        } else {
+            return None;
+        }
+    }
+    shapes.iter().any(|(_, radius)| *radius > 0.0).then_some(shapes)
+}
+
+fn infer_single_rounded_strip_shape(
+    rects: &[(RectangleKind, Rectangle<i32, Logical>)],
+    local: Rectangle<f64, Logical>,
+) -> Option<(Rectangle<f64, Logical>, f64)> {
+    let k = rects.len();
+    if k < 3 || k.is_multiple_of(2) {
         return None;
     }
     for pair in rects.windows(2) {
@@ -455,25 +793,47 @@ fn infer_rounded_strip_shape(
         }
     }
     let corner_h: i32 = rects[..mid].iter().map(|(_, r)| r.size.h).sum();
-    let radius = f64::from(corner_h);
-    if radius < 2. || corner_h * 2 > full_h || corner_h * 2 > full_w {
-        return None;
-    }
-    for (_, strip) in &rects[..mid] {
-        let y0 = f64::from(strip.loc.y - min_y);
-        let y1 = y0 + f64::from(strip.size.h);
-        let nearest = (y0 + y1) * 0.5 - 0.5;
-        let dy = (radius - nearest - 0.5).max(0.);
-        let expected = (radius - (radius * radius - dy * dy).max(0.).sqrt()).ceil();
-        let actual = f64::from(strip.loc.x - min_x);
-        if (actual - expected).abs() > 1.5 {
-            return None;
+    let matches_circle = |radius: f64, inset_shift: f64| -> bool {
+        if radius < 2. || radius * 2. > f64::from(full_h) + 0.5 {
+            return false;
         }
-    }
-    let logical = Rectangle::new(
-        (f64::from(min_x), f64::from(min_y)).into(),
-        (f64::from(full_w), f64::from(full_h)).into(),
-    );
+        let eff_w = f64::from(full_w) + inset_shift * 2.;
+        if radius * 2. > eff_w + 0.5 {
+            return false;
+        }
+        rects[..mid].iter().all(|(_, strip)| {
+            let y0 = f64::from(strip.loc.y - min_y);
+            let y1 = y0 + f64::from(strip.size.h);
+            let nearest = (y0 + y1) * 0.5 - 0.5;
+            let dy = (radius - nearest - 0.5).max(0.);
+            let expected = (radius - (radius * radius - dy * dy).max(0.).sqrt()).ceil()
+                - inset_shift;
+            let actual = f64::from(strip.loc.x - min_x);
+            (actual - expected).abs() <= 1.5
+        })
+    };
+
+    // Standard rounded rect (middle strip has inset 0) or full capsule pill
+    // (radius == height / 2, where ceil-quantized inset == 1 merges into the middle strip).
+    let (logical, radius) = if matches_circle(f64::from(corner_h), 0.) {
+        (
+            Rectangle::new(
+                (f64::from(min_x), f64::from(min_y)).into(),
+                (f64::from(full_w), f64::from(full_h)).into(),
+            ),
+            f64::from(corner_h),
+        )
+    } else if matches_circle(f64::from(full_h) * 0.5, 1.) {
+        (
+            Rectangle::new(
+                (f64::from(min_x - 1), f64::from(min_y)).into(),
+                (f64::from(full_w + 2), f64::from(full_h)).into(),
+            ),
+            f64::from(full_h) * 0.5,
+        )
+    } else {
+        return None;
+    };
     local.contains_rect(logical).then_some((logical, radius))
 }
 
@@ -519,9 +879,11 @@ mod tests {
     fn rounded_strip_stack_synthesizes_exact_sdf_shape_while_preserving_arbitrary_regions() {
         let local = Rectangle::from_size((400., 96.).into());
         let dock = rounded_strips((80, 20), (240, 58), 20.);
-        let (rect, radius) = infer_rounded_strip_shape(&dock, local).expect("dock rounded pill");
-        assert_eq!(rect, Rectangle::new((80., 20.).into(), (240., 58.).into()));
-        assert_eq!(radius, 20.);
+        let shapes = infer_rounded_strip_shapes(&dock, local).expect("dock rounded pill");
+        assert_eq!(
+            shapes,
+            vec![(Rectangle::new((80., 20.).into(), (240., 58.).into()), 20.)]
+        );
 
         // Subtracted regions and non-circular stepped polygons must keep exact client strips.
         let mut with_hole = dock;
@@ -529,7 +891,7 @@ mod tests {
             RectangleKind::Subtract,
             Rectangle::new((100, 30).into(), (20, 10).into()),
         ));
-        assert!(infer_rounded_strip_shape(&with_hole, local).is_none());
+        assert!(infer_rounded_strip_shapes(&with_hole, local).is_none());
 
         let plus_shape = vec![
             (
@@ -545,6 +907,36 @@ mod tests {
                 Rectangle::new((20, 32).into(), (20, 12).into()),
             ),
         ];
-        assert!(infer_rounded_strip_shape(&plus_shape, local).is_none());
+        assert!(infer_rounded_strip_shapes(&plus_shape, local).is_none());
+    }
+
+    #[test]
+    fn multi_pill_top_bar_infers_independent_rounded_shapes() {
+        let local = Rectangle::from_size((1920., 44.).into());
+        let mut bar = rounded_strips((12, 6), (260, 32), 14.);
+        bar.extend(rounded_strips((820, 6), (280, 32), 16.));
+        bar.extend(rounded_strips((1620, 6), (288, 32), 14.));
+        let shapes = infer_rounded_strip_shapes(&bar, local).expect("three top-bar pills");
+        assert_eq!(
+            shapes,
+            vec![
+                (Rectangle::new((12., 6.).into(), (260., 32.).into()), 14.),
+                (Rectangle::new((820., 6.).into(), (280., 32.).into()), 16.),
+                (Rectangle::new((1620., 6.).into(), (288., 32.).into()), 14.),
+            ]
+        );
+
+        // Pure axis-aligned rectangles should not trigger rounded-strip synthesis.
+        let plain = vec![
+            (
+                RectangleKind::Add,
+                Rectangle::new((10, 6).into(), (200, 32).into()),
+            ),
+            (
+                RectangleKind::Add,
+                Rectangle::new((400, 6).into(), (200, 32).into()),
+            ),
+        ];
+        assert!(infer_rounded_strip_shapes(&plain, local).is_none());
     }
 }

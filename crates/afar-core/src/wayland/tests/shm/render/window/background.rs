@@ -19,6 +19,7 @@ struct Globals {
 }
 type Registry = Arc<Mutex<Globals>>;
 
+mod liquid_glass;
 mod multi_output;
 mod subsurface;
 

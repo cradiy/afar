@@ -113,6 +113,7 @@ dependencies = [
 name = "afar-protocols"
 version = "0.1.0"
 dependencies = [
+ "bitflags",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
@@ -2175,7 +2176,7 @@ checksum = "d0d5d4b1981b8bbbb7aed204cae5726d683d5d6ac7e74ec54122ea28f315e7c8"
 [[package]]
 name = "smithay"
 version = "0.7.0"
-source = "git+https://github.com/cradiy/smithay.git?rev=445ddd56bfbaf7b808665f0524680fd0affd976a#445ddd56bfbaf7b808665f0524680fd0affd976a"
+source = "git+https://github.com/cradiy/smithay.git?rev=39b069950936c8410dba661ae5b53dd58a5945c6#39b069950936c8410dba661ae5b53dd58a5945c6"
 dependencies = [
  "appendlist",
  "bitflags",

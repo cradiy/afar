@@ -1,0 +1,287 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="afar_backdrop_v1">
+  <copyright><![CDATA[
+    SPDX-License-Identifier: MIT
+  ]]></copyright>
+
+  <interface name="afar_backdrop_manager_v1" version="1">
+    <description summary="composable cross-window optical backdrop effects">
+      This global allows clients to attach one or more customizable optical
+      backdrop regions (frosted blur, refractive liquid glass, chromatic
+      dispersion, color adjustment, tinting, directional rim highlights, and
+      micro-grain) behind a wl_surface.
+
+      Clients should inspect the capabilities event before enabling optical
+      styling and gracefully fall back when capabilities are withdrawn (for
+      example, when the compositor uses a software renderer or suspends GPU
+      effects).
+    </description>
+
+    <enum name="capability" bitfield="true">
+      <description summary="optical backdrop capabilities supported by the compositor"/>
+      <entry name="blur" value="1" summary="hardware-accelerated backdrop blur"/>
+      <entry name="refraction" value="2" summary="curved-bevel optical refraction and sharp/frosted blending"/>
+      <entry name="dispersion" value="4" summary="symmetric RGB chromatic dispersion along refraction gradients"/>
+      <entry name="color_adjust" value="8" summary="transmitted saturation, brightness, contrast, and tinting"/>
+      <entry name="specular" value="16" summary="directional rim sheen and opposite-edge caustic highlights"/>
+      <entry name="per_corner_radius" value="32" summary="independent per-corner radii and continuous superellipse corners"/>
+      <entry name="noise" value="64" summary="subtle frosted-glass micro-grain"/>
+    </enum>
+
+    <enum name="error">
+      <entry name="backdrop_exists" value="0" summary="the surface already has an active backdrop object"/>
+    </enum>
+
+    <event name="capabilities">
+      <description summary="advertise supported backdrop capabilities">
+        Sent immediately after binding this global and whenever the compositor's
+        available backdrop capabilities change. An empty bitmask (0) indicates
+        that backdrop effects are currently unavailable.
+      </description>
+      <arg name="flags" type="uint" enum="capability"/>
+    </event>
+
+    <request name="get_backdrop">
+      <description summary="create a backdrop controller for a surface">
+        Creates an afar_backdrop_surface_v1 associated with the given
+        wl_surface. There can be at most one live afar_backdrop_surface_v1 per
+        wl_surface; requesting a second raises backdrop_exists. May be created
+        before the surface's initial commit.
+      </description>
+      <arg name="id" type="new_id" interface="afar_backdrop_surface_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+
+    <request name="create_region">
+      <description summary="create a reusable backdrop region descriptor">
+        Creates an afar_backdrop_region_v1 initialized to neutral defaults.
+        Configure geometry and desired optical parameters on the region, then
+        attach a snapshot of it to one or more surfaces via
+        afar_backdrop_surface_v1.add_region.
+      </description>
+      <arg name="id" type="new_id" interface="afar_backdrop_region_v1"/>
+    </request>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the manager proxy">
+        Existing afar_backdrop_surface_v1 and afar_backdrop_region_v1 objects
+        remain valid.
+      </description>
+    </request>
+  </interface>
+
+  <interface name="afar_backdrop_region_v1" version="1">
+    <description summary="configurable optical backdrop region descriptor">
+      Describes one rounded or superellipse backdrop region in surface-local
+      logical coordinates along with its blur, refraction, dispersion, color,
+      specular, and grain parameters.
+
+      All optical properties default to neutral/disabled values upon creation,
+      so clients only need to set the properties they use. Passing a region to
+      afar_backdrop_surface_v1.add_region copies its current state by value;
+      the client may then mutate and reuse the same region object for additional
+      regions (such as multiple pills in a bar) or destroy it immediately.
+
+      The compositor enforces upper bounds on radii and displacement magnitudes
+      to keep GPU capture margins and memory usage bounded.
+    </description>
+
+    <enum name="error">
+      <entry name="invalid_value" value="0" summary="a parameter value is invalid or out of the accepted range"/>
+      <entry name="invalid_enum" value="1" summary="an enum argument has an unrecognized value"/>
+    </enum>
+
+    <enum name="bevel_profile">
+      <description summary="refraction falloff curve from the outer edge inward"/>
+      <entry name="smooth" value="0" summary="C1-smooth Hermite bevel falloff shaped by power"/>
+      <entry name="spherical" value="1" summary="spherical meniscus lens curve with steep edge refraction and zero inner seam"/>
+      <entry name="dome" value="2" summary="continuous lens curvature across the full region interior"/>
+    </enum>
+
+    <request name="set_rect">
+      <description summary="set the region bounding rectangle in surface-local logical coordinates">
+        Width and height must be strictly positive. Must be called before
+        attaching the region via afar_backdrop_surface_v1.add_region.
+      </description>
+      <arg name="x" type="fixed" summary="surface-local logical X coordinate"/>
+      <arg name="y" type="fixed" summary="surface-local logical Y coordinate"/>
+      <arg name="width" type="fixed" summary="surface-local logical width (strictly positive)"/>
+      <arg name="height" type="fixed" summary="surface-local logical height (strictly positive)"/>
+    </request>
+
+    <request name="set_corner_radius">
+      <description summary="set independent logical corner radii">
+        Each radius must be non-negative; at render time each radius is clamped
+        to half of the region's shortest side. Defaults to (0, 0, 0, 0).
+      </description>
+      <arg name="top_left" type="fixed" summary="top-left corner radius in logical pixels (non-negative)"/>
+      <arg name="top_right" type="fixed" summary="top-right corner radius in logical pixels (non-negative)"/>
+      <arg name="bottom_right" type="fixed" summary="bottom-right corner radius in logical pixels (non-negative)"/>
+      <arg name="bottom_left" type="fixed" summary="bottom-left corner radius in logical pixels (non-negative)"/>
+    </request>
+
+    <request name="set_corner_exponent">
+      <description summary="set corner superellipse exponent">
+        Controls corner continuity. 2.0 produces standard circular arcs
+        (default); values around 2.6 to 3.2 approximate Apple continuous
+        squircle corners. Must be at least 2.0; clamped to 8.0 by the
+        compositor.
+      </description>
+      <arg name="exponent" type="fixed" summary="superellipse exponent (at least 2.0, clamped to 8.0)"/>
+    </request>
+
+    <request name="set_blur">
+      <description summary="configure backdrop blur radius and frost blending">
+        Sets the backdrop blur radius in logical pixels (non-negative,
+        clamped to 48.0), the interior frost mix weight in [0.0, 1.0], and the
+        outer-bevel edge frost floor in [0.0, 1.0].
+
+        Setting edge_frost near 0.0 with frost near 0.8-1.0 keeps the curved
+        outer bevel sharp and optically crisp while smoothly transitioning to
+        a frosted interior. Setting both to 1.0 produces uniform frosted glass.
+        Defaults to radius=0.0, frost=1.0, edge_frost=0.0.
+      </description>
+      <arg name="radius" type="fixed" summary="logical blur radius (non-negative, clamped to 48.0)"/>
+      <arg name="frost" type="fixed" summary="interior blur mix weight in [0.0, 1.0]"/>
+      <arg name="edge_frost" type="fixed" summary="outer bevel blur mix floor in [0.0, 1.0]"/>
+    </request>
+
+    <request name="set_refraction">
+      <description summary="configure curved-edge optical refraction">
+        Configures refractive UV displacement along the region's outward SDF
+        normal. bevel_width is the logical width of the curved edge band
+        (non-negative, clamped to 64.0). strength is the maximum logical pixel
+        displacement at the outer rim (signed; clamped to [-32.0, 32.0]:
+        positive values refract surrounding background inward into the glass
+        edge, negative values magnify outward). profile selects the falloff
+        curve, and power (strictly positive, clamped to [0.25, 4.0]) shapes
+        curve steepness. Defaults to bevel_width=0.0, strength=0.0,
+        profile=spherical, power=1.0.
+      </description>
+      <arg name="bevel_width" type="fixed" summary="edge bevel band width in logical pixels (non-negative, clamped to 64.0)"/>
+      <arg name="strength" type="fixed" summary="signed max rim UV displacement in logical pixels (clamped to [-32.0, 32.0])"/>
+      <arg name="profile" type="uint" enum="bevel_profile" summary="refraction falloff profile"/>
+      <arg name="power" type="fixed" summary="curve shaping exponent (strictly positive, clamped to [0.25, 4.0])"/>
+    </request>
+
+    <request name="set_dispersion">
+      <description summary="configure symmetric RGB chromatic dispersion">
+        Sets the maximum symmetric red/blue channel offset along the refraction
+        normal at the outer rim in logical pixels (non-negative, clamped to
+        8.0). Follows the active refraction falloff curve. Defaults to 0.0.
+      </description>
+      <arg name="strength" type="fixed" summary="chromatic offset in logical pixels (non-negative, clamped to 8.0)"/>
+    </request>
+
+    <request name="set_color_adjust">
+      <description summary="configure transmitted backdrop color grading">
+        Adjusts the transmitted backdrop before the client surface is blended
+        on top. saturation (non-negative, clamped to 2.5; 1.0 neutral,
+        ~1.25-1.35 for vibrancy), brightness (in [-1.0, 1.0]; 0.0 neutral),
+        contrast (non-negative, clamped to 2.5; 1.0 neutral). Defaults to
+        (1.0, 0.0, 1.0).
+      </description>
+      <arg name="saturation" type="fixed" summary="saturation multiplier (non-negative, clamped to 2.5)"/>
+      <arg name="brightness" type="fixed" summary="additive brightness offset in [-1.0, 1.0]"/>
+      <arg name="contrast" type="fixed" summary="contrast multiplier (non-negative, clamped to 2.5)"/>
+    </request>
+
+    <request name="set_tint">
+      <description summary="configure optional backdrop tint blended in the optical pass">
+        Straight RGBA tint with each component in [0.0, 1.0], mixed over the
+        transmitted backdrop prior to compositing the client's own surface
+        buffer. Defaults to (0.0, 0.0, 0.0, 0.0) (disabled).
+      </description>
+      <arg name="red" type="fixed" summary="red channel in [0.0, 1.0]"/>
+      <arg name="green" type="fixed" summary="green channel in [0.0, 1.0]"/>
+      <arg name="blue" type="fixed" summary="blue channel in [0.0, 1.0]"/>
+      <arg name="alpha" type="fixed" summary="blend alpha in [0.0, 1.0]"/>
+    </request>
+
+    <request name="set_specular">
+      <description summary="configure directional rim sheen and opposite-edge caustic">
+        Adds subtle optical glass rim highlights aligned to light_angle in
+        surface-local degrees (0 = +X right, 90 = +Y down, -90/270 = -Y up /
+        top-down light). top_sheen and bottom_caustic must be in [0.0, 1.0];
+        rim_width must be non-negative (clamped to 32.0 logical pixels). Leave
+        at 0.0 if the client draws its own specular borders. Defaults to
+        top_sheen=0.0, bottom_caustic=0.0, rim_width=2.0, light_angle=-90.0.
+      </description>
+      <arg name="top_sheen" type="fixed" summary="light-facing rim sheen intensity in [0.0, 1.0]"/>
+      <arg name="bottom_caustic" type="fixed" summary="opposite-edge caustic glow intensity in [0.0, 1.0]"/>
+      <arg name="rim_width" type="fixed" summary="rim highlight width in logical pixels (non-negative, clamped to 32.0)"/>
+      <arg name="light_angle" type="fixed" summary="incident light direction in degrees"/>
+    </request>
+
+    <request name="set_noise">
+      <description summary="configure subtle frosted-glass micro-grain">
+        Adds fine screen-space luminance grain in [0.0, 0.25] to reduce banding
+        and simulate tactile frosted glass. Defaults to 0.0.
+      </description>
+      <arg name="strength" type="fixed" summary="grain amplitude in [0.0, 0.25]"/>
+    </request>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy this region descriptor">
+        Snapshots already submitted via afar_backdrop_surface_v1.add_region are
+        unaffected.
+      </description>
+    </request>
+  </interface>
+
+  <interface name="afar_backdrop_surface_v1" version="1">
+    <description summary="per-surface backdrop region list (double-buffered)">
+      Controls the ordered list of optical backdrop regions attached to a
+      wl_surface. All modifications are double-buffered and take effect
+      atomically on the next wl_surface.commit (respecting synchronized
+      subsurface commit rules).
+
+      Transaction semantics:
+      - If neither clear nor add_region is called between two commits, the
+        previously committed region list persists unchanged.
+      - If clear or one or more add_region requests are issued in a commit
+        cycle, the next wl_surface.commit atomically replaces the committed
+        region list with the newly staged list (calling clear before add_region
+        is optional and idempotent).
+      - Calling clear alone removes all afar_backdrop_v1 regions on the next
+        commit.
+
+      Precedence with ext-background-effect-v1:
+      - When a surface has a non-empty committed afar_backdrop_v1 region list,
+        it takes precedence over ext-background-effect-v1 on that surface (the
+        compositor does not double-capture or double-composite).
+      - When empty or unbound, any committed ext-background-effect-v1 blur
+        region remains active as a fallback.
+    </description>
+
+    <enum name="error">
+      <entry name="too_many_regions" value="0" summary="exceeded maximum number of backdrop regions per surface (32)"/>
+      <entry name="invalid_region" value="1" summary="region does not have a valid rectangle configured via set_rect"/>
+    </enum>
+
+    <request name="clear">
+      <description summary="clear pending backdrop regions">
+        Marks the pending backdrop list as empty for the next wl_surface.commit.
+      </description>
+    </request>
+
+    <request name="add_region">
+      <description summary="append a snapshot of a backdrop region to the pending list">
+        Copies the current parameters of region into this surface's pending
+        backdrop list (starting a fresh replacement list if this is the first
+        backdrop modification since the previous commit). Raises invalid_region
+        if set_rect has not been called on region, or too_many_regions if more
+        than 32 regions are staged for one commit.
+      </description>
+      <arg name="region" type="object" interface="afar_backdrop_region_v1"/>
+    </request>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy this surface backdrop controller">
+        Removes the afar_backdrop_v1 regions from the associated wl_surface on
+        the next wl_surface.commit, allowing a new afar_backdrop_surface_v1 to
+        be created afterward.
+      </description>
+    </request>
+  </interface>
+</protocol>

@@ -74,7 +74,7 @@ The Cargo workspace contains five member crates:
   definitions, client implementation, and `afar-ctl` CLI binary.
 - `crates/afar-protocols`: Wayland protocol bindings generated via
   `wayland-scanner` (`appmenu`, `afar-appmenu-v1`, `afar-always-on-top-v1`,
-  `xdg-session-management-v1`, `hyprland-focus-grab-v1`,
+  `afar-backdrop-v1`, `xdg-session-management-v1`, `hyprland-focus-grab-v1`,
   `hyprland-global-shortcuts-v1`).
 - `crates/afar-portal`: Standalone `org.freedesktop.impl.portal.ScreenCast` and
   `org.freedesktop.impl.portal.Screenshot` (including `PickColor`) service over
@@ -96,8 +96,9 @@ No X11 compositor host backend is supported.
 
 Rendering supports Pixman software composition and GLES hardware rendering
 (including rounded corners, focus rings, drop shadows, server-side titlebars,
-grouped transitions, and half-resolution separable desktop background blur when
-supported by the GLES backend). Direct-display outputs also support decoupled render/scanout GPU selection
+grouped transitions, multi-level Dual-Kawase desktop background blur, and
+composable optical backdrop effects such as dual-texture refractive liquid glass
+when supported by the GLES backend). Direct-display outputs also support decoupled render/scanout GPU selection
 (`gpu { mode "hybrid" | "integrated" | "discrete"; render-device ... }` with
 linear DMA-BUF cross-GPU scanout transfer and CPU fallback when the render GPU
 differs from the KMS display card), DRM hardware cursor planes, DRM overlay
@@ -136,7 +137,8 @@ client connection:
   `hyprland_global_shortcuts_v1`.
 - **Session, idle, effects & presentation**: `ext_session_lock_v1`,
   `ext_idle_notify_v1`, `kde_idle`, `wp_security_context_v1`,
-  `ext_background_effect_manager_v1`, `wp_color_management_v1` (v2, verified
+  `ext_background_effect_manager_v1`, `afar_backdrop_manager_v1`,
+  `wp_color_management_v1` (v2, verified
   sRGB subset: `perceptual`, `parametric`, `srgb` primaries, `gamma22` transfer
   function), `wp_color_representation_v1`
   (`premultiplied_electrical` + `identity`/`full`), `wp_viewporter`,
